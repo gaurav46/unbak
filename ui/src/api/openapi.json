@@ -99,6 +99,31 @@
         },
         "type": "object"
       },
+      "ApprovalQueueEntry": {
+        "properties": {
+          "current": {
+            "$ref": "#/components/schemas/PolicyExport"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/Policy"
+          },
+          "previous": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicyExport"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "policy",
+          "current"
+        ],
+        "type": "object"
+      },
       "ApprovalRecord": {
         "properties": {
           "approver_display_name": {
@@ -4303,6 +4328,125 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/approvals/queue": {
+      "get": {
+        "operationId": "listApprovalQueue",
+        "parameters": [
+          {
+            "description": "Include decided and draft policy versions in addition to in_review versions (defaults to false)",
+            "in": "query",
+            "name": "show_all",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Optional policy IDs to include in addition to in_review policies (repeatable)",
+            "explode": true,
+            "in": "query",
+            "name": "include_policy_id",
+            "required": false,
+            "schema": {
+              "items": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Optional policy version ID to resolve and include directly (for version-only deep links)",
+            "in": "query",
+            "name": "version_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ApprovalQueueEntry"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List aggregated approval queue entries with current and previous policy version exports",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
     "/api/audit": {
       "get": {
         "operationId": "listAudit",

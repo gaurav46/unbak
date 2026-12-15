@@ -12,9 +12,12 @@ import {
   REVIEW_CONCURRENCY_LIMIT,
   setRunPollIntervalMs,
   useCreateConnection,
+  useCreatePolicy,
+  useCreatePolicyVersion,
   useDiscoveryJobs,
   useReviewClassifications,
   useRun,
+  useSubmitPolicyVersion,
 } from './hooks';
 
 function makeRealtimeContext(connectionState: RealtimeConnectionState): RealtimeContextValue {
@@ -368,5 +371,173 @@ describe('useCreateConnection scoped invalidation', () => {
     expect(
       queryClient.getQueryState(['connections', existingConnId, 'discovery-jobs'])?.isInvalidated,
     ).toBe(false);
+  });
+});
+
+describe('scoped policy mutation invalidations', () => {
+  it('useCreatePolicy, useCreatePolicyVersion, and useSubmitPolicyVersion preserve unrelated cached policy exports', async () => {
+    const targetPolicyId = '00000000-0000-4000-8008-000000000901';
+    const otherPolicyId = '00000000-0000-4000-8008-000000000902';
+
+    server.use(
+      http.post(`${API_BASE}/policies`, () =>
+        HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8008-000000000903',
+            name: 'scoped-policy',
+            description: '',
+            environment: 'lower-env',
+            target_mode: 'lake',
+            connection_id: '00000000-0000-4000-8002-000000000001',
+            sink_id: '00000000-0000-4000-8003-000000000001',
+            latest_version: 0,
+            latest_version_state: null,
+            created_by: null,
+            created_at: '2026-12-14T00:00:00Z',
+          },
+          { status: 201 },
+        ),
+      ),
+      http.post(`${API_BASE}/policies/${targetPolicyId}/versions`, () =>
+        HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000901',
+            policy_id: targetPolicyId,
+            version: 2,
+            state: 'draft',
+            author_id: '00000000-0000-4000-8001-000000000002',
+            definition: { tables: [] },
+            definition_hash: 'hash-v2',
+            created_at: '2026-12-14T00:00:00Z',
+            submitted_at: null,
+            finalized_at: null,
+          },
+          { status: 201 },
+        ),
+      ),
+      http.post(`${API_BASE}/policies/${targetPolicyId}/versions/2/submit`, () =>
+        HttpResponse.json({
+          id: '00000000-0000-4000-8009-000000000901',
+          policy_id: targetPolicyId,
+          version: 2,
+          state: 'in_review',
+          author_id: '00000000-0000-4000-8001-000000000002',
+          definition: { tables: [] },
+          definition_hash: 'hash-v2',
+          created_at: '2026-12-14T00:00:00Z',
+          submitted_at: '2026-12-14T00:01:00Z',
+          finalized_at: null,
+        }),
+      ),
+    );
+
+    const makeClient = () => {
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      });
+      qc.setQueryData(['policies'], []);
+      qc.setQueryData(
+        ['approvals', 'queue', { showAll: false, includePolicyIds: [], versionId: null }],
+        [],
+      );
+      qc.setQueryData(['policies', otherPolicyId, 'versions', 1], { export_version: '1' });
+      qc.setQueryData(['policies', targetPolicyId, 'versions', 1], { export_version: '1' });
+      qc.setQueryData(['policies', targetPolicyId, 'versions', 2], { export_version: '1' });
+      qc.setQueryData(['policies', targetPolicyId, 'versions-list', 'all'], []);
+      return qc;
+    };
+
+    // 1. useCreatePolicy invalidates ['policies'] exact + ['approvals', 'queue'], preserving exports.
+    {
+      const qc = makeClient();
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(() => useCreatePolicy(), { wrapper });
+      await result.current.mutateAsync({
+        name: 'scoped-policy',
+        description: '',
+        environment: 'lower-env',
+        target_mode: 'lake',
+        connection_id: '00000000-0000-4000-8002-000000000001',
+        sink_id: '00000000-0000-4000-8003-000000000001',
+      });
+      expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(true);
+      expect(
+        qc.getQueryState([
+          'approvals',
+          'queue',
+          { showAll: false, includePolicyIds: [], versionId: null },
+        ])?.isInvalidated,
+      ).toBe(true);
+      expect(qc.getQueryState(['policies', otherPolicyId, 'versions', 1])?.isInvalidated).toBe(
+        false,
+      );
+      expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 1])?.isInvalidated).toBe(
+        false,
+      );
+    }
+
+    // 2. useCreatePolicyVersion invalidates list, target versions-list, created version, and queue,
+    //    preserving other policies and earlier versions.
+    {
+      const qc = makeClient();
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(() => useCreatePolicyVersion(targetPolicyId), { wrapper });
+      await result.current.mutateAsync({ tables: [] });
+      expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(true);
+      expect(
+        qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all'])?.isInvalidated,
+      ).toBe(true);
+      expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 2])?.isInvalidated).toBe(
+        true,
+      );
+      expect(
+        qc.getQueryState([
+          'approvals',
+          'queue',
+          { showAll: false, includePolicyIds: [], versionId: null },
+        ])?.isInvalidated,
+      ).toBe(true);
+      expect(qc.getQueryState(['policies', otherPolicyId, 'versions', 1])?.isInvalidated).toBe(
+        false,
+      );
+      expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 1])?.isInvalidated).toBe(
+        false,
+      );
+    }
+
+    // 3. useSubmitPolicyVersion invalidates list, target versions-list, submitted version, and queue,
+    //    preserving other policies and earlier versions.
+    {
+      const qc = makeClient();
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(() => useSubmitPolicyVersion(targetPolicyId), { wrapper });
+      await result.current.mutateAsync(2);
+      expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(true);
+      expect(
+        qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all'])?.isInvalidated,
+      ).toBe(true);
+      expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 2])?.isInvalidated).toBe(
+        true,
+      );
+      expect(
+        qc.getQueryState([
+          'approvals',
+          'queue',
+          { showAll: false, includePolicyIds: [], versionId: null },
+        ])?.isInvalidated,
+      ).toBe(true);
+      expect(qc.getQueryState(['policies', otherPolicyId, 'versions', 1])?.isInvalidated).toBe(
+        false,
+      );
+      expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 1])?.isInvalidated).toBe(
+        false,
+      );
+    }
   });
 });

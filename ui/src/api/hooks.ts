@@ -1,15 +1,16 @@
 import {
   keepPreviousData,
   useMutation,
-  useQueries,
   useQuery,
   useQueryClient,
+  type Query,
 } from '@tanstack/react-query';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import { apiCall, apiDownload } from './client';
 import type {
   AbortRunRequest,
   ApprovalDecisionRequest,
+  ApprovalQueueEntry,
   CreateApiTokenRequest,
   CreateClassificationRulePackRequest,
   CreateConnectionRequest,
@@ -19,7 +20,6 @@ import type {
   CreateSecretRequest,
   CreateSinkRequest,
   CreateUserRequest,
-  Policy,
   PolicyDefinition,
   PolicyExport,
   PolicyPreviewRequest,
@@ -424,13 +424,30 @@ export function useCreatePolicy() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreatePolicyRequest) => apiCall('post', '/policies', { body }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['policies'] }),
+    onSuccess: () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['policies'], exact: true }),
+        queryClient.invalidateQueries({ queryKey: ['approvals', 'queue'] }),
+      ]),
   });
 }
 
+const IMMUTABLE_POLICY_VERSION_STATES: ReadonlySet<PolicyVersionState> = new Set([
+  'approved',
+  'rejected',
+  'retired',
+]);
+
 function policyExportQuery(policyId: string, version: number) {
   return {
-    queryKey: ['policies', policyId, 'versions', version],
+    queryKey: ['policies', policyId, 'versions', version] as const,
+    staleTime: (query: Query<PolicyExport>) => {
+      const state = query.state.data?.version.state;
+      if (state && IMMUTABLE_POLICY_VERSION_STATES.has(state)) {
+        return Infinity;
+      }
+      return CONNECTIONS_HYDRATION_STALE_TIME_MS;
+    },
     // `version` must always be explicit: without it the server returns the latest *approved*
     // version, not the latest one.
     queryFn: ({ signal }: { signal: AbortSignal }) =>
@@ -469,7 +486,16 @@ export function useCreatePolicyVersion(policyId: string) {
   return useMutation({
     mutationFn: (definition: PolicyDefinition) =>
       apiCall('post', '/policies/{id}/versions', { path: { id: policyId }, body: { definition } }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['policies'] }),
+    onSuccess: (created) =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['policies'], exact: true }),
+        queryClient.invalidateQueries({ queryKey: ['policies', policyId, 'versions-list'] }),
+        queryClient.invalidateQueries({
+          queryKey: ['policies', policyId, 'versions', created.version],
+          exact: true,
+        }),
+        queryClient.invalidateQueries({ queryKey: ['approvals', 'queue'] }),
+      ]),
   });
 }
 
@@ -480,7 +506,16 @@ export function useSubmitPolicyVersion(policyId: string) {
       apiCall('post', '/policies/{id}/versions/{v}/submit', {
         path: { id: policyId, v: version },
       }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['policies'] }),
+    onSuccess: (_data, version) =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['policies'], exact: true }),
+        queryClient.invalidateQueries({ queryKey: ['policies', policyId, 'versions-list'] }),
+        queryClient.invalidateQueries({
+          queryKey: ['policies', policyId, 'versions', version],
+          exact: true,
+        }),
+        queryClient.invalidateQueries({ queryKey: ['approvals', 'queue'] }),
+      ]),
   });
 }
 
@@ -500,77 +535,64 @@ export function previewPolicyColumns(
   });
 }
 
-export interface ApprovalQueueEntry {
-  policy: Policy;
-  current: PolicyExport;
-  /** The version before `current`, for the diff; absent for a policy's first version. */
-  previous: PolicyExport | undefined;
-}
+export type { ApprovalQueueEntry };
 
 export interface UseApprovalQueueOptions {
   showAll?: boolean;
   includePolicyIds?: ReadonlySet<string>;
+  versionId?: string | null;
 }
 
 /**
- * Policy versions for the approvals screen. The server has no approvals list, so the queue is
- * composed from `GET /policies` plus `GET /policies/{id}/export` for each relevant latest version
- * (and the version before it, for the diff). By default only `in_review` policies (plus any
- * explicitly retained `includePolicyIds` or policies whose server omitted or returned `null` for
- * `latest_version_state`) are fetched.
+ * Server-aggregated policy versions for the approvals screen (`GET /api/approvals/queue`).
+ * Hydrates individual `['policies', id, 'versions', v]` cache entries so navigating to
+ * `PolicyEditorScreen` reuses warm exports without refetching.
  */
 export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
-  const { showAll = false, includePolicyIds } = options;
-  const policiesQuery = usePolicies();
-  const policies = (policiesQuery.data ?? []).filter(
-    (p) =>
-      p.latest_version > 0 &&
-      (showAll ||
-        p.latest_version_state === 'in_review' ||
-        p.latest_version_state == null ||
-        Boolean(includePolicyIds?.has(p.id))),
-  );
+  const { showAll = false, includePolicyIds, versionId = null } = options;
+  const queryClient = useQueryClient();
+  const sortedIncludeIds = includePolicyIds ? Array.from(includePolicyIds).sort() : [];
 
-  const versionQueries = useQueries({
-    queries: policies.flatMap((p) => {
-      const queries = [policyExportQuery(p.id, p.latest_version)];
-      if (p.latest_version > 1) queries.push(policyExportQuery(p.id, p.latest_version - 1));
-      return queries;
-    }),
+  const query = useQuery({
+    queryKey: [
+      'approvals',
+      'queue',
+      { showAll, includePolicyIds: sortedIncludeIds, versionId },
+    ] as const,
+    placeholderData: keepPreviousData,
+    queryFn: async ({ signal }) => {
+      const entries = await apiCall('get', '/approvals/queue', {
+        query: {
+          show_all: showAll ? true : undefined,
+          include_policy_id: sortedIncludeIds.length > 0 ? sortedIncludeIds : undefined,
+          version_id: versionId ?? undefined,
+        },
+        signal,
+      });
+      for (const entry of entries) {
+        queryClient.setQueryData(
+          ['policies', entry.policy.id, 'versions', entry.current.version.version],
+          entry.current,
+        );
+        if (entry.previous) {
+          queryClient.setQueryData(
+            ['policies', entry.policy.id, 'versions', entry.previous.version.version],
+            entry.previous,
+          );
+        }
+      }
+      return entries;
+    },
   });
 
-  const byKey = new Map<string, PolicyExport>();
-  for (const q of versionQueries) {
-    if (q.data) byKey.set(`${q.data.policy.id}:${q.data.version.version}`, q.data);
-  }
-
-  const entries: ApprovalQueueEntry[] = [];
-  for (const policy of policies) {
-    const current = byKey.get(`${policy.id}:${policy.latest_version}`);
-    if (!current) continue;
-    entries.push({
-      policy,
-      current,
-      previous: byKey.get(`${policy.id}:${policy.latest_version - 1}`),
-    });
-  }
-
-  const refetch = async () => {
-    const tasks: Promise<unknown>[] = [policiesQuery.refetch()];
-    for (const q of versionQueries) {
-      if (q.error || q.isError) {
-        tasks.push(q.refetch());
-      }
-    }
-    await Promise.all(tasks);
-  };
-
   return {
-    entries,
-    isLoading: policiesQuery.isLoading || versionQueries.some((q) => q.isLoading),
-    isFetching: policiesQuery.isFetching || versionQueries.some((q) => q.isFetching),
-    error: policiesQuery.error ?? versionQueries.find((q) => q.error)?.error ?? null,
-    refetch,
+    entries: query.data ?? [],
+    isLoading: query.isLoading,
+    isFetching: query.isFetching,
+    error: query.error,
+    refetch: async () => {
+      await query.refetch();
+    },
   };
 }
 
@@ -600,6 +622,25 @@ export function usePolicyDecision() {
       void queryClient.invalidateQueries({
         queryKey: ['policies', variables.policyId, 'versions', variables.version],
         exact: true,
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ['policies', variables.policyId, 'versions-list'],
+      });
+      // Mark all cached approval queue views stale, and only actively refetch views that already
+      // retain the decided policy (`showAll` or `includePolicyIds`). Otherwise `ApprovalsScreen`
+      // switches to a new key including the decided policy on the next render, avoiding a racing
+      // refetch of the old key that would temporarily drop and unmount the card.
+      void queryClient.invalidateQueries({
+        queryKey: ['approvals', 'queue'],
+        refetchType: 'none',
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ['approvals', 'queue'],
+        predicate: (query) => {
+          const params = query.queryKey[2] as
+            { showAll?: boolean; includePolicyIds?: readonly string[] } | undefined;
+          return Boolean(params?.showAll || params?.includePolicyIds?.includes(variables.policyId));
+        },
       });
     },
   });

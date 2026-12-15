@@ -3353,6 +3353,96 @@ export const handlers: HttpHandler[] = [
   }),
 
   // --- policies -------------------------------------------------------------------------------
+  route('get', '/approvals/queue', ({ url, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const rawShowAll = url.searchParams.getAll('show_all');
+    if (rawShowAll.length > 1) {
+      throw validation('invalid query parameter format');
+    }
+    let showAll = false;
+    if (rawShowAll.length === 1) {
+      if (rawShowAll[0] === 'true') showAll = true;
+      else if (rawShowAll[0] === 'false') showAll = false;
+      else throw validation('invalid query parameter format');
+    }
+
+    const includeIds = new Set<string>();
+    for (const id of url.searchParams.getAll('include_policy_id')) {
+      if (!UUID_RE.test(id)) {
+        throw validation('invalid query parameter format');
+      }
+      includeIds.add(id);
+    }
+
+    const rawVersionIds = url.searchParams.getAll('version_id');
+    if (rawVersionIds.length > 1) {
+      throw validation('invalid query parameter format');
+    }
+    let versionId: string | null = null;
+    if (rawVersionIds.length === 1) {
+      const candidate = rawVersionIds[0] ?? '';
+      if (!UUID_RE.test(candidate)) {
+        throw validation('invalid query parameter format');
+      }
+      versionId = candidate;
+    }
+
+    const buildMockExport = (policy: (typeof state.policies)[number], version: number) => {
+      const pv = state.policyVersions.find(
+        (x) => x.policy_id === policy.id && x.version === version,
+      );
+      if (!pv) return null;
+      return {
+        export_version: '1',
+        policy,
+        version: enrichMockPolicyVersion(pv),
+        approvals: state.approvals
+          .filter((a) => a.policy_version_id === pv.id)
+          .map(enrichMockApprovalRecord),
+      };
+    };
+
+    const matchedVersion = versionId
+      ? (state.policyVersions.find((pv) => pv.id === versionId) ?? null)
+      : null;
+
+    const entries: {
+      policy: (typeof state.policies)[number];
+      current: NonNullable<ReturnType<typeof buildMockExport>>;
+      previous: ReturnType<typeof buildMockExport>;
+    }[] = [];
+
+    for (const policy of state.policies) {
+      if (policy.latest_version === 0) continue;
+      const matchedVerForPolicy =
+        matchedVersion && matchedVersion.policy_id === policy.id ? matchedVersion.version : null;
+      const includeLatest =
+        showAll ||
+        policy.latest_version_state === 'in_review' ||
+        includeIds.has(policy.id) ||
+        matchedVerForPolicy === policy.latest_version;
+
+      if (includeLatest) {
+        const current = buildMockExport(policy, policy.latest_version);
+        if (current) {
+          const previous =
+            policy.latest_version > 1 ? buildMockExport(policy, policy.latest_version - 1) : null;
+          entries.push({ policy, current, previous });
+        }
+      }
+
+      if (matchedVerForPolicy !== null && matchedVerForPolicy !== policy.latest_version) {
+        const current = buildMockExport(policy, matchedVerForPolicy);
+        if (current) {
+          const previous =
+            matchedVerForPolicy > 1 ? buildMockExport(policy, matchedVerForPolicy - 1) : null;
+          entries.push({ policy, current, previous });
+        }
+      }
+    }
+
+    return entries;
+  }),
   route('get', '/policies', ({ caller }) => {
     requirePermission(caller, 'catalog:read');
     return state.policies;

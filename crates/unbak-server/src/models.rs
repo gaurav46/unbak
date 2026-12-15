@@ -2012,6 +2012,17 @@ pub struct PolicyExport {
     pub approvals: Vec<ApprovalRecord>,
 }
 
+/// Aggregated approval queue entry returned by `GET /api/approvals/queue`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovalQueueEntry {
+    /// Policy metadata.
+    pub policy: Policy,
+    /// Export bundle for the policy version under review (or requested version).
+    pub current: PolicyExport,
+    /// Export bundle for the immediately preceding version (`current.version.version - 1`), if any.
+    pub previous: Option<PolicyExport>,
+}
+
 /// Maximum number of sample values evaluated per column in `POST /api/policies/{id}/preview`.
 pub const MAX_PREVIEW_SAMPLES: usize = 10;
 
