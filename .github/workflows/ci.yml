@@ -165,7 +165,7 @@ jobs:
   fuzz-smoke:
     name: Fuzz smoke (60 s per target)
     needs: [detect, fuzz-smoke-target]
-    if: always()
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -205,7 +205,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          # Keep in step with the `ui` service image (node:26-alpine) in deploy/docker-compose.yml.
+          node-version: 26
           cache: npm
           cache-dependency-path: ui/package-lock.json
       - run: npm ci
@@ -382,14 +383,5 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: |
-          if [ -z "$TERMS" ]; then echo "::notice::INTERNAL_TERMS_REGEX is not set; skipping"; exit 0; fi
-          fail=0
-          files=$(git grep -lIiE -e "$TERMS" -- . || true)
-          if [ -n "$files" ]; then
-            echo "::error::Internal names found in these files (matches not printed):"; echo "$files"; fail=1
-          fi
-          if [ -n "$BASE" ] && git log --format=%B "$BASE..HEAD" | grep -qiE -e "$TERMS"; then
-            echo "::error::Internal names found in a commit message of this PR"; fail=1
-          fi
-          exit "$fail"
+      - name: Check for internal terms
+        run: python3 .github/scripts/check_internal_terms.py

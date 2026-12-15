@@ -83,7 +83,7 @@ pub const DEFAULT_WS_AUTH_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// Broadcast channel capacity per control-plane instance.
 const EVENT_CHANNEL_CAPACITY: usize = 512;
 
-/// Categorized domain event kinds covering all 7 governance UI screens.
+/// Categorized domain event kinds (38 variants) for the 10-screen Governance Console.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RealtimeEventKind {

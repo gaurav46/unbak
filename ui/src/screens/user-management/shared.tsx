@@ -28,7 +28,7 @@ export function hasFullAdminPermissions(perms: readonly Permission[]): boolean {
   return perms.includes('users:manage') && perms.includes('roles:manage');
 }
 
-export function canGrantPermission(
+function canGrantPermission(
   callerPermissions: readonly Permission[],
   perm: Permission,
   isSelf: boolean,

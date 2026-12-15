@@ -962,6 +962,117 @@ async fn probes_reject_ssrf_targets_and_do_not_leak_local_filesystem_existence()
         );
     }
 
+    // Verify distinct SSRF rejection hints for private networks, loopback, and always-blocked targets.
+    for private_host in [
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "100.64.0.1",
+        "fc00::1",
+        "::ffff:10.0.0.1",
+    ] {
+        let (status, resp_val) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/connections/test",
+            Some(&h.operator_token),
+            Some(json!({
+                "kind": "postgres",
+                "config": {"host": private_host, "port": 5432, "database": "claims"}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "host={private_host}: {resp_val}");
+        let resp: ConnectionTestResponse = serde_json::from_value(resp_val).expect("parse probe");
+        assert!(!resp.ok);
+        assert_eq!(resp.status, ProbeStepStatus::Fatal);
+        let hint = resp
+            .steps
+            .last()
+            .and_then(|s| s.hint.as_deref())
+            .expect("private network rejection must include a hint");
+        assert!(
+            hint.contains("--probe-allow-private-networks"),
+            "expected --probe-allow-private-networks in hint for `{private_host}`, got: {hint}"
+        );
+    }
+
+    for loopback_host in ["127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"] {
+        let (status, resp_val) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/connections/test",
+            Some(&h.operator_token),
+            Some(json!({
+                "kind": "postgres",
+                "config": {"host": loopback_host, "port": 5432, "database": "claims"}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "host={loopback_host}: {resp_val}");
+        let resp: ConnectionTestResponse = serde_json::from_value(resp_val).expect("parse probe");
+        assert!(!resp.ok);
+        assert_eq!(resp.status, ProbeStepStatus::Fatal);
+        let hint = resp
+            .steps
+            .last()
+            .and_then(|s| s.hint.as_deref())
+            .expect("loopback rejection must include a hint");
+        assert!(
+            hint.to_ascii_lowercase().contains("loopback")
+                && hint.to_ascii_lowercase().contains("compose"),
+            "expected loopback + Compose service hostname hint for `{loopback_host}`, got: {hint}"
+        );
+        assert!(
+            !hint.contains("--probe-allow-private-networks"),
+            "loopback hint must not suggest --probe-allow-private-networks for `{loopback_host}`, got: {hint}"
+        );
+    }
+
+    // Even when allow_private_networks is enabled, cloud metadata and link-local addresses remain
+    // unconditionally blocked and their hints never suggest enabling any CLI flag.
+    let h_private = setup_with(|s| {
+        s.with_probe_policy(ProbePolicy {
+            allow_private_networks: true,
+            allow_loopback: false,
+        })
+    })
+    .await;
+    for metadata_host in [
+        "169.254.169.254",
+        "fd00:ec2::254",
+        "metadata.google.internal",
+        "fe80::1",
+    ] {
+        let (status, resp_val) = send_json(
+            &h_private.app,
+            Method::POST,
+            "/api/connections/test",
+            Some(&h_private.operator_token),
+            Some(json!({
+                "kind": "postgres",
+                "config": {"host": metadata_host, "port": 5432, "database": "claims"}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "host={metadata_host}: {resp_val}");
+        let resp: ConnectionTestResponse = serde_json::from_value(resp_val).expect("parse probe");
+        assert!(
+            !resp.ok,
+            "`{metadata_host}` must remain blocked even with allow_private_networks=true"
+        );
+        assert_eq!(resp.status, ProbeStepStatus::Fatal);
+        let hint = resp
+            .steps
+            .last()
+            .and_then(|s| s.hint.as_deref())
+            .expect("always-blocked rejection must include a hint");
+        assert!(
+            !hint.contains("--"),
+            "always-blocked hint for `{metadata_host}` must not suggest enabling any CLI flag, got: {hint}"
+        );
+    }
+
     // Verify file:// URIs never probe the control-plane filesystem (no existence oracle).
     let (_, existing_file_val) = send_json(
         &h.app,

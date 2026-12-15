@@ -222,6 +222,28 @@ pub async fn probe_connection(
     probe_connection_with_policy(store, req, ProbePolicy::strict()).await
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ProbeMessages {
+    timeout_subject: &'static str,
+    timeout_hint: &'static str,
+    skipped_reachability_hint: &'static str,
+    no_probe_message: &'static str,
+}
+
+const CONNECTION_PROBE_MESSAGES: ProbeMessages = ProbeMessages {
+    timeout_subject: "connection",
+    timeout_hint: "Verify network firewall rules and endpoint responsiveness; unreachable hosts that drop packets will time out.",
+    skipped_reachability_hint: "Fix the required configuration fields above and re-run the test.",
+    no_probe_message: "No network endpoint probe required for this configuration",
+};
+
+const SINK_PROBE_MESSAGES: ProbeMessages = ProbeMessages {
+    timeout_subject: "sink",
+    timeout_hint: "Verify sink endpoint reachability and network egress rules.",
+    skipped_reachability_hint: "Fix the required sink configuration fields above and re-run the test.",
+    no_probe_message: "No network endpoint probe required for this sink configuration",
+};
+
 /// Run a bounded synchronous multi-step test probe for a source connection configuration under an
 /// explicit [`ProbePolicy`].
 pub async fn probe_connection_with_policy(
@@ -229,30 +251,15 @@ pub async fn probe_connection_with_policy(
     req: &TestConnectionRequest,
     policy: ProbePolicy,
 ) -> ConnectionTestResponse {
-    let started = Instant::now();
-    let probe_future = run_connection_probe_steps(store, req, policy, started);
-    match timeout(PROBE_TOTAL_TIMEOUT, probe_future).await {
-        Ok(steps) => finalize_response(steps, started),
-        Err(_) => {
-            let elapsed = elapsed_ms(started);
-            finalize_response(
-                vec![ProbeStepResult {
-                    name: "Probe timeout".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!(
-                        "Synchronous connection test exceeded the {} s timeout cap",
-                        PROBE_TOTAL_TIMEOUT.as_secs()
-                    ),
-                    hint: Some(
-                        "Verify network firewall rules and endpoint responsiveness; unreachable hosts that drop packets will time out."
-                            .to_owned(),
-                    ),
-                    latency_ms: Some(elapsed),
-                }],
-                started,
-            )
-        }
-    }
+    run_probe_with_policy(
+        store,
+        req.kind.as_str(),
+        req.secret_id,
+        policy,
+        CONNECTION_PROBE_MESSAGES,
+        || validate_connection_config(&req.kind, &req.config),
+    )
+    .await
 }
 
 /// Run a bounded synchronous multi-step test probe for a target sink configuration using the
@@ -271,120 +278,85 @@ pub async fn probe_sink_with_policy(
     req: &TestSinkRequest,
     policy: ProbePolicy,
 ) -> ConnectionTestResponse {
+    run_probe_with_policy(
+        store,
+        req.kind.as_str(),
+        req.secret_id,
+        policy,
+        SINK_PROBE_MESSAGES,
+        || validate_sink_config(&req.kind, req.object_store_url.as_deref(), &req.config),
+    )
+    .await
+}
+
+async fn run_probe_with_policy<F>(
+    store: &dyn MetadataStore,
+    kind: &str,
+    secret_id: Option<Uuid>,
+    policy: ProbePolicy,
+    messages: ProbeMessages,
+    validate_config: F,
+) -> ConnectionTestResponse
+where
+    F: FnOnce() -> (ProbeStepResult, Option<ProbeTarget>),
+{
     let started = Instant::now();
-    let probe_future = run_sink_probe_steps(store, req, policy, started);
+    let probe_future = async {
+        let mut steps = Vec::with_capacity(3);
+
+        // Step 1: Configuration schema + ADR 0008 credential check
+        let (config_step, target) = validate_config();
+        let config_ok = config_step.status != ProbeStepStatus::Fatal;
+        steps.push(config_step);
+
+        // Step 2: Secret reference verification
+        let secret_step = check_secret_reference(store, secret_id, kind).await;
+        steps.push(secret_step);
+
+        // Step 3: Network / storage reachability
+        let reachability_step = if !config_ok {
+            ProbeStepResult {
+                name: "Network reachable".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: "Skipped reachability check because configuration validation failed"
+                    .to_owned(),
+                hint: Some(messages.skipped_reachability_hint.to_owned()),
+                latency_ms: Some(0),
+            }
+        } else if let Some(target) = target {
+            probe_target(target, policy, remaining_budget(started)).await
+        } else {
+            ProbeStepResult {
+                name: "Network reachable".to_owned(),
+                status: ProbeStepStatus::Pass,
+                message: messages.no_probe_message.to_owned(),
+                hint: None,
+                latency_ms: Some(0),
+            }
+        };
+        steps.push(reachability_step);
+
+        steps
+    };
+
     match timeout(PROBE_TOTAL_TIMEOUT, probe_future).await {
         Ok(steps) => finalize_response(steps, started),
-        Err(_) => {
-            let elapsed = elapsed_ms(started);
-            finalize_response(
-                vec![ProbeStepResult {
-                    name: "Probe timeout".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!(
-                        "Synchronous sink test exceeded the {} s timeout cap",
-                        PROBE_TOTAL_TIMEOUT.as_secs()
-                    ),
-                    hint: Some(
-                        "Verify sink endpoint reachability and network egress rules.".to_owned(),
-                    ),
-                    latency_ms: Some(elapsed),
-                }],
-                started,
-            )
-        }
+        Err(_) => finalize_response(vec![timeout_step(messages, elapsed_ms(started))], started),
     }
 }
 
-async fn run_connection_probe_steps(
-    store: &dyn MetadataStore,
-    req: &TestConnectionRequest,
-    policy: ProbePolicy,
-    started: Instant,
-) -> Vec<ProbeStepResult> {
-    let mut steps = Vec::with_capacity(3);
-
-    // Step 1: Configuration schema + ADR 0008 credential check
-    let (config_step, target) = validate_connection_config(&req.kind, &req.config);
-    let config_ok = config_step.status != ProbeStepStatus::Fatal;
-    steps.push(config_step);
-
-    // Step 2: Secret reference verification
-    let secret_step = check_secret_reference(store, req.secret_id, req.kind.as_str()).await;
-    steps.push(secret_step);
-
-    // Step 3: Network / storage reachability
-    let reachability_step = if !config_ok {
-        ProbeStepResult {
-            name: "Network reachable".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: "Skipped reachability check because configuration validation failed"
-                .to_owned(),
-            hint: Some(
-                "Fix the required configuration fields above and re-run the test.".to_owned(),
-            ),
-            latency_ms: Some(0),
-        }
-    } else if let Some(target) = target {
-        probe_target(target, policy, remaining_budget(started)).await
-    } else {
-        ProbeStepResult {
-            name: "Network reachable".to_owned(),
-            status: ProbeStepStatus::Pass,
-            message: "No network endpoint probe required for this configuration".to_owned(),
-            hint: None,
-            latency_ms: Some(0),
-        }
-    };
-    steps.push(reachability_step);
-
-    steps
-}
-
-async fn run_sink_probe_steps(
-    store: &dyn MetadataStore,
-    req: &TestSinkRequest,
-    policy: ProbePolicy,
-    started: Instant,
-) -> Vec<ProbeStepResult> {
-    let mut steps = Vec::with_capacity(3);
-
-    // Step 1: Configuration schema + ADR 0008 credential check
-    let (config_step, target) =
-        validate_sink_config(&req.kind, req.object_store_url.as_deref(), &req.config);
-    let config_ok = config_step.status != ProbeStepStatus::Fatal;
-    steps.push(config_step);
-
-    // Step 2: Secret reference verification
-    let secret_step = check_secret_reference(store, req.secret_id, req.kind.as_str()).await;
-    steps.push(secret_step);
-
-    // Step 3: Network / storage reachability
-    let reachability_step = if !config_ok {
-        ProbeStepResult {
-            name: "Network reachable".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: "Skipped reachability check because configuration validation failed"
-                .to_owned(),
-            hint: Some(
-                "Fix the required sink configuration fields above and re-run the test.".to_owned(),
-            ),
-            latency_ms: Some(0),
-        }
-    } else if let Some(target) = target {
-        probe_target(target, policy, remaining_budget(started)).await
-    } else {
-        ProbeStepResult {
-            name: "Network reachable".to_owned(),
-            status: ProbeStepStatus::Pass,
-            message: "No network endpoint probe required for this sink configuration".to_owned(),
-            hint: None,
-            latency_ms: Some(0),
-        }
-    };
-    steps.push(reachability_step);
-
-    steps
+fn timeout_step(messages: ProbeMessages, elapsed: u64) -> ProbeStepResult {
+    ProbeStepResult {
+        name: "Probe timeout".to_owned(),
+        status: ProbeStepStatus::Fatal,
+        message: format!(
+            "Synchronous {} test exceeded the {} s timeout cap",
+            messages.timeout_subject,
+            PROBE_TOTAL_TIMEOUT.as_secs()
+        ),
+        hint: Some(messages.timeout_hint.to_owned()),
+        latency_ms: Some(elapsed),
+    }
 }
 
 enum ProbeTarget {
@@ -893,6 +865,42 @@ async fn check_secret_reference(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SsrfBlockKind {
+    PrivateNetwork,
+    Loopback,
+    AlwaysBlocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SsrfRejection {
+    kind: SsrfBlockKind,
+    reason: &'static str,
+}
+
+impl SsrfRejection {
+    const fn new(kind: SsrfBlockKind, reason: &'static str) -> Self {
+        Self { kind, reason }
+    }
+}
+
+fn ssrf_rejection_hint(kind: SsrfBlockKind) -> String {
+    match kind {
+        SsrfBlockKind::PrivateNetwork => {
+            "Start unbak-server with --probe-allow-private-networks to probe private RFC 1918, CGNAT, or IPv6 ULA addresses."
+                .to_owned()
+        }
+        SsrfBlockKind::Loopback => {
+            "Probing control-plane loopback addresses is blocked by security policy. In Docker Compose, use the container service hostname (for example, postgres, clickhouse, or minio) instead of localhost or 127.0.0.1."
+                .to_owned()
+        }
+        SsrfBlockKind::AlwaysBlocked => {
+            "Probing link-local, cloud metadata, and reserved addresses is unconditionally blocked by control-plane security policy."
+                .to_owned()
+        }
+    }
+}
+
 /// Validate a single resolved IP address against the SSRF [`ProbePolicy`].
 ///
 /// Always denies unspecified (`0.0.0.0/8`, `::`), link-local and cloud metadata
@@ -901,6 +909,13 @@ async fn check_secret_reference(
 /// unless `policy.allow_loopback` is set, and denies RFC 1918 / CGNAT (`100.64.0.0/10`) / IPv6
 /// ULA (`fc00::/7`) unless `policy.allow_private_networks` is set.
 pub fn validate_probe_ip(ip: IpAddr, policy: ProbePolicy) -> std::result::Result<(), &'static str> {
+    validate_probe_ip_classified(ip, policy).map_err(|rej| rej.reason)
+}
+
+fn validate_probe_ip_classified(
+    ip: IpAddr,
+    policy: ProbePolicy,
+) -> std::result::Result<(), SsrfRejection> {
     match ip {
         IpAddr::V4(v4) => validate_ipv4(v4, policy),
         IpAddr::V6(v6) => {
@@ -918,79 +933,130 @@ pub fn validate_probe_ip(ip: IpAddr, policy: ProbePolicy) -> std::result::Result
     }
 }
 
-fn validate_ipv4(v4: Ipv4Addr, policy: ProbePolicy) -> std::result::Result<(), &'static str> {
+fn validate_ipv4(v4: Ipv4Addr, policy: ProbePolicy) -> std::result::Result<(), SsrfRejection> {
     let octets = v4.octets();
     if v4.is_unspecified() || octets[0] == 0 {
-        return Err("unspecified address (0.0.0.0/8)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "unspecified address (0.0.0.0/8)",
+        ));
     }
     if v4.is_loopback() {
         if policy.allow_loopback {
             return Ok(());
         }
-        return Err("loopback address (127.0.0.0/8)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::Loopback,
+            "loopback address (127.0.0.0/8)",
+        ));
     }
     if v4.is_link_local() {
-        return Err("link-local or cloud metadata address (169.254.0.0/16)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "link-local or cloud metadata address (169.254.0.0/16)",
+        ));
     }
     if v4.is_multicast() {
-        return Err("multicast address (224.0.0.0/4)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "multicast address (224.0.0.0/4)",
+        ));
     }
     if v4.is_broadcast() {
-        return Err("broadcast address (255.255.255.255)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "broadcast address (255.255.255.255)",
+        ));
     }
     if octets[0] >= 240 {
-        return Err("reserved address (240.0.0.0/4)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "reserved address (240.0.0.0/4)",
+        ));
     }
     if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 {
-        return Err("IETF protocol assignment address (192.0.0.0/24)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "IETF protocol assignment address (192.0.0.0/24)",
+        ));
     }
     if octets[0] == 198 && (octets[1] == 18 || octets[1] == 19) {
-        return Err("benchmarking address (198.18.0.0/15)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "benchmarking address (198.18.0.0/15)",
+        ));
     }
     if v4.is_documentation() {
-        return Err("documentation address (TEST-NET)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "documentation address (TEST-NET)",
+        ));
     }
     if v4.is_private() {
         if policy.allow_private_networks {
             return Ok(());
         }
-        return Err("private RFC 1918 network address");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::PrivateNetwork,
+            "private RFC 1918 network address",
+        ));
     }
     // RFC 6598 Shared Address Space / CGNAT: 100.64.0.0/10
     if octets[0] == 100 && (octets[1] & 0b1100_0000) == 64 {
         if policy.allow_private_networks {
             return Ok(());
         }
-        return Err("shared CGNAT network address (100.64.0.0/10)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::PrivateNetwork,
+            "shared CGNAT network address (100.64.0.0/10)",
+        ));
     }
     Ok(())
 }
 
-fn validate_ipv6(v6: Ipv6Addr, policy: ProbePolicy) -> std::result::Result<(), &'static str> {
+fn validate_ipv6(v6: Ipv6Addr, policy: ProbePolicy) -> std::result::Result<(), SsrfRejection> {
     let segments = v6.segments();
     if v6.is_unspecified() {
-        return Err("unspecified IPv6 address (::)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "unspecified IPv6 address (::)",
+        ));
     }
     if v6.is_loopback() {
         if policy.allow_loopback {
             return Ok(());
         }
-        return Err("loopback IPv6 address (::1)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::Loopback,
+            "loopback IPv6 address (::1)",
+        ));
     }
     // AWS EC2 IPv6 IMDS endpoint: fd00:ec2::254 (unconditionally blocked even if ULA is allowed)
     if segments == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
-        return Err("cloud metadata IPv6 address (fd00:ec2::254)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "cloud metadata IPv6 address (fd00:ec2::254)",
+        ));
     }
     // Link-local fe80::/10
     if (segments[0] & 0xffc0) == 0xfe80 {
-        return Err("link-local IPv6 address (fe80::/10)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "link-local IPv6 address (fe80::/10)",
+        ));
     }
     // Deprecated site-local fec0::/10
     if (segments[0] & 0xffc0) == 0xfec0 {
-        return Err("site-local IPv6 address (fec0::/10)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "site-local IPv6 address (fec0::/10)",
+        ));
     }
     if v6.is_multicast() {
-        return Err("multicast IPv6 address (ff00::/8)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "multicast IPv6 address (ff00::/8)",
+        ));
     }
     // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) and local-use 64:ff9b:1::/48 (RFC 8215)
     if segments[0] == 0x0064
@@ -998,7 +1064,10 @@ fn validate_ipv6(v6: Ipv6Addr, policy: ProbePolicy) -> std::result::Result<(), &
         && ((segments[2] == 0 && segments[3] == 0 && segments[4] == 0 && segments[5] == 0)
             || segments[2] == 0x0001)
     {
-        return Err("NAT64 translated IPv6 address (64:ff9b::/96 or 64:ff9b:1::/48)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "NAT64 translated IPv6 address (64:ff9b::/96 or 64:ff9b:1::/48)",
+        ));
     }
     // IPv4-translated addresses ::ffff:0:0:0/96 (RFC 2765)
     if segments[0] == 0
@@ -1008,26 +1077,41 @@ fn validate_ipv6(v6: Ipv6Addr, policy: ProbePolicy) -> std::result::Result<(), &
         && segments[4] == 0xffff
         && segments[5] == 0
     {
-        return Err("IPv4-translated IPv6 address (::ffff:0:0:0/96)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "IPv4-translated IPv6 address (::ffff:0:0:0/96)",
+        ));
     }
     // Discard-only prefix 100::/64 (RFC 6666)
     if segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0 {
-        return Err("discard-only IPv6 address (100::/64)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "discard-only IPv6 address (100::/64)",
+        ));
     }
     // Teredo 2001::/32 (RFC 4380) and 6to4 2002::/16 (RFC 3056) tunneling prefixes
     if (segments[0] == 0x2001 && segments[1] == 0x0000) || segments[0] == 0x2002 {
-        return Err("IPv6 tunneling prefix (Teredo/6to4)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "IPv6 tunneling prefix (Teredo/6to4)",
+        ));
     }
     // Documentation prefix 2001:db8::/32 (RFC 3849)
     if segments[0] == 0x2001 && segments[1] == 0x0db8 {
-        return Err("documentation IPv6 address (2001:db8::/32)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "documentation IPv6 address (2001:db8::/32)",
+        ));
     }
     // Unique Local Address fc00::/7
     if (segments[0] & 0xfe00) == 0xfc00 {
         if policy.allow_private_networks {
             return Ok(());
         }
-        return Err("unique-local IPv6 address (fc00::/7)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::PrivateNetwork,
+            "unique-local IPv6 address (fc00::/7)",
+        ));
     }
     Ok(())
 }
@@ -1040,10 +1124,13 @@ fn validate_ipv6(v6: Ipv6Addr, policy: ProbePolicy) -> std::result::Result<(), &
 pub fn validate_probe_hostname(
     host: &str,
     policy: ProbePolicy,
-) -> std::result::Result<(), &'static str> {
+) -> std::result::Result<(), SsrfRejection> {
     let trimmed = host.trim();
     if trimmed.contains('%') {
-        return Err("scoped IPv6 zone identifier is not permitted");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "scoped IPv6 zone identifier is not permitted",
+        ));
     }
     let unbracketed = trimmed
         .strip_prefix('[')
@@ -1051,20 +1138,29 @@ pub fn validate_probe_hostname(
         .unwrap_or(trimmed);
     let normalized = unbracketed.trim_end_matches('.').to_ascii_lowercase();
     if normalized.is_empty() {
-        return Err("empty target hostname");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "empty target hostname",
+        ));
     }
     if normalized == "metadata.google.internal"
         || normalized.ends_with(".metadata.google.internal")
         || normalized == "metadata.goog"
         || normalized.ends_with(".metadata.goog")
     {
-        return Err("cloud metadata hostname");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::AlwaysBlocked,
+            "cloud metadata hostname",
+        ));
     }
     if !policy.allow_loopback && (normalized == "localhost" || normalized.ends_with(".localhost")) {
-        return Err("loopback hostname (localhost)");
+        return Err(SsrfRejection::new(
+            SsrfBlockKind::Loopback,
+            "loopback hostname (localhost)",
+        ));
     }
     if let Ok(ip) = normalized.parse::<IpAddr>() {
-        validate_probe_ip(ip, policy)?;
+        validate_probe_ip_classified(ip, policy)?;
     }
     Ok(())
 }
@@ -1079,15 +1175,15 @@ async fn probe_target(
 
     match target {
         ProbeTarget::Tcp { host, port, label } => {
-            if let Err(reason) = validate_probe_hostname(&host, policy) {
+            if let Err(rejection) = validate_probe_hostname(&host, policy) {
                 return ProbeStepResult {
                     name: "Network reachable".to_owned(),
                     status: ProbeStepStatus::Fatal,
-                    message: format!("Target `{label}` is blocked by SSRF policy ({reason})"),
-                    hint: Some(
-                        "Probing loopback, link-local, cloud metadata, and disallowed internal addresses is blocked by control-plane security policy."
-                            .to_owned(),
+                    message: format!(
+                        "Target `{label}` is blocked by SSRF policy ({})",
+                        rejection.reason
                     ),
+                    hint: Some(ssrf_rejection_hint(rejection.kind)),
                     latency_ms: Some(elapsed_ms(step_start)),
                 };
             }
@@ -1154,17 +1250,15 @@ async fn probe_target(
             }
 
             for addr in &resolved_addrs {
-                if let Err(reason) = validate_probe_ip(addr.ip(), policy) {
+                if let Err(rejection) = validate_probe_ip_classified(addr.ip(), policy) {
                     return ProbeStepResult {
                         name: "Network reachable".to_owned(),
                         status: ProbeStepStatus::Fatal,
                         message: format!(
-                            "Target `{label}` resolved to a blocked address ({reason})"
+                            "Target `{label}` resolved to a blocked address ({})",
+                            rejection.reason
                         ),
-                        hint: Some(
-                            "Probing loopback, link-local, cloud metadata, and disallowed internal addresses is blocked by control-plane security policy."
-                                .to_owned(),
-                        ),
+                        hint: Some(ssrf_rejection_hint(rejection.kind)),
                         latency_ms: Some(elapsed_ms(step_start)),
                     };
                 }
@@ -1399,4 +1493,161 @@ pub fn finalize_response_with_meta(
 
 fn finalize_response(steps: Vec<ProbeStepResult>, started: Instant) -> ConnectionTestResponse {
     finalize_response_with_meta(steps, elapsed_ms(started), None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::store_memory::InMemoryStore;
+
+    #[tokio::test]
+    async fn connection_probe_skips_reachability_on_config_failure_and_checks_secret() {
+        let store = InMemoryStore::new();
+        let req = TestConnectionRequest {
+            name: None,
+            kind: "postgres".to_owned(),
+            config: json!({ "database": "claims" }),
+            secret_id: None,
+        };
+
+        let resp = probe_connection_with_policy(&store, &req, ProbePolicy::strict()).await;
+
+        assert!(!resp.ok);
+        assert_eq!(resp.status, ProbeStepStatus::Fatal);
+        assert_eq!(resp.steps.len(), 3);
+        assert_eq!(resp.steps[0].name, "Configuration valid");
+        assert_eq!(resp.steps[0].status, ProbeStepStatus::Fatal);
+        assert_eq!(resp.steps[1].name, "Secret reference");
+        assert_eq!(resp.steps[1].status, ProbeStepStatus::Warning);
+        assert_eq!(resp.steps[2].name, "Network reachable");
+        assert_eq!(resp.steps[2].status, ProbeStepStatus::Fatal);
+        assert_eq!(
+            resp.steps[2].message,
+            "Skipped reachability check because configuration validation failed"
+        );
+        assert_eq!(
+            resp.steps[2].hint.as_deref(),
+            Some("Fix the required configuration fields above and re-run the test.")
+        );
+        assert_eq!(resp.steps[2].latency_ms, Some(0));
+    }
+
+    #[tokio::test]
+    async fn sink_probe_skips_reachability_on_config_failure_and_checks_secret() {
+        let store = InMemoryStore::new();
+        let req = TestSinkRequest {
+            name: None,
+            kind: "clickhouse".to_owned(),
+            object_store_url: None,
+            config: json!({ "database": "clinical" }),
+            secret_id: None,
+        };
+
+        let resp = probe_sink_with_policy(&store, &req, ProbePolicy::strict()).await;
+
+        assert!(!resp.ok);
+        assert_eq!(resp.status, ProbeStepStatus::Fatal);
+        assert_eq!(resp.steps.len(), 3);
+        assert_eq!(resp.steps[0].name, "Configuration valid");
+        assert_eq!(resp.steps[0].status, ProbeStepStatus::Fatal);
+        assert_eq!(resp.steps[1].name, "Secret reference");
+        assert_eq!(resp.steps[1].status, ProbeStepStatus::Warning);
+        assert_eq!(resp.steps[2].name, "Network reachable");
+        assert_eq!(resp.steps[2].status, ProbeStepStatus::Fatal);
+        assert_eq!(
+            resp.steps[2].message,
+            "Skipped reachability check because configuration validation failed"
+        );
+        assert_eq!(
+            resp.steps[2].hint.as_deref(),
+            Some("Fix the required sink configuration fields above and re-run the test.")
+        );
+        assert_eq!(resp.steps[2].latency_ms, Some(0));
+    }
+
+    #[tokio::test]
+    async fn orchestrator_passes_reachability_when_no_target_is_required() {
+        let store = InMemoryStore::new();
+        let cases = [
+            (
+                CONNECTION_PROBE_MESSAGES,
+                "No network endpoint probe required for this configuration",
+            ),
+            (
+                SINK_PROBE_MESSAGES,
+                "No network endpoint probe required for this sink configuration",
+            ),
+        ];
+
+        for (messages, expected_message) in cases {
+            let resp = run_probe_with_policy(
+                &store,
+                "synthetic",
+                None,
+                ProbePolicy::strict(),
+                messages,
+                || {
+                    (
+                        ProbeStepResult {
+                            name: "Configuration valid".to_owned(),
+                            status: ProbeStepStatus::Pass,
+                            message: "Valid".to_owned(),
+                            hint: None,
+                            latency_ms: Some(0),
+                        },
+                        None,
+                    )
+                },
+            )
+            .await;
+
+            assert!(!resp.ok);
+            assert_eq!(resp.status, ProbeStepStatus::Warning);
+            assert_eq!(resp.steps.len(), 3);
+            assert_eq!(resp.steps[2].name, "Network reachable");
+            assert_eq!(resp.steps[2].status, ProbeStepStatus::Pass);
+            assert_eq!(resp.steps[2].message, expected_message);
+            assert_eq!(resp.steps[2].hint, None);
+            assert_eq!(resp.steps[2].latency_ms, Some(0));
+        }
+    }
+
+    #[test]
+    fn timeout_step_preserves_connection_and_sink_messages() {
+        let conn_step = timeout_step(CONNECTION_PROBE_MESSAGES, 5000);
+        assert_eq!(conn_step.name, "Probe timeout");
+        assert_eq!(conn_step.status, ProbeStepStatus::Fatal);
+        assert_eq!(
+            conn_step.message,
+            format!(
+                "Synchronous connection test exceeded the {} s timeout cap",
+                PROBE_TOTAL_TIMEOUT.as_secs()
+            )
+        );
+        assert_eq!(
+            conn_step.hint.as_deref(),
+            Some(
+                "Verify network firewall rules and endpoint responsiveness; unreachable hosts that drop packets will time out."
+            )
+        );
+        assert_eq!(conn_step.latency_ms, Some(5000));
+
+        let sink_step = timeout_step(SINK_PROBE_MESSAGES, 5000);
+        assert_eq!(sink_step.name, "Probe timeout");
+        assert_eq!(sink_step.status, ProbeStepStatus::Fatal);
+        assert_eq!(
+            sink_step.message,
+            format!(
+                "Synchronous sink test exceeded the {} s timeout cap",
+                PROBE_TOTAL_TIMEOUT.as_secs()
+            )
+        );
+        assert_eq!(
+            sink_step.hint.as_deref(),
+            Some("Verify sink endpoint reachability and network egress rules.")
+        );
+        assert_eq!(sink_step.latency_ms, Some(5000));
+    }
 }

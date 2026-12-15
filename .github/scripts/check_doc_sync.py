@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify factual sync contracts across CODEOWNERS, UI screen docs, and Rust CLI flags."""
+"""Verify factual sync contracts across CODEOWNERS, UI screen docs, classification labels, legacy engine terms, and Rust CLI flags."""
 
 from __future__ import annotations
 
@@ -38,8 +38,19 @@ NUMBER_WORDS: dict[str, int] = {
 }
 
 SCREEN_COUNT_RE = re.compile(
-    r"\b(?:all\s+)?(?P<count>\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+screens\b",
+    r"\b(?:all\s+)?(?P<count>\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:authenticated\s+)?screens\b",
     re.IGNORECASE,
+)
+DECK_TABLE_DATA_ROW_RE = re.compile(
+    r"<tr(?![^>]*\bclass\s*=\s*[\"'][^\"']*\bhd\b)[^>]*>\s*<td\b",
+    re.IGNORECASE,
+)
+BANNED_ENGINE_TERMS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bFF3-1\b", re.IGNORECASE), "8-round mixed-radix Feistel FPE"),
+    (
+        re.compile(r"\bDataFusion\b", re.IGNORECASE),
+        "custom recursive-descent Apache Arrow predicate evaluator",
+    ),
 )
 BACKTICK_FLAG_RE = re.compile(r"`(--[a-z][a-z0-9-]*)`")
 RAW_FLAG_RE = re.compile(r"(?:^|\s)(--[a-z][a-z0-9-]*)(?:=|\s|$)")
@@ -227,10 +238,27 @@ def _screen_matches_entry(screen_file: str, entry_line: str) -> bool:
     return bool(non_generic) and all(tok in title_tokens for tok in non_generic)
 
 
+def _check_screen_count_mentions(rel_path: str, text: str, expected: int) -> list[str]:
+    """Check all `<N> [authenticated] screens` prose mentions in a file against expected count."""
+    errors: list[str] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        for match in SCREEN_COUNT_RE.finditer(line):
+            raw_count = match.group("count").lower()
+            claimed = int(raw_count) if raw_count.isdigit() else NUMBER_WORDS[raw_count]
+            if claimed != expected:
+                errors.append(
+                    f"{rel_path}:{lineno}: mentions '{match.group(0)}' "
+                    f"but ui/src/screens/ has {expected} authenticated screen components"
+                )
+    return errors
+
+
 def check_ui_screens(repo_root: Path) -> tuple[int, list[str]]:
-    """Verify ui/README.md screen inventory and screen counts match ui/src/screens/."""
+    """Verify UI screen inventory and counts across ui/README.md, plan docs, and deck slides."""
     screens_dir = repo_root / "ui" / "src" / "screens"
     readme_path = repo_root / "ui" / "README.md"
+    plan_path = repo_root / "docs" / "plan" / "03-governance-deid.md"
+    deck_screens_path = repo_root / "docs" / "deck" / "source" / "slides" / "screens.html"
     errors: list[str] = []
 
     if not screens_dir.is_dir():
@@ -253,39 +281,202 @@ def check_ui_screens(repo_root: Path) -> tuple[int, list[str]]:
     readme_text = readme_path.read_text(encoding="utf-8")
     section = _extract_markdown_section(readme_text, "Screens")
     if section is None:
-        return len(screen_files), ["ui/README.md: missing '## Screens' section"]
+        errors.append("ui/README.md: missing '## Screens' section")
+    else:
+        _, section_body = section
+        entries = [
+            line.strip()
+            for line in section_body.splitlines()
+            if re.match(r"^\d+\.\s+", line)
+        ]
 
-    _, section_body = section
-    entries = [
-        line.strip()
-        for line in section_body.splitlines()
-        if re.match(r"^\d+\.\s+", line)
-    ]
-
-    if len(entries) != len(screen_files):
-        errors.append(
-            f"ui/README.md: '## Screens' lists {len(entries)} screen(s), "
-            f"but ui/src/screens/ defines {len(screen_files)} authenticated screen component(s) "
-            f"({', '.join(screen_files)})"
-        )
-
-    for screen_file in screen_files:
-        if not any(_screen_matches_entry(screen_file, entry) for entry in entries):
+        if len(entries) != len(screen_files):
             errors.append(
-                f"ui/README.md: missing top-level '## Screens' entry for ui/src/screens/{screen_file}"
+                f"ui/README.md: '## Screens' lists {len(entries)} screen(s), "
+                f"but ui/src/screens/ defines {len(screen_files)} authenticated screen component(s) "
+                f"({', '.join(screen_files)})"
             )
 
-    for lineno, line in enumerate(readme_text.splitlines(), start=1):
-        for match in SCREEN_COUNT_RE.finditer(line):
-            raw_count = match.group("count").lower()
-            claimed = int(raw_count) if raw_count.isdigit() else NUMBER_WORDS[raw_count]
-            if claimed != len(screen_files):
+        for screen_file in screen_files:
+            if not any(_screen_matches_entry(screen_file, entry) for entry in entries):
                 errors.append(
-                    f"ui/README.md:{lineno}: mentions '{match.group(0)}' "
-                    f"but ui/src/screens/ has {len(screen_files)} authenticated screen components"
+                    f"ui/README.md: missing top-level '## Screens' entry for ui/src/screens/{screen_file}"
                 )
 
+    errors.extend(_check_screen_count_mentions("ui/README.md", readme_text, len(screen_files)))
+
+    if not plan_path.is_file():
+        errors.append("docs/plan/03-governance-deid.md: file does not exist")
+    else:
+        plan_text = plan_path.read_text(encoding="utf-8")
+        errors.extend(
+            _check_screen_count_mentions(
+                "docs/plan/03-governance-deid.md", plan_text, len(screen_files)
+            )
+        )
+        plan_section = _extract_markdown_section(plan_text, "3.6 UI surfaces (React)")
+        if plan_section is None:
+            errors.append(
+                "docs/plan/03-governance-deid.md: missing '## 3.6 UI surfaces (React)' section"
+            )
+        else:
+            _, plan_body = plan_section
+            plan_entries = [
+                line.strip()
+                for line in plan_body.splitlines()
+                if re.match(r"^\d+\.\s+", line)
+            ]
+            if len(plan_entries) != len(screen_files):
+                errors.append(
+                    f"docs/plan/03-governance-deid.md: '## 3.6 UI surfaces (React)' lists "
+                    f"{len(plan_entries)} screen(s), but ui/src/screens/ defines "
+                    f"{len(screen_files)} authenticated screen component(s) "
+                    f"({', '.join(screen_files)})"
+                )
+            for screen_file in screen_files:
+                if not any(_screen_matches_entry(screen_file, entry) for entry in plan_entries):
+                    errors.append(
+                        f"docs/plan/03-governance-deid.md: missing '## 3.6 UI surfaces (React)' "
+                        f"entry for ui/src/screens/{screen_file}"
+                    )
+
+    if not deck_screens_path.is_file():
+        errors.append("docs/deck/source/slides/screens.html: file does not exist")
+    else:
+        deck_text = deck_screens_path.read_text(encoding="utf-8")
+        errors.extend(
+            _check_screen_count_mentions(
+                "docs/deck/source/slides/screens.html", deck_text, len(screen_files)
+            )
+        )
+        deck_rows = DECK_TABLE_DATA_ROW_RE.findall(deck_text)
+        if len(deck_rows) != len(screen_files):
+            errors.append(
+                f"docs/deck/source/slides/screens.html: lists {len(deck_rows)} screen row(s), "
+                f"but ui/src/screens/ defines {len(screen_files)} authenticated screen component(s) "
+                f"({', '.join(screen_files)})"
+            )
+
     return len(screen_files), errors
+
+
+def extract_classification_labels_from_source(
+    source: str, source_label: str = "<source>"
+) -> list[str]:
+    """Parse canonical wire strings for every variant in ClassificationLabel::ALL."""
+    all_match = re.search(
+        r"pub\s+const\s+ALL\s*:\s*\[Self;\s*\d+\]\s*=\s*\[(?P<body>.*?)\];",
+        source,
+        re.DOTALL,
+    )
+    if not all_match:
+        raise ValueError(f"could not locate ClassificationLabel::ALL in {source_label}")
+    variants = re.findall(r"Self::([A-Za-z0-9_]+)", all_match.group("body"))
+    if not variants:
+        raise ValueError(f"no variants found in ClassificationLabel::ALL in {source_label}")
+
+    wire_by_variant: dict[str, str] = {}
+    as_str_match = re.search(
+        r"pub\s+const\s+fn\s+as_str\b.*?match\s+self\s*\{(?P<body>.*?)\}",
+        source,
+        re.DOTALL,
+    )
+    if as_str_match:
+        for var, wire in re.findall(
+            r'Self::([A-Za-z0-9_]+)\s*=>\s*"([^"]+)"', as_str_match.group("body")
+        ):
+            wire_by_variant[var] = wire
+
+    if len(wire_by_variant) < len(variants):
+        for wire, var in re.findall(
+            r'serde\([^)]*rename\s*=\s*"([^"]+)"[^)]*\)\s*\]\s*([A-Za-z0-9_]+)',
+            source,
+            re.DOTALL,
+        ):
+            wire_by_variant.setdefault(var, wire)
+
+    labels: list[str] = []
+    for var in variants:
+        if var not in wire_by_variant:
+            raise ValueError(
+                f"could not determine wire string for ClassificationLabel::{var} in {source_label}"
+            )
+        labels.append(wire_by_variant[var])
+    return labels
+
+
+def check_classification_labels(repo_root: Path) -> tuple[int, list[str]]:
+    """Verify docs/plan/03-governance-deid.md lists every variant in ClassificationLabel::ALL."""
+    classification_rs = repo_root / "crates" / "unbak-core" / "src" / "classification.rs"
+    plan_path = repo_root / "docs" / "plan" / "03-governance-deid.md"
+
+    if not classification_rs.is_file():
+        return 0, [f"{classification_rs}: file does not exist"]
+    if not plan_path.is_file():
+        return 0, [f"{plan_path}: file does not exist"]
+
+    try:
+        labels = extract_classification_labels_from_source(
+            classification_rs.read_text(encoding="utf-8"), str(classification_rs)
+        )
+    except (OSError, ValueError) as exc:
+        return 0, [str(exc)]
+
+    lines = plan_path.read_text(encoding="utf-8").splitlines()
+    labels_lineno: int | None = None
+    paragraph_lines: list[str] = []
+    for idx, line in enumerate(lines):
+        if labels_lineno is None:
+            if line.startswith("Labels:"):
+                labels_lineno = idx + 1
+                paragraph_lines.append(line)
+        else:
+            if not line.strip() or line.startswith("#"):
+                break
+            paragraph_lines.append(line)
+
+    if labels_lineno is None:
+        return len(labels), [
+            "docs/plan/03-governance-deid.md: missing 'Labels:' classification inventory"
+        ]
+
+    paragraph = "\n".join(paragraph_lines)
+    errors: list[str] = []
+    for label in labels:
+        if f"`{label}`" not in paragraph:
+            errors.append(
+                f"docs/plan/03-governance-deid.md:{labels_lineno}: missing classification label "
+                f"'{label}' (from ClassificationLabel::ALL in crates/unbak-core/src/classification.rs)"
+            )
+    return len(labels), errors
+
+
+def check_banned_terms(repo_root: Path) -> tuple[int, list[str]]:
+    """Reject superseded engine terms in plan docs, deck slides, and deploy/README.md (excluding docs/adr/)."""
+    target_paths: list[Path] = []
+    plan_dir = repo_root / "docs" / "plan"
+    if plan_dir.is_dir():
+        target_paths.extend(sorted(plan_dir.glob("*.md")))
+    slides_dir = repo_root / "docs" / "deck" / "source" / "slides"
+    if slides_dir.is_dir():
+        target_paths.extend(sorted(slides_dir.glob("*.html")))
+    deploy_readme = repo_root / "deploy" / "README.md"
+    if deploy_readme.is_file():
+        target_paths.append(deploy_readme)
+
+    errors: list[str] = []
+    for path in target_paths:
+        rel_path = path.relative_to(repo_root).as_posix()
+        for lineno, line in enumerate(
+            path.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            for pattern, replacement in BANNED_ENGINE_TERMS:
+                for match in pattern.finditer(line):
+                    errors.append(
+                        f"{rel_path}:{lineno}: superseded engine term '{match.group(0)}' "
+                        f"(use {replacement} instead)"
+                    )
+    return len(target_paths), errors
 
 
 def parse_clap_long_flags_from_source(
@@ -473,12 +664,20 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
     ui_screens, ui_errors = check_ui_screens(repo_root)
     errors.extend(ui_errors)
 
+    classification_labels, label_errors = check_classification_labels(repo_root)
+    errors.extend(label_errors)
+
+    banned_term_docs, banned_term_errors = check_banned_terms(repo_root)
+    errors.extend(banned_term_errors)
+
     server_flags, worker_flags, cli_errors = check_cli_flags(repo_root)
     errors.extend(cli_errors)
 
     stats = {
         "codeowners_rules": codeowners_rules,
         "ui_screens": ui_screens,
+        "classification_labels": classification_labels,
+        "banned_term_docs": banned_term_docs,
         "server_flags": server_flags,
         "worker_flags": worker_flags,
     }
@@ -508,6 +707,8 @@ def main(argv: list[str] | None = None) -> int:
         "Doc-sync contract check passed: "
         f"{stats['codeowners_rules']} CODEOWNERS rule(s), "
         f"{stats['ui_screens']} UI screen(s), "
+        f"{stats['classification_labels']} classification label(s), "
+        f"{stats['banned_term_docs']} doc file(s) scanned for legacy engine terms, "
         f"{stats['server_flags']} server flag(s), "
         f"{stats['worker_flags']} worker flag(s) verified."
     )

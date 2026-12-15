@@ -346,6 +346,9 @@ pub trait MetadataStore: Send + Sync {
     /// Returns [`ServerError::Conflict`] if referenced by pipelines.
     async fn delete_sink(&self, actor: &AuthUser, sink_id: Uuid) -> Result<DeleteSinkResponse>;
 
+    /// Return the server's currently active external KEK identifier (ADR 0008; never key bytes).
+    async fn active_kek_id(&self) -> Result<String>;
+
     /// List envelope-encrypted secret references (never returns plaintext).
     async fn list_secrets(&self) -> Result<Vec<SecretRef>>;
 

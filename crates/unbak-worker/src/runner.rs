@@ -425,6 +425,118 @@ impl WorkerRunner {
         let commit_info = sink.commit(ctx, stage, writes).await?;
         Ok((commit_info, all_reports))
     }
+}
+
+const MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+fn next_backoff(current: Duration) -> Duration {
+    current.saturating_mul(2).min(MAX_BACKOFF)
+}
+
+async fn wait_for_next_poll(
+    idle_polls: &mut usize,
+    max_idle_polls: Option<usize>,
+    delay: Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> bool {
+    *idle_polls = idle_polls.saturating_add(1);
+    if let Some(limit) = max_idle_polls
+        && *idle_polls >= limit
+    {
+        return false;
+    }
+    tokio::select! {
+        () = cancel.cancelled() => false,
+        () = tokio::time::sleep(delay) => true,
+    }
+}
+
+async fn wait_for_backoff_poll(
+    idle_polls: &mut usize,
+    max_idle_polls: Option<usize>,
+    backoff: &mut Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> bool {
+    let delay = *backoff;
+    let should_continue = wait_for_next_poll(idle_polls, max_idle_polls, delay, cancel).await;
+    if should_continue {
+        *backoff = next_backoff(delay);
+    }
+    should_continue
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaseErrorPolicy {
+    Strict,
+    Resilient,
+}
+
+impl WorkerRunner {
+    async fn execute_leased_partition<C, F, Fut>(
+        &self,
+        client: &C,
+        part: unbak_server::models::RunPartition,
+        executor: &mut F,
+        policy: LeaseErrorPolicy,
+    ) -> Result<bool>
+    where
+        C: PartitionLeaseClient,
+        F: FnMut(unbak_server::models::RunPartition) -> Fut,
+        Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
+    {
+        let row_id = part.id;
+        let _ = client
+            .heartbeat(
+                row_id,
+                &self.config.worker_id,
+                self.config.lease_ttl_secs,
+                None,
+            )
+            .await;
+
+        match executor(part).await {
+            Ok((manifest, lineage)) => {
+                match client
+                    .complete(row_id, &self.config.worker_id, manifest, lineage)
+                    .await
+                {
+                    Ok(_) => Ok(true),
+                    Err(err) => match policy {
+                        LeaseErrorPolicy::Strict => Err(err),
+                        LeaseErrorPolicy::Resilient => {
+                            tracing::warn!(
+                                worker_id = %self.config.worker_id,
+                                partition_row_id = %row_id,
+                                error_kind = err.kind_label(),
+                                "failed to report partition completion; continuing loop"
+                            );
+                            Ok(false)
+                        }
+                    },
+                }
+            }
+            Err(WorkerError::Core(Error::Cancelled)) if policy == LeaseErrorPolicy::Resilient => {
+                tracing::info!(
+                    worker_id = %self.config.worker_id,
+                    partition_row_id = %row_id,
+                    "partition execution cancelled; leaving lease to expire"
+                );
+                Ok(false)
+            }
+            Err(err) => {
+                let _ = client
+                    .fail(
+                        row_id,
+                        &self.config.worker_id,
+                        err.kind_label(),
+                        &err.to_string(),
+                        err.is_retryable(),
+                    )
+                    .await;
+                Ok(false)
+            }
+        }
+    }
 
     /// Poll a control-plane [`PartitionLeaseClient`] in a loop, executing leased partitions via
     /// `executor` until `cancel` is triggered (or `max_idle_polls` is reached when set).
@@ -449,48 +561,25 @@ impl WorkerRunner {
                 .lease_next(&self.config.worker_id, run_id, self.config.lease_ttl_secs)
                 .await?;
             let Some(part) = leased else {
-                idle_polls = idle_polls.saturating_add(1);
-                if let Some(limit) = max_idle_polls
-                    && idle_polls >= limit
+                if !wait_for_next_poll(
+                    &mut idle_polls,
+                    max_idle_polls,
+                    self.config.poll_interval,
+                    cancel,
+                )
+                .await
                 {
                     break;
-                }
-                tokio::select! {
-                    () = cancel.cancelled() => break,
-                    () = tokio::time::sleep(self.config.poll_interval) => {}
                 }
                 continue;
             };
 
             idle_polls = 0;
-            let row_id = part.id;
-            let _ = client
-                .heartbeat(
-                    row_id,
-                    &self.config.worker_id,
-                    self.config.lease_ttl_secs,
-                    None,
-                )
-                .await;
-
-            match executor(part).await {
-                Ok((manifest, lineage)) => {
-                    client
-                        .complete(row_id, &self.config.worker_id, manifest, lineage)
-                        .await?;
-                    completed = completed.saturating_add(1);
-                }
-                Err(err) => {
-                    let _ = client
-                        .fail(
-                            row_id,
-                            &self.config.worker_id,
-                            err.kind_label(),
-                            &err.to_string(),
-                            err.is_retryable(),
-                        )
-                        .await;
-                }
+            if self
+                .execute_leased_partition(client, part, &mut executor, LeaseErrorPolicy::Strict)
+                .await?
+            {
+                completed = completed.saturating_add(1);
             }
         }
 
@@ -518,8 +607,6 @@ impl WorkerRunner {
         F: FnMut(unbak_server::models::RunPartition) -> Fut,
         Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
     {
-        const MAX_BACKOFF: Duration = Duration::from_secs(5);
-
         let budget =
             Arc::new(ByteBudget::new(self.config.byte_budget_bytes).map_err(WorkerError::Core)?);
         let probe_runtime = WorkerProbeRuntime::new(
@@ -594,17 +681,10 @@ impl WorkerRunner {
                         error_kind = err.kind_label(),
                         "transient discovery poll error; backing off"
                     );
-                    idle_polls = idle_polls.saturating_add(1);
-                    if let Some(limit) = max_idle_polls
-                        && idle_polls >= limit
+                    if !wait_for_backoff_poll(&mut idle_polls, max_idle_polls, &mut backoff, cancel)
+                        .await
                     {
                         break;
-                    }
-                    let delay = backoff;
-                    backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
-                    tokio::select! {
-                        () = cancel.cancelled() => break,
-                        () = tokio::time::sleep(delay) => {}
                     }
                     continue;
                 }
@@ -620,15 +700,15 @@ impl WorkerRunner {
                     part
                 }
                 Ok(None) => {
-                    idle_polls = idle_polls.saturating_add(1);
-                    if let Some(limit) = max_idle_polls
-                        && idle_polls >= limit
+                    if !wait_for_next_poll(
+                        &mut idle_polls,
+                        max_idle_polls,
+                        self.config.poll_interval,
+                        cancel,
+                    )
+                    .await
                     {
                         break;
-                    }
-                    tokio::select! {
-                        () = cancel.cancelled() => break,
-                        () = tokio::time::sleep(self.config.poll_interval) => {}
                     }
                     continue;
                 }
@@ -638,70 +718,54 @@ impl WorkerRunner {
                         error_kind = err.kind_label(),
                         "transient partition lease error; backing off"
                     );
-                    idle_polls = idle_polls.saturating_add(1);
-                    if let Some(limit) = max_idle_polls
-                        && idle_polls >= limit
+                    if !wait_for_backoff_poll(&mut idle_polls, max_idle_polls, &mut backoff, cancel)
+                        .await
                     {
                         break;
-                    }
-                    let delay = backoff;
-                    backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
-                    tokio::select! {
-                        () = cancel.cancelled() => break,
-                        () = tokio::time::sleep(delay) => {}
                     }
                     continue;
                 }
             };
 
-            let row_id = part.id;
-            let _ = client
-                .heartbeat(
-                    row_id,
-                    &self.config.worker_id,
-                    self.config.lease_ttl_secs,
-                    None,
-                )
-                .await;
-
-            match executor(part).await {
-                Ok((manifest, lineage)) => {
-                    match client
-                        .complete(row_id, &self.config.worker_id, manifest, lineage)
-                        .await
-                    {
-                        Ok(_) => completed = completed.saturating_add(1),
-                        Err(err) => {
-                            tracing::warn!(
-                                worker_id = %self.config.worker_id,
-                                partition_row_id = %row_id,
-                                error_kind = err.kind_label(),
-                                "failed to report partition completion; continuing loop"
-                            );
-                        }
-                    }
-                }
-                Err(WorkerError::Core(Error::Cancelled)) => {
-                    tracing::info!(
-                        worker_id = %self.config.worker_id,
-                        partition_row_id = %row_id,
-                        "partition execution cancelled; leaving lease to expire"
-                    );
-                }
-                Err(err) => {
-                    let _ = client
-                        .fail(
-                            row_id,
-                            &self.config.worker_id,
-                            err.kind_label(),
-                            &err.to_string(),
-                            err.is_retryable(),
-                        )
-                        .await;
-                }
+            if self
+                .execute_leased_partition(client, part, &mut executor, LeaseErrorPolicy::Resilient)
+                .await?
+            {
+                completed = completed.saturating_add(1);
             }
         }
 
         Ok(completed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_backoff_doubles_and_caps_at_max_backoff() {
+        assert_eq!(
+            next_backoff(Duration::from_millis(250)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(next_backoff(Duration::from_secs(2)), Duration::from_secs(4));
+        assert_eq!(next_backoff(Duration::from_secs(4)), MAX_BACKOFF);
+        assert_eq!(next_backoff(Duration::MAX), MAX_BACKOFF);
+    }
+
+    #[tokio::test]
+    async fn wait_for_backoff_poll_advances_backoff_and_stops_at_limit() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut idle_polls = 0;
+        let mut backoff = Duration::from_millis(1);
+
+        assert!(wait_for_backoff_poll(&mut idle_polls, Some(2), &mut backoff, &cancel).await);
+        assert_eq!(idle_polls, 1);
+        assert_eq!(backoff, Duration::from_millis(2));
+
+        assert!(!wait_for_backoff_poll(&mut idle_polls, Some(2), &mut backoff, &cancel).await);
+        assert_eq!(idle_polls, 2);
+        assert_eq!(backoff, Duration::from_millis(2));
     }
 }
