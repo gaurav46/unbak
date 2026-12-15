@@ -102,6 +102,7 @@ export type PqcPublicKeysResponse = Schemas['PqcPublicKeysResponse'];
 export type RotatePqcKeysRequest = Schemas['RotatePqcKeysRequest'];
 
 export type SecretRef = Schemas['SecretRef'];
+export type KeyMetadataResponse = Schemas['KeyMetadataResponse'];
 export type CreateSecretRequest = Schemas['CreateSecretRequest'];
 export type RotateSecretRequest = Schemas['RotateSecretRequest'];
 
