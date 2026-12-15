@@ -3,7 +3,7 @@
 
 ALTER TABLE policies
     ADD COLUMN archived_at TIMESTAMPTZ,
-    ADD COLUMN archived_by UUID REFERENCES users (id);
+    ADD COLUMN archived_by UUID REFERENCES users (id) ON DELETE SET NULL;
 
 ALTER TABLE policies
     DROP CONSTRAINT IF EXISTS policies_name_key;

@@ -1456,6 +1456,12 @@ impl StoreInner {
                 resource: "policy",
                 id: pipeline.policy_id.to_string(),
             })?;
+        if policy.archived_at.is_some() {
+            return Err(ServerError::Conflict(format!(
+                "cannot execute pipeline `{}`: bound policy `{}` is archived",
+                pipeline.name, policy.name
+            )));
+        }
         validate_policy_bindings(
             policy,
             pipeline.connection_id,
@@ -6245,10 +6251,12 @@ impl MetadataStore for InMemoryStore {
                     .next_run_after(now)
                     .map_err(|err| ServerError::Internal(err.to_string()))?;
 
-                // Governance check: bound policy version must still exist and remain Approved.
+                // Governance check: bound policy must remain active (not archived) and
+                // its bound version must still exist and remain Approved.
                 let policy_approved = guard
                     .policies
                     .get(&pipeline_snapshot.policy_id)
+                    .filter(|policy| policy.archived_at.is_none())
                     .and_then(|policy| {
                         validate_policy_bindings(
                             policy,
@@ -14425,5 +14433,103 @@ mod tests {
         assert_eq!(reclaimed.job.id, job.id);
         assert_eq!(reclaimed.job.lease_owner.as_deref(), Some("worker-2"));
         assert_discovery_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn archived_policy_blocks_dry_run_start_run_and_scheduled_evaluation() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(
+            &store,
+            vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "id".to_owned(),
+                    action: ColumnAction::Keep,
+                    classification: Some(ClassificationLabel::Public),
+                    entity_type: None,
+                    key_name: None,
+                }],
+                rows: vec![],
+            }],
+        )
+        .await;
+
+        let scheduled = store
+            .update_pipeline_schedule(
+                &op,
+                pipeline.id,
+                UpdatePipelineScheduleRequest {
+                    schedule_cron: Some(Some("*/5 * * * *".to_owned())),
+                    schedule_enabled: Some(true),
+                },
+            )
+            .await
+            .expect("enable schedule");
+        let due_at = scheduled
+            .next_run_at
+            .expect("next_run_at must be populated");
+
+        // Simulate a corrupted/raced state where the bound policy is archived while still
+        // referenced by a pipeline so we can verify the defense-in-depth execution guards.
+        {
+            let mut guard = store.write().expect("write lock");
+            let policy = guard
+                .policies
+                .get_mut(&pipeline.policy_id)
+                .expect("bound policy exists");
+            policy.archived_at = Some(Timestamp::now());
+            policy.archived_by = Some(op.id());
+        }
+
+        let dry_run_err = store
+            .dry_run_pipeline(pipeline.id)
+            .await
+            .expect_err("dry_run_pipeline must reject archived policy");
+        assert!(
+            matches!(dry_run_err, ServerError::Conflict(ref msg) if msg.contains("archived")),
+            "expected Conflict mentioning archived, got: {dry_run_err:?}"
+        );
+
+        let start_err = store
+            .start_run(&op, pipeline.id, StartRunRequest::default())
+            .await
+            .expect_err("start_run must reject archived policy");
+        assert!(
+            matches!(start_err, ServerError::Conflict(ref msg) if msg.contains("archived")),
+            "expected Conflict mentioning archived, got: {start_err:?}"
+        );
+
+        let outcomes = store
+            .evaluate_scheduled_pipelines(due_at)
+            .await
+            .expect("evaluate scheduled pipelines");
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            matches!(
+                &outcomes[0],
+                ScheduledTickOutcome::Skipped {
+                    reason: "policy_not_approved",
+                    ..
+                }
+            ),
+            "expected scheduled tick to be skipped with policy_not_approved, got: {:?}",
+            outcomes[0]
+        );
+        let runs = store
+            .list_runs(RunListParams {
+                pipeline_id: Some(pipeline.id),
+                status: None,
+                limit: Some(10),
+                offset: Some(0),
+            })
+            .await
+            .expect("list runs");
+        assert!(
+            runs.is_empty(),
+            "archived policy must not allow scheduled runs to start"
+        );
     }
 }

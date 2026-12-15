@@ -806,6 +806,22 @@ mod tests {
         assert!(INSERT_CUSTOM_RULE_PACK_SQL.contains("INSERT INTO custom_rule_packs"));
         assert!(UPDATE_CUSTOM_RULE_PACK_SQL.contains("UPDATE custom_rule_packs"));
         assert!(DELETE_CUSTOM_RULE_PACK_SQL.contains("DELETE FROM custom_rule_packs"));
+
+        // Migration 0012: policy soft-archive metadata and active-only name uniqueness.
+        assert!(MIGRATION_0012_UP.contains("ADD COLUMN archived_at TIMESTAMPTZ"));
+        assert!(
+            MIGRATION_0012_UP
+                .contains("ADD COLUMN archived_by UUID REFERENCES users (id) ON DELETE SET NULL")
+        );
+        assert!(MIGRATION_0012_UP.contains("DROP CONSTRAINT IF EXISTS policies_name_key"));
+        assert!(MIGRATION_0012_UP.contains("CREATE UNIQUE INDEX uq_policies_active_name"));
+        assert!(MIGRATION_0012_UP.contains("WHERE archived_at IS NULL"));
+        assert!(MIGRATION_0012_UP.contains("CREATE INDEX idx_policies_archived_at"));
+        assert!(MIGRATION_0012_DOWN.contains("DROP INDEX IF EXISTS idx_policies_archived_at;"));
+        assert!(MIGRATION_0012_DOWN.contains("DROP INDEX IF EXISTS uq_policies_active_name;"));
+        assert!(MIGRATION_0012_DOWN.contains("ADD CONSTRAINT policies_name_key UNIQUE (name)"));
+        assert!(MIGRATION_0012_DOWN.contains("DROP COLUMN IF EXISTS archived_by"));
+        assert!(MIGRATION_0012_DOWN.contains("DROP COLUMN IF EXISTS archived_at"));
     }
 
     #[test]
