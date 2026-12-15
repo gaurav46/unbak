@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react';
 import { usePermissions } from '../api/hooks';
+import { LoadingStatus } from '../components/LiveStatusRegion';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
+import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import type { AccessTab } from '../lib/router';
@@ -59,29 +61,45 @@ export function UserManagementScreen({
           effectivePermissions={currentUser.permissions}
         />
       ) : (
-        activeTab && (
-          <Tabs
-            tabs={availableTabs}
-            activeTab={activeTab}
-            onTabChange={handleTabChange}
-            ariaLabel="Users and access sections"
-            renderPanel={(tabId) => {
-              if (tabId === 'users' && canManageUsers) {
-                return (
-                  <UsersTab
-                    currentUserId={currentUser.id}
-                    callerPermissions={currentUser.permissions}
-                    permissions={permissions}
-                  />
-                );
-              }
-              if (tabId === 'roles' && canManageRoles) {
-                return <RolesTab permissions={permissions} />;
-              }
-              return null;
-            }}
-          />
-        )
+        <>
+          {permissionsQuery.isLoading && (
+            <LoadingStatus as="p" className="text-xs text-slate-600">
+              Loading permission catalog…
+            </LoadingStatus>
+          )}
+          {permissionsQuery.error && (
+            <QueryErrorBanner
+              error={permissionsQuery.error}
+              title="Unable to load permissions."
+              fallback="Could not load the permission catalog. Permission editors may be incomplete."
+              onRetry={() => void permissionsQuery.refetch()}
+              isRetrying={permissionsQuery.isFetching}
+            />
+          )}
+          {activeTab && (
+            <Tabs
+              tabs={availableTabs}
+              activeTab={activeTab}
+              onTabChange={handleTabChange}
+              ariaLabel="Users and access sections"
+              renderPanel={(tabId) => {
+                if (tabId === 'users' && canManageUsers) {
+                  return (
+                    <UsersTab
+                      currentUserId={currentUser.id}
+                      callerPermissions={currentUser.permissions}
+                      permissions={permissions}
+                    />
+                  );
+                }
+                if (tabId === 'roles' && canManageRoles) {
+                  return <RolesTab permissions={permissions} />;
+                }
+                return null;
+              }}
+            />
+          )}
+        </>
       )}
     </div>
   );
