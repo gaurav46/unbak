@@ -2353,6 +2353,10 @@ fn plan_deterministic_partitions(
 
 #[async_trait]
 impl MetadataStore for InMemoryStore {
+    fn allowed_backup_dir(&self) -> Option<&std::path::Path> {
+        self.allowed_backup_dir.as_deref()
+    }
+
     async fn create_user(&self, user: NewUser) -> Result<UserProfile> {
         if user.username.trim().is_empty() {
             return Err(ServerError::Validation(

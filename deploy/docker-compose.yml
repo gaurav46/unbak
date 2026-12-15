@@ -132,6 +132,8 @@ services:
       - ${UNBAK_DEV_APPROVER_USER:-approver}
       - --bootstrap-approver-password-file
       - /run/secrets/approver_password
+      - --allowed-backup-dir
+      - /var/lib/unbak/backups
       # DEV-ONLY: allow synchronous probes to reach bundled RFC 1918 Compose services (postgres, clickhouse, minio).
       - --probe-allow-private-networks
     # The server drains on Ctrl-C (SIGINT); Docker would otherwise send SIGTERM and wait 10 s.
@@ -220,6 +222,8 @@ services:
       - /run/unbak-worker/token
       - --memory-limit-bytes
       - "67108864"
+      - --allowed-backup-dir
+      - /var/lib/unbak/backups
     stop_signal: SIGINT
     environment:
       RUST_LOG: ${RUST_LOG:-unbak_worker=info}
@@ -228,6 +232,7 @@ services:
     volumes:
       - cargo_target:/cargo-target:ro
       - worker_secrets:/run/unbak-worker:ro
+      - ${UNBAK_BACKUPS_DIR:-../.dev-backups}:/var/lib/unbak/backups:ro
     depends_on:
       worker-secrets:
         condition: service_completed_successfully

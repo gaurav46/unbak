@@ -1096,4 +1096,73 @@ describe('ConnectionsSnapshotsScreen', () => {
       queryClient.getQueryState(['snapshots', unrelatedSnapId, 'classifications'])?.isInvalidated,
     ).toBe(false);
   });
+
+  it('accepts relative local .bak paths, rejects .. traversal client-side, and shows discovery readiness probe steps', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'connections');
+    await screen.findByText('clickhouse-lower-env');
+
+    await user.click(screen.getByRole('button', { name: /add source/i }));
+    const connForm = screen.getByRole('form', { name: /register source connection/i });
+
+    // Local-first helper copy is visible under Backup URI.
+    expect(
+      within(connForm).getByText(
+        /enter a relative path \(e\.g\. sample\.bak\) or a file:\/\/\/ uri inside the configured backup directory/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Parent-directory traversal is rejected client-side.
+    await user.type(within(connForm).getByLabelText(/connection name/i), 'local-clinical-bak');
+    const backupUri = within(connForm).getByLabelText(/backup uri/i);
+    await user.type(backupUri, '../outside/secret.bak');
+    await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
+    expect(await within(connForm).findByRole('alert')).toHaveTextContent(
+      /must not contain "\.\." parent-directory traversal/i,
+    );
+
+    // Relative local .bak path passes probe with Worker discovery pass step and saves cleanly.
+    await user.clear(backupUri);
+    await user.type(backupUri, 'sample.bak');
+    await user.click(within(connForm).getByRole('button', { name: /test connection/i }));
+    expect(await within(connForm).findByText(/probe passed/i)).toBeInTheDocument();
+    expect(
+      within(connForm).getByText(/ready for local \.bak snapshot discovery/i),
+    ).toBeInTheDocument();
+
+    // Cloud URI probe returns a Worker discovery warning.
+    await user.clear(backupUri);
+    await user.type(backupUri, 's3://synthetic-backups/sample.bak');
+    await user.click(within(connForm).getByRole('button', { name: /test connection/i }));
+    expect(
+      await within(connForm).findByText(
+        /unbak-worker currently discovers local \.bak files only; cloud object-store uri discovery is not yet enabled/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Switching to PostgreSQL shows the capability note and warns on Worker discovery during probe.
+    await user.selectOptions(within(connForm).getByLabelText(/source kind/i), 'postgres');
+    expect(
+      within(connForm).getByText(
+        /unbak-worker currently discovers local \.bak files only\. postgresql sources can be registered/i,
+      ),
+    ).toBeInTheDocument();
+    await user.type(within(connForm).getByLabelText(/^host$/i), 'pg.synthetic.example');
+    await user.type(within(connForm).getByLabelText(/^database$/i), 'claims');
+    await user.click(within(connForm).getByRole('button', { name: /test connection/i }));
+    expect(
+      await within(connForm).findByText(
+        /unbak-worker currently discovers local \.bak files only; live postgresql snapshot discovery is not yet enabled/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Switch back to mssql-bak with relative path and save.
+    await user.selectOptions(within(connForm).getByLabelText(/source kind/i), 'mssql-bak');
+    const backupUriAgain = within(connForm).getByLabelText(/backup uri/i);
+    await user.clear(backupUriAgain);
+    await user.type(backupUriAgain, 'sample.bak');
+    await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
+    const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+    expect(await within(sourcesSection).findByText('local-clinical-bak')).toBeInTheDocument();
+  });
 });

@@ -192,8 +192,11 @@ jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$
 ```
 
 ```bash
-RUST_LOG=unbak_worker=info cargo run -p unbak-worker -- --server-url http://127.0.0.1:8080 --worker-id worker-local-1 --token-file .dev-secrets/worker-token --memory-limit-bytes 67108864
+mkdir -p .dev-backups
+RUST_LOG=unbak_worker=info cargo run -p unbak-worker -- --server-url http://127.0.0.1:8080 --worker-id worker-local-1 --token-file .dev-secrets/worker-token --memory-limit-bytes 67108864 --allowed-backup-dir "$(pwd)/.dev-backups"
 ```
+
+Pass the same `--allowed-backup-dir` path to `unbak-server` if you register absolute `file:///` backup URIs (relative paths such as `sample.bak` are always resolved inside the worker's `--allowed-backup-dir`). In the Docker Compose dev stack (`deploy/docker-compose.yml`), `.dev-backups/` (overridable via `UNBAK_BACKUPS_DIR`) is mounted read-only at `/var/lib/unbak/backups` into `unbak-worker` only, and both `unbak-server` and `unbak-worker` are started with `--allowed-backup-dir /var/lib/unbak/backups`.
 
 It logs `starting lease loop` and polls until you press Ctrl-C. Worker flags: `--server-url`,
 `--worker-id`, authentication via either `--token-file` or paired `--username` + `--password-file`
