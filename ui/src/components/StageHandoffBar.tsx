@@ -1,4 +1,5 @@
 import { ArrowRight, Check, ChevronRight } from 'lucide-react';
+import { ScrollableRegion } from './ScrollableRegion';
 
 export type GovernanceStageId =
   'connections' | 'catalog' | 'classifications' | 'policies' | 'approvals' | 'pipelines';
@@ -39,7 +40,7 @@ export function StageHandoffBar({ activeStage, action, className }: StageHandoff
       data-testid="stage-handoff-bar"
       className={`rounded-xl border border-slate-200 bg-white px-4 py-2.5 shadow-xs flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 print:hidden ${className ?? ''}`}
     >
-      <div className="min-w-0 flex-1 overflow-x-auto">
+      <ScrollableRegion ariaLabel="Governance workflow stages" className="min-w-0 flex-1">
         <ol
           aria-label="Governance workflow stages"
           className="flex items-center gap-1.5 sm:gap-2 text-xs whitespace-nowrap"
@@ -76,7 +77,7 @@ export function StageHandoffBar({ activeStage, action, className }: StageHandoff
             );
           })}
         </ol>
-      </div>
+      </ScrollableRegion>
 
       {action && (
         <button

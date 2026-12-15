@@ -15,6 +15,9 @@ describe('StageHandoffBar', () => {
     const bar = screen.getByTestId('stage-handoff-bar');
     expect(bar).toHaveAccessibleName('Governance workflow');
 
+    const stagesRegion = screen.getByRole('region', { name: 'Governance workflow stages' });
+    expect(stagesRegion).toHaveAttribute('tabindex', '0');
+
     const stages = ['Connections', 'Catalog', 'Classification', 'Policy', 'Approvals', 'Pipelines'];
     for (const label of stages) {
       expect(screen.getByText(label)).toBeInTheDocument();
