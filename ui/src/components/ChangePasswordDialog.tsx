@@ -1,16 +1,23 @@
 import { useId, useRef, useState, type FormEvent } from 'react';
 import { AlertTriangle, KeyRound, Loader2, RefreshCw, X } from 'lucide-react';
 import { ApiClientError, errorMessage } from '../api/client';
+import { useApiTokens } from '../api/hooks';
 import { usePqcKeys } from '../api/pqcKeys';
 import { useSession } from '../context/SessionContext';
 import { shortFingerprint } from '../lib/pqcCommon';
-import { ActionButton, OutlinedButton, TextInput } from './FormControls';
+import { ActionButton, Checkbox, OutlinedButton, TextInput } from './FormControls';
 import { ModalDialog } from './ModalDialog';
+
+export interface ChangePasswordSuccess {
+  revokedSessions: number;
+  revokedApiTokens: number;
+  revokeApiTokensRequested: boolean;
+}
 
 export interface ChangePasswordDialogProps {
   open: boolean;
   onClose: () => void;
-  onSuccess: (revokedSessions: number) => void;
+  onSuccess: (result: ChangePasswordSuccess) => void;
 }
 
 const MIN_PASSWORD_LEN = 8;
@@ -28,12 +35,14 @@ function ChangePasswordDialogContent({
 }: Omit<ChangePasswordDialogProps, 'open'>) {
   const { user, changePassword } = useSession();
   const pqcKeysQuery = usePqcKeys({ refetchOnWindowFocus: true });
+  const apiTokensQuery = useApiTokens();
   const titleId = useId();
   const currentInputRef = useRef<HTMLInputElement | null>(null);
 
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [revokeApiTokens, setRevokeApiTokens] = useState(false);
   const [submitted, setSubmitted] = useState(false);
   const [pending, setPending] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
@@ -42,6 +51,9 @@ function ChangePasswordDialogContent({
   const kemKey = pqcKeysQuery.data?.credential_kem;
   const isOffline = pqcKeysQuery.isError;
   const canSubmit = Boolean(kemKey) && !isOffline && !pending;
+  const activeApiTokenCount = apiTokensQuery.data
+    ? apiTokensQuery.data.filter((tok) => tok.status === 'active').length
+    : undefined;
 
   const currentError =
     submitted && currentPassword.length === 0 ? 'Enter your current password.' : null;
@@ -91,9 +103,15 @@ function ChangePasswordDialogContent({
 
     setPending(true);
     try {
-      const response = await changePassword(currentPassword, newPassword);
+      const response = await changePassword(currentPassword, newPassword, {
+        revokeApiTokens,
+      });
       setPending(false);
-      onSuccess(response.revoked_sessions);
+      onSuccess({
+        revokedSessions: response.revoked_sessions,
+        revokedApiTokens: response.revoked_api_tokens,
+        revokeApiTokensRequested: revokeApiTokens,
+      });
       onClose();
     } catch (err) {
       setPending(false);
@@ -270,7 +288,7 @@ function ChangePasswordDialogContent({
             className="w-full rounded-lg px-3 py-2 text-sm placeholder:text-slate-400"
           />
           <p id="change-password-new-help" className="mt-1.5 text-[11px] text-slate-500">
-            8 to 256 characters. Other active sessions will be signed out.
+            8 to 256 characters. Other active browser sessions will be signed out.
           </p>
           {newPasswordError && (
             <p id="change-password-new-error" role="alert" className="mt-1 text-xs text-rose-700">
@@ -311,6 +329,33 @@ function ChangePasswordDialogContent({
               {confirmError}
             </p>
           )}
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+          <div className="flex items-start gap-2.5">
+            <Checkbox
+              id="change-password-revoke-api-tokens"
+              name="revoke-api-tokens"
+              checked={revokeApiTokens}
+              disabled={pending}
+              onChange={(e) => setRevokeApiTokens(e.target.checked)}
+              aria-describedby="change-password-revoke-api-tokens-help"
+              className="mt-0.5 shrink-0"
+            />
+            <label htmlFor="change-password-revoke-api-tokens" className="min-w-0 cursor-pointer">
+              <span className="block text-xs font-medium text-slate-800">
+                Also revoke active personal API tokens
+                {activeApiTokenCount !== undefined ? ` (${activeApiTokenCount} active)` : ''}
+              </span>
+              <p
+                id="change-password-revoke-api-tokens-help"
+                className="mt-1 text-[11px] leading-relaxed text-slate-500"
+              >
+                Leave unchecked to keep running workers and automation connected. Check this if you
+                suspect account compromise.
+              </p>
+            </label>
+          </div>
         </div>
 
         {serverError && (

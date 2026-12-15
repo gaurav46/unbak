@@ -769,13 +769,19 @@ export function AppShell({
           <ChangePasswordDialog
             open={true}
             onClose={() => setChangePasswordOpen(false)}
-            onSuccess={(revokedSessions) => {
+            onSuccess={({ revokedSessions, revokedApiTokens, revokeApiTokensRequested }) => {
               const otherCount = Math.max(0, revokedSessions - 1);
-              setPasswordNotice(
+              const sessionSummary =
                 otherCount > 0
-                  ? `Password updated. ${otherCount} other active session${otherCount === 1 ? '' : 's'} signed out.`
-                  : 'Password updated. Your current session remains active.',
-              );
+                  ? `${otherCount} other active session${otherCount === 1 ? '' : 's'} signed out.`
+                  : 'Your current session remains active.';
+              const tokenSummary =
+                revokedApiTokens > 0
+                  ? `${revokedApiTokens} personal API token${revokedApiTokens === 1 ? '' : 's'} revoked.`
+                  : revokeApiTokensRequested
+                    ? 'No active personal API tokens were revoked.'
+                    : 'Personal API tokens remain active.';
+              setPasswordNotice(`Password updated. ${sessionSummary} ${tokenSummary}`);
             }}
           />
         </Suspense>
