@@ -426,6 +426,7 @@ async fn websocket_revalidates_session_on_lagged_broadcast_before_resync() {
             resource_kind: "connection".to_owned(),
             resource_id: format!("conn-{idx}"),
             parent_id: None,
+            route_context: None,
             summary: format!("burst connection {idx}"),
             affected_user_ids: None,
             severity: EventSeverity::Info,
@@ -743,6 +744,7 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
         resource_kind: "user".to_owned(),
         resource_id: viewer.id.to_string(),
         parent_id: None,
+        route_context: None,
         summary: "Targeted user update".to_owned(),
         affected_user_ids: Some(vec![viewer.id]),
         severity: EventSeverity::Info,
@@ -765,6 +767,7 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
             resource_kind: "user".to_owned(),
             resource_id: format!("user-{idx}"),
             parent_id: None,
+            route_context: None,
             summary: format!("burst {idx}"),
             affected_user_ids: None,
             severity: EventSeverity::Info,
@@ -1100,6 +1103,7 @@ async fn websocket_fanout_delivers_identical_preserialized_wire_json_to_subscrib
         resource_kind: "policy_version".to_owned(),
         resource_id: "pol-v42".to_owned(),
         parent_id: Some("pol-parent".to_owned()),
+        route_context: None,
         summary: "Submitted policy version for review".to_owned(),
         affected_user_ids: None,
         severity: EventSeverity::Info,
@@ -1578,6 +1582,198 @@ async fn self_service_logout_immediately_disconnects_logged_out_ws_and_keeps_sib
         read_ws_frame(&mut ws_b).await,
         WsServerFrame::Pong
     ));
+
+    srv.events.shutdown_token().cancel();
+    let _ = srv.serve_handle.await;
+}
+
+#[tokio::test]
+async fn catalog_doc_classification_review_and_sample_unmask_emit_typed_route_context() {
+    use unbak_core::{Sensitive, Zeroizing};
+    use unbak_server::models::{ClassificationLabel, CreateConnectionRequest, UpsertDocRequest};
+    use unbak_server::{NewClassificationSuggestion, RealtimeEventRouteContext};
+
+    let srv = spawn_test_server().await;
+    let steward = srv
+        .store
+        .create_user(NewUser {
+            username: "ws.steward".to_owned(),
+            display_name: "WS Steward".to_owned(),
+            password_hash: hash_password(&secret_string("steward-pass-123")).expect("hash"),
+            roles: vec![Role::DataSteward],
+        })
+        .await
+        .expect("create steward");
+    let approver = srv
+        .store
+        .create_user(NewUser {
+            username: "ws.approver".to_owned(),
+            display_name: "WS Approver".to_owned(),
+            password_hash: hash_password(&secret_string("approver-pass-123")).expect("hash"),
+            roles: vec![Role::Approver],
+        })
+        .await
+        .expect("create approver");
+
+    let steward_tok = login(&srv.app, "ws.steward", "steward-pass-123").await;
+    let approver_tok = login(&srv.app, "ws.approver", "approver-pass-123").await;
+
+    let admin_actor = AuthUser {
+        profile: srv
+            .store
+            .get_user(srv.admin_id)
+            .await
+            .expect("admin profile"),
+    };
+    let conn = srv
+        .store
+        .create_connection(
+            &admin_actor,
+            CreateConnectionRequest {
+                name: "route-ctx-source".to_owned(),
+                kind: "mssql-bak".to_owned(),
+                config: json!({ "bucket": "s3://synthetic-route-ctx" }),
+                secret_id: None,
+            },
+        )
+        .await
+        .expect("create connection");
+    let snapshot = srv
+        .store
+        .register_snapshot(
+            conn.id,
+            "nightly-route-ctx.bak".to_owned(),
+            Some("SyntheticClinical".to_owned()),
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("register snapshot");
+    let column_id = Uuid::new_v4();
+    let synthetic_canary_sample = "SYNTHETIC-SAMPLE-999-00-1234";
+    let suggestion = srv
+        .store
+        .register_classification_suggestion(NewClassificationSuggestion {
+            snapshot_id: snapshot.id,
+            column_id,
+            table_ref: "dbo.Patients".to_owned(),
+            column_name: "ssn".to_owned(),
+            suggested_label: ClassificationLabel::PhiDirect,
+            detector: "hipaa18.ssn_regex".to_owned(),
+            score: 0.99,
+            match_rate: Some(0.95),
+            masked_samples: vec!["***-**-1234".to_owned()],
+            unmasked_samples: Sensitive::new(Zeroizing::new(vec![
+                synthetic_canary_sample.to_owned(),
+            ])),
+        })
+        .await
+        .expect("register suggestion");
+
+    let _ = (steward.id, approver.id);
+    let mut rx = srv.events.subscribe();
+
+    // 1. upsert_doc emits CatalogDocUpdated with route_context.table = saved.object_ref
+    //    while preserving resource_id = doc.id and parent_id = saved.object_ref.
+    let doc_req = UpsertDocRequest {
+        object_kind: unbak_server::models::DocObjectKind::Table,
+        object_ref: "dbo.Patients".to_owned(),
+        description: "Synthetic patient demographics table".to_owned(),
+        tags: vec!["clinical".to_owned()],
+        owner: Some("steward".to_owned()),
+    };
+    let (doc_status, doc_body) = http_json(
+        &srv.app,
+        Method::PUT,
+        "/api/catalog/docs",
+        Some(&steward_tok),
+        Some(serde_json::to_value(doc_req).expect("doc req json")),
+    )
+    .await;
+    assert_eq!(doc_status, StatusCode::OK, "upsert_doc failed: {doc_body}");
+    let doc_id = doc_body["id"].as_str().expect("doc id").to_owned();
+    let doc_ev = rx.try_recv().expect("doc event").event.clone();
+    assert_eq!(doc_ev.kind, RealtimeEventKind::CatalogDocUpdated);
+    assert_eq!(doc_ev.resource_id, doc_id);
+    assert_eq!(doc_ev.parent_id.as_deref(), Some("dbo.Patients"));
+    assert_eq!(
+        doc_ev.route_context,
+        Some(RealtimeEventRouteContext {
+            connection_id: None,
+            snapshot_id: None,
+            table: Some("dbo.Patients".to_owned()),
+            column: None,
+        })
+    );
+
+    // 2. review_classification emits ClassificationReviewed with resolved connection_id + snapshot_id
+    //    while preserving parent_id = column_id.
+    let (review_status, review_body) = http_json(
+        &srv.app,
+        Method::POST,
+        &format!("/api/classifications/{}/review", suggestion.id),
+        Some(&steward_tok),
+        Some(json!({ "decision": "accept", "rationale": "Confirmed synthetic PHI" })),
+    )
+    .await;
+    assert_eq!(
+        review_status,
+        StatusCode::OK,
+        "review_classification failed: {review_body}"
+    );
+    let review_ev = rx.try_recv().expect("review event").event.clone();
+    assert_eq!(review_ev.kind, RealtimeEventKind::ClassificationReviewed);
+    assert_eq!(
+        review_ev.parent_id.as_deref(),
+        Some(column_id.to_string().as_str())
+    );
+    assert_eq!(
+        review_ev.route_context,
+        Some(RealtimeEventRouteContext {
+            connection_id: Some(conn.id),
+            snapshot_id: Some(snapshot.id),
+            table: None,
+            column: None,
+        })
+    );
+
+    // 3. unmask_sample emits SampleUnmasked with resolved connection_id + snapshot_id
+    //    and NEVER includes raw sample values in the serialized frame.
+    let (unmask_status, unmask_body) = http_json(
+        &srv.app,
+        Method::POST,
+        &format!("/api/samples/{}/unmask", suggestion.id),
+        Some(&approver_tok),
+        Some(json!({ "reason": "Verify synthetic classifier accuracy" })),
+    )
+    .await;
+    assert_eq!(
+        unmask_status,
+        StatusCode::OK,
+        "unmask_sample failed: {unmask_body}"
+    );
+    let unmask_broadcast = rx.try_recv().expect("unmask event");
+    assert_eq!(
+        unmask_broadcast.event.kind,
+        RealtimeEventKind::SampleUnmasked
+    );
+    assert_eq!(
+        unmask_broadcast.event.route_context,
+        Some(RealtimeEventRouteContext {
+            connection_id: Some(conn.id),
+            snapshot_id: Some(snapshot.id),
+            table: None,
+            column: None,
+        })
+    );
+    let frame_json = unmask_broadcast
+        .frame_json
+        .as_deref()
+        .expect("pre-serialized frame json");
+    assert!(
+        !frame_json.contains(synthetic_canary_sample),
+        "raw sample leaked into realtime event frame"
+    );
 
     srv.events.shutdown_token().cancel();
     let _ = srv.serve_handle.await;

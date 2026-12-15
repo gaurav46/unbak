@@ -644,10 +644,90 @@ fn build_paths() -> Value {
         json!({ "post": op("unmaskSample", "classification", "Unmask sample values (samples:unmask; mandatory reason, audited)", true, json!([id_param.clone()]), Some(req_body("UnmaskSampleRequest")), "200", ref_schema("UnmaskSampleResponse")) }),
     );
     add(
+        "/api/approvals/queue",
+        json!({
+            "get": op(
+                "listApprovalQueue",
+                "policies",
+                "List aggregated approval queue entries with current and previous policy version exports",
+                true,
+                json!([
+                    {
+                        "name": "show_all",
+                        "in": "query",
+                        "required": false,
+                        "description": "Include decided and draft policy versions in addition to in_review versions (defaults to false)",
+                        "schema": { "type": "boolean", "default": false }
+                    },
+                    {
+                        "name": "include_policy_id",
+                        "in": "query",
+                        "required": false,
+                        "style": "form",
+                        "explode": true,
+                        "description": "Optional policy IDs to include in addition to in_review policies (repeatable)",
+                        "schema": { "type": "array", "items": { "type": "string", "format": "uuid" } }
+                    },
+                    {
+                        "name": "version_id",
+                        "in": "query",
+                        "required": false,
+                        "description": "Optional policy version ID to resolve and include directly (for version-only deep links)",
+                        "schema": { "type": "string", "format": "uuid" }
+                    }
+                ]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("ApprovalQueueEntry") })
+            )
+        }),
+    );
+    add(
         "/api/policies",
         json!({
-            "get": op("listPolicies", "policies", "List governance policies", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("Policy") })),
+            "get": op(
+                "listPolicies",
+                "policies",
+                "List governance policies (active only by default; pass include_archived=true to include soft-archived policies)",
+                true,
+                json!([
+                    {
+                        "name": "include_archived",
+                        "in": "query",
+                        "required": false,
+                        "description": "Include soft-archived policies when true (defaults to false)",
+                        "schema": { "type": "boolean" }
+                    }
+                ]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("Policy") })
+            ),
             "post": op("createPolicy", "policies", "Create a governance policy (policies:author)", true, json!([]), Some(req_body("CreatePolicyRequest")), "201", ref_schema("Policy"))
+        }),
+    );
+    add(
+        "/api/policies/{id}",
+        json!({
+            "patch": op("updatePolicy", "policies", "Update policy metadata or bindings on an active policy (policies:author)", true, json!([id_param.clone()]), Some(req_body("UpdatePolicyRequest")), "200", ref_schema("Policy"))
+        }),
+    );
+    add(
+        "/api/policies/{id}/clone",
+        json!({
+            "post": op("clonePolicy", "policies", "Atomically clone a policy and optionally copy rules as draft v1 (policies:author)", true, json!([id_param.clone()]), Some(req_body("ClonePolicyRequest")), "201", ref_schema("Policy"))
+        }),
+    );
+    add(
+        "/api/policies/{id}/archive",
+        json!({
+            "post": op("archivePolicy", "policies", "Soft-archive an unbound policy with no active runs (policies:author)", true, json!([id_param.clone()]), None, "200", ref_schema("Policy"))
+        }),
+    );
+    add(
+        "/api/policies/{id}/restore",
+        json!({
+            "post": op("restorePolicy", "policies", "Restore a soft-archived policy (policies:author)", true, json!([id_param.clone()]), None, "200", ref_schema("Policy"))
         }),
     );
     add(
@@ -858,6 +938,10 @@ fn build_paths() -> Value {
     add(
         "/api/runs/{id}/abort",
         json!({ "post": op("abortRun", "runs", "Abort an uncommitted run (runs:execute)", true, json!([id_param.clone()]), Some(req_body("AbortRunRequest")), "200", ref_schema("Run")) }),
+    );
+    add(
+        "/api/runs/{id}/retry-failed",
+        json!({ "post": op("retryFailedPartitions", "runs", "Retry failed partitions in place on a failed run (runs:execute)", true, json!([id_param.clone()]), Some(req_body("RetryFailedPartitionsRequest")), "200", ref_schema("Run")) }),
     );
     add(
         "/api/runs/{id}/compliance-report",
@@ -2163,7 +2247,10 @@ fn build_schemas() -> Value {
                 "created_by": { "type": "string", "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
                 "latest_version": { "type": "integer", "minimum": 0 },
-                "latest_version_state": { "anyOf": [ref_schema("PolicyVersionState"), { "type": "null" }] }
+                "latest_version_state": { "anyOf": [ref_schema("PolicyVersionState"), { "type": "null" }] },
+                "latest_approved_version": { "anyOf": [{ "type": "integer", "minimum": 1 }, { "type": "null" }] },
+                "archived_at": { "type": ["string", "null"], "format": "date-time" },
+                "archived_by": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -2179,6 +2266,36 @@ fn build_schemas() -> Value {
                 "sink_id": { "type": "string", "format": "uuid" },
                 "environment": ref_schema("PolicyEnvironment"),
                 "target_mode": ref_schema("TargetMode")
+            }
+        }),
+    );
+    add(
+        "UpdatePolicyRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": ["string", "null"] },
+                "description": { "type": ["string", "null"] },
+                "connection_id": { "type": ["string", "null"], "format": "uuid" },
+                "sink_id": { "type": ["string", "null"], "format": "uuid" },
+                "environment": { "anyOf": [ref_schema("PolicyEnvironment"), { "type": "null" }] },
+                "target_mode": { "anyOf": [ref_schema("TargetMode"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "ClonePolicyRequest",
+        json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string" },
+                "description": { "type": ["string", "null"] },
+                "environment": { "anyOf": [ref_schema("PolicyEnvironment"), { "type": "null" }] },
+                "sink_id": { "type": ["string", "null"], "format": "uuid" },
+                "target_mode": { "anyOf": [ref_schema("TargetMode"), { "type": "null" }] },
+                "copy_rules": { "type": "boolean" },
+                "source_version": { "type": ["integer", "null"], "minimum": 1 }
             }
         }),
     );
@@ -2257,6 +2374,18 @@ fn build_schemas() -> Value {
                 "policy": ref_schema("Policy"),
                 "version": ref_schema("PolicyVersion"),
                 "approvals": { "type": "array", "items": ref_schema("ApprovalRecord") }
+            }
+        }),
+    );
+    add(
+        "ApprovalQueueEntry",
+        json!({
+            "type": "object",
+            "required": ["policy", "current"],
+            "properties": {
+                "policy": ref_schema("Policy"),
+                "current": ref_schema("PolicyExport"),
+                "previous": { "anyOf": [ref_schema("PolicyExport"), { "type": "null" }] }
             }
         }),
     );
@@ -2639,6 +2768,23 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "RetryFailedPartitionsRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "partition_ids": {
+                    "type": ["array", "null"],
+                    "items": { "type": "string" }
+                },
+                "additional_attempts": {
+                    "type": ["integer", "null"],
+                    "minimum": 1,
+                    "maximum": 100
+                }
+            }
+        }),
+    );
+    add(
         "LeasePartitionRequest",
         json!({
             "type": "object",
@@ -2823,6 +2969,9 @@ fn build_schemas() -> Value {
                 "classification_rule_pack_deleted",
                 "sample_unmasked",
                 "policy_created",
+                "policy_updated",
+                "policy_archived",
+                "policy_restored",
                 "policy_version_created",
                 "policy_version_submitted",
                 "policy_version_approved",
@@ -2856,6 +3005,18 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "RealtimeEventRouteContext",
+        json!({
+            "type": "object",
+            "properties": {
+                "connection_id": { "type": ["string", "null"], "format": "uuid" },
+                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "table": { "type": ["string", "null"] },
+                "column": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
         "RealtimeEvent",
         json!({
             "type": "object",
@@ -2885,6 +3046,7 @@ fn build_schemas() -> Value {
                 "resource_kind": { "type": "string" },
                 "resource_id": { "type": "string" },
                 "parent_id": { "type": ["string", "null"] },
+                "route_context": { "anyOf": [ref_schema("RealtimeEventRouteContext"), { "type": "null" }] },
                 "summary": { "type": "string" },
                 "affected_user_ids": {
                     "type": ["array", "null"],

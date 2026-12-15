@@ -42,6 +42,7 @@ pub async fn run_scheduler_tick(
                     resource_kind: "run".to_owned(),
                     resource_id: run.id.to_string(),
                     parent_id: Some(pipeline.id.to_string()),
+                    route_context: None,
                     summary: format!(
                         "Scheduler started run {} for \"{}\" ({} partitions)",
                         short_prefix,
@@ -59,6 +60,7 @@ pub async fn run_scheduler_tick(
                     resource_kind: "pipeline".to_owned(),
                     resource_id: pipeline.id.to_string(),
                     parent_id: None,
+                    route_context: None,
                     summary: format!("Scheduler updated next run for \"{}\"", pipeline.name),
                     affected_user_ids: None,
                     severity: EventSeverity::Info,
@@ -96,6 +98,7 @@ pub async fn run_scheduler_tick(
                     resource_kind: "pipeline".to_owned(),
                     resource_id: pipeline.id.to_string(),
                     parent_id: None,
+                    route_context: None,
                     summary,
                     affected_user_ids: None,
                     severity: EventSeverity::Warning,

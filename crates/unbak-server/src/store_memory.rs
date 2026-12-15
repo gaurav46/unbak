@@ -42,30 +42,31 @@ use crate::cron::CronSchedule;
 use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, ApiTokenStatus, ApiTokenSummary, ApprovalDecision, ApprovalDecisionRequest,
-    ApprovalRecord, AuditEntry, AuditListResponse, AuditVerifyResponse, CatalogResponse,
-    CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
-    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
-    CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceColumnSummary,
-    ComplianceReport, Connection, ConnectionOverview, CreateApiTokenRequest,
-    CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, DeleteClassificationRulePackResponse,
-    DeleteConnectionResponse, DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse,
-    DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry, DocObjectKind, DriftPolicy,
-    DryRunResponse, EntityType, FailDiscoveryJobRequest, FailPartitionRequest,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, LogoutResponse, PartitionStatus,
-    Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
-    PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
-    PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, ReportedLineageEdge, ResolveSchemaChangeRequest,
-    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse,
-    Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition,
-    RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus,
-    TargetMode, UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    ApprovalQueueEntry, ApprovalRecord, AuditEntry, AuditListResponse, AuditVerifyResponse,
+    CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
+    ClassificationRulePackRecord, ClassificationSuggestion, ClonePolicyRequest, ColumnAction,
+    CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
+    CompletePartitionRequest, ComplianceColumnSummary, ComplianceReport, Connection,
+    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
+    CreateClassificationRulePackRequest, CreateConnectionRequest, CreatePipelineRequest,
+    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
+    CreateSinkRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
+    DiscoveryJob, DiscoveryJobStatus, DocEntry, DocObjectKind, DriftPolicy, DryRunResponse,
+    EntityType, FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatDiscoveryJobRequest,
+    HeartbeatRequest, LeaseDiscoveryJobRequest, LeasePartitionRequest, LeasedDiscoveryJob,
+    LineageEdge, LogoutResponse, PartitionStatus, Permission, PermissionEffect, PermissionOverride,
+    Pipeline, PlannedReadMode, Policy, PolicyDecisionResponse, PolicyEnvironment, PolicyExport,
+    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose,
+    PqcKeySummary, PqcPublicKeysResponse, ReportedLineageEdge, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
+    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, RulePack, Run, RunPartition, RunStatus, ScheduledTickOutcome,
+    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
     ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
@@ -86,6 +87,7 @@ const DEFAULT_LEASE_TTL_SECS: i64 = 60;
 const MIN_LEASE_TTL_SECS: i64 = 5;
 const MAX_LEASE_TTL_SECS: i64 = 3600;
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+const MAX_ADDITIONAL_ATTEMPTS: u32 = 100;
 
 fn matches_audit_filters(entry: &AuditEntry, params: &AuditListParams) -> bool {
     if let Some(actor_id) = params.actor_id
@@ -1152,6 +1154,28 @@ impl StoreInner {
         enriched
     }
 
+    fn build_policy_export(&self, policy: &Policy, version: u32) -> Option<PolicyExport> {
+        let pv = self
+            .policy_versions
+            .get(&(policy.id, version))
+            .map(|pv| self.enrich_policy_version(pv))?;
+        let approvals = self
+            .approvals
+            .get(&pv.id)
+            .map(|list| {
+                list.iter()
+                    .map(|a| self.enrich_approval_record(a))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(PolicyExport {
+            export_version: "1".to_owned(),
+            policy: policy.clone(),
+            version: pv,
+            approvals,
+        })
+    }
+
     fn role_record(&self, role: &StoredRole) -> RoleRecord {
         let user_count = u32::try_from(
             self.users
@@ -1493,6 +1517,12 @@ impl StoreInner {
                 resource: "policy",
                 id: pipeline.policy_id.to_string(),
             })?;
+        if policy.archived_at.is_some() {
+            return Err(ServerError::Conflict(format!(
+                "archived policy `{}` cannot be executed",
+                policy.name
+            )));
+        }
         validate_policy_bindings(
             policy,
             pipeline.connection_id,
@@ -3760,7 +3790,7 @@ impl MetadataStore for InMemoryStore {
                 let active_policies: Vec<ActivePolicyContext<'_>> = guard
                     .policies
                     .values()
-                    .filter(|p| p.connection_id == connection_id)
+                    .filter(|p| p.connection_id == connection_id && p.archived_at.is_none())
                     .filter_map(|p| {
                         guard
                             .policy_versions
@@ -4380,6 +4410,26 @@ impl MetadataStore for InMemoryStore {
         })
     }
 
+    async fn get_suggestion_route_context(
+        &self,
+        suggestion_id: Uuid,
+    ) -> Result<Option<crate::events::RealtimeEventRouteContext>> {
+        let guard = self.read()?;
+        let Some(suggestion) = guard.suggestions.get(&suggestion_id) else {
+            return Ok(None);
+        };
+        let connection_id = guard
+            .snapshots
+            .get(&suggestion.snapshot_id)
+            .map(|snapshot| snapshot.connection_id);
+        Ok(Some(crate::events::RealtimeEventRouteContext {
+            connection_id,
+            snapshot_id: Some(suggestion.snapshot_id),
+            table: None,
+            column: None,
+        }))
+    }
+
     async fn list_classification_rule_packs(&self) -> Result<Vec<ClassificationRulePackRecord>> {
         let mut packs = builtin_classification_rule_packs();
         let mut custom: Vec<ClassificationRulePackRecord> = {
@@ -4608,9 +4658,23 @@ impl MetadataStore for InMemoryStore {
         })
     }
 
-    async fn list_policies(&self) -> Result<Vec<Policy>> {
+    async fn list_policies(&self, include_archived: bool) -> Result<Vec<Policy>> {
         let guard = self.read()?;
-        Ok(guard.policies.values().cloned().collect())
+        Ok(guard
+            .policies
+            .values()
+            .filter(|p| include_archived || p.archived_at.is_none())
+            .cloned()
+            .map(|mut policy| {
+                policy.latest_approved_version = guard
+                    .policy_versions
+                    .range((policy.id, 0)..=(policy.id, u32::MAX))
+                    .rev()
+                    .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                    .map(|((_, v), _)| *v);
+                policy
+            })
+            .collect())
     }
 
     async fn create_policy(&self, actor: &AuthUser, req: CreatePolicyRequest) -> Result<Policy> {
@@ -4635,7 +4699,11 @@ impl MetadataStore for InMemoryStore {
                         id: req.sink_id.to_string(),
                     });
                 }
-                if guard.policies.values().any(|p| p.name == req.name) {
+                if guard
+                    .policies
+                    .values()
+                    .any(|p| p.archived_at.is_none() && p.name == req.name)
+                {
                     return Err(ServerError::Conflict(format!(
                         "policy `{}` already exists",
                         req.name
@@ -4654,6 +4722,9 @@ impl MetadataStore for InMemoryStore {
                     created_at: Timestamp::now(),
                     latest_version: 0,
                     latest_version_state: None,
+                    latest_approved_version: None,
+                    archived_at: None,
+                    archived_by: None,
                 };
                 guard.policies.insert(policy.id, policy.clone());
                 let audit_event = AuditEvent {
@@ -4665,6 +4736,404 @@ impl MetadataStore for InMemoryStore {
                     metadata: json!({"name": policy.name, "environment": policy.environment}),
                 };
                 (policy, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn update_policy(
+        &self,
+        actor: &AuthUser,
+        policy_id: Uuid,
+        req: UpdatePolicyRequest,
+    ) -> Result<Policy> {
+        if let Some(ref name) = req.name
+            && name.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "policy name must be non-empty".to_owned(),
+            ));
+        }
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let existing =
+                    guard
+                        .policies
+                        .get(&policy_id)
+                        .cloned()
+                        .ok_or(ServerError::NotFound {
+                            resource: "policy",
+                            id: policy_id.to_string(),
+                        })?;
+                if existing.archived_at.is_some() {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be modified",
+                        existing.name
+                    )));
+                }
+
+                let next_name =
+                    match req.name {
+                        Some(name) => {
+                            if guard.policies.values().any(|p| {
+                                p.id != policy_id && p.archived_at.is_none() && p.name == name
+                            }) {
+                                return Err(ServerError::Conflict(format!(
+                                    "policy `{name}` already exists"
+                                )));
+                            }
+                            name
+                        }
+                        None => existing.name.clone(),
+                    };
+                let next_description = req
+                    .description
+                    .unwrap_or_else(|| existing.description.clone());
+                let next_connection_id = req.connection_id.unwrap_or(existing.connection_id);
+                let next_sink_id = req.sink_id.unwrap_or(existing.sink_id);
+                let next_environment = req.environment.unwrap_or(existing.environment);
+                let next_target_mode = req.target_mode.unwrap_or(existing.target_mode);
+
+                let bindings_changed = next_connection_id != existing.connection_id
+                    || next_sink_id != existing.sink_id
+                    || next_environment != existing.environment
+                    || next_target_mode != existing.target_mode;
+
+                if bindings_changed {
+                    if existing.latest_version != 0 {
+                        return Err(ServerError::Conflict(format!(
+                            "policy `{}` cannot change connection, sink, environment, or target_mode after versions exist (latest_version = {})",
+                            existing.name, existing.latest_version
+                        )));
+                    }
+                    if let Some(pipeline) = guard
+                        .pipelines
+                        .values()
+                        .find(|pl| pl.policy_id == policy_id)
+                    {
+                        return Err(ServerError::Conflict(format!(
+                            "policy `{}` cannot change bindings while referenced by pipeline `{}`",
+                            existing.name, pipeline.name
+                        )));
+                    }
+                    if !guard.connections.contains_key(&next_connection_id) {
+                        return Err(ServerError::NotFound {
+                            resource: "connection",
+                            id: next_connection_id.to_string(),
+                        });
+                    }
+                    if !guard.sinks.contains_key(&next_sink_id) {
+                        return Err(ServerError::NotFound {
+                            resource: "sink",
+                            id: next_sink_id.to_string(),
+                        });
+                    }
+                }
+
+                let updated = Policy {
+                    name: next_name,
+                    description: next_description,
+                    connection_id: next_connection_id,
+                    sink_id: next_sink_id,
+                    environment: next_environment,
+                    target_mode: next_target_mode,
+                    ..existing
+                };
+                guard.policies.insert(policy_id, updated.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "policy.update".to_owned(),
+                    resource_kind: "policy".to_owned(),
+                    resource_id: policy_id.to_string(),
+                    metadata: json!({
+                        "name": updated.name,
+                        "environment": updated.environment,
+                        "bindings_changed": bindings_changed,
+                    }),
+                };
+                (updated, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn clone_policy(
+        &self,
+        actor: &AuthUser,
+        source_policy_id: Uuid,
+        req: ClonePolicyRequest,
+    ) -> Result<Policy> {
+        if req.name.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "policy name must be non-empty".to_owned(),
+            ));
+        }
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let source = guard.policies.get(&source_policy_id).cloned().ok_or(
+                    ServerError::NotFound {
+                        resource: "policy",
+                        id: source_policy_id.to_string(),
+                    },
+                )?;
+
+                if guard
+                    .policies
+                    .values()
+                    .any(|p| p.archived_at.is_none() && p.name == req.name)
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "policy `{}` already exists",
+                        req.name
+                    )));
+                }
+
+                let target_sink_id = req.sink_id.unwrap_or(source.sink_id);
+                if !guard.sinks.contains_key(&target_sink_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "sink",
+                        id: target_sink_id.to_string(),
+                    });
+                }
+                let target_environment = req.environment.unwrap_or(source.environment);
+                let target_mode = req.target_mode.unwrap_or(source.target_mode);
+                let target_description = req.description.unwrap_or(source.description);
+
+                let copied_source = if req.copy_rules {
+                    let target_ver = match req.source_version {
+                        Some(v) => Some(v),
+                        None if source.latest_version > 0 => Some(source.latest_version),
+                        None => None,
+                    };
+                    match target_ver {
+                        Some(ver) => {
+                            let pv = guard.policy_versions.get(&(source_policy_id, ver)).ok_or(
+                                ServerError::NotFound {
+                                    resource: "policy_version",
+                                    id: format!("{source_policy_id}:v{ver}"),
+                                },
+                            )?;
+                            let def = pv.definition.clone();
+                            match target_environment {
+                                PolicyEnvironment::ProdAnalytics => {
+                                    validate_policy_definition(target_environment, &def)?;
+                                }
+                                PolicyEnvironment::LowerEnv => {
+                                    validate_policy_definition_with_lookup(
+                                        target_environment,
+                                        &def,
+                                        |schema, table, column| {
+                                            guard.latest_classification_for_column_name(
+                                                source.connection_id,
+                                                schema,
+                                                table,
+                                                column,
+                                            )
+                                        },
+                                    )?;
+                                }
+                            }
+                            let definition_hash = hash_policy_definition(&def)?;
+                            Some((ver, def, definition_hash))
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+
+                let now = Timestamp::now();
+                let new_policy_id = Uuid::new_v4();
+                let (latest_version, latest_version_state, copied_from_version) =
+                    if let Some((source_ver, definition, definition_hash)) = copied_source {
+                        let pv = PolicyVersion {
+                            id: Uuid::new_v4(),
+                            policy_id: new_policy_id,
+                            version: 1,
+                            state: PolicyVersionState::Draft,
+                            author_id: actor.id(),
+                            author_display_name: None,
+                            author_username: None,
+                            definition,
+                            definition_hash,
+                            created_at: now,
+                            submitted_at: None,
+                            finalized_at: None,
+                        };
+                        guard.policy_versions.insert((new_policy_id, 1), pv);
+                        (1, Some(PolicyVersionState::Draft), Some(source_ver))
+                    } else {
+                        (0, None, None)
+                    };
+
+                let cloned = Policy {
+                    id: new_policy_id,
+                    name: req.name,
+                    description: target_description,
+                    connection_id: source.connection_id,
+                    sink_id: target_sink_id,
+                    environment: target_environment,
+                    target_mode,
+                    created_by: actor.id(),
+                    created_at: now,
+                    latest_version,
+                    latest_version_state,
+                    latest_approved_version: None,
+                    archived_at: None,
+                    archived_by: None,
+                };
+                guard.policies.insert(cloned.id, cloned.clone());
+
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "policy.clone".to_owned(),
+                    resource_kind: "policy".to_owned(),
+                    resource_id: cloned.id.to_string(),
+                    metadata: json!({
+                        "name": cloned.name,
+                        "environment": cloned.environment,
+                        "source_policy_id": source_policy_id,
+                        "source_version": copied_from_version,
+                        "copy_rules": req.copy_rules,
+                    }),
+                };
+                (cloned, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn archive_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy> {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) =
+            {
+                let mut guard = self.write()?;
+                let (result, audit_event) =
+                    {
+                        let existing = guard.policies.get(&policy_id).cloned().ok_or(
+                            ServerError::NotFound {
+                                resource: "policy",
+                                id: policy_id.to_string(),
+                            },
+                        )?;
+                        if existing.archived_at.is_some() {
+                            return Err(ServerError::Conflict(format!(
+                                "policy `{}` is already archived",
+                                existing.name
+                            )));
+                        }
+                        if let Some(pipeline) = guard
+                            .pipelines
+                            .values()
+                            .find(|pl| pl.policy_id == policy_id)
+                        {
+                            return Err(ServerError::Conflict(format!(
+                                "policy `{}` cannot be archived while referenced by pipeline `{}`",
+                                existing.name, pipeline.name
+                            )));
+                        }
+                        let policy_version_ids: HashSet<Uuid> = guard
+                            .policy_versions
+                            .range((policy_id, 0)..=(policy_id, u32::MAX))
+                            .map(|(_, pv)| pv.id)
+                            .collect();
+                        if let Some(active_run) = guard.runs.values().find(|run| {
+                            policy_version_ids.contains(&run.policy_version_id)
+                                && matches!(
+                                    run.status,
+                                    RunStatus::Planned | RunStatus::Running | RunStatus::Committing
+                                )
+                        }) {
+                            return Err(ServerError::Conflict(format!(
+                                "policy `{}` cannot be archived while run `{}` is {}",
+                                existing.name,
+                                active_run.id,
+                                run_status_label(active_run.status)
+                            )));
+                        }
+
+                        let archived = Policy {
+                            archived_at: Some(Timestamp::now()),
+                            archived_by: Some(actor.id()),
+                            ..existing
+                        };
+                        guard.policies.insert(policy_id, archived.clone());
+                        let audit_event = AuditEvent {
+                            actor_id: Some(actor.id()),
+                            actor_role: actor.primary_role_label(),
+                            action: "policy.archive".to_owned(),
+                            resource_kind: "policy".to_owned(),
+                            resource_id: policy_id.to_string(),
+                            metadata: json!({"name": archived.name}),
+                        };
+                        (archived, audit_event)
+                    };
+                let audit_rx = audit_permit.enqueue(audit_event);
+                (result, audit_rx)
+            };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn restore_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy> {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let existing =
+                    guard
+                        .policies
+                        .get(&policy_id)
+                        .cloned()
+                        .ok_or(ServerError::NotFound {
+                            resource: "policy",
+                            id: policy_id.to_string(),
+                        })?;
+                if existing.archived_at.is_none() {
+                    return Err(ServerError::Conflict(format!(
+                        "policy `{}` is not archived",
+                        existing.name
+                    )));
+                }
+                if guard.policies.values().any(|p| {
+                    p.id != policy_id && p.archived_at.is_none() && p.name == existing.name
+                }) {
+                    return Err(ServerError::Conflict(format!(
+                        "cannot restore policy `{}` because an active policy with the same name already exists",
+                        existing.name
+                    )));
+                }
+
+                let restored = Policy {
+                    archived_at: None,
+                    archived_by: None,
+                    ..existing
+                };
+                guard.policies.insert(policy_id, restored.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "policy.restore".to_owned(),
+                    resource_kind: "policy".to_owned(),
+                    resource_id: policy_id.to_string(),
+                    metadata: json!({"name": restored.name}),
+                };
+                (restored, audit_event)
             };
             let audit_rx = audit_permit.enqueue(audit_event);
             (result, audit_rx)
@@ -4691,6 +5160,12 @@ impl MetadataStore for InMemoryStore {
                             resource: "policy",
                             id: policy_id.to_string(),
                         })?;
+                    if policy.archived_at.is_some() {
+                        return Err(ServerError::Conflict(format!(
+                            "archived policy `{}` cannot be modified",
+                            policy.name
+                        )));
+                    }
                     (policy.connection_id, policy.environment)
                 };
 
@@ -4774,6 +5249,14 @@ impl MetadataStore for InMemoryStore {
         let (result, audit_rx) = {
             let mut guard = self.write()?;
             let (result, audit_event) = {
+                if let Some(policy) = guard.policies.get(&policy_id)
+                    && policy.archived_at.is_some()
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be modified",
+                        policy.name
+                    )));
+                }
                 let pv = guard.policy_versions.get_mut(&(policy_id, version)).ok_or(
                     ServerError::NotFound {
                         resource: "policy_version",
@@ -4831,6 +5314,12 @@ impl MetadataStore for InMemoryStore {
                             resource: "policy",
                             id: policy_id.to_string(),
                         })?;
+                    if policy.archived_at.is_some() {
+                        return Err(ServerError::Conflict(format!(
+                            "archived policy `{}` cannot be modified",
+                            policy.name
+                        )));
+                    }
                     (policy.connection_id, policy.environment)
                 };
 
@@ -4902,6 +5391,7 @@ impl MetadataStore for InMemoryStore {
                         .map(|v| v.state);
                     if let Some(policy) = guard.policies.get_mut(&policy_id) {
                         policy.latest_version_state = latest_state;
+                        policy.latest_approved_version = Some(version);
                     }
                 }
 
@@ -5003,6 +5493,14 @@ impl MetadataStore for InMemoryStore {
         let (result, audit_rx) = {
             let mut guard = self.write()?;
             let (result, audit_event) = {
+                if let Some(policy) = guard.policies.get(&policy_id)
+                    && policy.archived_at.is_some()
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be modified",
+                        policy.name
+                    )));
+                }
                 let pv = guard.policy_versions.get_mut(&(policy_id, version)).ok_or(
                     ServerError::NotFound {
                         resource: "policy_version",
@@ -5114,29 +5612,88 @@ impl MetadataStore for InMemoryStore {
                 .max()
                 .unwrap_or(policy.latest_version),
         };
-        let pv = guard
-            .policy_versions
-            .get(&(policy_id, target_ver))
-            .map(|pv| guard.enrich_policy_version(pv))
+        guard
+            .build_policy_export(&policy, target_ver)
             .ok_or(ServerError::NotFound {
                 resource: "policy_version",
                 id: format!("{policy_id}:v{target_ver}"),
-            })?;
-        let approvals = guard
-            .approvals
-            .get(&pv.id)
-            .map(|list| {
-                list.iter()
-                    .map(|a| guard.enrich_approval_record(a))
-                    .collect()
             })
-            .unwrap_or_default();
-        Ok(PolicyExport {
-            export_version: "1".to_owned(),
-            policy,
-            version: pv,
-            approvals,
-        })
+    }
+
+    async fn list_approval_queue(
+        &self,
+        show_all: bool,
+        include_policy_ids: &[Uuid],
+        version_id: Option<Uuid>,
+    ) -> Result<Vec<ApprovalQueueEntry>> {
+        let guard = self.read()?;
+        let include_set: HashSet<Uuid> = include_policy_ids.iter().copied().collect();
+        let matched_version: Option<(Uuid, u32)> = version_id.and_then(|vid| {
+            guard
+                .policy_versions
+                .iter()
+                .find(|(_, pv)| pv.id == vid)
+                .map(|(&(pid, ver), _)| (pid, ver))
+        });
+
+        let mut entries = Vec::new();
+        for policy in guard.policies.values() {
+            if policy.latest_version == 0 {
+                continue;
+            }
+            let matched_ver_for_policy =
+                matched_version.and_then(|(pid, ver)| (pid == policy.id).then_some(ver));
+            let explicitly_requested =
+                include_set.contains(&policy.id) || matched_ver_for_policy.is_some();
+            if policy.archived_at.is_some() && !explicitly_requested {
+                continue;
+            }
+
+            let mut hydrated_policy = policy.clone();
+            hydrated_policy.latest_approved_version = guard
+                .policy_versions
+                .range((policy.id, 0)..=(policy.id, u32::MAX))
+                .rev()
+                .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                .map(|((_, v), _)| *v);
+            let baseline_for = |target_ver: u32| -> Option<PolicyExport> {
+                let prev_ver = hydrated_policy
+                    .latest_approved_version
+                    .filter(|&approved| approved < target_ver)
+                    .or_else(|| (target_ver > 1).then_some(target_ver - 1))?;
+                guard.build_policy_export(&hydrated_policy, prev_ver)
+            };
+
+            let include_latest = show_all
+                || hydrated_policy.latest_version_state == Some(PolicyVersionState::InReview)
+                || include_set.contains(&hydrated_policy.id)
+                || matched_ver_for_policy == Some(hydrated_policy.latest_version);
+
+            if include_latest
+                && let Some(current) =
+                    guard.build_policy_export(&hydrated_policy, hydrated_policy.latest_version)
+            {
+                let previous = baseline_for(hydrated_policy.latest_version);
+                entries.push(ApprovalQueueEntry {
+                    policy: hydrated_policy.clone(),
+                    current,
+                    previous,
+                });
+            }
+
+            if let Some(target_ver) = matched_ver_for_policy
+                && target_ver != hydrated_policy.latest_version
+                && let Some(current) = guard.build_policy_export(&hydrated_policy, target_ver)
+            {
+                let previous = baseline_for(target_ver);
+                entries.push(ApprovalQueueEntry {
+                    policy: hydrated_policy.clone(),
+                    current,
+                    previous,
+                });
+            }
+        }
+        Ok(entries)
     }
 
     async fn load_policy_preview_context(
@@ -5429,6 +5986,12 @@ impl MetadataStore for InMemoryStore {
                         resource: "policy",
                         id: req.policy_id.to_string(),
                     })?;
+                if policy.archived_at.is_some() {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be bound to a pipeline",
+                        policy.name
+                    )));
+                }
                 let pv = guard
                     .policy_versions
                     .get(&(req.policy_id, req.policy_version))
@@ -5603,6 +6166,12 @@ impl MetadataStore for InMemoryStore {
                             resource: "policy",
                             id: next_policy_id.to_string(),
                         })?;
+                if policy.archived_at.is_some() {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be bound to a pipeline",
+                        policy.name
+                    )));
+                }
                 let pv = guard
                     .policy_versions
                     .get(&(next_policy_id, next_policy_version))
@@ -5895,10 +6464,11 @@ impl MetadataStore for InMemoryStore {
                     .next_run_after(now)
                     .map_err(|err| ServerError::Internal(err.to_string()))?;
 
-                // Governance check: bound policy version must still exist and remain Approved.
+                // Governance check: bound policy must be active (not archived) and version Approved.
                 let policy_approved = guard
                     .policies
                     .get(&pipeline_snapshot.policy_id)
+                    .filter(|policy| policy.archived_at.is_none())
                     .and_then(|policy| {
                         validate_policy_bindings(
                             policy,
@@ -6480,6 +7050,223 @@ impl MetadataStore for InMemoryStore {
                     metadata: json!({"reason": req.reason}),
                 };
                 (run, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn retry_failed_partitions(
+        &self,
+        actor: &AuthUser,
+        run_id: Uuid,
+        req: RetryFailedPartitionsRequest,
+    ) -> Result<Run> {
+        let additional_attempts = req.additional_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS);
+        if additional_attempts == 0 || additional_attempts > MAX_ADDITIONAL_ATTEMPTS {
+            return Err(ServerError::Validation(format!(
+                "additional_attempts must be between 1 and {MAX_ADDITIONAL_ATTEMPTS}"
+            )));
+        }
+        if let Some(ref ids) = req.partition_ids
+            && ids.is_empty()
+        {
+            return Err(ServerError::Validation(
+                "partition_ids must not be empty when specified".to_owned(),
+            ));
+        }
+
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let policy_version_id = {
+                    let run = guard.runs.get(&run_id).ok_or(ServerError::NotFound {
+                        resource: "run",
+                        id: run_id.to_string(),
+                    })?;
+                    if run.status != RunStatus::Failed {
+                        return Err(ServerError::Conflict(format!(
+                            "cannot retry failed partitions for run `{run_id}` in status {:?}",
+                            run.status
+                        )));
+                    }
+                    if run
+                        .stage_id
+                        .as_deref()
+                        .is_none_or(|stage_id| stage_id.trim().is_empty())
+                    {
+                        return Err(ServerError::Conflict(format!(
+                            "cannot retry failed partitions for run `{run_id}`: no active stage_id"
+                        )));
+                    }
+                    run.policy_version_id
+                };
+
+                let pv = guard
+                    .policy_versions
+                    .values()
+                    .find(|v| v.id == policy_version_id)
+                    .ok_or_else(|| {
+                        ServerError::Conflict(format!(
+                            "cannot retry run `{run_id}`: policy version `{policy_version_id}` no longer exists"
+                        ))
+                    })?;
+                if pv.state != PolicyVersionState::Approved {
+                    return Err(ServerError::Conflict(format!(
+                        "cannot retry run `{run_id}`: policy version `{policy_version_id}` is {:?} and no longer approved",
+                        pv.state
+                    )));
+                }
+                if let Some(policy) = guard.policies.get(&pv.policy_id)
+                    && policy.archived_at.is_some()
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "cannot retry run `{run_id}`: policy `{}` is archived",
+                        policy.name
+                    )));
+                }
+
+                let run_part_entries: Vec<(String, Uuid)> = guard
+                    .partitions_by_run
+                    .get(&run_id)
+                    .map(|entries| entries.iter().cloned().collect())
+                    .unwrap_or_default();
+
+                let mut targeted_row_ids = BTreeSet::new();
+                if let Some(requested_ids) = req.partition_ids {
+                    for raw_id in requested_ids {
+                        let req_id = raw_id.trim();
+                        if req_id.is_empty() {
+                            return Err(ServerError::Validation(
+                                "partition_ids must not contain empty values".to_owned(),
+                            ));
+                        }
+                        let matched = run_part_entries.iter().find_map(|(_, row_id)| {
+                            let part = guard.partitions.get(row_id)?;
+                            if part.partition_id == req_id || part.id.to_string() == req_id {
+                                Some(*row_id)
+                            } else {
+                                None
+                            }
+                        });
+                        let Some(row_id) = matched else {
+                            return Err(ServerError::NotFound {
+                                resource: "run_partition",
+                                id: req_id.to_owned(),
+                            });
+                        };
+                        let part = guard.partitions.get(&row_id).ok_or(ServerError::NotFound {
+                            resource: "run_partition",
+                            id: row_id.to_string(),
+                        })?;
+                        if part.status != PartitionStatus::Failed {
+                            return Err(ServerError::Conflict(format!(
+                                "partition `{}` is in status {:?} and cannot be retried",
+                                part.partition_id, part.status
+                            )));
+                        }
+                        targeted_row_ids.insert(row_id);
+                    }
+                } else {
+                    for (_, row_id) in &run_part_entries {
+                        if let Some(part) = guard.partitions.get(row_id)
+                            && part.status == PartitionStatus::Failed
+                        {
+                            targeted_row_ids.insert(*row_id);
+                        }
+                    }
+                }
+
+                if targeted_row_ids.is_empty() {
+                    return Err(ServerError::Conflict(format!(
+                        "run `{run_id}` has no failed partitions to retry"
+                    )));
+                }
+
+                let mut retried_partition_ids = Vec::with_capacity(targeted_row_ids.len());
+                let mut stale_lease_expiries = Vec::new();
+                for (_, row_id) in &run_part_entries {
+                    if !targeted_row_ids.contains(row_id) {
+                        continue;
+                    }
+                    if let Some(part) = guard.partitions.get_mut(row_id) {
+                        if let Some(exp) = part.lease_expires_at {
+                            stale_lease_expiries.push((exp, *row_id));
+                        }
+                        part.status = PartitionStatus::Pending;
+                        part.lease_owner = None;
+                        part.lease_expires_at = None;
+                        part.error_kind = None;
+                        part.error_detail = None;
+                        part.max_attempts = part.max_attempts.saturating_add(additional_attempts);
+                        retried_partition_ids.push(part.partition_id.clone());
+                    }
+                }
+                for key in stale_lease_expiries {
+                    guard.lease_expiries.remove(&key);
+                }
+
+                // Re-index all pending partitions (both newly retried and previously deactivated)
+                // and restore lease expiry tracking for any still-leased partitions.
+                let mut pending_to_index = Vec::new();
+                let mut active_leases_to_index = Vec::new();
+                for (_, row_id) in &run_part_entries {
+                    if let Some(part) = guard.partitions.get(row_id) {
+                        match part.status {
+                            PartitionStatus::Pending => {
+                                pending_to_index.push((part.partition_id.clone(), *row_id));
+                            }
+                            PartitionStatus::Leased => {
+                                if let Some(exp) = part.lease_expires_at
+                                    && part.attempts < part.max_attempts
+                                {
+                                    active_leases_to_index.push((exp, *row_id));
+                                }
+                            }
+                            PartitionStatus::Completed | PartitionStatus::Failed => {}
+                        }
+                    }
+                }
+                let requeued_pending_count = pending_to_index.len();
+                for (partition_id, row_id) in pending_to_index {
+                    guard.index_pending_partition(run_id, partition_id, row_id);
+                }
+                for key in active_leases_to_index {
+                    guard.lease_expiries.insert(key);
+                }
+
+                if let Some(run) = guard.runs.get_mut(&run_id) {
+                    run.status = RunStatus::Running;
+                    run.finished_at = None;
+                }
+
+                let mut updated_run =
+                    guard
+                        .runs
+                        .get(&run_id)
+                        .cloned()
+                        .ok_or(ServerError::NotFound {
+                            resource: "run",
+                            id: run_id.to_string(),
+                        })?;
+                updated_run.partitions = guard.run_partitions_for(run_id);
+
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "run.retry_failed".to_owned(),
+                    resource_kind: "run".to_owned(),
+                    resource_id: run_id.to_string(),
+                    metadata: json!({
+                        "retried_partition_ids": retried_partition_ids,
+                        "additional_attempts": additional_attempts,
+                        "requeued_pending_count": requeued_pending_count,
+                    }),
+                };
+                (updated_run, audit_event)
             };
             let audit_rx = audit_permit.enqueue(audit_event);
             (result, audit_rx)
@@ -14838,5 +15625,696 @@ mod tests {
             complete_elapsed,
             complete_elapsed / 5,
         );
+    }
+
+    async fn setup_retry_test_pipeline(
+        store: &InMemoryStore,
+        op: &AuthUser,
+        approver: &AuthUser,
+        suffix: &str,
+    ) -> (Uuid, Uuid, Uuid) {
+        let conn = store
+            .create_connection(
+                op,
+                CreateConnectionRequest {
+                    name: format!("conn-retry-{suffix}"),
+                    kind: "postgres".to_owned(),
+                    config: json!({"host": "pg-synth.local", "database": "synth"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                op,
+                CreateSinkRequest {
+                    name: format!("sink-retry-{suffix}"),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({"host": "ch-synth.local", "database": "synth"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+        let policy = store
+            .create_policy(
+                op,
+                CreatePolicyRequest {
+                    name: format!("policy-retry-{suffix}"),
+                    description: "synthetic retry policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("create policy");
+        let pv = store
+            .create_policy_version(
+                op,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_single_col_policy_def(
+                        "dbo",
+                        "Patients",
+                        "patient_id",
+                        Some(ClassificationLabel::Public),
+                        ColumnAction::Keep,
+                    ),
+                },
+            )
+            .await
+            .expect("create policy version");
+        store
+            .submit_policy_version(op, policy.id, pv.version)
+            .await
+            .expect("submit policy version");
+        store
+            .approve_policy_version(
+                approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved for synthetic retry test".to_owned(),
+                },
+            )
+            .await
+            .expect("approve policy version");
+        let pipe = store
+            .create_pipeline(
+                op,
+                CreatePipelineRequest {
+                    name: format!("pipe-retry-{suffix}"),
+                    connection_id: conn.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    sink_id: sink.id,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    schedule_cron: None,
+                },
+            )
+            .await
+            .expect("create pipeline");
+        (pipe.id, policy.id, pv.id)
+    }
+
+    #[tokio::test]
+    async fn retry_failed_partitions_requeues_unfinished_preserves_completed_and_commits() {
+        use crate::models::PartitionWriteManifest;
+
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-retry", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-retry", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "full").await;
+
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(3),
+                },
+            )
+            .await
+            .expect("start run");
+        assert_eq!(run.partitions.len(), 3);
+        let t0 = Timestamp::now();
+
+        // Lease and complete partition 0.
+        let p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-1".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p0")
+            .expect("p0 leased");
+        let p0_manifest = PartitionWriteManifest {
+            partition_id: p0.partition_id.clone(),
+            rows_in: 120,
+            rows_out: 115,
+            bytes_written: 4096,
+            artifact_ids: vec!["block-p0".to_owned()],
+        };
+        store
+            .complete_partition(
+                p0.id,
+                CompletePartitionRequest {
+                    worker_id: "worker-1".to_owned(),
+                    write_manifest: p0_manifest.clone(),
+                    lineage_edges: vec![ReportedLineageEdge {
+                        source_table: "dbo.Patients".to_owned(),
+                        source_column: "patient_id".to_owned(),
+                        rule: "pass".to_owned(),
+                        dest_table: "dbo.Patients".to_owned(),
+                        dest_column: "patient_id".to_owned(),
+                    }],
+                },
+            )
+            .await
+            .expect("complete p0");
+
+        // Lease partition 1, persist a checkpoint, then fail it terminally (partition 2 stays Pending).
+        let p1 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-2".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p1")
+            .expect("p1 leased");
+        let saved_checkpoint = json!({"batch": 42, "last_key": "k-42"});
+        store
+            .heartbeat_partition(
+                p1.id,
+                HeartbeatRequest {
+                    worker_id: "worker-2".to_owned(),
+                    lease_ttl_secs: Some(60),
+                    checkpoint: Some(saved_checkpoint.clone()),
+                },
+                t0,
+            )
+            .await
+            .expect("heartbeat p1");
+        store
+            .fail_partition(
+                p1.id,
+                FailPartitionRequest {
+                    worker_id: "worker-2".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "sink write timeout".to_owned(),
+                    retryable: false,
+                },
+            )
+            .await
+            .expect("fail p1");
+
+        // Run is failed and no partition can be leased while failed.
+        let failed = store.get_run(run.id).await.expect("get failed run");
+        assert_eq!(failed.status, RunStatus::Failed);
+        assert!(failed.finished_at.is_some());
+        assert!(
+            store
+                .lease_next_partition(
+                    LeasePartitionRequest {
+                        worker_id: "worker-3".to_owned(),
+                        run_id: Some(run.id),
+                        lease_ttl_secs: Some(60),
+                    },
+                    t0,
+                )
+                .await
+                .expect("lease while failed")
+                .is_none()
+        );
+
+        // Retry failed partitions in place.
+        let retried = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect("retry failed partitions");
+        assert_eq!(retried.status, RunStatus::Running);
+        assert!(retried.finished_at.is_none());
+        assert_eq!(retried.rows_in, 120);
+        assert_eq!(retried.rows_out, 115);
+        assert_eq!(retried.bytes_written, 4096);
+
+        let p0_after = retried.partitions.iter().find(|p| p.id == p0.id).unwrap();
+        assert_eq!(p0_after.status, PartitionStatus::Completed);
+        assert_eq!(p0_after.write_manifest.as_ref(), Some(&p0_manifest));
+
+        let p1_after = retried.partitions.iter().find(|p| p.id == p1.id).unwrap();
+        assert_eq!(p1_after.status, PartitionStatus::Pending);
+        assert_eq!(p1_after.attempts, 1);
+        assert_eq!(p1_after.max_attempts, DEFAULT_MAX_ATTEMPTS * 2);
+        assert!(p1_after.lease_owner.is_none());
+        assert!(p1_after.lease_expires_at.is_none());
+        assert!(p1_after.error_kind.is_none());
+        assert!(p1_after.error_detail.is_none());
+        assert_eq!(p1_after.checkpoint, Some(saved_checkpoint));
+
+        // Audit log contains signed run.retry_failed entry with actor and retried partition IDs.
+        let audit = store
+            .list_audit(AuditListParams {
+                action: Some("run.retry_failed".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("list audit");
+        assert_eq!(audit.entries.len(), 1);
+        assert_eq!(audit.entries[0].actor_id, Some(op.id()));
+        assert_eq!(audit.entries[0].resource_id, run.id.to_string());
+        assert_eq!(
+            audit.entries[0].metadata["retried_partition_ids"],
+            json!([p1.partition_id])
+        );
+
+        // Workers lease ONLY the two unfinished partitions (p1 and p2), never p0.
+        let mut leased_ids = Vec::new();
+        while let Some(part) = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-recovery".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease recovered")
+        {
+            assert_ne!(part.id, p0.id, "completed partition must not be re-leased");
+            leased_ids.push(part.id);
+            store
+                .complete_partition(
+                    part.id,
+                    CompletePartitionRequest {
+                        worker_id: "worker-recovery".to_owned(),
+                        write_manifest: PartitionWriteManifest {
+                            partition_id: part.partition_id.clone(),
+                            rows_in: 100,
+                            rows_out: 100,
+                            bytes_written: 2048,
+                            artifact_ids: vec![format!("block-{}", part.partition_id)],
+                        },
+                        lineage_edges: vec![],
+                    },
+                )
+                .await
+                .expect("complete recovered partition");
+        }
+        assert_eq!(leased_ids.len(), 2);
+
+        // Commit succeeds and compliance report totals match exact sum without double counting.
+        let committed = store
+            .commit_run(
+                &op,
+                run.id,
+                CommitRunRequest {
+                    commit_id: "commit-recovered-1".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                },
+            )
+            .await
+            .expect("commit recovered run");
+        assert_eq!(committed.status, RunStatus::Committed);
+        assert_eq!(committed.rows_in, 320);
+        assert_eq!(committed.rows_out, 315);
+        assert_eq!(committed.bytes_written, 4096 + 2048 * 2);
+
+        let report = store
+            .get_compliance_report(run.id)
+            .await
+            .expect("compliance report");
+        assert_eq!(report.rows_in, 320);
+        assert_eq!(report.rows_out, 315);
+        assert!(report.leak_scan_passed);
+
+        let lineage = store.get_lineage(run.id).await.expect("lineage");
+        assert_eq!(lineage.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retry_failed_partitions_enforces_guardrails_and_single_partition_targeting() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-guard", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-guard", vec![Role::Approver]).await;
+        let (pipe_id, policy_id, _) =
+            setup_retry_test_pipeline(&store, &op, &approver, "guard").await;
+        let t0 = Timestamp::now();
+
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect("start run");
+
+        // Planned run -> 409 Conflict.
+        let err = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect_err("planned run cannot retry");
+        assert!(matches!(err, ServerError::Conflict(_)));
+
+        // Validation: additional_attempts == 0 or empty partition_ids -> Validation error.
+        let err = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: None,
+                    additional_attempts: Some(0),
+                },
+            )
+            .await
+            .expect_err("zero additional_attempts rejected");
+        assert!(matches!(err, ServerError::Validation(_)));
+
+        let err = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![]),
+                    additional_attempts: None,
+                },
+            )
+            .await
+            .expect_err("empty partition_ids rejected");
+        assert!(matches!(err, ServerError::Validation(_)));
+
+        // Lease p0 -> run is Running -> 409 Conflict.
+        let p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w1".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p0")
+            .expect("p0");
+        let err = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect_err("running run cannot retry");
+        assert!(matches!(err, ServerError::Conflict(_)));
+
+        // Fail p0 terminally -> run becomes Failed.
+        store
+            .fail_partition(
+                p0.id,
+                FailPartitionRequest {
+                    worker_id: "w1".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "timeout".to_owned(),
+                    retryable: false,
+                },
+            )
+            .await
+            .expect("fail p0");
+
+        // Unknown partition ID -> NotFound.
+        let err = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec!["does-not-exist".to_owned()]),
+                    additional_attempts: None,
+                },
+            )
+            .await
+            .expect_err("unknown partition rejected");
+        assert!(matches!(err, ServerError::NotFound { .. }));
+
+        // Missing stage_id -> Conflict.
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.runs.get_mut(&run.id).unwrap().stage_id = None;
+        }
+        let err = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect_err("missing stage_id rejected");
+        assert!(matches!(err, ServerError::Conflict(_)));
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.runs.get_mut(&run.id).unwrap().stage_id = Some("stage_restored".to_owned());
+        }
+
+        // Single-partition retry by partition_id with custom additional_attempts succeeds.
+        let retried = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![p0.partition_id.clone()]),
+                    additional_attempts: Some(2),
+                },
+            )
+            .await
+            .expect("single partition retry");
+        let p0_retried = retried.partitions.iter().find(|p| p.id == p0.id).unwrap();
+        assert_eq!(p0_retried.max_attempts, DEFAULT_MAX_ATTEMPTS + 2);
+        assert_eq!(p0_retried.status, PartitionStatus::Pending);
+
+        // Fail again and retire the policy version by approving v2 -> retry rejected with Conflict.
+        let p0_re = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w2".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("re-lease p0")
+            .expect("p0_re");
+        store
+            .fail_partition(
+                p0_re.id,
+                FailPartitionRequest {
+                    worker_id: "w2".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "timeout 2".to_owned(),
+                    retryable: false,
+                },
+            )
+            .await
+            .expect("fail p0 again");
+
+        let pv2 = store
+            .create_policy_version(
+                &op,
+                policy_id,
+                CreatePolicyVersionRequest {
+                    definition: mk_single_col_policy_def(
+                        "dbo",
+                        "Patients",
+                        "patient_id",
+                        Some(ClassificationLabel::Public),
+                        ColumnAction::Keep,
+                    ),
+                },
+            )
+            .await
+            .expect("create pv2");
+        store
+            .submit_policy_version(&op, policy_id, pv2.version)
+            .await
+            .expect("submit pv2");
+        store
+            .approve_policy_version(
+                &approver,
+                policy_id,
+                pv2.version,
+                ApprovalDecisionRequest {
+                    comment: "supersede v1".to_owned(),
+                },
+            )
+            .await
+            .expect("approve pv2");
+
+        let err = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect_err("retired policy version rejected");
+        assert!(matches!(err, ServerError::Conflict(_)));
+
+        // Aborted run -> 409 Conflict.
+        store
+            .abort_run(
+                &op,
+                run.id,
+                AbortRunRequest {
+                    reason: "cancelled".to_owned(),
+                },
+            )
+            .await
+            .expect("abort run");
+        let err = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect_err("aborted run cannot retry");
+        assert!(matches!(err, ServerError::Conflict(_)));
+    }
+
+    #[tokio::test]
+    async fn list_policies_populates_latest_approved_version_across_lifecycle() {
+        let store = InMemoryStore::new();
+        let author = mk_fast_user(&store, "steward", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "approver", vec![Role::Approver]).await;
+        let conn = store
+            .create_connection(
+                &author,
+                CreateConnectionRequest {
+                    name: "policy-ver-src".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"bucket": "synthetic-bucket"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &author,
+                CreateSinkRequest {
+                    name: "policy-ver-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+        let policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "latest-approved-test".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        assert_eq!(policy.latest_approved_version, None);
+
+        let def = mk_single_col_policy_def(
+            "dbo",
+            "patients",
+            "city",
+            Some(ClassificationLabel::Public),
+            ColumnAction::Keep,
+        );
+
+        // v1 draft + submit: still None until approved.
+        let v1 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: def.clone(),
+                },
+            )
+            .await
+            .expect("create v1");
+        store
+            .submit_policy_version(&author, policy.id, v1.version)
+            .await
+            .expect("submit v1");
+        let listed = store.list_policies(false).await.expect("list after v1 submit");
+        let listed_policy = listed.iter().find(|p| p.id == policy.id).expect("policy");
+        assert_eq!(listed_policy.latest_approved_version, None);
+
+        // Approve v1 -> latest_approved_version == Some(1).
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v1.version,
+                ApprovalDecisionRequest {
+                    comment: "v1 ok".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v1");
+        let listed = store.list_policies(false).await.expect("list after v1 approve");
+        let listed_policy = listed.iter().find(|p| p.id == policy.id).expect("policy");
+        assert_eq!(listed_policy.latest_approved_version, Some(1));
+
+        // v2 rejected -> latest_approved_version remains Some(1).
+        let v2 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: def.clone(),
+                },
+            )
+            .await
+            .expect("create v2");
+        store
+            .submit_policy_version(&author, policy.id, v2.version)
+            .await
+            .expect("submit v2");
+        store
+            .reject_policy_version(
+                &approver,
+                policy.id,
+                v2.version,
+                ApprovalDecisionRequest {
+                    comment: "needs adjustment".to_owned(),
+                },
+            )
+            .await
+            .expect("reject v2");
+
+        // v3 in_review -> latest_approved_version remains Some(1).
+        let v3 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest { definition: def },
+            )
+            .await
+            .expect("create v3");
+        store
+            .submit_policy_version(&author, policy.id, v3.version)
+            .await
+            .expect("submit v3");
+        let listed = store.list_policies(false).await.expect("list after v3 submit");
+        let listed_policy = listed.iter().find(|p| p.id == policy.id).expect("policy");
+        assert_eq!(listed_policy.latest_version, 3);
+        assert_eq!(
+            listed_policy.latest_version_state,
+            Some(PolicyVersionState::InReview)
+        );
+        assert_eq!(listed_policy.latest_approved_version, Some(1));
+
+        // Approve v3 -> latest_approved_version advances to Some(3).
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v3.version,
+                ApprovalDecisionRequest {
+                    comment: "v3 ok".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v3");
+        let listed = store.list_policies(false).await.expect("list after v3 approve");
+        let listed_policy = listed.iter().find(|p| p.id == policy.id).expect("policy");
+        assert_eq!(listed_policy.latest_approved_version, Some(3));
     }
 }

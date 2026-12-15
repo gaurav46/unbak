@@ -1913,6 +1913,15 @@ pub struct Policy {
     /// Lifecycle state of the latest policy version (`None` if `latest_version == 0`).
     #[serde(default)]
     pub latest_version_state: Option<PolicyVersionState>,
+    /// Highest approved policy version number (`None` if no version has been approved yet).
+    #[serde(default)]
+    pub latest_approved_version: Option<u32>,
+    /// Timestamp when the policy was soft-archived (`None` if active).
+    #[serde(default)]
+    pub archived_at: Option<Timestamp>,
+    /// User ID that archived the policy (`None` if active).
+    #[serde(default)]
+    pub archived_by: Option<Uuid>,
 }
 
 /// Request body for `POST /api/policies`.
@@ -1931,6 +1940,58 @@ pub struct CreatePolicyRequest {
     pub environment: PolicyEnvironment,
     /// Target write mode.
     pub target_mode: TargetMode,
+}
+
+/// Request body for `PATCH /api/policies/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdatePolicyRequest {
+    /// Optional updated policy name (must be non-empty and unique among active policies).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional updated human-readable description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional updated source connection ID (allowed only when `latest_version == 0` and unbound).
+    #[serde(default)]
+    pub connection_id: Option<Uuid>,
+    /// Optional updated target sink ID (allowed only when `latest_version == 0` and unbound).
+    #[serde(default)]
+    pub sink_id: Option<Uuid>,
+    /// Optional updated environment tag (allowed only when `latest_version == 0` and unbound).
+    #[serde(default)]
+    pub environment: Option<PolicyEnvironment>,
+    /// Optional updated target mode (allowed only when `latest_version == 0` and unbound).
+    #[serde(default)]
+    pub target_mode: Option<TargetMode>,
+}
+
+const fn default_copy_rules() -> bool {
+    true
+}
+
+/// Request body for `POST /api/policies/{id}/clone`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClonePolicyRequest {
+    /// Unique policy name for the clone (among active policies).
+    pub name: String,
+    /// Optional description (defaults to source policy's description when omitted).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional target environment (defaults to source policy's environment when omitted).
+    #[serde(default)]
+    pub environment: Option<PolicyEnvironment>,
+    /// Optional target sink ID (defaults to source policy's sink when omitted).
+    #[serde(default)]
+    pub sink_id: Option<Uuid>,
+    /// Optional target mode (defaults to source policy's target mode when omitted).
+    #[serde(default)]
+    pub target_mode: Option<TargetMode>,
+    /// When `true` (default), copies rules from `source_version` (or latest version) into a new `v1` draft.
+    #[serde(default = "default_copy_rules")]
+    pub copy_rules: bool,
+    /// Optional explicit source version to copy when `copy_rules` is `true` (defaults to latest version).
+    #[serde(default)]
+    pub source_version: Option<u32>,
 }
 
 /// Immutable policy version row.
@@ -2032,6 +2093,17 @@ pub struct PolicyExport {
     pub version: PolicyVersion,
     /// Associated approval records.
     pub approvals: Vec<ApprovalRecord>,
+}
+
+/// Aggregated approval queue entry returned by `GET /api/approvals/queue`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovalQueueEntry {
+    /// Policy metadata.
+    pub policy: Policy,
+    /// Export bundle for the policy version under review (or requested version).
+    pub current: PolicyExport,
+    /// Export bundle for the immediately preceding version (`current.version.version - 1`), if any.
+    pub previous: Option<PolicyExport>,
 }
 
 /// Maximum number of sample values evaluated per column in `POST /api/policies/{id}/preview`.
@@ -2498,6 +2570,18 @@ const fn default_true() -> bool {
 pub struct AbortRunRequest {
     /// Value-free operational reason for aborting the run.
     pub reason: String,
+}
+
+/// Request body for `POST /api/runs/{id}/retry-failed`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RetryFailedPartitionsRequest {
+    /// Optional list of failed partition IDs (either `partition_id` or row UUID) to retry.
+    /// When omitted, all failed partitions in the run are retried.
+    #[serde(default)]
+    pub partition_ids: Option<Vec<String>>,
+    /// Optional additional attempts to grant each retried partition (default: 3, range: 1..=100).
+    #[serde(default)]
+    pub additional_attempts: Option<u32>,
 }
 
 /// Request body for `POST /api/worker/lease`.

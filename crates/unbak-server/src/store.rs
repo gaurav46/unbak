@@ -14,15 +14,16 @@ use crate::audit::AuditEvent;
 use crate::auth::{Argon2Limiter, AuthUser, ZeroizingSecret};
 use crate::error::{Result, ServerError};
 use crate::models::{
-    AbortRunRequest, AffectedPolicyRef, ApiTokenSummary, ApprovalDecisionRequest, AuditEntry,
-    AuditListResponse, AuditVerifyResponse, CatalogColumnDto, CatalogResponse, CatalogTableDto,
-    ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
-    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
-    CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceReport, Connection,
-    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
-    CreateClassificationRulePackRequest, CreateConnectionRequest, CreatePipelineRequest,
-    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
-    CreateSinkRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    AbortRunRequest, AffectedPolicyRef, ApiTokenSummary, ApprovalDecisionRequest,
+    ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse, CatalogColumnDto,
+    CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
+    ClassificationRulePackRecord, ClassificationSuggestion, ClonePolicyRequest, ColumnAction,
+    CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
+    CompletePartitionRequest, ComplianceReport, Connection, ConnectionOverview,
+    CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
+    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    CreateUserRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
     DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
     DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
@@ -30,12 +31,13 @@ use crate::models::{
     PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
     PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
     PqcEncryptedEnvelope, PqcPublicKeysResponse, ResolveSchemaChangeRequest,
-    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition, RunStatus,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
+    Run, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest,
     UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 
@@ -489,6 +491,15 @@ pub trait MetadataStore: Send + Sync {
         req: UnmaskSampleRequest,
     ) -> Result<UnmaskSampleResponse>;
 
+    /// Resolve typed navigation context (`connection_id` and `snapshot_id`) for a classification
+    /// suggestion or sample handle without returning any raw sample values.
+    async fn get_suggestion_route_context(
+        &self,
+        _suggestion_id: Uuid,
+    ) -> Result<Option<crate::events::RealtimeEventRouteContext>> {
+        Ok(None)
+    }
+
     /// List read-only built-in classification rule packs (`hipaa-18`, `secrets`) alongside
     /// persisted custom rule packs.
     async fn list_classification_rule_packs(&self) -> Result<Vec<ClassificationRulePackRecord>>;
@@ -515,11 +526,33 @@ pub trait MetadataStore: Send + Sync {
         pack_id: Uuid,
     ) -> Result<DeleteClassificationRulePackResponse>;
 
-    /// List all policies.
-    async fn list_policies(&self) -> Result<Vec<Policy>>;
+    /// List governance policies (active only by default; include archived when `include_archived` is `true`).
+    async fn list_policies(&self, include_archived: bool) -> Result<Vec<Policy>>;
 
     /// Create a policy header and append an audit entry.
     async fn create_policy(&self, actor: &AuthUser, req: CreatePolicyRequest) -> Result<Policy>;
+
+    /// Update metadata (and bindings if `latest_version == 0` and unbound) on an active policy.
+    async fn update_policy(
+        &self,
+        actor: &AuthUser,
+        policy_id: Uuid,
+        req: UpdatePolicyRequest,
+    ) -> Result<Policy>;
+
+    /// Atomically clone a policy header and optionally copy rules as a fresh `v1` draft.
+    async fn clone_policy(
+        &self,
+        actor: &AuthUser,
+        source_policy_id: Uuid,
+        req: ClonePolicyRequest,
+    ) -> Result<Policy>;
+
+    /// Soft-archive an unbound policy with no active runs.
+    async fn archive_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy>;
+
+    /// Restore a soft-archived policy if its name does not collide with an active policy.
+    async fn restore_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy>;
 
     /// List versions of a policy sorted by version descending, optionally filtered by lifecycle state.
     async fn list_policy_versions(
@@ -565,6 +598,18 @@ pub trait MetadataStore: Send + Sync {
 
     /// Export a policy and its latest approved (or requested) version.
     async fn export_policy(&self, policy_id: Uuid, version: Option<u32>) -> Result<PolicyExport>;
+
+    /// List aggregated approval queue entries for policies with versions.
+    ///
+    /// By default returns policies whose latest version is `in_review`, plus any policy in
+    /// `include_policy_ids` and any entry matching `version_id`. When `show_all` is `true`,
+    /// includes every policy with at least one version.
+    async fn list_approval_queue(
+        &self,
+        show_all: bool,
+        include_policy_ids: &[Uuid],
+        version_id: Option<Uuid>,
+    ) -> Result<Vec<ApprovalQueueEntry>>;
 
     /// Load catalog column metadata, reviewed classifications, and cached samples (masked by
     /// default; audited unmasked only when `req.use_unmasked` is `true`) for a stateless column
@@ -651,6 +696,15 @@ pub trait MetadataStore: Send + Sync {
 
     /// Abort a run before commit and append an audit entry.
     async fn abort_run(&self, actor: &AuthUser, run_id: Uuid, req: AbortRunRequest) -> Result<Run>;
+
+    /// Retry failed partitions in place on an existing failed run, re-queuing unfinished work
+    /// while preserving completed partitions, manifests, totals, and lineage.
+    async fn retry_failed_partitions(
+        &self,
+        actor: &AuthUser,
+        run_id: Uuid,
+        req: RetryFailedPartitionsRequest,
+    ) -> Result<Run>;
 
     /// Fetch the immutable compliance report for a committed run.
     async fn get_compliance_report(&self, run_id: Uuid) -> Result<ComplianceReport>;

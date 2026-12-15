@@ -1872,6 +1872,46 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(failed_run["status"], "failed");
 
+    // Viewer cannot retry failed partitions (403).
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/runs/{run_b_id}/retry-failed"),
+        Some(&viewer_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Retrying an aborted run returns 409 Conflict.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/runs/{run_a_id}/retry-failed"),
+        Some(&op_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Operator retries failed partitions on Run B -> transitions back to running.
+    let (st, retried_b) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/runs/{run_b_id}/retry-failed"),
+        Some(&op_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(retried_b["status"], "running");
+    assert!(retried_b["finished_at"].is_null());
+    assert_eq!(retried_b["partitions"][0]["status"], "pending");
+    assert_eq!(retried_b["partitions"][0]["attempts"], 2);
+    assert_eq!(retried_b["partitions"][0]["max_attempts"], 6);
+    assert!(retried_b["partitions"][0]["error_kind"].is_null());
+    assert!(retried_b["partitions"][0]["error_detail"].is_null());
+
     // Run C: commit without snapshot_id (falls back to definition_hash & "unclassified" in compliance report),
     // then verify aborting an already-committed run returns 409 Conflict.
     let (st, run_c) = send_json(
@@ -4554,5 +4594,314 @@ async fn keys_metadata_rbac_and_optional_kek_id_defaulting() {
         err["error"]["message"]
             .as_str()
             .is_some_and(|m| m.contains("kek-does-not-exist"))
+    );
+}
+
+#[tokio::test]
+async fn approvals_queue_enforces_rbac_and_filters_by_query_params() {
+    let h = setup_harness().await;
+
+    // 1. Unauthenticated request returns 401.
+    let (st, _) = send_json(&h.app, Method::GET, "/api/approvals/queue", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 2. Authenticated user without `catalog:read` returns 403.
+    let (st, no_read_user) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/users",
+        Some(&h.admin_tok),
+        Some(json!({
+            "username": "no_catalog_read",
+            "display_name": "No Catalog Read",
+            "password": "TestPassword!1234",
+            "roles": ["viewer"],
+            "permission_overrides": [{ "permission": "catalog:read", "effect": "deny" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create user: {no_read_user}");
+    let (st, login_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "no_catalog_read", "password": "TestPassword!1234" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "login: {login_body}");
+    let no_read_tok = login_body["access_token"]
+        .as_str()
+        .expect("access_token")
+        .to_owned();
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/approvals/queue",
+        Some(&no_read_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. Malformed query params return 422 Validation with structured JSON.
+    for bad_url in [
+        "/api/approvals/queue?show_all=maybe",
+        "/api/approvals/queue?include_policy_id=not-a-uuid",
+        "/api/approvals/queue?version_id=not-a-uuid",
+        "/api/approvals/queue?show_all=true&show_all=false",
+    ] {
+        let (st, err) = send_json(&h.app, Method::GET, bad_url, Some(&h.viewer_tok), None).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "url={bad_url}: {err}");
+        assert_eq!(err["error"]["code"], "validation_error");
+    }
+
+    // 4. Create connection, sink, and 4 policies:
+    //    - policy_in_review: v1 approved, v2 in_review (previous = v1)
+    //    - policy_draft: v1 draft (previous = null)
+    //    - policy_approved: v1 approved (previous = null)
+    //    - policy_unversioned: latest_version = 0 (always excluded)
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({ "name": "aq-conn", "kind": "mssql-bak", "config": { "path": "a.bak" } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id = conn["id"].as_str().expect("conn id").to_owned();
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({ "name": "aq-sink", "kind": "clickhouse", "config": {} })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id = sink["id"].as_str().expect("sink id").to_owned();
+
+    let def = json!({
+        "definition": {
+            "tables": [{
+                "schema_name": "dbo",
+                "table_name": "claims",
+                "columns": [{
+                    "column": "claim_id",
+                    "classification": "public",
+                    "action": "keep"
+                }]
+            }]
+        }
+    });
+
+    let create_policy = |name: &'static str| {
+        let app = h.app.clone();
+        let tok = h.steward_tok.clone();
+        let conn_id = conn_id.clone();
+        let sink_id = sink_id.clone();
+        async move {
+            let (st, p) = send_json(
+                &app,
+                Method::POST,
+                "/api/policies",
+                Some(&tok),
+                Some(json!({
+                    "name": name,
+                    "description": "",
+                    "environment": "lower-env",
+                    "target_mode": "lake",
+                    "connection_id": conn_id,
+                    "sink_id": sink_id
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED);
+            p["id"].as_str().expect("policy id").to_owned()
+        }
+    };
+
+    let p_review = create_policy("aq-in-review").await;
+    let p_draft = create_policy("aq-draft").await;
+    let p_approved = create_policy("aq-approved").await;
+    let _p_empty = create_policy("aq-unversioned").await;
+
+    // p_review: v1 approved, v2 in_review
+    let (st, p_review_v1) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{p_review}/versions"),
+        Some(&h.steward_tok),
+        Some(def.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let p_review_v1_id = p_review_v1["id"].as_str().expect("v1 id").to_owned();
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{p_review}/versions/1/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{p_review}/versions/1/approve"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "Approve v1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{p_review}/versions"),
+        Some(&h.steward_tok),
+        Some(def.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{p_review}/versions/2/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // p_draft: v1 draft
+    let (st, p_draft_v1) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{p_draft}/versions"),
+        Some(&h.steward_tok),
+        Some(def.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let p_draft_v1_id = p_draft_v1["id"].as_str().expect("draft v1 id").to_owned();
+
+    // p_approved: v1 approved
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{p_approved}/versions"),
+        Some(&h.steward_tok),
+        Some(def),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{p_approved}/versions/1/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{p_approved}/versions/1/approve"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "Approved solo" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 5. Default query returns only `in_review` policy with current (v2) and previous (v1, enriched).
+    let (st, default_q) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/approvals/queue",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let items = default_q.as_array().expect("queue array");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["policy"]["id"], p_review);
+    assert_eq!(items[0]["current"]["version"]["version"], 2);
+    assert_eq!(items[0]["current"]["version"]["author_username"], "steward");
+    assert_eq!(items[0]["previous"]["version"]["version"], 1);
+    assert_eq!(
+        items[0]["previous"]["approvals"][0]["approver_username"],
+        "approver"
+    );
+
+    // 6. `show_all=true` returns all 3 versioned policies (excluding unversioned).
+    let (st, all_q) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/approvals/queue?show_all=true",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let all_items = all_q.as_array().expect("show_all array");
+    assert_eq!(all_items.len(), 3);
+    assert!(
+        all_items
+            .iter()
+            .any(|e| e["policy"]["id"] == p_draft && e["previous"].is_null())
+    );
+
+    // 7. Repeatable `include_policy_id` includes explicitly requested policies without show_all.
+    let (st, inc_q) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/approvals/queue?include_policy_id={p_draft}&include_policy_id={p_approved}"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(inc_q.as_array().expect("inc array").len(), 3);
+
+    // 8. `version_id` deep-link resolves a draft version without forcing `show_all`.
+    let (st, ver_q) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/approvals/queue?version_id={p_draft_v1_id}"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ver_items = ver_q.as_array().expect("version_id array");
+    assert_eq!(ver_items.len(), 2);
+    assert!(
+        ver_items
+            .iter()
+            .any(|e| e["current"]["version"]["id"] == p_draft_v1_id)
+    );
+    assert!(!ver_items.iter().any(|e| e["policy"]["id"] == p_approved));
+
+    // 9. `version_id` for a historical version returns that version alongside the in_review latest.
+    let (st, hist_q) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/approvals/queue?version_id={p_review_v1_id}"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let hist_items = hist_q.as_array().expect("historical version_id array");
+    assert_eq!(hist_items.len(), 2);
+    assert!(
+        hist_items
+            .iter()
+            .any(|e| e["current"]["version"]["id"] == p_review_v1_id)
     );
 }

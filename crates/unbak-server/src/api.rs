@@ -4,7 +4,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
@@ -30,30 +31,31 @@ use crate::events::{
     EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind, ws_events_handler,
 };
 use crate::models::{
-    AbortRunRequest, ApiTokenSummary, ApprovalDecisionRequest, AuditEntry, AuditListResponse,
-    AuditVerifyResponse, CatalogResponse, ChangePasswordRequest, ChangePasswordResponse,
-    ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion, CommitRunRequest,
-    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
-    ComplianceReport, Connection, ConnectionOverview, ConnectionTestResponse,
-    CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
-    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
-    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    CreateUserRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
-    DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
-    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
-    HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest, KeyMetadataResponse,
-    LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
-    LeasePartitionResponse, LineageEdge, LoginRequest, LoginResponse, LogoutResponse, Permission,
-    PermissionInfo, Pipeline, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
-    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
-    ResetPasswordRequest, ResolveSchemaChangeRequest, ReviewClassificationRequest,
-    RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    AbortRunRequest, ApiTokenSummary, ApprovalDecisionRequest, ApprovalQueueEntry, AuditEntry,
+    AuditListResponse, AuditVerifyResponse, CatalogResponse, ChangePasswordRequest,
+    ChangePasswordResponse, ClassificationRecord, ClassificationRulePackRecord,
+    ClassificationSuggestion, ClonePolicyRequest, CommitRunRequest, CompleteDiscoveryJobRequest,
+    CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceReport, Connection,
+    ConnectionOverview, ConnectionTestResponse, CreateApiTokenRequest, CreateApiTokenResponse,
+    CreateClassificationRulePackRequest, CreateConnectionRequest, CreatePipelineRequest,
+    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
+    CreateSinkRequest, CreateUserRequest, DeleteClassificationRulePackResponse,
+    DeleteConnectionResponse, DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse,
+    DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest,
+    FailPartitionRequest, HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    KeyMetadataResponse, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse,
+    LeasePartitionRequest, LeasePartitionResponse, LineageEdge, LoginRequest, LoginResponse,
+    LogoutResponse, Permission, PermissionInfo, Pipeline, Policy, PolicyDecisionResponse,
+    PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcPublicKeysResponse, ResetPasswordRequest, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
+    RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SinkRecord, SourceSnapshot, StartRunRequest, TestConnectionRequest, TestSinkRequest,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest,
+    UserProfile,
 };
 use crate::openapi::build_openapi_spec;
 use crate::probes::{ProbePolicy, probe_connection_with_policy, probe_sink_with_policy};
@@ -298,6 +300,33 @@ fn emit_event(
     affected_user_ids: Option<Vec<Uuid>>,
     severity: EventSeverity,
 ) {
+    emit_event_with_route_context(
+        state,
+        actor,
+        kind,
+        resource_kind,
+        resource_id,
+        parent_id,
+        None,
+        summary,
+        affected_user_ids,
+        severity,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_event_with_route_context(
+    state: &AppState,
+    actor: &AuthUser,
+    kind: RealtimeEventKind,
+    resource_kind: &str,
+    resource_id: impl Into<String>,
+    parent_id: Option<String>,
+    route_context: Option<crate::events::RealtimeEventRouteContext>,
+    summary: String,
+    affected_user_ids: Option<Vec<Uuid>>,
+    severity: EventSeverity,
+) {
     state.events.publish(RealtimeEventDraft {
         kind,
         actor_id: Some(actor.id()),
@@ -306,6 +335,7 @@ fn emit_event(
         resource_kind: resource_kind.to_owned(),
         resource_id: resource_id.into(),
         parent_id,
+        route_context,
         summary,
         affected_user_ids,
         severity,
@@ -456,6 +486,10 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/samples/{id}/unmask", post(unmask_sample))
         .route("/api/policies", get(list_policies).post(create_policy))
+        .route("/api/policies/{id}", patch(update_policy))
+        .route("/api/policies/{id}/clone", post(clone_policy))
+        .route("/api/policies/{id}/archive", post(archive_policy))
+        .route("/api/policies/{id}/restore", post(restore_policy))
         .route(
             "/api/policies/{id}/versions",
             get(list_policy_versions).post(create_policy_version),
@@ -473,6 +507,7 @@ pub fn build_router(mut state: AppState) -> Router {
             post(reject_policy_version),
         )
         .route("/api/policies/{id}/export", get(export_policy))
+        .route("/api/approvals/queue", get(list_approval_queue))
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
         .route(
             "/api/pipelines/{id}",
@@ -488,6 +523,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/runs/{id}", get(get_run))
         .route("/api/runs/{id}/commit", post(commit_run))
         .route("/api/runs/{id}/abort", post(abort_run))
+        .route("/api/runs/{id}/retry-failed", post(retry_failed_partitions))
         .route(
             "/api/runs/{id}/compliance-report",
             get(get_compliance_report),
@@ -1468,13 +1504,17 @@ async fn upsert_doc(
 ) -> Result<Json<DocEntry>> {
     user.require_permission(Permission::DocsWrite)?;
     let saved = state.store.upsert_doc(&user, req).await?;
-    emit_event(
+    emit_event_with_route_context(
         &state,
         &user,
         RealtimeEventKind::CatalogDocUpdated,
         "doc",
         saved.id.to_string(),
         Some(saved.object_ref.clone()),
+        Some(crate::events::RealtimeEventRouteContext {
+            table: Some(saved.object_ref.clone()),
+            ..Default::default()
+        }),
         format!(
             "{} updated {:?} documentation for {}",
             user.profile.username, saved.object_kind, saved.object_ref
@@ -1513,13 +1553,20 @@ async fn review_classification(
         .store
         .review_classification(&user, suggestion_id, req)
         .await?;
-    emit_event(
+    let route_context = state
+        .store
+        .get_suggestion_route_context(suggestion_id)
+        .await
+        .ok()
+        .flatten();
+    emit_event_with_route_context(
         &state,
         &user,
         RealtimeEventKind::ClassificationReviewed,
         "classification",
         reviewed.id.to_string(),
         Some(reviewed.column_id.to_string()),
+        route_context,
         format!(
             "{} {} classification ({})",
             user.profile.username,
@@ -1634,14 +1681,21 @@ async fn unmask_sample(
     // Strictly requires `samples:unmask` (Approver by default, never Viewer/Steward/Operator/Admin).
     user.require_permission(Permission::SamplesUnmask)?;
     let resp = state.store.unmask_sample(&user, sample_id, req).await?;
+    let route_context = state
+        .store
+        .get_suggestion_route_context(sample_id)
+        .await
+        .ok()
+        .flatten();
     // SECURITY: NEVER include any sample values in real-time events — metadata only!
-    emit_event(
+    emit_event_with_route_context(
         &state,
         &user,
         RealtimeEventKind::SampleUnmasked,
         "sample",
         sample_id.to_string(),
         None,
+        route_context,
         format!(
             "{} performed an audited sample unmask",
             user.profile.username
@@ -1652,9 +1706,21 @@ async fn unmask_sample(
     Ok(Json(resp))
 }
 
-async fn list_policies(user: AuthUser, State(state): State<AppState>) -> Result<Json<Vec<Policy>>> {
+#[derive(Debug, Default, Deserialize)]
+struct ListPoliciesQuery {
+    #[serde(default)]
+    include_archived: bool,
+}
+
+async fn list_policies(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<ListPoliciesQuery>,
+) -> Result<Json<Vec<Policy>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.list_policies().await?))
+    Ok(Json(
+        state.store.list_policies(query.include_archived).await?,
+    ))
 }
 
 async fn create_policy(
@@ -1679,6 +1745,107 @@ async fn create_policy(
         EventSeverity::Success,
     );
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_policy(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdatePolicyRequest>,
+) -> Result<Json<Policy>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let updated = state.store.update_policy(&user, policy_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyUpdated,
+        "policy",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated policy \"{}\"",
+            user.profile.username, updated.name
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
+async fn clone_policy(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(source_policy_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ClonePolicyRequest>,
+) -> Result<(StatusCode, Json<Policy>)> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let cloned = state
+        .store
+        .clone_policy(&user, source_policy_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyCreated,
+        "policy",
+        cloned.id.to_string(),
+        Some(source_policy_id.to_string()),
+        format!(
+            "{} cloned policy \"{}\"",
+            user.profile.username, cloned.name
+        ),
+        None,
+        EventSeverity::Success,
+    );
+    Ok((StatusCode::CREATED, Json(cloned)))
+}
+
+async fn archive_policy(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+) -> Result<Json<Policy>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let archived = state.store.archive_policy(&user, policy_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyArchived,
+        "policy",
+        archived.id.to_string(),
+        None,
+        format!(
+            "{} archived policy \"{}\"",
+            user.profile.username, archived.name
+        ),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(archived))
+}
+
+async fn restore_policy(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+) -> Result<Json<Policy>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let restored = state.store.restore_policy(&user, policy_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyRestored,
+        "policy",
+        restored.id.to_string(),
+        None,
+        format!(
+            "{} restored policy \"{}\"",
+            user.profile.username, restored.name
+        ),
+        None,
+        EventSeverity::Success,
+    );
+    Ok(Json(restored))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1826,6 +1993,91 @@ async fn export_policy(
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(
         state.store.export_policy(policy_id, query.version).await?,
+    ))
+}
+
+#[derive(Debug, Default)]
+struct ApprovalQueueQuery {
+    show_all: bool,
+    include_policy_ids: Vec<Uuid>,
+    version_id: Option<Uuid>,
+}
+
+impl<S> FromRequestParts<S> for ApprovalQueueQuery
+where
+    S: Send + Sync,
+{
+    type Rejection = ServerError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        let mut parsed = Self::default();
+        let mut seen_show_all = false;
+        let mut seen_version_id = false;
+        let Some(raw_query) = parts.uri.query() else {
+            return Ok(parsed);
+        };
+        for pair in raw_query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            match key {
+                "show_all" => {
+                    if seen_show_all {
+                        return Err(ServerError::Validation(
+                            "invalid query parameter format".to_owned(),
+                        ));
+                    }
+                    seen_show_all = true;
+                    parsed.show_all = match value {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(ServerError::Validation(
+                                "invalid query parameter format".to_owned(),
+                            ));
+                        }
+                    };
+                }
+                "include_policy_id" => {
+                    let id = Uuid::parse_str(value).map_err(|_| {
+                        ServerError::Validation("invalid query parameter format".to_owned())
+                    })?;
+                    parsed.include_policy_ids.push(id);
+                }
+                "version_id" => {
+                    if seen_version_id {
+                        return Err(ServerError::Validation(
+                            "invalid query parameter format".to_owned(),
+                        ));
+                    }
+                    seen_version_id = true;
+                    let id = Uuid::parse_str(value).map_err(|_| {
+                        ServerError::Validation("invalid query parameter format".to_owned())
+                    })?;
+                    parsed.version_id = Some(id);
+                }
+                _ => {}
+            }
+        }
+        Ok(parsed)
+    }
+}
+
+async fn list_approval_queue(
+    user: AuthUser,
+    State(state): State<AppState>,
+    query: ApprovalQueueQuery,
+) -> Result<Json<Vec<ApprovalQueueEntry>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(
+        state
+            .store
+            .list_approval_queue(query.show_all, &query.include_policy_ids, query.version_id)
+            .await?,
     ))
 }
 
@@ -2101,6 +2353,35 @@ async fn abort_run(
     Ok(Json(run))
 }
 
+async fn retry_failed_partitions(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(run_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<RetryFailedPartitionsRequest>,
+) -> Result<Json<Run>> {
+    user.require_permission(Permission::RunsExecute)?;
+    let run = state
+        .store
+        .retry_failed_partitions(&user, run_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::RunUpdated,
+        "run",
+        run.id.to_string(),
+        run.pipeline_id.map(|id| id.to_string()),
+        format!(
+            "{} retried failed partitions on run {}",
+            user.profile.username,
+            &run.id.to_string()[..8]
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(run))
+}
+
 async fn get_compliance_report(
     user: AuthUser,
     State(state): State<AppState>,
@@ -2298,13 +2579,18 @@ async fn complete_discovery_job(
             } else {
                 EventSeverity::Info
             };
-            emit_event(
+            emit_event_with_route_context(
                 &state,
                 &user,
                 RealtimeEventKind::SchemaDriftDetected,
                 "snapshot",
                 completed.snapshot.id.to_string(),
                 Some(completed.snapshot.connection_id.to_string()),
+                Some(crate::events::RealtimeEventRouteContext {
+                    connection_id: Some(completed.snapshot.connection_id),
+                    snapshot_id: Some(completed.snapshot.id),
+                    ..Default::default()
+                }),
                 format!(
                     "Detected {} schema change(s) ({} breaking) in snapshot \"{}\"",
                     completed.schema_changes_detected,
