@@ -198,4 +198,63 @@ describe('FormControls', () => {
     );
     expect(screen.getByRole('button', { name: 'Dry Run' })).toHaveClass('border', 'border-outline');
   });
+
+  it('wires title, sr-only span, and aria-describedby when ActionButton or OutlinedButton is disabled with disabledReason', () => {
+    const { rerender } = render(
+      <div>
+        <ActionButton
+          disabled
+          disabledReason="Starting a run requires the Operator or Admin role."
+          aria-describedby="extra-hint"
+        >
+          Start Run
+        </ActionButton>
+        <span id="extra-hint">Extra context</span>
+        <OutlinedButton disabled disabledReason="Rotating keys requires the Admin role.">
+          Rotate
+        </OutlinedButton>
+      </div>,
+    );
+
+    const startBtn = screen.getByRole('button', { name: 'Start Run' });
+    expect(startBtn).toBeDisabled();
+    expect(startBtn).toHaveAttribute(
+      'title',
+      'Starting a run requires the Operator or Admin role.',
+    );
+    expect(startBtn).toHaveAccessibleDescription(
+      'Extra context Starting a run requires the Operator or Admin role.',
+    );
+
+    const rotateBtn = screen.getByRole('button', { name: 'Rotate' });
+    expect(rotateBtn).toBeDisabled();
+    expect(rotateBtn).toHaveAttribute('title', 'Rotating keys requires the Admin role.');
+    expect(rotateBtn).toHaveAccessibleDescription('Rotating keys requires the Admin role.');
+
+    // When enabled (or pending without disabled), disabledReason is omitted.
+    rerender(
+      <div>
+        <ActionButton
+          pending
+          pendingLabel="Starting…"
+          disabledReason="Starting a run requires the Operator or Admin role."
+        >
+          Start Run
+        </ActionButton>
+        <OutlinedButton disabledReason="Rotating keys requires the Admin role.">
+          Rotate
+        </OutlinedButton>
+      </div>,
+    );
+
+    const pendingBtn = screen.getByRole('button', { name: 'Starting…' });
+    expect(pendingBtn).toBeDisabled();
+    expect(pendingBtn).not.toHaveAttribute('title');
+    expect(pendingBtn).not.toHaveAttribute('aria-describedby');
+
+    const enabledRotate = screen.getByRole('button', { name: 'Rotate' });
+    expect(enabledRotate).toBeEnabled();
+    expect(enabledRotate).not.toHaveAttribute('title');
+    expect(enabledRotate).not.toHaveAttribute('aria-describedby');
+  });
 });

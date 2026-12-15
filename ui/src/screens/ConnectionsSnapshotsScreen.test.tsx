@@ -1096,4 +1096,53 @@ describe('ConnectionsSnapshotsScreen', () => {
       queryClient.getQueryState(['snapshots', unrelatedSnapId, 'classifications'])?.isInvalidated,
     ).toBe(false);
   });
+
+  it('shows PermissionNotice and disabledReason on all management and scan buttons for Viewers', async () => {
+    renderAppAs('pat.viewer', 'connections');
+
+    await screen.findByRole('heading', { name: /source connections/i });
+    await screen.findByRole('button', { name: /test clinical-backups-s3/i });
+
+    const notice = screen.getByRole('note');
+    expect(notice).toHaveTextContent(/read-only connections view/i);
+    expect(notice).toHaveTextContent(/operator or admin role/i);
+
+    const addSource = screen.getByRole('button', { name: /add source/i });
+    expect(addSource).toBeDisabled();
+    expect(addSource).toHaveAccessibleDescription(
+      'Registering source connections requires the Operator or Admin role.',
+    );
+
+    const addSink = screen.getByRole('button', { name: /add sink/i });
+    expect(addSink).toBeDisabled();
+    expect(addSink).toHaveAccessibleDescription(
+      'Registering target sinks requires the Operator or Admin role.',
+    );
+
+    const testSource = screen.getByRole('button', { name: /test clinical-backups-s3/i });
+    expect(testSource).toBeDisabled();
+    expect(testSource).toHaveAccessibleDescription(
+      'Testing source connections requires the Operator or Admin role.',
+    );
+
+    const editSource = screen.getByRole('button', { name: /edit clinical-backups-s3/i });
+    expect(editSource).toBeDisabled();
+    expect(editSource).toHaveAccessibleDescription(
+      'Editing source connections requires the Operator or Admin role.',
+    );
+
+    const deleteSource = screen.getByRole('button', { name: /delete clinical-backups-s3/i });
+    expect(deleteSource).toBeDisabled();
+    expect(deleteSource).toHaveAccessibleDescription(
+      'Deleting source connections requires the Operator or Admin role.',
+    );
+
+    const scanBtn = screen.getByRole('button', {
+      name: /scan for snapshots on clinical-backups-s3/i,
+    });
+    expect(scanBtn).toBeDisabled();
+    expect(scanBtn).toHaveAccessibleDescription(
+      'Scanning sources requires the Operator or Admin role.',
+    );
+  });
 });

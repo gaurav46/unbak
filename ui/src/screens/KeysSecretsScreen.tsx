@@ -4,9 +4,10 @@ import { errorMessage } from '../api/client';
 import { useKeys, useRotateKey } from '../api/hooks';
 import type { SecretRef } from '../api/types';
 import { CreateSecretDialog, type SecretPurposeValue } from '../components/CreateSecretDialog';
-import { OutlinedButton, TextInput } from '../components/FormControls';
+import { ActionButton, OutlinedButton, TextInput } from '../components/FormControls';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
+import { PermissionNotice } from '../components/PermissionNotice';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { useSession } from '../context/SessionContext';
@@ -110,13 +111,9 @@ export function KeysSecretsScreen() {
       ) : (
         <div>
           {!canManageKeys && (
-            <p
-              role="note"
-              className="mb-6 rounded-lg border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-600"
-            >
-              Read-only key view: creating and rotating envelope-encrypted keys requires the{' '}
-              <code className="font-mono">keys:manage</code> permission (Admin role).
-            </p>
+            <PermissionNotice title="Read-only key view" badge="View only" className="mb-6">
+              Creating and rotating envelope-encrypted keys requires the Admin role.
+            </PermissionNotice>
           )}
 
           <LiveStatusRegion
@@ -145,18 +142,18 @@ export function KeysSecretsScreen() {
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
+                <ActionButton
                   disabled={!canManageKeys}
+                  disabledReason="Creating keys and secrets requires the Admin role."
                   onClick={() => {
                     setCreateDefaultPurpose('tokenization');
                     setCreateOpen(true);
                   }}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
+                  icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                  className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
                 >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                   New Key / Secret
-                </button>
+                </ActionButton>
               </div>
             </div>
 
@@ -244,9 +241,10 @@ export function KeysSecretsScreen() {
                         <td className="px-4 py-3 text-right">
                           <OutlinedButton
                             disabled={!canManageKeys}
+                            disabledReason="Rotating keys requires the Admin role."
                             onClick={() => openRotateModal(secret)}
                             aria-label={`Rotate key ${secret.name}`}
-                            className="inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
+                            className="inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-semibold whitespace-nowrap"
                           >
                             <RefreshCw className="h-3 w-3" aria-hidden="true" />
                             Rotate
