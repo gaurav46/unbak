@@ -969,6 +969,7 @@ export interface AuditLogFilterParams {
   actor_role?: string;
   action?: string;
   resource_kind?: string;
+  resource_id?: string;
   from?: string;
   to?: string;
 }
@@ -987,6 +988,7 @@ function compactAuditQuery(params?: AuditLogPageParams): AuditLogPageParams | un
   if (params.actor_role?.trim()) query.actor_role = params.actor_role.trim();
   if (params.action?.trim()) query.action = params.action.trim();
   if (params.resource_kind?.trim()) query.resource_kind = params.resource_kind.trim();
+  if (params.resource_id?.trim()) query.resource_id = params.resource_id.trim();
   if (params.from?.trim()) query.from = params.from.trim();
   if (params.to?.trim()) query.to = params.to.trim();
   return Object.keys(query).length > 0 ? query : undefined;
@@ -1023,6 +1025,7 @@ export function useExportAuditLog() {
           actor_role: compact?.actor_role,
           action: compact?.action,
           resource_kind: compact?.resource_kind,
+          resource_id: compact?.resource_id,
           from: compact?.from,
           to: compact?.to,
         },

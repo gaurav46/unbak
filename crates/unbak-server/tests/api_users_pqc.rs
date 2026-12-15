@@ -2528,7 +2528,7 @@ async fn audit_filtering_and_export_endpoints_enforce_rbac_and_escape_csv() {
         &app,
         Method::GET,
         &format!(
-            "/api/audit?actor_id={}&actor_role=admin&action=policy.&resource_kind=policy&from={past_ts}&to={future_ts}",
+            "/api/audit?actor_id={}&actor_role=admin&action=policy.&resource_kind=policy&resource_id=%3DHYPERLINK(%22http://evil.invalid%22)&from={past_ts}&to={future_ts}",
             admin.id
         ),
         Some(&admin_login.access_token),
@@ -2547,7 +2547,7 @@ async fn audit_filtering_and_export_endpoints_enforce_rbac_and_escape_csv() {
     // 4. GET /api/audit/export?format=csv downloads escaped CSV and records audit.export.
     let req = Request::builder()
         .method(Method::GET)
-        .uri("/api/audit/export?format=csv&action=policy.approve&resource_kind=policy")
+        .uri("/api/audit/export?format=csv&action=policy.approve&resource_kind=policy&resource_id=%3DHYPERLINK(%22http://evil.invalid%22)")
         .header(
             "Authorization",
             format!("Bearer {}", admin_login.access_token),

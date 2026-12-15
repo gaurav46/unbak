@@ -143,6 +143,8 @@ pub struct AuditListParams {
     pub action: Option<String>,
     /// Optional case-insensitive resource kind filter (e.g. `"policy"`, `"run"`).
     pub resource_kind: Option<String>,
+    /// Optional case-insensitive exact resource ID filter (e.g. `"pol-1"`, `"dbo.patients"`).
+    pub resource_id: Option<String>,
     /// Optional inclusive lower bound on `occurred_at` (UTC timestamp).
     pub from: Option<Timestamp>,
     /// Optional inclusive upper bound on `occurred_at` (UTC timestamp).
@@ -173,6 +175,7 @@ impl AuditListParams {
             actor_role: clean(&self.actor_role),
             action: clean(&self.action),
             resource_kind: clean(&self.resource_kind),
+            resource_id: clean(&self.resource_id),
             from: self.from,
             to: self.to,
         })

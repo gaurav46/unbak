@@ -2341,6 +2341,8 @@ export interface operations {
                 action?: string;
                 /** @description Filter by target resource kind (case-insensitive, e.g. policy, run) */
                 resource_kind?: string;
+                /** @description Filter by exact target resource ID (case-insensitive, e.g. policy UUID or table name) */
+                resource_id?: string;
                 /** @description Inclusive lower bound UTC timestamp (RFC 3339) */
                 from?: string;
                 /** @description Inclusive upper bound UTC timestamp (RFC 3339) */
@@ -2448,6 +2450,8 @@ export interface operations {
                 action?: string;
                 /** @description Filter by target resource kind (case-insensitive, e.g. policy, run) */
                 resource_kind?: string;
+                /** @description Filter by exact target resource ID (case-insensitive, e.g. policy UUID or table name) */
+                resource_id?: string;
                 /** @description Inclusive lower bound UTC timestamp (RFC 3339) */
                 from?: string;
                 /** @description Inclusive upper bound UTC timestamp (RFC 3339) */

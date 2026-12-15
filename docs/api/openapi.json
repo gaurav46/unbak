@@ -4366,6 +4366,15 @@
             }
           },
           {
+            "description": "Filter by exact target resource ID (case-insensitive, e.g. policy UUID or table name)",
+            "in": "query",
+            "name": "resource_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "Inclusive lower bound UTC timestamp (RFC 3339)",
             "in": "query",
             "name": "from",
@@ -4543,6 +4552,15 @@
             "description": "Filter by target resource kind (case-insensitive, e.g. policy, run)",
             "in": "query",
             "name": "resource_kind",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter by exact target resource ID (case-insensitive, e.g. policy UUID or table name)",
+            "in": "query",
+            "name": "resource_id",
             "required": false,
             "schema": {
               "type": "string"

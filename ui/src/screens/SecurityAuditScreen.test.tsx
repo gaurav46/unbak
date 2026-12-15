@@ -453,10 +453,7 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       ).toBeInTheDocument();
 
       // Filter by action = policy.version.approve and actor role = approver.
-      await user.selectOptions(
-        within(auditSection).getByLabelText(/^action$/i),
-        'policy.version.approve',
-      );
+      await user.type(within(auditSection).getByLabelText(/^action$/i), 'policy.version.approve');
       await user.selectOptions(actorRoleSelect, 'approver');
 
       // Filtered verification scope banner must warn that client-side verification covers only visible filtered entries.
@@ -512,7 +509,9 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       await user.click(within(auditSection).getByRole('button', { name: /reset filters/i }));
       expect(within(auditSection).getByLabelText(/^action$/i)).toHaveValue('');
       expect(within(auditSection).getByLabelText(/^resource$/i)).toHaveValue('');
+      expect(within(auditSection).getByLabelText(/^actor$/i)).toHaveValue('');
       expect(within(auditSection).getByLabelText(/^actor role$/i)).toHaveValue('');
+      expect(within(auditSection).getByLabelText(/^resource id$/i)).toHaveValue('');
       expect(within(auditSection).getByLabelText(/start date/i)).toHaveValue('');
       expect(within(auditSection).getByLabelText(/end date/i)).toHaveValue('');
       expect(
@@ -523,6 +522,285 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       revokeObjectUrlSpy.mockRestore();
       anchorClickSpy.mockRestore();
     }
+  });
+
+  it('supports actor selector, resource ID filter, updated action/resource options, and export forwarding for users:manage', async () => {
+    const user = userEvent.setup();
+    const exportQueries: Array<{ actorId: string | null; resourceId: string | null }> = [];
+    const createObjectUrlSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockReturnValue('blob:mock-audit-export');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    try {
+      server.use(
+        http.get(`${API_BASE}/audit/export`, ({ request }) => {
+          const url = new URL(request.url);
+          exportQueries.push({
+            actorId: url.searchParams.get('actor_id'),
+            resourceId: url.searchParams.get('resource_id'),
+          });
+          return new HttpResponse('[]', {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Content-Disposition': 'attachment; filename="unbak-audit-log.json"',
+              'X-Audit-Export-Truncated': 'false',
+            },
+          });
+        }),
+      );
+
+      renderAppAs('casey.admin', 'security');
+      const auditSection = await screen.findByRole('region', {
+        name: /post-quantum signed audit log/i,
+      });
+      await within(auditSection).findByText(/intact & pqc-signed/i);
+
+      // Verify updated action datalist options and resource select options exist.
+      const datalist = document.getElementById('audit-action-options');
+      expect(datalist).not.toBeNull();
+      const actionValues = Array.from(datalist!.querySelectorAll('option')).map((opt) =>
+        opt.getAttribute('value'),
+      );
+      expect(actionValues).toEqual(
+        expect.arrayContaining([
+          'auth.logout',
+          'auth.password_changed',
+          'auth.token.create',
+          'auth.token.revoke',
+          'classification_rule_pack.create',
+          'classification_rule_pack.update',
+          'classification_rule_pack.delete',
+          'pipeline.update',
+          'pipeline.delete',
+          'pipeline.schedule.update',
+          'pipeline.schedule.skipped',
+          'sample.preview_unmasked',
+        ]),
+      );
+
+      const resourceSelect = within(auditSection).getByLabelText(/^resource$/i);
+      for (const expectedResource of [
+        'api_token',
+        'classification_rule_pack',
+        'doc',
+        'schema_change',
+      ]) {
+        expect(
+          within(resourceSelect).getByRole('option', { name: expectedResource }),
+        ).toBeInTheDocument();
+      }
+
+      // Admin sees Actor <select> populated with usernames and UUIDs.
+      const actorSelect = within(auditSection).getByLabelText(/^actor$/i);
+      expect(actorSelect.tagName).toBe('SELECT');
+      const approverOption = await within(actorSelect).findByRole('option', {
+        name: /morgan\.approver/i,
+      });
+      const approverUuid = approverOption.getAttribute('value')!;
+      expect(approverUuid).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+      );
+
+      await user.selectOptions(actorSelect, approverUuid);
+      await user.type(within(auditSection).getByLabelText(/^resource id$/i), 'pol_v2_approved_123');
+      await user.click(within(auditSection).getByRole('button', { name: /export json/i }));
+
+      await waitFor(() => {
+        expect(exportQueries).toContainEqual({
+          actorId: approverUuid,
+          resourceId: 'pol_v2_approved_123',
+        });
+      });
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+      anchorClickSpy.mockRestore();
+    }
+  });
+
+  it('uses a validated UUID text input for Actor without calling /api/users when lacking users:manage', async () => {
+    const user = userEvent.setup();
+    let usersCalled = false;
+    const auditActorQueries: Array<string | null> = [];
+
+    server.use(
+      http.get(`${API_BASE}/users`, () => {
+        usersCalled = true;
+        return HttpResponse.json([]);
+      }),
+      http.get(`${API_BASE}/audit`, ({ request }) => {
+        const url = new URL(request.url);
+        auditActorQueries.push(url.searchParams.get('actor_id'));
+        return HttpResponse.json({
+          chain_valid: true,
+          pqc_verified: true,
+          entries: [],
+          total: 0,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+        });
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'security');
+    const auditSection = await screen.findByRole('region', {
+      name: /post-quantum signed audit log/i,
+    });
+    await within(auditSection).findByText(/intact & pqc-signed/i);
+
+    expect(usersCalled).toBe(false);
+
+    const actorInput = within(auditSection).getByLabelText(/^actor$/i);
+    expect(actorInput.tagName).toBe('INPUT');
+
+    const countBeforeInvalid = auditActorQueries.length;
+    await user.type(actorInput, 'not-a-uuid');
+
+    expect(await within(auditSection).findByRole('alert')).toHaveTextContent(
+      /enter a valid actor uuid/i,
+    );
+    expect(within(auditSection).getByRole('button', { name: /export csv/i })).toBeDisabled();
+    expect(within(auditSection).getByRole('button', { name: /export json/i })).toBeDisabled();
+    expect(auditActorQueries.length).toBe(countBeforeInvalid);
+
+    const validUuid = '00000000-0000-4000-8000-000000000002';
+    await user.clear(actorInput);
+    await user.type(actorInput, validUuid);
+
+    await waitFor(() => {
+      expect(auditActorQueries).toContain(validUuid);
+    });
+    expect(usersCalled).toBe(false);
+  });
+
+  it('opens the Audit Event Details drawer with full IDs, metadata, copy buttons, quick filters, fallbacks, and Escape close', async () => {
+    const user = userEvent.setup();
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    });
+
+    const actorUuid = '00000000-0000-4000-8000-000000000001';
+    const longResourceId = 'pol_v2_9f8a1c4d7e2b3a90_full_identifier';
+    const fullEntryHash = '8'.repeat(64);
+    const fullPrevHash = '4'.repeat(64);
+
+    server.use(
+      http.get(`${API_BASE}/audit`, () =>
+        HttpResponse.json({
+          chain_valid: true,
+          pqc_verified: true,
+          entries: [
+            {
+              id: 'evt-system-empty',
+              seq: 1,
+              actor_id: null,
+              actor_role: 'system',
+              action: 'system.pqc.bootstrap',
+              resource_kind: 'system',
+              resource_id: 'pqc_root',
+              metadata: {},
+              prev_hash: '0'.repeat(64),
+              entry_hash: '1'.repeat(64),
+              pqc_key_id: 'pqc-audit-v1',
+              pqc_algorithm: 'ML-DSA-65',
+              pqc_signature_b64: 'sig1',
+              occurred_at: '2026-12-07T09:00:00Z',
+            },
+            {
+              id: 'evt-policy-approve',
+              seq: 2,
+              actor_id: actorUuid,
+              actor_role: 'admin',
+              action: 'policy.version.approve',
+              resource_kind: 'policy_version',
+              resource_id: longResourceId,
+              metadata: {
+                policy_version: 'v2.4.0',
+                ticket_ref: 'SEC-4812',
+              },
+              prev_hash: fullPrevHash,
+              entry_hash: fullEntryHash,
+              pqc_key_id: 'pqc-audit-v1',
+              pqc_algorithm: 'ML-DSA-65',
+              pqc_signature_b64: 'sig2',
+              occurred_at: '2026-12-07T14:22:18Z',
+            },
+          ],
+          total: 2,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+        }),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    const auditSection = await screen.findByRole('region', {
+      name: /post-quantum signed audit log/i,
+    });
+
+    const approveRow = await within(auditSection).findByRole('button', {
+      name: /policy\.version\.approve/i,
+    });
+    await user.click(approveRow);
+
+    const drawer = await within(auditSection).findByTestId('audit-event-detail-drawer');
+    expect(within(drawer).getByText('Audit Event Details')).toBeInTheDocument();
+    expect(within(drawer).getByText(actorUuid)).toBeInTheDocument();
+    expect(within(drawer).getByText(longResourceId)).toBeInTheDocument();
+    expect(within(drawer).getByText(fullEntryHash)).toBeInTheDocument();
+    expect(within(drawer).getByText(fullPrevHash)).toBeInTheDocument();
+    expect(within(drawer).getByText(/pqc-audit-v1 \(ML-DSA-65\)/i)).toBeInTheDocument();
+    expect(within(drawer).getByTestId('audit-event-metadata-json')).toHaveTextContent(
+      '"ticket_ref": "SEC-4812"',
+    );
+
+    // Copy JSON, actor ID, and resource ID.
+    await user.click(within(drawer).getByRole('button', { name: /copy json/i }));
+    expect(writeTextMock).toHaveBeenLastCalledWith(expect.stringContaining('"SEC-4812"'));
+
+    await user.click(within(drawer).getByRole('button', { name: /copy actor id/i }));
+    expect(writeTextMock).toHaveBeenLastCalledWith(actorUuid);
+
+    await user.click(within(drawer).getByRole('button', { name: /copy resource id/i }));
+    expect(writeTextMock).toHaveBeenLastCalledWith(longResourceId);
+
+    // Quick filter actions populate the filter bar.
+    await user.click(within(drawer).getByRole('button', { name: /filter by resource/i }));
+    expect(within(auditSection).getByLabelText(/^resource$/i)).toHaveValue('policy_version');
+    expect(within(auditSection).getByLabelText(/^resource id$/i)).toHaveValue(longResourceId);
+
+    await user.click(within(drawer).getByRole('button', { name: /filter by actor/i }));
+    expect(within(auditSection).getByLabelText(/^actor$/i)).toHaveValue(actorUuid);
+
+    // Select system entry to verify null actor_id and empty {} metadata fallbacks.
+    const systemRow = within(auditSection).getByRole('button', {
+      name: /system\.pqc\.bootstrap/i,
+    });
+    await user.click(systemRow);
+    expect(within(drawer).getByText(/system \(no actor uuid\)/i)).toBeInTheDocument();
+    expect(within(drawer).getByText(/no event metadata recorded/i)).toBeInTheDocument();
+
+    // Pressing Escape dismisses the drawer.
+    await user.keyboard('{Escape}');
+    expect(within(auditSection).queryByTestId('audit-event-detail-drawer')).not.toBeInTheDocument();
+
+    // Re-open and close via the close button.
+    const approveRowAfterFilter = await within(auditSection).findByRole('button', {
+      name: /policy\.version\.approve/i,
+    });
+    await user.click(approveRowAfterFilter);
+    const reopened = await within(auditSection).findByTestId('audit-event-detail-drawer');
+    await user.click(within(reopened).getByRole('button', { name: /close audit event details/i }));
+    expect(within(auditSection).queryByTestId('audit-event-detail-drawer')).not.toBeInTheDocument();
   });
 
   it('exposes LoadingStatus with role="status" while audit log loads', async () => {
