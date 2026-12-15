@@ -1,13 +1,25 @@
-import { memo, startTransition, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  memo,
+  startTransition,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
   Download,
   RefreshCw,
   Search,
   ShieldCheck,
+  X,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
@@ -16,9 +28,10 @@ import {
   usePqcKeys,
   useRoles,
   useRotatePqcKeys,
+  useUsers,
   useVerifyAuditLog,
 } from '../api/hooks';
-import type { AuditEntry, PqcKeySummary } from '../api/types';
+import type { AuditEntry, PqcKeySummary, UserProfile } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
 import { EmptyState } from '../components/EmptyState';
 import {
@@ -41,11 +54,20 @@ import { verifyAuditEntriesInWorker, type ClientAuditVerifyResult } from '../lib
 
 const AUDIT_PAGE_SIZE = 100;
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'audit.export',
   'auth.login',
+  'auth.logout',
+  'auth.password_changed',
+  'auth.token.create',
+  'auth.token.revoke',
   'catalog.doc.upsert',
   'classification.review',
+  'classification_rule_pack.create',
+  'classification_rule_pack.delete',
+  'classification_rule_pack.update',
   'connection.create',
   'connection.delete',
   'connection.update',
@@ -55,6 +77,10 @@ const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'key.create',
   'key.rotate',
   'pipeline.create',
+  'pipeline.delete',
+  'pipeline.schedule.skipped',
+  'pipeline.schedule.update',
+  'pipeline.update',
   'policy.create',
   'policy.version.approve',
   'policy.version.draft',
@@ -68,6 +94,7 @@ const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'run.commit',
   'run.commit_rejected',
   'run.start',
+  'sample.preview_unmasked',
   'sample.unmask',
   'sink.create',
   'sink.delete',
@@ -80,11 +107,14 @@ const AUDIT_ACTION_OPTIONS: readonly string[] = [
 ];
 
 const AUDIT_RESOURCE_OPTIONS: readonly string[] = [
+  'api_token',
   'audit_log',
   'classification',
+  'classification_rule_pack',
   'column',
   'connection',
   'discovery_job',
+  'doc',
   'glossary',
   'pipeline',
   'policy',
@@ -93,6 +123,7 @@ const AUDIT_RESOURCE_OPTIONS: readonly string[] = [
   'role',
   'run',
   'sample',
+  'schema_change',
   'secret',
   'sink',
   'system',
@@ -159,7 +190,8 @@ export function SecurityAuditScreen() {
 
   const canManageKeys = hasPermission('keys:manage');
   const canReadAudit = hasPermission('audit:read');
-  const canReadRoles = hasPermission('users:manage') || hasPermission('roles:manage');
+  const canReadUsers = hasPermission('users:manage');
+  const canReadRoles = canReadUsers || hasPermission('roles:manage');
 
   const availableTabs = useMemo<TabItem<SecurityAuditTab>[]>(() => {
     const tabs: TabItem<SecurityAuditTab>[] = [];
@@ -177,6 +209,7 @@ export function SecurityAuditScreen() {
   const pqcKeysQuery = usePqcKeys();
   const rotateKeys = useRotatePqcKeys();
   const rolesQuery = useRoles(canReadRoles);
+  const usersQuery = useUsers(canReadUsers);
   const [auditOffset, setAuditOffset] = useState(0);
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
@@ -184,32 +217,48 @@ export function SecurityAuditScreen() {
   const [resourceFilter, setResourceFilter] = useState('');
   const [actorRoleFilter, setActorRoleFilter] = useState('');
   const [actorIdFilter, setActorIdFilter] = useState('');
+  const [resourceIdFilter, setResourceIdFilter] = useState('');
+  const [selectedEntry, setSelectedEntry] = useState<AuditEntry | null>(null);
+  const lastSelectedTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [exportTruncatedNotice, setExportTruncatedNotice] = useState<string | null>(null);
   const [exportingFormat, setExportingFormat] = useState<'csv' | 'json' | null>(null);
 
   const dateRangeInvalid = Boolean(startDate && endDate && startDate > endDate);
+  const trimmedActorId = actorIdFilter.trim();
+  const actorIdInvalid = Boolean(trimmedActorId && !UUID_PATTERN.test(trimmedActorId));
   const activeFilters = useMemo(
     () => ({
-      actor_id: actorIdFilter.trim() || undefined,
-      action: actionFilter || undefined,
+      actor_id: !actorIdInvalid && trimmedActorId ? trimmedActorId : undefined,
+      action: actionFilter.trim() || undefined,
       resource_kind: resourceFilter || undefined,
+      resource_id: resourceIdFilter.trim() || undefined,
       actor_role: actorRoleFilter || undefined,
       from: startDate ? `${startDate}T00:00:00Z` : undefined,
       to: endDate ? `${endDate}T23:59:59.999Z` : undefined,
     }),
-    [actorIdFilter, actionFilter, resourceFilter, actorRoleFilter, startDate, endDate],
+    [
+      actorIdInvalid,
+      trimmedActorId,
+      actionFilter,
+      resourceFilter,
+      resourceIdFilter,
+      actorRoleFilter,
+      startDate,
+      endDate,
+    ],
   );
   const hasActiveFilters = Boolean(
     startDate ||
     endDate ||
-    actionFilter ||
+    actionFilter.trim() ||
     resourceFilter ||
     actorRoleFilter ||
-    actorIdFilter.trim(),
+    trimmedActorId ||
+    resourceIdFilter.trim(),
   );
 
-  const auditQuery = useAuditLog(canReadAudit && !dateRangeInvalid, {
+  const auditQuery = useAuditLog(canReadAudit && !dateRangeInvalid && !actorIdInvalid, {
     limit: AUDIT_PAGE_SIZE,
     offset: auditOffset,
     ...activeFilters,
@@ -265,6 +314,7 @@ export function SecurityAuditScreen() {
     setResourceFilter('');
     setActorRoleFilter('');
     setActorIdFilter('');
+    setResourceIdFilter('');
     setAuditOffset(0);
     setClientVerifyResult(null);
     setClientVerifyError(null);
@@ -282,9 +332,47 @@ export function SecurityAuditScreen() {
     setExportTruncatedNotice(null);
   };
 
+  const handleFilterByActor = useCallback((actorId: string) => {
+    abortClientVerify();
+    setActorIdFilter(actorId);
+    setAuditOffset(0);
+    setClientVerifyResult(null);
+    setClientVerifyError(null);
+    setExportError(null);
+    setExportTruncatedNotice(null);
+  }, []);
+
+  const handleFilterByResource = useCallback((resourceKind: string, resourceId: string) => {
+    abortClientVerify();
+    setResourceFilter(resourceKind);
+    setResourceIdFilter(resourceId);
+    setAuditOffset(0);
+    setClientVerifyResult(null);
+    setClientVerifyError(null);
+    setExportError(null);
+    setExportTruncatedNotice(null);
+  }, []);
+
+  const handleSelectEntry = useCallback((entry: AuditEntry, trigger: HTMLButtonElement) => {
+    lastSelectedTriggerRef.current = trigger;
+    setSelectedEntry(entry);
+  }, []);
+
+  const handleCloseDetailDrawer = useCallback(() => {
+    setSelectedEntry(null);
+    const trigger = lastSelectedTriggerRef.current;
+    if (trigger?.isConnected) {
+      trigger.focus();
+    }
+  }, []);
+
   const handleExportAudit = async (format: 'csv' | 'json') => {
     if (dateRangeInvalid) {
       setExportError('Start date must be on or before end date.');
+      return;
+    }
+    if (actorIdInvalid) {
+      setExportError('Actor ID must be a valid UUID.');
       return;
     }
     setExportError(null);
@@ -402,6 +490,22 @@ export function SecurityAuditScreen() {
     () => auditQuery.data?.entries ?? [],
     [auditQuery.data?.entries],
   );
+  const usersById = useMemo(() => {
+    const map = new Map<string, Pick<UserProfile, 'id' | 'username' | 'display_name' | 'roles'>>();
+    map.set(currentUser.id, currentUser);
+    for (const user of usersQuery.data ?? []) {
+      map.set(user.id, user);
+    }
+    return map;
+  }, [currentUser, usersQuery.data]);
+  const actorSelectOptions = useMemo(() => {
+    const list = [...(usersQuery.data ?? [])].sort((a, b) => a.username.localeCompare(b.username));
+    return list;
+  }, [usersQuery.data]);
+  const hasUnknownSelectedActor =
+    canReadUsers &&
+    Boolean(trimmedActorId) &&
+    !actorSelectOptions.some((user) => user.id === trimmedActorId);
   const actorRoleOptions = useMemo(() => {
     const seen = new Set<string>(DEFAULT_AUDIT_ACTOR_ROLE_OPTIONS);
     for (const role of rolesQuery.data ?? []) {
@@ -771,7 +875,7 @@ export function SecurityAuditScreen() {
                           {serverVerify.isPending ? 'Verifying…' : 'Server verify'}
                         </OutlinedButton>
                         <OutlinedButton
-                          disabled={exportingFormat !== null || dateRangeInvalid}
+                          disabled={exportingFormat !== null || dateRangeInvalid || actorIdInvalid}
                           onClick={() => void handleExportAudit('csv')}
                           className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold"
                         >
@@ -779,7 +883,7 @@ export function SecurityAuditScreen() {
                           {exportingFormat === 'csv' ? 'Exporting…' : 'Export CSV'}
                         </OutlinedButton>
                         <OutlinedButton
-                          disabled={exportingFormat !== null || dateRangeInvalid}
+                          disabled={exportingFormat !== null || dateRangeInvalid || actorIdInvalid}
                           onClick={() => void handleExportAudit('json')}
                           className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold"
                         >
@@ -803,9 +907,10 @@ export function SecurityAuditScreen() {
                     <div
                       role="search"
                       aria-label="Filter audit log"
-                      className="rounded-xl border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 flex flex-wrap items-end justify-between gap-2.5"
+                      className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 space-y-3"
                     >
-                      <div className="flex flex-wrap items-end gap-2.5 flex-1 min-w-0">
+                      {/* Row 1: Start date, End date, Action, Resource */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                         <div>
                           <label
                             htmlFor="audit-filter-start-date"
@@ -818,7 +923,7 @@ export function SecurityAuditScreen() {
                             type="date"
                             value={startDate}
                             onChange={(e) => updateFilter(setStartDate)(e.target.value)}
-                            className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                            className="h-9 w-full rounded-lg px-2.5 py-1 text-xs"
                           />
                         </div>
                         <div>
@@ -833,7 +938,7 @@ export function SecurityAuditScreen() {
                             type="date"
                             value={endDate}
                             onChange={(e) => updateFilter(setEndDate)(e.target.value)}
-                            className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                            className="h-9 w-full rounded-lg px-2.5 py-1 text-xs"
                           />
                         </div>
                         <div>
@@ -843,19 +948,20 @@ export function SecurityAuditScreen() {
                           >
                             Action
                           </label>
-                          <Select
+                          <TextInput
                             id="audit-filter-action"
+                            type="search"
+                            list="audit-action-options"
+                            placeholder="All actions or prefix, e.g. policy."
                             value={actionFilter}
                             onChange={(e) => updateFilter(setActionFilter)(e.target.value)}
-                            className="h-9 rounded-lg px-2.5 py-1 text-xs"
-                          >
-                            <option value="">All actions</option>
+                            className="h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+                          />
+                          <datalist id="audit-action-options">
                             {AUDIT_ACTION_OPTIONS.map((act) => (
-                              <option key={act} value={act}>
-                                {act}
-                              </option>
+                              <option key={act} value={act} />
                             ))}
-                          </Select>
+                          </datalist>
                         </div>
                         <div>
                           <label
@@ -868,7 +974,7 @@ export function SecurityAuditScreen() {
                             id="audit-filter-resource"
                             value={resourceFilter}
                             onChange={(e) => updateFilter(setResourceFilter)(e.target.value)}
-                            className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                            className="h-9 w-full rounded-lg px-2.5 py-1 text-xs"
                           >
                             <option value="">All resources</option>
                             {AUDIT_RESOURCE_OPTIONS.map((res) => (
@@ -877,6 +983,62 @@ export function SecurityAuditScreen() {
                               </option>
                             ))}
                           </Select>
+                        </div>
+                      </div>
+
+                      {/* Row 2: Actor, Actor role, Resource ID, Reset filters */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
+                        <div>
+                          <label
+                            htmlFor="audit-filter-actor"
+                            className="block text-[11px] font-medium text-slate-600 mb-1"
+                          >
+                            Actor
+                          </label>
+                          {canReadUsers ? (
+                            <Select
+                              id="audit-filter-actor"
+                              value={actorIdFilter}
+                              onChange={(e) => updateFilter(setActorIdFilter)(e.target.value)}
+                              className="h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+                            >
+                              <option value="">All actors</option>
+                              {hasUnknownSelectedActor && (
+                                <option value={trimmedActorId}>{trimmedActorId}</option>
+                              )}
+                              {actorSelectOptions.map((user) => (
+                                <option key={user.id} value={user.id}>
+                                  {user.username} ({user.id})
+                                </option>
+                              ))}
+                            </Select>
+                          ) : (
+                            <>
+                              <TextInput
+                                id="audit-filter-actor"
+                                type="text"
+                                placeholder="Actor UUID"
+                                value={actorIdFilter}
+                                onChange={(e) => updateFilter(setActorIdFilter)(e.target.value)}
+                                aria-invalid={actorIdInvalid || undefined}
+                                aria-describedby={
+                                  actorIdInvalid ? 'audit-filter-actor-error' : undefined
+                                }
+                                className={`h-9 w-full rounded-lg px-2.5 py-1 text-xs font-mono ${
+                                  actorIdInvalid ? 'border-rose-600' : ''
+                                }`}
+                              />
+                              {actorIdInvalid && (
+                                <p
+                                  id="audit-filter-actor-error"
+                                  role="alert"
+                                  className="mt-1 text-[11px] text-rose-700"
+                                >
+                                  Enter a valid actor UUID (8-4-4-4-12 hex format).
+                                </p>
+                              )}
+                            </>
+                          )}
                         </div>
                         <div>
                           <label
@@ -889,7 +1051,7 @@ export function SecurityAuditScreen() {
                             id="audit-filter-actor-role"
                             value={actorRoleFilter}
                             onChange={(e) => updateFilter(setActorRoleFilter)(e.target.value)}
-                            className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                            className="h-9 w-full rounded-lg px-2.5 py-1 text-xs"
                           >
                             <option value="">All roles</option>
                             {actorRoleOptions.map((role) => (
@@ -899,31 +1061,33 @@ export function SecurityAuditScreen() {
                             ))}
                           </Select>
                         </div>
-                        <div className="min-w-[160px] flex-1 max-w-[220px]">
+                        <div>
                           <label
-                            htmlFor="audit-filter-actor-id"
+                            htmlFor="audit-filter-resource-id"
                             className="block text-[11px] font-medium text-slate-600 mb-1"
                           >
-                            Actor ID
+                            Resource ID
                           </label>
                           <TextInput
-                            id="audit-filter-actor-id"
+                            id="audit-filter-resource-id"
                             type="text"
-                            placeholder="Filter by actor ID"
-                            value={actorIdFilter}
-                            onChange={(e) => updateFilter(setActorIdFilter)(e.target.value)}
-                            className="h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+                            placeholder="Exact resource ID"
+                            value={resourceIdFilter}
+                            onChange={(e) => updateFilter(setResourceIdFilter)(e.target.value)}
+                            className="h-9 w-full rounded-lg px-2.5 py-1 text-xs font-mono"
                           />
                         </div>
+                        <div className="flex justify-end pb-1.5">
+                          <button
+                            type="button"
+                            onClick={resetAuditFilters}
+                            disabled={!hasActiveFilters && auditOffset === 0}
+                            className="text-xs font-medium text-slate-600 hover:text-indigo-700 hover:underline disabled:opacity-50"
+                          >
+                            Reset filters
+                          </button>
+                        </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={resetAuditFilters}
-                        disabled={!hasActiveFilters && auditOffset === 0}
-                        className="text-xs font-medium text-slate-600 hover:text-indigo-700 hover:underline disabled:opacity-50 pb-2 shrink-0"
-                      >
-                        Reset filters
-                      </button>
                     </div>
 
                     {dateRangeInvalid && (
@@ -1061,7 +1225,7 @@ export function SecurityAuditScreen() {
                   <AsyncSection
                     isLoading={auditQuery.isLoading}
                     error={auditQuery.error}
-                    isEmpty={!dateRangeInvalid && reversedEntries.length === 0}
+                    isEmpty={!dateRangeInvalid && !actorIdInvalid && reversedEntries.length === 0}
                     onRetry={() => void auditQuery.refetch()}
                     isRetrying={auditQuery.isFetching}
                     loadingLabel="Loading audit log…"
@@ -1095,55 +1259,79 @@ export function SecurityAuditScreen() {
                       )
                     }
                   >
-                    {!dateRangeInvalid && (
-                      <>
-                        <AuditEntriesList
-                          entries={reversedEntries}
-                          verifiedBySeq={clientVerifyResult?.bySeq}
-                        />
+                    {!dateRangeInvalid && !actorIdInvalid && (
+                      <div
+                        className={
+                          selectedEntry ? 'grid grid-cols-1 lg:grid-cols-12 gap-4 items-start' : ''
+                        }
+                      >
+                        <div className={selectedEntry ? 'lg:col-span-7 space-y-3 min-w-0' : 'space-y-3'}>
+                          <AuditEntriesList
+                            entries={reversedEntries}
+                            verifiedBySeq={clientVerifyResult?.bySeq}
+                            selectedEntryId={selectedEntry?.id ?? null}
+                            onSelectEntry={handleSelectEntry}
+                          />
 
-                        {isPartialPage && (
-                          <nav
-                            aria-label="Audit log pagination"
-                            className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 text-xs text-slate-600"
-                          >
-                            <span>
-                              Page <strong>{currentPage}</strong> of <strong>{totalPages}</strong> ·
-                              Showing {rangeStart}–{rangeEnd} of {totalEntries} entries
-                            </span>
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <OutlinedButton
-                                disabled={effectiveOffset === 0}
-                                onClick={() => goToAuditOffset(0)}
-                                className="min-h-9 rounded-full px-3 py-1 font-semibold"
-                              >
-                                First
-                              </OutlinedButton>
-                              <OutlinedButton
-                                disabled={effectiveOffset === 0}
-                                onClick={() => goToAuditOffset(effectiveOffset - effectiveLimit)}
-                                className="min-h-9 rounded-full px-3 py-1 font-semibold"
-                              >
-                                Previous
-                              </OutlinedButton>
-                              <OutlinedButton
-                                disabled={!hasMore}
-                                onClick={() => goToAuditOffset(effectiveOffset + effectiveLimit)}
-                                className="min-h-9 rounded-full px-3 py-1 font-semibold"
-                              >
-                                Next
-                              </OutlinedButton>
-                              <OutlinedButton
-                                disabled={!hasMore}
-                                onClick={() => goToAuditOffset(lastPageOffset)}
-                                className="min-h-9 rounded-full px-3 py-1 font-semibold"
-                              >
-                                Latest
-                              </OutlinedButton>
-                            </div>
-                          </nav>
+                          {isPartialPage && (
+                            <nav
+                              aria-label="Audit log pagination"
+                              className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 text-xs text-slate-600"
+                            >
+                              <span>
+                                Page <strong>{currentPage}</strong> of <strong>{totalPages}</strong>{' '}
+                                · Showing {rangeStart}–{rangeEnd} of {totalEntries} entries
+                              </span>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <OutlinedButton
+                                  disabled={effectiveOffset === 0}
+                                  onClick={() => goToAuditOffset(0)}
+                                  className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                                >
+                                  First
+                                </OutlinedButton>
+                                <OutlinedButton
+                                  disabled={effectiveOffset === 0}
+                                  onClick={() => goToAuditOffset(effectiveOffset - effectiveLimit)}
+                                  className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                                >
+                                  Previous
+                                </OutlinedButton>
+                                <OutlinedButton
+                                  disabled={!hasMore}
+                                  onClick={() => goToAuditOffset(effectiveOffset + effectiveLimit)}
+                                  className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                                >
+                                  Next
+                                </OutlinedButton>
+                                <OutlinedButton
+                                  disabled={!hasMore}
+                                  onClick={() => goToAuditOffset(lastPageOffset)}
+                                  className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                                >
+                                  Latest
+                                </OutlinedButton>
+                              </div>
+                            </nav>
+                          )}
+                        </div>
+
+                        {selectedEntry && (
+                          <div className="lg:col-span-5 lg:sticky lg:top-4">
+                            <AuditEventDetailDrawer
+                              entry={selectedEntry}
+                              actorUsername={
+                                selectedEntry.actor_id
+                                  ? (usersById.get(selectedEntry.actor_id)?.username ?? null)
+                                  : null
+                              }
+                              onClose={handleCloseDetailDrawer}
+                              onFilterByActor={handleFilterByActor}
+                              onFilterByResource={handleFilterByResource}
+                            />
+                          </div>
                         )}
-                      </>
+                      </div>
                     )}
                   </AsyncSection>
                 </section>
@@ -1159,9 +1347,13 @@ export function SecurityAuditScreen() {
 const AuditEntriesList = memo(function AuditEntriesList({
   entries,
   verifiedBySeq,
+  selectedEntryId,
+  onSelectEntry,
 }: {
   entries: readonly AuditEntry[];
   verifiedBySeq: ReadonlyMap<number, boolean> | undefined;
+  selectedEntryId: string | null;
+  onSelectEntry: (entry: AuditEntry, trigger: HTMLButtonElement) => void;
 }) {
   return (
     <div className="space-y-2">
@@ -1170,6 +1362,8 @@ const AuditEntriesList = memo(function AuditEntriesList({
           key={entry.id}
           entry={entry}
           verifiedLocally={verifiedBySeq?.get(entry.seq)}
+          selected={selectedEntryId === entry.id}
+          onSelect={onSelectEntry}
         />
       ))}
     </div>
@@ -1179,9 +1373,13 @@ const AuditEntriesList = memo(function AuditEntriesList({
 const AuditEntryRow = memo(function AuditEntryRow({
   entry,
   verifiedLocally,
+  selected,
+  onSelect,
 }: {
   entry: AuditEntry;
   verifiedLocally: boolean | undefined;
+  selected: boolean;
+  onSelect: (entry: AuditEntry, trigger: HTMLButtonElement) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const detailsId = `audit-entry-details-${entry.id}`;
@@ -1191,14 +1389,21 @@ const AuditEntryRow = memo(function AuditEntryRow({
   return (
     <article
       style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 52px' }}
-      className="rounded-xl border border-slate-200 bg-white overflow-hidden"
+      className={`rounded-xl border bg-white overflow-hidden transition-colors ${
+        selected ? 'border-indigo-400 ring-1 ring-indigo-200' : 'border-slate-200'
+      }`}
     >
       <div
         className={`px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${
           expanded ? 'bg-slate-50/70 border-b border-slate-200' : 'hover:bg-slate-50/50'
         }`}
       >
-        <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+        <button
+          type="button"
+          aria-pressed={selected}
+          onClick={(e) => onSelect(entry, e.currentTarget)}
+          className="flex flex-wrap items-center gap-2 min-w-0 flex-1 text-left rounded focus:outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+        >
           <span className="font-mono text-[11px] font-semibold text-slate-500">#{entry.seq}</span>
           <span className="font-mono font-semibold text-slate-900">{entry.action}</span>
           <span className="rounded-full bg-slate-100 border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-700">
@@ -1228,7 +1433,7 @@ const AuditEntryRow = memo(function AuditEntryRow({
               </span>
             </span>
           )}
-        </div>
+        </button>
 
         <div className="shrink-0 flex items-center gap-3">
           {verifiedLocally === true ? (
@@ -1331,6 +1536,258 @@ const AuditEntryRow = memo(function AuditEntryRow({
     </article>
   );
 });
+
+function AuditEventDetailDrawer({
+  entry,
+  actorUsername,
+  onClose,
+  onFilterByActor,
+  onFilterByResource,
+}: {
+  entry: AuditEntry;
+  actorUsername: string | null;
+  onClose: () => void;
+  onFilterByActor: (actorId: string) => void;
+  onFilterByResource: (resourceKind: string, resourceId: string) => void;
+}) {
+  const drawerRef = useRef<HTMLElement>(null);
+  const [copiedField, setCopiedField] = useState<'json' | 'actor_id' | 'resource_id' | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    drawerRef.current?.focus();
+  }, [entry.id]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      event.preventDefault();
+      onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const copyText = async (field: 'json' | 'actor_id' | 'resource_id', value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedField(field);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedField(null);
+        copyTimerRef.current = null;
+      }, 2000);
+    } catch {
+      // Clipboard API may be unavailable in restricted contexts.
+    }
+  };
+
+  const hasMetadata =
+    entry.metadata !== null &&
+    entry.metadata !== undefined &&
+    typeof entry.metadata === 'object' &&
+    Object.keys(entry.metadata).length > 0;
+  const formattedMetadata = useMemo(
+    () => (hasMetadata ? JSON.stringify(entry.metadata, null, 2) : null),
+    [entry.metadata, hasMetadata],
+  );
+  const fullEntryJson = useMemo(() => JSON.stringify(entry, null, 2), [entry]);
+
+  return (
+    <aside
+      ref={drawerRef}
+      tabIndex={-1}
+      aria-labelledby="audit-detail-drawer-title"
+      data-testid="audit-event-detail-drawer"
+      className="rounded-xl border border-slate-200 bg-white shadow-sm overflow-hidden focus:outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-indigo-600"
+    >
+      {/* Drawer Header */}
+      <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-slate-200 bg-slate-50/70">
+        <h3 id="audit-detail-drawer-title" className="text-sm font-bold text-slate-900">
+          Audit Event Details
+        </h3>
+        <div className="flex items-center gap-2">
+          <OutlinedButton
+            onClick={() => void copyText('json', fullEntryJson)}
+            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium"
+          >
+            {copiedField === 'json' ? (
+              <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+            ) : (
+              <Copy className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
+            )}
+            {copiedField === 'json' ? 'Copied JSON' : 'Copy JSON'}
+          </OutlinedButton>
+          <button
+            type="button"
+            aria-label="Close audit event details"
+            onClick={onClose}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
+      {/* Drawer Body */}
+      <div className="p-4 space-y-4 text-xs">
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-mono font-bold text-slate-900">
+              #{entry.seq} · {entry.action}
+            </span>
+            <span className="text-[11px] text-slate-500">{formatTimestamp(entry.occurred_at)}</span>
+          </div>
+
+          <dl className="space-y-2">
+            <div className="flex items-start justify-between gap-3">
+              <dt className="text-slate-500 shrink-0">Actor</dt>
+              <dd className="text-right font-medium text-slate-900 min-w-0">
+                {entry.actor_id ? (
+                  <>
+                    {actorUsername && <div>{actorUsername}</div>}
+                    <div className="inline-flex items-center justify-end gap-1 font-mono text-[11px] text-slate-600 break-all">
+                      <span>{entry.actor_id}</span>
+                      <button
+                        type="button"
+                        aria-label="Copy actor ID"
+                        onClick={() => void copyText('actor_id', entry.actor_id!)}
+                        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                      >
+                        {copiedField === 'actor_id' ? (
+                          <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <span className="text-slate-600">System (no actor UUID)</span>
+                )}
+              </dd>
+            </div>
+
+            <div className="flex items-center justify-between gap-3">
+              <dt className="text-slate-500 shrink-0">Actor role</dt>
+              <dd className="font-medium text-slate-900">{formatRoleLabel(entry.actor_role)}</dd>
+            </div>
+
+            <div className="flex items-center justify-between gap-3">
+              <dt className="text-slate-500 shrink-0">Resource kind</dt>
+              <dd className="font-mono text-[11px] text-slate-800">{entry.resource_kind}</dd>
+            </div>
+
+            <div className="flex items-start justify-between gap-3">
+              <dt className="text-slate-500 shrink-0">Resource ID</dt>
+              <dd className="inline-flex items-center justify-end gap-1 font-mono text-[11px] font-medium text-slate-900 break-all text-right min-w-0">
+                <span>{entry.resource_id}</span>
+                <button
+                  type="button"
+                  aria-label="Copy resource ID"
+                  onClick={() => void copyText('resource_id', entry.resource_id)}
+                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                >
+                  {copiedField === 'resource_id' ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                </button>
+              </dd>
+            </div>
+
+            <div className="flex items-start justify-between gap-3">
+              <dt className="text-slate-500 shrink-0">Event ID</dt>
+              <dd className="font-mono text-[11px] text-slate-600 break-all text-right">
+                {entry.id}
+              </dd>
+            </div>
+          </dl>
+
+          {/* Quick Filter Actions */}
+          <div className="flex flex-wrap items-center gap-3 pt-1">
+            {entry.actor_id && (
+              <button
+                type="button"
+                onClick={() => onFilterByActor(entry.actor_id!)}
+                className="text-xs font-medium text-emerald-800 hover:text-emerald-950 hover:underline"
+              >
+                Filter by actor
+              </button>
+            )}
+            {entry.actor_id && (
+              <span aria-hidden="true" className="text-slate-300">
+                ·
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => onFilterByResource(entry.resource_kind, entry.resource_id)}
+              className="text-xs font-medium text-emerald-800 hover:text-emerald-950 hover:underline"
+            >
+              Filter by resource
+            </button>
+          </div>
+        </div>
+
+        {/* Cryptographic Verification Block */}
+        <div className="border-t border-slate-200 pt-3.5 space-y-2">
+          <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+            Cryptographic Verification
+          </h4>
+          <div>
+            <span className="block text-[11px] text-slate-500">SHA-256 entry hash</span>
+            <code className="block mt-0.5 font-mono text-[11px] text-slate-800 break-all bg-slate-50 border border-slate-200 rounded px-2 py-1">
+              {entry.entry_hash}
+            </code>
+          </div>
+          <div>
+            <span className="block text-[11px] text-slate-500">Previous chain hash</span>
+            <code className="block mt-0.5 font-mono text-[11px] text-slate-700 break-all bg-slate-50 border border-slate-200 rounded px-2 py-1">
+              {entry.prev_hash}
+            </code>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-slate-500">Signing key</span>
+            <span className="font-mono text-[11px] font-medium text-emerald-800">
+              {entry.pqc_key_id ?? 'Unsigned'} ({entry.pqc_algorithm ?? 'SHA-256 only'})
+            </span>
+          </div>
+        </div>
+
+        {/* Event Metadata JSON Block */}
+        <div className="border-t border-slate-200 pt-3.5">
+          <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-2">
+            Event Metadata
+          </h4>
+          {formattedMetadata ? (
+            <pre
+              data-testid="audit-event-metadata-json"
+              className="bg-slate-50 border border-slate-200 rounded-lg p-3 font-mono text-[11px] text-slate-800 overflow-x-auto leading-relaxed"
+            >
+              {formattedMetadata}
+            </pre>
+          ) : (
+            <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+              No event metadata recorded.
+            </p>
+          )}
+        </div>
+      </div>
+    </aside>
+  );
+}
 
 function PqcKeyCard({ title, summary }: { title: string; summary: PqcKeySummary }) {
   return (

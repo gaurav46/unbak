@@ -491,6 +491,7 @@ function filterMockAuditEntries(url: URL) {
   const actorRole = url.searchParams.get('actor_role')?.trim().toLowerCase() || null;
   const action = url.searchParams.get('action')?.trim() || null;
   const resourceKind = url.searchParams.get('resource_kind')?.trim().toLowerCase() || null;
+  const resourceId = url.searchParams.get('resource_id')?.trim().toLowerCase() || null;
   const rawFrom = url.searchParams.get('from')?.trim() || null;
   const rawTo = url.searchParams.get('to')?.trim() || null;
 
@@ -519,6 +520,7 @@ function filterMockAuditEntries(url: URL) {
     if (actorRole && entry.actor_role.toLowerCase() !== actorRole) return false;
     if (action && !entry.action.startsWith(action)) return false;
     if (resourceKind && entry.resource_kind.toLowerCase() !== resourceKind) return false;
+    if (resourceId && entry.resource_id.toLowerCase() !== resourceId) return false;
     if (fromMs !== null || toMs !== null) {
       const occurredMs = Date.parse(entry.occurred_at);
       if (fromMs !== null && occurredMs < fromMs) return false;
@@ -2404,6 +2406,13 @@ export const handlers: HttpHandler[] = [
           exported_count: entries.length,
           total_matching: filtered.length,
           truncated,
+          actor_id: url.searchParams.get('actor_id')?.trim() || null,
+          actor_role: url.searchParams.get('actor_role')?.trim() || null,
+          action: url.searchParams.get('action')?.trim() || null,
+          resource_kind: url.searchParams.get('resource_kind')?.trim() || null,
+          resource_id: url.searchParams.get('resource_id')?.trim() || null,
+          from: url.searchParams.get('from')?.trim() || null,
+          to: url.searchParams.get('to')?.trim() || null,
         },
       });
 
