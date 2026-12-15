@@ -19,11 +19,13 @@ use unbak_core::{
     Source, SourceCaps, StageHandle, TableId, TargetSchema, Transform, TypeMapper, WriteMode,
 };
 use unbak_server::models::{
+    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, DiscoveryJob, LeasedDiscoveryJob,
     PartitionStatus, PartitionWriteManifest, ReportedLineageEdge, RunPartition,
 };
 use unbak_types::{LogicalType, TypeError};
 use unbak_worker::{
-    PartitionLeaseClient, Result as WorkerResult, WorkerConfig, WorkerError, WorkerRunner,
+    DiscoveryLeaseClient, PartitionLeaseClient, Result as WorkerResult, WorkerConfig, WorkerError,
+    WorkerRunner,
 };
 use uuid::Uuid;
 
@@ -647,4 +649,333 @@ async fn run_lease_loop_executes_completes_fails_and_observes_idle_limit_and_can
         .await
         .expect("cancelled idle loop");
     assert_eq!(completed2, 0);
+}
+
+struct MockDiscoveryLeaseClient {
+    discovery_outcomes: Mutex<VecDeque<WorkerResult<Option<LeasedDiscoveryJob>>>>,
+    lease_outcomes: Mutex<VecDeque<WorkerResult<Option<RunPartition>>>>,
+    complete_outcomes: Mutex<VecDeque<WorkerResult<()>>>,
+    discovery_polls: AtomicUsize,
+    lease_polls: AtomicUsize,
+    heartbeats: AtomicUsize,
+    complete_attempts: AtomicUsize,
+    failures: AtomicUsize,
+}
+
+impl MockDiscoveryLeaseClient {
+    fn new() -> Self {
+        Self {
+            discovery_outcomes: Mutex::new(VecDeque::new()),
+            lease_outcomes: Mutex::new(VecDeque::new()),
+            complete_outcomes: Mutex::new(VecDeque::new()),
+            discovery_polls: AtomicUsize::new(0),
+            lease_polls: AtomicUsize::new(0),
+            heartbeats: AtomicUsize::new(0),
+            complete_attempts: AtomicUsize::new(0),
+            failures: AtomicUsize::new(0),
+        }
+    }
+
+    fn with_discovery_outcomes(
+        self,
+        outcomes: Vec<WorkerResult<Option<LeasedDiscoveryJob>>>,
+    ) -> Self {
+        *self.discovery_outcomes.lock().expect("lock") = VecDeque::from(outcomes);
+        self
+    }
+
+    fn with_lease_outcomes(self, outcomes: Vec<WorkerResult<Option<RunPartition>>>) -> Self {
+        *self.lease_outcomes.lock().expect("lock") = VecDeque::from(outcomes);
+        self
+    }
+
+    fn with_complete_outcomes(self, outcomes: Vec<WorkerResult<()>>) -> Self {
+        *self.complete_outcomes.lock().expect("lock") = VecDeque::from(outcomes);
+        self
+    }
+}
+
+#[async_trait]
+impl PartitionLeaseClient for MockDiscoveryLeaseClient {
+    async fn lease_next(
+        &self,
+        _worker_id: &str,
+        _run_id: Option<Uuid>,
+        _lease_ttl_secs: i64,
+    ) -> WorkerResult<Option<RunPartition>> {
+        self.lease_polls.fetch_add(1, Ordering::SeqCst);
+        self.lease_outcomes
+            .lock()
+            .expect("lock")
+            .pop_front()
+            .unwrap_or(Ok(None))
+    }
+
+    async fn heartbeat(
+        &self,
+        partition_row_id: Uuid,
+        _worker_id: &str,
+        _lease_ttl_secs: i64,
+        _checkpoint: Option<serde_json::Value>,
+    ) -> WorkerResult<RunPartition> {
+        self.heartbeats.fetch_add(1, Ordering::SeqCst);
+        let mut p = mk_run_partition("hb");
+        p.id = partition_row_id;
+        Ok(p)
+    }
+
+    async fn complete(
+        &self,
+        partition_row_id: Uuid,
+        _worker_id: &str,
+        _write_manifest: PartitionWriteManifest,
+        _lineage_edges: Vec<ReportedLineageEdge>,
+    ) -> WorkerResult<RunPartition> {
+        self.complete_attempts.fetch_add(1, Ordering::SeqCst);
+        let outcome = self
+            .complete_outcomes
+            .lock()
+            .expect("lock")
+            .pop_front()
+            .unwrap_or(Ok(()));
+        outcome?;
+        let mut p = mk_run_partition("done");
+        p.id = partition_row_id;
+        p.status = PartitionStatus::Completed;
+        Ok(p)
+    }
+
+    async fn fail(
+        &self,
+        partition_row_id: Uuid,
+        _worker_id: &str,
+        _error_kind: &str,
+        _error_detail: &str,
+        _retryable: bool,
+    ) -> WorkerResult<RunPartition> {
+        self.failures.fetch_add(1, Ordering::SeqCst);
+        let mut p = mk_run_partition("failed");
+        p.id = partition_row_id;
+        p.status = PartitionStatus::Pending;
+        Ok(p)
+    }
+}
+
+#[async_trait]
+impl DiscoveryLeaseClient for MockDiscoveryLeaseClient {
+    async fn lease_next_discovery(
+        &self,
+        _worker_id: &str,
+        _lease_ttl_secs: i64,
+    ) -> WorkerResult<Option<LeasedDiscoveryJob>> {
+        self.discovery_polls.fetch_add(1, Ordering::SeqCst);
+        self.discovery_outcomes
+            .lock()
+            .expect("lock")
+            .pop_front()
+            .unwrap_or(Ok(None))
+    }
+
+    async fn heartbeat_discovery(
+        &self,
+        _job_id: Uuid,
+        _worker_id: &str,
+        _lease_ttl_secs: i64,
+    ) -> WorkerResult<DiscoveryJob> {
+        unreachable!("unexpected heartbeat_discovery in partition lease loop test")
+    }
+
+    async fn complete_discovery(
+        &self,
+        _job_id: Uuid,
+        _req: CompleteDiscoveryJobRequest,
+    ) -> WorkerResult<CompleteDiscoveryJobResponse> {
+        unreachable!("unexpected complete_discovery in partition lease loop test")
+    }
+
+    async fn fail_discovery(
+        &self,
+        _job_id: Uuid,
+        _worker_id: &str,
+        _error_detail: &str,
+    ) -> WorkerResult<DiscoveryJob> {
+        unreachable!("unexpected fail_discovery in partition lease loop test")
+    }
+}
+
+fn mk_manifest(partition_id: String) -> PartitionWriteManifest {
+    PartitionWriteManifest {
+        partition_id,
+        rows_in: 5,
+        rows_out: 5,
+        bytes_written: 64,
+        artifact_ids: vec!["a1".to_owned()],
+    }
+}
+
+fn transient_http_err(context: &'static str) -> WorkerError {
+    WorkerError::ControlPlaneHttp {
+        context,
+        detail: "503 Service Unavailable".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn run_lease_loop_strict_propagates_errors_and_fails_on_cancelled() {
+    let mut cfg = WorkerConfig::new("w-strict");
+    cfg.poll_interval = Duration::from_millis(1);
+    let runner = WorkerRunner::new(cfg).expect("runner");
+    let cancel = CancellationToken::new();
+
+    // 1. lease_next error propagates with `?`.
+    let lease_err_client =
+        MockDiscoveryLeaseClient::new().with_lease_outcomes(vec![Err(transient_http_err("lease"))]);
+    let err = runner
+        .run_lease_loop(
+            &lease_err_client,
+            None,
+            &cancel,
+            Some(2),
+            |_part| async move { unreachable!("no leased partition") },
+        )
+        .await
+        .expect_err("lease_next error should propagate");
+    assert!(matches!(
+        err,
+        WorkerError::ControlPlaneHttp {
+            context: "lease",
+            ..
+        }
+    ));
+
+    // 2. complete error propagates with `?`.
+    let complete_err_client = MockDiscoveryLeaseClient::new()
+        .with_lease_outcomes(vec![Ok(Some(mk_run_partition("part-complete-err")))])
+        .with_complete_outcomes(vec![Err(transient_http_err("complete"))]);
+    let err = runner
+        .run_lease_loop(
+            &complete_err_client,
+            None,
+            &cancel,
+            Some(2),
+            |part| async move { Ok((mk_manifest(part.partition_id), vec![])) },
+        )
+        .await
+        .expect_err("complete error should propagate");
+    assert!(matches!(
+        err,
+        WorkerError::ControlPlaneHttp {
+            context: "complete",
+            ..
+        }
+    ));
+    assert_eq!(complete_err_client.heartbeats.load(Ordering::SeqCst), 1);
+
+    // 3. Error::Cancelled is reported via client.fail in strict mode.
+    let cancel_err_client = MockDiscoveryLeaseClient::new()
+        .with_lease_outcomes(vec![Ok(Some(mk_run_partition("part-cancel")))]);
+    let completed = runner
+        .run_lease_loop(
+            &cancel_err_client,
+            None,
+            &cancel,
+            Some(1),
+            |_part| async move { Err(WorkerError::Core(Error::Cancelled)) },
+        )
+        .await
+        .expect("strict loop exits on idle limit");
+    assert_eq!(completed, 0);
+    assert_eq!(cancel_err_client.heartbeats.load(Ordering::SeqCst), 1);
+    assert_eq!(cancel_err_client.failures.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn run_lease_loop_with_discovery_retries_transient_discovery_and_lease_errors() {
+    let mut cfg = WorkerConfig::new("w-disc-backoff");
+    cfg.poll_interval = Duration::from_millis(1);
+    let runner = WorkerRunner::new(cfg).expect("runner");
+
+    // Two discovery errors -> discovery Ok(None) -> one lease_next error ->
+    // discovery Ok(None) -> leased partition succeeds -> one idle poll exits.
+    let client = MockDiscoveryLeaseClient::new()
+        .with_discovery_outcomes(vec![
+            Err(transient_http_err("lease_next_discovery")),
+            Err(transient_http_err("lease_next_discovery")),
+            Ok(None),
+            Ok(None),
+        ])
+        .with_lease_outcomes(vec![
+            Err(transient_http_err("lease_next")),
+            Ok(Some(mk_run_partition("part-recovered"))),
+        ]);
+
+    let cancel = CancellationToken::new();
+    let completed = runner
+        .run_lease_loop_with_discovery(&client, None, &cancel, Some(4), |part| async move {
+            Ok((mk_manifest(part.partition_id), vec![]))
+        })
+        .await
+        .expect("discovery loop should recover from transient errors");
+
+    assert_eq!(completed, 1);
+    assert_eq!(client.heartbeats.load(Ordering::SeqCst), 1);
+    assert_eq!(client.complete_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(client.failures.load(Ordering::SeqCst), 0);
+    // 2 discovery errors + 1 lease error + 1 success + 4 idle polls = 8 discovery polls.
+    assert_eq!(client.discovery_polls.load(Ordering::SeqCst), 8);
+    // 1 lease error + 1 success + 4 idle polls = 6 partition lease polls.
+    assert_eq!(client.lease_polls.load(Ordering::SeqCst), 6);
+
+    // Repeated transient errors still respect max_idle_polls and exit cleanly.
+    let err_only_client = MockDiscoveryLeaseClient::new().with_discovery_outcomes(vec![
+        Err(transient_http_err("lease_next_discovery")),
+        Err(transient_http_err("lease_next_discovery")),
+    ]);
+    let completed_err_limit = runner
+        .run_lease_loop_with_discovery(
+            &err_only_client,
+            None,
+            &cancel,
+            Some(2),
+            |_part| async move { unreachable!("no partitions") },
+        )
+        .await
+        .expect("loop should exit at max_idle_polls");
+    assert_eq!(completed_err_limit, 0);
+    assert_eq!(err_only_client.discovery_polls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn run_lease_loop_with_discovery_handles_cancelled_and_complete_errors() {
+    let mut cfg = WorkerConfig::new("w-disc-resilient");
+    cfg.poll_interval = Duration::from_millis(1);
+    let runner = WorkerRunner::new(cfg).expect("runner");
+
+    let client = MockDiscoveryLeaseClient::new()
+        .with_lease_outcomes(vec![
+            Ok(Some(mk_run_partition("part-cancelled"))),
+            Ok(Some(mk_run_partition("part-complete-err"))),
+            Ok(Some(mk_run_partition("part-exec-err"))),
+            Ok(Some(mk_run_partition("part-ok"))),
+        ])
+        .with_complete_outcomes(vec![Err(transient_http_err("complete")), Ok(())]);
+
+    let cancel = CancellationToken::new();
+    let completed = runner
+        .run_lease_loop_with_discovery(&client, None, &cancel, Some(1), |part| async move {
+            match part.partition_id.as_str() {
+                "part-cancelled" => Err(WorkerError::Core(Error::Cancelled)),
+                "part-exec-err" => Err(WorkerError::Core(Error::transient("exec", "boom"))),
+                _ => Ok((mk_manifest(part.partition_id), vec![])),
+            }
+        })
+        .await
+        .expect("resilient loop should continue after cancelled and complete errors");
+
+    // Only part-ok counts as completed; part-complete-err logged and continued without incrementing.
+    assert_eq!(completed, 1);
+    assert_eq!(client.heartbeats.load(Ordering::SeqCst), 4);
+    assert_eq!(client.complete_attempts.load(Ordering::SeqCst), 2);
+    // Only part-exec-err called fail; part-cancelled was left to expire without calling fail.
+    assert_eq!(client.failures.load(Ordering::SeqCst), 1);
 }

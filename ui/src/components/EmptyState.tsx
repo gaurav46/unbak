@@ -1,7 +1,7 @@
 import { isValidElement, type ComponentType, type ReactNode, type Ref } from 'react';
 import { ActionButton } from './FormControls';
 
-export interface EmptyStateAction {
+interface EmptyStateAction {
   label: string;
   onClick?: () => void;
   href?: string;
@@ -10,7 +10,7 @@ export interface EmptyStateAction {
   variant?: 'primary' | 'outlined';
 }
 
-export type EmptyStateSurface = 'card' | 'plain';
+type EmptyStateSurface = 'card' | 'plain';
 
 export type EmptyStateIconComponent = ComponentType<{
   className?: string;

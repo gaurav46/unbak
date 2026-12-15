@@ -1,0 +1,84 @@
+import { render, screen, within } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { PermissionGateNotice } from './PermissionGateNotice';
+
+describe('PermissionGateNotice', () => {
+  it('renders heading, required permission badges joined by "or", count, username heading, and effective permissions list', () => {
+    const { container } = render(
+      <PermissionGateNotice
+        title="Security & audit permissions required"
+        actionDescription="Inspecting audit logs or rotating post-quantum keys"
+        requiredPermissions={['audit:read', 'keys:manage']}
+        username="pat.viewer"
+        effectivePermissions={['catalog:read', 'policies:read']}
+      />,
+    );
+
+    expect(
+      screen.getByRole('heading', { level: 2, name: 'Security & audit permissions required' }),
+    ).toBeInTheDocument();
+
+    const lockIcon = container.querySelector('svg');
+    expect(lockIcon).toHaveAttribute('aria-hidden', 'true');
+
+    const description = container.querySelector('p');
+    expect(description).toHaveTextContent(
+      'Inspecting audit logs or rotating post-quantum keys requires audit:read or keys:manage (enforced server-side). Your current account holds 2 effective permissions.',
+    );
+
+    const codeBadges = Array.from(container.querySelectorAll('code')).map((el) => el.textContent);
+    expect(codeBadges).toEqual(['audit:read', 'keys:manage']);
+
+    expect(
+      screen.getByRole('heading', { level: 3, name: 'Your Effective Permissions (pat.viewer)' }),
+    ).toBeInTheDocument();
+
+    const list = screen.getByRole('list', { name: 'Your effective permissions' });
+    const items = within(list).getAllByRole('listitem');
+    expect(items.map((item) => item.textContent)).toEqual(['catalog:read', 'policies:read']);
+  });
+
+  it('renders a single required permission without a trailing "or"', () => {
+    const { container } = render(
+      <PermissionGateNotice
+        title="Key rotation permissions required"
+        actionDescription="Rotating post-quantum keys"
+        requiredPermissions={['keys:manage']}
+        username="morgan.approver"
+        effectivePermissions={['audit:read']}
+      />,
+    );
+
+    const description = container.querySelector('p');
+    expect(description).toHaveTextContent(
+      'Rotating post-quantum keys requires keys:manage (enforced server-side). Your current account holds 1 effective permissions.',
+    );
+    expect(description?.textContent).not.toContain('keys:manage or');
+
+    const codeBadges = Array.from(container.querySelectorAll('code')).map((el) => el.textContent);
+    expect(codeBadges).toEqual(['keys:manage']);
+  });
+
+  it('handles an empty effectivePermissions array by rendering count 0 and an empty list', () => {
+    const { container } = render(
+      <PermissionGateNotice
+        title="Administrator permissions required"
+        actionDescription="Managing users, custom roles, and granular permissions"
+        requiredPermissions={['users:manage', 'roles:manage']}
+        username="guest.user"
+        effectivePermissions={[]}
+      />,
+    );
+
+    const description = container.querySelector('p');
+    expect(description).toHaveTextContent('Your current account holds 0 effective permissions.');
+    expect(container.querySelector('strong')).toHaveTextContent('0');
+
+    expect(
+      screen.getByRole('heading', { level: 3, name: 'Your Effective Permissions (guest.user)' }),
+    ).toBeInTheDocument();
+
+    const list = screen.getByRole('list', { name: 'Your effective permissions' });
+    expect(within(list).queryAllByRole('listitem')).toHaveLength(0);
+  });
+});
