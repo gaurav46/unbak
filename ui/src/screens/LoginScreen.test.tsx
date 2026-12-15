@@ -227,4 +227,46 @@ describe('LoginScreen', () => {
     });
     expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
   });
+
+  it('renders username and password with TextInput border-outline and exposes aria-busy on ActionButton while signing in', async () => {
+    const user = userEvent.setup();
+    let releaseChallenge!: () => void;
+    const challengeGate = new Promise<void>((resolve) => {
+      releaseChallenge = resolve;
+    });
+
+    server.use(
+      http.post(PQC_CHALLENGE_URL, async () => {
+        await challengeGate;
+        return HttpResponse.json(
+          { error: { code: 'invalid_credentials', message: 'Invalid credentials' } },
+          { status: 401 },
+        );
+      }),
+    );
+
+    render(<App />);
+    const statusRegion = screen.getByRole('region', { name: /sign-in security status/i });
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
+    });
+
+    const usernameInput = screen.getByLabelText(/username/i);
+    const passwordInput = screen.getByLabelText(/password/i);
+    expect(usernameInput).toHaveClass('border-outline');
+    expect(passwordInput).toHaveClass('border-outline');
+
+    await user.type(usernameInput, 'casey.admin');
+    await user.type(passwordInput, 'demo-password');
+    await user.click(screen.getByRole('button', { name: /^sign in$/i }));
+
+    const pendingBtn = await screen.findByRole('button', { name: /signing in…/i });
+    expect(pendingBtn).toBeDisabled();
+    expect(pendingBtn).toHaveAttribute('aria-busy', 'true');
+
+    releaseChallenge();
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /^sign in$/i })).toBeEnabled();
+    });
+  });
 });

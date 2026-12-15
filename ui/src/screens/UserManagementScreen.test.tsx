@@ -833,4 +833,23 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       );
     }
   });
+
+  it('renders EmptyState with Reset filters when user search matches zero accounts and dismissible LiveStatusRegion banners', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
+    const usersStatus = screen.getByTestId('users-status-region');
+    expect(usersStatus).toHaveAttribute('role', 'status');
+    expect(usersStatus).toBeEmptyDOMElement();
+
+    await user.type(screen.getByLabelText(/search users/i), 'nonexistent-user-xyz');
+    expect(
+      await screen.findByRole('heading', { name: /no user accounts match the current filters/i }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /reset filters/i }));
+    expect(screen.getByLabelText(/search users/i)).toHaveValue('');
+    expect(screen.getByText('Casey Morales')).toBeInTheDocument();
+  });
 });

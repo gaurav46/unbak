@@ -3,12 +3,13 @@ import { AlertTriangle, KeyRound, Plus, RefreshCw, ShieldAlert } from 'lucide-re
 import { errorMessage } from '../api/client';
 import { useKeys, useRotateKey } from '../api/hooks';
 import type { SecretRef } from '../api/types';
+import { AsyncSection } from '../components/AsyncSection';
 import { CreateSecretDialog, type SecretPurposeValue } from '../components/CreateSecretDialog';
+import { EmptyState } from '../components/EmptyState';
 import { ActionButton, OutlinedButton, TextInput } from '../components/FormControls';
-import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
+import { LiveStatusRegion } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionNotice } from '../components/PermissionNotice';
-import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
@@ -143,13 +144,14 @@ export function KeysSecretsScreen() {
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <ActionButton
+                  tone="primary"
                   disabled={!canManageKeys}
                   disabledReason="Creating keys and secrets requires the Admin role."
+                  icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
                   onClick={() => {
                     setCreateDefaultPurpose('tokenization');
                     setCreateOpen(true);
                   }}
-                  icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
                   className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
                 >
                   New Key / Secret
@@ -157,29 +159,33 @@ export function KeysSecretsScreen() {
               </div>
             </div>
 
-            {keysQuery.isLoading && (
-              <LoadingStatus className="px-5 py-6 text-sm text-slate-500">
-                Loading keys…
-              </LoadingStatus>
-            )}
-            {keysQuery.error && (
-              <div className="p-5">
-                <QueryErrorBanner
-                  error={keysQuery.error}
-                  title="Unable to load envelope-encrypted keys."
-                  onRetry={() => void keysQuery.refetch()}
-                  isRetrying={keysQuery.isFetching}
+            <AsyncSection
+              isLoading={keysQuery.isLoading}
+              error={keysQuery.error}
+              isEmpty={secrets.length === 0}
+              onRetry={() => void keysQuery.refetch()}
+              isRetrying={keysQuery.isFetching}
+              loadingLabel="Loading keys…"
+              loadingClassName="px-5 py-6"
+              errorTitle="Unable to load envelope-encrypted keys."
+              errorClassName="p-5"
+              empty={
+                <EmptyState
+                  icon={KeyRound}
+                  surface="plain"
+                  title="No envelope-encrypted keys or secrets registered yet."
+                  description="Create a tokenization key or envelope-encrypted credential to get started. Plaintext key material is never returned or logged."
+                  action={{
+                    label: 'New Key / Secret',
+                    disabled: !canManageKeys,
+                    onClick: () => {
+                      setCreateDefaultPurpose('tokenization');
+                      setCreateOpen(true);
+                    },
+                  }}
                 />
-              </div>
-            )}
-
-            {!keysQuery.isLoading && !keysQuery.error && secrets.length === 0 && (
-              <div className="px-5 py-8 text-center text-sm text-slate-500">
-                No envelope-encrypted keys or secrets registered yet.
-              </div>
-            )}
-
-            {secrets.length > 0 && (
+              }
+            >
               <ScrollableRegion ariaLabel="Keys and secrets table">
                 <table className="min-w-full text-left text-xs">
                   <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-200">
@@ -255,7 +261,7 @@ export function KeysSecretsScreen() {
                   </tbody>
                 </table>
               </ScrollableRegion>
-            )}
+            </AsyncSection>
           </section>
 
           <CreateSecretDialog
@@ -364,13 +370,15 @@ export function KeysSecretsScreen() {
                     >
                       Cancel
                     </OutlinedButton>
-                    <button
+                    <ActionButton
                       type="submit"
-                      disabled={rotateKey.isPending}
-                      className="rounded-full bg-amber-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
+                      tone="primary"
+                      pending={rotateKey.isPending}
+                      pendingLabel="Rotating…"
+                      className="rounded-full bg-amber-700! hover:bg-amber-800! px-3.5 py-1.5 text-xs font-semibold"
                     >
-                      {rotateKey.isPending ? 'Rotating…' : 'Confirm Rotation'}
-                    </button>
+                      Confirm Rotation
+                    </ActionButton>
                   </div>
                 </form>
               </>
