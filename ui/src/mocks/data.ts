@@ -618,9 +618,9 @@ const OPERATOR = mockUserByUsername('riley.operator').id;
 // Connections, sinks, snapshots
 // ---------------------------------------------------------------------------------------------
 
-const CONN_CLINICAL = mockId(ID.connection, 1);
+export const CONN_CLINICAL = mockId(ID.connection, 1);
 export const CONN_CLAIMS = mockId(ID.connection, 2);
-const SINK_CLICKHOUSE = mockId(ID.sink, 1);
+export const SINK_CLICKHOUSE = mockId(ID.sink, 1);
 export const SINK_ICEBERG = mockId(ID.sink, 2);
 export const SNAP_CLINICAL_FULL = mockId(ID.snapshot, 1);
 const SNAP_CLINICAL_DIFF = mockId(ID.snapshot, 2);

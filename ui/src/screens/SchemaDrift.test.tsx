@@ -1,11 +1,14 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { describe, expect, it } from 'vitest';
-import { POLICY_CLINICAL } from '../mocks/data';
+import { API_BASE } from '../api/client';
+import { CONN_CLINICAL, POLICY_CLINICAL, SINK_CLICKHOUSE, SNAP_CLINICAL_FULL } from '../mocks/data';
+import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
 describe('Schema drift ledger UI', () => {
-  it('shows unresolved drift badge on Catalog nav, filters changes, acknowledges with a note, and opens impacted policy', async () => {
+  it('shows unresolved drift badge on Catalog nav, filters changes with single severity dropdown and Clear Filters, acknowledges with a note, and opens impacted policy', async () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward', 'catalog');
 
@@ -26,18 +29,38 @@ describe('Schema drift ledger UI', () => {
     expect(screen.getByText('preferred_pronouns')).toBeInTheDocument();
     expect(screen.getByText('telehealth_url')).toBeInTheDocument();
 
-    // Filter with "Breaking only" hides non-breaking additions.
-    await user.click(screen.getByLabelText(/breaking only/i));
+    // Redundant "Breaking only" checkbox is removed; severity is controlled by one dropdown.
+    expect(screen.queryByLabelText(/breaking only/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /clear filters/i })).not.toBeInTheDocument();
+
+    const severitySelect = screen.getByLabelText(/filter by severity/i);
+    await user.selectOptions(severitySelect, 'breaking');
     expect(screen.getByText('legacy_mrn')).toBeInTheDocument();
     expect(screen.getByText('zip_code')).toBeInTheDocument();
     expect(screen.queryByText('preferred_pronouns')).not.toBeInTheDocument();
     expect(screen.queryByText('telehealth_url')).not.toBeInTheDocument();
 
-    // Uncheck "Breaking only" and acknowledge preferred_pronouns with a note.
-    await user.click(screen.getByLabelText(/breaking only/i));
+    // Clear Filters appears in the toolbar when any filter is active.
+    await user.click(screen.getByRole('button', { name: /clear filters/i }));
+    expect(severitySelect).toHaveValue('all');
+    expect(screen.getByText('preferred_pronouns')).toBeInTheDocument();
+    expect(screen.getByText('telehealth_url')).toBeInTheDocument();
+
+    // Filtered empty state also exposes Clear Filters to recover all rows in one click.
+    const searchInput = screen.getByLabelText(/filter schema changes/i);
+    await user.type(searchInput, 'no-matching-drift-xyz');
+    expect(screen.getByText(/no schema changes match the current filters/i)).toBeInTheDocument();
+    const clearButtons = screen.getAllByRole('button', { name: /clear filters/i });
+    expect(clearButtons).toHaveLength(2);
+    await user.click(clearButtons[1]!);
+    expect(searchInput).toHaveValue('');
+    expect(screen.getByText('preferred_pronouns')).toBeInTheDocument();
+
+    // Acknowledge preferred_pronouns with a note.
     const pronounsRow = (await screen.findByText('preferred_pronouns')).closest('tr');
     expect(pronounsRow).not.toBeNull();
     await user.click(within(pronounsRow!).getByRole('button', { name: /^acknowledge$/i }));
+    expect(within(pronounsRow!).getByText(/do not include phi/i)).toBeInTheDocument();
     await user.type(
       within(pronounsRow!).getByLabelText(/acknowledgement note for preferred_pronouns/i),
       'Verified non-PHI display field',
@@ -60,7 +83,222 @@ describe('Schema drift ledger UI', () => {
     expect(await screen.findByTestId('drift-badge-type_changed')).toHaveTextContent('Type changed');
   });
 
-  it('hides Acknowledge action for read-only viewer without policies:author permission', async () => {
+  it('expands blocked pipelines inline disclosure with names and drift policies and dismisses on Escape', async () => {
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-800c-000000000101',
+            name: 'clinical-lowerenv-to-clickhouse',
+            connection_id: CONN_CLINICAL,
+            policy_id: POLICY_CLINICAL,
+            policy_version: 2,
+            sink_id: SINK_CLICKHOUSE,
+            target_mode: 'raw',
+            drift_policy: 'block_breaking',
+            schedule_cron: null,
+            schedule_enabled: false,
+            next_run_at: null,
+            last_scheduled_at: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-11-19T09:00:00Z',
+          },
+          {
+            id: '00000000-0000-4000-800c-000000000102',
+            name: 'clinical-strict-iceberg',
+            connection_id: CONN_CLINICAL,
+            policy_id: POLICY_CLINICAL,
+            policy_version: 2,
+            sink_id: SINK_CLICKHOUSE,
+            target_mode: 'lake',
+            drift_policy: 'block_all',
+            schedule_cron: null,
+            schedule_enabled: false,
+            next_run_at: null,
+            last_scheduled_at: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-11-19T09:05:00Z',
+          },
+        ]),
+      ),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    const trigger = await screen.findByTestId('blocking-pipelines-pill');
+    expect(trigger).toHaveTextContent(/blocking 2 pipeline runs/i);
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByTestId('blocked-pipelines-disclosure')).not.toBeInTheDocument();
+
+    await user.click(trigger);
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    const panel = screen.getByTestId('blocked-pipelines-disclosure');
+    expect(panel).toHaveTextContent('clinical-lowerenv-to-clickhouse');
+    expect(panel).toHaveTextContent('Block breaking');
+    expect(panel).toHaveTextContent('clinical-strict-iceberg');
+    expect(panel).toHaveTextContent('Block all');
+    expect(panel).toHaveTextContent(/blocked by 3 unresolved changes \(2 breaking\)/i);
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByTestId('blocked-pipelines-disclosure')).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
+  });
+
+  it('supports Mark Resolved on both acknowledged and unresolved rows and validates 1024-byte note limit', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText('telehealth_url')).toBeInTheDocument();
+
+    // Acknowledged row (telehealth_url) offers Mark Resolved (and not Acknowledge).
+    const ackRow = screen.getByText('telehealth_url').closest('tr')!;
+    expect(
+      within(ackRow).queryByRole('button', { name: /^acknowledge$/i }),
+    ).not.toBeInTheDocument();
+    await user.click(within(ackRow).getByRole('button', { name: /^mark resolved$/i }));
+
+    // Reject note exceeding 1,024 UTF-8 bytes before submitting.
+    const noteInput = within(ackRow).getByLabelText(/resolution note for telehealth_url/i);
+    await user.click(noteInput);
+    await user.paste('a'.repeat(1025));
+    await user.click(within(ackRow).getByRole('button', { name: /^confirm$/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/must not exceed 1,024 bytes/i);
+
+    // Submit valid resolution note.
+    await user.clear(noteInput);
+    await user.type(noteInput, 'Policy v3 updated to exclude URL');
+    await user.click(within(ackRow).getByRole('button', { name: /^confirm$/i }));
+
+    await waitFor(() => {
+      expect(within(ackRow).getByText('Resolved')).toBeInTheDocument();
+    });
+    expect(within(ackRow).getByText('Policy v3 updated to exclude URL')).toBeInTheDocument();
+    expect(
+      within(ackRow).queryByRole('button', { name: /^mark resolved$/i }),
+    ).not.toBeInTheDocument();
+    expect(within(ackRow).getByRole('checkbox')).toBeDisabled();
+  });
+
+  it('bulk resolves selected rows with a shared note and keeps only failed rows selected on partial failure', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText('legacy_mrn')).toBeInTheDocument();
+
+    // Select two breaking rows via row checkboxes.
+    const legacyCheckbox = screen.getByLabelText(/select dbo\.patients legacy_mrn/i);
+    const zipCheckbox = screen.getByLabelText(/select dbo\.patients zip_code/i);
+    await user.click(legacyCheckbox);
+    await user.click(zipCheckbox);
+
+    const bulkBar = screen.getByTestId('bulk-triage-bar');
+    expect(bulkBar).toHaveTextContent('2 selected');
+
+    // Simulate a partial failure where the second resolve call fails.
+    let callCount = 0;
+    server.use(
+      http.post(`${API_BASE}/schema-changes/:id/resolve`, () => {
+        callCount += 1;
+        if (callCount === 2) {
+          return HttpResponse.json(
+            { error: { code: 'conflict', message: 'Concurrent policy update' } },
+            { status: 409 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    await user.type(within(bulkBar).getByLabelText(/bulk triage note/i), 'Bulk verified v2');
+    await user.click(within(bulkBar).getByRole('button', { name: /^mark resolved$/i }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/1 of 2 schema changes; 1 failed/i);
+    expect(alert).toHaveTextContent(/concurrent policy update/i);
+
+    // Succeeded row (legacy_mrn) is now resolved & unchecked; failed row (zip_code) stays selected.
+    await waitFor(() => {
+      expect(screen.getByTestId('bulk-triage-bar')).toHaveTextContent('1 selected');
+    });
+    expect(screen.getByLabelText(/select dbo\.patients legacy_mrn/i)).toBeDisabled();
+    expect(screen.getByLabelText(/select dbo\.patients zip_code/i)).toBeChecked();
+
+    // Retry bulk acknowledge on the remaining selected row after clearing the failure override.
+    server.resetHandlers();
+    await user.click(
+      within(screen.getByTestId('bulk-triage-bar')).getByRole('button', {
+        name: /acknowledge selected/i,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('bulk-triage-bar')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(/acknowledged 1 schema change/i);
+  });
+
+  it('resets triage state (draft note, selection, open disclosure, and error banner) when switching snapshots', async () => {
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-800c-000000000201',
+            name: 'clinical-lowerenv-to-clickhouse',
+            connection_id: CONN_CLINICAL,
+            policy_id: POLICY_CLINICAL,
+            policy_version: 2,
+            sink_id: SINK_CLICKHOUSE,
+            target_mode: 'raw',
+            drift_policy: 'block_breaking',
+            schedule_cron: null,
+            schedule_enabled: false,
+            next_run_at: null,
+            last_scheduled_at: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-11-19T09:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText('legacy_mrn')).toBeInTheDocument();
+
+    // Open pipeline disclosure, select a row, and open an inline row editor with a draft note.
+    await user.click(await screen.findByTestId('blocking-pipelines-pill'));
+    expect(screen.getByTestId('blocked-pipelines-disclosure')).toBeInTheDocument();
+
+    await user.click(screen.getByLabelText(/select dbo\.patients legacy_mrn/i));
+    expect(screen.getByTestId('bulk-triage-bar')).toHaveTextContent('1 selected');
+
+    const pronounsRow = screen.getByText('preferred_pronouns').closest('tr')!;
+    await user.click(within(pronounsRow).getByRole('button', { name: /^acknowledge$/i }));
+    await user.type(
+      within(pronounsRow).getByLabelText(/acknowledgement note for preferred_pronouns/i),
+      'Draft note in progress',
+    );
+
+    // Switch snapshot in SnapshotPicker.
+    const snapSelect = screen.getByLabelText(/^snapshot$/i);
+    await user.selectOptions(snapSelect, SNAP_CLINICAL_FULL);
+
+    // Switching snapshots remounts SchemaChangesPanel and clears all local triage state.
+    await waitFor(() => {
+      expect(screen.queryByTestId('bulk-triage-bar')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('blocked-pipelines-disclosure')).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue('Draft note in progress')).not.toBeInTheDocument();
+  });
+
+  it('hides triage actions and selection checkboxes for read-only viewer without policies:author permission', async () => {
     const user = userEvent.setup();
     renderAppAs('pat.viewer', 'catalog');
 
@@ -69,6 +307,9 @@ describe('Schema drift ledger UI', () => {
 
     expect(await screen.findByText('legacy_mrn')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^acknowledge$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^mark resolved$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('bulk-triage-bar')).not.toBeInTheDocument();
   });
 
   it('supports configuring drift_policy on pipeline creation and blocks runs with 409 when breaking drift is unresolved', async () => {

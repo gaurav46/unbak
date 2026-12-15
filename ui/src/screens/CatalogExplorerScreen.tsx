@@ -399,6 +399,7 @@ export function CatalogExplorerScreen({
 
       {activeView === 'changes' ? (
         <SchemaChangesPanel
+          key={`${selection.connectionId ?? ''}:${selection.snapshotId ?? ''}`}
           connectionId={selection.connectionId}
           snapshotId={selection.snapshotId}
           onOpenPolicy={onOpenPolicy}
