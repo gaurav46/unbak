@@ -24,6 +24,7 @@ import type {
   PolicyExport,
   PolicyPreviewRequest,
   PolicyPreviewResponse,
+  PolicyVersion,
   PolicyVersionState,
   ResetPasswordRequest,
   ResolveSchemaChangeRequest,
@@ -442,17 +443,23 @@ function policyExportQuery(policyId: string, version: number) {
   };
 }
 
-/** List immutable versions of a policy sorted descending, optionally filtered by state. */
-export function usePolicyVersions(policyId: string | null, state?: PolicyVersionState) {
-  return useQuery({
-    queryKey: ['policies', policyId, 'versions-list', state ?? 'all'],
-    enabled: Boolean(policyId),
-    queryFn: ({ signal }) =>
+function policyVersionsQuery(policyId: string, state?: PolicyVersionState) {
+  return {
+    queryKey: ['policies', policyId, 'versions-list', state ?? 'all'] as const,
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
       apiCall('get', '/policies/{id}/versions', {
-        path: { id: policyId ?? '' },
+        path: { id: policyId },
         query: state ? { state } : undefined,
         signal,
       }),
+  };
+}
+
+/** List immutable versions of a policy sorted descending, optionally filtered by state. */
+export function usePolicyVersions(policyId: string | null, state?: PolicyVersionState) {
+  return useQuery({
+    ...policyVersionsQuery(policyId ?? '', state),
+    enabled: Boolean(policyId),
   });
 }
 
@@ -503,8 +510,8 @@ export function previewPolicyColumns(
 export interface ApprovalQueueEntry {
   policy: Policy;
   current: PolicyExport;
-  /** The version before `current`, for the diff; absent for a policy's first version. */
-  previous: PolicyExport | undefined;
+  /** The latest approved version before `current`, for the diff; absent when no prior approved version exists. */
+  baseline: PolicyVersion | undefined;
 }
 
 export interface UseApprovalQueueOptions {
@@ -515,9 +522,9 @@ export interface UseApprovalQueueOptions {
 /**
  * Policy versions for the approvals screen. The server has no approvals list, so the queue is
  * composed from `GET /policies` plus `GET /policies/{id}/export` for each relevant latest version
- * (and the version before it, for the diff). By default only `in_review` policies (plus any
- * explicitly retained `includePolicyIds` or policies whose server omitted or returned `null` for
- * `latest_version_state`) are fetched.
+ * and `GET /policies/{id}/versions?state=approved` to resolve the active approved diff baseline.
+ * By default only `in_review` policies (plus any explicitly retained `includePolicyIds` or
+ * policies whose server omitted or returned `null` for `latest_version_state`) are fetched.
  */
 export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
   const { showAll = false, includePolicyIds } = options;
@@ -531,33 +538,52 @@ export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
         Boolean(includePolicyIds?.has(p.id))),
   );
 
-  const versionQueries = useQueries({
-    queries: policies.flatMap((p) => {
-      const queries = [policyExportQuery(p.id, p.latest_version)];
-      if (p.latest_version > 1) queries.push(policyExportQuery(p.id, p.latest_version - 1));
-      return queries;
-    }),
+  const currentQueries = useQueries({
+    queries: policies.map((p) => policyExportQuery(p.id, p.latest_version)),
   });
 
-  const byKey = new Map<string, PolicyExport>();
-  for (const q of versionQueries) {
-    if (q.data) byKey.set(`${q.data.policy.id}:${q.data.version.version}`, q.data);
+  const baselinePolicies = policies.filter((p) => p.latest_version > 1);
+  const approvedVersionQueries = useQueries({
+    queries: baselinePolicies.map((p) => policyVersionsQuery(p.id, 'approved')),
+  });
+
+  const currentByKey = new Map<string, PolicyExport>();
+  for (const q of currentQueries) {
+    if (q.data) currentByKey.set(`${q.data.policy.id}:${q.data.version.version}`, q.data);
+  }
+
+  const baselineByPolicyId = new Map<string, PolicyVersion | undefined>();
+  for (let i = 0; i < baselinePolicies.length; i += 1) {
+    const policy = baselinePolicies[i];
+    const versions = approvedVersionQueries[i]?.data;
+    if (!policy || !versions) continue;
+    let latestApproved: PolicyVersion | undefined;
+    for (const v of versions) {
+      if (v.state === 'approved' && v.version < policy.latest_version) {
+        if (!latestApproved || v.version > latestApproved.version) {
+          latestApproved = v;
+        }
+      }
+    }
+    baselineByPolicyId.set(policy.id, latestApproved);
   }
 
   const entries: ApprovalQueueEntry[] = [];
   for (const policy of policies) {
-    const current = byKey.get(`${policy.id}:${policy.latest_version}`);
+    const current = currentByKey.get(`${policy.id}:${policy.latest_version}`);
     if (!current) continue;
     entries.push({
       policy,
       current,
-      previous: byKey.get(`${policy.id}:${policy.latest_version - 1}`),
+      baseline: baselineByPolicyId.get(policy.id),
     });
   }
 
+  const allSubQueries = [...currentQueries, ...approvedVersionQueries];
+
   const refetch = async () => {
     const tasks: Promise<unknown>[] = [policiesQuery.refetch()];
-    for (const q of versionQueries) {
+    for (const q of allSubQueries) {
       if (q.error || q.isError) {
         tasks.push(q.refetch());
       }
@@ -567,9 +593,9 @@ export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
 
   return {
     entries,
-    isLoading: policiesQuery.isLoading || versionQueries.some((q) => q.isLoading),
-    isFetching: policiesQuery.isFetching || versionQueries.some((q) => q.isFetching),
-    error: policiesQuery.error ?? versionQueries.find((q) => q.error)?.error ?? null,
+    isLoading: policiesQuery.isLoading || allSubQueries.some((q) => q.isLoading),
+    isFetching: policiesQuery.isFetching || allSubQueries.some((q) => q.isFetching),
+    error: policiesQuery.error ?? allSubQueries.find((q) => q.error)?.error ?? null,
     refetch,
   };
 }

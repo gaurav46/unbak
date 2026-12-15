@@ -78,10 +78,11 @@ describe('ApprovalsScreen', () => {
     expect(within(peer).getByText(/verified four-eyes sign-off\./i)).toBeInTheDocument();
   });
 
-  it('fetches only in_review exports on mount (1 + 2R), fetches remaining on showAll, and refetches O(1) on approve', async () => {
+  it('fetches only in_review exports and approved baselines on mount (1 + 2R), fetches remaining on showAll, and refetches O(1) on approve', async () => {
     const user = userEvent.setup();
     const policyGets: string[] = [];
     const exportGets: string[] = [];
+    const versionsGets: string[] = [];
     const onRequest = ({ request }: { request: Request }) => {
       if (request.method !== 'GET') return;
       const url = new URL(request.url);
@@ -92,6 +93,11 @@ describe('ApprovalsScreen', () => {
         url.pathname.endsWith('/export')
       ) {
         exportGets.push(`${url.pathname}${url.search}`);
+      } else if (
+        url.pathname.startsWith(`${API_BASE}/policies/`) &&
+        url.pathname.endsWith('/versions')
+      ) {
+        versionsGets.push(`${url.pathname}${url.search}`);
       }
     };
 
@@ -108,14 +114,17 @@ describe('ApprovalsScreen', () => {
         }),
       ).toBeInTheDocument();
 
-      // Seeded mock state has 3 policies: 2 in_review (v3 -> v3+v2, v2 -> v2+v1) and 1 draft (v1).
-      // Default mount emits 1 GET /policies + 2R = 4 GET /policies/:id/export requests (draft skipped).
+      // Seeded mock state has 3 policies: 2 in_review (v3, v2) and 1 draft (v1).
+      // Default mount emits 1 GET /policies + R current exports + R approved-version queries (draft skipped).
       expect(policyGets).toHaveLength(1);
-      expect(exportGets).toHaveLength(4);
+      expect(exportGets).toHaveLength(2);
+      expect(versionsGets).toHaveLength(2);
+      expect(versionsGets.every((u) => u.includes('state=approved'))).toBe(true);
 
-      // Toggling showAll fetches only the previously skipped draft policy export.
+      // Toggling showAll fetches only the previously skipped draft policy export (v1 needs no baseline query).
       policyGets.length = 0;
       exportGets.length = 0;
+      versionsGets.length = 0;
       await user.click(screen.getByLabelText(/show decided and draft versions/i));
       expect(
         await screen.findByRole('article', {
@@ -124,6 +133,7 @@ describe('ApprovalsScreen', () => {
       ).toBeInTheDocument();
       expect(policyGets).toHaveLength(0);
       expect(exportGets).toHaveLength(1);
+      expect(versionsGets).toHaveLength(0);
 
       // Approving a policy invalidates only ['policies'] and the decided version export (O(1)).
       await user.click(screen.getByLabelText(/show decided and draft versions/i));
@@ -490,5 +500,147 @@ describe('ApprovalsScreen', () => {
     expect(await screen.findByTestId('approval-status-region')).toHaveTextContent(
       /approved lower-env clinical de-id v3/i,
     );
+  });
+
+  it('diffs v3 against approved v1 when v2 was rejected and labels Initial version when no approved baseline exists', async () => {
+    server.use(
+      http.get(`${API_BASE}/policies/:id/versions`, ({ params, request }) => {
+        const url = new URL(request.url);
+        if (params.id === POLICY_CLINICAL && url.searchParams.get('state') === 'approved') {
+          return HttpResponse.json([
+            {
+              id: '00000000-0000-4000-8009-000000000001',
+              policy_id: POLICY_CLINICAL,
+              version: 1,
+              state: 'approved',
+              author_id: '00000000-0000-4000-8001-000000000002',
+              created_at: '2026-11-10T09:30:00Z',
+              submitted_at: '2026-11-10T09:30:00Z',
+              finalized_at: '2026-11-11T09:30:00Z',
+              definition_hash: 'fnv1a:v1baseline',
+              definition: {
+                tables: [
+                  {
+                    schema_name: 'dbo',
+                    table_name: 'Patients',
+                    entity_type: 'patient',
+                    entity_key_column: 'mrn',
+                    columns: [
+                      {
+                        column: 'mrn',
+                        classification: 'phi.direct',
+                        action: 'tokenize',
+                        key_name: 'patient-token-key',
+                      },
+                      {
+                        column: 'zip_code',
+                        classification: 'phi.quasi',
+                        action: 'generalize',
+                      },
+                    ],
+                    rows: [],
+                  },
+                ],
+              },
+            },
+          ]);
+        }
+        // Claims Sandbox Subset has no approved baseline -> Initial version.
+        if (url.searchParams.get('state') === 'approved') {
+          return HttpResponse.json([]);
+        }
+        return undefined;
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'approvals');
+
+    const clinicalCard = await screen.findByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 3/i,
+    });
+    expect(within(clinicalCard).getByText('Diff approved v1 -> v3')).toBeInTheDocument();
+    expect(
+      within(clinicalCard).getByRole('tab', { name: /changes vs approved v1/i }),
+    ).toHaveAttribute('aria-selected', 'true');
+
+    const claimsCard = await screen.findByRole('article', {
+      name: /approval review for Claims Sandbox Subset version 2/i,
+    });
+    expect(within(claimsCard).getByText('Initial version')).toBeInTheDocument();
+    expect(within(claimsCard).getByRole('tab', { name: /^changes \(\d+\)$/i })).toBeInTheDocument();
+  });
+
+  it('switches to Full policy tab and opens ColumnPreviewDrawer from both tabs with focus restoration', async () => {
+    const user = userEvent.setup();
+    renderAppAs('morgan.approver', 'approvals');
+
+    const peer = await screen.findByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 3/i,
+    });
+    expect(within(peer).getByText('Diff approved v2 -> v3')).toBeInTheDocument();
+
+    // 1. Click Preview on a changed column in the Changes tab (dbo.Patients.zip_code).
+    const diffPreviewBtn = within(peer).getByRole('button', {
+      name: /preview dbo\.Patients\.zip_code/i,
+    });
+    await user.click(diffPreviewBtn);
+
+    const drawer = await screen.findByRole('complementary', { name: /column preview/i });
+    expect(within(drawer).getByTestId('column-preview-target')).toHaveTextContent(
+      'dbo.Patients.zip_code',
+    );
+    expect(await within(drawer).findByTestId('column-preview-table')).toBeInTheDocument();
+    expect(within(drawer).getByTestId('column-preview-info')).toHaveTextContent(
+      /masked catalog samples/i,
+    );
+
+    // Close drawer via Close button -> focus returns to triggering Preview button.
+    await user.click(within(drawer).getByRole('button', { name: /close column preview/i }));
+    expect(
+      screen.queryByRole('complementary', { name: /column preview/i }),
+    ).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(diffPreviewBtn);
+
+    // 2. Switch to Full policy tab and verify all tables, columns, bindings, keys, and row rules.
+    const fullTab = within(peer).getByRole('tab', { name: /full policy \(2 tables\)/i });
+    await user.click(fullTab);
+    expect(fullTab).toHaveAttribute('aria-selected', 'true');
+
+    const fullPanel = within(peer).getByRole('tabpanel', { name: /full policy \(2 tables\)/i });
+    expect(within(fullPanel).getByText('dbo.Patients')).toBeInTheDocument();
+    expect(within(fullPanel).getByText('dbo.Encounters')).toBeInTheDocument();
+    expect(within(fullPanel).getAllByText(/patient via patient_id/i).length).toBeGreaterThan(0);
+    expect(within(fullPanel).getAllByText(/key=patient-token-key/i).length).toBeGreaterThan(0);
+    expect(within(fullPanel).getByText(/when diagnosis_code LIKE 'F%'/i)).toBeInTheDocument();
+
+    // 3. Open ColumnPreviewDrawer from Full policy tab and close with Escape -> focus returns.
+    const fullPreviewBtn = within(fullPanel).getByRole('button', {
+      name: /preview dbo\.Patients\.mrn/i,
+    });
+    await user.click(fullPreviewBtn);
+    const mrnDrawer = await screen.findByRole('complementary', { name: /column preview/i });
+    expect(within(mrnDrawer).getByTestId('column-preview-target')).toHaveTextContent(
+      'dbo.Patients.mrn',
+    );
+    expect(await within(mrnDrawer).findByText('MRN-****-4821')).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('complementary', { name: /column preview/i }),
+    ).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(fullPreviewBtn);
+  });
+
+  it('hides column Preview actions on ApprovalsScreen for users without samples:view_masked', async () => {
+    const user = userEvent.setup();
+    renderAppAs('pat.viewer', 'approvals');
+
+    const peer = await screen.findByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 3/i,
+    });
+    expect(within(peer).queryByRole('button', { name: /preview/i })).not.toBeInTheDocument();
+
+    await user.click(within(peer).getByRole('tab', { name: /full policy/i }));
+    expect(within(peer).queryByRole('button', { name: /preview/i })).not.toBeInTheDocument();
   });
 });
