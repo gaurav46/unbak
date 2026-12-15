@@ -58,13 +58,14 @@ use crate::models::{
     PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
     PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
     PqcPublicKeysResponse, ReportedLineageEdge, ResolveSchemaChangeRequest,
-    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse,
-    Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition,
-    RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus,
-    TargetMode, UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
+    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, RulePack, Run, RunPartition, RunStatus, ScheduledTickOutcome,
+    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
     ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
@@ -84,6 +85,7 @@ const DEFAULT_LEASE_TTL_SECS: i64 = 60;
 const MIN_LEASE_TTL_SECS: i64 = 5;
 const MAX_LEASE_TTL_SECS: i64 = 3600;
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+const MAX_ADDITIONAL_ATTEMPTS: u32 = 100;
 
 fn matches_audit_filters(entry: &AuditEntry, params: &AuditListParams) -> bool {
     if let Some(actor_id) = params.actor_id
@@ -6430,6 +6432,215 @@ impl MetadataStore for InMemoryStore {
                     metadata: json!({"reason": req.reason}),
                 };
                 (run, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn retry_failed_partitions(
+        &self,
+        actor: &AuthUser,
+        run_id: Uuid,
+        req: RetryFailedPartitionsRequest,
+    ) -> Result<Run> {
+        let additional_attempts = req.additional_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS);
+        if additional_attempts == 0 || additional_attempts > MAX_ADDITIONAL_ATTEMPTS {
+            return Err(ServerError::Validation(format!(
+                "additional_attempts must be between 1 and {MAX_ADDITIONAL_ATTEMPTS}"
+            )));
+        }
+        if let Some(ref ids) = req.partition_ids
+            && ids.is_empty()
+        {
+            return Err(ServerError::Validation(
+                "partition_ids must not be empty when specified".to_owned(),
+            ));
+        }
+
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let policy_version_id = {
+                    let run = guard.runs.get(&run_id).ok_or(ServerError::NotFound {
+                        resource: "run",
+                        id: run_id.to_string(),
+                    })?;
+                    if run.status != RunStatus::Failed {
+                        return Err(ServerError::Conflict(format!(
+                            "cannot retry failed partitions for run `{run_id}` in status {:?}",
+                            run.status
+                        )));
+                    }
+                    if run
+                        .stage_id
+                        .as_deref()
+                        .is_none_or(|stage_id| stage_id.trim().is_empty())
+                    {
+                        return Err(ServerError::Conflict(format!(
+                            "cannot retry failed partitions for run `{run_id}`: no active stage_id"
+                        )));
+                    }
+                    run.policy_version_id
+                };
+
+                let pv = guard
+                    .policy_versions
+                    .values()
+                    .find(|v| v.id == policy_version_id)
+                    .ok_or_else(|| {
+                        ServerError::Conflict(format!(
+                            "cannot retry run `{run_id}`: policy version `{policy_version_id}` no longer exists"
+                        ))
+                    })?;
+                if pv.state != PolicyVersionState::Approved {
+                    return Err(ServerError::Conflict(format!(
+                        "cannot retry run `{run_id}`: policy version `{policy_version_id}` is {:?} and no longer approved",
+                        pv.state
+                    )));
+                }
+
+                let run_part_entries: Vec<(String, Uuid)> = guard
+                    .partitions_by_run
+                    .get(&run_id)
+                    .map(|entries| entries.iter().cloned().collect())
+                    .unwrap_or_default();
+
+                let mut targeted_row_ids = BTreeSet::new();
+                if let Some(requested_ids) = req.partition_ids {
+                    for raw_id in requested_ids {
+                        let req_id = raw_id.trim();
+                        if req_id.is_empty() {
+                            return Err(ServerError::Validation(
+                                "partition_ids must not contain empty values".to_owned(),
+                            ));
+                        }
+                        let matched = run_part_entries.iter().find_map(|(_, row_id)| {
+                            let part = guard.partitions.get(row_id)?;
+                            if part.partition_id == req_id || part.id.to_string() == req_id {
+                                Some(*row_id)
+                            } else {
+                                None
+                            }
+                        });
+                        let Some(row_id) = matched else {
+                            return Err(ServerError::NotFound {
+                                resource: "run_partition",
+                                id: req_id.to_owned(),
+                            });
+                        };
+                        let part = guard.partitions.get(&row_id).ok_or(ServerError::NotFound {
+                            resource: "run_partition",
+                            id: row_id.to_string(),
+                        })?;
+                        if part.status != PartitionStatus::Failed {
+                            return Err(ServerError::Conflict(format!(
+                                "partition `{}` is in status {:?} and cannot be retried",
+                                part.partition_id, part.status
+                            )));
+                        }
+                        targeted_row_ids.insert(row_id);
+                    }
+                } else {
+                    for (_, row_id) in &run_part_entries {
+                        if let Some(part) = guard.partitions.get(row_id)
+                            && part.status == PartitionStatus::Failed
+                        {
+                            targeted_row_ids.insert(*row_id);
+                        }
+                    }
+                }
+
+                if targeted_row_ids.is_empty() {
+                    return Err(ServerError::Conflict(format!(
+                        "run `{run_id}` has no failed partitions to retry"
+                    )));
+                }
+
+                let mut retried_partition_ids = Vec::with_capacity(targeted_row_ids.len());
+                let mut stale_lease_expiries = Vec::new();
+                for (_, row_id) in &run_part_entries {
+                    if !targeted_row_ids.contains(row_id) {
+                        continue;
+                    }
+                    if let Some(part) = guard.partitions.get_mut(row_id) {
+                        if let Some(exp) = part.lease_expires_at {
+                            stale_lease_expiries.push((exp, *row_id));
+                        }
+                        part.status = PartitionStatus::Pending;
+                        part.lease_owner = None;
+                        part.lease_expires_at = None;
+                        part.error_kind = None;
+                        part.error_detail = None;
+                        part.max_attempts = part.max_attempts.saturating_add(additional_attempts);
+                        retried_partition_ids.push(part.partition_id.clone());
+                    }
+                }
+                for key in stale_lease_expiries {
+                    guard.lease_expiries.remove(&key);
+                }
+
+                // Re-index all pending partitions (both newly retried and previously deactivated)
+                // and restore lease expiry tracking for any still-leased partitions.
+                let mut pending_to_index = Vec::new();
+                let mut active_leases_to_index = Vec::new();
+                for (_, row_id) in &run_part_entries {
+                    if let Some(part) = guard.partitions.get(row_id) {
+                        match part.status {
+                            PartitionStatus::Pending => {
+                                pending_to_index.push((part.partition_id.clone(), *row_id));
+                            }
+                            PartitionStatus::Leased => {
+                                if let Some(exp) = part.lease_expires_at
+                                    && part.attempts < part.max_attempts
+                                {
+                                    active_leases_to_index.push((exp, *row_id));
+                                }
+                            }
+                            PartitionStatus::Completed | PartitionStatus::Failed => {}
+                        }
+                    }
+                }
+                let requeued_pending_count = pending_to_index.len();
+                for (partition_id, row_id) in pending_to_index {
+                    guard.index_pending_partition(run_id, partition_id, row_id);
+                }
+                for key in active_leases_to_index {
+                    guard.lease_expiries.insert(key);
+                }
+
+                if let Some(run) = guard.runs.get_mut(&run_id) {
+                    run.status = RunStatus::Running;
+                    run.finished_at = None;
+                }
+
+                let mut updated_run =
+                    guard
+                        .runs
+                        .get(&run_id)
+                        .cloned()
+                        .ok_or(ServerError::NotFound {
+                            resource: "run",
+                            id: run_id.to_string(),
+                        })?;
+                updated_run.partitions = guard.run_partitions_for(run_id);
+
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "run.retry_failed".to_owned(),
+                    resource_kind: "run".to_owned(),
+                    resource_id: run_id.to_string(),
+                    metadata: json!({
+                        "retried_partition_ids": retried_partition_ids,
+                        "additional_attempts": additional_attempts,
+                        "requeued_pending_count": requeued_pending_count,
+                    }),
+                };
+                (updated_run, audit_event)
             };
             let audit_rx = audit_permit.enqueue(audit_event);
             (result, audit_rx)
@@ -14006,5 +14217,541 @@ mod tests {
         assert_eq!(reclaimed.job.id, job.id);
         assert_eq!(reclaimed.job.lease_owner.as_deref(), Some("worker-2"));
         assert_discovery_indexes_consistent(&store);
+    }
+
+    async fn setup_retry_test_pipeline(
+        store: &InMemoryStore,
+        op: &AuthUser,
+        approver: &AuthUser,
+        suffix: &str,
+    ) -> (Uuid, Uuid, Uuid) {
+        let conn = store
+            .create_connection(
+                op,
+                CreateConnectionRequest {
+                    name: format!("conn-retry-{suffix}"),
+                    kind: "postgres".to_owned(),
+                    config: json!({"host": "pg-synth.local", "database": "synth"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                op,
+                CreateSinkRequest {
+                    name: format!("sink-retry-{suffix}"),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({"host": "ch-synth.local", "database": "synth"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+        let policy = store
+            .create_policy(
+                op,
+                CreatePolicyRequest {
+                    name: format!("policy-retry-{suffix}"),
+                    description: "synthetic retry policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("create policy");
+        let pv = store
+            .create_policy_version(
+                op,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_single_col_policy_def(
+                        "dbo",
+                        "Patients",
+                        "patient_id",
+                        Some(ClassificationLabel::Public),
+                        ColumnAction::Keep,
+                    ),
+                },
+            )
+            .await
+            .expect("create policy version");
+        store
+            .submit_policy_version(op, policy.id, pv.version)
+            .await
+            .expect("submit policy version");
+        store
+            .approve_policy_version(
+                approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved for synthetic retry test".to_owned(),
+                },
+            )
+            .await
+            .expect("approve policy version");
+        let pipe = store
+            .create_pipeline(
+                op,
+                CreatePipelineRequest {
+                    name: format!("pipe-retry-{suffix}"),
+                    connection_id: conn.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    sink_id: sink.id,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    schedule_cron: None,
+                },
+            )
+            .await
+            .expect("create pipeline");
+        (pipe.id, policy.id, pv.id)
+    }
+
+    #[tokio::test]
+    async fn retry_failed_partitions_requeues_unfinished_preserves_completed_and_commits() {
+        use crate::models::PartitionWriteManifest;
+
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-retry", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-retry", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "full").await;
+
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(3),
+                },
+            )
+            .await
+            .expect("start run");
+        assert_eq!(run.partitions.len(), 3);
+        let t0 = Timestamp::now();
+
+        // Lease and complete partition 0.
+        let p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-1".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p0")
+            .expect("p0 leased");
+        let p0_manifest = PartitionWriteManifest {
+            partition_id: p0.partition_id.clone(),
+            rows_in: 120,
+            rows_out: 115,
+            bytes_written: 4096,
+            artifact_ids: vec!["block-p0".to_owned()],
+        };
+        store
+            .complete_partition(
+                p0.id,
+                CompletePartitionRequest {
+                    worker_id: "worker-1".to_owned(),
+                    write_manifest: p0_manifest.clone(),
+                    lineage_edges: vec![ReportedLineageEdge {
+                        source_table: "dbo.Patients".to_owned(),
+                        source_column: "patient_id".to_owned(),
+                        rule: "pass".to_owned(),
+                        dest_table: "dbo.Patients".to_owned(),
+                        dest_column: "patient_id".to_owned(),
+                    }],
+                },
+            )
+            .await
+            .expect("complete p0");
+
+        // Lease partition 1, persist a checkpoint, then fail it terminally (partition 2 stays Pending).
+        let p1 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-2".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p1")
+            .expect("p1 leased");
+        let saved_checkpoint = json!({"batch": 42, "last_key": "k-42"});
+        store
+            .heartbeat_partition(
+                p1.id,
+                HeartbeatRequest {
+                    worker_id: "worker-2".to_owned(),
+                    lease_ttl_secs: Some(60),
+                    checkpoint: Some(saved_checkpoint.clone()),
+                },
+                t0,
+            )
+            .await
+            .expect("heartbeat p1");
+        store
+            .fail_partition(
+                p1.id,
+                FailPartitionRequest {
+                    worker_id: "worker-2".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "sink write timeout".to_owned(),
+                    retryable: false,
+                },
+            )
+            .await
+            .expect("fail p1");
+
+        // Run is failed and no partition can be leased while failed.
+        let failed = store.get_run(run.id).await.expect("get failed run");
+        assert_eq!(failed.status, RunStatus::Failed);
+        assert!(failed.finished_at.is_some());
+        assert!(
+            store
+                .lease_next_partition(
+                    LeasePartitionRequest {
+                        worker_id: "worker-3".to_owned(),
+                        run_id: Some(run.id),
+                        lease_ttl_secs: Some(60),
+                    },
+                    t0,
+                )
+                .await
+                .expect("lease while failed")
+                .is_none()
+        );
+
+        // Retry failed partitions in place.
+        let retried = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect("retry failed partitions");
+        assert_eq!(retried.status, RunStatus::Running);
+        assert!(retried.finished_at.is_none());
+        assert_eq!(retried.rows_in, 120);
+        assert_eq!(retried.rows_out, 115);
+        assert_eq!(retried.bytes_written, 4096);
+
+        let p0_after = retried.partitions.iter().find(|p| p.id == p0.id).unwrap();
+        assert_eq!(p0_after.status, PartitionStatus::Completed);
+        assert_eq!(p0_after.write_manifest.as_ref(), Some(&p0_manifest));
+
+        let p1_after = retried.partitions.iter().find(|p| p.id == p1.id).unwrap();
+        assert_eq!(p1_after.status, PartitionStatus::Pending);
+        assert_eq!(p1_after.attempts, 1);
+        assert_eq!(p1_after.max_attempts, DEFAULT_MAX_ATTEMPTS * 2);
+        assert!(p1_after.lease_owner.is_none());
+        assert!(p1_after.lease_expires_at.is_none());
+        assert!(p1_after.error_kind.is_none());
+        assert!(p1_after.error_detail.is_none());
+        assert_eq!(p1_after.checkpoint, Some(saved_checkpoint));
+
+        // Audit log contains signed run.retry_failed entry with actor and retried partition IDs.
+        let audit = store
+            .list_audit(AuditListParams {
+                action: Some("run.retry_failed".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("list audit");
+        assert_eq!(audit.entries.len(), 1);
+        assert_eq!(audit.entries[0].actor_id, Some(op.id()));
+        assert_eq!(audit.entries[0].resource_id, run.id.to_string());
+        assert_eq!(
+            audit.entries[0].metadata["retried_partition_ids"],
+            json!([p1.partition_id])
+        );
+
+        // Workers lease ONLY the two unfinished partitions (p1 and p2), never p0.
+        let mut leased_ids = Vec::new();
+        while let Some(part) = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-recovery".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease recovered")
+        {
+            assert_ne!(part.id, p0.id, "completed partition must not be re-leased");
+            leased_ids.push(part.id);
+            store
+                .complete_partition(
+                    part.id,
+                    CompletePartitionRequest {
+                        worker_id: "worker-recovery".to_owned(),
+                        write_manifest: PartitionWriteManifest {
+                            partition_id: part.partition_id.clone(),
+                            rows_in: 100,
+                            rows_out: 100,
+                            bytes_written: 2048,
+                            artifact_ids: vec![format!("block-{}", part.partition_id)],
+                        },
+                        lineage_edges: vec![],
+                    },
+                )
+                .await
+                .expect("complete recovered partition");
+        }
+        assert_eq!(leased_ids.len(), 2);
+
+        // Commit succeeds and compliance report totals match exact sum without double counting.
+        let committed = store
+            .commit_run(
+                &op,
+                run.id,
+                CommitRunRequest {
+                    commit_id: "commit-recovered-1".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                },
+            )
+            .await
+            .expect("commit recovered run");
+        assert_eq!(committed.status, RunStatus::Committed);
+        assert_eq!(committed.rows_in, 320);
+        assert_eq!(committed.rows_out, 315);
+        assert_eq!(committed.bytes_written, 4096 + 2048 * 2);
+
+        let report = store
+            .get_compliance_report(run.id)
+            .await
+            .expect("compliance report");
+        assert_eq!(report.rows_in, 320);
+        assert_eq!(report.rows_out, 315);
+        assert!(report.leak_scan_passed);
+
+        let lineage = store.get_lineage(run.id).await.expect("lineage");
+        assert_eq!(lineage.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retry_failed_partitions_enforces_guardrails_and_single_partition_targeting() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-guard", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-guard", vec![Role::Approver]).await;
+        let (pipe_id, policy_id, _) =
+            setup_retry_test_pipeline(&store, &op, &approver, "guard").await;
+        let t0 = Timestamp::now();
+
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect("start run");
+
+        // Planned run -> 409 Conflict.
+        let err = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect_err("planned run cannot retry");
+        assert!(matches!(err, ServerError::Conflict(_)));
+
+        // Validation: additional_attempts == 0 or empty partition_ids -> Validation error.
+        let err = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: None,
+                    additional_attempts: Some(0),
+                },
+            )
+            .await
+            .expect_err("zero additional_attempts rejected");
+        assert!(matches!(err, ServerError::Validation(_)));
+
+        let err = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![]),
+                    additional_attempts: None,
+                },
+            )
+            .await
+            .expect_err("empty partition_ids rejected");
+        assert!(matches!(err, ServerError::Validation(_)));
+
+        // Lease p0 -> run is Running -> 409 Conflict.
+        let p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w1".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p0")
+            .expect("p0");
+        let err = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect_err("running run cannot retry");
+        assert!(matches!(err, ServerError::Conflict(_)));
+
+        // Fail p0 terminally -> run becomes Failed.
+        store
+            .fail_partition(
+                p0.id,
+                FailPartitionRequest {
+                    worker_id: "w1".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "timeout".to_owned(),
+                    retryable: false,
+                },
+            )
+            .await
+            .expect("fail p0");
+
+        // Unknown partition ID -> NotFound.
+        let err = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec!["does-not-exist".to_owned()]),
+                    additional_attempts: None,
+                },
+            )
+            .await
+            .expect_err("unknown partition rejected");
+        assert!(matches!(err, ServerError::NotFound { .. }));
+
+        // Missing stage_id -> Conflict.
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.runs.get_mut(&run.id).unwrap().stage_id = None;
+        }
+        let err = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect_err("missing stage_id rejected");
+        assert!(matches!(err, ServerError::Conflict(_)));
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.runs.get_mut(&run.id).unwrap().stage_id = Some("stage_restored".to_owned());
+        }
+
+        // Single-partition retry by partition_id with custom additional_attempts succeeds.
+        let retried = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![p0.partition_id.clone()]),
+                    additional_attempts: Some(2),
+                },
+            )
+            .await
+            .expect("single partition retry");
+        let p0_retried = retried.partitions.iter().find(|p| p.id == p0.id).unwrap();
+        assert_eq!(p0_retried.max_attempts, DEFAULT_MAX_ATTEMPTS + 2);
+        assert_eq!(p0_retried.status, PartitionStatus::Pending);
+
+        // Fail again and retire the policy version by approving v2 -> retry rejected with Conflict.
+        let p0_re = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w2".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("re-lease p0")
+            .expect("p0_re");
+        store
+            .fail_partition(
+                p0_re.id,
+                FailPartitionRequest {
+                    worker_id: "w2".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "timeout 2".to_owned(),
+                    retryable: false,
+                },
+            )
+            .await
+            .expect("fail p0 again");
+
+        let pv2 = store
+            .create_policy_version(
+                &op,
+                policy_id,
+                CreatePolicyVersionRequest {
+                    definition: mk_single_col_policy_def(
+                        "dbo",
+                        "Patients",
+                        "patient_id",
+                        Some(ClassificationLabel::Public),
+                        ColumnAction::Keep,
+                    ),
+                },
+            )
+            .await
+            .expect("create pv2");
+        store
+            .submit_policy_version(&op, policy_id, pv2.version)
+            .await
+            .expect("submit pv2");
+        store
+            .approve_policy_version(
+                &approver,
+                policy_id,
+                pv2.version,
+                ApprovalDecisionRequest {
+                    comment: "supersede v1".to_owned(),
+                },
+            )
+            .await
+            .expect("approve pv2");
+
+        let err = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect_err("retired policy version rejected");
+        assert!(matches!(err, ServerError::Conflict(_)));
+
+        // Aborted run -> 409 Conflict.
+        store
+            .abort_run(
+                &op,
+                run.id,
+                AbortRunRequest {
+                    reason: "cancelled".to_owned(),
+                },
+            )
+            .await
+            .expect("abort run");
+        let err = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect_err("aborted run cannot retry");
+        assert!(matches!(err, ServerError::Conflict(_)));
     }
 }

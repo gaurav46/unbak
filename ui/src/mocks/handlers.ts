@@ -54,6 +54,7 @@ import type {
   RealtimeEventKind,
   ResetPasswordRequest,
   ResolveSchemaChangeRequest,
+  RetryFailedPartitionsRequest,
   ReviewClassificationRequest,
   RoleRecord,
   RotatePqcKeysRequest,
@@ -4201,6 +4202,65 @@ export const handlers: HttpHandler[] = [
       parentId: run.pipeline_id ?? null,
       summary: `${caller.username} aborted run ${run.id.slice(-8)}`,
       severity: 'warning',
+    });
+    return run;
+  }),
+  route('post', '/runs/{id}/retry-failed', async ({ request, params, caller }) => {
+    requirePermission(caller, 'runs:execute');
+    const body = await jsonBody<RetryFailedPartitionsRequest>(request);
+    const additionalAttempts = body.additional_attempts ?? 3;
+    if (additionalAttempts < 1 || additionalAttempts > 100) {
+      throw validation('additional_attempts must be between 1 and 100');
+    }
+    if (body.partition_ids && body.partition_ids.length === 0) {
+      throw validation('partition_ids must not be empty when specified');
+    }
+    const run = findRun(params.id ?? '');
+    if (run.status !== 'failed') {
+      throw conflict(`cannot retry failed partitions for run in status ${run.status}`);
+    }
+    if (!run.stage_id?.trim()) {
+      throw conflict('cannot retry failed partitions: run has no active stage_id');
+    }
+    const pv = state.policyVersions.find((v) => v.id === run.policy_version_id);
+    if (!pv || pv.state !== 'approved') {
+      throw conflict('cannot retry failed partitions: policy version is no longer approved');
+    }
+
+    const targets = body.partition_ids
+      ? body.partition_ids.map((rawId) => {
+          const id = rawId.trim();
+          const match = run.partitions.find((p) => p.partition_id === id || p.id === id);
+          if (!match) throw notFound('run_partition', id);
+          if (match.status !== 'failed') {
+            throw conflict(`partition ${match.partition_id} is not in failed status`);
+          }
+          return match;
+        })
+      : run.partitions.filter((p) => p.status === 'failed');
+
+    if (targets.length === 0) {
+      throw conflict('run has no failed partitions to retry');
+    }
+
+    const uniqueTargets = Array.from(new Set(targets));
+    for (const part of uniqueTargets) {
+      part.status = 'pending';
+      part.lease_owner = null;
+      part.lease_expires_at = null;
+      part.error_kind = null;
+      part.error_detail = null;
+      part.max_attempts += additionalAttempts;
+    }
+    run.status = 'running';
+    run.finished_at = null;
+    emitMockEvent(caller, {
+      kind: 'run_updated',
+      resourceKind: 'run',
+      resourceId: run.id,
+      parentId: run.pipeline_id ?? null,
+      summary: `${caller.username} retried failed partitions on run ${run.id.slice(-8)}`,
+      severity: 'info',
     });
     return run;
   }),

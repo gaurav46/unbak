@@ -1872,6 +1872,46 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(failed_run["status"], "failed");
 
+    // Viewer cannot retry failed partitions (403).
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/runs/{run_b_id}/retry-failed"),
+        Some(&viewer_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Retrying an aborted run returns 409 Conflict.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/runs/{run_a_id}/retry-failed"),
+        Some(&op_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Operator retries failed partitions on Run B -> transitions back to running.
+    let (st, retried_b) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/runs/{run_b_id}/retry-failed"),
+        Some(&op_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(retried_b["status"], "running");
+    assert!(retried_b["finished_at"].is_null());
+    assert_eq!(retried_b["partitions"][0]["status"], "pending");
+    assert_eq!(retried_b["partitions"][0]["attempts"], 2);
+    assert_eq!(retried_b["partitions"][0]["max_attempts"], 6);
+    assert!(retried_b["partitions"][0]["error_kind"].is_null());
+    assert!(retried_b["partitions"][0]["error_detail"].is_null());
+
     // Run C: commit without snapshot_id (falls back to definition_hash & "unclassified" in compliance report),
     // then verify aborting an already-committed run returns 409 Conflict.
     let (st, run_c) = send_json(

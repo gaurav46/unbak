@@ -2478,6 +2478,18 @@ pub struct AbortRunRequest {
     pub reason: String,
 }
 
+/// Request body for `POST /api/runs/{id}/retry-failed`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RetryFailedPartitionsRequest {
+    /// Optional list of failed partition IDs (either `partition_id` or row UUID) to retry.
+    /// When omitted, all failed partitions in the run are retried.
+    #[serde(default)]
+    pub partition_ids: Option<Vec<String>>,
+    /// Optional additional attempts to grant each retried partition (default: 3, range: 1..=100).
+    #[serde(default)]
+    pub additional_attempts: Option<u32>,
+}
+
 /// Request body for `POST /api/worker/lease`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeasePartitionRequest {
