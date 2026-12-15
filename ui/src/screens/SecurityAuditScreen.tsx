@@ -670,80 +670,80 @@ export function SecurityAuditScreen({
                       <>
                         <form
                           onSubmit={handleRotate}
-                        aria-label="Rotate post-quantum keys"
-                        className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3"
-                      >
-                        <div className="flex items-center gap-2">
-                          <RefreshCw className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-                          <h2 className="text-base font-semibold text-slate-900">
-                            Rotate Post-Quantum Keys
-                          </h2>
-                        </div>
-                        <p className="text-xs text-slate-600">
-                          Generates fresh NIST FIPS 203/204 keypairs immediately. Historical
-                          ML-DSA-65 verifying keys remain archived for continuous audit
-                          verification.
-                        </p>
+                          aria-label="Rotate post-quantum keys"
+                          className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3"
+                        >
+                          <div className="flex items-center gap-2">
+                            <RefreshCw className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+                            <h2 className="text-base font-semibold text-slate-900">
+                              Rotate Post-Quantum Keys
+                            </h2>
+                          </div>
+                          <p className="text-xs text-slate-600">
+                            Generates fresh NIST FIPS 203/204 keypairs immediately. Historical
+                            ML-DSA-65 verifying keys remain archived for continuous audit
+                            verification.
+                          </p>
 
-                        <div className="flex flex-wrap items-center gap-4 text-xs text-slate-700">
-                          <label className="inline-flex items-center gap-2 cursor-pointer">
-                            <Checkbox
-                              checked={rotateKem}
-                              onChange={(e) => setRotateKem(e.target.checked)}
-                            />
-                            Rotate ML-KEM-768 (credential encapsulation)
-                          </label>
-                          <label className="inline-flex items-center gap-2 cursor-pointer">
-                            <Checkbox
-                              checked={rotateSigning}
-                              onChange={(e) => setRotateSigning(e.target.checked)}
-                            />
-                            Rotate ML-DSA-65 (audit &amp; bearer token signing)
-                          </label>
-                        </div>
-
-                        <div>
-                          <div className="flex flex-wrap items-end gap-3">
-                            <div className="flex-1 min-w-[220px]">
-                              <label
-                                htmlFor="pqc-rotate-reason"
-                                className="block text-xs font-medium text-slate-700"
-                              >
-                                Rotation justification (recorded in audit log)
-                              </label>
-                              <TextInput
-                                id="pqc-rotate-reason"
-                                type="text"
-                                required
-                                placeholder="Quarterly scheduled PQC key rotation"
-                                value={rotateReason}
-                                onChange={(e) => setRotateReason(e.target.value)}
-                                className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+                          <div className="flex flex-wrap items-center gap-4 text-xs text-slate-700">
+                            <label className="inline-flex items-center gap-2 cursor-pointer">
+                              <Checkbox
+                                checked={rotateKem}
+                                onChange={(e) => setRotateKem(e.target.checked)}
                               />
-                            </div>
-                            <ActionButton
-                              type="submit"
-                              tone="primary"
-                              pending={rotateKeys.isPending}
-                              pendingLabel="Rotating…"
-                              disabled={!rotateKem && !rotateSigning}
-                              icon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
-                              className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
-                            >
-                              Rotate PQC keys
-                            </ActionButton>
+                              Rotate ML-KEM-768 (credential encapsulation)
+                            </label>
+                            <label className="inline-flex items-center gap-2 cursor-pointer">
+                              <Checkbox
+                                checked={rotateSigning}
+                                onChange={(e) => setRotateSigning(e.target.checked)}
+                              />
+                              Rotate ML-DSA-65 (audit &amp; bearer token signing)
+                            </label>
                           </div>
 
-                          <LiveStatusRegion
-                            message={rotateFeedback?.text ?? null}
-                            tone={rotateFeedback?.kind === 'err' ? 'error' : 'success'}
-                            onDismiss={() => setRotateFeedback(null)}
-                            testId="pqc-rotate-status"
-                            alertTestId="pqc-rotate-alert"
-                            className="mt-3"
-                          />
-                        </div>
-                      </form>
+                          <div>
+                            <div className="flex flex-wrap items-end gap-3">
+                              <div className="flex-1 min-w-[220px]">
+                                <label
+                                  htmlFor="pqc-rotate-reason"
+                                  className="block text-xs font-medium text-slate-700"
+                                >
+                                  Rotation justification (recorded in audit log)
+                                </label>
+                                <TextInput
+                                  id="pqc-rotate-reason"
+                                  type="text"
+                                  required
+                                  placeholder="Quarterly scheduled PQC key rotation"
+                                  value={rotateReason}
+                                  onChange={(e) => setRotateReason(e.target.value)}
+                                  className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+                                />
+                              </div>
+                              <ActionButton
+                                type="submit"
+                                tone="primary"
+                                pending={rotateKeys.isPending}
+                                pendingLabel="Rotating…"
+                                disabled={!rotateKem && !rotateSigning}
+                                icon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
+                                className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
+                              >
+                                Rotate PQC keys
+                              </ActionButton>
+                            </div>
+
+                            <LiveStatusRegion
+                              message={rotateFeedback?.text ?? null}
+                              tone={rotateFeedback?.kind === 'err' ? 'error' : 'success'}
+                              onDismiss={() => setRotateFeedback(null)}
+                              testId="pqc-rotate-status"
+                              alertTestId="pqc-rotate-alert"
+                              className="mt-3"
+                            />
+                          </div>
+                        </form>
 
                         <ModalDialog
                           open={confirmRotateOpen}
@@ -754,14 +754,21 @@ export function SecurityAuditScreen({
                           preventClose={rotateKeys.isPending}
                         >
                           <div className="border-b border-slate-200 px-5 py-3.5">
-                            <h3 id="pqc-rotate-dialog-title" className="text-sm font-semibold text-slate-900">
+                            <h3
+                              id="pqc-rotate-dialog-title"
+                              className="text-sm font-semibold text-slate-900"
+                            >
                               Confirm Global Post-Quantum Key Rotation
                             </h3>
-                            <p id="pqc-rotate-dialog-description" className="mt-0.5 text-xs text-slate-500">
-                              Review the cryptographic keypairs affected before replacing active global keys.
+                            <p
+                              id="pqc-rotate-dialog-description"
+                              className="mt-0.5 text-xs text-slate-500"
+                            >
+                              Review the cryptographic keypairs affected before replacing active
+                              global keys.
                             </p>
                           </div>
-          
+
                           <div className="space-y-3.5 px-5 py-4">
                             <div className="flex items-start gap-2.5 rounded-lg border border-amber-600 bg-amber-50 p-3 text-xs text-amber-900">
                               <AlertTriangle
@@ -769,21 +776,27 @@ export function SecurityAuditScreen({
                                 aria-hidden="true"
                               />
                               <div>
-                                <p className="font-semibold">Global cryptographic keypair rotation</p>
+                                <p className="font-semibold">
+                                  Global cryptographic keypair rotation
+                                </p>
                                 <p className="mt-0.5">
-                                  Fresh NIST FIPS 203/204 keypairs take effect immediately for all new
-                                  operations. Retired ML-DSA-65 verifying keys remain archived so historical
-                                  audit entries and unexpired sessions verify cleanly.
+                                  Fresh NIST FIPS 203/204 keypairs take effect immediately for all
+                                  new operations. Retired ML-DSA-65 verifying keys remain archived
+                                  so historical audit entries and unexpired sessions verify cleanly.
                                 </p>
                               </div>
                             </div>
-          
+
                             <div className="space-y-1.5">
-                              <div className="text-xs font-semibold text-slate-700">Selected keypairs</div>
+                              <div className="text-xs font-semibold text-slate-700">
+                                Selected keypairs
+                              </div>
                               <ul className="space-y-1.5 text-xs text-slate-700">
                                 {rotateKem && (
                                   <li className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
-                                    <span className="font-mono font-semibold text-slate-900">ML-KEM-768</span>{' '}
+                                    <span className="font-mono font-semibold text-slate-900">
+                                      ML-KEM-768
+                                    </span>{' '}
                                     — Credential encapsulation
                                     {pqcKeys && (
                                       <span className="block font-mono text-[11px] text-slate-500 mt-0.5">
@@ -794,7 +807,9 @@ export function SecurityAuditScreen({
                                 )}
                                 {rotateSigning && (
                                   <li className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
-                                    <span className="font-mono font-semibold text-slate-900">ML-DSA-65</span>{' '}
+                                    <span className="font-mono font-semibold text-slate-900">
+                                      ML-DSA-65
+                                    </span>{' '}
                                     — Audit log &amp; bearer token signing
                                     {pqcKeys && (
                                       <span className="block font-mono text-[11px] text-slate-500 mt-0.5">
@@ -806,20 +821,22 @@ export function SecurityAuditScreen({
                                 )}
                               </ul>
                             </div>
-          
+
                             <div className="space-y-1">
-                              <div className="text-xs font-semibold text-slate-700">Audit justification</div>
+                              <div className="text-xs font-semibold text-slate-700">
+                                Audit justification
+                              </div>
                               <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-800 break-words">
                                 {rotateReason.trim()}
                               </p>
                             </div>
-          
+
                             {rotateModalError && (
                               <div role="alert" className="text-xs text-rose-700">
                                 {rotateModalError}
                               </div>
                             )}
-          
+
                             <div className="flex justify-end gap-2 pt-1">
                               <OutlinedButton
                                 ref={cancelRotateModalRef}
@@ -1295,7 +1312,11 @@ export function SecurityAuditScreen({
                           selectedEntry ? 'grid grid-cols-1 lg:grid-cols-12 gap-4 items-start' : ''
                         }
                       >
-                        <div className={selectedEntry ? 'lg:col-span-7 space-y-3 min-w-0' : 'space-y-3'}>
+                        <div
+                          className={
+                            selectedEntry ? 'lg:col-span-7 space-y-3 min-w-0' : 'space-y-3'
+                          }
+                        >
                           <AuditEntriesList
                             entries={reversedEntries}
                             verifiedBySeq={clientVerifyResult?.bySeq}

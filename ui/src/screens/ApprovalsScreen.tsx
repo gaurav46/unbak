@@ -765,12 +765,7 @@ function ApprovalCard({
             )}
           </div>
         ) : (
-          <div
-            id={fullPanelId}
-            role="tabpanel"
-            aria-labelledby={fullTabId}
-            className="space-y-3"
-          >
+          <div id={fullPanelId} role="tabpanel" aria-labelledby={fullTabId} className="space-y-3">
             {tables.length === 0 ? (
               <p className="text-xs text-slate-600">
                 No tables allowed in this policy version (deny-by-default).

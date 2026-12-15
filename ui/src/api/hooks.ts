@@ -22,6 +22,7 @@ import type {
   CreateSecretRequest,
   CreateSinkRequest,
   CreateUserRequest,
+  Policy,
   PolicyDefinition,
   PolicyExport,
   PolicyPreviewRequest,

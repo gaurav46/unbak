@@ -354,18 +354,18 @@ describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
     const onNavigate = vi.fn();
 
     const { rerender } = render(
-      <RealtimeContext.Provider value={makeContextValue('connected', 'shared-worker')}>
+      <RealtimeTestProviders connectionState="connected" transportKind="shared-worker">
         <RealtimeHeaderControls onNavigate={onNavigate} canManageAlerts={false} />
-      </RealtimeContext.Provider>,
+      </RealtimeTestProviders>,
     );
 
     await user.click(screen.getByRole('button', { name: /^live notifications$/i }));
     expect(screen.queryByRole('button', { name: /manage alerts/i })).not.toBeInTheDocument();
 
     rerender(
-      <RealtimeContext.Provider value={makeContextValue('connected', 'shared-worker')}>
+      <RealtimeTestProviders connectionState="connected" transportKind="shared-worker">
         <RealtimeHeaderControls onNavigate={onNavigate} canManageAlerts />
-      </RealtimeContext.Provider>,
+      </RealtimeTestProviders>,
     );
 
     const manageButton = screen.getByRole('button', { name: /manage alerts/i });

@@ -3653,7 +3653,9 @@ export const handlers: HttpHandler[] = [
   route('get', '/policies', ({ url, caller }) => {
     requirePermission(caller, 'catalog:read');
     const includeArchived = url.searchParams.get('include_archived') === 'true';
-    const matching = includeArchived ? state.policies : state.policies.filter((p) => !p.archived_at);
+    const matching = includeArchived
+      ? state.policies
+      : state.policies.filter((p) => !p.archived_at);
     return matching.map((policy) => {
       const approvedVersions = state.policyVersions
         .filter((v) => v.policy_id === policy.id && v.state === 'approved')
