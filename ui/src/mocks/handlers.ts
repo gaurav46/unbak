@@ -972,6 +972,7 @@ function runMockConnectionProbe(
       ? (config as Record<string, unknown>)
       : {};
   const forbidden = findForbiddenCredentialKey(cfg);
+  let mssqlIsLocal = false;
 
   if (forbidden) {
     steps.push({
@@ -983,27 +984,51 @@ function runMockConnectionProbe(
     });
   } else if (kind === 'mssql-bak') {
     const uri = typeof cfg.uri === 'string' ? cfg.uri.trim() : '';
+    const hasScheme = uri.includes('://') || /^file:/i.test(uri);
+    const hasTraversal =
+      uri.includes('\\') ||
+      /(^|\/)\.\.(\/|$)/.test(uri) ||
+      (() => {
+        try {
+          const decoded = decodeURIComponent(uri);
+          return decoded.includes('\\') || /(^|\/)\.\.(\/|$)/.test(decoded);
+        } catch {
+          return true;
+        }
+      })();
     if (!uri) {
       steps.push({
         name: 'Configuration valid',
         status: 'fatal',
-        message: 'Backup URI (`uri`) is required for mssql-bak sources',
-        hint: 'Provide an s3://, gs://, az://, abfss://, or file:// backup URI.',
+        message: 'SQL Server backup connection requires a non-empty `uri`',
+        hint: 'Enter a relative path (e.g. sample.bak), a file:/// URI inside the configured backup directory, or a cloud URI (s3://, gs://, az://, abfss://).',
         latency_ms: 1,
       });
-    } else if (!/^(s3|gs|az|abfss|file):\/\//.test(uri)) {
+    } else if (hasScheme && !/^(s3|s3a|gs|gcs|az|abfs|abfss|file):\/\//i.test(uri)) {
       steps.push({
         name: 'Configuration valid',
         status: 'fatal',
-        message: 'Backup URI must use s3://, gs://, az://, abfss://, or file://',
-        hint: 'Update the Backup URI scheme and retry.',
+        message: 'validation error: mssql-bak config `uri` uses an unsupported URI scheme',
+        hint: 'Use a relative path (e.g. sample.bak), a file:/// URI inside the configured backup directory, or a supported cloud URI.',
+        latency_ms: 1,
+      });
+    } else if (hasTraversal) {
+      steps.push({
+        name: 'Configuration valid',
+        status: 'fatal',
+        message:
+          'validation error: mssql-bak local path must not contain `..` parent-directory traversal segments',
+        hint: 'Use a relative path (e.g. sample.bak) or a file:/// URI inside the configured allowed backup directory without `..` traversal.',
         latency_ms: 1,
       });
     } else {
+      mssqlIsLocal = !uri.includes('://') || /^file:\/\//i.test(uri);
       steps.push({
         name: 'Configuration valid',
         status: 'pass',
-        message: 'Required SQL Server backup (.bak) fields verified',
+        message: mssqlIsLocal
+          ? 'Local backup path matches the server allowed backup directory.'
+          : 'Required SQL Server backup URI and ADR 0008 rules verified',
         hint: null,
         latency_ms: 1,
       });
@@ -1051,6 +1076,14 @@ function runMockConnectionProbe(
 
   if (steps[0]?.status === 'pass') {
     if (kind === 'postgres') {
+      steps.push({
+        name: 'Worker discovery',
+        status: 'warning',
+        message:
+          'unbak-worker currently discovers local .bak files only; live PostgreSQL snapshot discovery is not yet enabled.',
+        hint: 'You can still save this PostgreSQL source, or register a local SQL Server .bak source to run worker snapshot discovery.',
+        latency_ms: 1,
+      });
       const host = typeof cfg.host === 'string' ? cfg.host.trim() : '';
       const port = cfg.port === undefined || cfg.port === null ? 5432 : Number(cfg.port);
       if (host.includes('unreachable')) {
@@ -1072,13 +1105,39 @@ function runMockConnectionProbe(
       }
     } else if (kind === 'mssql-bak') {
       const uri = typeof cfg.uri === 'string' ? cfg.uri.trim() : '';
-      steps.push({
-        name: 'Storage reachability',
-        status: 'pass',
-        message: `Verified storage endpoint for ${uri}`,
-        hint: null,
-        latency_ms: 18,
-      });
+      if (mssqlIsLocal) {
+        steps.push({
+          name: 'Worker discovery',
+          status: 'pass',
+          message: 'Ready for local .bak snapshot discovery.',
+          hint: null,
+          latency_ms: 1,
+        });
+        steps.push({
+          name: 'Storage reachable',
+          status: 'warning',
+          message:
+            'Local backup path parsed; local files are verified by workers at discovery time',
+          hint: 'Ensure worker nodes have read permissions inside --allowed-backup-dir; the control plane does not probe local filesystems.',
+          latency_ms: 11,
+        });
+      } else {
+        steps.push({
+          name: 'Worker discovery',
+          status: 'warning',
+          message:
+            'unbak-worker currently discovers local .bak files only; cloud object-store URI discovery is not yet enabled.',
+          hint: "Place a synthetic .bak file inside the worker's --allowed-backup-dir and use a relative path (e.g. sample.bak) or a confined file:/// URI for local discovery.",
+          latency_ms: 1,
+        });
+        steps.push({
+          name: 'Storage reachable',
+          status: 'warning',
+          message: `Object-store URI parsed (${uri}); bucket access is verified by workers at discovery time`,
+          hint: 'Ensure worker workload identity or the attached Secret Key has read/write permissions for this bucket.',
+          latency_ms: 18,
+        });
+      }
     }
   }
 
