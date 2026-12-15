@@ -5,7 +5,7 @@ import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { API_BASE } from '../api/client';
-import { RealtimeContext, type RealtimeContextValue } from '../context/RealtimeContext';
+import { RealtimeConnectionContext } from '../context/RealtimeContext';
 import { SessionProvider } from '../context/SessionContext';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { SECRET_CLICKHOUSE_INGEST, SECRET_PG_CLAIMS } from '../mocks/data';
@@ -1012,27 +1012,14 @@ describe('ConnectionsSnapshotsScreen', () => {
     queryClient.setQueryData(['snapshots', completedSnapId, 'catalog'], { tables: [] });
     const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
 
-    const realtimeValue: RealtimeContextValue = {
-      connectionState: 'connected',
-      transportKind: 'direct-ws',
-      feed: [],
-      toasts: [],
-      unreadCount: 0,
-      persistToasts: false,
-      markAllRead: vi.fn(),
-      dismissToast: vi.fn(),
-      pauseToast: vi.fn(),
-      resumeToast: vi.fn(),
-      setPersistToasts: vi.fn(),
-      clearFeed: vi.fn(),
-    };
-
     render(
       <QueryClientProvider client={queryClient}>
         <SessionProvider initialSession={issueMockSession('riley.operator')}>
-          <RealtimeContext.Provider value={realtimeValue}>
+          <RealtimeConnectionContext.Provider
+            value={{ connectionState: 'connected', transportKind: 'direct-ws' }}
+          >
             <ConnectionsSnapshotsScreen onInspectSnapshot={() => {}} />
-          </RealtimeContext.Provider>
+          </RealtimeConnectionContext.Provider>
         </SessionProvider>
       </QueryClientProvider>,
     );
