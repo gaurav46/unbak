@@ -173,7 +173,7 @@ Server flags: `--bind`, `--cors-origin` (repeatable), `--bootstrap-admin-user` +
 account), `--bootstrap-approver-user` + `--bootstrap-approver-password-file` (paired;
 provisions an initial `approver` account with `policies:approve` and `samples:unmask` under strict
 separation of duties), `--bootstrap-worker-user` + `--bootstrap-worker-password-file` (paired;
-provisions a least-privilege `operator` worker account with `runs:execute`), `--allowed-backup-dir`
+provisions a worker account with the built-in `operator` role: `catalog:read`, `connections:manage`, `pipelines:manage`, `pipelines:dry_run`, and `runs:execute`), `--allowed-backup-dir`
 (explicit allowed directory prefix for absolute local `mssql-bak` connection paths), and
 `--probe-allow-private-networks` (allows synchronous connection/sink test probes to reach RFC 1918,
 CGNAT, and IPv6 ULA private networks while keeping loopback, link-local, and cloud metadata

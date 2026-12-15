@@ -13,8 +13,13 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
    - Static replicas: {{ .Values.worker.replicaCount }}
 {{- end }}
 {{- if eq .Values.worker.auth.mode "credentials" }}
-   - Active worker flags: --server-url, --worker-id=$(UNBAK_WORKER_ID), --username={{ .Values.worker.auth.username }}, --password-file={{ clean .Values.worker.auth.mountPath }}, --memory-limit-bytes={{ printf "%d" (int64 .Values.worker.byteBudgetBytes) }}, --poll-interval-ms={{ printf "%d" (int64 (round (mulf .Values.worker.concurrency.leasePollIntervalSeconds 1000) 0)) }}
+   - Active worker flags: --server-url, --worker-id=$(UNBAK_WORKER_ID), --username={{ include "unbak.worker.authUsername" . }}, --password-file={{ clean .Values.worker.auth.mountPath }}, --memory-limit-bytes={{ printf "%d" (int64 .Values.worker.byteBudgetBytes) }}, --poll-interval-ms={{ printf "%d" (int64 (round (mulf .Values.worker.concurrency.leasePollIntervalSeconds 1000) 0)) }}
    - Auth mode: credentials (exchanges password via POST /api/auth/login for an in-memory ML-DSA-65 bearer token and re-authenticates automatically on HTTP 401)
+{{- if eq (include "unbak.worker.authUsername" .) "admin" }}
+   - WARNING: workers sign in as "admin". Set server.bootstrap.worker.existingSecretName to provision a
+     dedicated worker account with the Operator role, and store the same password in
+     worker.auth.existingSecretName (see deploy/README.md).
+{{- end }}
 {{- else }}
    - Active worker flags: --server-url, --worker-id=$(UNBAK_WORKER_ID), --token-file={{ clean .Values.worker.auth.mountPath }}, --memory-limit-bytes={{ printf "%d" (int64 .Values.worker.byteBudgetBytes) }}, --poll-interval-ms={{ printf "%d" (int64 (round (mulf .Values.worker.concurrency.leasePollIntervalSeconds 1000) 0)) }}
    - Auth mode: tokenFile (externally minted ML-DSA-65 bearer token)

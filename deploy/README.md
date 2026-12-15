@@ -146,9 +146,11 @@ kubectl -n unbak create secret generic unbak-bootstrap-admin \
 kubectl -n unbak create secret generic unbak-bootstrap-approver \
   --from-literal=password='<BOOTSTRAP_APPROVER_PASSWORD>'
 
-# 5. Dedicated bootstrap worker password Secret (provisions the least-privilege `worker` Operator
-#    account on unbak-server; holds the same `<WORKER_ACCOUNT_PASSWORD>` as `unbak-worker-auth`
-#    below in a separate Kubernetes Secret per Risk R7)
+# 5. (Optional, recommended) Dedicated bootstrap worker password Secret (provisions a `worker`
+#    account with the built-in Operator role on unbak-server, so workers stop signing in as `admin`;
+#    holds the same `<WORKER_ACCOUNT_PASSWORD>` as `unbak-worker-auth` below in a separate
+#    Kubernetes Secret per Risk R7). The Operator role grants catalog:read, connections:manage,
+#    pipelines:manage, pipelines:dry_run, and runs:execute.
 kubectl -n unbak create secret generic unbak-bootstrap-worker \
   --from-literal=password='<WORKER_ACCOUNT_PASSWORD>'
 
@@ -234,6 +236,8 @@ worker:
     # for an in-memory ML-DSA-65 bearer token and refreshes automatically on HTTP 401.
     # Set mode: "tokenFile" only if using externally minted ML-DSA-65 bearer tokens.
     mode: "credentials"
+    # Optional: when empty, defaults to server.bootstrap.worker.user because
+    # server.bootstrap.worker.existingSecretName is set above.
     username: "worker"
     existingSecretName: "unbak-worker-auth"
     keyName: "password"
@@ -344,7 +348,9 @@ helm upgrade --install unbak deploy/helm/unbak \
   --wait
 ```
 
-The chart fails closed if `kek.existingSecretName`, `postgres.existingSecretName`, `server.bootstrap.admin.existingSecretName` (unless `server.bootstrap.allowEmptyAdmin: true`), `server.bootstrap.worker.existingSecretName` (when `worker.auth.mode` is `"credentials"` and `server.bootstrap.allowEmptyAdmin` is `false`), or `worker.auth.existingSecretName` is omitted, if any of those Secret names (including `server.bootstrap.approver.existingSecretName`) collide (enforcing Risk R7 blast-radius separation at render time), or if `server.replicaCount > 1` while `InMemoryStore` is active (unless `server.allowMultiReplicaInMemory: true` is set for testing). It also fails closed at render time if any Secret `mountPath` (`kek.mountPath`, `worker.auth.mountPath`, or enabled `server.bootstrap.*.mountPath`) is relative, ends with `/`, or shares/nests parent directories (all Secrets are mounted read-only without `subPath`, so they must live in sibling directories under `/run/secrets/unbak/`), if `worker.auth.mode` is neither `"credentials"` nor `"tokenFile"` (or `worker.auth.username` is empty in `"credentials"` mode), or if `worker.byteBudgetBytes` is outside `1..=4294967295` (`unbak_core::MAX_BUDGET_CAPACITY`) or `worker.concurrency.leasePollIntervalSeconds < 0.001`. Likewise, when `networkPolicy.enabled` is `true`, rendering fails closed if any enabled egress target (`networkPolicy.postgres`, `networkPolicy.worker.clickhouse`, `networkPolicy.worker.objectStore`, or `networkPolicy.server.oidcEgress` when `oidc.enabled` is `true`) does not configure at least one explicit peer (`cidrs`, `namespaceSelector`, or `podSelector`). Disable unused targets explicitly (for example `networkPolicy.worker.clickhouse.enabled: false`), or set `networkPolicy.enabled: false` in local dev clusters without a NetworkPolicy CNI.
+The chart fails closed if `kek.existingSecretName`, `postgres.existingSecretName`, `server.bootstrap.admin.existingSecretName` (unless `server.bootstrap.allowEmptyAdmin: true`), or `worker.auth.existingSecretName` is omitted, if any of those Secret names (including `server.bootstrap.approver.existingSecretName`) collide (enforcing Risk R7 blast-radius separation at render time), or if `server.replicaCount > 1` while `InMemoryStore` is active (unless `server.allowMultiReplicaInMemory: true` is set for testing). It also fails closed at render time if any Secret `mountPath` (`kek.mountPath`, `worker.auth.mountPath`, or enabled `server.bootstrap.*.mountPath`) is relative, ends with `/`, or shares/nests parent directories (all Secrets are mounted read-only without `subPath`, so they must live in sibling directories under `/run/secrets/unbak/`), if `worker.auth.mode` is neither `"credentials"` nor `"tokenFile"`, if `server.bootstrap.worker.user` is empty while `server.bootstrap.worker.existingSecretName` is set, or if `worker.byteBudgetBytes` is outside `1..=4294967295` (`unbak_core::MAX_BUDGET_CAPACITY`) or `worker.concurrency.leasePollIntervalSeconds < 0.001`. Likewise, when `networkPolicy.enabled` is `true`, rendering fails closed if any enabled egress target (`networkPolicy.postgres`, `networkPolicy.worker.clickhouse`, `networkPolicy.worker.objectStore`, or `networkPolicy.server.oidcEgress` when `oidc.enabled` is `true`) does not configure at least one explicit peer (`cidrs`, `namespaceSelector`, or `podSelector`). Disable unused targets explicitly (for example `networkPolicy.worker.clickhouse.enabled: false`), or set `networkPolicy.enabled: false` in local dev clusters without a NetworkPolicy CNI.
+
+> **Upgrading an existing release:** the dedicated worker account is opt-in. Releases that do not set `server.bootstrap.worker.existingSecretName` render exactly as before, and workers keep signing in as `admin` (the install notes print a warning). To switch, create the `unbak-bootstrap-worker` Secret and update `unbak-worker-auth` to hold the same new password, then set `server.bootstrap.worker.existingSecretName` and run `helm upgrade`; leave `worker.auth.username` empty (or set it to `server.bootstrap.worker.user`).
 
 > **Transport security (mTLS / TLS):** By default, `unbak-worker` reaches `unbak-server` over the cluster-internal `ClusterIP` Service, exchanging its credentials (`--username` / `--password-file /run/secrets/unbak/worker/password`) via `POST /api/auth/login` for an in-memory `ML-DSA-65` bearer token. Production clusters **must** enforce CNI/service-mesh mTLS (Cilium, Istio, or Linkerd) or enable TLS on `unbak-server` so worker login credentials, bearer tokens, and wrapped-secret responses are encrypted in transit.
 

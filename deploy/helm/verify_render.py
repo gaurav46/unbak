@@ -23,7 +23,6 @@ BASE_VALID_SETS = [
     "kek.existingSecretName=unbak-kek",
     "postgres.existingSecretName=unbak-postgres",
     "server.bootstrap.admin.existingSecretName=unbak-bootstrap-admin",
-    "server.bootstrap.worker.existingSecretName=unbak-bootstrap-worker",
     "worker.auth.existingSecretName=unbak-worker-auth",
     "networkPolicy.enabled=false",
 ]
@@ -188,8 +187,6 @@ def verify_default_render(server_flags: set[str], worker_flags: set[str]) -> Non
         "--bind=0.0.0.0:8080",
         "--bootstrap-admin-user=admin",
         "--bootstrap-admin-password-file=/run/secrets/unbak/bootstrap-admin/password",
-        "--bootstrap-worker-user=worker",
-        "--bootstrap-worker-password-file=/run/secrets/unbak/bootstrap-worker/password",
     ]
     assert server_args == expected_server_args, (
         f"unexpected server args:\n  got:      {server_args}\n  expected: {expected_server_args}"
@@ -213,20 +210,12 @@ def verify_default_render(server_flags: set[str], worker_flags: set[str]) -> Non
     assert server_mounts["bootstrap-admin"]["mountPath"] == "/run/secrets/unbak/bootstrap-admin"
     assert server_mounts["bootstrap-admin"]["readOnly"] is True
     assert "subPath" not in server_mounts["bootstrap-admin"]
-    assert server_mounts["bootstrap-worker"]["mountPath"] == "/run/secrets/unbak/bootstrap-worker"
-    assert server_mounts["bootstrap-worker"]["readOnly"] is True
-    assert "subPath" not in server_mounts["bootstrap-worker"]
     assert not paths_overlap(
         server_mounts["kek"]["mountPath"], server_mounts["bootstrap-admin"]["mountPath"]
     )
-    assert not paths_overlap(
-        server_mounts["kek"]["mountPath"], server_mounts["bootstrap-worker"]["mountPath"]
-    )
-    assert not paths_overlap(
-        server_mounts["bootstrap-admin"]["mountPath"],
-        server_mounts["bootstrap-worker"]["mountPath"],
-    )
     assert "bootstrap-approver" not in server_mounts
+    # The dedicated worker account is opt-in, so releases upgrading without it render unchanged.
+    assert "bootstrap-worker" not in server_mounts
 
     server_volumes = {v["name"]: v for v in server["spec"]["template"]["spec"]["volumes"]}
     assert server_volumes["kek"]["secret"]["defaultMode"] == 288
@@ -236,11 +225,7 @@ def verify_default_render(server_flags: set[str], worker_flags: set[str]) -> Non
     assert server_volumes["bootstrap-admin"]["secret"]["items"] == [
         {"key": "password", "path": "password"}
     ]
-    assert server_volumes["bootstrap-worker"]["secret"]["secretName"] == "unbak-bootstrap-worker"
-    assert server_volumes["bootstrap-worker"]["secret"]["defaultMode"] == 288
-    assert server_volumes["bootstrap-worker"]["secret"]["items"] == [
-        {"key": "password", "path": "password"}
-    ]
+    assert "bootstrap-worker" not in server_volumes
 
     worker = find_deployment(docs, "-worker")
     worker_container = worker["spec"]["template"]["spec"]["containers"][0]
@@ -248,7 +233,7 @@ def verify_default_render(server_flags: set[str], worker_flags: set[str]) -> Non
     expected_worker_args = [
         "--server-url=http://unbak-server:8080",
         "--worker-id=$(UNBAK_WORKER_ID)",
-        "--username=worker",
+        "--username=admin",
         "--password-file",
         "/run/secrets/unbak/worker/password",
         f"--memory-limit-bytes={MAX_BUDGET_CAPACITY}",
@@ -293,6 +278,48 @@ def verify_default_render(server_flags: set[str], worker_flags: set[str]) -> Non
     ]
 
 
+def verify_dedicated_worker_render(server_flags: set[str]) -> None:
+    docs = render_chart(["server.bootstrap.worker.existingSecretName=unbak-bootstrap-worker"])
+    server = find_deployment(docs, "-server")
+    server_container = server["spec"]["template"]["spec"]["containers"][0]
+    server_args = server_container.get("args", [])
+    assert server_args == [
+        "--bind=0.0.0.0:8080",
+        "--bootstrap-admin-user=admin",
+        "--bootstrap-admin-password-file=/run/secrets/unbak/bootstrap-admin/password",
+        "--bootstrap-worker-user=worker",
+        "--bootstrap-worker-password-file=/run/secrets/unbak/bootstrap-worker/password",
+    ], f"unexpected dedicated-worker server args: {server_args}"
+    unknown_server = extract_flag_names(server_args) - server_flags
+    assert not unknown_server, f"unsupported server flags: {unknown_server}"
+
+    server_mounts = {m["name"]: m for m in server_container["volumeMounts"]}
+    assert server_mounts["bootstrap-worker"]["mountPath"] == "/run/secrets/unbak/bootstrap-worker"
+    assert server_mounts["bootstrap-worker"]["readOnly"] is True
+    assert "subPath" not in server_mounts["bootstrap-worker"]
+    for other in ("kek", "bootstrap-admin"):
+        assert not paths_overlap(
+            server_mounts[other]["mountPath"], server_mounts["bootstrap-worker"]["mountPath"]
+        )
+    server_volumes = {v["name"]: v for v in server["spec"]["template"]["spec"]["volumes"]}
+    assert server_volumes["bootstrap-worker"]["secret"]["secretName"] == "unbak-bootstrap-worker"
+    assert server_volumes["bootstrap-worker"]["secret"]["defaultMode"] == 288
+    assert server_volumes["bootstrap-worker"]["secret"]["items"] == [
+        {"key": "password", "path": "password"}
+    ]
+
+    # With worker.auth.username empty, workers sign in as the dedicated account.
+    worker = find_deployment(docs, "-worker")
+    worker_args = worker["spec"]["template"]["spec"]["containers"][0].get("args", [])
+    assert "--username=worker" in worker_args, f"unexpected worker args: {worker_args}"
+
+    # An explicit worker.auth.username always wins.
+    explicit_docs = render_chart(["server.bootstrap.worker.existingSecretName=unbak-bootstrap-worker", "worker.auth.username=pool-runner"])
+    explicit_worker = find_deployment(explicit_docs, "-worker")
+    explicit_args = explicit_worker["spec"]["template"]["spec"]["containers"][0].get("args", [])
+    assert "--username=pool-runner" in explicit_args, f"unexpected worker args: {explicit_args}"
+
+
 def verify_custom_overrides(server_flags: set[str], worker_flags: set[str]) -> None:
     docs = render_chart(
         [
@@ -304,6 +331,7 @@ def verify_custom_overrides(server_flags: set[str], worker_flags: set[str]) -> N
             "server.bootstrap.admin.user=ops-admin",
             "server.bootstrap.approver.existingSecretName=unbak-bootstrap-approver",
             "server.bootstrap.approver.user=privacy-approver",
+            "server.bootstrap.worker.existingSecretName=unbak-bootstrap-worker",
             "server.bootstrap.worker.user=pool-worker",
             "worker.auth.mode=tokenFile",
             "worker.concurrency.leasePollIntervalSeconds=0.29",
@@ -347,7 +375,7 @@ def verify_custom_overrides(server_flags: set[str], worker_flags: set[str]) -> N
     worker_volumes = {v["name"]: v for v in worker["spec"]["template"]["spec"]["volumes"]}
     assert worker_volumes["worker-auth"]["secret"]["items"] == [{"key": "token", "path": "token"}]
 
-    # tokenFile mode does not require server.bootstrap.worker.existingSecretName
+    # tokenFile mode without a dedicated worker account renders no bootstrap-worker flags
     token_only_docs = render_chart(
         [
             "worker.auth.mode=tokenFile",
@@ -482,6 +510,7 @@ def verify_fail_closed_guards() -> None:
     )
     render_chart_expect_failure(
         [
+            "server.bootstrap.worker.existingSecretName=unbak-bootstrap-worker",
             "server.bootstrap.approver.existingSecretName=unbak-bootstrap-worker",
         ],
         "Risk R7",
@@ -492,11 +521,7 @@ def verify_fail_closed_guards() -> None:
         "server.bootstrap.admin.existingSecretName is required",
     )
     render_chart_expect_failure(
-        ["server.bootstrap.worker.existingSecretName="],
-        "server.bootstrap.worker.existingSecretName is required",
-    )
-    render_chart_expect_failure(
-        ["server.bootstrap.worker.user="],
+        ["server.bootstrap.worker.existingSecretName=unbak-bootstrap-worker", "server.bootstrap.worker.user="],
         "server.bootstrap.worker.user must not be empty",
     )
     render_chart_expect_failure(
@@ -509,11 +534,17 @@ def verify_fail_closed_guards() -> None:
         "Secret mount path collision",
     )
     render_chart_expect_failure(
-        ["server.bootstrap.worker.mountPath=/run/secrets/unbak/bootstrap-admin/worker-pw"],
+        [
+            "server.bootstrap.worker.existingSecretName=unbak-bootstrap-worker",
+            "server.bootstrap.worker.mountPath=/run/secrets/unbak/bootstrap-admin/worker-pw",
+        ],
         "Secret mount path collision",
     )
     render_chart_expect_failure(
-        ["server.bootstrap.worker.mountPath=/run/secrets/unbak/worker/bootstrap-pw"],
+        [
+            "server.bootstrap.worker.existingSecretName=unbak-bootstrap-worker",
+            "server.bootstrap.worker.mountPath=/run/secrets/unbak/worker/bootstrap-pw",
+        ],
         "Secret mount path collision",
     )
     render_chart_expect_failure(
@@ -527,10 +558,6 @@ def verify_fail_closed_guards() -> None:
     render_chart_expect_failure(
         ["worker.auth.mode=static"],
         "Invalid worker.auth.mode",
-    )
-    render_chart_expect_failure(
-        ["worker.auth.username="],
-        "worker.auth.username must not be empty",
     )
 
 
@@ -550,6 +577,7 @@ def main() -> int:
     server_flags = extract_clap_long_flags(SERVER_MAIN_RS, "ServerArgs")
     worker_flags = extract_clap_long_flags(WORKER_MAIN_RS, "WorkerArgs")
     verify_default_render(server_flags, worker_flags)
+    verify_dedicated_worker_render(server_flags)
     verify_custom_overrides(server_flags, worker_flags)
     verify_fail_closed_guards()
     verify_helm_lint()

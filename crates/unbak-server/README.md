@@ -40,8 +40,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     provisions an initial admin without `policies:approve` or `samples:unmask`;
     `--bootstrap-approver-user` / `--bootstrap-approver-password-file` provisions an initial
     `approver` account; `--bootstrap-worker-user` / `--bootstrap-worker-password-file` provisions a
-    least-privilege `operator` worker account (`runs:execute` without `admin` or `data_steward`
-    privileges) via CLI bootstrap (each user/password-file pair is enforced by `clap`).
+    worker service account with the built-in `operator` role (`catalog:read`, `connections:manage`, `pipelines:manage`, `pipelines:dry_run`, and `runs:execute`;
+    narrower than the bootstrap admin, but not limited to `runs:execute`) via CLI bootstrap (each
+    user/password-file pair is enforced by `clap`).
   - **Last-active-admin protection:** refuses mutations that would leave zero active users holding
     both `users:manage` and `roles:manage`.
   - **Self-lockout protection:** admins cannot deactivate/delete themselves or strip their own

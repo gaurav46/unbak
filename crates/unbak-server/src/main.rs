@@ -60,9 +60,10 @@ struct ServerArgs {
     #[arg(long, requires = "bootstrap_approver_user")]
     bootstrap_approver_password_file: Option<std::path::PathBuf>,
 
-    /// Optional bootstrap worker username (provisions a least-privilege `operator` service account
-    /// with `runs:execute`); requires `--bootstrap-worker-password-file` (both flags must be
-    /// provided together).
+    /// Optional bootstrap worker username (provisions a service account with the built-in
+    /// `operator` role: `catalog:read`, `connections:manage`, `pipelines:manage`,
+    /// `pipelines:dry_run`, and `runs:execute`); requires `--bootstrap-worker-password-file`
+    /// (both flags must be provided together).
     #[arg(long, requires = "bootstrap_worker_password_file")]
     bootstrap_worker_user: Option<String>,
 
@@ -777,7 +778,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_app_bootstraps_operator_worker_account_with_least_privilege() {
+    async fn build_app_bootstraps_worker_account_with_exactly_the_operator_role() {
         let tmp = std::env::temp_dir().join(format!(
             "unbak-server-bootstrap-worker-{}",
             uuid::Uuid::new_v4()
@@ -829,6 +830,24 @@ mod tests {
             .as_array()
             .expect("user roles array");
         assert_eq!(roles, &[serde_json::json!("operator")]);
+        // Pin the documented access: exactly the built-in Operator permissions, nothing more.
+        let mut permissions: Vec<&str> = login_json["user"]["permissions"]
+            .as_array()
+            .expect("user permissions array")
+            .iter()
+            .map(|p| p.as_str().expect("permission string"))
+            .collect();
+        permissions.sort_unstable();
+        assert_eq!(
+            permissions,
+            [
+                "catalog:read",
+                "connections:manage",
+                "pipelines:dry_run",
+                "pipelines:manage",
+                "runs:execute",
+            ]
+        );
 
         // Worker account holds Permission::RunsExecute and can lease partitions.
         let lease_resp = app
