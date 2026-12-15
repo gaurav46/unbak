@@ -2779,6 +2779,13 @@ impl MetadataStore for InMemoryStore {
         Ok(result)
     }
 
+    async fn active_kek_id(&self) -> Result<String> {
+        self.kek_provider
+            .active_kek_id()
+            .await
+            .map_err(map_key_error)
+    }
+
     async fn list_secrets(&self) -> Result<Vec<SecretRef>> {
         let guard = self.read()?;
         Ok(guard.secrets.values().map(|s| s.meta.clone()).collect())
@@ -2787,12 +2794,20 @@ impl MetadataStore for InMemoryStore {
     async fn create_secret(&self, actor: &AuthUser, req: CreateSecretRequest) -> Result<SecretRef> {
         let name = req.name.trim().to_owned();
         let purpose = req.purpose.trim().to_owned();
-        let kek_id = req.kek_id.trim().to_owned();
-        if name.is_empty() || purpose.is_empty() || kek_id.is_empty() {
+        if name.is_empty() || purpose.is_empty() {
             return Err(ServerError::Validation(
-                "secret name, purpose, and kek_id must be non-empty".to_owned(),
+                "secret name and purpose must be non-empty".to_owned(),
             ));
         }
+        let kek_id = match req
+            .kek_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            Some(explicit) => explicit.to_owned(),
+            None => self.active_kek_id().await?,
+        };
 
         let has_pqc = req.pqc_encrypted_secret.is_some();
         let has_ct = req.ciphertext_hex.is_some();
@@ -11253,7 +11268,7 @@ mod tests {
                 CreateSecretRequest {
                     name: "pg-cred".to_owned(),
                     purpose: "connection_credential".to_owned(),
-                    kek_id: "kek-2026-q1".to_owned(),
+                    kek_id: Some("kek-2026-q1".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
                     pqc_encrypted_secret: Some(env),
