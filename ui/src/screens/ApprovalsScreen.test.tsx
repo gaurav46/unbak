@@ -3,6 +3,8 @@ import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
+import { resolveApprovalBaselineVersion } from '../api/hooks';
+import type { Policy } from '../api/types';
 import { POLICY_CLINICAL } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -490,5 +492,120 @@ describe('ApprovalsScreen', () => {
     expect(await screen.findByTestId('approval-status-region')).toHaveTextContent(
       /approved lower-env clinical de-id v3/i,
     );
+  });
+
+  it('defaults approval diff to last approved version when a rejected draft exists and allows switching to immediate prior version', async () => {
+    const user = userEvent.setup();
+    const policyId = '00000000-0000-4000-8008-000000000077';
+    const policyObj: Policy = {
+      id: policyId,
+      name: 'Resubmitted Policy',
+      description: 'v1 approved, v2 rejected, v3 in review',
+      environment: 'lower-env',
+      target_mode: 'raw',
+      connection_id: '00000000-0000-4000-8002-000000000001',
+      sink_id: '00000000-0000-4000-8003-000000000001',
+      latest_version: 3,
+      latest_version_state: 'in_review',
+      latest_approved_version: 1,
+      created_by: '00000000-0000-4000-8001-000000000002',
+      created_at: '2026-11-10T09:00:00Z',
+    };
+
+    const mkExport = (
+      ver: number,
+      state: 'approved' | 'rejected' | 'in_review',
+      action: 'redact' | 'null' | 'generalize',
+    ) => ({
+      export_version: '1',
+      policy: policyObj,
+      version: {
+        id: `00000000-0000-4000-8009-00000000007${ver}`,
+        policy_id: policyId,
+        version: ver,
+        state,
+        author_id: '00000000-0000-4000-8001-000000000002',
+        author_display_name: 'Alex Steward',
+        author_username: 'alex.steward',
+        definition: {
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              columns: [{ column: 'zip_code', classification: 'phi.quasi', action }],
+              rows: [],
+            },
+          ],
+        },
+        definition_hash: `hash-v${ver}`,
+        created_at: `2026-12-0${ver}T09:00:00Z`,
+        submitted_at: `2026-12-0${ver}T10:00:00Z`,
+        finalized_at: state === 'in_review' ? null : `2026-12-0${ver}T11:00:00Z`,
+      },
+      approvals: [],
+    });
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([policyObj])),
+      http.get(`${API_BASE}/policies/${policyId}/export`, ({ request }) => {
+        const ver = Number(new URL(request.url).searchParams.get('version') ?? '3');
+        if (ver === 1) return HttpResponse.json(mkExport(1, 'approved', 'generalize'));
+        if (ver === 2) return HttpResponse.json(mkExport(2, 'rejected', 'redact'));
+        return HttpResponse.json(mkExport(3, 'in_review', 'null'));
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'approvals');
+    const card = await screen.findByRole('article', {
+      name: /approval review for Resubmitted Policy version 3/i,
+    });
+
+    // Defaults to Diff v1 -> v3 (Approved baseline) and notes 1 rejected/skipped draft.
+    expect(within(card).getByText(/diff v1 → v3/i)).toBeInTheDocument();
+    expect(
+      within(card).getByText(/1 rejected or skipped draft since v1 \(approved\)/i),
+    ).toBeInTheDocument();
+    expect(within(card).getByText(/generalize/i)).toBeInTheDocument();
+
+    // Switch baseline to v2 (Previous) -> Diff v2 -> v3.
+    await user.click(within(card).getByRole('button', { name: /v2 \(previous\)/i }));
+    expect(await within(card).findByText(/diff v2 → v3/i)).toBeInTheDocument();
+    expect(within(card).getByText(/redact/i)).toBeInTheDocument();
+  });
+
+  it('resolves approval baseline with fallback when latest_approved_version is omitted', () => {
+    const base: Policy = {
+      id: POLICY_CLINICAL,
+      name: 'Test',
+      description: '',
+      environment: 'lower-env',
+      target_mode: 'raw',
+      connection_id: 'c1',
+      sink_id: 's1',
+      latest_version: 3,
+      latest_version_state: 'in_review',
+      created_by: 'u1',
+      created_at: '2026-11-10T09:00:00Z',
+    };
+    expect(resolveApprovalBaselineVersion({ ...base, latest_approved_version: 1 })).toEqual({
+      version: 1,
+      isApproved: true,
+    });
+    expect(resolveApprovalBaselineVersion({ ...base, latest_approved_version: undefined })).toEqual(
+      {
+        version: 2,
+        isApproved: false,
+      },
+    );
+    expect(resolveApprovalBaselineVersion({ ...base, latest_approved_version: null })).toEqual({
+      version: 2,
+      isApproved: false,
+    });
+    expect(
+      resolveApprovalBaselineVersion({ ...base, latest_version: 1, latest_approved_version: null }),
+    ).toEqual({
+      version: null,
+      isApproved: false,
+    });
   });
 });

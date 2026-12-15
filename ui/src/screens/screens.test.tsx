@@ -98,6 +98,10 @@ describe('Policy Editor', () => {
     expect(await within(main).findByRole('status')).toHaveTextContent(/saved as draft v4/i);
 
     await user.click(await screen.findByRole('button', { name: /submit v4 for approval/i }));
+    const submitDialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v4/i,
+    });
+    await user.click(within(submitDialog).getByRole('button', { name: /confirm & submit v4/i }));
     expect(await within(main).findByRole('status')).toHaveTextContent(/v4 submitted for approval/i);
   });
 

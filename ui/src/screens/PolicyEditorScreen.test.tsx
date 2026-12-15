@@ -179,7 +179,13 @@ describe('PolicyEditorScreen', () => {
     );
 
     await user.click(await screen.findByRole('button', { name: /submit v4 for approval/i }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(/submit temporarily blocked/i);
+    const confirmDialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v4/i,
+    });
+    await user.click(within(confirmDialog).getByRole('button', { name: /confirm & submit v4/i }));
+    expect(await within(confirmDialog).findByRole('alert')).toHaveTextContent(
+      /submit temporarily blocked/i,
+    );
   });
 
   it('shows empty state and query error alerts cleanly', async () => {
@@ -946,8 +952,14 @@ describe('PolicyEditorScreen', () => {
     await user.click(within(policiesAside).getByRole('button', { name: /analytics prod export/i }));
     const submitBtn = await screen.findByRole('button', { name: /submit v1 for approval/i });
     await user.click(submitBtn);
+    const confirmDialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v1/i,
+    });
+    await user.click(within(confirmDialog).getByRole('button', { name: /confirm & submit v1/i }));
 
-    const submittingBtn = await screen.findByRole('button', { name: /submitting…/i });
+    const submittingBtn = await within(confirmDialog).findByRole('button', {
+      name: /submitting…/i,
+    });
     expect(submittingBtn).toBeDisabled();
     expect(submittingBtn).toHaveAttribute('aria-busy', 'true');
 
@@ -1121,5 +1133,112 @@ describe('PolicyEditorScreen', () => {
 
     expect(screen.getByRole('button', { name: /export json/i })).toBeEnabled();
     expect(screen.getByRole('button', { name: /import json/i })).toBeDisabled();
+  });
+
+  it('browses version history, filters by state, inspects diff without overwriting unsaved edits, and restores an older version as a draft', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    // Make an unsaved edit first to verify browsing history does not overwrite it until Restore is clicked.
+    const entityType = await screen.findByLabelText(/entity type/i);
+    await user.clear(entityType);
+    await user.type(entityType, 'unsaved_local_entity');
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    // Open Version History drawer.
+    await user.click(screen.getByRole('button', { name: /version history/i }));
+    const drawer = await screen.findByRole('dialog', { name: /version history/i });
+
+    // All 3 versions appear in the list.
+    expect(await within(drawer).findByTestId('version-history-item-v3')).toBeInTheDocument();
+    expect(within(drawer).getByTestId('version-history-item-v2')).toBeInTheDocument();
+    expect(within(drawer).getByTestId('version-history-item-v1')).toBeInTheDocument();
+
+    // Default selection is the active approved baseline (v2) showing Diff v2 -> v3 (Latest).
+    expect(within(drawer).getByText(/diff v2 → v3 \(latest\)/i)).toBeInTheDocument();
+    expect(within(drawer).getByTestId('version-history-diff-table')).toBeInTheDocument();
+
+    // Filter by Approved -> only v2 remains.
+    await user.click(within(drawer).getByRole('button', { name: /^approved$/i }));
+    expect(within(drawer).getByTestId('version-history-item-v2')).toBeInTheDocument();
+    expect(within(drawer).queryByTestId('version-history-item-v3')).not.toBeInTheDocument();
+    expect(within(drawer).queryByTestId('version-history-item-v1')).not.toBeInTheDocument();
+
+    // Switch back to All and select v1.
+    await user.click(within(drawer).getByRole('button', { name: /^all$/i }));
+    await user.click(within(drawer).getByTestId('version-history-item-v1'));
+    expect(within(drawer).getByText(/diff v1 → v3 \(latest\)/i)).toBeInTheDocument();
+
+    // Closing drawer without restoring preserves the unsaved edit.
+    await user.click(within(drawer).getByRole('button', { name: /close version history/i }));
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('unsaved_local_entity');
+
+    // Reopen drawer, select v2, and click Restore v2 as draft.
+    await user.click(screen.getByRole('button', { name: /version history/i }));
+    const reopened = await screen.findByRole('dialog', { name: /version history/i });
+    await within(reopened).findByTestId('version-history-item-v2');
+    await user.click(within(reopened).getByRole('button', { name: /restore v2 as draft/i }));
+
+    // Restoring loads v2 into unsaved draft state and lets steward save as v4.
+    expect(screen.queryByRole('dialog', { name: /version history/i })).not.toBeInTheDocument();
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('patient');
+
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
+      /saved as draft v4/i,
+    );
+  });
+
+  it('allows read-only viewers to inspect version history and diffs without restore controls', async () => {
+    const user = userEvent.setup();
+    renderAppAs('pat.viewer', 'policies');
+    await screen.findByText('v3');
+
+    await user.click(screen.getByRole('button', { name: /version history/i }));
+    const drawer = await screen.findByRole('dialog', { name: /version history/i });
+    expect(await within(drawer).findByTestId('version-history-item-v2')).toBeInTheDocument();
+    expect(within(drawer).getByText(/diff v2 → v3 \(latest\)/i)).toBeInTheDocument();
+    expect(within(drawer).queryByRole('button', { name: /restore/i })).not.toBeInTheDocument();
+    expect(
+      within(drawer).getByText(/restoring a version requires the data steward or admin role/i),
+    ).toBeInTheDocument();
+  });
+
+  it('opens a pre-submit diff dialog against the last approved version before submitting a draft', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    // Save a new draft v4 with an entity type change so Submit v4 for Approval is enabled.
+    const entityType = await screen.findByLabelText(/entity type/i);
+    await user.clear(entityType);
+    await user.type(entityType, 'clinical_patient');
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
+      /saved as draft v4/i,
+    );
+
+    // Click Submit v4 for Approval -> opens pre-submit diff dialog comparing against v2 (Last approved).
+    await user.click(screen.getByRole('button', { name: /submit v4 for approval/i }));
+    const dialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v4/i,
+    });
+    expect(
+      within(dialog).getByText(/comparing v4 against v2 \(last approved\)/i),
+    ).toBeInTheDocument();
+    expect(await within(dialog).findByTestId('pre-submit-diff-table')).toBeInTheDocument();
+
+    // Confirm submission inside the dialog.
+    await user.click(within(dialog).getByRole('button', { name: /confirm & submit v4/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /review changes before submitting v4/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
+      /v4 submitted for approval/i,
+    );
   });
 });

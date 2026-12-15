@@ -4510,7 +4510,20 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_policies(&self) -> Result<Vec<Policy>> {
         let guard = self.read()?;
-        Ok(guard.policies.values().cloned().collect())
+        Ok(guard
+            .policies
+            .values()
+            .cloned()
+            .map(|mut policy| {
+                policy.latest_approved_version = guard
+                    .policy_versions
+                    .range((policy.id, 0)..=(policy.id, u32::MAX))
+                    .rev()
+                    .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                    .map(|((_, v), _)| *v);
+                policy
+            })
+            .collect())
     }
 
     async fn create_policy(&self, actor: &AuthUser, req: CreatePolicyRequest) -> Result<Policy> {
@@ -4554,6 +4567,7 @@ impl MetadataStore for InMemoryStore {
                     created_at: Timestamp::now(),
                     latest_version: 0,
                     latest_version_state: None,
+                    latest_approved_version: None,
                 };
                 guard.policies.insert(policy.id, policy.clone());
                 let audit_event = AuditEvent {
@@ -4802,6 +4816,7 @@ impl MetadataStore for InMemoryStore {
                         .map(|v| v.state);
                     if let Some(policy) = guard.policies.get_mut(&policy_id) {
                         policy.latest_version_state = latest_state;
+                        policy.latest_approved_version = Some(version);
                     }
                 }
 
@@ -13976,5 +13991,160 @@ mod tests {
         assert_eq!(reclaimed.job.id, job.id);
         assert_eq!(reclaimed.job.lease_owner.as_deref(), Some("worker-2"));
         assert_discovery_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn list_policies_populates_latest_approved_version_across_lifecycle() {
+        let store = InMemoryStore::new();
+        let author = mk_fast_user(&store, "steward", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "approver", vec![Role::Approver]).await;
+        let conn = store
+            .create_connection(
+                &author,
+                CreateConnectionRequest {
+                    name: "policy-ver-src".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"bucket": "synthetic-bucket"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &author,
+                CreateSinkRequest {
+                    name: "policy-ver-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+        let policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "latest-approved-test".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        assert_eq!(policy.latest_approved_version, None);
+
+        let def = mk_single_col_policy_def(
+            "dbo",
+            "patients",
+            "city",
+            Some(ClassificationLabel::Public),
+            ColumnAction::Keep,
+        );
+
+        // v1 draft + submit: still None until approved.
+        let v1 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: def.clone(),
+                },
+            )
+            .await
+            .expect("create v1");
+        store
+            .submit_policy_version(&author, policy.id, v1.version)
+            .await
+            .expect("submit v1");
+        let listed = store.list_policies().await.expect("list after v1 submit");
+        let listed_policy = listed.iter().find(|p| p.id == policy.id).expect("policy");
+        assert_eq!(listed_policy.latest_approved_version, None);
+
+        // Approve v1 -> latest_approved_version == Some(1).
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v1.version,
+                ApprovalDecisionRequest {
+                    comment: "v1 ok".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v1");
+        let listed = store.list_policies().await.expect("list after v1 approve");
+        let listed_policy = listed.iter().find(|p| p.id == policy.id).expect("policy");
+        assert_eq!(listed_policy.latest_approved_version, Some(1));
+
+        // v2 rejected -> latest_approved_version remains Some(1).
+        let v2 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: def.clone(),
+                },
+            )
+            .await
+            .expect("create v2");
+        store
+            .submit_policy_version(&author, policy.id, v2.version)
+            .await
+            .expect("submit v2");
+        store
+            .reject_policy_version(
+                &approver,
+                policy.id,
+                v2.version,
+                ApprovalDecisionRequest {
+                    comment: "needs adjustment".to_owned(),
+                },
+            )
+            .await
+            .expect("reject v2");
+
+        // v3 in_review -> latest_approved_version remains Some(1).
+        let v3 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest { definition: def },
+            )
+            .await
+            .expect("create v3");
+        store
+            .submit_policy_version(&author, policy.id, v3.version)
+            .await
+            .expect("submit v3");
+        let listed = store.list_policies().await.expect("list after v3 submit");
+        let listed_policy = listed.iter().find(|p| p.id == policy.id).expect("policy");
+        assert_eq!(listed_policy.latest_version, 3);
+        assert_eq!(
+            listed_policy.latest_version_state,
+            Some(PolicyVersionState::InReview)
+        );
+        assert_eq!(listed_policy.latest_approved_version, Some(1));
+
+        // Approve v3 -> latest_approved_version advances to Some(3).
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v3.version,
+                ApprovalDecisionRequest {
+                    comment: "v3 ok".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v3");
+        let listed = store.list_policies().await.expect("list after v3 approve");
+        let listed_policy = listed.iter().find(|p| p.id == policy.id).expect("policy");
+        assert_eq!(listed_policy.latest_approved_version, Some(3));
     }
 }

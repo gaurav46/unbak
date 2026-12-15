@@ -2380,6 +2380,17 @@
             "format": "uuid",
             "type": "string"
           },
+          "latest_approved_version": {
+            "anyOf": [
+              {
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "latest_version": {
             "minimum": 0,
             "type": "integer"

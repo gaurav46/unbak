@@ -224,6 +224,11 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     );
 
     await page.getByRole('button', { name: /submit v4 for approval/i }).click();
+    const submitDialog = page.getByRole('dialog', {
+      name: /review changes before submitting v4/i,
+    });
+    await expect(submitDialog).toBeVisible();
+    await submitDialog.getByRole('button', { name: /confirm & submit v4/i }).click();
     await expect(page.getByRole('main').getByTestId('policy-status-region')).toContainText(
       /v4 submitted for approval/i,
     );
