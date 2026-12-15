@@ -1,5 +1,5 @@
 import type { RealtimeEvent } from '../api/types';
-import type { ScreenId } from '../components/AppShell';
+import type { ScreenId } from './screenMeta';
 
 export type AccessTab = 'users' | 'roles';
 export type CatalogView = 'tree' | 'changes';

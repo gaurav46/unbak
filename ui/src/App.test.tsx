@@ -1,4 +1,4 @@
-import { act, render, screen, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import { App } from './App';
@@ -44,7 +44,7 @@ describe('sign-in', () => {
     // Simulate an expired or revoked token while navigating to a non-default screen.
     setBearerToken('revoked-token');
     const user = userEvent.setup();
-    await user.click(screen.getByRole('link', { name: /pipelines & runs/i }));
+    await user.click(await screen.findByRole('link', { name: /pipelines & runs/i }));
 
     expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
     expect(
@@ -61,7 +61,9 @@ describe('sign-in', () => {
     expect(
       await screen.findByRole('heading', { name: 'Connections & Snapshots', level: 1 }),
     ).toBeInTheDocument();
-    expect(document.title).toBe('Connections & Snapshots - unbak');
+    await waitFor(() => {
+      expect(document.title).toBe('Connections & Snapshots - unbak');
+    });
     expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
   });
 
@@ -96,7 +98,9 @@ describe('sign-in', () => {
     expect(
       await screen.findByRole('heading', { name: 'Connections & Snapshots', level: 1 }),
     ).toBeInTheDocument();
-    expect(document.title).toBe('Connections & Snapshots - unbak');
+    await waitFor(() => {
+      expect(document.title).toBe('Connections & Snapshots - unbak');
+    });
     expect(screen.queryByText(/administrator permissions required/i)).not.toBeInTheDocument();
     expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
 
@@ -113,7 +117,7 @@ describe('navigation and Connections screen', () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward');
 
-    expect(screen.getByRole('link', { name: /skip to main content/i })).toBeInTheDocument();
+    expect(await screen.findByRole('link', { name: /skip to main content/i })).toBeInTheDocument();
     expect(document.title).toBe('Connections & Snapshots - unbak');
     const nav = screen.getByRole('navigation', { name: /primary navigation/i });
     expect(within(nav).getAllByRole('link')).toHaveLength(9);
@@ -358,7 +362,9 @@ describe('navigation and Connections screen', () => {
 
     // Trigger the UnsavedChangesDialog.
     await user.click(screen.getByRole('link', { name: /approvals/i }));
-    expect(screen.getByRole('dialog', { name: /unsaved policy changes/i })).toBeInTheDocument();
+    expect(
+      await screen.findByRole('dialog', { name: /unsaved policy changes/i }),
+    ).toBeInTheDocument();
 
     // Revoke session while dialog is open.
     const alex = MOCK_USERS.find((u) => u.username === 'alex.steward')!;
@@ -443,7 +449,7 @@ describe('navigation and Connections screen', () => {
     expect(
       screen.queryByRole('dialog', { name: /live activity notifications/i }),
     ).not.toBeInTheDocument();
-    const guardDialog = screen.getByRole('dialog', { name: /unsaved policy changes/i });
+    const guardDialog = await screen.findByRole('dialog', { name: /unsaved policy changes/i });
     await user.click(within(guardDialog).getByRole('button', { name: /^stay$/i }));
 
     // Now trigger navigation from the toast -> toast remains until Discard changes executes, then dismisses.
@@ -451,7 +457,7 @@ describe('navigation and Connections screen', () => {
       name: /live update: morgan\.approver updated approval queue/i,
     });
     await user.click(within(toast).getByRole('button', { name: /view in approvals/i }));
-    const toastGuard = screen.getByRole('dialog', { name: /unsaved policy changes/i });
+    const toastGuard = await screen.findByRole('dialog', { name: /unsaved policy changes/i });
     expect(toast).toBeInTheDocument();
 
     await user.click(within(toastGuard).getByRole('button', { name: /discard changes/i }));
