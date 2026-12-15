@@ -778,28 +778,42 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
   it('exposes LoadingStatus with role="status" while user directory and role definitions load', async () => {
     const user = userEvent.setup();
+    let resolveUsers!: () => void;
+    let resolveRoles!: () => void;
+    const usersGate = new Promise<void>((resolve) => {
+      resolveUsers = resolve;
+    });
+    const rolesGate = new Promise<void>((resolve) => {
+      resolveRoles = resolve;
+    });
+
     server.use(
       http.get(`${API_BASE}/users`, async () => {
-        await new Promise((resolve) => setTimeout(resolve, 60));
+        await usersGate;
         return HttpResponse.json([]);
       }),
       http.get(`${API_BASE}/roles`, async () => {
-        await new Promise((resolve) => setTimeout(resolve, 60));
+        await rolesGate;
         return HttpResponse.json([]);
       }),
     );
 
-    renderAppAs('casey.admin', 'users');
-    const usersLoading = await screen.findByText(/loading user directory…/i);
-    expect(usersLoading).toHaveAttribute('role', 'status');
-    expect(usersLoading).toHaveAttribute('aria-live', 'polite');
-    expect(usersLoading).toHaveAttribute('aria-atomic', 'true');
+    try {
+      renderAppAs('casey.admin', 'users');
+      const usersLoading = await screen.findByText(/loading user directory…/i);
+      expect(usersLoading).toHaveAttribute('role', 'status');
+      expect(usersLoading).toHaveAttribute('aria-live', 'polite');
+      expect(usersLoading).toHaveAttribute('aria-atomic', 'true');
 
-    await user.click(screen.getByRole('tab', { name: /roles & permissions/i }));
-    const rolesLoading = await screen.findByText(/loading role definitions…/i);
-    expect(rolesLoading).toHaveAttribute('role', 'status');
-    expect(rolesLoading).toHaveAttribute('aria-live', 'polite');
-    expect(rolesLoading).toHaveAttribute('aria-atomic', 'true');
+      await user.click(screen.getByRole('tab', { name: /roles & permissions/i }));
+      const rolesLoading = await screen.findByText(/loading role definitions…/i);
+      expect(rolesLoading).toHaveAttribute('role', 'status');
+      expect(rolesLoading).toHaveAttribute('aria-live', 'polite');
+      expect(rolesLoading).toHaveAttribute('aria-atomic', 'true');
+    } finally {
+      resolveUsers();
+      resolveRoles();
+    }
   });
 
   it('preserves inset focus-visible rings on all UserRowActionMenu menuitem buttons', async () => {

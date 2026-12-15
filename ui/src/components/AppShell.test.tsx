@@ -121,6 +121,8 @@ describe('AppShell', () => {
 
     const menu = screen.getByRole('menu', { name: /^account menu$/i });
     expect(menu).toHaveFocus();
+    const accountItem = within(menu).getByRole('menuitem', { name: /account & api tokens/i });
+    expect(accountItem).toHaveAttribute('href', '/account');
     expect(within(menu).getByRole('menuitem', { name: /change password/i })).toBeInTheDocument();
     expect(within(menu).getByRole('menuitem', { name: /sign out/i })).toBeInTheDocument();
 

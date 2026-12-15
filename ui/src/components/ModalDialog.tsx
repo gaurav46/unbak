@@ -37,9 +37,13 @@ export interface ModalDialogProps {
   initialFocusRef?: RefObject<HTMLElement | null>;
   preventClose?: boolean;
   restoreFocusRef?: RefObject<boolean>;
+  backdropClassName?: string;
   className?: string;
   children: ReactNode;
 }
+
+const DEFAULT_BACKDROP_CLASS =
+  'fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4';
 
 const DEFAULT_DIALOG_CLASS =
   'w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl';
@@ -56,6 +60,7 @@ export function ModalDialog({
   initialFocusRef,
   preventClose = false,
   restoreFocusRef,
+  backdropClassName = DEFAULT_BACKDROP_CLASS,
   className = DEFAULT_DIALOG_CLASS,
   children,
 }: ModalDialogProps) {
@@ -150,7 +155,7 @@ export function ModalDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+      className={backdropClassName}
       role="presentation"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !preventClose) {

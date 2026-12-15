@@ -482,7 +482,7 @@ function ApprovalCard({
             aria-expanded={auditOpen}
             aria-controls={auditPanelId}
             onClick={() => setAuditOpen((prev) => !prev)}
-            className="w-full flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-slate-100/80 px-3 py-1.5 text-left transition-colors"
+            className="w-full flex items-center justify-between gap-2 rounded-lg border border-outline bg-slate-50/70 hover:bg-slate-100/80 px-3 py-1.5 text-left transition-colors"
           >
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700">
               <ChevronRight
@@ -505,7 +505,7 @@ function ApprovalCard({
               <button
                 type="button"
                 onClick={() => void handleCopyHash()}
-                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-outline bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
               >
                 {hashCopied ? (
                   <>

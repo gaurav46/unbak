@@ -89,7 +89,7 @@ async function assertNoHorizontalOverflow(page: Page, context: string) {
 
 test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', () => {
   for (const device of DEVICES) {
-    test(`${device.name}: zero overflow across login and all 9 screens`, async ({ page }) => {
+    test(`${device.name}: zero overflow across login and all 10 screens`, async ({ page }) => {
       await page.setViewportSize({ width: device.width, height: device.height });
       await page.goto('/');
 
@@ -105,7 +105,8 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
       );
 
       // Verify nav rail orientation matches breakpoint (< 1024px horizontal bar, >= 1024px left rail).
-      const navLinks = page.locator('nav[aria-label="Primary navigation"] a');
+      const primaryNav = page.getByRole('navigation', { name: 'Primary navigation' });
+      const navLinks = primaryNav.locator('a');
       const firstBox = await navLinks.first().boundingBox();
       const lastBox = await navLinks.last().boundingBox();
       expect(firstBox).not.toBeNull();
@@ -143,9 +144,9 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
         await expect(page.getByRole('button', { name: /scroll navigation right/i })).toBeVisible();
       }
 
-      // Traverse every screen and verify zero horizontal page overflow.
+      // Traverse every primary nav screen and verify zero horizontal page overflow.
       for (const screen of SCREENS) {
-        await page.getByRole('link', { name: screen.navLabel }).click();
+        await primaryNav.getByRole('link', { name: screen.navLabel }).click();
         await expect(page.getByRole('heading', { name: screen.heading, level: 1 })).toBeVisible();
         // Wait for initial screen content to settle.
         await page.waitForLoadState('networkidle');
@@ -161,10 +162,30 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
         );
         await expect(page.getByRole('button', { name: /scroll navigation left/i })).toBeVisible();
         for (const screen of [...SCREENS].reverse().slice(1)) {
-          await page.getByRole('link', { name: screen.navLabel }).click();
+          await primaryNav.getByRole('link', { name: screen.navLabel }).click();
           await expect(page.getByRole('heading', { name: screen.heading, level: 1 })).toBeVisible();
         }
       }
+
+      // Open the 10th authenticated screen (Account Settings) from the Account menu and verify zero overflow.
+      if (isCompactMobile) {
+        await page
+          .getByRole('button', { name: /account and theme menu for casey\.admin/i })
+          .click();
+        await page
+          .locator('#mobile-user-menu')
+          .getByRole('link', { name: /account & api tokens/i })
+          .click();
+      } else {
+        await page.getByRole('button', { name: /^account menu for casey\.admin$/i }).click();
+        await page
+          .getByRole('menu', { name: /^account menu$/i })
+          .getByRole('menuitem', { name: /account & api tokens/i })
+          .click();
+      }
+      await expect(page.getByRole('heading', { name: 'Account Settings', level: 1 })).toBeVisible();
+      await page.waitForLoadState('networkidle');
+      await assertNoHorizontalOverflow(page, `${device.name} -> Account Settings`);
     });
   }
 

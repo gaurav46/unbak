@@ -397,7 +397,7 @@ export function SchemaChangesPanel({
                                     key={`${pol.policy_id}-${pol.policy_version}`}
                                     type="button"
                                     onClick={() => onOpenPolicy?.(pol.policy_id, tableKey)}
-                                    className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-900 hover:bg-indigo-100 transition-colors text-left"
+                                    className="inline-flex items-center gap-1 rounded-md border border-primary bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-900 hover:bg-indigo-100 transition-colors text-left"
                                   >
                                     <span>{pol.policy_name}</span>
                                     <span className="font-mono text-[10px] text-indigo-700">

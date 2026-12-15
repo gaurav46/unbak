@@ -114,6 +114,17 @@ describe('router', () => {
     expect(parseRoute('/users', '?tab=invalid')).toEqual({ screen: 'users', params: {} });
     expect(parseRoute('/users', '?tab=pqc')).toEqual({ screen: 'security', params: {} });
 
+    const rulesRoute = parseRoute('/classifications', '?tab=rules');
+    expect(rulesRoute).toEqual({
+      screen: 'classifications',
+      params: { tab: 'rules' },
+    });
+    expect(serializeRoute(rulesRoute)).toBe('/classifications?tab=rules');
+    expect(parseRoute('/classifications', '?tab=roles')).toEqual({
+      screen: 'classifications',
+      params: {},
+    });
+
     const securityRoute = parseRoute('/security', '');
     expect(securityRoute).toEqual({ screen: 'security', params: {} });
     expect(serializeRoute(securityRoute)).toBe('/security');
@@ -209,9 +220,81 @@ describe('router', () => {
     expect(
       routeFromRealtimeEvent(
         makeEvent({
+          kind: 'classification_rule_pack_created',
+          screen: 'classifications',
+          resource_kind: 'classification_rule_pack',
+          resource_id: 'pack-1',
+          parent_id: null,
+        }),
+      ),
+    ).toEqual({
+      screen: 'classifications',
+      params: { tab: 'rules' },
+    });
+
+    expect(
+      routeFromRealtimeEvent(
+        makeEvent({
           screen: 'nonexistent',
         }),
       ),
     ).toBeNull();
+  });
+
+  it('rejects unsafe paths, control characters, and overly long query parameters', () => {
+    const maxLen = 'a'.repeat(256);
+    const overMax = 'a'.repeat(257);
+
+    expect(parseRoute('/policies', `?policyId=${maxLen}`)).toEqual({
+      screen: 'policies',
+      params: { policyId: maxLen },
+    });
+    expect(parseRoute('/policies', `?policyId=${overMax}`)).toEqual({
+      screen: 'policies',
+      params: {},
+    });
+    expect(serializeRoute({ screen: 'policies', params: { policyId: overMax } })).toBe('/policies');
+
+    for (const unsafePath of [
+      '//evil.example/steal',
+      '/\\evil.example/steal',
+      'https://evil.example/approvals',
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'constructor',
+      '__proto__',
+    ]) {
+      const route = parseRoute(unsafePath, '?policyId=pol-1', 'connections');
+      expect(route).toEqual({ screen: 'connections', params: {} });
+      const serialized = serializeRoute(route);
+      expect(serialized).toBe('/connections');
+      const absolute = buildAbsoluteRouteUrl(route);
+      expect(new URL(absolute).origin).toBe(window.location.origin);
+      expect(new URL(absolute).pathname).toBe('/connections');
+    }
+
+    expect(parseRoute('/catalog', `?table=${'a'.repeat(300)}&view=changes`)).toEqual({
+      screen: 'catalog',
+      params: { view: 'changes' },
+    });
+    expect(parseRoute('/classifications', '?table=dbo.Patients%00evil&column=ssn%0Abar')).toEqual({
+      screen: 'classifications',
+      params: {},
+    });
+    for (const bad of [
+      'pol\x00id',
+      'pol\rid',
+      'pol\nid',
+      'pol\tid',
+      'pol\x7fid',
+      '\npol-1',
+      'pol-1\r\n',
+    ]) {
+      expect(parseRoute('/policies', `?policyId=${encodeURIComponent(bad)}`)).toEqual({
+        screen: 'policies',
+        params: {},
+      });
+      expect(serializeRoute({ screen: 'policies', params: { policyId: bad } })).toBe('/policies');
+    }
   });
 });

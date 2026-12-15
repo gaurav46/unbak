@@ -942,7 +942,7 @@ describe('PipelinesRunsScreen', () => {
     expect(
       await screen.findByRole('heading', { name: 'clinical-lowerenv-v2-renamed' }),
     ).toBeInTheDocument();
-    expect(screen.getByText('schedule 0 3 * * *')).toBeInTheDocument();
+    expect(screen.getByText('0 3 * * * (UTC)')).toBeInTheDocument();
   });
 
   it('shows inline 409 Conflict errors when editing or deleting a pipeline with an active run', async () => {

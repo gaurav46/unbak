@@ -110,6 +110,10 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       ];
     case 'classification_reviewed':
       return [opTarget(['snapshots']), auditTarget()];
+    case 'classification_rule_pack_created':
+    case 'classification_rule_pack_updated':
+    case 'classification_rule_pack_deleted':
+      return [opTarget(['classification-rules']), auditTarget()];
     case 'sample_unmasked':
       return [auditTarget()];
     case 'policy_created':

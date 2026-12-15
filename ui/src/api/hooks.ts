@@ -11,6 +11,7 @@ import type {
   AbortRunRequest,
   ApprovalDecisionRequest,
   CreateApiTokenRequest,
+  CreateClassificationRulePackRequest,
   CreateConnectionRequest,
   CreatePipelineRequest,
   CreatePolicyRequest,
@@ -38,6 +39,7 @@ import type {
   TestConnectionRequest,
   TestSinkRequest,
   UnmaskSampleRequest,
+  UpdateClassificationRulePackRequest,
   UpdateConnectionRequest,
   UpdatePipelineRequest,
   UpdatePipelineScheduleRequest,
@@ -365,6 +367,44 @@ export function useUnmaskSample() {
   return useMutation({
     mutationFn: ({ suggestionId, body }: { suggestionId: string; body: UnmaskSampleRequest }) =>
       apiCall('post', '/samples/{id}/unmask', { path: { id: suggestionId }, body }),
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Classification rule packs
+// ---------------------------------------------------------------------------------------------
+
+export function useClassificationRulePacks(enabled = true) {
+  return useQuery({
+    queryKey: ['classification-rules'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/classification-rules', { signal }),
+  });
+}
+
+export function useCreateClassificationRulePack() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateClassificationRulePackRequest) =>
+      apiCall('post', '/classification-rules', { body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['classification-rules'] }),
+  });
+}
+
+export function useUpdateClassificationRulePack() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: UpdateClassificationRulePackRequest }) =>
+      apiCall('patch', '/classification-rules/{id}', { path: { id }, body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['classification-rules'] }),
+  });
+}
+
+export function useDeleteClassificationRulePack() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => apiCall('delete', '/classification-rules/{id}', { path: { id } }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['classification-rules'] }),
   });
 }
 

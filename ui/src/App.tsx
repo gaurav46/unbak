@@ -19,6 +19,7 @@ import {
   type AccessTab,
   type AppRoute,
   type CatalogView,
+  type ClassificationTab,
 } from './lib/router';
 import { useDocumentTitle } from './lib/useDocumentTitle';
 import { LoginScreen } from './screens/LoginScreen';
@@ -142,9 +143,6 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
 
   const dirtyGuardRef = useRef<PolicyDirtyGuard | null>(null);
   const routeRef = useRef(route);
-  useEffect(() => {
-    routeRef.current = route;
-  }, [route]);
 
   const activeScreen = route.screen;
   const snapshotSelection: SnapshotSelection = useMemo(
@@ -226,6 +224,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
         return;
       }
 
+      routeRef.current = nextRoute;
       setRoute(nextRoute);
       if (nextRoute.params.connectionId || nextRoute.params.snapshotId) {
         setSavedSnapshot((prev) => ({
@@ -316,6 +315,9 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
           {
             screen: current.screen,
             params: {
+              ...(current.screen === 'classifications' && current.params.tab
+                ? { tab: current.params.tab }
+                : {}),
               ...(next.connectionId ? { connectionId: next.connectionId } : {}),
               ...(next.snapshotId ? { snapshotId: next.snapshotId } : {}),
               ...(current.screen === 'catalog' && current.params.view
@@ -395,14 +397,14 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
   const handleSelectCatalogView = useCallback(
     (view: CatalogView) => {
       const current = routeRef.current;
+      const connectionId = current.params.connectionId ?? snapshotSelection.connectionId;
+      const snapshotId = current.params.snapshotId ?? snapshotSelection.snapshotId;
       commitRoute(
         {
           screen: 'catalog',
           params: {
-            ...(snapshotSelection.connectionId
-              ? { connectionId: snapshotSelection.connectionId }
-              : {}),
-            ...(snapshotSelection.snapshotId ? { snapshotId: snapshotSelection.snapshotId } : {}),
+            ...(connectionId ? { connectionId } : {}),
+            ...(snapshotId ? { snapshotId } : {}),
             ...(view === 'changes' ? { view: 'changes' } : {}),
           },
         },
@@ -462,6 +464,26 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
     [commitRoute],
   );
 
+  const handleSelectClassificationTab = useCallback(
+    (tab: ClassificationTab) => {
+      const current = routeRef.current;
+      const connectionId = current.params.connectionId ?? savedSnapshot.connectionId;
+      const snapshotId = current.params.snapshotId ?? savedSnapshot.snapshotId;
+      commitRoute(
+        {
+          screen: 'classifications',
+          params: {
+            ...(tab === 'rules' ? { tab } : {}),
+            ...(connectionId ? { connectionId } : {}),
+            ...(snapshotId ? { snapshotId } : {}),
+          },
+        },
+        { replace: true },
+      );
+    },
+    [commitRoute, savedSnapshot.connectionId, savedSnapshot.snapshotId],
+  );
+
   if (!user) {
     return <LoginScreen />;
   }
@@ -506,6 +528,12 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
               onChangeSelection={handleChangeSnapshot}
               onClearDeepLinkFilter={handleClearClassificationDeepLink}
               onSelectScreen={handleSelectScreen}
+              selectedTab={
+                route.params.tab === 'rules' || route.params.tab === 'queue'
+                  ? route.params.tab
+                  : null
+              }
+              onSelectTab={handleSelectClassificationTab}
             />
           )}
           {activeScreen === 'policies' && (
@@ -536,7 +564,11 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
           {activeScreen === 'keys' && <KeysSecretsScreen />}
           {activeScreen === 'users' && (
             <UserManagementScreen
-              selectedTab={route.params.tab ?? null}
+              selectedTab={
+                route.params.tab === 'users' || route.params.tab === 'roles'
+                  ? route.params.tab
+                  : null
+              }
               onSelectTab={handleSelectAccessTab}
             />
           )}

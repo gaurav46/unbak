@@ -184,4 +184,22 @@ describe('ModalDialog', () => {
 
     expect(beta).toHaveFocus();
   });
+
+  it('applies custom backdropClassName to the presentation backdrop container', () => {
+    render(
+      <ModalDialog
+        open
+        onClose={() => {}}
+        labelledBy="drawer-title"
+        backdropClassName="fixed inset-0 z-50 flex justify-end bg-slate-900/40"
+      >
+        <h2 id="drawer-title">Drawer Modal</h2>
+        <button type="button">Close</button>
+      </ModalDialog>,
+    );
+
+    const backdrop = screen.getByRole('presentation');
+    expect(backdrop).toHaveClass('justify-end');
+    expect(backdrop).toHaveClass('bg-slate-900/40');
+  });
 });

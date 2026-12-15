@@ -365,7 +365,10 @@ function hasOwn(obj: Record<string, unknown>, key: string): boolean {
  * or a standalone `PolicyDefinition` object (`{ tables }`).
  */
 export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
-  if (raw.length > MAX_POLICY_IMPORT_BYTES || new TextEncoder().encode(raw).byteLength > MAX_POLICY_IMPORT_BYTES) {
+  if (
+    raw.length > MAX_POLICY_IMPORT_BYTES ||
+    new TextEncoder().encode(raw).byteLength > MAX_POLICY_IMPORT_BYTES
+  ) {
     return { ok: false, error: 'Policy JSON file exceeds the 1 MiB maximum size limit.' };
   }
 
