@@ -29,9 +29,26 @@ describe('KeysSecretsScreen', () => {
 
     expect(await screen.findByText('patient-token-key')).toBeInTheDocument();
     expect(screen.getByText('s3-clinical-backups-cred')).toBeInTheDocument();
-    expect(screen.getByRole('note')).toHaveTextContent(/read-only key view/i);
-    expect(screen.getByRole('button', { name: /new key \/ secret/i })).toBeDisabled();
-    expect(screen.getByRole('button', { name: /rotate key patient-token-key/i })).toBeDisabled();
+
+    const notice = screen.getByRole('note');
+    expect(notice).toHaveTextContent(/read-only key view/i);
+    expect(notice).toHaveTextContent(/admin role/i);
+    expect(notice).not.toHaveTextContent(/keys:manage/i);
+
+    const newKeyBtn = screen.getByRole('button', { name: /new key \/ secret/i });
+    expect(newKeyBtn).toBeDisabled();
+    expect(newKeyBtn).toHaveAttribute(
+      'title',
+      'Creating keys and secrets requires the Admin role.',
+    );
+    expect(newKeyBtn).toHaveAccessibleDescription(
+      'Creating keys and secrets requires the Admin role.',
+    );
+
+    const rotateBtn = screen.getByRole('button', { name: /rotate key patient-token-key/i });
+    expect(rotateBtn).toBeDisabled();
+    expect(rotateBtn).toHaveAttribute('title', 'Rotating keys requires the Admin role.');
+    expect(rotateBtn).toHaveAccessibleDescription('Rotating keys requires the Admin role.');
   });
 
   it('lets admin generate tokenization keys, create envelope-encrypted secrets, and rotate with join-continuity warning', async () => {

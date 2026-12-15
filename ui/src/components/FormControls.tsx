@@ -1,4 +1,4 @@
-import type { ComponentPropsWithRef, ReactNode } from 'react';
+import { useId, type ComponentPropsWithRef, type ReactNode } from 'react';
 import { Loader2 } from 'lucide-react';
 
 function cx(...classes: readonly (string | false | null | undefined)[]): string {
@@ -79,6 +79,8 @@ type OutlinedButtonTone = 'neutral' | 'primary' | 'danger';
 
 export interface OutlinedButtonProps extends ComponentPropsWithRef<'button'> {
   tone?: OutlinedButtonTone;
+  /** Plain-language explanation surfaced via `title` and `aria-describedby` when disabled. */
+  disabledReason?: string;
 }
 
 const OUTLINED_BUTTON_TONES: Record<OutlinedButtonTone, string> = {
@@ -94,15 +96,39 @@ const OUTLINED_BUTTON_TONES: Record<OutlinedButtonTone, string> = {
 export function OutlinedButton({
   tone = 'neutral',
   type = 'button',
+  disabled,
+  disabledReason,
+  title,
+  'aria-describedby': ariaDescribedBy,
   className,
   ...props
 }: OutlinedButtonProps) {
+  const reasonId = useId();
+  const showReason = Boolean(disabled && disabledReason);
+  const describedBy = showReason
+    ? [ariaDescribedBy, reasonId].filter(Boolean).join(' ')
+    : ariaDescribedBy;
+
   return (
-    <button
-      {...props}
-      type={type}
-      className={cx(OUTLINED_BUTTON_TONES[tone], 'disabled:opacity-50', className)}
-    />
+    <>
+      <button
+        {...props}
+        type={type}
+        disabled={disabled}
+        title={showReason ? (title ?? disabledReason) : title}
+        aria-describedby={describedBy}
+        className={cx(
+          OUTLINED_BUTTON_TONES[tone],
+          'disabled:cursor-not-allowed disabled:opacity-50',
+          className,
+        )}
+      />
+      {showReason && (
+        <span id={reasonId} className="sr-only">
+          {disabledReason}
+        </span>
+      )}
+    </>
   );
 }
 
@@ -125,6 +151,8 @@ export interface ActionButtonProps extends ComponentPropsWithRef<'button'> {
   pendingLabel?: string;
   /** Optional leading icon rendered when not pending. */
   icon?: ReactNode;
+  /** Plain-language explanation surfaced via `title` and `aria-describedby` when disabled. */
+  disabledReason?: string;
 }
 
 const ACTION_BUTTON_TONES: Record<ActionButtonTone, string> = {
@@ -149,28 +177,46 @@ export function ActionButton({
   pendingLabel,
   icon,
   disabled,
+  disabledReason,
+  title,
+  'aria-describedby': ariaDescribedBy,
   children,
   className,
   ...props
 }: ActionButtonProps) {
+  const reasonId = useId();
+  const showReason = Boolean(disabled && disabledReason);
+  const describedBy = showReason
+    ? [ariaDescribedBy, reasonId].filter(Boolean).join(' ')
+    : ariaDescribedBy;
+
   return (
-    <button
-      {...props}
-      type={type}
-      disabled={Boolean(disabled || pending)}
-      aria-busy={pending ? true : undefined}
-      className={cx(
-        'inline-flex items-center justify-center gap-1.5 transition-colors disabled:cursor-not-allowed disabled:opacity-50',
-        ACTION_BUTTON_TONES[tone],
-        className,
+    <>
+      <button
+        {...props}
+        type={type}
+        disabled={Boolean(disabled || pending)}
+        aria-busy={pending ? true : undefined}
+        title={showReason ? (title ?? disabledReason) : title}
+        aria-describedby={describedBy}
+        className={cx(
+          'inline-flex items-center justify-center gap-1.5 transition-colors disabled:cursor-not-allowed disabled:opacity-50',
+          ACTION_BUTTON_TONES[tone],
+          className,
+        )}
+      >
+        {pending ? (
+          <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
+        ) : (
+          icon
+        )}
+        <span>{pending && pendingLabel ? pendingLabel : children}</span>
+      </button>
+      {showReason && (
+        <span id={reasonId} className="sr-only">
+          {disabledReason}
+        </span>
       )}
-    >
-      {pending ? (
-        <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
-      ) : (
-        icon
-      )}
-      <span>{pending && pendingLabel ? pendingLabel : children}</span>
-    </button>
+    </>
   );
 }

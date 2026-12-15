@@ -54,6 +54,7 @@ import { EmptyState } from '../components/EmptyState';
 import { ActionButton, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
+import { PermissionNotice } from '../components/PermissionNotice';
 import { ProgressBar, type ProgressBarTone } from '../components/ProgressBar';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
@@ -284,6 +285,16 @@ export function PipelinesRunsScreen({
 
   return (
     <div className="space-y-6">
+      {(!canCreate || !canDryRun || !canStart) && (
+        <PermissionNotice
+          title="Read-only pipeline view"
+          badge="View only"
+          className="print:hidden"
+        >
+          Creating pipelines, running dry-run plans, and starting runs require the Operator or Admin
+          role.
+        </PermissionNotice>
+      )}
       <section aria-labelledby="pipelines-heading" className="space-y-3 print:hidden">
         <InlineDisclosure open={showCreate} onOpenChange={setShowCreate}>
           {({ open, triggerProps, panelProps, toggle }) => (
@@ -292,16 +303,16 @@ export function PipelinesRunsScreen({
                 <h2 id="pipelines-heading" className="text-base font-semibold text-slate-900">
                   Pipelines
                 </h2>
-                <button
+                <ActionButton
                   {...triggerProps}
-                  type="button"
                   disabled={!canCreate}
+                  disabledReason="Creating pipelines requires the Operator or Admin role."
                   onClick={toggle}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0 disabled:opacity-50"
+                  icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                  className="rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
                 >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                   New Pipeline
-                </button>
+                </ActionButton>
               </div>
 
               {open && (
@@ -456,6 +467,7 @@ export function PipelinesRunsScreen({
                     <div className="flex items-center gap-1.5 shrink-0">
                       <OutlinedButton
                         disabled={!canCreate}
+                        disabledReason="Editing pipelines requires the Operator or Admin role."
                         onClick={() => {
                           setActionError(null);
                           setEditingScheduleId(null);
@@ -473,6 +485,7 @@ export function PipelinesRunsScreen({
                       <OutlinedButton
                         tone="danger"
                         disabled={!canCreate}
+                        disabledReason="Deleting pipelines requires the Operator or Admin role."
                         onClick={() => {
                           setDeleteError(null);
                           setDeleteTarget({ id: pipe.id, name: pipe.name });
@@ -488,6 +501,7 @@ export function PipelinesRunsScreen({
                     <ActionButton
                       tone="outlined"
                       disabled={!canDryRun}
+                      disabledReason="Running a dry-run plan requires the Operator or Admin role."
                       pending={isPlanning}
                       pendingLabel="Planning…"
                       onClick={() => handleDryRun(pipe)}
@@ -501,6 +515,7 @@ export function PipelinesRunsScreen({
                     </ActionButton>
                     <ActionButton
                       disabled={!canStart}
+                      disabledReason="Starting a run requires the Operator or Admin role."
                       pending={isStarting}
                       pendingLabel="Starting…"
                       onClick={() => handleStart(pipe)}
@@ -690,7 +705,9 @@ export function PipelinesRunsScreen({
               description={
                 hasActiveFilters
                   ? 'Clear or adjust the pipeline, status, or run ID filters above to view runs.'
-                  : 'Start a pipeline run above or enter a run ID to inspect partition progress, compliance reports, and column lineage.'
+                  : canStart
+                    ? 'Start a pipeline run above or enter a run ID to inspect partition progress, compliance reports, and column lineage.'
+                    : 'Enter a run ID above to inspect partition progress, compliance reports, and column lineage. Starting a run requires the Operator or Admin role.'
               }
             />
           }
@@ -1456,14 +1473,16 @@ function RunDetail({
             {canRerunStatus && (
               <ActionButton
                 disabled={!canExecute || !run.pipeline_id}
+                disabledReason={
+                  !run.pipeline_id
+                    ? 'Cannot re-run because the parent pipeline was deleted.'
+                    : !canExecute
+                      ? 'Re-running a pipeline requires the Operator or Admin role.'
+                      : undefined
+                }
                 pending={rerun.isPending}
                 pendingLabel="Starting…"
                 onClick={handleRerun}
-                title={
-                  !run.pipeline_id
-                    ? 'Cannot re-run because the parent pipeline was deleted.'
-                    : undefined
-                }
                 icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
                 className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
               >

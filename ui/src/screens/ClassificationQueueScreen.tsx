@@ -44,6 +44,7 @@ import {
 } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LiveStatusRegion, type LiveStatusTone } from '../components/LiveStatusRegion';
+import { PermissionNotice } from '../components/PermissionNotice';
 import { ProgressBar } from '../components/ProgressBar';
 import {
   RulePackEditorDrawer,
@@ -475,21 +476,31 @@ export function ClassificationQueueScreen({
 
   return (
     <div className="space-y-5">
-      <div
-        role="note"
-        className="rounded-xl border border-indigo-200 bg-indigo-50/70 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3"
+      <PermissionNotice
+        title={!canReview ? 'Read-only classification view' : 'Masked by default'}
+        badge={
+          !canReview
+            ? canUnmask
+              ? 'View only · Audited unmask'
+              : 'View only · Masked'
+            : canUnmask
+              ? 'Audited unmask available'
+              : 'Masked only'
+        }
       >
-        <div className="flex items-center gap-2.5 text-sm text-indigo-950">
-          <Lock className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
-          <span>
-            <strong>Masked by default:</strong> the server masks sample values. Only the{' '}
+        {!canReview ? (
+          <>
+            Reviewing classification suggestions requires the <strong>Data Steward</strong> or{' '}
+            <strong>Admin</strong> role. Sample values are masked by default; only the{' '}
             <strong>Approver</strong> role can request an audited unmask.
-          </span>
-        </div>
-        <span className="text-xs font-semibold text-indigo-800">
-          {canUnmask ? 'Audited unmask available' : 'Masked only'}
-        </span>
-      </div>
+          </>
+        ) : (
+          <>
+            The server masks sample values. Only the <strong>Approver</strong> role can request an
+            audited unmask.
+          </>
+        )}
+      </PermissionNotice>
 
       <Tabs
         tabs={CLASSIFICATION_TABS}
@@ -557,83 +568,95 @@ export function ClassificationQueueScreen({
                       ))}
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
-                      <OutlinedButton
-                        onClick={toggleSelectAllVisible}
-                        className="rounded-full px-3 py-1.5 text-xs font-medium"
-                      >
-                        Toggle Select All ({selectedIds.size})
-                      </OutlinedButton>
-                      <ActionButton
-                        tone="success"
-                        disabled={
-                          !canReview ||
-                          selectedIds.size === 0 ||
-                          (pendingBulkDecision !== null && pendingBulkDecision !== 'accept')
-                        }
-                        pending={pendingBulkDecision === 'accept'}
-                        pendingLabel="Accepting…"
-                        onClick={() => runReviews([...selectedIds], 'accept', undefined, 'bulk')}
-                        icon={<CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
-                        className="rounded-full px-3 py-1.5 text-xs font-semibold"
-                      >
-                        Accept Selected ({selectedIds.size})
-                      </ActionButton>
-                      <ActionButton
-                        tone="danger"
-                        disabled={
-                          !canReview ||
-                          selectedIds.size === 0 ||
-                          (pendingBulkDecision !== null && pendingBulkDecision !== 'reject')
-                        }
-                        pending={pendingBulkDecision === 'reject'}
-                        pendingLabel="Rejecting…"
-                        onClick={() => runReviews([...selectedIds], 'reject', undefined, 'bulk')}
-                        icon={<XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
-                        className="rounded-full px-3 py-1.5 text-xs font-semibold"
-                      >
-                        Reject Selected ({selectedIds.size})
-                      </ActionButton>
-                      <div className="inline-flex flex-wrap items-center gap-1.5">
-                        <label htmlFor="bulk-override-label" className="sr-only">
-                          Bulk override label
-                        </label>
-                        <Select
-                          id="bulk-override-label"
-                          aria-label="Bulk override label"
-                          disabled={
-                            !canReview || selectedIds.size === 0 || pendingBulkDecision !== null
-                          }
-                          value={bulkOverrideLabel}
-                          onChange={(e) =>
-                            setBulkOverrideLabel(e.target.value as ClassificationLabel)
-                          }
-                          className="rounded-md px-2 py-1 text-xs"
+                    {canReview && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <OutlinedButton
+                          onClick={toggleSelectAllVisible}
+                          className="rounded-full px-3 py-1.5 text-xs font-medium"
                         >
-                          {ALL_LABELS.map((l) => (
-                            <option key={l} value={l}>
-                              {formatClassificationLabel(l)}
-                            </option>
-                          ))}
-                        </Select>
+                          Toggle Select All ({selectedIds.size})
+                        </OutlinedButton>
                         <ActionButton
-                          tone="outlined-primary"
+                          tone="success"
                           disabled={
-                            !canReview ||
                             selectedIds.size === 0 ||
-                            (pendingBulkDecision !== null && pendingBulkDecision !== 'override')
+                            (pendingBulkDecision !== null && pendingBulkDecision !== 'accept')
                           }
-                          pending={pendingBulkDecision === 'override'}
-                          pendingLabel="Overriding…"
-                          onClick={() =>
-                            runReviews([...selectedIds], 'override', bulkOverrideLabel, 'bulk')
+                          disabledReason={
+                            selectedIds.size === 0
+                              ? 'Select one or more suggestions to accept.'
+                              : undefined
                           }
+                          pending={pendingBulkDecision === 'accept'}
+                          pendingLabel="Accepting…"
+                          onClick={() => runReviews([...selectedIds], 'accept', undefined, 'bulk')}
+                          icon={<CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
                           className="rounded-full px-3 py-1.5 text-xs font-semibold"
                         >
-                          Override Selected ({selectedIds.size})
+                          Accept Selected ({selectedIds.size})
                         </ActionButton>
+                        <ActionButton
+                          tone="danger"
+                          disabled={
+                            selectedIds.size === 0 ||
+                            (pendingBulkDecision !== null && pendingBulkDecision !== 'reject')
+                          }
+                          disabledReason={
+                            selectedIds.size === 0
+                              ? 'Select one or more suggestions to reject.'
+                              : undefined
+                          }
+                          pending={pendingBulkDecision === 'reject'}
+                          pendingLabel="Rejecting…"
+                          onClick={() => runReviews([...selectedIds], 'reject', undefined, 'bulk')}
+                          icon={<XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
+                          className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                        >
+                          Reject Selected ({selectedIds.size})
+                        </ActionButton>
+                        <div className="inline-flex flex-wrap items-center gap-1.5">
+                          <label htmlFor="bulk-override-label" className="sr-only">
+                            Bulk override label
+                          </label>
+                          <Select
+                            id="bulk-override-label"
+                            aria-label="Bulk override label"
+                            disabled={selectedIds.size === 0 || pendingBulkDecision !== null}
+                            value={bulkOverrideLabel}
+                            onChange={(e) =>
+                              setBulkOverrideLabel(e.target.value as ClassificationLabel)
+                            }
+                            className="rounded-md px-2 py-1 text-xs"
+                          >
+                            {ALL_LABELS.map((l) => (
+                              <option key={l} value={l}>
+                                {formatClassificationLabel(l)}
+                              </option>
+                            ))}
+                          </Select>
+                          <ActionButton
+                            tone="outlined-primary"
+                            disabled={
+                              selectedIds.size === 0 ||
+                              (pendingBulkDecision !== null && pendingBulkDecision !== 'override')
+                            }
+                            disabledReason={
+                              selectedIds.size === 0
+                                ? 'Select one or more suggestions to override.'
+                                : undefined
+                            }
+                            pending={pendingBulkDecision === 'override'}
+                            pendingLabel="Overriding…"
+                            onClick={() =>
+                              runReviews([...selectedIds], 'override', bulkOverrideLabel, 'bulk')
+                            }
+                            className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                          >
+                            Override Selected ({selectedIds.size})
+                          </ActionButton>
+                        </div>
                       </div>
-                    </div>
+                    )}
                   </div>
 
                   <div
@@ -1108,8 +1131,13 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
                             aria-checked={pack.enabled}
                             aria-label={`Enable ${pack.name}`}
                             disabled={!canManageRules || isToggling}
+                            title={
+                              !canManageRules
+                                ? 'Managing custom rule packs requires the Data Steward or Admin role.'
+                                : undefined
+                            }
                             onClick={() => handleToggleEnabled(pack)}
-                            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
+                            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                               pack.enabled ? 'bg-indigo-600' : 'bg-slate-300'
                             }`}
                           >
@@ -1260,12 +1288,14 @@ function SuggestionCard({
     >
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="flex items-start gap-3 min-w-0">
-          <Checkbox
-            aria-label={`Select ${qualifiedName}`}
-            checked={checked}
-            onChange={onToggle}
-            className="mt-1 shrink-0"
-          />
+          {canReview && (
+            <Checkbox
+              aria-label={`Select ${qualifiedName}`}
+              checked={checked}
+              onChange={onToggle}
+              className="mt-1 shrink-0"
+            />
+          )}
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h2
