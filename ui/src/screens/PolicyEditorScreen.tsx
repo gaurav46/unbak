@@ -13,6 +13,7 @@ import {
   AlertTriangle,
   Download,
   GitCompare,
+  History,
   KeyRound,
   Plus,
   RefreshCw,
@@ -50,6 +51,7 @@ import type {
   PolicyEnvironment,
   PolicyRowRule,
   PolicyTableRule,
+  PolicyVersion,
   SchemaChange,
   TargetMode,
 } from '../api/types';
@@ -71,6 +73,8 @@ import {
   type LiveStatusAction,
 } from '../components/LiveStatusRegion';
 import { PermissionNotice } from '../components/PermissionNotice';
+import { PolicyVersionHistoryDrawer } from '../components/PolicyVersionHistoryDrawer';
+import { PreSubmitDiffDialog } from '../components/PreSubmitDiffDialog';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { formatChangeKindLabel, SchemaDriftInlineBadge } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
@@ -650,6 +654,9 @@ function PolicyVersionEditor({
   } | null>(null);
   const [localSelectedTable, setLocalSelectedTable] = useState<string | null>(null);
   const [showConflictDiff, setShowConflictDiff] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [preSubmitOpen, setPreSubmitOpen] = useState(false);
+  const [preSubmitError, setPreSubmitError] = useState<string | null>(null);
   const [previewTarget, setPreviewTarget] = useState<{
     tableKey: string;
     column: string;
@@ -791,10 +798,18 @@ function PolicyVersionEditor({
     return () => onRegisterDirtyGuard(null);
   }, [dirty, onRegisterDirtyGuard, policy.name, policy.latest_version]);
 
+  const openPreSubmitDialog = () => {
+    if (!latest) return;
+    setPreSubmitError(null);
+    setPreSubmitOpen(true);
+  };
+
   const submitForApproval = () => {
     if (!latest) return;
+    setPreSubmitError(null);
     submitVersion.mutate(latest.version, {
-      onSuccess: (pv) =>
+      onSuccess: (pv) => {
+        setPreSubmitOpen(false);
         setMessage({
           tone: 'ok',
           text: `v${pv.version} submitted for approval.`,
@@ -808,8 +823,38 @@ function PolicyVersionEditor({
                   }),
               }
             : undefined,
-        }),
-      onError: (err) => setMessage({ tone: 'error', text: errorMessage(err) }),
+        });
+      },
+      onError: (err) => {
+        const msg = errorMessage(err);
+        setPreSubmitError(msg);
+        setMessage({ tone: 'error', text: msg });
+      },
+    });
+  };
+
+  const handleRestoreVersion = (version: PolicyVersion) => {
+    if (!editable) return;
+    const restored = structuredClone(version.definition);
+    setEditState((prev) => {
+      const hasActiveDraft = prev !== null && prev.policyId === policy.id;
+      return {
+        policyId: policy.id,
+        baseVersionId: hasActiveDraft ? prev.baseVersionId : (latest?.id ?? null),
+        baseVersionNumber: hasActiveDraft
+          ? prev.baseVersionNumber
+          : (latest?.version ?? policy.latest_version),
+        draft: restored,
+        updatedAt: new Date().toISOString(),
+      };
+    });
+    const firstRestoredTable = restored.tables[0];
+    if (firstRestoredTable) {
+      handleSelectTable(tableKey(firstRestoredTable));
+    }
+    setMessage({
+      tone: 'ok',
+      text: `Restored v${version.version} as an unsaved draft. Save to create v${policy.latest_version + 1}.`,
     });
   };
 
@@ -972,6 +1017,14 @@ function PolicyVersionEditor({
             ) : (
               <span className="text-slate-500">No versions yet</span>
             )}
+            <OutlinedButton
+              disabled={policy.latest_version === 0}
+              onClick={() => setHistoryOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+            >
+              <History className="h-3.5 w-3.5" aria-hidden="true" />
+              Version History
+            </OutlinedButton>
           </div>
         </div>
         <p role="note" className="flex items-center gap-2 text-xs text-slate-600">
@@ -1010,7 +1063,7 @@ function PolicyVersionEditor({
                   disabledReason={submitDisabledReason}
                   pending={submitVersion.isPending}
                   pendingLabel="Submitting…"
-                  onClick={submitForApproval}
+                  onClick={openPreSubmitDialog}
                   icon={<Send className="h-3.5 w-3.5" aria-hidden="true" />}
                   className="rounded-full px-3 py-1.5 text-xs font-semibold"
                 >
@@ -1314,6 +1367,29 @@ function PolicyVersionEditor({
           tableRule={activeRule}
           columnRule={activePreviewColumn}
           onClose={handleClosePreview}
+        />
+      )}
+
+      <PolicyVersionHistoryDrawer
+        open={historyOpen}
+        policy={policy}
+        latest={latest}
+        canAuthor={canAuthor}
+        canReviewPreSubmit={Boolean(editable && !dirty && latest?.state === 'draft')}
+        onClose={() => setHistoryOpen(false)}
+        onRestoreVersion={handleRestoreVersion}
+        onOpenPreSubmitDiff={openPreSubmitDialog}
+      />
+
+      {latest && (
+        <PreSubmitDiffDialog
+          open={preSubmitOpen}
+          policy={policy}
+          candidate={latest}
+          submitting={submitVersion.isPending}
+          submitError={preSubmitError}
+          onClose={() => setPreSubmitOpen(false)}
+          onConfirmSubmit={submitForApproval}
         />
       )}
     </div>

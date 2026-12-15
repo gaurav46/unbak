@@ -7,26 +7,28 @@ import {
   ExternalLink,
   GitCompare,
   Link2,
-  MinusCircle,
-  PlusCircle,
-  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { useApprovalQueue, usePolicyDecision, type ApprovalQueueEntry } from '../api/hooks';
+import {
+  useApprovalQueue,
+  usePolicyDecision,
+  usePolicyVersion,
+  type ApprovalQueueEntry,
+} from '../api/hooks';
 import { AsyncSection } from '../components/AsyncSection';
 import { EmptyState } from '../components/EmptyState';
 import { ActionButton, Checkbox, OutlinedButton, TextArea } from '../components/FormControls';
-import { LiveStatusRegion } from '../components/LiveStatusRegion';
-import { ScrollableRegion } from '../components/ScrollableRegion';
+import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
+import { PolicyDiffTable } from '../components/PolicyDiffTable';
 import { StageHandoffBar } from '../components/StageHandoffBar';
 import { PolicyStateBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
-import { diffPolicyDefinitions, type ChangeType } from '../lib/policyDiff';
+import { diffPolicyDefinitions } from '../lib/policyDiff';
 import { pipelineHandoff } from '../lib/pipelineHandoff';
 import { formatActorName } from '../lib/presentation';
 import {
@@ -37,31 +39,6 @@ import {
 } from '../lib/router';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
-
-function DiffBadge({ changeType }: { changeType: ChangeType }) {
-  if (changeType === 'added') {
-    return (
-      <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
-        <PlusCircle className="h-3 w-3" aria-hidden="true" />
-        Added
-      </span>
-    );
-  }
-  if (changeType === 'removed') {
-    return (
-      <span className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800">
-        <MinusCircle className="h-3 w-3" aria-hidden="true" />
-        Removed
-      </span>
-    );
-  }
-  return (
-    <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
-      <RefreshCw className="h-3 w-3" aria-hidden="true" />
-      Changed
-    </span>
-  );
-}
 
 export interface ApprovalsScreenProps {
   selectedPolicyId?: string | null;
@@ -312,6 +289,7 @@ function ApprovalCard({
   const [auditOpen, setAuditOpen] = useState(false);
   const [hashCopied, setHashCopied] = useState(false);
   const [pendingDecision, setPendingDecision] = useState<'approve' | 'reject' | null>(null);
+  const [baselineMode, setBaselineMode] = useState<'approved' | 'previous'>('approved');
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -322,8 +300,22 @@ function ApprovalCard({
     };
   }, []);
 
-  const { policy, current, previous } = entry;
+  const { policy, current, previous, baselineIsApproved } = entry;
   const version = current.version;
+  const hasDistinctPriorVersion =
+    baselineIsApproved && previous !== undefined && previous.version.version < version.version - 1;
+  const immediatePriorVersion = hasDistinctPriorVersion ? version.version - 1 : null;
+  const skippedDraftCount = hasDistinctPriorVersion
+    ? version.version - previous.version.version - 1
+    : 0;
+  const immediatePriorQuery = usePolicyVersion(
+    policy.id,
+    baselineMode === 'previous' ? immediatePriorVersion : null,
+  );
+  const activeBaseline =
+    baselineMode === 'previous' && hasDistinctPriorVersion ? immediatePriorQuery.data : previous;
+  const activeBaselineIsApproved =
+    baselineIsApproved && (baselineMode === 'approved' || !hasDistinctPriorVersion);
   const shareUrl = buildAbsoluteRouteUrl({
     screen: 'approvals',
     params: { policyId: policy.id, versionId: version.id },
@@ -358,7 +350,7 @@ function ApprovalCard({
       // Ignore clipboard permission errors in restricted contexts.
     }
   };
-  const diff = diffPolicyDefinitions(previous?.version.definition, version.definition);
+  const diff = diffPolicyDefinitions(activeBaseline?.version.definition, version.definition);
   const inReview = version.state === 'in_review';
   const isApprover = hasPermission('policies:approve');
   const selfAuthored = version.author_id === currentUserId;
@@ -479,62 +471,73 @@ function ApprovalCard({
       </div>
 
       <div className="px-5 py-4 space-y-3 border-b border-slate-200">
-        <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
-          <GitCompare className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-          {previous ? `Diff v${previous.version.version} → v${version.version}` : `Initial version`}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-600">
+            <GitCompare className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+            <span>
+              {activeBaseline
+                ? `Diff v${activeBaseline.version.version} → v${version.version}`
+                : `Initial version`}
+            </span>
+            {activeBaselineIsApproved && activeBaseline && (
+              <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold normal-case tracking-normal text-emerald-800">
+                Approved baseline
+              </span>
+            )}
+          </div>
+          {hasDistinctPriorVersion && previous && immediatePriorVersion !== null && (
+            <div
+              role="group"
+              aria-label={`Diff baseline for ${policy.name} v${version.version}`}
+              className="inline-flex items-center overflow-hidden rounded-lg border border-outline bg-white text-xs"
+            >
+              <button
+                type="button"
+                aria-pressed={baselineMode === 'approved'}
+                onClick={() => setBaselineMode('approved')}
+                className={`px-2.5 py-1 font-medium transition-colors ${
+                  baselineMode === 'approved'
+                    ? 'bg-primary/10 font-semibold text-primary'
+                    : 'text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                v{previous.version.version} (Approved)
+              </button>
+              <button
+                type="button"
+                aria-pressed={baselineMode === 'previous'}
+                onClick={() => setBaselineMode('previous')}
+                className={`border-l border-outline px-2.5 py-1 font-medium transition-colors ${
+                  baselineMode === 'previous'
+                    ? 'bg-primary/10 font-semibold text-primary'
+                    : 'text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                v{immediatePriorVersion} (Previous)
+              </button>
+            </div>
+          )}
         </div>
-        {diff.length === 0 ? (
-          <p className="text-xs text-slate-500">No changes.</p>
+        {hasDistinctPriorVersion && previous && skippedDraftCount > 0 && (
+          <p className="text-xs text-slate-600">
+            {skippedDraftCount} rejected or skipped {skippedDraftCount === 1 ? 'draft' : 'drafts'}{' '}
+            since v{previous.version.version} (Approved).
+          </p>
+        )}
+        {baselineMode === 'previous' && hasDistinctPriorVersion && immediatePriorQuery.isLoading ? (
+          <LoadingStatus as="p" className="text-xs text-slate-600">
+            Loading v{immediatePriorVersion} for comparison…
+          </LoadingStatus>
         ) : (
-          <ScrollableRegion
+          <PolicyDiffTable
+            entries={diff}
             ariaLabel={
-              previous
-                ? `${policy.name} diff v${previous.version.version} to v${version.version}`
+              activeBaseline
+                ? `${policy.name} diff v${activeBaseline.version.version} to v${version.version}`
                 : `${policy.name} policy diff v${version.version}`
             }
-            className="rounded-lg border border-slate-200"
-          >
-            <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
-              <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                <tr>
-                  <th scope="col" className="px-3.5 py-2">
-                    Change
-                  </th>
-                  <th scope="col" className="px-3.5 py-2">
-                    Table
-                  </th>
-                  <th scope="col" className="px-3.5 py-2">
-                    Target
-                  </th>
-                  <th scope="col" className="px-3.5 py-2">
-                    Before
-                  </th>
-                  <th scope="col" className="px-3.5 py-2">
-                    After
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {diff.map((d, idx) => (
-                  <tr key={`${version.id}-diff-${idx}`}>
-                    <td className="px-3.5 py-2.5">
-                      <DiffBadge changeType={d.changeType} />
-                    </td>
-                    <td className="px-3.5 py-2.5 font-mono font-medium text-slate-900">
-                      {d.table}
-                    </td>
-                    <td className="px-3.5 py-2.5 font-mono text-slate-700">{d.target}</td>
-                    <td className="px-3.5 py-2.5 font-mono text-rose-800 bg-rose-50/40">
-                      {d.before ?? '—'}
-                    </td>
-                    <td className="px-3.5 py-2.5 font-mono text-emerald-900 bg-emerald-50/40">
-                      {d.after ?? '—'}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </ScrollableRegion>
+            emptyMessage="No changes."
+          />
         )}
 
         <div className="pt-1">
