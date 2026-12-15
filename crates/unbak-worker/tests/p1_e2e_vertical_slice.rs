@@ -66,6 +66,12 @@ const CH_ADMIN_USER: &str = "default";
 const CH_ADMIN_PASS: &str = "unbak_synthetic_e2e_admin_pw";
 const CH_WRITER_USER: &str = "unbak_e2e_writer";
 const CH_WRITER_PASS: &str = "unbak_synthetic_e2e_writer_pw";
+/// Per-worker `ByteBudget` for the live ClickHouse smoke pool.
+const SMOKE_WORKER_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+/// Coalesced `INSERT` target: leaves 12 MiB of the worker budget for queued batches.
+const SMOKE_TARGET_INSERT_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound for the 50-row live pool run (it normally takes well under a second).
+const SMOKE_POOL_TIMEOUT: Duration = Duration::from_secs(120);
 
 // ---------------------------------------------------------------------------
 // Environment & RAII Helpers (Zero Hardcoded Host Paths)
@@ -1693,9 +1699,16 @@ async fn smoke_p1_e2e_bak_deid_clickhouse_docker() {
     let transforms: Arc<Vec<Arc<dyn Transform>>> = Arc::new(vec![deid]);
 
     // 2. Prepare ClickHouse target & stage tables, run 4-worker pool, commit atomically!
+    //
+    // The sink and the worker's bounded channel share each worker's `ByteBudget`, so
+    // `target_insert_bytes + (channel_capacity + 1) * max_batch_bytes` must fit in it (see
+    // `ClickHouseConfig::target_insert_bytes`). The default 16 MiB target equals the 16 MiB
+    // worker budget: the sink would wait for the whole budget up front while the producer holds
+    // permits for queued batches, and the pool would hang before the first `INSERT`.
     let ch_sink = Arc::new(
         ClickHouseSink::new(
             ClickHouseConfig::new(&endpoint, "default")
+                .with_target_insert_bytes(SMOKE_TARGET_INSERT_BYTES)
                 .with_insert_credentials(ClickHouseCredentials::new(CH_WRITER_USER, CH_WRITER_PASS))
                 .with_commit_credentials(ClickHouseCredentials::new(CH_ADMIN_USER, CH_ADMIN_PASS)),
         )
@@ -1717,17 +1730,22 @@ async fn smoke_p1_e2e_bak_deid_clickhouse_docker() {
         .expect("ch prepare");
     let stage_name = stage.stage_id.clone();
 
-    let (commit, _reports) = WorkerRunner::run_coordinated_pool(
-        &ctx,
-        4,
-        16 * 1024 * 1024,
-        source,
-        transforms,
-        ch_sink,
-        stage,
-        read_plan.partitions,
+    // Fail fast (instead of hanging the integration-smoke job) if the pool ever stalls again.
+    let (commit, _reports) = tokio::time::timeout(
+        SMOKE_POOL_TIMEOUT,
+        WorkerRunner::run_coordinated_pool(
+            &ctx,
+            4,
+            SMOKE_WORKER_BUDGET_BYTES,
+            source,
+            transforms,
+            ch_sink,
+            stage,
+            read_plan.partitions,
+        ),
     )
     .await
+    .expect("live ClickHouse E2E pool stalled; check the sink/worker ByteBudget sizing")
     .expect("run live ClickHouse E2E pool");
 
     assert_eq!(commit.total_rows, 50);
