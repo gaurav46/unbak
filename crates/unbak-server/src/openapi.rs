@@ -501,9 +501,15 @@ fn build_paths() -> Value {
         "/api/sinks/{id}/test",
         json!({
             "post": with_429_response(
-                op("testSink", "sinks", "Run a bounded synchronous test probe for a registered target sink (connections:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("ConnectionTestResponse")),
-                "Synchronous test probe concurrency limit reached; retry shortly"
+                op("testSink", "sinks", "Run a worker-dispatched test probe for a registered target sink (connections:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("ConnectionTestResponse")),
+                "Test probe concurrency limit reached; retry shortly"
             )
+        }),
+    );
+    add(
+        "/api/probe-jobs/{job_id}",
+        json!({
+            "get": op("getProbeJob", "connections", "Fetch the current state of a worker-dispatched connection or sink probe job (connections:manage)", true, json!([job_id_param.clone()]), None, "200", ref_schema("ProbeJob"))
         }),
     );
     add(
@@ -995,7 +1001,23 @@ fn build_paths() -> Value {
     );
     add(
         "/api/worker/discovery/{job_id}/fail",
-        json!({ "post": op("failDiscoveryJob", "worker", "Mark a leased discovery job failed with a sanitized error diagnostic (runs:execute)", true, json!([job_id_param]), Some(req_body("FailDiscoveryJobRequest")), "200", ref_schema("DiscoveryJob")) }),
+        json!({ "post": op("failDiscoveryJob", "worker", "Mark a leased discovery job failed with a sanitized error diagnostic (runs:execute)", true, json!([job_id_param.clone()]), Some(req_body("FailDiscoveryJobRequest")), "200", ref_schema("DiscoveryJob")) }),
+    );
+    add(
+        "/api/worker/probes/lease",
+        json!({ "post": op("leaseProbeJob", "worker", "Lease the next pending or expired connection/sink probe job for a worker with only the KEK-wrapped secret payload (runs:execute)", true, json!([]), Some(req_body("LeaseProbeJobRequest")), "200", ref_schema("LeaseProbeJobResponse")) }),
+    );
+    add(
+        "/api/worker/probes/{job_id}/progress",
+        json!({ "post": op("reportProbeProgress", "worker", "Report intermediate stage progress for a leased probe job (runs:execute)", true, json!([job_id_param.clone()]), Some(req_body("ReportProbeProgressRequest")), "200", ref_schema("ProbeJob")) }),
+    );
+    add(
+        "/api/worker/probes/{job_id}/complete",
+        json!({ "post": op("completeProbeJob", "worker", "Complete a leased probe job with per-stage verification results (runs:execute)", true, json!([job_id_param.clone()]), Some(req_body("CompleteProbeJobRequest")), "200", ref_schema("ProbeJob")) }),
+    );
+    add(
+        "/api/worker/probes/{job_id}/fail",
+        json!({ "post": op("failProbeJob", "worker", "Mark a leased probe job failed with a sanitized error diagnostic (runs:execute)", true, json!([job_id_param]), Some(req_body("FailProbeJobRequest")), "200", ref_schema("ProbeJob")) }),
     );
     add(
         "/api/keys",
@@ -1926,7 +1948,7 @@ fn build_schemas() -> Value {
         "ProbeStepStatus",
         json!({
             "type": "string",
-            "enum": ["pass", "warning", "fatal"]
+            "enum": ["pass", "warning", "skipped", "fatal"]
         }),
     );
     add(
@@ -1952,7 +1974,129 @@ fn build_schemas() -> Value {
                 "ok": { "type": "boolean" },
                 "status": ref_schema("ProbeStepStatus"),
                 "total_latency_ms": { "type": "integer", "minimum": 0 },
+                "steps": { "type": "array", "items": ref_schema("ProbeStepResult") },
+                "job_id": { "type": ["string", "null"], "format": "uuid" },
+                "worker_id": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "ProbeJobTargetKind",
+        json!({
+            "type": "string",
+            "enum": ["connection", "sink"]
+        }),
+    );
+    add(
+        "ProbeJobStatus",
+        json!({
+            "type": "string",
+            "enum": ["pending", "leased", "completed", "failed"]
+        }),
+    );
+    add(
+        "ProbeJobTargetSpec",
+        json!({
+            "type": "object",
+            "required": ["target_kind", "connector_kind", "config"],
+            "properties": {
+                "target_kind": ref_schema("ProbeJobTargetKind"),
+                "target_id": { "type": ["string", "null"], "format": "uuid" },
+                "connector_kind": { "type": "string" },
+                "config": { "type": "object", "additionalProperties": true },
+                "object_store_url": { "type": ["string", "null"] },
+                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "ProbeJob",
+        json!({
+            "type": "object",
+            "required": ["id", "target_kind", "connector_kind", "status", "steps", "created_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "target_kind": ref_schema("ProbeJobTargetKind"),
+                "target_id": { "type": ["string", "null"], "format": "uuid" },
+                "connector_kind": { "type": "string" },
+                "status": ref_schema("ProbeJobStatus"),
+                "requested_by": { "type": ["string", "null"], "format": "uuid" },
+                "lease_owner": { "type": ["string", "null"] },
+                "lease_expires_at": { "type": ["string", "null"], "format": "date-time" },
+                "steps": { "type": "array", "items": ref_schema("ProbeStepResult") },
+                "result": { "oneOf": [ref_schema("ConnectionTestResponse"), { "type": "null" }] },
+                "error_detail": { "type": ["string", "null"] },
+                "created_at": { "type": "string", "format": "date-time" },
+                "started_at": { "type": ["string", "null"], "format": "date-time" },
+                "finished_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "LeaseProbeJobRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 120 }
+            }
+        }),
+    );
+    add(
+        "LeasedProbeJob",
+        json!({
+            "type": "object",
+            "required": ["job", "target"],
+            "properties": {
+                "job": ref_schema("ProbeJob"),
+                "target": ref_schema("ProbeJobTargetSpec"),
+                "wrapped_secret": { "type": ["object", "null"], "additionalProperties": true }
+            }
+        }),
+    );
+    add(
+        "LeaseProbeJobResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "lease": { "oneOf": [ref_schema("LeasedProbeJob"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "ReportProbeProgressRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id", "steps"],
+            "properties": {
+                "worker_id": { "type": "string" },
                 "steps": { "type": "array", "items": ref_schema("ProbeStepResult") }
+            }
+        }),
+    );
+    add(
+        "CompleteProbeJobRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id", "steps", "total_latency_ms"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "steps": { "type": "array", "items": ref_schema("ProbeStepResult") },
+                "total_latency_ms": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "FailProbeJobRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id", "error_detail"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "error_detail": { "type": "string" },
+                "steps": { "type": "array", "items": ref_schema("ProbeStepResult") },
+                "total_latency_ms": { "type": "integer", "minimum": 0 }
             }
         }),
     );
@@ -3059,6 +3203,7 @@ fn build_schemas() -> Value {
                 "sink_deleted",
                 "snapshot_discovered",
                 "discovery_job_updated",
+                "probe_job_updated",
                 "schema_drift_detected",
                 "catalog_doc_updated",
                 "classification_reviewed",

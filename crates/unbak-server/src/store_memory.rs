@@ -47,22 +47,22 @@ use crate::models::{
     CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
     ClassificationRulePackRecord, ClassificationSuggestion, ClonePolicyRequest, ColumnAction,
     CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
-    CompletePartitionRequest, ComplianceColumnSummary, ComplianceReport, Connection,
-    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
-    CreateClassificationRulePackRequest, CreateConnectionRequest,
-    CreateNotificationChannelRequest, CreatePipelineRequest, CreatePolicyRequest,
-    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    DeleteClassificationRulePackResponse, DeleteConnectionResponse,
-    DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
-    DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry,
-    DocObjectKind, DriftPolicy, DryRunResponse, EntityType, FailDiscoveryJobRequest,
-    FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge,
-    LogoutResponse, NotificationChannel, NotificationDelivery, PartitionStatus, Permission,
-    PermissionEffect, PermissionOverride,
-    Pipeline, PlannedReadMode, Policy, PolicyDecisionResponse, PolicyEnvironment, PolicyExport,
-    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose,
-    PqcKeySummary, PqcPublicKeysResponse, ReportedLineageEdge, ResolveSchemaChangeRequest,
+    CompletePartitionRequest, CompleteProbeJobRequest, ComplianceColumnSummary, ComplianceReport,
+    Connection, ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
+    CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
+    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
+    CreateSecretRequest, CreateSinkRequest, DeleteClassificationRulePackResponse,
+    DeleteConnectionResponse, DeleteNotificationChannelResponse, DeletePipelineResponse,
+    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
+    DocEntry, DocObjectKind, DriftPolicy, DryRunResponse, EntityType, FailDiscoveryJobRequest,
+    FailPartitionRequest, FailProbeJobRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob,
+    LeasedProbeJob, LineageEdge, LogoutResponse, NotificationChannel, NotificationDelivery,
+    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode,
+    Policy, PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion,
+    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetSpec, ProbeStepResult,
+    ProbeStepStatus, ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
     RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
     RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
     RotateSecretRequest, RulePack, Run, RunPartition, RunStatus, ScheduledTickOutcome,
@@ -70,8 +70,8 @@ use crate::models::{
     SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
     UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
     UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest,
+    UserProfile,
 };
 use crate::store::{
     ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
@@ -142,6 +142,94 @@ pub const MAX_ACTIVE_DISCOVERY_JOBS: usize = 256;
 /// Documented cap on total snapshot discovery jobs retained in memory (oldest terminal jobs are
 /// evicted once reached).
 pub const MAX_DISCOVERY_JOBS: usize = 1_024;
+
+/// Documented cap on concurrently active (`pending` or `leased`) worker probe jobs.
+pub const MAX_ACTIVE_PROBE_JOBS: usize = 256;
+
+/// Documented cap on total worker probe jobs retained in memory (oldest terminal jobs are evicted).
+pub const MAX_PROBE_JOBS: usize = 1_024;
+
+/// Maximum number of step entries accepted from a worker probe report.
+pub const MAX_PROBE_JOB_STEPS: usize = 16;
+
+/// Maximum character length of a worker-reported probe step name.
+const MAX_PROBE_STEP_NAME_CHARS: usize = 80;
+
+/// Maximum character length of a worker-reported probe step message or hint.
+const MAX_PROBE_STEP_TEXT_CHARS: usize = 512;
+
+/// Expiration window (in seconds) after which an unleased `Pending` probe job is reaped so the
+/// queue cannot wedge when no worker is connected.
+const PROBE_JOB_PENDING_TTL_SECS: i64 = 300;
+
+/// Default lease TTL (in seconds) for worker probe jobs.
+const DEFAULT_PROBE_LEASE_TTL_SECS: i64 = 30;
+
+fn clamp_probe_lease_ttl(requested: Option<i64>) -> i64 {
+    requested
+        .unwrap_or(DEFAULT_PROBE_LEASE_TTL_SECS)
+        .clamp(5, 120)
+}
+
+fn sanitize_probe_error_detail(raw: &str) -> String {
+    let sanitized = sanitize_error_detail(raw);
+    if sanitized.is_empty() {
+        "worker probe failed".to_owned()
+    } else {
+        sanitized
+    }
+}
+
+fn sanitize_probe_text(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars));
+    let mut chars = 0usize;
+    for ch in raw.chars() {
+        if chars >= max_chars {
+            break;
+        }
+        if ch.is_control() {
+            if !cleaned.ends_with(' ') {
+                cleaned.push(' ');
+                chars += 1;
+            }
+        } else {
+            cleaned.push(ch);
+            chars += 1;
+        }
+    }
+    cleaned.trim().to_owned()
+}
+
+fn sanitize_probe_steps(steps: Vec<ProbeStepResult>) -> Vec<ProbeStepResult> {
+    steps
+        .into_iter()
+        .take(MAX_PROBE_JOB_STEPS)
+        .map(|step| {
+            let name = sanitize_probe_text(&step.name, MAX_PROBE_STEP_NAME_CHARS);
+            let message = sanitize_probe_text(&step.message, MAX_PROBE_STEP_TEXT_CHARS);
+            let hint = step
+                .hint
+                .map(|h| sanitize_probe_text(&h, MAX_PROBE_STEP_TEXT_CHARS))
+                .filter(|h| !h.is_empty());
+            ProbeStepResult {
+                name: if name.is_empty() {
+                    "Worker check".to_owned()
+                } else {
+                    name
+                },
+                status: step.status,
+                message,
+                hint,
+                latency_ms: step.latency_ms,
+            }
+        })
+        .collect()
+}
+
+struct StoredProbeJob {
+    job: ProbeJob,
+    target: ProbeJobTargetSpec,
+}
 
 const DEFAULT_PQC_CHALLENGE_TTL_SECS: i64 = 60;
 const PQC_REPLAY_CACHE_TTL_SECS: i64 = 600;
@@ -947,6 +1035,10 @@ struct StoreInner {
     active_discovery_by_connection: HashMap<Uuid, Uuid>,
     terminal_discovery_jobs: BTreeSet<(Timestamp, Uuid)>,
     discovery_jobs_by_connection: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
+    probe_jobs: BTreeMap<Uuid, StoredProbeJob>,
+    pending_probe_jobs: BTreeSet<(Timestamp, Uuid)>,
+    probe_lease_expiries: BTreeSet<(Timestamp, Uuid)>,
+    terminal_probe_jobs: BTreeSet<(Timestamp, Uuid)>,
     catalog_tables: BTreeMap<Uuid, Arc<Vec<CatalogTableDto>>>,
     schema_changes: BTreeMap<Uuid, SchemaChange>,
     unresolved_schema_changes_by_connection: BTreeMap<Uuid, BTreeSet<Uuid>>,
@@ -1059,6 +1151,10 @@ impl StoreInner {
             active_discovery_by_connection: HashMap::new(),
             terminal_discovery_jobs: BTreeSet::new(),
             discovery_jobs_by_connection: BTreeMap::new(),
+            probe_jobs: BTreeMap::new(),
+            pending_probe_jobs: BTreeSet::new(),
+            probe_lease_expiries: BTreeSet::new(),
+            terminal_probe_jobs: BTreeSet::new(),
             catalog_tables: BTreeMap::new(),
             schema_changes: BTreeMap::new(),
             unresolved_schema_changes_by_connection: BTreeMap::new(),
@@ -1606,6 +1702,33 @@ impl StoreInner {
                     .map(|(_, pv)| (p.id, pv.version, p.name.clone()))
             })
             .collect()
+    }
+
+    fn reap_expired_pending_probe_jobs(&mut self, now: Timestamp) {
+        let cutoff = now - SignedDuration::from_secs(PROBE_JOB_PENDING_TTL_SECS);
+        let expired: Vec<(Timestamp, Uuid)> = self
+            .pending_probe_jobs
+            .range(..=(cutoff, Uuid::max()))
+            .copied()
+            .collect();
+        for (created_at, job_id) in expired {
+            self.pending_probe_jobs.remove(&(created_at, job_id));
+            if let Some(entry) = self.probe_jobs.get_mut(&job_id)
+                && entry.job.status == ProbeJobStatus::Pending
+            {
+                entry.job.status = ProbeJobStatus::Failed;
+                entry.job.error_detail =
+                    Some("probe job expired waiting for an active worker".to_owned());
+                entry.job.finished_at = Some(now);
+                self.terminal_probe_jobs.insert((created_at, job_id));
+            }
+        }
+        while self.probe_jobs.len() > MAX_PROBE_JOBS {
+            let Some((_, evict_id)) = self.terminal_probe_jobs.pop_first() else {
+                break;
+            };
+            self.probe_jobs.remove(&evict_id);
+        }
     }
 
     fn count_snapshot_schema_changes(&self, snapshot_id: Uuid) -> (u32, u32) {
@@ -4289,6 +4412,403 @@ impl MetadataStore for InMemoryStore {
                 metadata: json!({
                     "connection_id": connection_id,
                     "worker_id": req.worker_id,
+                    "error_detail": sanitized,
+                }),
+            });
+            (job, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(job)
+    }
+
+    async fn enqueue_probe_job(
+        &self,
+        actor: &AuthUser,
+        target: ProbeJobTargetSpec,
+        initial_steps: Vec<ProbeStepResult>,
+    ) -> Result<ProbeJob> {
+        let mut guard = self.write()?;
+        let now = Timestamp::now();
+        guard.reap_expired_pending_probe_jobs(now);
+        let active_count = guard
+            .probe_jobs
+            .values()
+            .filter(|entry| {
+                matches!(
+                    entry.job.status,
+                    ProbeJobStatus::Pending | ProbeJobStatus::Leased
+                )
+            })
+            .count();
+        if active_count >= MAX_ACTIVE_PROBE_JOBS {
+            return Err(ServerError::TooManyRequests(
+                "probe job queue is full; retry shortly".to_owned(),
+            ));
+        }
+
+        let job_id = Uuid::new_v4();
+        let job = ProbeJob {
+            id: job_id,
+            target_kind: target.target_kind,
+            target_id: target.target_id,
+            connector_kind: target.connector_kind.clone(),
+            status: ProbeJobStatus::Pending,
+            requested_by: Some(actor.id()),
+            lease_owner: None,
+            lease_expires_at: None,
+            steps: sanitize_probe_steps(initial_steps),
+            result: None,
+            error_detail: None,
+            created_at: now,
+            started_at: None,
+            finished_at: None,
+        };
+        guard.probe_jobs.insert(
+            job_id,
+            StoredProbeJob {
+                job: job.clone(),
+                target,
+            },
+        );
+        guard.pending_probe_jobs.insert((now, job_id));
+        Ok(job)
+    }
+
+    async fn get_probe_job(&self, job_id: Uuid) -> Result<ProbeJob> {
+        let guard = self.read()?;
+        guard
+            .probe_jobs
+            .get(&job_id)
+            .map(|entry| entry.job.clone())
+            .ok_or(ServerError::NotFound {
+                resource: "probe_job",
+                id: job_id.to_string(),
+            })
+    }
+
+    async fn lease_next_probe_job(
+        &self,
+        req: LeaseProbeJobRequest,
+        now: Timestamp,
+    ) -> Result<Option<LeasedProbeJob>> {
+        let worker_id = req.worker_id.trim();
+        if worker_id.is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must be non-empty".to_owned(),
+            ));
+        }
+        let ttl_secs = clamp_probe_lease_ttl(req.lease_ttl_secs);
+
+        {
+            let guard = self.read()?;
+            let has_pending = !guard.pending_probe_jobs.is_empty();
+            let has_expired = guard
+                .probe_lease_expiries
+                .first()
+                .is_some_and(|(exp, _)| *exp <= now);
+            if !has_pending && !has_expired {
+                return Ok(None);
+            }
+        }
+
+        let mut guard = self.write()?;
+        guard.reap_expired_pending_probe_jobs(now);
+        let mut best: Option<(Timestamp, Uuid)> = guard.pending_probe_jobs.first().copied();
+        for &(_, candidate_id) in guard.probe_lease_expiries.range(..=(now, Uuid::max())) {
+            let Some(entry) = guard.probe_jobs.get(&candidate_id) else {
+                continue;
+            };
+            if entry.job.status != ProbeJobStatus::Leased
+                || !entry.job.lease_expires_at.is_some_and(|exp| exp <= now)
+            {
+                continue;
+            }
+            let candidate_key = (entry.job.created_at, entry.job.id);
+            if best.is_none_or(|best_key| candidate_key < best_key) {
+                best = Some(candidate_key);
+            }
+        }
+
+        let Some((_, job_id)) = best else {
+            return Ok(None);
+        };
+
+        let new_exp = now + SignedDuration::from_secs(ttl_secs);
+        let (old_status, old_exp, created_at, job, target) = {
+            let entry = guard
+                .probe_jobs
+                .get_mut(&job_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "probe_job",
+                    id: job_id.to_string(),
+                })?;
+            let old_status = entry.job.status;
+            let old_exp = entry.job.lease_expires_at;
+            let created_at = entry.job.created_at;
+            entry.job.status = ProbeJobStatus::Leased;
+            entry.job.lease_owner = Some(worker_id.to_owned());
+            entry.job.lease_expires_at = Some(new_exp);
+            if entry.job.started_at.is_none() {
+                entry.job.started_at = Some(now);
+            }
+            (
+                old_status,
+                old_exp,
+                created_at,
+                entry.job.clone(),
+                entry.target.clone(),
+            )
+        };
+
+        if old_status == ProbeJobStatus::Pending {
+            guard.pending_probe_jobs.remove(&(created_at, job_id));
+        }
+        if let Some(prev_exp) = old_exp {
+            guard.probe_lease_expiries.remove(&(prev_exp, job_id));
+        }
+        guard.probe_lease_expiries.insert((new_exp, job_id));
+
+        // Deliver ONLY the KEK-wrapped envelope payload required for this probe job (never plaintext).
+        let wrapped_secret = target.secret_id.and_then(|sid| {
+            guard
+                .secrets
+                .get(&sid)
+                .and_then(|stored| match &stored.material {
+                    StoredSecretMaterial::Envelope(wrapped) => {
+                        Some(wrapped.expose_secret().clone())
+                    }
+                    StoredSecretMaterial::PreWrapped { .. } => None,
+                })
+        });
+
+        Ok(Some(LeasedProbeJob {
+            job,
+            target,
+            wrapped_secret,
+        }))
+    }
+
+    async fn report_probe_progress(
+        &self,
+        job_id: Uuid,
+        req: ReportProbeProgressRequest,
+        now: Timestamp,
+    ) -> Result<ProbeJob> {
+        let worker_id = req.worker_id.trim();
+        if worker_id.is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must be non-empty".to_owned(),
+            ));
+        }
+        let sanitized_steps = sanitize_probe_steps(req.steps);
+        let mut guard = self.write()?;
+        let entry = guard
+            .probe_jobs
+            .get_mut(&job_id)
+            .ok_or(ServerError::NotFound {
+                resource: "probe_job",
+                id: job_id.to_string(),
+            })?;
+        if entry.job.status != ProbeJobStatus::Leased
+            || entry.job.lease_owner.as_deref() != Some(worker_id)
+        {
+            return Err(ServerError::Conflict(
+                "probe job lease is not owned by this worker".to_owned(),
+            ));
+        }
+        let old_exp = entry.job.lease_expires_at;
+        let new_exp = now + SignedDuration::from_secs(DEFAULT_PROBE_LEASE_TTL_SECS);
+        entry.job.steps = sanitized_steps;
+        entry.job.lease_expires_at = Some(new_exp);
+        let updated = entry.job.clone();
+        if let Some(prev_exp) = old_exp {
+            guard.probe_lease_expiries.remove(&(prev_exp, job_id));
+        }
+        guard.probe_lease_expiries.insert((new_exp, job_id));
+        Ok(updated)
+    }
+
+    async fn complete_probe_job(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: CompleteProbeJobRequest,
+    ) -> Result<ProbeJob> {
+        let worker_id = req.worker_id.trim().to_owned();
+        if worker_id.is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must be non-empty".to_owned(),
+            ));
+        }
+        let sanitized_steps = sanitize_probe_steps(req.steps);
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (job, audit_rx) = {
+            let mut guard = self.write()?;
+            let (old_exp, created_at, job) = {
+                let entry = guard
+                    .probe_jobs
+                    .get_mut(&job_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "probe_job",
+                        id: job_id.to_string(),
+                    })?;
+                if entry.job.status == ProbeJobStatus::Completed
+                    && entry.job.lease_owner.as_deref() == Some(worker_id.as_str())
+                {
+                    return Ok(entry.job.clone());
+                }
+                if entry.job.status != ProbeJobStatus::Leased
+                    || entry.job.lease_owner.as_deref() != Some(worker_id.as_str())
+                {
+                    return Err(ServerError::Conflict(
+                        "probe job lease is not owned by this worker".to_owned(),
+                    ));
+                }
+                let old_exp = entry.job.lease_expires_at;
+                let created_at = entry.job.created_at;
+                let response = crate::probes::finalize_response_with_meta(
+                    sanitized_steps.clone(),
+                    req.total_latency_ms,
+                    Some(job_id),
+                    Some(worker_id.clone()),
+                );
+                entry.job.status = ProbeJobStatus::Completed;
+                entry.job.lease_expires_at = None;
+                entry.job.steps = sanitized_steps;
+                entry.job.result = Some(response);
+                entry.job.finished_at = Some(Timestamp::now());
+                (old_exp, created_at, entry.job.clone())
+            };
+            guard.pending_probe_jobs.remove(&(created_at, job_id));
+            if let Some(exp) = old_exp {
+                guard.probe_lease_expiries.remove(&(exp, job_id));
+            }
+            guard.terminal_probe_jobs.insert((created_at, job_id));
+            while guard.probe_jobs.len() > MAX_PROBE_JOBS {
+                let Some((_, evict_id)) = guard.terminal_probe_jobs.pop_first() else {
+                    break;
+                };
+                guard.probe_jobs.remove(&evict_id);
+            }
+
+            let status_label = job
+                .result
+                .as_ref()
+                .map(|r| match r.status {
+                    ProbeStepStatus::Pass => "pass",
+                    ProbeStepStatus::Warning | ProbeStepStatus::Skipped => "warning",
+                    ProbeStepStatus::Fatal => "fatal",
+                })
+                .unwrap_or("unknown");
+            let audit_rx = audit_permit.enqueue(AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "probe.complete".to_owned(),
+                resource_kind: "probe_job".to_owned(),
+                resource_id: job.id.to_string(),
+                metadata: json!({
+                    "connector_kind": job.connector_kind,
+                    "target_id": job.target_id,
+                    "worker_id": worker_id,
+                    "status": status_label,
+                }),
+            });
+            (job, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(job)
+    }
+
+    async fn fail_probe_job(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: FailProbeJobRequest,
+    ) -> Result<ProbeJob> {
+        let worker_id = req.worker_id.trim().to_owned();
+        if worker_id.is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must be non-empty".to_owned(),
+            ));
+        }
+        let sanitized = sanitize_probe_error_detail(&req.error_detail);
+        let mut sanitized_steps = sanitize_probe_steps(req.steps);
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (job, audit_rx) = {
+            let mut guard = self.write()?;
+            let (old_exp, created_at, job) = {
+                let entry = guard
+                    .probe_jobs
+                    .get_mut(&job_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "probe_job",
+                        id: job_id.to_string(),
+                    })?;
+                if entry.job.status == ProbeJobStatus::Failed
+                    && entry.job.lease_owner.as_deref() == Some(worker_id.as_str())
+                {
+                    return Ok(entry.job.clone());
+                }
+                if entry.job.status != ProbeJobStatus::Leased
+                    || entry.job.lease_owner.as_deref() != Some(worker_id.as_str())
+                {
+                    return Err(ServerError::Conflict(
+                        "probe job lease is not owned by this worker".to_owned(),
+                    ));
+                }
+                let old_exp = entry.job.lease_expires_at;
+                let created_at = entry.job.created_at;
+                if !sanitized_steps
+                    .iter()
+                    .any(|s| s.status == ProbeStepStatus::Fatal)
+                {
+                    sanitized_steps.push(ProbeStepResult {
+                        name: "Worker verification".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: sanitized.clone(),
+                        hint: Some(
+                            "Inspect worker connectivity, TLS certificates, and Secret Key configuration, then retry on worker."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(req.total_latency_ms),
+                    });
+                }
+                let response = crate::probes::finalize_response_with_meta(
+                    sanitized_steps.clone(),
+                    req.total_latency_ms,
+                    Some(job_id),
+                    Some(worker_id.clone()),
+                );
+                entry.job.status = ProbeJobStatus::Failed;
+                entry.job.lease_expires_at = None;
+                entry.job.steps = sanitized_steps;
+                entry.job.result = Some(response);
+                entry.job.error_detail = Some(sanitized.clone());
+                entry.job.finished_at = Some(Timestamp::now());
+                (old_exp, created_at, entry.job.clone())
+            };
+            guard.pending_probe_jobs.remove(&(created_at, job_id));
+            if let Some(exp) = old_exp {
+                guard.probe_lease_expiries.remove(&(exp, job_id));
+            }
+            guard.terminal_probe_jobs.insert((created_at, job_id));
+            while guard.probe_jobs.len() > MAX_PROBE_JOBS {
+                let Some((_, evict_id)) = guard.terminal_probe_jobs.pop_first() else {
+                    break;
+                };
+                guard.probe_jobs.remove(&evict_id);
+            }
+
+            let audit_rx = audit_permit.enqueue(AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "probe.fail".to_owned(),
+                resource_kind: "probe_job".to_owned(),
+                resource_id: job.id.to_string(),
+                metadata: json!({
+                    "connector_kind": job.connector_kind,
+                    "target_id": job.target_id,
+                    "worker_id": worker_id,
                     "error_detail": sanitized,
                 }),
             });
@@ -15692,11 +16212,15 @@ mod tests {
             // Insert high_snap first to prove index ordering is by (discovered_at, id), not insertion order.
             guard.insert_snapshot(high_snap.clone());
             guard.index_snapshot_catalog(&high_snap, &high_tables);
-            guard.catalog_tables.insert(high_snap.id, Arc::new(high_tables));
+            guard
+                .catalog_tables
+                .insert(high_snap.id, Arc::new(high_tables));
 
             guard.insert_snapshot(low_snap.clone());
             guard.index_snapshot_catalog(&low_snap, &low_tables);
-            guard.catalog_tables.insert(low_snap.id, Arc::new(low_tables));
+            guard
+                .catalog_tables
+                .insert(low_snap.id, Arc::new(low_tables));
         }
         assert_snapshot_and_suggestion_indexes_consistent(&store);
 
@@ -16891,7 +17415,10 @@ mod tests {
             .submit_policy_version(&author, policy.id, v1.version)
             .await
             .expect("submit v1");
-        let listed = store.list_policies(false).await.expect("list after v1 submit");
+        let listed = store
+            .list_policies(false)
+            .await
+            .expect("list after v1 submit");
         let listed_policy = listed.iter().find(|p| p.id == policy.id).expect("policy");
         assert_eq!(listed_policy.latest_approved_version, None);
 
@@ -16907,7 +17434,10 @@ mod tests {
             )
             .await
             .expect("approve v1");
-        let listed = store.list_policies(false).await.expect("list after v1 approve");
+        let listed = store
+            .list_policies(false)
+            .await
+            .expect("list after v1 approve");
         let listed_policy = listed.iter().find(|p| p.id == policy.id).expect("policy");
         assert_eq!(listed_policy.latest_approved_version, Some(1));
 
@@ -16951,7 +17481,10 @@ mod tests {
             .submit_policy_version(&author, policy.id, v3.version)
             .await
             .expect("submit v3");
-        let listed = store.list_policies(false).await.expect("list after v3 submit");
+        let listed = store
+            .list_policies(false)
+            .await
+            .expect("list after v3 submit");
         let listed_policy = listed.iter().find(|p| p.id == policy.id).expect("policy");
         assert_eq!(listed_policy.latest_version, 3);
         assert_eq!(
@@ -16972,7 +17505,10 @@ mod tests {
             )
             .await
             .expect("approve v3");
-        let listed = store.list_policies(false).await.expect("list after v3 approve");
+        let listed = store
+            .list_policies(false)
+            .await
+            .expect("list after v3 approve");
         let listed_policy = listed.iter().find(|p| p.id == policy.id).expect("policy");
         assert_eq!(listed_policy.latest_approved_version, Some(3));
     }

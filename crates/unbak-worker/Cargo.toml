@@ -14,23 +14,34 @@ workspace = true
 anyhow.workspace = true
 arrow-array.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 clap.workspace = true
 futures.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+hmac.workspace = true
 jiff.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 source-mssql-bak.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "signal", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "rt-multi-thread", "signal", "time"] }
+tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 unbak-classify.workspace = true
 unbak-core.workspace = true
+unbak-keys.workspace = true
 unbak-server.workspace = true
 unbak-types.workspace = true
 uuid.workspace = true
+webpki-root-certs.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 arrow-ipc.workspace = true
@@ -39,9 +50,7 @@ arrow-select.workspace = true
 axum.workspace = true
 sink-clickhouse.workspace = true
 source-postgres.workspace = true
-tokio = { workspace = true, features = ["io-util", "net"] }
 unbak-deid.workspace = true
-unbak-keys.workspace = true
 unbak-policy.workspace = true
 unbak-testkit.workspace = true
 
