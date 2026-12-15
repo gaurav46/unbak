@@ -19,12 +19,28 @@ CHART_DIR = REPO_ROOT / "deploy" / "helm" / "unbak"
 SERVER_MAIN_RS = REPO_ROOT / "crates" / "unbak-server" / "src" / "main.rs"
 WORKER_MAIN_RS = REPO_ROOT / "crates" / "unbak-worker" / "src" / "main.rs"
 
-BASE_VALID_SETS = [
+BASE_SECRET_SETS = [
     "kek.existingSecretName=unbak-kek",
     "postgres.existingSecretName=unbak-postgres",
     "server.bootstrap.admin.existingSecretName=unbak-bootstrap-admin",
     "worker.auth.existingSecretName=unbak-worker-auth",
+]
+BASE_VALID_SETS = [
+    *BASE_SECRET_SETS,
     "networkPolicy.enabled=false",
+]
+DEFAULT_NETWORK_POLICY_PEER_SETS = [
+    "networkPolicy.postgres.cidrs[0].cidr=198.51.100.0/24",
+    "networkPolicy.postgres.cidrs[0].except[0]=198.51.100.128/25",
+    "networkPolicy.worker.clickhouse.namespaceSelector.matchLabels.tier=analytics",
+    "networkPolicy.worker.clickhouse.podSelector.matchLabels.app=clickhouse",
+]
+OIDC_VALID_SETS = [
+    "oidc.enabled=true",
+    "oidc.issuerUrl=https://idp.example.com",
+    "oidc.clientId=unbak-client",
+    "oidc.existingSecretName=unbak-oidc-client",
+    "oidc.redirectUrl=https://unbak.example.com/api/auth/oidc/callback",
 ]
 MAX_BUDGET_CAPACITY = (1 << 32) - 1  # unbak_core::MAX_BUDGET_CAPACITY (u32::MAX)
 
@@ -49,9 +65,14 @@ def run_helm(args: list[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
-def render_chart(extra_sets: list[str] | None = None) -> list[dict[str, Any]]:
+def render_chart(
+    extra_sets: list[str] | None = None,
+    *,
+    base_sets: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    effective_base = BASE_VALID_SETS if base_sets is None else base_sets
     cmd = ["template", "unbak", str(CHART_DIR)]
-    for item in BASE_VALID_SETS + (extra_sets or []):
+    for item in effective_base + (extra_sets or []):
         cmd.extend(["--set", item])
     proc = run_helm(cmd)
     if proc.returncode != 0:
@@ -61,9 +82,15 @@ def render_chart(extra_sets: list[str] | None = None) -> list[dict[str, Any]]:
     return [doc for doc in yaml.safe_load_all(proc.stdout) if isinstance(doc, dict)]
 
 
-def render_chart_expect_failure(extra_sets: list[str], expected_substring: str) -> None:
+def render_chart_expect_failure(
+    extra_sets: list[str],
+    expected_substring: str,
+    *,
+    base_sets: list[str] | None = None,
+) -> None:
+    effective_base = BASE_VALID_SETS if base_sets is None else base_sets
     cmd = ["template", "unbak", str(CHART_DIR)]
-    for item in BASE_VALID_SETS + extra_sets:
+    for item in effective_base + extra_sets:
         cmd.extend(["--set", item])
     proc = run_helm(cmd)
     if proc.returncode == 0:
@@ -74,6 +101,33 @@ def render_chart_expect_failure(extra_sets: list[str], expected_substring: str) 
     if expected_substring not in combined:
         raise AssertionError(
             f"expected error containing {expected_substring!r}, got:\n{combined}"
+        )
+
+
+def render_chart_with_default_network_policy(
+    extra_sets: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Render the chart without overriding networkPolicy.enabled (relying on values.yaml default)."""
+    return render_chart(extra_sets, base_sets=BASE_SECRET_SETS)
+
+
+def render_chart_with_default_network_policy_expect_failure(
+    extra_sets: list[str],
+    expected_substring: str,
+) -> None:
+    """Expect helm template to fail with values.yaml default networkPolicy.enabled."""
+    render_chart_expect_failure(extra_sets, expected_substring, base_sets=BASE_SECRET_SETS)
+
+
+def run_helm_lint(sets: list[str]) -> None:
+    cmd = ["lint", str(CHART_DIR)]
+    for item in sets:
+        cmd.extend(["--set", item])
+    proc = run_helm(cmd)
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"helm lint failed for overrides {sets} (exit {proc.returncode}):\n"
+            f"{proc.stdout}\n{proc.stderr}"
         )
 
 
@@ -164,6 +218,15 @@ def find_deployment(docs: list[dict[str, Any]], name_suffix: str) -> dict[str, A
     raise AssertionError(f"Deployment ending with {name_suffix!r} not found")
 
 
+def find_network_policy(docs: list[dict[str, Any]], name_suffix: str) -> dict[str, Any]:
+    for doc in docs:
+        if doc.get("kind") == "NetworkPolicy" and doc.get("metadata", {}).get("name", "").endswith(
+            name_suffix
+        ):
+            return doc
+    raise AssertionError(f"NetworkPolicy ending with {name_suffix!r} not found")
+
+
 def paths_overlap(dir_a: str, dir_b: str) -> bool:
     a = posixpath.normpath(dir_a)
     b = posixpath.normpath(dir_b)
@@ -176,6 +239,12 @@ def paths_overlap(dir_a: str, dir_b: str) -> bool:
 
 def verify_default_render(server_flags: set[str], worker_flags: set[str]) -> None:
     docs = render_chart()
+
+    network_policies = [doc for doc in docs if doc.get("kind") == "NetworkPolicy"]
+    assert not network_policies, (
+        "expected zero NetworkPolicy documents when networkPolicy.enabled=false, "
+        f"got {[doc.get('metadata', {}).get('name') for doc in network_policies]}"
+    )
 
     server = find_deployment(docs, "-server")
     assert server["spec"]["replicas"] == 1, (
@@ -460,15 +529,276 @@ def verify_fail_closed_guards() -> None:
     )
 
 
+def verify_network_policy_render() -> None:
+    docs = render_chart_with_default_network_policy(DEFAULT_NETWORK_POLICY_PEER_SETS)
+    network_policies = [doc for doc in docs if doc.get("kind") == "NetworkPolicy"]
+    assert len(network_policies) == 2, (
+        "expected 2 NetworkPolicy documents with default networkPolicy.enabled=true, "
+        f"got {[doc.get('metadata', {}).get('name') for doc in network_policies]}"
+    )
+
+    expected_dns_rule = {
+        "to": [
+            {
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+            }
+        ],
+        "ports": [
+            {"protocol": "UDP", "port": 53},
+            {"protocol": "TCP", "port": 53},
+        ],
+    }
+    expected_pg_rule = {
+        "ports": [{"protocol": "TCP", "port": 5432}],
+        "to": [
+            {
+                "ipBlock": {
+                    "cidr": "198.51.100.0/24",
+                    "except": ["198.51.100.128/25"],
+                }
+            }
+        ],
+    }
+    expected_ch_rule = {
+        "ports": [
+            {"protocol": "TCP", "port": 8443},
+            {"protocol": "TCP", "port": 9440},
+        ],
+        "to": [
+            {
+                "namespaceSelector": {"matchLabels": {"tier": "analytics"}},
+                "podSelector": {"matchLabels": {"app": "clickhouse"}},
+            }
+        ],
+    }
+    expected_obj_rule = {
+        "ports": [{"protocol": "TCP", "port": 443}],
+        "to": [
+            {
+                "ipBlock": {
+                    "cidr": "0.0.0.0/0",
+                    "except": [
+                        "10.0.0.0/8",
+                        "172.16.0.0/12",
+                        "192.168.0.0/16",
+                        "169.254.0.0/16",
+                    ],
+                }
+            }
+        ],
+    }
+
+    worker_np = find_network_policy(docs, "-worker")
+    worker_spec = worker_np["spec"]
+    assert worker_spec["podSelector"]["matchLabels"]["app.kubernetes.io/component"] == "worker"
+    assert worker_spec["policyTypes"] == ["Ingress", "Egress"], (
+        f"unexpected worker NetworkPolicy policyTypes: {worker_spec['policyTypes']}"
+    )
+    assert worker_spec["ingress"] == [], (
+        f"worker NetworkPolicy must enforce default-deny ingress, got: {worker_spec['ingress']}"
+    )
+    expected_worker_server_rule = {
+        "to": [
+            {
+                "podSelector": {
+                    "matchLabels": {
+                        "app.kubernetes.io/name": "unbak",
+                        "app.kubernetes.io/instance": "unbak",
+                        "app.kubernetes.io/component": "server",
+                    }
+                }
+            }
+        ],
+        "ports": [{"protocol": "TCP", "port": 8080}],
+    }
+    expected_worker_egress = [
+        expected_dns_rule,
+        expected_worker_server_rule,
+        expected_pg_rule,
+        expected_ch_rule,
+        expected_obj_rule,
+    ]
+    assert worker_spec["egress"] == expected_worker_egress, (
+        f"unexpected worker NetworkPolicy egress:\n"
+        f"  got:      {worker_spec['egress']}\n"
+        f"  expected: {expected_worker_egress}"
+    )
+
+    server_np = find_network_policy(docs, "-server")
+    server_spec = server_np["spec"]
+    assert server_spec["podSelector"]["matchLabels"]["app.kubernetes.io/component"] == "server"
+    assert server_spec["policyTypes"] == ["Ingress", "Egress"], (
+        f"unexpected server NetworkPolicy policyTypes: {server_spec['policyTypes']}"
+    )
+    expected_server_ingress = [
+        {
+            "from": [
+                {
+                    "podSelector": {
+                        "matchLabels": {
+                            "app.kubernetes.io/name": "unbak",
+                            "app.kubernetes.io/instance": "unbak",
+                            "app.kubernetes.io/component": "worker",
+                        }
+                    }
+                }
+            ],
+            "ports": [{"protocol": "TCP", "port": 8080}],
+        }
+    ]
+    assert server_spec["ingress"] == expected_server_ingress, (
+        f"unexpected server NetworkPolicy ingress:\n"
+        f"  got:      {server_spec['ingress']}\n"
+        f"  expected: {expected_server_ingress}"
+    )
+    expected_server_egress = [expected_dns_rule, expected_pg_rule]
+    assert server_spec["egress"] == expected_server_egress, (
+        f"unexpected server NetworkPolicy egress:\n"
+        f"  got:      {server_spec['egress']}\n"
+        f"  expected: {expected_server_egress}"
+    )
+
+    # Optional NetworkPolicy branches: OIDC egress, disabled worker Postgres & ClickHouse,
+    # custom server listenPort, custom ingressFrom, and extraEgress on worker & server.
+    optional_docs = render_chart_with_default_network_policy(
+        [
+            "networkPolicy.postgres.cidrs[0].cidr=198.51.100.0/24",
+            "networkPolicy.postgres.cidrs[0].except[0]=198.51.100.128/25",
+            "networkPolicy.worker.allowPostgresEgress=false",
+            "networkPolicy.worker.clickhouse.enabled=false",
+            "server.listenPort=9090",
+            *OIDC_VALID_SETS,
+            "networkPolicy.server.oidcEgress.cidrs[0].cidr=203.0.113.10/32",
+            "networkPolicy.server.ingressFrom[0].namespaceSelector.matchLabels.tier=ingress",
+            "networkPolicy.server.ingressFrom[0].podSelector.matchLabels.app=gateway",
+            "networkPolicy.server.extraEgress[0].to[0].ipBlock.cidr=192.0.2.128/25",
+            "networkPolicy.server.extraEgress[0].ports[0].protocol=TCP",
+            "networkPolicy.server.extraEgress[0].ports[0].port=4317",
+            "networkPolicy.worker.extraEgress[0].to[0].ipBlock.cidr=192.0.2.0/25",
+            "networkPolicy.worker.extraEgress[0].ports[0].protocol=TCP",
+            "networkPolicy.worker.extraEgress[0].ports[0].port=4317",
+        ]
+    )
+    opt_worker_spec = find_network_policy(optional_docs, "-worker")["spec"]
+    opt_worker_ports = {
+        p["port"] for rule in opt_worker_spec["egress"] for p in rule.get("ports", [])
+    }
+    assert 5432 not in opt_worker_ports, (
+        f"worker Postgres egress should be omitted when allowPostgresEgress=false: {opt_worker_spec['egress']}"
+    )
+    assert 8443 not in opt_worker_ports and 9440 not in opt_worker_ports, (
+        f"worker ClickHouse egress should be omitted when clickhouse.enabled=false: {opt_worker_spec['egress']}"
+    )
+    assert 9090 in opt_worker_ports, (
+        f"worker server egress should track server.listenPort=9090: {opt_worker_spec['egress']}"
+    )
+    expected_worker_extra = {
+        "to": [{"ipBlock": {"cidr": "192.0.2.0/25"}}],
+        "ports": [{"protocol": "TCP", "port": 4317}],
+    }
+    assert expected_worker_extra in opt_worker_spec["egress"], (
+        f"missing custom worker extraEgress in {opt_worker_spec['egress']}"
+    )
+
+    opt_server_spec = find_network_policy(optional_docs, "-server")["spec"]
+    assert opt_server_spec["ingress"] == [
+        {
+            "from": [
+                {
+                    "podSelector": {
+                        "matchLabels": {
+                            "app.kubernetes.io/name": "unbak",
+                            "app.kubernetes.io/instance": "unbak",
+                            "app.kubernetes.io/component": "worker",
+                        }
+                    }
+                },
+                {
+                    "namespaceSelector": {"matchLabels": {"tier": "ingress"}},
+                    "podSelector": {"matchLabels": {"app": "gateway"}},
+                },
+            ],
+            "ports": [{"protocol": "TCP", "port": 9090}],
+        }
+    ], f"unexpected optional server ingress: {opt_server_spec['ingress']}"
+    expected_oidc_rule = {
+        "ports": [{"protocol": "TCP", "port": 443}],
+        "to": [{"ipBlock": {"cidr": "203.0.113.10/32"}}],
+    }
+    expected_server_extra = {
+        "to": [{"ipBlock": {"cidr": "192.0.2.128/25"}}],
+        "ports": [{"protocol": "TCP", "port": 4317}],
+    }
+    assert opt_server_spec["egress"] == [
+        expected_dns_rule,
+        expected_pg_rule,
+        expected_oidc_rule,
+        expected_server_extra,
+    ], f"unexpected optional server egress: {opt_server_spec['egress']}"
+
+
+def verify_network_policy_fail_closed_guards() -> None:
+    # 1. Worker Postgres requirePeers (networkpolicy.yaml:L46)
+    render_chart_with_default_network_policy_expect_failure(
+        [],
+        "networkPolicy.postgres must configure at least one peer "
+        "(`cidrs`, `namespaceSelector`, or `podSelector`) when networkPolicy.enabled is true "
+        "(or set networkPolicy.worker.allowPostgresEgress=false / networkPolicy.enabled=false)",
+    )
+    # 2. Worker ClickHouse requirePeers (networkpolicy.yaml:L55)
+    render_chart_with_default_network_policy_expect_failure(
+        ["networkPolicy.postgres.cidrs[0].cidr=198.51.100.0/24"],
+        "networkPolicy.worker.clickhouse must configure at least one peer "
+        "(`cidrs`, `namespaceSelector`, or `podSelector`) when networkPolicy.enabled is true "
+        "(or set networkPolicy.worker.clickhouse.enabled=false if ClickHouse is unused)",
+    )
+    # 3. Worker objectStore requirePeers (networkpolicy.yaml:L66)
+    render_chart_with_default_network_policy_expect_failure(
+        [
+            *DEFAULT_NETWORK_POLICY_PEER_SETS,
+            "networkPolicy.worker.objectStore.cidrs=null",
+        ],
+        "networkPolicy.worker.objectStore must configure at least one peer "
+        "(`cidrs`, `namespaceSelector`, or `podSelector`) when networkPolicy.enabled is true "
+        "(or set networkPolicy.worker.objectStore.enabled=false if object storage is unused)",
+    )
+    # 4. Server Postgres requirePeers (networkpolicy.yaml:L130)
+    render_chart_with_default_network_policy_expect_failure(
+        [
+            "networkPolicy.worker.allowPostgresEgress=false",
+            "networkPolicy.worker.clickhouse.enabled=false",
+        ],
+        "networkPolicy.postgres must configure at least one peer "
+        "(`cidrs`, `namespaceSelector`, or `podSelector`) when networkPolicy.enabled is true "
+        "(or set networkPolicy.enabled=false for local development)",
+    )
+    # 5. Server OIDC requirePeers (networkpolicy.yaml:L138)
+    render_chart_with_default_network_policy_expect_failure(
+        [
+            *DEFAULT_NETWORK_POLICY_PEER_SETS,
+            *OIDC_VALID_SETS,
+        ],
+        "networkPolicy.server.oidcEgress must configure at least one peer "
+        "(`cidrs`, `namespaceSelector`, or `podSelector`) when networkPolicy.enabled is true "
+        "(required when oidc.enabled is true)",
+    )
+    # 6. Empty ipBlock.cidr entry (_helpers.tpl:L348)
+    render_chart_with_default_network_policy_expect_failure(
+        [
+            "networkPolicy.postgres.cidrs[0].cidr=",
+            "networkPolicy.postgres.cidrs[0].except[0]=198.51.100.128/25",
+            "networkPolicy.worker.clickhouse.enabled=false",
+        ],
+        "networkPolicy peer ipBlock.cidr must not be empty",
+    )
+
+
 def verify_helm_lint() -> None:
-    cmd = ["lint", str(CHART_DIR)]
-    for item in BASE_VALID_SETS:
-        cmd.extend(["--set", item])
-    proc = run_helm(cmd)
-    if proc.returncode != 0:
-        raise AssertionError(
-            f"helm lint failed (exit {proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
-        )
+    # Opt-out lint check (networkPolicy.enabled=false)
+    run_helm_lint(BASE_VALID_SETS)
+    # Default-enabled NetworkPolicy lint check (relies on values.yaml default networkPolicy.enabled=true)
+    run_helm_lint(BASE_SECRET_SETS + DEFAULT_NETWORK_POLICY_PEER_SETS)
 
 
 def main() -> int:
@@ -478,6 +808,8 @@ def main() -> int:
     verify_default_render(server_flags, worker_flags)
     verify_custom_overrides(server_flags, worker_flags)
     verify_fail_closed_guards()
+    verify_network_policy_render()
+    verify_network_policy_fail_closed_guards()
     verify_helm_lint()
     print(
         "Helm render verification passed "
