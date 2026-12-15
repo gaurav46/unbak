@@ -414,6 +414,7 @@ export function CatalogExplorerScreen({
       renderPanel={(tabId) =>
         tabId === 'changes' ? (
           <SchemaChangesPanel
+            key={`${selection.connectionId ?? ''}:${selection.snapshotId ?? ''}`}
             connectionId={selection.connectionId}
             snapshotId={selection.snapshotId}
             onOpenPolicy={onOpenPolicy}

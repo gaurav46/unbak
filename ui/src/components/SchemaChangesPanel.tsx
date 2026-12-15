@@ -1,18 +1,22 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowRight,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ExternalLink,
   GitCompareArrows,
   Search,
   ShieldAlert,
   X,
 } from 'lucide-react';
-import { errorMessage } from '../api/client';
+import { apiCall, errorMessage } from '../api/client';
 import { usePipelines, useResolveSchemaChange, useSchemaChanges } from '../api/hooks';
 import type {
+  DriftPolicy,
   SchemaChange,
   SchemaChangeKind,
   SchemaChangeSeverity,
@@ -22,8 +26,27 @@ import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { AsyncSection } from './AsyncSection';
 import { EmptyState } from './EmptyState';
-import { Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
+import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
+import { InlineDisclosure } from './InlineDisclosure';
 import { ScrollableRegion } from './ScrollableRegion';
+
+const MAX_NOTE_BYTES = 1024;
+type TriageTargetStatus = 'acknowledged' | 'resolved';
+
+function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+export function formatDriftPolicyLabel(policy: DriftPolicy): string {
+  switch (policy) {
+    case 'block_all':
+      return 'Block all';
+    case 'block_breaking':
+      return 'Block breaking';
+    case 'warn':
+      return 'Warn';
+  }
+}
 
 export function formatChangeKindLabel(kind: SchemaChangeKind): string {
   switch (kind) {
@@ -99,15 +122,26 @@ export function SchemaChangesPanel({
   const { hasPermission } = useSession();
   const canAuthorPolicies = hasPermission('policies:author');
   const announce = useLiveAnnounce();
+  const queryClient = useQueryClient();
 
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | SchemaChangeStatus>('all');
   const [severityFilter, setSeverityFilter] = useState<'all' | SchemaChangeSeverity>('all');
-  const [breakingOnly, setBreakingOnly] = useState(false);
 
-  const [acknowledgingId, setAcknowledgingId] = useState<string | null>(null);
-  const [ackNote, setAckNote] = useState('');
+  const [showBlockedPipelines, setShowBlockedPipelines] = useState(false);
+
+  const [triagingRow, setTriagingRow] = useState<{
+    id: string;
+    targetStatus: TriageTargetStatus;
+  } | null>(null);
+  const [triageNote, setTriageNote] = useState('');
   const [actionError, setActionError] = useState<string | null>(null);
+
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkNote, setBulkNote] = useState('');
+  const [bulkPendingStatus, setBulkPendingStatus] = useState<TriageTargetStatus | null>(null);
+
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
 
   const changesQuery = useSchemaChanges({
     connection_id: connectionId,
@@ -128,21 +162,43 @@ export function SchemaChangesPanel({
     [allChanges],
   );
 
-  const blockingPipelinesCount = useMemo(() => {
-    if (!connectionId || !pipelinesQuery.data) return 0;
+  const blockingPipelines = useMemo(() => {
+    if (!connectionId || !pipelinesQuery.data) return [];
     return pipelinesQuery.data.filter((pipe) => {
       if (pipe.connection_id !== connectionId) return false;
       if (pipe.drift_policy === 'block_all') return unresolvedCount > 0;
       if (pipe.drift_policy === 'block_breaking') return unresolvedBreakingCount > 0;
       return false;
-    }).length;
+    });
   }, [connectionId, pipelinesQuery.data, unresolvedCount, unresolvedBreakingCount]);
+
+  const blockingSummaryText = useMemo(() => {
+    const hasBlockAll = blockingPipelines.some((pipe) => pipe.drift_policy === 'block_all');
+    if (hasBlockAll && unresolvedCount > unresolvedBreakingCount) {
+      if (unresolvedBreakingCount > 0) {
+        return `Blocked by ${unresolvedCount} unresolved ${unresolvedCount === 1 ? 'change' : 'changes'} (${unresolvedBreakingCount} breaking)`;
+      }
+      return `Blocked by ${unresolvedCount} unresolved ${unresolvedCount === 1 ? 'change' : 'changes'}`;
+    }
+    if (unresolvedBreakingCount > 0) {
+      return `Blocked by ${unresolvedBreakingCount} unresolved breaking ${unresolvedBreakingCount === 1 ? 'change' : 'changes'}`;
+    }
+    return `Blocked by ${unresolvedCount} unresolved ${unresolvedCount === 1 ? 'change' : 'changes'}`;
+  }, [blockingPipelines, unresolvedCount, unresolvedBreakingCount]);
+
+  const hasActiveFilters =
+    searchTerm.trim().length > 0 || statusFilter !== 'all' || severityFilter !== 'all';
+
+  const handleClearFilters = () => {
+    setSearchTerm('');
+    setStatusFilter('all');
+    setSeverityFilter('all');
+  };
 
   const filteredChanges = useMemo(() => {
     const term = searchTerm.trim().toLowerCase();
     return allChanges.filter((c) => {
       if (statusFilter !== 'all' && c.status !== statusFilter) return false;
-      if (breakingOnly && c.severity !== 'breaking') return false;
       if (severityFilter !== 'all' && c.severity !== severityFilter) return false;
       if (!term) return true;
       const haystack = [
@@ -159,32 +215,183 @@ export function SchemaChangesPanel({
         .toLowerCase();
       return haystack.includes(term);
     });
-  }, [allChanges, searchTerm, statusFilter, severityFilter, breakingOnly]);
+  }, [allChanges, searchTerm, statusFilter, severityFilter]);
 
-  const handleConfirmAcknowledge = (change: SchemaChange) => {
+  const triageableIds = useMemo(
+    () => new Set(allChanges.filter((c) => c.status !== 'resolved').map((c) => c.id)),
+    [allChanges],
+  );
+
+  const activeSelectedIds = useMemo(
+    () => Array.from(selectedIds).filter((id) => triageableIds.has(id)),
+    [selectedIds, triageableIds],
+  );
+
+  const triageableFilteredChanges = useMemo(
+    () => filteredChanges.filter((c) => c.status !== 'resolved'),
+    [filteredChanges],
+  );
+
+  const allVisibleSelected =
+    triageableFilteredChanges.length > 0 &&
+    triageableFilteredChanges.every((c) => selectedIds.has(c.id));
+  const someVisibleSelected = triageableFilteredChanges.some((c) => selectedIds.has(c.id));
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someVisibleSelected && !allVisibleSelected;
+    }
+  }, [someVisibleSelected, allVisibleSelected]);
+
+  const isBulkPending = bulkPendingStatus !== null;
+
+  const handleToggleSelectAll = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        for (const change of triageableFilteredChanges) {
+          next.delete(change.id);
+        }
+      } else {
+        for (const change of triageableFilteredChanges) {
+          next.add(change.id);
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleToggleRowSelection = (changeId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(changeId)) {
+        next.delete(changeId);
+      } else {
+        next.add(changeId);
+      }
+      return next;
+    });
+  };
+
+  const handleClearSelection = () => {
+    setSelectedIds(new Set());
+    setBulkNote('');
+  };
+
+  const handleConfirmRowTriage = (change: SchemaChange, targetStatus: TriageTargetStatus) => {
     setActionError(null);
+    const trimmed = triageNote.trim();
+    if (trimmed && utf8ByteLength(trimmed) > MAX_NOTE_BYTES) {
+      setActionError('Resolution note must not exceed 1,024 bytes.');
+      return;
+    }
+
     resolveMutation.mutate(
       {
         id: change.id,
         body: {
-          status: 'acknowledged',
-          note: ackNote.trim() ? ackNote.trim() : null,
+          status: targetStatus,
+          note: trimmed ? trimmed : null,
         },
       },
       {
         onSuccess: () => {
-          setAcknowledgingId(null);
-          setAckNote('');
+          setTriagingRow(null);
+          setTriageNote('');
+          if (targetStatus === 'resolved') {
+            setSelectedIds((prev) => {
+              if (!prev.has(change.id)) return prev;
+              const next = new Set(prev);
+              next.delete(change.id);
+              return next;
+            });
+          }
           const target = change.column_name
             ? `${change.schema_name}.${change.table_name}.${change.column_name}`
             : `${change.schema_name}.${change.table_name}`;
-          announce(`Acknowledged schema change on ${target}`);
+          announce(
+            targetStatus === 'acknowledged'
+              ? `Acknowledged schema change on ${target}`
+              : `Marked schema change on ${target} as resolved`,
+          );
         },
         onError: (err) => {
           setActionError(errorMessage(err));
         },
       },
     );
+  };
+
+  const handleBulkTriage = async (targetStatus: TriageTargetStatus) => {
+    if (activeSelectedIds.length === 0 || isBulkPending) return;
+    setActionError(null);
+
+    const trimmed = bulkNote.trim();
+    if (trimmed && utf8ByteLength(trimmed) > MAX_NOTE_BYTES) {
+      setActionError('Resolution note must not exceed 1,024 bytes.');
+      return;
+    }
+
+    const ids = [...activeSelectedIds];
+    const note = trimmed ? trimmed : null;
+    setBulkPendingStatus(targetStatus);
+
+    try {
+      const results = await Promise.allSettled(
+        ids.map((id) =>
+          apiCall('post', '/schema-changes/{id}/resolve', {
+            path: { id },
+            body: {
+              status: targetStatus,
+              note,
+            },
+          }),
+        ),
+      );
+
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['schema-changes'] }),
+        queryClient.invalidateQueries({ queryKey: ['audit'] }),
+      ]);
+
+      const succeededIds: string[] = [];
+      const failedIds: string[] = [];
+      let firstError: string | null = null;
+
+      results.forEach((result, idx) => {
+        const id = ids[idx]!;
+        if (result.status === 'fulfilled') {
+          succeededIds.push(id);
+        } else {
+          failedIds.push(id);
+          if (!firstError) {
+            firstError = errorMessage(result.reason);
+          }
+        }
+      });
+
+      const actionPast = targetStatus === 'acknowledged' ? 'Acknowledged' : 'Marked as resolved';
+
+      if (failedIds.length === 0) {
+        setSelectedIds(new Set());
+        setBulkNote('');
+        announce(
+          targetStatus === 'acknowledged'
+            ? `Acknowledged ${succeededIds.length} schema ${succeededIds.length === 1 ? 'change' : 'changes'}`
+            : `Marked ${succeededIds.length} schema ${succeededIds.length === 1 ? 'change' : 'changes'} as resolved`,
+        );
+      } else {
+        setSelectedIds(new Set(failedIds));
+        const message =
+          succeededIds.length > 0
+            ? `${actionPast} ${succeededIds.length} of ${ids.length} schema changes; ${failedIds.length} failed (${firstError ?? 'request failed'}). Failed rows remain selected.`
+            : `Failed to update ${failedIds.length} schema ${failedIds.length === 1 ? 'change' : 'changes'} (${firstError ?? 'request failed'}).`;
+        setActionError(message);
+        announce(message);
+      }
+    } finally {
+      setBulkPendingStatus(null);
+    }
   };
 
   return (
@@ -194,48 +401,89 @@ export function SchemaChangesPanel({
     >
       {/* Card Header */}
       <div className="border-b border-slate-200 px-5 py-4 space-y-3">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h2
-              id="schema-changes-heading"
-              className="text-base font-semibold text-slate-900 flex items-center gap-2"
-            >
-              <GitCompareArrows className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-              Schema Changes
-            </h2>
-            <p className="text-xs text-slate-600 mt-0.5">
-              Tracked structural drift between snapshot revisions with impacted policies and
-              pipeline gate status.
-            </p>
-          </div>
+        <InlineDisclosure
+          open={showBlockedPipelines && blockingPipelines.length > 0}
+          onOpenChange={setShowBlockedPipelines}
+          focusFirstOnOpen={false}
+        >
+          {(disclosure) => (
+            <>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2
+                    id="schema-changes-heading"
+                    className="text-base font-semibold text-slate-900 flex items-center gap-2"
+                  >
+                    <GitCompareArrows className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+                    Schema Changes
+                  </h2>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Tracked structural drift between snapshot revisions with impacted policies and
+                    pipeline gate status.
+                  </p>
+                </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {blockingPipelinesCount > 0 ? (
-              <span
-                data-testid="blocking-pipelines-pill"
-                className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800"
-              >
-                <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                Blocking {blockingPipelinesCount} pipeline run(s)
-              </span>
-            ) : unresolvedBreakingCount > 0 ? (
-              <span
-                data-testid="unresolved-breaking-pill"
-                className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800"
-              >
-                <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                {unresolvedBreakingCount} unresolved breaking change(s)
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800">
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                {unresolvedCount === 0
-                  ? 'No unresolved drift'
-                  : `${unresolvedCount} non-breaking change(s)`}
-              </span>
-            )}
-          </div>
-        </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {blockingPipelines.length > 0 ? (
+                    <button
+                      {...disclosure.triggerProps}
+                      type="button"
+                      data-testid="blocking-pipelines-pill"
+                      onClick={disclosure.toggle}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-rose-600 bg-rose-50 hover:bg-rose-100 px-3 py-1 text-xs font-semibold text-rose-800 transition-colors cursor-pointer"
+                    >
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        Blocking {blockingPipelines.length} pipeline{' '}
+                        {blockingPipelines.length === 1 ? 'run' : 'runs'}
+                      </span>
+                      {disclosure.open ? (
+                        <ChevronUp className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      )}
+                    </button>
+                  ) : unresolvedBreakingCount > 0 ? (
+                    <span
+                      data-testid="unresolved-breaking-pill"
+                      className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800"
+                    >
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      {unresolvedBreakingCount} unresolved breaking change(s)
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800">
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      {unresolvedCount === 0
+                        ? 'No unresolved drift'
+                        : `${unresolvedCount} non-breaking change(s)`}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {disclosure.open && (
+                <div
+                  {...disclosure.panelProps}
+                  data-testid="blocked-pipelines-disclosure"
+                  className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+                >
+                  <ul className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                    {blockingPipelines.map((pipe) => (
+                      <li key={pipe.id} className="inline-flex items-center gap-2">
+                        <span className="font-mono font-semibold text-slate-900">{pipe.name}</span>
+                        <span className="rounded border border-rose-300 bg-rose-100 px-1.5 py-0.5 text-[11px] font-medium text-rose-900">
+                          {formatDriftPolicyLabel(pipe.drift_policy)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                  <span className="font-medium text-rose-800">{blockingSummaryText}</span>
+                </div>
+              )}
+            </>
+          )}
+        </InlineDisclosure>
 
         {/* Filter Toolbar */}
         <div className="flex flex-wrap items-center gap-3">
@@ -277,10 +525,15 @@ export function SchemaChangesPanel({
             <option value="non_breaking">Non-breaking</option>
           </Select>
 
-          <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
-            <Checkbox checked={breakingOnly} onChange={(e) => setBreakingOnly(e.target.checked)} />
-            Breaking only
-          </label>
+          {hasActiveFilters && (
+            <OutlinedButton
+              tone="neutral"
+              onClick={handleClearFilters}
+              className="rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap"
+            >
+              Clear Filters
+            </OutlinedButton>
+          )}
         </div>
 
         {actionError && (
@@ -292,6 +545,65 @@ export function SchemaChangesPanel({
           </div>
         )}
       </div>
+
+      {/* Inline Bulk Action Bar */}
+      {canAuthorPolicies && activeSelectedIds.length > 0 && (
+        <div
+          data-testid="bulk-triage-bar"
+          className="border-b border-indigo-200 bg-indigo-50 px-5 py-2.5 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex flex-wrap items-center gap-3 min-w-0 flex-1">
+            <span className="text-xs font-semibold text-indigo-900 whitespace-nowrap">
+              {activeSelectedIds.length} selected
+            </span>
+            <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+              <TextInput
+                type="text"
+                aria-label="Bulk triage note"
+                value={bulkNote}
+                disabled={isBulkPending}
+                onChange={(e) => setBulkNote(e.target.value)}
+                placeholder="Optional triage note for selected changes…"
+                className="w-full sm:w-72 rounded-md px-3 py-1.5 text-xs"
+              />
+              <span className="text-[11px] text-slate-600 whitespace-nowrap">
+                No PHI · max 1,024 bytes
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <ActionButton
+              tone="outlined-primary"
+              pending={bulkPendingStatus === 'acknowledged'}
+              pendingLabel="Acknowledging…"
+              disabled={isBulkPending}
+              onClick={() => void handleBulkTriage('acknowledged')}
+              className="rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
+            >
+              Acknowledge Selected
+            </ActionButton>
+            <ActionButton
+              tone="primary"
+              pending={bulkPendingStatus === 'resolved'}
+              pendingLabel="Resolving…"
+              disabled={isBulkPending}
+              onClick={() => void handleBulkTriage('resolved')}
+              className="rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
+            >
+              Mark Resolved
+            </ActionButton>
+            <OutlinedButton
+              tone="neutral"
+              disabled={isBulkPending}
+              onClick={handleClearSelection}
+              className="rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap"
+            >
+              Clear
+            </OutlinedButton>
+          </div>
+        </div>
+      )}
 
       {/* Triage Table */}
       <div className="p-0">
@@ -326,14 +638,34 @@ export function SchemaChangesPanel({
             }
           >
             {filteredChanges.length === 0 ? (
-              <div className="px-5 py-8 text-sm text-slate-500">
-                No schema changes match the current filters.
+              <div className="px-5 py-8 flex flex-wrap items-center justify-between gap-3 text-sm text-slate-600">
+                <span>No schema changes match the current filters.</span>
+                {hasActiveFilters && (
+                  <OutlinedButton
+                    tone="neutral"
+                    onClick={handleClearFilters}
+                    className="rounded-md px-3 py-1.5 text-xs font-medium"
+                  >
+                    Clear Filters
+                  </OutlinedButton>
+                )}
               </div>
             ) : (
               <ScrollableRegion axis="x" ariaLabel="Schema changes table">
                 <table className="w-full min-w-[920px] border-collapse text-left">
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                      {canAuthorPolicies && (
+                        <th className="w-10 pl-5 pr-2 py-2.5">
+                          <Checkbox
+                            ref={selectAllRef}
+                            aria-label="Select all schema changes"
+                            checked={allVisibleSelected}
+                            disabled={triageableFilteredChanges.length === 0 || isBulkPending}
+                            onChange={handleToggleSelectAll}
+                          />
+                        </th>
+                      )}
                       <th className="px-4 py-2.5">Change</th>
                       <th className="px-4 py-2.5">Table &amp; Column</th>
                       <th className="px-4 py-2.5">Details</th>
@@ -346,11 +678,33 @@ export function SchemaChangesPanel({
                     {filteredChanges.map((change) => {
                       const isBreaking = change.severity === 'breaking';
                       const tableKey = `${change.schema_name}.${change.table_name}`;
+                      const targetLabel = change.column_name ?? tableKey;
                       const primaryPolicy = change.affected_policies[0];
-                      const isAcknowledging = acknowledgingId === change.id;
+                      const isTriaging = triagingRow?.id === change.id;
+                      const isTriageable = change.status !== 'resolved';
+                      const isSelected = isTriageable && selectedIds.has(change.id);
 
                       return (
-                        <tr key={change.id} className="bg-white hover:bg-slate-50 align-top">
+                        <tr
+                          key={change.id}
+                          className={`align-top transition-colors ${
+                            isSelected
+                              ? 'bg-indigo-50 hover:bg-indigo-50'
+                              : 'bg-white hover:bg-slate-50'
+                          }`}
+                        >
+                          {canAuthorPolicies && (
+                            <td className="pl-5 pr-2 py-3">
+                              <Checkbox
+                                aria-label={`Select ${tableKey}${change.column_name ? ` ${change.column_name}` : ''}`}
+                                checked={isSelected}
+                                disabled={!isTriageable || isBulkPending}
+                                onChange={() => handleToggleRowSelection(change.id)}
+                                className="mt-0.5"
+                              />
+                            </td>
+                          )}
+
                           {/* Change */}
                           <td className="px-4 py-3 whitespace-nowrap">
                             <div className="flex flex-col items-start gap-1">
@@ -424,21 +778,35 @@ export function SchemaChangesPanel({
 
                           {/* Actions */}
                           <td className="px-4 py-3 text-right">
-                            {isAcknowledging ? (
-                              <div className="inline-flex flex-col items-end gap-1.5 min-w-[220px]">
+                            {isTriaging ? (
+                              <div className="inline-flex flex-col items-end gap-1.5 min-w-[230px]">
+                                <span className="text-[11px] font-semibold text-slate-700">
+                                  {triagingRow.targetStatus === 'acknowledged'
+                                    ? 'Acknowledge change'
+                                    : 'Mark change resolved'}
+                                </span>
                                 <TextInput
                                   type="text"
-                                  aria-label={`Acknowledgement note for ${change.column_name ?? tableKey}`}
-                                  value={ackNote}
-                                  onChange={(e) => setAckNote(e.target.value)}
+                                  aria-label={
+                                    triagingRow.targetStatus === 'acknowledged'
+                                      ? `Acknowledgement note for ${targetLabel}`
+                                      : `Resolution note for ${targetLabel}`
+                                  }
+                                  value={triageNote}
+                                  onChange={(e) => setTriageNote(e.target.value)}
                                   placeholder="Optional triage note…"
                                   className="w-full rounded-md px-2 py-1 text-xs"
                                 />
+                                <span className="text-[11px] text-slate-600">
+                                  Do not include PHI. Max 1,024 bytes.
+                                </span>
                                 <div className="flex items-center gap-1.5">
                                   <OutlinedButton
                                     tone="primary"
                                     disabled={resolveMutation.isPending}
-                                    onClick={() => handleConfirmAcknowledge(change)}
+                                    onClick={() =>
+                                      handleConfirmRowTriage(change, triagingRow.targetStatus)
+                                    }
                                     className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold"
                                   >
                                     <Check className="h-3.5 w-3.5" aria-hidden="true" />
@@ -448,8 +816,8 @@ export function SchemaChangesPanel({
                                     tone="neutral"
                                     disabled={resolveMutation.isPending}
                                     onClick={() => {
-                                      setAcknowledgingId(null);
-                                      setAckNote('');
+                                      setTriagingRow(null);
+                                      setTriageNote('');
                                     }}
                                     className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs"
                                   >
@@ -459,7 +827,7 @@ export function SchemaChangesPanel({
                                 </div>
                               </div>
                             ) : (
-                              <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              <div className="inline-flex flex-col items-end gap-1.5">
                                 {primaryPolicy && onOpenPolicy && (
                                   <OutlinedButton
                                     tone="primary"
@@ -470,18 +838,41 @@ export function SchemaChangesPanel({
                                     Open in Policy
                                   </OutlinedButton>
                                 )}
-                                {change.status === 'unresolved' && canAuthorPolicies && (
-                                  <OutlinedButton
-                                    tone="neutral"
-                                    onClick={() => {
-                                      setActionError(null);
-                                      setAcknowledgingId(change.id);
-                                      setAckNote('');
-                                    }}
-                                    className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
-                                  >
-                                    Acknowledge
-                                  </OutlinedButton>
+                                {canAuthorPolicies && isTriageable && (
+                                  <div className="inline-flex items-center justify-end gap-1.5 whitespace-nowrap">
+                                    {change.status === 'unresolved' && (
+                                      <OutlinedButton
+                                        tone="neutral"
+                                        disabled={isBulkPending}
+                                        onClick={() => {
+                                          setActionError(null);
+                                          setTriagingRow({
+                                            id: change.id,
+                                            targetStatus: 'acknowledged',
+                                          });
+                                          setTriageNote('');
+                                        }}
+                                        className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                                      >
+                                        Acknowledge
+                                      </OutlinedButton>
+                                    )}
+                                    <OutlinedButton
+                                      tone="neutral"
+                                      disabled={isBulkPending}
+                                      onClick={() => {
+                                        setActionError(null);
+                                        setTriagingRow({
+                                          id: change.id,
+                                          targetStatus: 'resolved',
+                                        });
+                                        setTriageNote('');
+                                      }}
+                                      className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                                    >
+                                      Mark Resolved
+                                    </OutlinedButton>
+                                  </div>
                                 )}
                               </div>
                             )}
