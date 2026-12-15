@@ -181,4 +181,74 @@ describe('Tabs', () => {
     expect(alphaTab).toHaveAttribute('tabindex', '0');
     expect(screen.getByRole('tabpanel', { name: 'Alpha' })).toHaveTextContent('Panel alpha');
   });
+
+  it('renders optional icon, badge, and renderHeader slots while preserving ARIA tab-panel wiring and keyboard navigation', async () => {
+    const user = userEvent.setup();
+    const tabsWithSlots: readonly TabItem<DemoTab>[] = [
+      {
+        id: 'alpha',
+        label: 'Alpha',
+        icon: <span data-testid="alpha-icon" aria-hidden="true" />,
+      },
+      {
+        id: 'beta',
+        label: 'Beta',
+        icon: <span data-testid="beta-icon" aria-hidden="true" />,
+        badge: <span data-testid="beta-badge">4</span>,
+      },
+    ];
+
+    function StatefulToolbarTabs() {
+      const [active, setActive] = useState<DemoTab>('alpha');
+      return (
+        <Tabs
+          tabs={tabsWithSlots}
+          activeTab={active}
+          onTabChange={setActive}
+          ariaLabel="Toolbar sections"
+          renderHeader={(tabList) => (
+            <div data-testid="custom-header">
+              <span>Toolbar prefix</span>
+              {tabList}
+              <span>Toolbar suffix</span>
+            </div>
+          )}
+          renderPanel={(tabId) => <p>{`Toolbar panel ${tabId}`}</p>}
+        />
+      );
+    }
+
+    render(<StatefulToolbarTabs />);
+
+    const header = screen.getByTestId('custom-header');
+    expect(header).toHaveTextContent('Toolbar prefix');
+    expect(header).toHaveTextContent('Toolbar suffix');
+    expect(header).toContainElement(screen.getByRole('tablist', { name: 'Toolbar sections' }));
+
+    const alphaTab = screen.getByRole('tab', { name: 'Alpha' });
+    const betaTab = screen.getByRole('tab', { name: /beta/i });
+
+    expect(alphaTab).toContainElement(screen.getByTestId('alpha-icon'));
+    expect(betaTab).toContainElement(screen.getByTestId('beta-icon'));
+    expect(betaTab).toContainElement(screen.getByTestId('beta-badge'));
+    expect(screen.getByTestId('beta-badge')).toHaveTextContent('4');
+
+    const alphaPanel = document.getElementById(alphaTab.getAttribute('aria-controls')!);
+    expect(alphaPanel).toHaveAttribute('role', 'tabpanel');
+    expect(alphaPanel).toHaveAttribute('aria-labelledby', alphaTab.id);
+    expect(alphaPanel).toHaveTextContent('Toolbar panel alpha');
+
+    alphaTab.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(betaTab).toHaveFocus();
+    expect(betaTab).toHaveAttribute('aria-selected', 'true');
+    expect(betaTab).toHaveAttribute('tabindex', '0');
+    expect(alphaTab).toHaveAttribute('tabindex', '-1');
+
+    const betaPanel = document.getElementById(betaTab.getAttribute('aria-controls')!);
+    expect(betaPanel).toHaveAttribute('role', 'tabpanel');
+    expect(betaPanel).toHaveAttribute('aria-labelledby', betaTab.id);
+    expect(betaPanel).not.toHaveAttribute('hidden');
+    expect(betaPanel).toHaveTextContent('Toolbar panel beta');
+  });
 });
