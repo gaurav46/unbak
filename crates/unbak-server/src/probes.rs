@@ -10,6 +10,7 @@
 //!    verification for object-store URIs) within the remaining timeout budget.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use tokio::net::{TcpStream, lookup_host};
@@ -20,7 +21,10 @@ use crate::models::{
     ConnectionTestResponse, ProbeStepResult, ProbeStepStatus, TestConnectionRequest,
     TestSinkRequest,
 };
-use crate::store::{MetadataStore, reject_credential_keys_in_config, validate_object_store_url};
+use crate::store::{
+    MetadataStore, reject_credential_keys_in_config,
+    validate_connection_config as validate_store_connection_config, validate_object_store_url,
+};
 
 /// Hard upper bound on total wall-clock execution time for any synchronous test probe (5 seconds).
 pub const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -116,7 +120,7 @@ pub async fn probe_connection_with_policy(
         req.secret_id,
         policy,
         CONNECTION_PROBE_MESSAGES,
-        || validate_connection_config(&req.kind, &req.config),
+        || validate_connection_config(&req.kind, &req.config, store.allowed_backup_dir()),
     )
     .await
 }
@@ -143,7 +147,11 @@ pub async fn probe_sink_with_policy(
         req.secret_id,
         policy,
         SINK_PROBE_MESSAGES,
-        || validate_sink_config(&req.kind, req.object_store_url.as_deref(), &req.config),
+        || {
+            let (config_step, target) =
+                validate_sink_config(&req.kind, req.object_store_url.as_deref(), &req.config);
+            (config_step, None, target)
+        },
     )
     .await
 }
@@ -157,14 +165,18 @@ async fn run_probe_with_policy<F>(
     validate_config: F,
 ) -> ConnectionTestResponse
 where
-    F: FnOnce() -> (ProbeStepResult, Option<ProbeTarget>),
+    F: FnOnce() -> (
+        ProbeStepResult,
+        Option<ProbeStepResult>,
+        Option<ProbeTarget>,
+    ),
 {
     let started = Instant::now();
     let probe_future = async {
-        let mut steps = Vec::with_capacity(3);
+        let mut steps = Vec::with_capacity(4);
 
-        // Step 1: Configuration schema + ADR 0008 credential check
-        let (config_step, target) = validate_config();
+        // Step 1: Configuration schema + ADR 0008 credential check + lexical backup path confinement
+        let (config_step, discovery_step, target) = validate_config();
         let config_ok = config_step.status != ProbeStepStatus::Fatal;
         steps.push(config_step);
 
@@ -172,7 +184,12 @@ where
         let secret_step = check_secret_reference(store, secret_id, kind).await;
         steps.push(secret_step);
 
-        // Step 3: Network / storage reachability
+        // Step 3 (when configuration is valid for connections): Worker discovery readiness
+        if let Some(step) = discovery_step {
+            steps.push(step);
+        }
+
+        // Step 4: Network / storage reachability
         let reachability_step = if !config_ok {
             ProbeStepResult {
                 name: "Network reachable".to_owned(),
@@ -231,10 +248,22 @@ enum ProbeTarget {
     },
 }
 
+fn is_local_mssql_bak_location(location: &str) -> bool {
+    match location.split_once("://") {
+        Some((scheme, _)) => scheme.eq_ignore_ascii_case("file"),
+        None => true,
+    }
+}
+
 fn validate_connection_config(
     kind: &str,
     config: &serde_json::Value,
-) -> (ProbeStepResult, Option<ProbeTarget>) {
+    allowed_backup_dir: Option<&Path>,
+) -> (
+    ProbeStepResult,
+    Option<ProbeStepResult>,
+    Option<ProbeTarget>,
+) {
     if let Err(err) = reject_credential_keys_in_config(config) {
         return (
             ProbeStepResult {
@@ -247,6 +276,7 @@ fn validate_connection_config(
                 ),
                 latency_ms: Some(0),
             },
+            None,
             None,
         );
     }
@@ -262,6 +292,7 @@ fn validate_connection_config(
                 ),
                 latency_ms: Some(0),
             },
+            None,
             None,
         );
     };
@@ -291,6 +322,7 @@ fn validate_connection_config(
                         latency_ms: Some(0),
                     },
                     None,
+                    None,
                 );
             }
             if database.is_empty() {
@@ -305,6 +337,7 @@ fn validate_connection_config(
                         ),
                         latency_ms: Some(0),
                     },
+                    None,
                     None,
                 );
             }
@@ -323,6 +356,7 @@ fn validate_connection_config(
                             latency_ms: Some(0),
                         },
                         None,
+                        None,
                     );
                 }
             };
@@ -336,6 +370,17 @@ fn validate_connection_config(
                     hint: None,
                     latency_ms: Some(0),
                 },
+                Some(ProbeStepResult {
+                    name: "Worker discovery".to_owned(),
+                    status: ProbeStepStatus::Warning,
+                    message: "unbak-worker currently discovers local .bak files only; live PostgreSQL snapshot discovery is not yet enabled."
+                        .to_owned(),
+                    hint: Some(
+                        "You can still save this PostgreSQL source, or register a local SQL Server .bak source to run worker snapshot discovery."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(0),
+                }),
                 Some(ProbeTarget::Tcp {
                     host: host.to_owned(),
                     port,
@@ -349,7 +394,13 @@ fn validate_connection_config(
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .unwrap_or("");
-            if uri.is_empty() {
+            let path = obj
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let location = if !uri.is_empty() { uri } else { path };
+            if location.is_empty() {
                 return (
                     ProbeStepResult {
                         name: "Configuration valid".to_owned(),
@@ -357,26 +408,32 @@ fn validate_connection_config(
                         message: "SQL Server backup connection requires a non-empty `uri`"
                             .to_owned(),
                         hint: Some(
-                            "Provide a backup storage URI such as s3://bucket/prefix/, gs://bucket/prefix/, or file:///path/to/backups/."
+                            "Enter a relative path (e.g. sample.bak), a file:/// URI inside the configured backup directory, or a cloud URI (s3://, gs://, az://, abfss://)."
                                 .to_owned(),
                         ),
                         latency_ms: Some(0),
                     },
                     None,
+                    None,
                 );
             }
-            if let Err(err) = validate_object_store_url(uri) {
+            if let Err(err) =
+                validate_store_connection_config("mssql-bak", config, allowed_backup_dir)
+            {
+                let hint = if allowed_backup_dir.is_none() {
+                    "Use a relative local path (e.g. sample.bak), or configure `--allowed-backup-dir` on `unbak-server` to allow confined absolute `file:///` URIs."
+                } else {
+                    "Use a relative path (e.g. sample.bak), a `file:///` URI inside the configured allowed backup directory, or a supported cloud URI without `..` traversal."
+                };
                 return (
                     ProbeStepResult {
                         name: "Configuration valid".to_owned(),
                         status: ProbeStepStatus::Fatal,
                         message: err.to_string(),
-                        hint: Some(
-                            "Use an allowed URI scheme (s3://, gs://, az://, abfss://, file://, https://) without embedded credentials."
-                                .to_owned(),
-                        ),
+                        hint: Some(hint.to_owned()),
                         latency_ms: Some(0),
                     },
+                    None,
                     None,
                 );
             }
@@ -406,21 +463,54 @@ fn validate_connection_config(
                                 latency_ms: Some(0),
                             },
                             None,
+                            None,
                         );
                     }
                 }
             } else {
-                parse_uri_probe_target(uri)
+                parse_uri_probe_target(location)
+            };
+            let is_local = is_local_mssql_bak_location(location);
+            let config_message = if is_local {
+                if allowed_backup_dir.is_some() {
+                    "Local backup path matches the server allowed backup directory.".to_owned()
+                } else {
+                    "Relative local backup path verified; workers resolve it inside --allowed-backup-dir."
+                        .to_owned()
+                }
+            } else {
+                "Required SQL Server backup URI and ADR 0008 rules verified".to_owned()
+            };
+            let discovery_step = if is_local {
+                ProbeStepResult {
+                    name: "Worker discovery".to_owned(),
+                    status: ProbeStepStatus::Pass,
+                    message: "Ready for local .bak snapshot discovery.".to_owned(),
+                    hint: None,
+                    latency_ms: Some(0),
+                }
+            } else {
+                ProbeStepResult {
+                    name: "Worker discovery".to_owned(),
+                    status: ProbeStepStatus::Warning,
+                    message: "unbak-worker currently discovers local .bak files only; cloud object-store URI discovery is not yet enabled."
+                        .to_owned(),
+                    hint: Some(
+                        "Place a synthetic .bak file inside the worker's --allowed-backup-dir and use a relative path (e.g. sample.bak) or a confined file:/// URI for local discovery."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(0),
+                }
             };
             (
                 ProbeStepResult {
                     name: "Configuration valid".to_owned(),
                     status: ProbeStepStatus::Pass,
-                    message: "Required SQL Server backup URI and ADR 0008 rules verified"
-                        .to_owned(),
+                    message: config_message,
                     hint: None,
                     latency_ms: Some(0),
                 },
+                Some(discovery_step),
                 target,
             )
         }
@@ -435,6 +525,7 @@ fn validate_connection_config(
                 ),
                 latency_ms: Some(0),
             },
+            None,
             None,
         ),
     }
@@ -1183,10 +1274,10 @@ async fn probe_target(
             name: "Storage reachable".to_owned(),
             status: ProbeStepStatus::Warning,
             message:
-                "Local file:// URI parsed; local paths are verified by workers at execution time"
+                "Local backup path parsed; local files are verified by workers at discovery time"
                     .to_owned(),
             hint: Some(
-                "Ensure worker nodes have read/write permissions for this path; the control plane does not probe local filesystems."
+                "Ensure worker nodes have read permissions inside --allowed-backup-dir; the control plane does not probe local filesystems."
                     .to_owned(),
             ),
             latency_ms: Some(elapsed_ms(step_start)),
@@ -1275,7 +1366,10 @@ fn parse_http_host_port(url: &str) -> Option<(String, u16)> {
 
 fn parse_uri_probe_target(uri: &str) -> Option<ProbeTarget> {
     let trimmed = uri.trim();
-    if trimmed.strip_prefix("file://").is_some() {
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains("://") {
         return Some(ProbeTarget::LocalFile);
     }
     if let Some((host, port)) = parse_http_host_port(trimmed) {
@@ -1286,6 +1380,9 @@ fn parse_uri_probe_target(uri: &str) -> Option<ProbeTarget> {
         });
     }
     let (scheme, rest) = trimmed.split_once("://")?;
+    if scheme.eq_ignore_ascii_case("file") {
+        return Some(ProbeTarget::LocalFile);
+    }
     let bucket = rest.split('/').next().unwrap_or("").trim();
     if bucket.is_empty() {
         return None;
@@ -1428,6 +1525,7 @@ mod tests {
                             hint: None,
                             latency_ms: Some(0),
                         },
+                        None,
                         None,
                     )
                 },

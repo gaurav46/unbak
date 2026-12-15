@@ -96,6 +96,14 @@ pub const DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT: usize = 2;
 /// Default maximum number of simultaneous in-flight synchronous test probes per server instance.
 pub const DEFAULT_PROBE_MAX_CONCURRENCY: usize = 8;
 
+#[cfg(test)]
+type TestBarrierGate =
+    Arc<std::sync::Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>>;
+
+#[cfg(test)]
+type TestNotifyGate =
+    Arc<std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>;
+
 /// Shared application state injected into Axum handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -128,6 +136,10 @@ pub struct AppState {
     /// Maximum simultaneous in-flight synchronous test probes before returning HTTP 429.
     pub probe_concurrency_limit: usize,
     probe_semaphore: Arc<Semaphore>,
+    #[cfg(test)]
+    audit_export_blocking_gate: TestBarrierGate,
+    #[cfg(test)]
+    audit_export_after_render_gate: TestNotifyGate,
 }
 
 impl AppState {
@@ -156,6 +168,10 @@ impl AppState {
             probe_policy: ProbePolicy::strict(),
             probe_concurrency_limit,
             probe_semaphore: Arc::new(Semaphore::new(probe_concurrency_limit)),
+            #[cfg(test)]
+            audit_export_blocking_gate: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            audit_export_after_render_gate: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -743,13 +759,14 @@ async fn change_password(
         PLAINTEXT_TRANSPORT_LABEL
     };
 
-    let revoked_sessions = state
+    let revoked = state
         .store
         .change_own_password(
             &user,
             current_password,
             new_password,
             pqc_transport,
+            req.revoke_api_tokens,
             &state.argon2_limiter,
         )
         .await?;
@@ -769,8 +786,8 @@ async fn change_password(
         user.id().to_string(),
         None,
         format!(
-            "{} changed their password and revoked {} active session(s)",
-            user.profile.username, revoked_sessions
+            "{} changed their password and revoked {} active session(s) and {} personal API token(s)",
+            user.profile.username, revoked.revoked_sessions, revoked.revoked_api_tokens
         ),
         Some(vec![user.id()]),
         EventSeverity::Warning,
@@ -782,7 +799,8 @@ async fn change_password(
         expires_at,
         pqc_transport: pqc_transport.to_owned(),
         token_signature_algorithm: PQC_SIG_ALGORITHM.to_owned(),
-        revoked_sessions,
+        revoked_sessions: revoked.revoked_sessions,
+        revoked_api_tokens: revoked.revoked_api_tokens,
         user: refreshed_user,
     }))
 }
@@ -2416,6 +2434,7 @@ struct AuditListQuery {
     actor_role: Option<String>,
     action: Option<String>,
     resource_kind: Option<String>,
+    resource_id: Option<String>,
     from: Option<Timestamp>,
     to: Option<Timestamp>,
 }
@@ -2436,6 +2455,7 @@ async fn list_audit(
                 actor_role: query.actor_role,
                 action: query.action,
                 resource_kind: query.resource_kind,
+                resource_id: query.resource_id,
                 from: query.from,
                 to: query.to,
             })
@@ -2451,34 +2471,75 @@ struct AuditExportQuery {
     actor_role: Option<String>,
     action: Option<String>,
     resource_kind: Option<String>,
+    resource_id: Option<String>,
     from: Option<Timestamp>,
     to: Option<Timestamp>,
 }
 
+const AUDIT_CSV_HEADER: &str = "seq,id,occurred_at,actor_id,actor_role,action,resource_kind,resource_id,metadata,prev_hash,entry_hash,pqc_key_id,pqc_algorithm,pqc_signature_b64\r\n";
+
+fn estimated_audit_entry_bytes(entries: &[AuditEntry]) -> usize {
+    if entries
+        .first()
+        .and_then(|entry| entry.pqc_signature_b64.as_ref())
+        .is_some()
+    {
+        6 * 1024
+    } else {
+        512
+    }
+}
+
+/// Neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, tab, CR, LF, or leading
+/// whitespace before `=`, `+`, `-`, `@`) and apply RFC 4180 CSV quoting when needed,
+/// appending directly into `out`.
+fn push_sanitized_csv_cell(out: &mut String, value: &str) {
+    let needs_neutralize = value.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
+        || value.trim_start().starts_with(['=', '+', '-', '@']);
+    let needs_quote = value.contains([',', '"', '\n', '\r']);
+    if needs_quote {
+        out.push('"');
+        if needs_neutralize {
+            out.push('\'');
+        }
+        for ch in value.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
+    } else {
+        if needs_neutralize {
+            out.push('\'');
+        }
+        out.push_str(value);
+    }
+}
+
 /// Neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, tab, CR, LF, or leading
 /// whitespace before `=`, `+`, `-`, `@`) and apply RFC 4180 CSV quoting when needed.
+#[cfg(test)]
 fn sanitize_csv_cell(value: &str) -> String {
-    let neutralized = if value.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
-        || value.trim_start().starts_with(['=', '+', '-', '@'])
-    {
-        format!("'{value}")
-    } else {
-        value.to_owned()
-    };
-    if neutralized.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", neutralized.replace('"', "\"\""))
-    } else {
-        neutralized
-    }
+    let mut out = String::with_capacity(value.len());
+    push_sanitized_csv_cell(&mut out, value);
+    out
 }
 
 /// Render audit entries as RFC 4180 CSV while respecting `max_bytes`.
 ///
 /// Returns `(csv_body, emitted_count, truncated_by_bytes)`.
 fn render_audit_csv(entries: &[AuditEntry], max_bytes: usize) -> (String, usize, bool) {
-    let mut out = String::from(
-        "seq,id,occurred_at,actor_id,actor_role,action,resource_kind,resource_id,metadata,prev_hash,entry_hash,pqc_key_id,pqc_algorithm,pqc_signature_b64\r\n",
-    );
+    let per_entry = estimated_audit_entry_bytes(entries);
+    let initial_capacity = AUDIT_CSV_HEADER
+        .len()
+        .saturating_add(entries.len().saturating_mul(per_entry))
+        .min(max_bytes)
+        .max(AUDIT_CSV_HEADER.len());
+    let mut out = String::with_capacity(initial_capacity);
+    out.push_str(AUDIT_CSV_HEADER);
+    let mut row = String::with_capacity(per_entry.min(max_bytes));
     let mut emitted = 0usize;
     let mut truncated_by_bytes = false;
 
@@ -2507,12 +2568,12 @@ fn render_audit_csv(entries: &[AuditEntry], max_bytes: usize) -> (String, usize,
             pqc_algorithm,
             pqc_signature_b64,
         ];
-        let mut row = String::new();
+        row.clear();
         for (idx, field) in fields.iter().enumerate() {
             if idx > 0 {
                 row.push(',');
             }
-            row.push_str(&sanitize_csv_cell(field));
+            push_sanitized_csv_cell(&mut row, field);
         }
         row.push_str("\r\n");
 
@@ -2531,12 +2592,22 @@ fn render_audit_csv(entries: &[AuditEntry], max_bytes: usize) -> (String, usize,
 ///
 /// Returns `(json_body, emitted_count, truncated_by_bytes)`.
 fn render_audit_json(entries: &[AuditEntry], max_bytes: usize) -> Result<(String, usize, bool)> {
-    let mut out = String::from("[");
+    let per_entry = estimated_audit_entry_bytes(entries);
+    let initial_capacity = 2usize
+        .saturating_add(entries.len().saturating_mul(per_entry))
+        .min(max_bytes)
+        .max(2);
+    let mut out = String::with_capacity(initial_capacity);
+    out.push('[');
+    let mut entry_buf = Vec::with_capacity(per_entry.min(max_bytes));
     let mut emitted = 0usize;
     let mut truncated_by_bytes = false;
 
     for entry in entries {
-        let encoded = serde_json::to_string(entry)
+        entry_buf.clear();
+        serde_json::to_writer(&mut entry_buf, entry)
+            .map_err(|e| ServerError::Internal(format!("failed to serialize audit export: {e}")))?;
+        let encoded = std::str::from_utf8(&entry_buf)
             .map_err(|e| ServerError::Internal(format!("failed to serialize audit export: {e}")))?;
         let sep_len = usize::from(emitted > 0);
         // Reserve 1 byte for the closing `]`.
@@ -2552,7 +2623,7 @@ fn render_audit_json(entries: &[AuditEntry], max_bytes: usize) -> Result<(String
         if emitted > 0 {
             out.push(',');
         }
-        out.push_str(&encoded);
+        out.push_str(encoded);
         emitted = emitted.saturating_add(1);
     }
 
@@ -2585,12 +2656,13 @@ async fn export_audit(
         actor_role: query.actor_role,
         action: query.action,
         resource_kind: query.resource_kind,
+        resource_id: query.resource_id,
         from: query.from,
         to: query.to,
     }
     .normalized()?;
 
-    let _export_permit = state
+    let export_permit = state
         .audit_export_semaphore
         .clone()
         .try_acquire_owned()
@@ -2610,28 +2682,56 @@ async fn export_audit(
         .await?;
 
     let max_bytes = state.audit_export_max_bytes;
-    let (content_type, disposition, body, emitted_count, bytes_truncated) = if format == "json" {
-        let (json_body, emitted, truncated_by_bytes) =
-            render_audit_json(&exported.entries, max_bytes)?;
+    let is_json = format == "json";
+    let (content_type, disposition) = if is_json {
         (
             HeaderValue::from_static("application/json; charset=utf-8"),
             HeaderValue::from_static("attachment; filename=\"unbak-audit-log.json\""),
-            json_body,
-            emitted,
-            truncated_by_bytes,
         )
     } else {
-        let (csv_body, emitted, truncated_by_bytes) =
-            render_audit_csv(&exported.entries, max_bytes);
         (
             HeaderValue::from_static("text/csv; charset=utf-8"),
             HeaderValue::from_static("attachment; filename=\"unbak-audit-log.csv\""),
-            csv_body,
-            emitted,
-            truncated_by_bytes,
         )
     };
+    let entries = exported.entries;
+    #[cfg(test)]
+    let blocking_gate = state
+        .audit_export_blocking_gate
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    let (body, emitted_count, bytes_truncated) = tokio::task::spawn_blocking(move || {
+        // Keep the concurrency permit alive for the full duration of blocking
+        // serialization even if the caller's future is cancelled or times out,
+        // and release it once rendering finishes (before `append_audit`).
+        let _permit = export_permit;
+        #[cfg(test)]
+        if let Some((entered, release)) = blocking_gate {
+            entered.wait();
+            release.wait();
+        }
+        if is_json {
+            render_audit_json(&entries, max_bytes)
+        } else {
+            Ok(render_audit_csv(&entries, max_bytes))
+        }
+    })
+    .await
+    .map_err(|err| ServerError::Internal(format!("audit export task failed: {err}")))??;
     let truncated = exported.truncated || bytes_truncated;
+
+    #[cfg(test)]
+    let after_render_gate = state
+        .audit_export_after_render_gate
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    #[cfg(test)]
+    if let Some((entered, release)) = after_render_gate {
+        entered.notify_one();
+        release.notified().await;
+    }
 
     state
         .store
@@ -2651,6 +2751,7 @@ async fn export_audit(
                 "actor_role": params.actor_role,
                 "action": params.action,
                 "resource_kind": params.resource_kind,
+                "resource_id": params.resource_id,
                 "from": params.from.map(|t| t.to_string()),
                 "to": params.to.map(|t| t.to_string()),
             }),
@@ -2949,5 +3050,262 @@ mod audit_export_tests {
                 .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
                 .is_none()
         );
+    }
+
+    async fn login_admin_for_export_test(
+        app: &axum::Router,
+        username: &str,
+        password: &str,
+    ) -> String {
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode, header};
+        use tower::ServiceExt;
+
+        let login_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "username": username,
+                    "password": password,
+                })
+                .to_string(),
+            ))
+            .expect("build login request");
+        let login_resp = app.clone().oneshot(login_req).await.expect("login");
+        assert_eq!(login_resp.status(), StatusCode::OK);
+        let login_bytes = axum::body::to_bytes(login_resp.into_body(), usize::MAX)
+            .await
+            .expect("read login body");
+        let login_json: serde_json::Value =
+            serde_json::from_slice(&login_bytes).expect("parse login json");
+        login_json["access_token"]
+            .as_str()
+            .expect("access_token")
+            .to_owned()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn export_audit_offloads_serialization_to_blocking_thread_and_holds_permit_on_cancel() {
+        use super::{AppState, build_router};
+        use crate::auth::{hash_password, secret_string};
+        use crate::models::Role;
+        use crate::store::{MetadataStore, NewUser};
+        use crate::store_memory::InMemoryStore;
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode, header};
+        use std::sync::{Arc, Barrier};
+        use tower::ServiceExt;
+
+        let store = Arc::new(InMemoryStore::new());
+        let password = "Synthetic-Blocking-Pass-1!";
+        let password_hash = hash_password(&secret_string(password)).expect("hash password");
+        store
+            .create_user(NewUser {
+                username: "export.blocking.admin".to_owned(),
+                display_name: "Export Blocking Admin".to_owned(),
+                password_hash,
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("create admin");
+
+        let state = AppState::new(store).with_audit_export_concurrency_limit(1);
+        let export_semaphore = state.audit_export_semaphore.clone();
+        let blocking_gate_slot = state.audit_export_blocking_gate.clone();
+        let app = build_router(state);
+        let raw_token = login_admin_for_export_test(&app, "export.blocking.admin", password).await;
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        *blocking_gate_slot.lock().expect("lock gate") =
+            Some((Arc::clone(&entered), Arc::clone(&release)));
+
+        let app_export = app.clone();
+        let token_export = raw_token.clone();
+        let export_handle = tokio::spawn(async move {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/audit/export?format=csv")
+                .header(header::AUTHORIZATION, format!("Bearer {token_export}"))
+                .body(Body::empty())
+                .expect("build export request");
+            app_export.oneshot(req).await.expect("export response")
+        });
+
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .expect("wait for blocking serialization entry");
+
+        // The single Tokio async worker remains responsive while serialization runs on the
+        // blocking thread pool.
+        let health_req = Request::builder()
+            .method(Method::GET)
+            .uri("/healthz")
+            .body(Body::empty())
+            .expect("build healthz request");
+        let health_resp = app.clone().oneshot(health_req).await.expect("healthz");
+        assert_eq!(health_resp.status(), StatusCode::OK);
+
+        // Concurrency permit is occupied while serialization runs.
+        assert_eq!(export_semaphore.available_permits(), 0);
+        let concurrent_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/audit/export?format=json")
+            .header(header::AUTHORIZATION, format!("Bearer {raw_token}"))
+            .body(Body::empty())
+            .expect("build concurrent export request");
+        let concurrent_resp = app
+            .clone()
+            .oneshot(concurrent_req)
+            .await
+            .expect("concurrent export");
+        assert_eq!(concurrent_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Simulate client disconnect / HTTP timeout cancellation mid-serialization: the permit
+        // must stay held inside `spawn_blocking` until the blocking closure exits.
+        export_handle.abort();
+        let join_err = export_handle.await.expect_err("export should be cancelled");
+        assert!(join_err.is_cancelled());
+        assert_eq!(
+            export_semaphore.available_permits(),
+            0,
+            "permit must stay held until the blocking serialization closure exits"
+        );
+
+        *blocking_gate_slot.lock().expect("clear gate") = None;
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("release blocking serialization");
+        let permit = export_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("permit released once blocking closure finishes");
+        drop(permit);
+
+        let follow_up_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/audit/export?format=json")
+            .header(header::AUTHORIZATION, format!("Bearer {raw_token}"))
+            .body(Body::empty())
+            .expect("build follow-up request");
+        let follow_up_resp = app.oneshot(follow_up_req).await.expect("follow-up export");
+        assert_eq!(follow_up_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn export_audit_releases_permit_after_serialization_before_append_audit() {
+        use super::{AppState, build_router};
+        use crate::auth::{hash_password, secret_string};
+        use crate::models::Role;
+        use crate::store::{MetadataStore, NewUser};
+        use crate::store_memory::InMemoryStore;
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode, header};
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        use tower::ServiceExt;
+
+        let store = Arc::new(InMemoryStore::new());
+        let password = "Synthetic-Permit-Pass-1!";
+        let password_hash = hash_password(&secret_string(password)).expect("hash password");
+        store
+            .create_user(NewUser {
+                username: "export.permit.admin".to_owned(),
+                display_name: "Export Permit Admin".to_owned(),
+                password_hash,
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("create admin");
+
+        let state = AppState::new(store).with_audit_export_concurrency_limit(1);
+        let export_semaphore = state.audit_export_semaphore.clone();
+        let after_render_gate_slot = state.audit_export_after_render_gate.clone();
+        let app = build_router(state);
+        let raw_token = login_admin_for_export_test(&app, "export.permit.admin", password).await;
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *after_render_gate_slot.lock().expect("lock after_render") =
+            Some((Arc::clone(&entered), Arc::clone(&release)));
+
+        let app_export = app.clone();
+        let token_export = raw_token.clone();
+        let export_handle = tokio::spawn(async move {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/audit/export?format=json")
+                .header(header::AUTHORIZATION, format!("Bearer {token_export}"))
+                .body(Body::empty())
+                .expect("build export request");
+            app_export.oneshot(req).await.expect("export response")
+        });
+
+        entered.notified().await;
+        // Serialization has finished and `append_audit` has not run yet: the permit must
+        // already be released so another export is not blocked by `append_audit`.
+        assert_eq!(
+            export_semaphore.available_permits(),
+            1,
+            "export permit must be dropped before append_audit"
+        );
+
+        *after_render_gate_slot.lock().expect("clear after_render") = None;
+        release.notify_one();
+
+        let resp = export_handle.await.expect("join export");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(export_semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn large_audit_export_spawn_blocking_matches_inline_output_and_keeps_worker_polling() {
+        // Build 2,000 synthetic PQC-signed-sized audit entries (~5.5 KiB each, ~11 MiB total)
+        // to verify `spawn_blocking` offload produces byte-identical CSV and JSON output without
+        // relying on wall-clock timing assertions (offload concurrency is barrier-verified above).
+        let pqc_sig = "A".repeat(4412);
+        let entries: Vec<AuditEntry> = (1..=2_000u64)
+            .map(|seq| AuditEntry {
+                id: Uuid::new_v4(),
+                seq,
+                occurred_at: Timestamp::now(),
+                actor_id: Some(Uuid::new_v4()),
+                actor_role: "admin".to_owned(),
+                action: "policy.version.approve".to_owned(),
+                resource_kind: "policy_version".to_owned(),
+                resource_id: format!("pv-{seq}"),
+                metadata: json!({"note": format!("synthetic-entry-{seq}, \"quoted\""), "seq": seq}),
+                prev_hash: "0".repeat(64),
+                entry_hash: "a".repeat(64),
+                pqc_key_id: Some("pqc-key-1".to_owned()),
+                pqc_algorithm: Some("ML-DSA-65".to_owned()),
+                pqc_signature_b64: Some(pqc_sig.clone()),
+            })
+            .collect();
+
+        let max_bytes = crate::store::MAX_AUDIT_EXPORT_BYTES;
+        let (inline_csv, inline_csv_count, inline_csv_trunc) =
+            render_audit_csv(&entries, max_bytes);
+        let (inline_json, inline_json_count, inline_json_trunc) =
+            render_audit_json(&entries, max_bytes).expect("inline json");
+
+        let ((blocking_csv, blocking_csv_count, blocking_csv_trunc), (blocking_json, blocking_json_count, blocking_json_trunc)) =
+            tokio::task::spawn_blocking(move || {
+                let csv = render_audit_csv(&entries, max_bytes);
+                let json = render_audit_json(&entries, max_bytes).expect("blocking json");
+                (csv, json)
+            })
+            .await
+            .expect("join blocking export");
+
+        assert_eq!(inline_csv_count, blocking_csv_count);
+        assert_eq!(inline_csv_trunc, blocking_csv_trunc);
+        assert_eq!(inline_csv, blocking_csv);
+        assert_eq!(inline_json_count, blocking_json_count);
+        assert_eq!(inline_json_trunc, blocking_json_trunc);
+        assert_eq!(inline_json, blocking_json);
     }
 }

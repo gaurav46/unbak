@@ -60,6 +60,18 @@ struct ServerArgs {
     #[arg(long, requires = "bootstrap_approver_user")]
     bootstrap_approver_password_file: Option<std::path::PathBuf>,
 
+    /// Optional bootstrap worker username (provisions a service account with the built-in
+    /// `operator` role: `catalog:read`, `connections:manage`, `pipelines:manage`,
+    /// `pipelines:dry_run`, and `runs:execute`); requires `--bootstrap-worker-password-file`
+    /// (both flags must be provided together).
+    #[arg(long, requires = "bootstrap_worker_password_file")]
+    bootstrap_worker_user: Option<String>,
+
+    /// Path to a file containing the bootstrap worker password; requires `--bootstrap-worker-user`
+    /// (both flags must be provided together).
+    #[arg(long, requires = "bootstrap_worker_user")]
+    bootstrap_worker_password_file: Option<std::path::PathBuf>,
+
     /// Explicit allowed directory prefix for absolute local `mssql-bak` connection paths.
     #[arg(long)]
     allowed_backup_dir: Option<std::path::PathBuf>,
@@ -183,6 +195,30 @@ where
         (Some(_), None) | (None, Some(_)) => {
             anyhow::bail!(
                 "--bootstrap-approver-user and --bootstrap-approver-password-file must be provided together"
+            );
+        }
+        (None, None) => {}
+    }
+
+    match (
+        args.bootstrap_worker_user.as_ref(),
+        args.bootstrap_worker_password_file.as_ref(),
+    ) {
+        (Some(username), Some(pw_path)) => {
+            bootstrap_account(
+                &store,
+                username,
+                "Bootstrap Worker",
+                pw_path,
+                vec![Role::Operator],
+            )
+            .await?;
+            bootstrapped_users += 1;
+            tracing::info!(username = %username, "bootstrapped local operator worker user");
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!(
+                "--bootstrap-worker-user and --bootstrap-worker-password-file must be provided together"
             );
         }
         (None, None) => {}
@@ -335,7 +371,10 @@ where
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("unbak_server=info,warn")),
+        )
         .init();
 
     let args = ServerArgs::parse();
@@ -463,6 +502,18 @@ mod tests {
             ])
             .is_err()
         );
+        assert!(
+            ServerArgs::try_parse_from(["unbak-server", "--bootstrap-worker-user", "bootworker"])
+                .is_err()
+        );
+        assert!(
+            ServerArgs::try_parse_from([
+                "unbak-server",
+                "--bootstrap-worker-password-file",
+                "/tmp/worker.pw",
+            ])
+            .is_err()
+        );
 
         use clap::CommandFactory as _;
         let help = ServerArgs::command().render_help().to_string();
@@ -476,6 +527,11 @@ mod tests {
                 && help.contains("requires `--bootstrap-approver-user`"),
             "CLI --help should document approver bootstrap flag pairing:\n{help}"
         );
+        assert!(
+            help.contains("requires `--bootstrap-worker-password-file`")
+                && help.contains("requires `--bootstrap-worker-user`"),
+            "CLI --help should document worker bootstrap flag pairing:\n{help}"
+        );
     }
 
     #[tokio::test]
@@ -487,6 +543,8 @@ mod tests {
             bootstrap_admin_password_file: None,
             bootstrap_approver_user: None,
             bootstrap_approver_password_file: None,
+            bootstrap_worker_user: None,
+            bootstrap_worker_password_file: None,
             allowed_backup_dir: None,
             probe_allow_private_networks: false,
         };
@@ -501,6 +559,8 @@ mod tests {
                     bootstrap_admin_password_file: None,
                     bootstrap_approver_user: None,
                     bootstrap_approver_password_file: None,
+                    bootstrap_worker_user: None,
+                    bootstrap_worker_password_file: None,
                     allowed_backup_dir: None,
                     probe_allow_private_networks: false,
                 }
@@ -514,6 +574,8 @@ mod tests {
                     bootstrap_admin_password_file: None,
                     bootstrap_approver_user: None,
                     bootstrap_approver_password_file: None,
+                    bootstrap_worker_user: None,
+                    bootstrap_worker_password_file: None,
                     allowed_backup_dir: None,
                     probe_allow_private_networks: false,
                 }
@@ -527,6 +589,8 @@ mod tests {
                     bootstrap_admin_password_file: None,
                     bootstrap_approver_user: None,
                     bootstrap_approver_password_file: None,
+                    bootstrap_worker_user: None,
+                    bootstrap_worker_password_file: None,
                     allowed_backup_dir: None,
                     probe_allow_private_networks: false,
                 }
@@ -542,6 +606,38 @@ mod tests {
                     bootstrap_admin_password_file: None,
                     bootstrap_approver_user: None,
                     bootstrap_approver_password_file: None,
+                    bootstrap_worker_user: None,
+                    bootstrap_worker_password_file: None,
+                    allowed_backup_dir: None,
+                    probe_allow_private_networks: false,
+                }
+            },
+            ServerArgs {
+                bootstrap_worker_user: Some("bootworker".to_owned()),
+                ..ServerArgs {
+                    bind: base.bind,
+                    cors_origins: Vec::new(),
+                    bootstrap_admin_user: None,
+                    bootstrap_admin_password_file: None,
+                    bootstrap_approver_user: None,
+                    bootstrap_approver_password_file: None,
+                    bootstrap_worker_user: None,
+                    bootstrap_worker_password_file: None,
+                    allowed_backup_dir: None,
+                    probe_allow_private_networks: false,
+                }
+            },
+            ServerArgs {
+                bootstrap_worker_password_file: Some(std::path::PathBuf::from("/tmp/worker.pw")),
+                ..ServerArgs {
+                    bind: base.bind,
+                    cors_origins: Vec::new(),
+                    bootstrap_admin_user: None,
+                    bootstrap_admin_password_file: None,
+                    bootstrap_approver_user: None,
+                    bootstrap_approver_password_file: None,
+                    bootstrap_worker_user: None,
+                    bootstrap_worker_password_file: None,
                     allowed_backup_dir: None,
                     probe_allow_private_networks: false,
                 }
@@ -617,6 +713,24 @@ mod tests {
                 err.to_string().contains(pw_path.to_str().expect("str")),
                 "approver error should identify password file path, got: {err}"
             );
+
+            let worker_args = ServerArgs::try_parse_from([
+                "unbak-server",
+                "--bind",
+                "127.0.0.1:0",
+                "--bootstrap-worker-user",
+                "bootworker",
+                "--bootstrap-worker-password-file",
+                pw_path.to_str().expect("str"),
+            ])
+            .expect("parse worker args");
+            let err = build_app(&worker_args, CancellationToken::new())
+                .await
+                .expect_err("empty/whitespace worker password file must fail");
+            assert!(
+                err.to_string().contains(pw_path.to_str().expect("str")),
+                "worker error should identify password file path, got: {err}"
+            );
         }
 
         // Empty and whitespace-only usernames must fail before user creation.
@@ -640,7 +754,132 @@ mod tests {
                 err.to_string().contains("bootstrap username"),
                 "error should mention bootstrap username, got: {err}"
             );
+
+            let worker_args = ServerArgs::try_parse_from([
+                "unbak-server",
+                "--bind",
+                "127.0.0.1:0",
+                "--bootstrap-worker-user",
+                bad_user,
+                "--bootstrap-worker-password-file",
+                valid_pw.to_str().expect("str"),
+            ])
+            .expect("parse worker args with bad username");
+            let err = build_app(&worker_args, CancellationToken::new())
+                .await
+                .expect_err("empty/whitespace worker username must fail");
+            assert!(
+                err.to_string().contains("bootstrap username"),
+                "worker error should mention bootstrap username, got: {err}"
+            );
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn build_app_bootstraps_worker_account_with_exactly_the_operator_role() {
+        let tmp = std::env::temp_dir().join(format!(
+            "unbak-server-bootstrap-worker-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let worker_pw_path = tmp.join("worker.pw");
+        std::fs::write(&worker_pw_path, "synthetic-worker-pass-1\n").expect("write worker pw");
+
+        let args = ServerArgs::try_parse_from([
+            "unbak-server",
+            "--bind",
+            "127.0.0.1:0",
+            "--bootstrap-worker-user",
+            "worker",
+            "--bootstrap-worker-password-file",
+            worker_pw_path.to_str().expect("str"),
+        ])
+        .expect("parse worker args");
+        let app = build_app(&args, CancellationToken::new())
+            .await
+            .expect("build_app with bootstrap worker");
+
+        // Log in as the bootstrapped worker account via POST /api/auth/login.
+        let login_resp = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/api/auth/login")
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"username":"worker","password":"synthetic-worker-pass-1"}"#,
+                    ))
+                    .expect("build login request"),
+            )
+            .await
+            .expect("login response");
+        assert_eq!(login_resp.status(), http::StatusCode::OK);
+        let login_bytes = axum::body::to_bytes(login_resp.into_body(), usize::MAX)
+            .await
+            .expect("read login body");
+        let login_json: serde_json::Value =
+            serde_json::from_slice(&login_bytes).expect("parse login json");
+        let token = login_json["access_token"]
+            .as_str()
+            .expect("access_token string");
+        assert!(token.starts_with("unbak_pqt_"));
+        let roles = login_json["user"]["roles"]
+            .as_array()
+            .expect("user roles array");
+        assert_eq!(roles, &[serde_json::json!("operator")]);
+        // Pin the documented access: exactly the built-in Operator permissions, nothing more.
+        let mut permissions: Vec<&str> = login_json["user"]["permissions"]
+            .as_array()
+            .expect("user permissions array")
+            .iter()
+            .map(|p| p.as_str().expect("permission string"))
+            .collect();
+        permissions.sort_unstable();
+        assert_eq!(
+            permissions,
+            [
+                "catalog:read",
+                "connections:manage",
+                "pipelines:dry_run",
+                "pipelines:manage",
+                "runs:execute",
+            ]
+        );
+
+        // Worker account holds Permission::RunsExecute and can lease partitions.
+        let lease_resp = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/api/worker/lease")
+                    .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"worker_id":"worker-1","lease_ttl_secs":30}"#,
+                    ))
+                    .expect("build lease request"),
+            )
+            .await
+            .expect("lease response");
+        assert_eq!(lease_resp.status(), http::StatusCode::OK);
+
+        // Worker account is denied admin-only routes (no Role::Admin / Permission::UsersManage).
+        let users_resp = app
+            .oneshot(
+                http::Request::builder()
+                    .method(http::Method::GET)
+                    .uri("/api/users")
+                    .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .expect("build users request"),
+            )
+            .await
+            .expect("users response");
+        assert_eq!(users_resp.status(), http::StatusCode::FORBIDDEN);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

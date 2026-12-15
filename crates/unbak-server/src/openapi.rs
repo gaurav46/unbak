@@ -967,6 +967,13 @@ fn build_paths() -> Value {
             "schema": { "type": "string" }
         },
         {
+            "name": "resource_id",
+            "in": "query",
+            "required": false,
+            "description": "Filter by exact target resource ID (case-insensitive, e.g. policy UUID or table name)",
+            "schema": { "type": "string" }
+        },
+        {
             "name": "from",
             "in": "query",
             "required": false,
@@ -1501,7 +1508,8 @@ fn build_schemas() -> Value {
                 "current_password": { "type": ["string", "null"], "format": "password" },
                 "pqc_encrypted_current_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] },
                 "new_password": { "type": ["string", "null"], "format": "password" },
-                "pqc_encrypted_new_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }
+                "pqc_encrypted_new_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] },
+                "revoke_api_tokens": { "type": "boolean", "default": false }
             }
         }),
     );
@@ -1509,7 +1517,7 @@ fn build_schemas() -> Value {
         "ChangePasswordResponse",
         json!({
             "type": "object",
-            "required": ["access_token", "token_type", "expires_at", "pqc_transport", "token_signature_algorithm", "revoked_sessions", "user"],
+            "required": ["access_token", "token_type", "expires_at", "pqc_transport", "token_signature_algorithm", "revoked_sessions", "revoked_api_tokens", "user"],
             "properties": {
                 "access_token": { "type": "string" },
                 "token_type": { "type": "string" },
@@ -1517,6 +1525,7 @@ fn build_schemas() -> Value {
                 "pqc_transport": { "type": "string" },
                 "token_signature_algorithm": { "type": "string" },
                 "revoked_sessions": { "type": "integer", "minimum": 0 },
+                "revoked_api_tokens": { "type": "integer", "minimum": 0 },
                 "user": ref_schema("UserProfile")
             }
         }),

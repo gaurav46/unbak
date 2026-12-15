@@ -5,6 +5,7 @@
 use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -70,14 +71,15 @@ use crate::store::{
     ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
     DEFAULT_RUNS_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
     MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
-    MAX_RUNS_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser, RunListParams,
-    SchemaChangeListParams, builtin_classification_rule_packs, compute_schema_drift,
-    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
-    is_builtin_rule_pack_id, policy_definition_references_change, reject_credential_keys_in_config,
-    render_duckdb_views_sql, sanitize_error_detail, validate_api_token_request,
-    validate_connection_config, validate_custom_rule_pack, validate_object_store_url,
-    validate_password_strength, validate_policy_definition, validate_policy_definition_with_lookup,
-    validate_role_slug, validate_username,
+    MAX_RUNS_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser,
+    PasswordChangeRevocations, RunListParams, SchemaChangeListParams,
+    builtin_classification_rule_packs, compute_schema_drift, format_schema_drift_warning,
+    has_full_admin_permissions, hash_policy_definition, is_builtin_rule_pack_id,
+    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
+    sanitize_error_detail, validate_api_token_request, validate_connection_config,
+    validate_custom_rule_pack, validate_object_store_url, validate_password_strength,
+    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
+    validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -103,6 +105,11 @@ fn matches_audit_filters(entry: &AuditEntry, params: &AuditListParams) -> bool {
     }
     if let Some(ref resource_kind) = params.resource_kind
         && !entry.resource_kind.eq_ignore_ascii_case(resource_kind)
+    {
+        return false;
+    }
+    if let Some(ref resource_id) = params.resource_id
+        && !entry.resource_id.eq_ignore_ascii_case(resource_id)
     {
         return false;
     }
@@ -874,6 +881,7 @@ fn insert_lineage_edge_if_absent(
 }
 
 type SnapshotOrderKey = (Timestamp, Uuid);
+type SuggestionOrderKey = (String, String, Uuid);
 
 #[derive(Debug, Clone)]
 struct ColumnCatalogLocation {
@@ -899,6 +907,8 @@ struct StoreInner {
     connections: BTreeMap<Uuid, Connection>,
     sinks: BTreeMap<Uuid, SinkRecord>,
     snapshots: BTreeMap<Uuid, SourceSnapshot>,
+    snapshots_by_connection: BTreeMap<Uuid, BTreeSet<SnapshotOrderKey>>,
+    snapshot_keys_by_connection: HashMap<(Uuid, String), Uuid>,
     discovery_jobs: BTreeMap<Uuid, DiscoveryJob>,
     pending_discovery_jobs: BTreeSet<(Timestamp, Uuid)>,
     discovery_lease_expiries: BTreeSet<(Timestamp, Uuid)>,
@@ -911,6 +921,7 @@ struct StoreInner {
     latest_classifications_by_connection: BTreeMap<Uuid, LatestConnectionClassifications>,
     doc_entries: BTreeMap<String, DocEntry>,
     suggestions: BTreeMap<Uuid, ClassificationSuggestion>,
+    suggestions_by_snapshot: BTreeMap<Uuid, BTreeSet<SuggestionOrderKey>>,
     unmasked_samples: BTreeMap<Uuid, Sensitive<Zeroizing<Vec<String>>>>,
     classifications: BTreeMap<Uuid, Vec<ClassificationRecord>>,
     custom_rule_packs: BTreeMap<Uuid, ClassificationRulePackRecord>,
@@ -1003,6 +1014,8 @@ impl StoreInner {
             connections: BTreeMap::new(),
             sinks: BTreeMap::new(),
             snapshots: BTreeMap::new(),
+            snapshots_by_connection: BTreeMap::new(),
+            snapshot_keys_by_connection: HashMap::new(),
             discovery_jobs: BTreeMap::new(),
             pending_discovery_jobs: BTreeSet::new(),
             discovery_lease_expiries: BTreeSet::new(),
@@ -1015,6 +1028,7 @@ impl StoreInner {
             latest_classifications_by_connection: BTreeMap::new(),
             doc_entries: BTreeMap::new(),
             suggestions: BTreeMap::new(),
+            suggestions_by_snapshot: BTreeMap::new(),
             unmasked_samples: BTreeMap::new(),
             classifications: BTreeMap::new(),
             custom_rule_packs: BTreeMap::new(),
@@ -1329,20 +1343,41 @@ impl StoreInner {
         }
     }
 
-    fn revoke_user_tokens_locked(&mut self, user_id: Uuid) -> u32 {
+    fn revoke_user_tokens_locked(
+        &mut self,
+        user_id: Uuid,
+        revoke_api_tokens: bool,
+    ) -> PasswordChangeRevocations {
         let now = Timestamp::now();
-        let mut revoked_count: u32 = 0;
+        let mut revoked_sessions: u32 = 0;
+        let mut revoked_api_tokens: u32 = 0;
         if let Some(hashes) = self.user_tokens.remove(&user_id) {
+            let mut retained = HashSet::new();
             for key in hashes {
+                let is_personal = self
+                    .tokens_by_hash
+                    .get(&key)
+                    .is_some_and(|tok| tok.personal_token_id.is_some());
+                if is_personal && !revoke_api_tokens {
+                    retained.insert(key);
+                    continue;
+                }
                 if let Some(tok) = self.tokens_by_hash.remove(&key) {
                     self.token_expiries.remove(&(tok.expires_at, key.0));
                     if tok.expires_at > now {
-                        revoked_count = revoked_count.saturating_add(1);
+                        if tok.personal_token_id.is_some() {
+                            revoked_api_tokens = revoked_api_tokens.saturating_add(1);
+                        } else {
+                            revoked_sessions = revoked_sessions.saturating_add(1);
+                        }
                     }
                 }
             }
+            if !retained.is_empty() {
+                self.user_tokens.insert(user_id, retained);
+            }
         }
-        if let Some(ids) = self.user_personal_tokens.get(&user_id) {
+        if revoke_api_tokens && let Some(ids) = self.user_personal_tokens.get(&user_id) {
             for id in ids {
                 if let Some(tok) = self.personal_tokens.get_mut(id)
                     && tok.revoked_at.is_none()
@@ -1352,7 +1387,10 @@ impl StoreInner {
                 }
             }
         }
-        revoked_count
+        PasswordChangeRevocations {
+            revoked_sessions,
+            revoked_api_tokens,
+        }
     }
 
     fn insert_run(&mut self, mut run: Run) {
@@ -1799,6 +1837,62 @@ impl StoreInner {
         } else {
             columns.insert(column_name.to_owned(), (order_key, label));
         }
+    }
+
+    fn insert_snapshot(&mut self, snapshot: SourceSnapshot) {
+        let id = snapshot.id;
+        let connection_id = snapshot.connection_id;
+        let order_key = (snapshot.discovered_at, id);
+        let snapshot_key = snapshot.snapshot_key.clone();
+        if let Some(prev) = self.snapshots.insert(id, snapshot) {
+            if let Some(entries) = self.snapshots_by_connection.get_mut(&prev.connection_id) {
+                entries.remove(&(prev.discovered_at, prev.id));
+                if entries.is_empty() {
+                    self.snapshots_by_connection.remove(&prev.connection_id);
+                }
+            }
+            self.snapshot_keys_by_connection
+                .remove(&(prev.connection_id, prev.snapshot_key));
+        }
+        self.snapshots_by_connection
+            .entry(connection_id)
+            .or_default()
+            .insert(order_key);
+        self.snapshot_keys_by_connection
+            .insert((connection_id, snapshot_key), id);
+    }
+
+    fn latest_snapshot_id_for_connection(&self, connection_id: Uuid) -> Option<Uuid> {
+        self.snapshots_by_connection
+            .get(&connection_id)
+            .and_then(|entries| entries.last().map(|(_, snap_id)| *snap_id))
+    }
+
+    fn insert_suggestion(
+        &mut self,
+        suggestion: ClassificationSuggestion,
+        unmasked_samples: Sensitive<Zeroizing<Vec<String>>>,
+    ) {
+        let id = suggestion.id;
+        let snapshot_id = suggestion.snapshot_id;
+        let order_key = (
+            suggestion.table_ref.clone(),
+            suggestion.column_name.clone(),
+            id,
+        );
+        if let Some(prev) = self.suggestions.insert(id, suggestion)
+            && let Some(entries) = self.suggestions_by_snapshot.get_mut(&prev.snapshot_id)
+        {
+            entries.remove(&(prev.table_ref, prev.column_name, prev.id));
+            if entries.is_empty() {
+                self.suggestions_by_snapshot.remove(&prev.snapshot_id);
+            }
+        }
+        self.suggestions_by_snapshot
+            .entry(snapshot_id)
+            .or_default()
+            .insert(order_key);
+        self.unmasked_samples.insert(id, unmasked_samples);
     }
 
     fn index_snapshot_catalog(&mut self, snapshot: &SourceSnapshot, tables: &[CatalogTableDto]) {
@@ -2353,6 +2447,10 @@ fn plan_deterministic_partitions(
 
 #[async_trait]
 impl MetadataStore for InMemoryStore {
+    fn allowed_backup_dir(&self) -> Option<&std::path::Path> {
+        self.allowed_backup_dir.as_deref()
+    }
+
     async fn create_user(&self, user: NewUser) -> Result<UserProfile> {
         if user.username.trim().is_empty() {
             return Err(ServerError::Validation(
@@ -2479,17 +2577,20 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_connections_overview(&self) -> Result<Vec<ConnectionOverview>> {
         let guard = self.read()?;
-        let mut snapshots_by_conn: HashMap<Uuid, Vec<SourceSnapshot>> = HashMap::new();
-        for snap in guard.snapshots.values() {
-            snapshots_by_conn
-                .entry(snap.connection_id)
-                .or_default()
-                .push(snap.clone());
-        }
         Ok(guard
             .connections
             .values()
             .map(|conn| {
+                let snapshots = guard
+                    .snapshots_by_connection
+                    .get(&conn.id)
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter_map(|(_, snap_id)| guard.snapshots.get(snap_id).cloned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let discovery_jobs = guard
                     .discovery_jobs_by_connection
                     .get(&conn.id)
@@ -2503,7 +2604,7 @@ impl MetadataStore for InMemoryStore {
                     .unwrap_or_default();
                 ConnectionOverview {
                     connection: conn.clone(),
-                    snapshots: snapshots_by_conn.remove(&conn.id).unwrap_or_default(),
+                    snapshots,
                     discovery_jobs,
                 }
             })
@@ -2696,10 +2797,9 @@ impl MetadataStore for InMemoryStore {
                         id: connection_id.to_string(),
                     })?;
                 let snapshot_refs = guard
-                    .snapshots
-                    .values()
-                    .filter(|s| s.connection_id == connection_id)
-                    .count();
+                    .snapshots_by_connection
+                    .get(&connection_id)
+                    .map_or(0, BTreeSet::len);
                 if snapshot_refs > 0 {
                     return Err(ServerError::Conflict(format!(
                         "connection `{}` is referenced by {} snapshot(s) and cannot be deleted",
@@ -3264,7 +3364,7 @@ impl MetadataStore for InMemoryStore {
             content_hash: Some(content_hash),
             discovered_at: Timestamp::now(),
         };
-        guard.snapshots.insert(snapshot.id, snapshot.clone());
+        guard.insert_snapshot(snapshot.clone());
         guard.index_snapshot_catalog(&snapshot, &tables);
         guard.catalog_tables.insert(snapshot.id, tables);
         Ok(snapshot)
@@ -3279,11 +3379,15 @@ impl MetadataStore for InMemoryStore {
             });
         }
         Ok(guard
-            .snapshots
-            .values()
-            .filter(|s| s.connection_id == connection_id)
-            .cloned()
-            .collect())
+            .snapshots_by_connection
+            .get(&connection_id)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|(_, snap_id)| guard.snapshots.get(snap_id).cloned())
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     async fn enqueue_discovery_job(
@@ -3598,9 +3702,8 @@ impl MetadataStore for InMemoryStore {
 
             // Enforce PostgreSQL `UNIQUE (connection_id, snapshot_key)` before mutating any state.
             if guard
-                .snapshots
-                .values()
-                .any(|s| s.connection_id == connection_id && s.snapshot_key == req.snapshot_key)
+                .snapshot_keys_by_connection
+                .contains_key(&(connection_id, req.snapshot_key.clone()))
             {
                 return Err(ServerError::Conflict(format!(
                     "snapshot `{}` is already registered for connection `{connection_id}`",
@@ -3620,16 +3723,7 @@ impl MetadataStore for InMemoryStore {
             let now = Timestamp::now();
             // Identify the connection's immediately preceding snapshot before inserting the new one.
             // First snapshot for a connection cleanly produces zero drift records.
-            let previous_snapshot_id = guard
-                .snapshots
-                .values()
-                .filter(|s| s.connection_id == connection_id)
-                .max_by(|a, b| {
-                    a.discovered_at
-                        .cmp(&b.discovered_at)
-                        .then_with(|| a.id.cmp(&b.id))
-                })
-                .map(|s| s.id);
+            let previous_snapshot_id = guard.latest_snapshot_id_for_connection(connection_id);
 
             let mut snap_hasher = Sha256::new();
             snap_hasher.update(connection_id.as_bytes());
@@ -3645,7 +3739,7 @@ impl MetadataStore for InMemoryStore {
                 content_hash: Some(content_hash),
                 discovered_at: now,
             };
-            guard.snapshots.insert(snapshot.id, snapshot.clone());
+            guard.insert_snapshot(snapshot.clone());
             guard.index_snapshot_catalog(&snapshot, &req.tables);
             guard.catalog_tables.insert(snapshot.id, req.tables);
 
@@ -3727,10 +3821,7 @@ impl MetadataStore for InMemoryStore {
                     status: SuggestionStatus::Pending,
                     approved_classification: None,
                 };
-                guard.suggestions.insert(suggestion_id, record);
-                guard
-                    .unmasked_samples
-                    .insert(suggestion_id, Sensitive::new(Zeroizing::new(Vec::new())));
+                guard.insert_suggestion(record, Sensitive::new(Zeroizing::new(Vec::new())));
                 suggestions_registered = suggestions_registered.saturating_add(1);
             }
 
@@ -4072,10 +4163,7 @@ impl MetadataStore for InMemoryStore {
             status: SuggestionStatus::Pending,
             approved_classification: None,
         };
-        guard.suggestions.insert(id, record.clone());
-        guard
-            .unmasked_samples
-            .insert(id, suggestion.unmasked_samples);
+        guard.insert_suggestion(record.clone(), suggestion.unmasked_samples);
         Ok(record)
     }
 
@@ -4091,24 +4179,36 @@ impl MetadataStore for InMemoryStore {
                 id: snapshot_id.to_string(),
             });
         }
-        let mut items: Vec<ClassificationSuggestion> = guard
-            .suggestions
-            .values()
-            .filter(|s| s.snapshot_id == snapshot_id)
-            .cloned()
-            .map(|mut s| {
-                s.approved_classification = guard.latest_classification_for_column(s.column_id);
-                if !include_masked_samples {
-                    s.masked_samples.clear();
-                }
-                s
+        let items = guard
+            .suggestions_by_snapshot
+            .get(&snapshot_id)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|(_, _, suggestion_id)| guard.suggestions.get(suggestion_id))
+                    .map(|s| ClassificationSuggestion {
+                        id: s.id,
+                        snapshot_id: s.snapshot_id,
+                        column_id: s.column_id,
+                        table_ref: s.table_ref.clone(),
+                        column_name: s.column_name.clone(),
+                        suggested_label: s.suggested_label,
+                        detector: s.detector.clone(),
+                        score: s.score,
+                        match_rate: s.match_rate,
+                        evidence_hash: s.evidence_hash.clone(),
+                        masked_samples: if include_masked_samples {
+                            s.masked_samples.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        status: s.status,
+                        approved_classification: guard
+                            .latest_classification_for_column(s.column_id),
+                    })
+                    .collect()
             })
-            .collect();
-        items.sort_by(|a, b| {
-            a.table_ref
-                .cmp(&b.table_ref)
-                .then(a.column_name.cmp(&b.column_name))
-        });
+            .unwrap_or_default();
         Ok(items)
     }
 
@@ -5114,12 +5214,7 @@ impl MetadataStore for InMemoryStore {
                     }
                     Some(sid)
                 }
-                None => guard
-                    .snapshots
-                    .values()
-                    .filter(|s| s.connection_id == policy.connection_id)
-                    .max_by_key(|s| s.discovered_at)
-                    .map(|s| s.id),
+                None => guard.latest_snapshot_id_for_connection(policy.connection_id),
             };
 
             let mut catalog_columns = BTreeMap::new();
@@ -5152,15 +5247,19 @@ impl MetadataStore for InMemoryStore {
             if let Some(sid) = snapshot_id {
                 // Collect and deterministically sort matching suggestions by descending confidence
                 // score, tie-broken by suggestion ID, so sample selection never depends on map order.
+                let start_key = (table_ref.clone(), String::new(), Uuid::nil());
                 let mut matching_suggestions: Vec<&ClassificationSuggestion> = guard
-                    .suggestions
-                    .values()
-                    .filter(|s| {
-                        s.snapshot_id == sid
-                            && s.table_ref == table_ref
-                            && target_col_names.contains(s.column_name.as_str())
+                    .suggestions_by_snapshot
+                    .get(&sid)
+                    .map(|entries| {
+                        entries
+                            .range((Bound::Included(start_key), Bound::Unbounded))
+                            .take_while(|(t, _, _)| t == &table_ref)
+                            .filter(|(_, col_name, _)| target_col_names.contains(col_name.as_str()))
+                            .filter_map(|(_, _, sug_id)| guard.suggestions.get(sug_id))
+                            .collect()
                     })
-                    .collect();
+                    .unwrap_or_default();
                 matching_suggestions
                     .sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
 
@@ -7662,7 +7761,10 @@ impl MetadataStore for InMemoryStore {
                 }
 
                 let revoked_sessions = if downgraded {
-                    guard.revoke_user_tokens_locked(user_id)
+                    let revoked = guard.revoke_user_tokens_locked(user_id, true);
+                    revoked
+                        .revoked_sessions
+                        .saturating_add(revoked.revoked_api_tokens)
                 } else {
                     0
                 };
@@ -7738,7 +7840,10 @@ impl MetadataStore for InMemoryStore {
                     user.password_hash = secret_string(password_hash);
                     user.username.clone()
                 };
-                let revoked_count = guard.revoke_user_tokens_locked(user_id);
+                let revoked = guard.revoke_user_tokens_locked(user_id, true);
+                let revoked_count = revoked
+                    .revoked_sessions
+                    .saturating_add(revoked.revoked_api_tokens);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -7801,7 +7906,10 @@ impl MetadataStore for InMemoryStore {
                     "target-dominance violation: cannot revoke sessions for a user with permissions you do not hold",
                 )?;
                 let high_risk = target_prev_perms.iter().any(|p| p.is_high_risk());
-                let revoked_count = guard.revoke_user_tokens_locked(user_id);
+                let revoked = guard.revoke_user_tokens_locked(user_id, true);
+                let revoked_count = revoked
+                    .revoked_sessions
+                    .saturating_add(revoked.revoked_api_tokens);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -7835,8 +7943,9 @@ impl MetadataStore for InMemoryStore {
         current_password: ZeroizingSecret,
         new_password: ZeroizingSecret,
         pqc_transport: &str,
+        revoke_api_tokens: bool,
         argon2_limiter: &Argon2Limiter,
-    ) -> Result<u32> {
+    ) -> Result<PasswordChangeRevocations> {
         validate_password_strength(&new_password)?;
 
         let stored_hash = {
@@ -7904,7 +8013,7 @@ impl MetadataStore for InMemoryStore {
                 user.password_hash = secret_string(new_hash);
                 user.username.clone()
             };
-            let revoked_count = guard.revoke_user_tokens_locked(user_id);
+            let revoked = guard.revoke_user_tokens_locked(user_id, revoke_api_tokens);
             let audit_event = AuditEvent {
                 actor_id: Some(user_id),
                 actor_role: actor.primary_role_label(),
@@ -7913,13 +8022,14 @@ impl MetadataStore for InMemoryStore {
                 resource_id: user_id.to_string(),
                 metadata: json!({
                     "username": username,
-                    "revoked_sessions": revoked_count,
+                    "revoked_sessions": revoked.revoked_sessions,
+                    "revoked_api_tokens": revoked.revoked_api_tokens,
                     "transport_crypto": pqc_transport,
                     "token_signature_algorithm": PQC_SIG_ALGORITHM
                 }),
             };
             let audit_rx = audit_permit.enqueue(audit_event);
-            (revoked_count, audit_rx)
+            (revoked, audit_rx)
         };
         await_audit_entry(audit_rx).await?;
         Ok(revoked_count)
@@ -7991,7 +8101,10 @@ impl MetadataStore for InMemoryStore {
                     ));
                 }
 
-                let revoked = guard.revoke_user_tokens_locked(user_id);
+                let revoked_tokens = guard.revoke_user_tokens_locked(user_id, true);
+                let revoked = revoked_tokens
+                    .revoked_sessions
+                    .saturating_add(revoked_tokens.revoked_api_tokens);
                 guard.remove_user_personal_tokens_locked(user_id);
                 guard.users.remove(&user_id);
                 let audit_event = AuditEvent {
@@ -8199,8 +8312,12 @@ impl MetadataStore for InMemoryStore {
                             .map(|u| u.id)
                             .collect();
                         for uid in affected_users {
-                            revoked_sessions_total = revoked_sessions_total
-                                .saturating_add(guard.revoke_user_tokens_locked(uid));
+                            let revoked = guard.revoke_user_tokens_locked(uid, true);
+                            revoked_sessions_total = revoked_sessions_total.saturating_add(
+                                revoked
+                                    .revoked_sessions
+                                    .saturating_add(revoked.revoked_api_tokens),
+                            );
                         }
                     }
                 }
@@ -9341,6 +9458,7 @@ mod tests {
                 actor_role: Some("ADMIN".to_owned()),
                 action: Some("policy.".to_owned()),
                 resource_kind: Some("POLICY".to_owned()),
+                resource_id: None,
                 from: Some(e1.occurred_at),
                 to: Some(e3.occurred_at),
             })
@@ -9352,6 +9470,37 @@ mod tests {
         assert!(filtered.has_more);
         assert_eq!(filtered.entries.len(), 1);
         assert_eq!(filtered.entries[0].id, e1.id);
+
+        // Filter by resource_id (trimmed, case-insensitive) narrows to exact resource.
+        let by_resource = store
+            .list_audit(AuditListParams {
+                resource_id: Some("  POL-2  ".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("filtered by resource_id");
+        assert!(by_resource.chain_valid);
+        assert!(by_resource.pqc_verified);
+        assert_eq!(by_resource.total, 1);
+        assert!(!by_resource.has_more);
+        assert_eq!(by_resource.entries.len(), 1);
+        assert_eq!(by_resource.entries[0].id, e3.id);
+
+        // Export respects resource_id filtering as well.
+        let exported_by_resource = store
+            .list_audit_export(
+                AuditListParams {
+                    resource_id: Some("DBO.PATIENTS".to_owned()),
+                    ..Default::default()
+                },
+                10,
+            )
+            .await
+            .expect("export filtered by resource_id");
+        assert_eq!(exported_by_resource.total_matching, 1);
+        assert!(!exported_by_resource.truncated);
+        assert_eq!(exported_by_resource.entries.len(), 1);
+        assert_eq!(exported_by_resource.entries[0].id, e2.id);
 
         // Export enforces bounded cap and reports truncation accurately.
         let exported = store
@@ -12103,7 +12252,7 @@ mod tests {
                 "patients",
                 vec![(col_snap0, "ssn", Some("public"))],
             )];
-            guard.snapshots.insert(snap0.id, snap0.clone());
+            guard.insert_snapshot(snap0.clone());
             guard.index_snapshot_catalog(&snap0, &tables0);
             guard.catalog_tables.insert(snap0.id, tables0);
 
@@ -12117,7 +12266,7 @@ mod tests {
                 "patients",
                 vec![(col_snap1, "ssn", Some("phi.direct"))],
             )];
-            guard.snapshots.insert(snap1.id, snap1.clone());
+            guard.insert_snapshot(snap1.clone());
             guard.index_snapshot_catalog(&snap1, &tables1);
             guard.catalog_tables.insert(snap1.id, tables1);
 
@@ -12132,7 +12281,7 @@ mod tests {
                 "patients",
                 vec![(col_snap2, "ssn", None)],
             )];
-            guard.snapshots.insert(snap2.id, snap2.clone());
+            guard.insert_snapshot(snap2.clone());
             guard.index_snapshot_catalog(&snap2, &tables2);
             guard.catalog_tables.insert(snap2.id, tables2);
 
@@ -12656,7 +12805,7 @@ mod tests {
                         .collect(),
                 );
                 let tables = vec![table];
-                guard.snapshots.insert(snap.id, snap.clone());
+                guard.insert_snapshot(snap.clone());
                 guard.index_snapshot_catalog(&snap, &tables);
                 guard.catalog_tables.insert(snap.id, tables);
             }
@@ -13976,5 +14125,718 @@ mod tests {
         assert_eq!(reclaimed.job.id, job.id);
         assert_eq!(reclaimed.job.lease_owner.as_deref(), Some("worker-2"));
         assert_discovery_indexes_consistent(&store);
+    }
+
+    fn assert_snapshot_and_suggestion_indexes_consistent(store: &InMemoryStore) {
+        let guard = store.read().expect("read");
+
+        let mut expected_snaps_by_conn: BTreeMap<Uuid, BTreeSet<SnapshotOrderKey>> =
+            BTreeMap::new();
+        let mut expected_keys: HashMap<(Uuid, String), Uuid> = HashMap::new();
+        for snap in guard.snapshots.values() {
+            expected_snaps_by_conn
+                .entry(snap.connection_id)
+                .or_default()
+                .insert((snap.discovered_at, snap.id));
+            expected_keys.insert((snap.connection_id, snap.snapshot_key.clone()), snap.id);
+        }
+        assert_eq!(guard.snapshots_by_connection, expected_snaps_by_conn);
+        assert_eq!(guard.snapshot_keys_by_connection, expected_keys);
+
+        let mut expected_sugs_by_snap: BTreeMap<Uuid, BTreeSet<SuggestionOrderKey>> =
+            BTreeMap::new();
+        for sug in guard.suggestions.values() {
+            expected_sugs_by_snap
+                .entry(sug.snapshot_id)
+                .or_default()
+                .insert((sug.table_ref.clone(), sug.column_name.clone(), sug.id));
+        }
+        assert_eq!(guard.suggestions_by_snapshot, expected_sugs_by_snap);
+    }
+
+    #[tokio::test]
+    async fn snapshot_and_suggestion_secondary_index_consistency_and_tie_breaking() {
+        use crate::models::{
+            PolicyColumnRule, PolicyPreviewRequest, PolicyTableRule,
+            ReportedClassificationSuggestion, ReviewClassificationRequest, ReviewDecision,
+        };
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "idx-admin", vec![Role::Admin]).await;
+        let sink = store
+            .create_sink(
+                &admin,
+                CreateSinkRequest {
+                    name: "idx-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/idx".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+        let conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "idx-conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create conn");
+        let empty_conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "idx-empty-conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create empty conn");
+
+        // Deleting a connection with zero snapshots succeeds.
+        store
+            .delete_connection(&admin, empty_conn.id)
+            .await
+            .expect("delete empty conn");
+
+        // Insert two snapshots with the exact same timestamp to test deterministic tie-breaking by id.
+        let same_ts = Timestamp::from_second(1_700_000_100).expect("ts");
+        let low_id = Uuid::from_u128(10);
+        let high_id = Uuid::from_u128(20);
+        let low_col = Uuid::new_v4();
+        let high_col = Uuid::new_v4();
+        {
+            let mut guard = store.write().expect("write");
+            let low_snap = SourceSnapshot {
+                id: low_id,
+                connection_id: conn.id,
+                snapshot_key: "same-ts-low.bak".to_owned(),
+                database_name: Some("synth".to_owned()),
+                backup_lsn: None,
+                content_hash: None,
+                discovered_at: same_ts,
+            };
+            let high_snap = SourceSnapshot {
+                id: high_id,
+                connection_id: conn.id,
+                snapshot_key: "same-ts-high.bak".to_owned(),
+                database_name: Some("synth".to_owned()),
+                backup_lsn: None,
+                content_hash: None,
+                discovered_at: same_ts,
+            };
+            let low_tables = vec![mk_catalog_table(
+                "dbo",
+                "patients",
+                vec![(low_col, "email", Some("public"))],
+            )];
+            let high_tables = vec![mk_catalog_table(
+                "dbo",
+                "patients",
+                vec![(high_col, "email", Some("phi.direct"))],
+            )];
+            // Insert high_snap first to prove index ordering is by (discovered_at, id), not insertion order.
+            guard.insert_snapshot(high_snap.clone());
+            guard.index_snapshot_catalog(&high_snap, &high_tables);
+            guard.catalog_tables.insert(high_snap.id, high_tables);
+
+            guard.insert_snapshot(low_snap.clone());
+            guard.index_snapshot_catalog(&low_snap, &low_tables);
+            guard.catalog_tables.insert(low_snap.id, low_tables);
+        }
+        assert_snapshot_and_suggestion_indexes_consistent(&store);
+
+        // Both list_snapshots and list_connections_overview must return (discovered_at, id) ascending order.
+        let listed = store.list_snapshots(conn.id).await.expect("list_snapshots");
+        assert_eq!(
+            listed.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![low_id, high_id]
+        );
+        let overview = store
+            .list_connections_overview()
+            .await
+            .expect("list_connections_overview");
+        let conn_overview = overview
+            .iter()
+            .find(|o| o.connection.id == conn.id)
+            .expect("conn overview");
+        assert_eq!(
+            conn_overview
+                .snapshots
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![low_id, high_id]
+        );
+
+        // delete_connection must reject with the exact snapshot reference count.
+        let del_err = store
+            .delete_connection(&admin, conn.id)
+            .await
+            .expect_err("delete referenced connection must fail");
+        assert!(
+            matches!(del_err, ServerError::Conflict(ref msg) if msg.contains("2 snapshot(s)")),
+            "unexpected error: {del_err:?}"
+        );
+
+        // Policy preview with snapshot_id = None must pick high_id (tie-break by id).
+        let policy = store
+            .create_policy(
+                &admin,
+                CreatePolicyRequest {
+                    name: "tie-break-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        let preview_req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "email".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::Tokenize,
+                    entity_type: None,
+                    key_name: None,
+                }],
+                rows: Vec::new(),
+            },
+            column: Some("email".to_owned()),
+            use_unmasked: false,
+            reason: None,
+        };
+        let preview_ctx = store
+            .load_policy_preview_context(&admin, policy.id, &preview_req)
+            .await
+            .expect("preview context");
+        assert_eq!(preview_ctx.snapshot_id, Some(high_id));
+
+        // register_snapshot updates secondary indexes as well.
+        let reg_col = Uuid::new_v4();
+        let reg_snap = store
+            .register_snapshot(
+                conn.id,
+                "registered-snap.bak".to_owned(),
+                Some("synth".to_owned()),
+                None,
+                vec![mk_catalog_table(
+                    "dbo",
+                    "patients",
+                    vec![(reg_col, "email", Some("phi.direct"))],
+                )],
+            )
+            .await
+            .expect("register_snapshot");
+        assert_snapshot_and_suggestion_indexes_consistent(&store);
+
+        // complete_discovery_job rejects duplicate (connection_id, snapshot_key) without mutating indexes.
+        let job = store
+            .enqueue_discovery_job(&admin, conn.id)
+            .await
+            .expect("enqueue");
+        let _leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "idx-worker".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease")
+            .expect("leased");
+        let dup_err = store
+            .complete_discovery_job(
+                &admin,
+                job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "idx-worker".to_owned(),
+                    snapshot_key: "registered-snap.bak".to_owned(),
+                    database_name: Some("synth".to_owned()),
+                    backup_lsn: None,
+                    tables: vec![],
+                    suggestions: vec![],
+                },
+            )
+            .await
+            .expect_err("duplicate snapshot_key must conflict");
+        assert!(matches!(dup_err, ServerError::Conflict(_)));
+        assert_snapshot_and_suggestion_indexes_consistent(&store);
+
+        // Completing with a fresh key succeeds and populates suggestions_by_snapshot.
+        let completed_col = Uuid::new_v4();
+        let completed = store
+            .complete_discovery_job(
+                &admin,
+                job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "idx-worker".to_owned(),
+                    snapshot_key: "completed-snap.bak".to_owned(),
+                    database_name: Some("synth".to_owned()),
+                    backup_lsn: None,
+                    tables: vec![mk_catalog_table(
+                        "dbo",
+                        "patients",
+                        vec![(completed_col, "email", None)],
+                    )],
+                    suggestions: vec![ReportedClassificationSuggestion {
+                        table_ref: "dbo.patients".to_owned(),
+                        column_name: "email".to_owned(),
+                        suggested_label: ClassificationLabel::PhiDirect,
+                        detector: "regex".to_owned(),
+                        score: 0.91,
+                        match_rate: Some(0.9),
+                        masked_samples: vec!["a***@example.test".to_owned()],
+                    }],
+                },
+            )
+            .await
+            .expect("complete discovery job");
+        assert_snapshot_and_suggestion_indexes_consistent(&store);
+
+        // Review the completed suggestion and also register a manual suggestion on reg_snap.
+        let completed_sugs = store
+            .list_classifications(completed.snapshot.id, true)
+            .await
+            .expect("list completed suggestions");
+        assert_eq!(completed_sugs.len(), 1);
+        store
+            .review_classification(
+                &admin,
+                completed_sugs[0].id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Accept,
+                    label: None,
+                    rationale: Some("confirmed".to_owned()),
+                },
+            )
+            .await
+            .expect("review classification");
+        let after_review = store
+            .list_classifications(completed.snapshot.id, false)
+            .await
+            .expect("list after review");
+        assert_eq!(after_review[0].status, SuggestionStatus::Accepted);
+        assert!(after_review[0].approved_classification.is_some());
+        assert!(after_review[0].masked_samples.is_empty());
+
+        let _manual_sug = store
+            .register_classification_suggestion(NewClassificationSuggestion {
+                snapshot_id: reg_snap.id,
+                column_id: reg_col,
+                table_ref: "dbo.patients".to_owned(),
+                column_name: "email".to_owned(),
+                suggested_label: ClassificationLabel::PhiDirect,
+                detector: "manual".to_owned(),
+                score: 0.8,
+                match_rate: None,
+                masked_samples: vec!["m***@example.test".to_owned()],
+                unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+            })
+            .await
+            .expect("register manual suggestion");
+        assert_snapshot_and_suggestion_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn list_classifications_ordering_and_masked_samples_gating() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "order-admin", vec![Role::Admin]).await;
+        let conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "order-conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create conn");
+
+        let col_id = Uuid::new_v4();
+        let snap_a = store
+            .register_snapshot(
+                conn.id,
+                "order-a.bak".to_owned(),
+                Some("synth".to_owned()),
+                None,
+                vec![mk_catalog_table(
+                    "dbo",
+                    "patients",
+                    vec![(col_id, "email", None)],
+                )],
+            )
+            .await
+            .expect("snap_a");
+        let snap_b = store
+            .register_snapshot(
+                conn.id,
+                "order-b.bak".to_owned(),
+                Some("synth".to_owned()),
+                None,
+                vec![mk_catalog_table(
+                    "dbo",
+                    "patients",
+                    vec![(col_id, "email", None)],
+                )],
+            )
+            .await
+            .expect("snap_b");
+
+        // Register suggestions intentionally out of (table_ref, column_name) order, plus a tie on
+        // ("dbo.alpha", "col_a") and an unrelated suggestion on snap_b.
+        let entries = [
+            (snap_a.id, "dbo.zeta", "col_z", vec!["z-sample"]),
+            (snap_a.id, "dbo.alpha", "col_b", vec!["ab-sample"]),
+            (snap_a.id, "dbo.alpha", "col_a", vec!["aa-sample-1"]),
+            (snap_a.id, "dbo.alpha", "col_a", vec!["aa-sample-2"]),
+            (snap_b.id, "dbo.alpha", "col_a", vec!["other-snap"]),
+        ];
+        for (sid, table_ref, col_name, samples) in entries {
+            store
+                .register_classification_suggestion(NewClassificationSuggestion {
+                    snapshot_id: sid,
+                    column_id: col_id,
+                    table_ref: table_ref.to_owned(),
+                    column_name: col_name.to_owned(),
+                    suggested_label: ClassificationLabel::Confidential,
+                    detector: "heuristic".to_owned(),
+                    score: 0.75,
+                    match_rate: Some(0.75),
+                    masked_samples: samples.into_iter().map(str::to_owned).collect(),
+                    unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+                })
+                .await
+                .expect("register suggestion");
+        }
+
+        let without_samples = store
+            .list_classifications(snap_a.id, false)
+            .await
+            .expect("list without samples");
+        let with_samples = store
+            .list_classifications(snap_a.id, true)
+            .await
+            .expect("list with samples");
+
+        assert_eq!(without_samples.len(), 4);
+        assert_eq!(with_samples.len(), 4);
+
+        // Identical ordering by (table_ref, column_name, id).
+        let keys_without: Vec<(&str, &str, Uuid)> = without_samples
+            .iter()
+            .map(|s| (s.table_ref.as_str(), s.column_name.as_str(), s.id))
+            .collect();
+        let keys_with: Vec<(&str, &str, Uuid)> = with_samples
+            .iter()
+            .map(|s| (s.table_ref.as_str(), s.column_name.as_str(), s.id))
+            .collect();
+        assert_eq!(keys_without, keys_with);
+        let mut expected_keys = keys_with.clone();
+        expected_keys.sort();
+        assert_eq!(keys_with, expected_keys);
+
+        // When include_masked_samples is false, masked_samples must be empty; when true, non-empty.
+        assert!(without_samples.iter().all(|s| s.masked_samples.is_empty()));
+        assert!(with_samples.iter().all(|s| !s.masked_samples.is_empty()));
+        assert_snapshot_and_suggestion_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn snapshot_and_suggestion_secondary_index_scaling() {
+        use std::time::Instant;
+
+        use crate::models::{PolicyColumnRule, PolicyPreviewRequest, PolicyTableRule};
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "bench-admin", vec![Role::Admin]).await;
+        let sink = store
+            .create_sink(
+                &admin,
+                CreateSinkRequest {
+                    name: "scale-idx-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/scale-idx".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        // Target connection with a small, fixed workload: 2 snapshots and 10 suggestions on the latest.
+        let target_conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "target-conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create target conn");
+
+        let target_col_id = Uuid::new_v4();
+        let target_table = mk_catalog_table(
+            "dbo",
+            "patients",
+            vec![(target_col_id, "email", Some("phi.direct"))],
+        );
+        let _old_snap = store
+            .register_snapshot(
+                target_conn.id,
+                "target-snap-0.bak".to_owned(),
+                Some("synth".to_owned()),
+                None,
+                vec![target_table.clone()],
+            )
+            .await
+            .expect("register old target snap");
+        let target_snap = store
+            .register_snapshot(
+                target_conn.id,
+                "target-snap-1.bak".to_owned(),
+                Some("synth".to_owned()),
+                None,
+                vec![target_table.clone()],
+            )
+            .await
+            .expect("register target snap");
+
+        for i in 0..10 {
+            store
+                .register_classification_suggestion(NewClassificationSuggestion {
+                    snapshot_id: target_snap.id,
+                    column_id: target_col_id,
+                    table_ref: if i == 0 {
+                        "dbo.patients".to_owned()
+                    } else {
+                        format!("dbo.other_table_{i:02}")
+                    },
+                    column_name: if i == 0 {
+                        "email".to_owned()
+                    } else {
+                        format!("col_{i:02}")
+                    },
+                    suggested_label: ClassificationLabel::PhiDirect,
+                    detector: "regex".to_owned(),
+                    score: 0.95,
+                    match_rate: Some(0.95),
+                    masked_samples: vec![
+                        "m***@example.test".to_owned(),
+                        "n***@example.test".to_owned(),
+                        "o***@example.test".to_owned(),
+                    ],
+                    unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+                })
+                .await
+                .expect("register target suggestion");
+        }
+
+        let target_policy = store
+            .create_policy(
+                &admin,
+                CreatePolicyRequest {
+                    name: "target-preview-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: target_conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create target policy");
+
+        // Populate unrelated background connections with many historical snapshots and suggestions.
+        const BG_CONNECTIONS: usize = 20;
+        const SNAPS_PER_BG_CONN: usize = 60;
+        const SUGS_PER_BG_SNAP: usize = 20;
+        for c in 0..BG_CONNECTIONS {
+            let bg_conn = store
+                .create_connection(
+                    &admin,
+                    CreateConnectionRequest {
+                        name: format!("bg-conn-{c:02}"),
+                        kind: "postgres".to_owned(),
+                        config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
+                        secret_id: None,
+                    },
+                )
+                .await
+                .expect("create bg conn");
+            for s in 0..SNAPS_PER_BG_CONN {
+                let col_id = Uuid::new_v4();
+                let snap = store
+                    .register_snapshot(
+                        bg_conn.id,
+                        format!("bg-{c:02}-snap-{s:04}.bak"),
+                        Some("synth".to_owned()),
+                        None,
+                        vec![mk_catalog_table(
+                            "dbo",
+                            "events",
+                            vec![(col_id, "payload", None)],
+                        )],
+                    )
+                    .await
+                    .expect("register bg snap");
+                for k in 0..SUGS_PER_BG_SNAP {
+                    store
+                        .register_classification_suggestion(NewClassificationSuggestion {
+                            snapshot_id: snap.id,
+                            column_id: col_id,
+                            table_ref: format!("dbo.bg_table_{:02}", k % 5),
+                            column_name: format!("col_{k:02}"),
+                            suggested_label: ClassificationLabel::Confidential,
+                            detector: "heuristic".to_owned(),
+                            score: 0.7,
+                            match_rate: Some(0.5),
+                            masked_samples: vec![
+                                "mask-a".to_owned(),
+                                "mask-b".to_owned(),
+                                "mask-c".to_owned(),
+                            ],
+                            unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+                        })
+                        .await
+                        .expect("register bg suggestion");
+                }
+            }
+        }
+
+        const ITERS: usize = 50;
+        let t_list = Instant::now();
+        for _ in 0..ITERS {
+            let items = store
+                .list_classifications(target_snap.id, false)
+                .await
+                .expect("list_classifications");
+            assert_eq!(items.len(), 10);
+            assert!(items.iter().all(|s| s.masked_samples.is_empty()));
+        }
+        let list_elapsed = t_list.elapsed();
+
+        let preview_req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "email".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::Tokenize,
+                    entity_type: None,
+                    key_name: None,
+                }],
+                rows: Vec::new(),
+            },
+            column: Some("email".to_owned()),
+            use_unmasked: false,
+            reason: None,
+        };
+        let t_preview = Instant::now();
+        for _ in 0..ITERS {
+            let ctx = store
+                .load_policy_preview_context(&admin, target_policy.id, &preview_req)
+                .await
+                .expect("load_policy_preview_context");
+            assert_eq!(ctx.snapshot_id, Some(target_snap.id));
+            assert!(ctx.column_samples.contains_key("email"));
+        }
+        let preview_elapsed = t_preview.elapsed();
+
+        let t_complete = Instant::now();
+        for i in 0..5 {
+            let job = store
+                .enqueue_discovery_job(&admin, target_conn.id)
+                .await
+                .expect("enqueue");
+            let leased = store
+                .lease_next_discovery_job(
+                    LeaseDiscoveryJobRequest {
+                        worker_id: "bench-worker".to_owned(),
+                        lease_ttl_secs: Some(60),
+                    },
+                    Timestamp::now(),
+                )
+                .await
+                .expect("lease")
+                .expect("leased job");
+            assert_eq!(leased.job.id, job.id);
+            let completed = store
+                .complete_discovery_job(
+                    &admin,
+                    job.id,
+                    CompleteDiscoveryJobRequest {
+                        worker_id: "bench-worker".to_owned(),
+                        snapshot_key: format!("target-complete-{i}.bak"),
+                        database_name: Some("synth".to_owned()),
+                        backup_lsn: None,
+                        tables: vec![target_table.clone()],
+                        suggestions: vec![],
+                    },
+                )
+                .await
+                .expect("complete discovery job");
+            assert!(!completed.idempotent_retry);
+        }
+        let complete_elapsed = t_complete.elapsed();
+
+        assert_snapshot_and_suggestion_indexes_consistent(&store);
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(
+                guard
+                    .snapshots_by_connection
+                    .get(&target_conn.id)
+                    .map(BTreeSet::len),
+                Some(7)
+            );
+            assert_eq!(
+                guard
+                    .suggestions_by_snapshot
+                    .get(&target_snap.id)
+                    .map(BTreeSet::len),
+                Some(10)
+            );
+        }
+
+        eprintln!(
+            "BENCHMARK (bg: {} snaps, {} suggestions): list_classifications(x{})={:?} ({:?}/op), load_policy_preview_context(x{})={:?} ({:?}/op), complete_discovery_job(x5)={:?} ({:?}/op)",
+            BG_CONNECTIONS * SNAPS_PER_BG_CONN,
+            BG_CONNECTIONS * SNAPS_PER_BG_CONN * SUGS_PER_BG_SNAP,
+            ITERS,
+            list_elapsed,
+            list_elapsed / ITERS as u32,
+            ITERS,
+            preview_elapsed,
+            preview_elapsed / ITERS as u32,
+            complete_elapsed,
+            complete_elapsed / 5,
+        );
     }
 }
