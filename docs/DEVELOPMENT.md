@@ -203,7 +203,8 @@ It logs `starting lease loop` and polls until you press Ctrl-C. Worker flags: `-
 mutually exclusive with `--token-file`), `--memory-limit-bytes` (the worker's `ByteBudget`),
 `--poll-interval-ms` (default 500; how often an idle worker polls), and `--allowed-backup-dir`
 (allowed root directory for local `mssql-bak` backup files; fails closed if omitted). `unbak-worker`
-reads `RUST_LOG` and still ignores `UNBAK_KEK_FILE`. Workers never open an inbound port. The
+defaults logging to `unbak_worker=info,warn` (overridable via `RUST_LOG`) and still ignores
+`UNBAK_KEK_FILE`. Workers never open an inbound port. The
 standalone binary's partition handler is still a no-op (it acknowledges leased partitions without
 writing data); the real decode → de-id → sink path is exercised by the end-to-end tests in
 `crates/unbak-worker/tests/`.
