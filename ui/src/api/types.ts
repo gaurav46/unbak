@@ -62,6 +62,7 @@ export type PolicyColumnRule = Schemas['PolicyColumnRule'];
 export type PolicyRowRule = Schemas['PolicyRowRule'];
 export type ColumnAction = Schemas['ColumnAction'];
 export type PolicyExport = Schemas['PolicyExport'];
+export type ApprovalQueueEntry = Schemas['ApprovalQueueEntry'];
 export type PreviewSampleSource = Schemas['PreviewSampleSource'];
 export type PolicyPreviewRequest = Schemas['PolicyPreviewRequest'];
 export type PreviewSamplePair = Schemas['PreviewSamplePair'];

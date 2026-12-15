@@ -81,8 +81,9 @@ export function ApprovalsScreen({
     return next;
   }, [decidedPolicyIds, selectedPolicyId]);
   const { entries, isLoading, isFetching, error, refetch } = useApprovalQueue({
-    showAll: showAll || Boolean(selectedVersionId && !selectedPolicyId),
+    showAll,
     includePolicyIds: includedPolicyIds,
+    versionId: selectedVersionId,
   });
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [lastDecidedId, setLastDecidedId] = useState<string | null>(null);

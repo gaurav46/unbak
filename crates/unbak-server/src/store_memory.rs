@@ -41,18 +41,18 @@ use crate::cron::CronSchedule;
 use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, ApiTokenStatus, ApiTokenSummary, ApprovalDecision, ApprovalDecisionRequest,
-    ApprovalRecord, AuditEntry, AuditListResponse, AuditVerifyResponse, CatalogResponse,
-    CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
-    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
-    CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceColumnSummary,
-    ComplianceReport, Connection, ConnectionOverview, CreateApiTokenRequest,
-    CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, DeleteClassificationRulePackResponse,
-    DeleteConnectionResponse, DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse,
-    DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry, DocObjectKind, DriftPolicy,
-    DryRunResponse, EntityType, FailDiscoveryJobRequest, FailPartitionRequest,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    ApprovalQueueEntry, ApprovalRecord, AuditEntry, AuditListResponse, AuditVerifyResponse,
+    CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
+    ClassificationRulePackRecord, ClassificationSuggestion, ColumnAction, CommitRunRequest,
+    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
+    ComplianceColumnSummary, ComplianceReport, Connection, ConnectionOverview,
+    CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
+    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    DeleteClassificationRulePackResponse, DeleteConnectionResponse, DeletePipelineResponse,
+    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
+    DocEntry, DocObjectKind, DriftPolicy, DryRunResponse, EntityType, FailDiscoveryJobRequest,
+    FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, LogoutResponse, PartitionStatus,
     Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
     PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
@@ -1136,6 +1136,28 @@ impl StoreInner {
         enriched.approver_display_name = approver_display_name;
         enriched.approver_username = approver_username;
         enriched
+    }
+
+    fn build_policy_export(&self, policy: &Policy, version: u32) -> Option<PolicyExport> {
+        let pv = self
+            .policy_versions
+            .get(&(policy.id, version))
+            .map(|pv| self.enrich_policy_version(pv))?;
+        let approvals = self
+            .approvals
+            .get(&pv.id)
+            .map(|list| {
+                list.iter()
+                    .map(|a| self.enrich_approval_record(a))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(PolicyExport {
+            export_version: "1".to_owned(),
+            policy: policy.clone(),
+            version: pv,
+            approvals,
+        })
     }
 
     fn role_record(&self, role: &StoredRole) -> RoleRecord {
@@ -5014,29 +5036,70 @@ impl MetadataStore for InMemoryStore {
                 .max()
                 .unwrap_or(policy.latest_version),
         };
-        let pv = guard
-            .policy_versions
-            .get(&(policy_id, target_ver))
-            .map(|pv| guard.enrich_policy_version(pv))
+        guard
+            .build_policy_export(&policy, target_ver)
             .ok_or(ServerError::NotFound {
                 resource: "policy_version",
                 id: format!("{policy_id}:v{target_ver}"),
-            })?;
-        let approvals = guard
-            .approvals
-            .get(&pv.id)
-            .map(|list| {
-                list.iter()
-                    .map(|a| guard.enrich_approval_record(a))
-                    .collect()
             })
-            .unwrap_or_default();
-        Ok(PolicyExport {
-            export_version: "1".to_owned(),
-            policy,
-            version: pv,
-            approvals,
-        })
+    }
+
+    async fn list_approval_queue(
+        &self,
+        show_all: bool,
+        include_policy_ids: &[Uuid],
+        version_id: Option<Uuid>,
+    ) -> Result<Vec<ApprovalQueueEntry>> {
+        let guard = self.read()?;
+        let include_set: HashSet<Uuid> = include_policy_ids.iter().copied().collect();
+        let matched_version: Option<(Uuid, u32)> = version_id.and_then(|vid| {
+            guard
+                .policy_versions
+                .iter()
+                .find(|(_, pv)| pv.id == vid)
+                .map(|(&(pid, ver), _)| (pid, ver))
+        });
+
+        let mut entries = Vec::new();
+        for policy in guard.policies.values() {
+            if policy.latest_version == 0 {
+                continue;
+            }
+            let matched_ver_for_policy =
+                matched_version.and_then(|(pid, ver)| (pid == policy.id).then_some(ver));
+            let include_latest = show_all
+                || policy.latest_version_state == Some(PolicyVersionState::InReview)
+                || include_set.contains(&policy.id)
+                || matched_ver_for_policy == Some(policy.latest_version);
+
+            if include_latest
+                && let Some(current) = guard.build_policy_export(policy, policy.latest_version)
+            {
+                let previous = (policy.latest_version > 1)
+                    .then(|| guard.build_policy_export(policy, policy.latest_version - 1))
+                    .flatten();
+                entries.push(ApprovalQueueEntry {
+                    policy: policy.clone(),
+                    current,
+                    previous,
+                });
+            }
+
+            if let Some(target_ver) = matched_ver_for_policy
+                && target_ver != policy.latest_version
+                && let Some(current) = guard.build_policy_export(policy, target_ver)
+            {
+                let previous = (target_ver > 1)
+                    .then(|| guard.build_policy_export(policy, target_ver - 1))
+                    .flatten();
+                entries.push(ApprovalQueueEntry {
+                    policy: policy.clone(),
+                    current,
+                    previous,
+                });
+            }
+        }
+        Ok(entries)
     }
 
     async fn load_policy_preview_context(

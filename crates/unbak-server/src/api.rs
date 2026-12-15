@@ -4,7 +4,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
@@ -30,30 +31,30 @@ use crate::events::{
     EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind, ws_events_handler,
 };
 use crate::models::{
-    AbortRunRequest, ApiTokenSummary, ApprovalDecisionRequest, AuditEntry, AuditListResponse,
-    AuditVerifyResponse, CatalogResponse, ChangePasswordRequest, ChangePasswordResponse,
-    ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion, CommitRunRequest,
-    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
-    ComplianceReport, Connection, ConnectionOverview, ConnectionTestResponse,
-    CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
-    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
-    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    CreateUserRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
-    DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
-    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
-    HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest, KeyMetadataResponse,
-    LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
-    LeasePartitionResponse, LineageEdge, LoginRequest, LoginResponse, LogoutResponse, Permission,
-    PermissionInfo, Pipeline, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
-    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
-    ResetPasswordRequest, ResolveSchemaChangeRequest, ReviewClassificationRequest,
-    RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    AbortRunRequest, ApiTokenSummary, ApprovalDecisionRequest, ApprovalQueueEntry, AuditEntry,
+    AuditListResponse, AuditVerifyResponse, CatalogResponse, ChangePasswordRequest,
+    ChangePasswordResponse, ClassificationRecord, ClassificationRulePackRecord,
+    ClassificationSuggestion, CommitRunRequest, CompleteDiscoveryJobRequest,
+    CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceReport, Connection,
+    ConnectionOverview, ConnectionTestResponse, CreateApiTokenRequest, CreateApiTokenResponse,
+    CreateClassificationRulePackRequest, CreateConnectionRequest, CreatePipelineRequest,
+    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
+    CreateSinkRequest, CreateUserRequest, DeleteClassificationRulePackResponse,
+    DeleteConnectionResponse, DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse,
+    DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest,
+    FailPartitionRequest, HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    KeyMetadataResponse, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse,
+    LeasePartitionRequest, LeasePartitionResponse, LineageEdge, LoginRequest, LoginResponse,
+    LogoutResponse, Permission, PermissionInfo, Pipeline, Policy, PolicyDecisionResponse,
+    PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcPublicKeysResponse, ResetPasswordRequest, ResolveSchemaChangeRequest,
+    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SchemaChange,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
 use crate::probes::{ProbePolicy, probe_connection_with_policy, probe_sink_with_policy};
@@ -457,6 +458,7 @@ pub fn build_router(mut state: AppState) -> Router {
             post(reject_policy_version),
         )
         .route("/api/policies/{id}/export", get(export_policy))
+        .route("/api/approvals/queue", get(list_approval_queue))
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
         .route(
             "/api/pipelines/{id}",
@@ -1808,6 +1810,91 @@ async fn export_policy(
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(
         state.store.export_policy(policy_id, query.version).await?,
+    ))
+}
+
+#[derive(Debug, Default)]
+struct ApprovalQueueQuery {
+    show_all: bool,
+    include_policy_ids: Vec<Uuid>,
+    version_id: Option<Uuid>,
+}
+
+impl<S> FromRequestParts<S> for ApprovalQueueQuery
+where
+    S: Send + Sync,
+{
+    type Rejection = ServerError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        let mut parsed = Self::default();
+        let mut seen_show_all = false;
+        let mut seen_version_id = false;
+        let Some(raw_query) = parts.uri.query() else {
+            return Ok(parsed);
+        };
+        for pair in raw_query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            match key {
+                "show_all" => {
+                    if seen_show_all {
+                        return Err(ServerError::Validation(
+                            "invalid query parameter format".to_owned(),
+                        ));
+                    }
+                    seen_show_all = true;
+                    parsed.show_all = match value {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(ServerError::Validation(
+                                "invalid query parameter format".to_owned(),
+                            ));
+                        }
+                    };
+                }
+                "include_policy_id" => {
+                    let id = Uuid::parse_str(value).map_err(|_| {
+                        ServerError::Validation("invalid query parameter format".to_owned())
+                    })?;
+                    parsed.include_policy_ids.push(id);
+                }
+                "version_id" => {
+                    if seen_version_id {
+                        return Err(ServerError::Validation(
+                            "invalid query parameter format".to_owned(),
+                        ));
+                    }
+                    seen_version_id = true;
+                    let id = Uuid::parse_str(value).map_err(|_| {
+                        ServerError::Validation("invalid query parameter format".to_owned())
+                    })?;
+                    parsed.version_id = Some(id);
+                }
+                _ => {}
+            }
+        }
+        Ok(parsed)
+    }
+}
+
+async fn list_approval_queue(
+    user: AuthUser,
+    State(state): State<AppState>,
+    query: ApprovalQueueQuery,
+) -> Result<Json<Vec<ApprovalQueueEntry>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(
+        state
+            .store
+            .list_approval_queue(query.show_all, &query.include_policy_ids, query.version_id)
+            .await?,
     ))
 }
 

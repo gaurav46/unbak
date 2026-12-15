@@ -644,6 +644,45 @@ fn build_paths() -> Value {
         json!({ "post": op("unmaskSample", "classification", "Unmask sample values (samples:unmask; mandatory reason, audited)", true, json!([id_param.clone()]), Some(req_body("UnmaskSampleRequest")), "200", ref_schema("UnmaskSampleResponse")) }),
     );
     add(
+        "/api/approvals/queue",
+        json!({
+            "get": op(
+                "listApprovalQueue",
+                "policies",
+                "List aggregated approval queue entries with current and previous policy version exports",
+                true,
+                json!([
+                    {
+                        "name": "show_all",
+                        "in": "query",
+                        "required": false,
+                        "description": "Include decided and draft policy versions in addition to in_review versions (defaults to false)",
+                        "schema": { "type": "boolean", "default": false }
+                    },
+                    {
+                        "name": "include_policy_id",
+                        "in": "query",
+                        "required": false,
+                        "style": "form",
+                        "explode": true,
+                        "description": "Optional policy IDs to include in addition to in_review policies (repeatable)",
+                        "schema": { "type": "array", "items": { "type": "string", "format": "uuid" } }
+                    },
+                    {
+                        "name": "version_id",
+                        "in": "query",
+                        "required": false,
+                        "description": "Optional policy version ID to resolve and include directly (for version-only deep links)",
+                        "schema": { "type": "string", "format": "uuid" }
+                    }
+                ]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("ApprovalQueueEntry") })
+            )
+        }),
+    );
+    add(
         "/api/policies",
         json!({
             "get": op("listPolicies", "policies", "List governance policies", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("Policy") })),
@@ -2248,6 +2287,18 @@ fn build_schemas() -> Value {
                 "policy": ref_schema("Policy"),
                 "version": ref_schema("PolicyVersion"),
                 "approvals": { "type": "array", "items": ref_schema("ApprovalRecord") }
+            }
+        }),
+    );
+    add(
+        "ApprovalQueueEntry",
+        json!({
+            "type": "object",
+            "required": ["policy", "current"],
+            "properties": {
+                "policy": ref_schema("Policy"),
+                "current": ref_schema("PolicyExport"),
+                "previous": { "anyOf": [ref_schema("PolicyExport"), { "type": "null" }] }
             }
         }),
     );

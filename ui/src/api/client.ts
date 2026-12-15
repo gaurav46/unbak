@@ -106,7 +106,10 @@ export function buildWsUrl(
 export function buildApiUrl(
   route: string,
   pathParams?: Record<string, string | number>,
-  query?: Record<string, string | number | boolean | undefined>,
+  query?: Record<
+    string,
+    string | number | boolean | readonly (string | number | boolean)[] | undefined
+  >,
 ): string {
   const expanded = route.replace(/\{([^}]+)\}/g, (_, name: string) => {
     const value = pathParams?.[name];
@@ -117,7 +120,14 @@ export function buildApiUrl(
   });
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(query ?? {})) {
-    if (value !== undefined) search.set(key, String(value));
+    if (value === undefined) continue;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        search.append(key, String(item));
+      }
+    } else {
+      search.set(key, String(value));
+    }
   }
   const qs = search.toString();
   return `${API_BASE}${expanded}${qs ? `?${qs}` : ''}`;

@@ -57,6 +57,12 @@ describe('API contract', () => {
     expect(buildApiUrl('/policies/{id}/export', { id: 'p1' }, { version: 3 })).toBe(
       `${API_BASE}/policies/p1/export?version=3`,
     );
+    expect(
+      buildApiUrl('/approvals/queue', undefined, {
+        show_all: true,
+        include_policy_id: ['p1', 'p2'],
+      }),
+    ).toBe(`${API_BASE}/approvals/queue?show_all=true&include_policy_id=p1&include_policy_id=p2`);
     expect(() => buildApiUrl('/runs/{id}')).toThrow(/missing path parameter/i);
   });
 });
