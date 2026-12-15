@@ -952,6 +952,16 @@ pub struct SecretRef {
     pub rotated_at: Option<Timestamp>,
 }
 
+/// Non-sensitive KEK metadata returned by `GET /api/keys/metadata` (ADR 0008).
+///
+/// Exposes only the active KEK identifier so clients can prefill or inspect the default KEK
+/// without ever exposing raw key material.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeyMetadataResponse {
+    /// Identifier of the server's currently active external KEK.
+    pub active_kek_id: String,
+}
+
 /// Request body for `POST /api/keys` to register an envelope-encrypted key or secret.
 ///
 /// Custom [`fmt::Debug`] redacts `ciphertext` and `wrapped_dek`.
@@ -961,8 +971,11 @@ pub struct CreateSecretRequest {
     pub name: String,
     /// Purpose tag (`"tokenization"`, `"date_shift"`, `"fake_seed"`, `"backup_cert"`, etc.).
     pub purpose: String,
-    /// Identifier of the external KEK used to wrap the DEK.
-    pub kek_id: String,
+    /// Optional identifier of the external KEK used to wrap the DEK.
+    ///
+    /// When omitted, `null`, or blank, defaults to the server's active KEK ID.
+    #[serde(default)]
+    pub kek_id: Option<String>,
     /// Optional hex-encoded ciphertext (when uploading an encrypted secret; omitted to generate a key).
     #[serde(default)]
     pub ciphertext_hex: Option<String>,
@@ -1777,7 +1790,7 @@ pub enum ColumnAction {
     Null,
     /// Partial or full mask redaction.
     Redact,
-    /// Deterministic tokenization (HMAC-SHA256 / FF3-1 FPE).
+    /// Deterministic tokenization (HMAC-SHA256 / 8-round mixed-radix Feistel FPE).
     Tokenize,
     /// Seeded entity-consistent fake value.
     Fake,
@@ -2953,7 +2966,7 @@ mod tests {
         let secret_req = CreateSecretRequest {
             name: "k1".to_owned(),
             purpose: "tokenization".to_owned(),
-            kek_id: "kek-1".to_owned(),
+            kek_id: Some("kek-1".to_owned()),
             ciphertext_hex: Some("deadbeef".to_owned()),
             wrapped_dek_hex: Some("cafebabe".to_owned()),
             pqc_encrypted_secret: None,

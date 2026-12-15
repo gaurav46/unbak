@@ -21,7 +21,7 @@ use arrow_array::{
     LargeStringArray, RecordBatch, StringArray, Time64NanosecondArray, TimestampMicrosecondArray,
     TimestampNanosecondArray, UInt8Array,
 };
-use arrow_schema::SchemaRef;
+use arrow_schema::{Field, SchemaRef};
 use tokio_util::sync::CancellationToken;
 use unbak_core::{BudgetPermit, ByteBudget, Error, Result, WriteMode};
 use unbak_types::{LogicalType, TypeMapper};
@@ -171,25 +171,12 @@ impl CachedNativeSchema {
 
         let mut columns = Vec::with_capacity(fields.len());
         for field in fields {
-            let name = field.name();
-            validate_ident(name, "column")?;
-            let logical = LogicalType::from_arrow_field(field)?;
-            let target_nullable = match mode {
-                WriteMode::Raw => field.is_nullable(),
-                WriteMode::Lake => {
-                    if pk_set.contains(name.as_str()) {
-                        field.is_nullable()
-                    } else {
-                        true
-                    }
-                }
-            };
-            let ch_type = mapper.to_sink_ddl(&logical, target_nullable)?;
+            let resolved = resolve_column_schema(field, mode, &pk_set, &mapper)?;
             columns.push(CachedColumnSchema {
-                name: name.clone(),
-                logical,
-                target_nullable,
-                ch_type,
+                name: field.name().clone(),
+                logical: resolved.logical,
+                target_nullable: resolved.target_nullable,
+                ch_type: resolved.ch_type,
             });
         }
 
@@ -247,50 +234,21 @@ impl<'a> PreparedNativeBlock<'a> {
 
         let mut columns = Vec::with_capacity(num_cols);
         for (idx, field) in fields.iter().enumerate() {
-            let name = field.name();
-            validate_ident(name, "column")?;
-            let logical = LogicalType::from_arrow_field(field)?;
-            let target_nullable = match mode {
-                WriteMode::Raw => field.is_nullable(),
-                WriteMode::Lake => {
-                    if pk_set.contains(name.as_str()) {
-                        field.is_nullable()
-                    } else {
-                        true
-                    }
-                }
-            };
+            let name = field.name().as_str();
+            let resolved = resolve_column_schema(field, mode, &pk_set, &mapper)?;
+            let array = batch.column(idx).as_ref();
+            validate_non_null_column(name, resolved.target_nullable, array)?;
 
-            let array = batch.column(idx);
-            if !target_nullable && array.null_count() > 0 {
-                return Err(Error::data(
-                    "encode_record_batch",
-                    format!(
-                        "column `{name}` contains {} nulls but target column is non-nullable",
-                        array.null_count()
-                    ),
-                ));
-            }
-
-            let ch_type = mapper.to_sink_ddl(&logical, target_nullable)?;
             columns.push(ColumnPlan {
-                name: name.as_str(),
-                logical,
-                target_nullable,
-                ch_type: Cow::Owned(ch_type),
-                array: array.as_ref(),
+                name,
+                logical: resolved.logical,
+                target_nullable: resolved.target_nullable,
+                ch_type: Cow::Owned(resolved.ch_type),
+                array,
             });
         }
 
-        let encoded_bytes = compute_block_byte_len(&columns, num_rows)?;
-        let rows_u64 = usize_to_u64(num_rows, "num_rows")?;
-
-        Ok(Self {
-            columns,
-            num_rows,
-            rows_u64,
-            encoded_bytes,
-        })
+        finalize_prepared_block(columns, num_rows)
     }
 
     /// Validate `batch` arrays against pre-validated [`CachedNativeSchema`] metadata and compute
@@ -300,47 +258,8 @@ impl<'a> PreparedNativeBlock<'a> {
         batch: &'a RecordBatch,
         cached: &'a CachedNativeSchema,
     ) -> Result<Self> {
-        let num_cols = cached.columns.len();
-        let num_rows = batch.num_rows();
-
-        if num_cols != batch.num_columns() {
-            return Err(Error::bug(
-                "RecordBatch schema field count does not match column count",
-            ));
-        }
-
-        let mut columns = Vec::with_capacity(num_cols);
-        for (idx, col_schema) in cached.columns.iter().enumerate() {
-            let array = batch.column(idx);
-            if !col_schema.target_nullable && array.null_count() > 0 {
-                return Err(Error::data(
-                    "encode_record_batch",
-                    format!(
-                        "column `{}` contains {} nulls but target column is non-nullable",
-                        col_schema.name,
-                        array.null_count()
-                    ),
-                ));
-            }
-
-            columns.push(ColumnPlan {
-                name: col_schema.name.as_str(),
-                logical: col_schema.logical.clone(),
-                target_nullable: col_schema.target_nullable,
-                ch_type: Cow::Borrowed(col_schema.ch_type.as_str()),
-                array: array.as_ref(),
-            });
-        }
-
-        let encoded_bytes = compute_block_byte_len(&columns, num_rows)?;
-        let rows_u64 = usize_to_u64(num_rows, "num_rows")?;
-
-        Ok(Self {
-            columns,
-            num_rows,
-            rows_u64,
-            encoded_bytes,
-        })
+        let columns = build_cached_column_plans(batch, cached, true)?;
+        finalize_prepared_block(columns, batch.num_rows())
     }
 
     /// Reconstruct a [`PreparedNativeBlock`] from a previously measured `batch` and
@@ -353,29 +272,10 @@ impl<'a> PreparedNativeBlock<'a> {
         encoded_bytes: usize,
         rows_u64: u64,
     ) -> Result<Self> {
-        let num_cols = cached.columns.len();
-        let num_rows = batch.num_rows();
-
-        if num_cols != batch.num_columns() {
-            return Err(Error::bug(
-                "RecordBatch schema field count does not match column count",
-            ));
-        }
-
-        let mut columns = Vec::with_capacity(num_cols);
-        for (idx, col_schema) in cached.columns.iter().enumerate() {
-            columns.push(ColumnPlan {
-                name: col_schema.name.as_str(),
-                logical: col_schema.logical.clone(),
-                target_nullable: col_schema.target_nullable,
-                ch_type: Cow::Borrowed(col_schema.ch_type.as_str()),
-                array: batch.column(idx).as_ref(),
-            });
-        }
-
+        let columns = build_cached_column_plans(batch, cached, false)?;
         Ok(Self {
             columns,
-            num_rows,
+            num_rows: batch.num_rows(),
             rows_u64,
             encoded_bytes,
         })
@@ -495,6 +395,98 @@ struct ColumnPlan<'a> {
     target_nullable: bool,
     ch_type: Cow<'a, str>,
     array: &'a dyn Array,
+}
+
+struct ResolvedColumnSchema {
+    logical: LogicalType,
+    target_nullable: bool,
+    ch_type: String,
+}
+
+fn resolve_column_schema(
+    field: &Field,
+    mode: WriteMode,
+    pk_set: &BTreeSet<&str>,
+    mapper: &ClickHouseTypeMapper,
+) -> Result<ResolvedColumnSchema> {
+    let name = field.name();
+    validate_ident(name, "column")?;
+    let logical = LogicalType::from_arrow_field(field)?;
+    let target_nullable = match mode {
+        WriteMode::Raw => field.is_nullable(),
+        WriteMode::Lake => {
+            if pk_set.contains(name.as_str()) {
+                field.is_nullable()
+            } else {
+                true
+            }
+        }
+    };
+    let ch_type = mapper.to_sink_ddl(&logical, target_nullable)?;
+    Ok(ResolvedColumnSchema {
+        logical,
+        target_nullable,
+        ch_type,
+    })
+}
+
+fn validate_non_null_column(name: &str, target_nullable: bool, array: &dyn Array) -> Result<()> {
+    if !target_nullable && array.null_count() > 0 {
+        return Err(Error::data(
+            "encode_record_batch",
+            format!(
+                "column `{name}` contains {} nulls but target column is non-nullable",
+                array.null_count()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn build_cached_column_plans<'a>(
+    batch: &'a RecordBatch,
+    cached: &'a CachedNativeSchema,
+    validate_nulls: bool,
+) -> Result<Vec<ColumnPlan<'a>>> {
+    let num_cols = cached.columns.len();
+    if num_cols != batch.num_columns() {
+        return Err(Error::bug(
+            "RecordBatch schema field count does not match column count",
+        ));
+    }
+
+    let mut columns = Vec::with_capacity(num_cols);
+    for (idx, col_schema) in cached.columns.iter().enumerate() {
+        let array = batch.column(idx).as_ref();
+        if validate_nulls {
+            validate_non_null_column(col_schema.name.as_str(), col_schema.target_nullable, array)?;
+        }
+
+        columns.push(ColumnPlan {
+            name: col_schema.name.as_str(),
+            logical: col_schema.logical.clone(),
+            target_nullable: col_schema.target_nullable,
+            ch_type: Cow::Borrowed(col_schema.ch_type.as_str()),
+            array,
+        });
+    }
+
+    Ok(columns)
+}
+
+fn finalize_prepared_block<'a>(
+    columns: Vec<ColumnPlan<'a>>,
+    num_rows: usize,
+) -> Result<PreparedNativeBlock<'a>> {
+    let encoded_bytes = compute_block_byte_len(&columns, num_rows)?;
+    let rows_u64 = usize_to_u64(num_rows, "num_rows")?;
+
+    Ok(PreparedNativeBlock {
+        columns,
+        num_rows,
+        rows_u64,
+        encoded_bytes,
+    })
 }
 
 fn checked_add_bytes(acc: usize, add: usize) -> Result<usize> {
@@ -1504,5 +1496,114 @@ mod tests {
         reconstructed.append_to(&mut cached_out).unwrap();
 
         assert_eq!(cached_out, baseline_out);
+    }
+
+    #[test]
+    fn column_planning_helpers_reject_non_null_violations_and_column_count_mismatches() {
+        let non_null_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).unwrap(),
+            LogicalType::Utf8.to_arrow_field("label", false).unwrap(),
+        ]));
+        let nullable_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", true).unwrap(),
+            LogicalType::Utf8.to_arrow_field("label", true).unwrap(),
+        ]));
+        let one_col_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).unwrap(),
+        ]));
+
+        let cached_raw =
+            CachedNativeSchema::prepare(&non_null_schema, WriteMode::Raw, &[]).unwrap();
+
+        let batch_with_null = RecordBatch::try_new(
+            Arc::clone(&nullable_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(1), None])),
+                Arc::new(StringArray::from(vec![Some("a"), Some("b")])),
+            ],
+        )
+        .unwrap();
+
+        // Direct non-null validation helper rejects nulls when target_nullable is false.
+        let helper_err =
+            validate_non_null_column("id", false, batch_with_null.column(0).as_ref()).unwrap_err();
+        assert!(matches!(helper_err, Error::InvalidInput { .. }));
+        assert!(
+            helper_err
+                .to_string()
+                .contains("column `id` contains 1 nulls but target column is non-nullable"),
+            "unexpected error: {helper_err}"
+        );
+        // Allowed when target_nullable is true.
+        validate_non_null_column("id", true, batch_with_null.column(0).as_ref()).unwrap();
+
+        // prepare_with_schema enforces non-null validation with identical error variant and text.
+        let cached_err =
+            match PreparedNativeBlock::prepare_with_schema(&batch_with_null, &cached_raw) {
+                Ok(_) => panic!("expected non-null violation error"),
+                Err(err) => err,
+            };
+        assert!(matches!(cached_err, Error::InvalidInput { .. }));
+        assert!(
+            cached_err
+                .to_string()
+                .contains("column `id` contains 1 nulls but target column is non-nullable"),
+            "unexpected error: {cached_err}"
+        );
+
+        // from_prepared_parts skips null re-validation when column counts match.
+        assert!(
+            PreparedNativeBlock::from_prepared_parts(&batch_with_null, &cached_raw, 0, 2).is_ok()
+        );
+
+        // Column-count mismatch is rejected by both prepare_with_schema and from_prepared_parts.
+        let one_col_batch =
+            RecordBatch::try_new(one_col_schema, vec![Arc::new(Int64Array::from(vec![1, 2]))])
+                .unwrap();
+
+        let mismatch_prepare_err =
+            match PreparedNativeBlock::prepare_with_schema(&one_col_batch, &cached_raw) {
+                Ok(_) => panic!("expected column-count mismatch error"),
+                Err(err) => err,
+            };
+        assert!(matches!(mismatch_prepare_err, Error::Invariant { .. }));
+        assert!(
+            mismatch_prepare_err
+                .to_string()
+                .contains("RecordBatch schema field count does not match column count"),
+            "unexpected error: {mismatch_prepare_err}"
+        );
+
+        let mismatch_parts_err =
+            match PreparedNativeBlock::from_prepared_parts(&one_col_batch, &cached_raw, 0, 2) {
+                Ok(_) => panic!("expected column-count mismatch error"),
+                Err(err) => err,
+            };
+        assert!(matches!(mismatch_parts_err, Error::Invariant { .. }));
+        assert!(
+            mismatch_parts_err
+                .to_string()
+                .contains("RecordBatch schema field count does not match column count"),
+            "unexpected error: {mismatch_parts_err}"
+        );
+
+        // Invalid column identifier is rejected identically by CachedNativeSchema::prepare and
+        // PreparedNativeBlock::prepare.
+        let bad_ident_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("bad;col", false).unwrap(),
+        ]));
+        let bad_ident_batch = RecordBatch::try_new(
+            Arc::clone(&bad_ident_schema),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .unwrap();
+        let cached_ident_err =
+            CachedNativeSchema::prepare(&bad_ident_schema, WriteMode::Raw, &[]).unwrap_err();
+        let direct_ident_err =
+            match PreparedNativeBlock::prepare(&bad_ident_batch, WriteMode::Raw, &[]) {
+                Ok(_) => panic!("expected invalid identifier error"),
+                Err(err) => err,
+            };
+        assert_eq!(cached_ident_err.to_string(), direct_ident_err.to_string());
     }
 }

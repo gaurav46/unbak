@@ -1398,7 +1398,10 @@
             ]
           },
           "kek_id": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "name": {
             "type": "string"
@@ -1425,8 +1428,7 @@
         },
         "required": [
           "name",
-          "purpose",
-          "kek_id"
+          "purpose"
         ],
         "type": "object"
       },
@@ -1925,6 +1927,17 @@
         },
         "required": [
           "worker_id"
+        ],
+        "type": "object"
+      },
+      "KeyMetadataResponse": {
+        "properties": {
+          "active_kek_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "active_kek_id"
         ],
         "type": "object"
       },
@@ -7358,6 +7371,85 @@
           }
         ],
         "summary": "Create or register an envelope-encrypted secret (keys:manage)",
+        "tags": [
+          "keys"
+        ]
+      }
+    },
+    "/api/keys/metadata": {
+      "get": {
+        "operationId": "getKeyMetadata",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyMetadataResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get active KEK metadata (keys:read or keys:manage; never exposes key bytes)",
         "tags": [
           "keys"
         ]

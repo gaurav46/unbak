@@ -1,6 +1,6 @@
 import type { ClassificationLabel, ColumnAction } from '../api/types';
 
-export const CLASSIFICATION_LABELS: Record<ClassificationLabel, string> = {
+const CLASSIFICATION_LABELS: Record<ClassificationLabel, string> = {
   'phi.direct': 'Direct PHI',
   'phi.quasi': 'Quasi-Identifier',
   secret: 'Secret',
@@ -10,7 +10,7 @@ export const CLASSIFICATION_LABELS: Record<ClassificationLabel, string> = {
   public: 'Public',
 };
 
-export const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
+const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
   keep: 'Keep',
   drop: 'Drop',
   null: 'Null',
