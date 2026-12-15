@@ -16,14 +16,14 @@
 //! - Every byte assembled into [`ReassembledLob`] is reserved through [`unbak_core::ByteBudget`]
 //!   before growing the output buffer.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
 
 use crate::error::{BakError, BakResult};
 use crate::page::{PAGE_SIZE, Page, PageType, is_zeroed_page};
-use crate::selective::{DecompressedChunkRun, locate_page_in_runs};
+use crate::selective::{DecompressedChunkRun, PageId, locate_page_in_runs};
 
 /// Fixed byte length of a SQL Server 24-byte `RowOverflowPointer` (`type == 0x02`).
 pub const ROW_OVERFLOW_POINTER_SIZE: usize = 24;
@@ -486,6 +486,201 @@ impl<'a> LobPageStore<'a> {
                 detail: "referenced LOB/TextMix/TextTree page not found in store",
             })
     }
+
+    /// Walk `pointers` through any LOB pages currently loaded in this store and record the MTF
+    /// offsets of referenced `(file_id, page_id)` pages that are not yet loaded.
+    ///
+    /// Enforces `MAX_LOB_TREE_DEPTH`, `MAX_LOB_CHAIN_NODES`, and cycle detection
+    /// ([`BakError::LobCycle`]) on already-loaded nodes while descending multi-level
+    /// `InRowLobRoot` / `LargeRoot` / `Internal` trees.
+    pub(crate) fn collect_missing_lob_pages(
+        &self,
+        pointers: &[ParsedComplexPointer],
+        page_mtf_offsets: &BTreeMap<PageId, u64>,
+        missing_offsets: &mut BTreeSet<u64>,
+    ) -> BakResult<()> {
+        for parsed in pointers {
+            let mut stack: Vec<(LobAddress, usize)> = Vec::new();
+            match parsed {
+                ParsedComplexPointer::RowOverflow(ptr) => stack.push((ptr.target, 0)),
+                ParsedComplexPointer::DirectText { target, .. } => stack.push((*target, 0)),
+                ParsedComplexPointer::InRowRoot(root) => {
+                    for link in root.links.iter().rev() {
+                        stack.push((link.target, 1));
+                    }
+                }
+            }
+
+            let mut visited: HashSet<LobAddress> = HashSet::new();
+            let mut nodes_visited = 0usize;
+
+            while let Some((addr, depth)) = stack.pop() {
+                if depth > MAX_LOB_TREE_DEPTH {
+                    return Err(BakError::DecompressionBomb {
+                        context: "lob_tree_depth",
+                        actual: depth,
+                        limit: MAX_LOB_TREE_DEPTH,
+                    });
+                }
+                if !visited.insert(addr) {
+                    return Err(BakError::LobCycle {
+                        file_id: addr.file_id,
+                        page_id: addr.page_id,
+                        slot: addr.slot,
+                    });
+                }
+                nodes_visited += 1;
+                if nodes_visited > MAX_LOB_CHAIN_NODES {
+                    return Err(BakError::DecompressionBomb {
+                        context: "lob_chain_nodes",
+                        actual: nodes_visited,
+                        limit: MAX_LOB_CHAIN_NODES,
+                    });
+                }
+
+                let Some(&raw_page) = self.pages.get(&(addr.file_id, addr.page_id)) else {
+                    if let Some(&mtf_off) =
+                        page_mtf_offsets.get(&PageId::new(addr.file_id, addr.page_id))
+                    {
+                        missing_offsets.insert(mtf_off);
+                    }
+                    continue;
+                };
+
+                let (blob_type, body) = parse_lob_fragment(raw_page, addr)?;
+                if matches!(
+                    blob_type,
+                    BlobFragmentType::LargeRoot | BlobFragmentType::Internal
+                ) {
+                    push_lob_node_children(
+                        blob_type,
+                        body,
+                        addr,
+                        depth,
+                        nodes_visited,
+                        &mut stack,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_lob_fragment(raw_page: &[u8], addr: LobAddress) -> BakResult<(BlobFragmentType, &[u8])> {
+    let page = Page::parse(raw_page)?;
+    let rec_slice = page.record_slice(addr.slot)?.ok_or(BakError::InvalidLob {
+        file_id: addr.file_id,
+        page_id: addr.page_id,
+        slot: addr.slot,
+        detail: "target LOB slot is unused or deleted",
+    })?;
+
+    let hdr = rec_slice
+        .get(0..BLOB_FRAGMENT_HEADER_SIZE)
+        .ok_or(BakError::InvalidLob {
+            file_id: addr.file_id,
+            page_id: addr.page_id,
+            slot: addr.slot,
+            detail: "LOB fragment shorter than 14-byte header",
+        })?;
+
+    let frag_len = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));
+    if frag_len < BLOB_FRAGMENT_HEADER_SIZE || frag_len > rec_slice.len() {
+        return Err(BakError::InvalidLob {
+            file_id: addr.file_id,
+            page_id: addr.page_id,
+            slot: addr.slot,
+            detail: "LOB fragment length out of slot bounds",
+        });
+    }
+
+    let blob_type_raw = u16::from_le_bytes([hdr[12], hdr[13]]);
+    let blob_type = BlobFragmentType::from_raw(blob_type_raw, addr)?;
+    let body = rec_slice
+        .get(BLOB_FRAGMENT_HEADER_SIZE..frag_len)
+        .ok_or(BakError::InvalidLob {
+            file_id: addr.file_id,
+            page_id: addr.page_id,
+            slot: addr.slot,
+            detail: "LOB fragment body out of bounds",
+        })?;
+    Ok((blob_type, body))
+}
+
+fn push_lob_node_children(
+    blob_type: BlobFragmentType,
+    body: &[u8],
+    addr: LobAddress,
+    depth: usize,
+    nodes_visited: usize,
+    stack: &mut Vec<(LobAddress, usize)>,
+) -> BakResult<()> {
+    let (hdr_len, cur_links_off, short_detail, trunc_detail) = match blob_type {
+        BlobFragmentType::LargeRoot => (
+            6usize,
+            2usize,
+            "LargeRoot fragment shorter than 6-byte root header",
+            "LargeRoot child link array truncated",
+        ),
+        BlobFragmentType::Internal => (
+            4usize,
+            0usize,
+            "Internal LOB fragment shorter than 4-byte header",
+            "Internal LOB child link array truncated",
+        ),
+        BlobFragmentType::Data | BlobFragmentType::SmallRoot => return Ok(()),
+    };
+
+    let node_hdr = body.get(0..hdr_len).ok_or(BakError::InvalidLob {
+        file_id: addr.file_id,
+        page_id: addr.page_id,
+        slot: addr.slot,
+        detail: short_detail,
+    })?;
+    let cur_links = usize::from(u16::from_le_bytes([
+        node_hdr[cur_links_off],
+        node_hdr[cur_links_off + 1],
+    ]));
+    let next_depth = depth.checked_add(1).ok_or(BakError::Overflow {
+        context: "lob_depth_inc",
+    })?;
+    if next_depth > MAX_LOB_TREE_DEPTH {
+        return Err(BakError::DecompressionBomb {
+            context: "lob_tree_depth",
+            actual: next_depth,
+            limit: MAX_LOB_TREE_DEPTH,
+        });
+    }
+    let projected_nodes = nodes_visited
+        .saturating_add(stack.len())
+        .saturating_add(cur_links);
+    if projected_nodes > MAX_LOB_CHAIN_NODES {
+        return Err(BakError::DecompressionBomb {
+            context: "lob_chain_nodes",
+            actual: projected_nodes,
+            limit: MAX_LOB_CHAIN_NODES,
+        });
+    }
+    let links_bytes = cur_links
+        .checked_mul(LOB_CHILD_LINK_SIZE)
+        .ok_or(BakError::Overflow {
+            context: "lob_node_links_bytes",
+        })?;
+    let links_end = hdr_len.checked_add(links_bytes).ok_or(BakError::Overflow {
+        context: "lob_node_links_end",
+    })?;
+    let links_slice = body.get(hdr_len..links_end).ok_or(BakError::InvalidLob {
+        file_id: addr.file_id,
+        page_id: addr.page_id,
+        slot: addr.slot,
+        detail: trunc_detail,
+    })?;
+    let links = parse_child_links(links_slice);
+    for link in links.iter().rev() {
+        stack.push((link.target, next_depth));
+    }
+    Ok(())
 }
 
 /// Persistent, lifetime-free offset index of `TextMix` (`3`) and `TextTree` (`4`) pages backed by
