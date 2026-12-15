@@ -140,7 +140,7 @@ function ChangePasswordDialogContent({
           aria-label="Close modal"
           disabled={pending}
           onClick={onClose}
-          className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition-colors disabled:opacity-50"
+          className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:text-slate-700 hover:bg-slate-100 transition-colors disabled:opacity-50"
         >
           <X className="h-4 w-4" aria-hidden="true" />
         </button>

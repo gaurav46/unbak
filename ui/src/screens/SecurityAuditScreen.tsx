@@ -1,13 +1,5 @@
 import { memo, startTransition, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import {
-  AlertTriangle,
-  Bell,
-  CheckCircle2,
-  Download,
-  Lock,
-  RefreshCw,
-  ShieldCheck,
-} from 'lucide-react';
+import { AlertTriangle, Bell, CheckCircle2, Download, RefreshCw, ShieldCheck } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
   useAuditLog,
@@ -21,6 +13,7 @@ import type { AuditEntry, PqcKeySummary } from '../api/types';
 import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { NotificationChannelsPanel } from '../components/NotificationChannelsPanel';
+import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
@@ -432,63 +425,22 @@ export function SecurityAuditScreen({
         canManageNotifications ? (
           <NotificationChannelsPanel />
         ) : (
-          <section className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
-            <div className="flex items-start gap-3">
-              <Lock className="h-5 w-5 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
-              <div>
-                <h2 className="text-base font-semibold text-slate-900">
-                  Notification management permission required
-                </h2>
-                <p className="mt-1 text-sm text-slate-600">
-                  Managing outbound webhook and Slack alert channels requires{' '}
-                  <code className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">
-                    notifications:manage
-                  </code>{' '}
-                  (enforced server-side).
-                </p>
-              </div>
-            </div>
-          </section>
+          <PermissionGateNotice
+            title="Notification management permission required"
+            actionDescription="Managing outbound webhook and Slack alert channels"
+            requiredPermissions={['notifications:manage']}
+            username={currentUser.username}
+            effectivePermissions={currentUser.permissions}
+          />
         )
       ) : !canManageKeys && !canReadAudit ? (
-        <section className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
-          <div className="flex items-start gap-3">
-            <Lock className="h-5 w-5 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
-            <div>
-              <h2 className="text-base font-semibold text-slate-900">
-                Security &amp; audit permissions required
-              </h2>
-              <p className="mt-1 text-sm text-slate-600">
-                Inspecting audit logs or rotating post-quantum keys requires{' '}
-                <code className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">
-                  audit:read
-                </code>{' '}
-                or{' '}
-                <code className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">
-                  keys:manage
-                </code>{' '}
-                (enforced server-side). Your current account holds{' '}
-                <strong>{currentUser.permissions.length}</strong> effective permissions.
-              </p>
-            </div>
-          </div>
-
-          <div className="border-t border-slate-200 pt-4">
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">
-              Your Effective Permissions ({currentUser.username})
-            </h3>
-            <ul className="flex flex-wrap gap-1.5" aria-label="Your effective permissions">
-              {currentUser.permissions.map((perm) => (
-                <li
-                  key={perm}
-                  className="rounded-md bg-slate-100 px-2 py-1 font-mono text-xs text-slate-700"
-                >
-                  {perm}
-                </li>
-              ))}
-            </ul>
-          </div>
-        </section>
+        <PermissionGateNotice
+          title="Security & audit permissions required"
+          actionDescription="Inspecting audit logs or rotating post-quantum keys"
+          requiredPermissions={['audit:read', 'keys:manage']}
+          username={currentUser.username}
+          effectivePermissions={currentUser.permissions}
+        />
       ) : (
         <>
           {/* Active PQC Key Cards */}

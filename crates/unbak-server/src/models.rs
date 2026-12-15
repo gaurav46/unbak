@@ -956,6 +956,16 @@ pub struct SecretRef {
     pub rotated_at: Option<Timestamp>,
 }
 
+/// Non-sensitive KEK metadata returned by `GET /api/keys/metadata` (ADR 0008).
+///
+/// Exposes only the active KEK identifier so clients can prefill or inspect the default KEK
+/// without ever exposing raw key material.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeyMetadataResponse {
+    /// Identifier of the server's currently active external KEK.
+    pub active_kek_id: String,
+}
+
 /// Request body for `POST /api/keys` to register an envelope-encrypted key or secret.
 ///
 /// Custom [`fmt::Debug`] redacts `ciphertext` and `wrapped_dek`.
@@ -965,8 +975,11 @@ pub struct CreateSecretRequest {
     pub name: String,
     /// Purpose tag (`"tokenization"`, `"date_shift"`, `"fake_seed"`, `"backup_cert"`, etc.).
     pub purpose: String,
-    /// Identifier of the external KEK used to wrap the DEK.
-    pub kek_id: String,
+    /// Optional identifier of the external KEK used to wrap the DEK.
+    ///
+    /// When omitted, `null`, or blank, defaults to the server's active KEK ID.
+    #[serde(default)]
+    pub kek_id: Option<String>,
     /// Optional hex-encoded ciphertext (when uploading an encrypted secret; omitted to generate a key).
     #[serde(default)]
     pub ciphertext_hex: Option<String>,
@@ -1781,7 +1794,7 @@ pub enum ColumnAction {
     Null,
     /// Partial or full mask redaction.
     Redact,
-    /// Deterministic tokenization (HMAC-SHA256 / FF3-1 FPE).
+    /// Deterministic tokenization (HMAC-SHA256 / 8-round mixed-radix Feistel FPE).
     Tokenize,
     /// Seeded entity-consistent fake value.
     Fake,
@@ -2882,8 +2895,29 @@ fn default_notification_enabled() -> bool {
     true
 }
 
+/// Redact a webhook URL for debug logging by keeping only `scheme://host[:port]/<redacted>`
+/// and stripping any userinfo, path, query string, or fragment (such as Slack capability tokens).
+fn redact_webhook_url(raw: &str) -> String {
+    match reqwest::Url::parse(raw.trim()) {
+        Ok(parsed) => {
+            if let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) {
+                match parsed.port() {
+                    Some(port) => format!("{}://{host}:{port}/<redacted>", parsed.scheme()),
+                    None => format!("{}://{host}/<redacted>", parsed.scheme()),
+                }
+            } else {
+                "<redacted>".to_owned()
+            }
+        }
+        Err(_) => "<redacted>".to_owned(),
+    }
+}
+
 /// Persisted outbound notification channel configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Custom [`fmt::Debug`] redacts webhook URL paths, query strings, fragments, and userinfo so
+/// capability tokens (such as Slack incoming webhook URLs) never leak into debug logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationChannel {
     /// Unique channel UUID.
     pub id: Uuid,
@@ -2906,8 +2940,26 @@ pub struct NotificationChannel {
     pub updated_at: Timestamp,
 }
 
+impl fmt::Debug for NotificationChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NotificationChannel")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("url", &redact_webhook_url(&self.url))
+            .field("events", &self.events)
+            .field("enabled", &self.enabled)
+            .field("secret_id", &self.secret_id)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
 /// Request body for `POST /api/notifications/channels`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Custom [`fmt::Debug`] redacts webhook URL paths, query strings, fragments, and userinfo.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CreateNotificationChannelRequest {
     /// Operator-chosen display name.
     pub name: String,
@@ -2925,8 +2977,23 @@ pub struct CreateNotificationChannelRequest {
     pub secret_id: Option<Uuid>,
 }
 
+impl fmt::Debug for CreateNotificationChannelRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateNotificationChannelRequest")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("url", &redact_webhook_url(&self.url))
+            .field("events", &self.events)
+            .field("enabled", &self.enabled)
+            .field("secret_id", &self.secret_id)
+            .finish()
+    }
+}
+
 /// Request body for `PATCH /api/notifications/channels/{id}`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+///
+/// Custom [`fmt::Debug`] redacts webhook URL paths, query strings, fragments, and userinfo.
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct UpdateNotificationChannelRequest {
     /// Optional updated display name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2950,6 +3017,19 @@ pub struct UpdateNotificationChannelRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub secret_id: Option<Option<Uuid>>,
+}
+
+impl fmt::Debug for UpdateNotificationChannelRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateNotificationChannelRequest")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("url", &self.url.as_deref().map(redact_webhook_url))
+            .field("events", &self.events)
+            .field("enabled", &self.enabled)
+            .field("secret_id", &self.secret_id)
+            .finish()
+    }
 }
 
 /// Response body for `DELETE /api/notifications/channels/{id}`.
@@ -3110,7 +3190,7 @@ mod tests {
         let secret_req = CreateSecretRequest {
             name: "k1".to_owned(),
             purpose: "tokenization".to_owned(),
-            kek_id: "kek-1".to_owned(),
+            kek_id: Some("kek-1".to_owned()),
             ciphertext_hex: Some("deadbeef".to_owned()),
             wrapped_dek_hex: Some("cafebabe".to_owned()),
             pqc_encrypted_secret: None,
@@ -3147,5 +3227,46 @@ mod tests {
             serde_json::from_str(r#"{"reason":"quarterly"}"#).expect("rotate pqc req");
         assert!(rot_req.rotate_kem);
         assert!(rot_req.rotate_signing);
+
+        let slack_secret_path = "/services/T00000000/B00000000/CANARY_SLACK_CAP_TOKEN";
+        let slack_url = format!("https://hooks.slack.com{slack_secret_path}?token=CANARY_QUERY");
+        let ch = NotificationChannel {
+            id: Uuid::new_v4(),
+            name: "Ops Slack".to_owned(),
+            kind: NotificationChannelKind::SlackWebhook,
+            url: slack_url.clone(),
+            events: vec![crate::events::RealtimeEventKind::RunFailed],
+            enabled: true,
+            secret_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let ch_dbg = format!("{ch:?}");
+        assert!(ch_dbg.contains("https://hooks.slack.com/<redacted>"));
+        assert!(!ch_dbg.contains("CANARY_SLACK_CAP_TOKEN"));
+        assert!(!ch_dbg.contains("CANARY_QUERY"));
+
+        let create_ch = CreateNotificationChannelRequest {
+            name: "Generic Hook".to_owned(),
+            kind: NotificationChannelKind::GenericWebhook,
+            url: "https://user:CANARY_PASS@alerts.example.com:8443/v1/CANARY_HOOK?sig=CANARY_SIG"
+                .to_owned(),
+            events: vec![crate::events::RealtimeEventKind::RunFailed],
+            enabled: true,
+            secret_id: None,
+        };
+        let create_ch_dbg = format!("{create_ch:?}");
+        assert!(create_ch_dbg.contains("https://alerts.example.com:8443/<redacted>"));
+        assert!(!create_ch_dbg.contains("CANARY_PASS"));
+        assert!(!create_ch_dbg.contains("CANARY_HOOK"));
+        assert!(!create_ch_dbg.contains("CANARY_SIG"));
+
+        let update_ch = UpdateNotificationChannelRequest {
+            url: Some("not a valid url CANARY_RAW".to_owned()),
+            ..UpdateNotificationChannelRequest::default()
+        };
+        let update_ch_dbg = format!("{update_ch:?}");
+        assert!(update_ch_dbg.contains("<redacted>"));
+        assert!(!update_ch_dbg.contains("CANARY_RAW"));
     }
 }

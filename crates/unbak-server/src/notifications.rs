@@ -264,10 +264,14 @@ async fn validate_and_resolve_target(
             "webhook URL must not contain embedded credentials".to_owned(),
         ));
     }
-    let host = parsed
+    let raw_host = parsed
         .host_str()
         .filter(|h| !h.is_empty())
-        .ok_or_else(|| TargetValidationError::Blocked("webhook URL missing host".to_owned()))?
+        .ok_or_else(|| TargetValidationError::Blocked("webhook URL missing host".to_owned()))?;
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(raw_host)
         .to_owned();
     let port = parsed.port_or_known_default().unwrap_or(443);
 
@@ -364,9 +368,14 @@ async fn send_single_attempt(
     let body_bytes = match serde_json::to_vec(&payload) {
         Ok(bytes) => bytes,
         Err(err) => {
+            tracing::warn!(
+                channel_id = %channel.id,
+                error = %err,
+                "failed to serialize outbound notification payload"
+            );
             return AttemptOutcome::FailedPermanent {
                 http_status: None,
-                detail: format!("failed to serialize notification payload: {err}"),
+                detail: "failed to serialize notification payload".to_owned(),
             };
         }
     };
@@ -392,9 +401,21 @@ async fn send_single_attempt(
                 }
             }
             Err(err) => {
+                tracing::warn!(
+                    channel_id = %channel.id,
+                    secret_id = %secret_id,
+                    error = %err,
+                    "failed to unwrap webhook signing secret"
+                );
+                let detail = match err {
+                    crate::error::ServerError::NotFound { .. } => {
+                        "bound webhook signing secret was not found".to_owned()
+                    }
+                    _ => "failed to unwrap webhook signing secret".to_owned(),
+                };
                 return AttemptOutcome::FailedPermanent {
                     http_status: None,
-                    detail: format!("failed to unwrap signing secret: {err}"),
+                    detail,
                 };
             }
         }
@@ -404,6 +425,7 @@ async fn send_single_attempt(
 
     let per_attempt_timeout = config.request_timeout.min(NOTIFICATION_HTTP_TIMEOUT);
     let client = match reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(per_attempt_timeout)
         .connect_timeout(per_attempt_timeout.min(NOTIFICATION_CONNECT_TIMEOUT))
@@ -413,9 +435,14 @@ async fn send_single_attempt(
     {
         Ok(c) => c,
         Err(err) => {
+            tracing::warn!(
+                channel_id = %channel.id,
+                error = %err,
+                "failed to build outbound notification HTTP client"
+            );
             return AttemptOutcome::FailedPermanent {
                 http_status: None,
-                detail: format!("failed to build HTTP client: {err}"),
+                detail: "failed to build outbound HTTP client".to_owned(),
             };
         }
     };
@@ -810,7 +837,7 @@ mod tests {
                 CreateSecretRequest {
                     name: "webhook-hmac-signing".to_owned(),
                     purpose: "webhook_signing".to_owned(),
-                    kek_id: "default-kek".to_owned(),
+                    kek_id: Some("default-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
                     pqc_encrypted_secret: None,
@@ -1161,5 +1188,48 @@ mod tests {
         assert_eq!(e1.kind, RealtimeEventKind::RunFailed);
         assert_eq!(e2.kind, RealtimeEventKind::SchemaDriftDetected);
         assert_eq!(e3.kind, RealtimeEventKind::PolicyVersionSubmitted);
+    }
+
+    #[tokio::test]
+    async fn ipv6_brackets_are_stripped_and_secret_unwrap_errors_are_sanitized() {
+        // Strict policy blocks bracketed IPv6 loopback before lookup_host.
+        let strict_res = validate_and_resolve_target(
+            "https://[::1]:8443/hooks/test",
+            NotificationDispatcherConfig::default(),
+        )
+        .await;
+        assert!(matches!(strict_res, Err(TargetValidationError::Blocked(_))));
+
+        // Loopback test policy strips brackets cleanly so lookup_host / resolve_to_addrs get `::1`.
+        let loopback_res =
+            validate_and_resolve_target("http://[::1]:8443/hooks/test", fast_loopback_config())
+                .await;
+        if let Ok(target) = loopback_res {
+            assert_eq!(target.host, "::1");
+            assert!(target.addrs.iter().all(|a| a.ip().is_loopback()));
+        }
+
+        // Missing signing secret produces a sanitized error detail without leaking the secret UUID.
+        let store = Arc::new(InMemoryStore::new());
+        let missing_secret_id = Uuid::new_v4();
+        let ch = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            "http://127.0.0.1:9/hook".to_owned(),
+            vec![RealtimeEventKind::RunFailed],
+            Some(missing_secret_id),
+        );
+        let delivery = deliver_to_channel(
+            store.as_ref(),
+            &ch,
+            &test_event(RealtimeEventKind::RunFailed),
+            true,
+            fast_loopback_config(),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(delivery.status, NotificationDeliveryStatus::Failed);
+        let detail = delivery.error_detail.as_deref().unwrap_or("");
+        assert_eq!(detail, "bound webhook signing secret was not found");
+        assert!(!detail.contains(&missing_secret_id.to_string()));
     }
 }

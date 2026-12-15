@@ -42,7 +42,7 @@ use crate::models::{
     DeleteConnectionResponse, DeleteNotificationChannelResponse, DeletePipelineResponse,
     DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
     DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, HealthResponse,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    HeartbeatDiscoveryJobRequest, HeartbeatRequest, KeyMetadataResponse, LeaseDiscoveryJobRequest,
     LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LineageEdge,
     LoginRequest, LoginResponse, LogoutResponse, NotificationChannel, NotificationDelivery,
     PartitionStatus, Permission, PermissionInfo, Pipeline, Policy, PolicyDecisionResponse,
@@ -503,6 +503,7 @@ pub fn build_router(mut state: AppState) -> Router {
             post(fail_discovery_job),
         )
         .route("/api/keys", get(list_keys).post(create_key))
+        .route("/api/keys/metadata", get(get_key_metadata))
         .route("/api/keys/{id}/rotate", post(rotate_key))
         .route("/api/lake/{sink}/duckdb.sql", get(get_lake_duckdb_views))
         .route("/api/audit", get(list_audit))
@@ -2356,6 +2357,15 @@ async fn fail_discovery_job(
         EventSeverity::Warning,
     );
     Ok(Json(job))
+}
+
+async fn get_key_metadata(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<KeyMetadataResponse>> {
+    user.require_any_permission(&[Permission::KeysRead, Permission::KeysManage])?;
+    let active_kek_id = state.store.active_kek_id().await?;
+    Ok(Json(KeyMetadataResponse { active_kek_id }))
 }
 
 async fn list_keys(user: AuthUser, State(state): State<AppState>) -> Result<Json<Vec<SecretRef>>> {

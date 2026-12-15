@@ -2800,6 +2800,10 @@ export const handlers: HttpHandler[] = [
   }),
 
   // --- envelope-encrypted keys & secrets (ADR 0008) -------------------------------------------
+  route('get', '/keys/metadata', ({ caller }) => {
+    requireAnyPermission(caller, ['keys:read', 'keys:manage']);
+    return { active_kek_id: 'kek-primary-2026' };
+  }),
   route('get', '/keys', ({ caller }) => {
     requirePermission(caller, 'keys:read');
     return state.secrets;
@@ -2812,9 +2816,9 @@ export const handlers: HttpHandler[] = [
       const body = await jsonBody<CreateSecretRequest>(request);
       const name = body.name?.trim() ?? '';
       const purpose = body.purpose?.trim() ?? '';
-      const kekId = body.kek_id?.trim() ?? '';
-      if (!name || !purpose || !kekId) {
-        throw validation('secret name, purpose, and kek_id must be non-empty');
+      const kekId = body.kek_id?.trim() || 'kek-primary-2026';
+      if (!name || !purpose) {
+        throw validation('secret name and purpose must be non-empty');
       }
       const hasPqc = body.pqc_encrypted_secret != null;
       const hasCt = body.ciphertext_hex != null;

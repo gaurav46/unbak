@@ -89,7 +89,7 @@ const EVENT_CHANNEL_CAPACITY: usize = 512;
 /// unreachable external endpoints never block control-plane requests.
 pub const NOTIFICATION_QUEUE_CAPACITY: usize = 512;
 
-/// Categorized domain event kinds covering all 7 governance UI screens.
+/// Categorized domain event kinds (39 variants) for the 10-screen Governance Console.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RealtimeEventKind {
