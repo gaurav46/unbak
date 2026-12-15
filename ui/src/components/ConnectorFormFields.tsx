@@ -3,17 +3,17 @@ import { AlertTriangle, Check, ChevronDown, ChevronRight, X, XCircle } from 'luc
 import type { Connection, ConnectionTestResponse, SecretRef, SinkRecord } from '../api/types';
 import { OutlinedButton, Select, TextArea, TextInput } from './FormControls';
 
-export const SOURCE_KINDS = [
+const SOURCE_KINDS = [
   { value: 'mssql-bak', label: 'SQL Server backup (.bak)' },
   { value: 'postgres', label: 'PostgreSQL' },
 ] as const;
 
-export const SINK_KINDS = [
+const SINK_KINDS = [
   { value: 'clickhouse', label: 'ClickHouse' },
   { value: 'iceberg', label: 'Apache Iceberg' },
 ] as const;
 
-export const PG_SSL_MODES = ['require', 'verify-full', 'verify-ca', 'prefer', 'disable'] as const;
+const PG_SSL_MODES = ['require', 'verify-full', 'verify-ca', 'prefer', 'disable'] as const;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const STORAGE_SCHEME_RE = /^(s3|s3a|gs|gcs|az|abfs|abfss|file):\/\//i;
@@ -72,7 +72,7 @@ const KNOWN_CONN_KEYS = new Set([
 const KNOWN_SINK_KEYS = new Set(['endpoint', 'database', 'namespace', 'catalog_uri']);
 
 /** Parse optional extra JSON fields from the Advanced JSON disclosure. Secrets never go here. */
-export function parseAdvancedJson(text: string): {
+function parseAdvancedJson(text: string): {
   value?: Record<string, unknown>;
   error?: string;
 } {
@@ -427,7 +427,7 @@ export function validateAndBuildSinkPayload(
   };
 }
 
-export function SecretKeyField({
+function SecretKeyField({
   id,
   value,
   onChange,
@@ -511,7 +511,7 @@ export function SecretKeyField({
   );
 }
 
-export function AdvancedJsonDisclosure({
+function AdvancedJsonDisclosure({
   id,
   value,
   onChange,

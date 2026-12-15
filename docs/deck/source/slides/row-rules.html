@@ -13,5 +13,5 @@
 </div>
 </div>
 <p class="note">Policies are stored as immutable, versioned rows in Postgres. YAML like this is only the export and import format, used to promote a policy between environments.</p>
-<aside>The example shows both patterns: excluding rows outright, and conditional masking. Predicates are DataFusion expressions evaluated on Arrow batches.</aside>
+<aside>The example shows both patterns: excluding rows outright, and conditional masking. Predicates are parsed and evaluated on Apache Arrow batches by unbak’s custom recursive-descent predicate evaluator.</aside>
 </section>

@@ -49,6 +49,7 @@
   --md-outline: #6f7977;
   --md-outline-variant: #bec9c6;
   --md-divider: #dde5e3;
+  --md-scrim: #000000;
 
   --md-success-tint: #e6f5ec;
   --md-success-container: #c8ebd5;
@@ -107,6 +108,7 @@
   --md-outline: #899390;
   --md-outline-variant: #3f4947;
   --md-divider: #2c3433;
+  --md-scrim: #000000;
 
   --md-success-tint: #12291f;
   --md-success-container: #1a3a2b;
@@ -162,6 +164,7 @@
   --color-on-surface-variant: var(--md-on-surface-variant);
   --color-outline: var(--md-outline);
   --color-outline-variant: var(--md-outline-variant);
+  --color-scrim: var(--md-scrim);
 
   /* Palette remap (see the comment at the top). */
   --color-white: var(--md-surface-container-lowest);

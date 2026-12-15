@@ -71,7 +71,7 @@ docker compose -f deploy/docker-compose.yml --profile app --profile ui up
 The first start takes a few minutes while the server and worker compile. The services start in this order:
 
 1. `unbak-build` (one-shot) runs `cargo build --locked -p unbak-server -p unbak-worker` with the toolchain pinned in `rust-toolchain.toml`. The source tree is mounted read-only and the build goes to the `cargo_target` volume, so it never touches a native `target/` on your machine.
-2. `unbak-server` runs the built binary on `127.0.0.1:8080`, with the KEK, admin password, and approver password as Compose secrets (`/run/secrets/unbak_kek`, `/run/secrets/admin_password`, and `/run/secrets/approver_password`), provisioning both `Bootstrap Administrator` (`admin`) and `Bootstrap Approver` (`approver`) for four-eyes testing. It keeps its state in memory for now, so users and sessions are lost when it restarts. `unbak-server` loads `UNBAK_KEK_FILE` via `InMemoryStore::try_from_env()` / `FileKekProvider::from_env()` (failing closed at startup if configured and unreadable or invalid, and falling back to `EphemeralKekProvider` only when unset). `deploy/docker-compose.yml` sets `stop_signal: SIGINT` because `unbak-server` handles only `SIGINT` (`tokio::signal::ctrl_c()`) and ignores `SIGTERM`.
+2. `unbak-server` runs the built binary on `127.0.0.1:8080`, with the KEK, admin password, and approver password as Compose secrets (`/run/secrets/unbak_kek`, `/run/secrets/admin_password`, and `/run/secrets/approver_password`), provisioning both `Bootstrap Administrator` (`admin`) and `Bootstrap Approver` (`approver`) for four-eyes testing. For **local development only**, `deploy/docker-compose.yml` passes `--probe-allow-private-networks` so synchronous connection and sink test probes can reach the bundled `postgres`, `clickhouse`, and `minio` containers on Docker's private network (production deployments leave private-network probing disabled by default). It keeps its state in memory for now, so users and sessions are lost when it restarts. `unbak-server` loads `UNBAK_KEK_FILE` via `InMemoryStore::try_from_env()` / `FileKekProvider::from_env()` (failing closed at startup if configured and unreadable or invalid, and falling back to `EphemeralKekProvider` only when unset). `deploy/docker-compose.yml` sets `stop_signal: SIGINT` because `unbak-server` handles only `SIGINT` (`tokio::signal::ctrl_c()`) and ignores `SIGTERM`.
 3. `worker-secrets` (one-shot) logs in as `admin` (`POST /api/auth/login`), because the worker needs the bearer token of an Operator or Admin user. It writes the token, and a copy of the KEK, into the `worker_secrets` volume with mode `0400`, owned by the worker's uid. (The worker cannot read the bind-mounted `.dev-secrets/` files directly: they keep your host owner, and the worker has no capabilities.) The helper is [`dev/stage_worker_secrets.py`](dev/stage_worker_secrets.py). It never prints the password, the token or the key.
 4. `unbak-worker` runs the built binary in a sandbox: non-root (`65532`), read-only root filesystem, every capability dropped, `no-new-privileges`, a 64 MiB `/tmp`, a 512 MiB memory limit and no inbound ports. It reads `--token-file /run/unbak-worker/token` and has `UNBAK_KEK_FILE=/run/unbak-worker/kek.json` staged for forward compatibility (ignored by `unbak-worker` today). Like `unbak-server`, it uses `stop_signal: SIGINT` because it handles only `SIGINT` and ignores `SIGTERM`. Today `unbak-worker` executes a no-op lease handler returning `rows_in: 0`, `rows_out: 0`, `bytes_written: 0`, and `artifact_ids: ["noop-<id>"]`. It has no source tree and no writable toolchain, so it never builds anything itself.
 5. `ui` serves the console on <http://localhost:5173> with the MSW mocks off (`VITE_USE_MOCKS=false`) and proxies `/api` to the server (`VITE_API_PROXY_TARGET=http://unbak-server:8080`). Its `node_modules` lives in a volume, so it never replaces a native `ui/node_modules`.
@@ -96,7 +96,23 @@ Stop the stack (add `-v` to also delete its volumes: databases, build cache and 
 docker compose -f deploy/docker-compose.yml --profile app --profile ui down
 ```
 
-> **Postgres migrations on existing volumes:** `postgres:16-alpine` runs `/docker-entrypoint-initdb.d/*.sql` scripts only when initializing an empty volume and skips them on existing volumes. If you already have an older `postgres_data` volume and need newly added migrations applied, recreate the volume with `docker compose -f deploy/docker-compose.yml down -v` before starting the stack again.
+> **Postgres migrations on existing volumes:** `postgres:19-alpine` runs `/docker-entrypoint-initdb.d/*.sql` scripts only when initializing an empty volume and skips them on existing volumes. If you already have an older `postgres_data` volume and need newly added migrations applied, recreate the volume with `docker compose -f deploy/docker-compose.yml down -v` before starting the stack again.
+
+> **Upgrading from Postgres 16 (existing `postgres_data` volume):** the compose stack moved from `postgres:16-alpine` to `postgres:19-alpine`. Postgres can't open a data directory from an older major version, and Postgres 18+ images also keep their data in a versioned subdirectory (`/var/lib/postgresql/19/docker`), so the volume now mounts at `/var/lib/postgresql` instead of `/var/lib/postgresql/data`. A `postgres_data` volume created by Postgres 16 therefore won't start: the `postgres` container exits with `Error: in 18+, these Docker images are configured to store database data in a format which is compatible with "pg_ctlcluster"` and leaves your data untouched. Either:
+>
+> - **Recreate the volume (loses local dev data):** `docker compose -f deploy/docker-compose.yml down -v`, then start the stack again. All `migrations/*.up.sql` files are reapplied on the fresh volume. `down -v` also deletes the ClickHouse, object store, build cache and worker-secret volumes.
+> - **Keep the data (dump and restore):** stop the stack without `-v`, dump the old volume with a throwaway Postgres 16 container, remove only the Postgres volume, then restore the dump into Postgres 19. Skip `ON_ERROR_STOP`: the restore reports `role "unbak_dev" already exists` and `current user cannot be dropped`, and both are harmless. The volume is `deploy_postgres_data` unless you set a different Compose project name:
+>
+>   ```bash
+>   docker compose -f deploy/docker-compose.yml down
+>   docker run -d --name unbak-pg16 -v deploy_postgres_data:/var/lib/postgresql/data postgres:16-alpine
+>   docker exec unbak-pg16 pg_dumpall -U unbak_dev --clean --if-exists > unbak-pg16.sql
+>   docker rm -f unbak-pg16 && docker volume rm deploy_postgres_data
+>   docker compose -f deploy/docker-compose.yml up -d --wait postgres
+>   docker compose -f deploy/docker-compose.yml exec -T postgres psql -U unbak_dev -d postgres -q < unbak-pg16.sql
+>   ```
+>
+>   Wait until `docker exec unbak-pg16 pg_isready` succeeds before you run `pg_dumpall`. Use your own `UNBAK_PG_USER` if you overrode it. `pg_upgrade` with both major versions installed also works. The dump file holds your dev data, so delete it when you're done.
 
 Object store endpoints (the `minio` service runs the pinned `rustfs/rustfs` image; the upstream MinIO images are no longer published on Docker Hub):
 
@@ -435,7 +451,7 @@ Goal G4 targets a full import of a **10 TB compressed SQL Server `.bak` backup i
 
 $$\text{raw decode cores} = \left\lceil \frac{1{,}400\ \text{MB/s}}{312.8\ \text{MB/s} \div \text{compression\_ratio}} \right\rceil$$
 
-Because real production runs also perform de-identification (HMAC/FF3-1 tokenization, date shifts, fakers), Arrow-to-Native/Parquet encoding, TLS I/O, and occasional partition retries, size the cluster at **~1.5–2.2× raw decode cores**:
+Because real production runs also perform de-identification (HMAC-SHA256 / 8-round mixed-radix Feistel FPE tokenization, date shifts, fakers), Arrow-to-Native/Parquet encoding, TLS I/O, and occasional partition retries, size the cluster at **~1.5–2.2× raw decode cores**:
 
 | Backup Compression Ratio | Decompressed Page Stream at 1.4 GB/s Input | Measured Compressed Throughput / Core (at 312.8 MB/s E2E) | Raw Decode Cores | Recommended Worker Pool (with De-id, Sink Encode & Headroom) |
 |---|---|---|---|---|
