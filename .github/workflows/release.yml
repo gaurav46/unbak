@@ -353,17 +353,60 @@ jobs:
           subject-digest: ${{ steps.push.outputs.unbak_worker_digest }}
           push-to-registry: true
 
+  bundle-dry-run:
+    name: Bundle dry-run checksums and SBOMs
+    needs: [prepare, build-binaries, sbom, build-containers]
+    if: needs.prepare.outputs.is_release != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Download binary archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binary-*
+          path: dist
+          merge-multiple: true
+      - name: Download SBOMs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: sbom-*
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          shopt -s nullglob
+          archives=(*.tar.gz *.zip)
+          sboms=(*.cdx.json *-container.spdx.json)
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "::error::No binary archives found in dist/"
+            exit 1
+          fi
+          if [ "${#sboms[@]}" -ne 5 ]; then
+            echo "::error::Expected 5 SBOM files in dist/, found ${#sboms[@]}"
+            exit 1
+          fi
+          LC_ALL=C sha256sum "${archives[@]}" "${sboms[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+      - name: Upload dry-run release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dry-run-bundle
+          path: |
+            dist/SHA256SUMS
+            dist/*.cdx.json
+            dist/*-container.spdx.json
+          if-no-files-found: error
+          retention-days: 7
+
   publish-release:
     name: Checksums, provenance, and GitHub Release
     needs: [prepare, build-binaries, sbom, build-containers, publish-containers]
-    if: >-
-      !failure() && !cancelled() &&
-      needs.prepare.result == 'success' &&
-      needs.build-binaries.result == 'success' &&
-      needs.sbom.result == 'success' &&
-      needs.build-containers.result == 'success' &&
-      (needs.publish-containers.result == 'success' ||
-       (needs.prepare.outputs.is_release != 'true' && needs.publish-containers.result == 'skipped'))
+    if: needs.prepare.outputs.is_release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -401,27 +444,13 @@ jobs:
           LC_ALL=C sha256sum "${archives[@]}" "${sboms[@]}" > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
-      - name: Upload dry-run release bundle
-        if: needs.prepare.outputs.is_release != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-dry-run-bundle
-          path: |
-            dist/SHA256SUMS
-            dist/*.cdx.json
-            dist/*-container.spdx.json
-          if-no-files-found: error
-          retention-days: 7
       - name: Install cosign
-        if: needs.prepare.outputs.is_release == 'true'
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign SHA256SUMS with keyless cosign
-        if: needs.prepare.outputs.is_release == 'true'
         run: |
           set -euo pipefail
           cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
       - name: Attest release archives, SBOMs, and SHA256SUMS (SLSA)
-        if: needs.prepare.outputs.is_release == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -431,7 +460,6 @@ jobs:
             dist/*-container.spdx.json
             dist/SHA256SUMS
       - name: Publish GitHub Release
-        if: needs.prepare.outputs.is_release == 'true'
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}

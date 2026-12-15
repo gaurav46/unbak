@@ -3,8 +3,8 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use arrow_array::builder::{LargeStringBuilder, StringBuilder};
-use arrow_array::{Array, ArrayRef, LargeStringArray, StringArray};
+use arrow_array::builder::GenericStringBuilder;
+use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait};
 use arrow_schema::DataType;
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::{EntityType, FakeKind};
@@ -352,59 +352,65 @@ pub(crate) fn fake_array_with_keys(
     let mut absent_buf = String::new();
     let absent_static = format_fake_into(kind, &absent_seed, &mut absent_buf);
     let absent_val = absent_static.unwrap_or(absent_buf.as_str());
-    let mut row_buf = String::with_capacity(48);
 
     match array.data_type() {
-        DataType::Utf8 => {
-            let typed = downcast::<StringArray>(array, column)?;
-            let mut builder = StringBuilder::with_capacity(n, n.saturating_mul(24));
-            for i in 0..n {
-                if typed.is_null(i) {
-                    builder.append_null();
-                } else {
-                    let key_row = row_indices
-                        .and_then(|rows| rows.get(i).copied())
-                        .unwrap_or(i);
-                    if let Some(ekey) = entity_keys.get(key_row) {
-                        let seed = present_prefix.finalize_with(&[ekey.as_bytes(), col_bytes]);
-                        let val =
-                            format_fake_into(kind, &seed, &mut row_buf).unwrap_or(row_buf.as_str());
-                        builder.append_value(val);
-                    } else {
-                        builder.append_value(absent_val);
-                    }
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
-        DataType::LargeUtf8 => {
-            let typed = downcast::<LargeStringArray>(array, column)?;
-            let mut builder = LargeStringBuilder::with_capacity(n, n.saturating_mul(24));
-            for i in 0..n {
-                if typed.is_null(i) {
-                    builder.append_null();
-                } else {
-                    let key_row = row_indices
-                        .and_then(|rows| rows.get(i).copied())
-                        .unwrap_or(i);
-                    if let Some(ekey) = entity_keys.get(key_row) {
-                        let seed = present_prefix.finalize_with(&[ekey.as_bytes(), col_bytes]);
-                        let val =
-                            format_fake_into(kind, &seed, &mut row_buf).unwrap_or(row_buf.as_str());
-                        builder.append_value(val);
-                    } else {
-                        builder.append_value(absent_val);
-                    }
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
+        DataType::Utf8 => fake_utf8_array::<i32>(
+            column,
+            array,
+            kind,
+            entity_keys,
+            row_indices,
+            &present_prefix,
+            absent_val,
+        ),
+        DataType::LargeUtf8 => fake_utf8_array::<i64>(
+            column,
+            array,
+            kind,
+            entity_keys,
+            row_indices,
+            &present_prefix,
+            absent_val,
+        ),
         other => Err(DeidError::UnsupportedType {
             column: column.to_owned(),
             operation: "fake",
             data_type: format!("{other:?}"),
         }),
     }
+}
+
+fn fake_utf8_array<O: OffsetSizeTrait>(
+    column: &str,
+    array: &dyn Array,
+    kind: FakeKind,
+    entity_keys: &EntityKeyColumn<'_>,
+    row_indices: Option<&[usize]>,
+    present_prefix: &FramedHmacPrefix,
+    absent_val: &str,
+) -> Result<ArrayRef> {
+    let n = array.len();
+    let col_bytes = column.as_bytes();
+    let typed = downcast::<GenericStringArray<O>>(array, column)?;
+    let mut builder = GenericStringBuilder::<O>::with_capacity(n, n.saturating_mul(24));
+    let mut row_buf = String::with_capacity(48);
+    for i in 0..n {
+        if typed.is_null(i) {
+            builder.append_null();
+        } else {
+            let key_row = row_indices
+                .and_then(|rows| rows.get(i).copied())
+                .unwrap_or(i);
+            if let Some(ekey) = entity_keys.get(key_row) {
+                let seed = present_prefix.finalize_with(&[ekey.as_bytes(), col_bytes]);
+                let val = format_fake_into(kind, &seed, &mut row_buf).unwrap_or(row_buf.as_str());
+                builder.append_value(val);
+            } else {
+                builder.append_value(absent_val);
+            }
+        }
+    }
+    Ok(Arc::new(builder.finish()))
 }
 
 fn pick<'a>(table: &'a [&'a str], val: u64) -> &'a str {

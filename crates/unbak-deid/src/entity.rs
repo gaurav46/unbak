@@ -8,8 +8,8 @@ use std::io::Write as _;
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, FixedSizeBinaryArray, Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray,
-    RecordBatch, StringArray, UInt8Array,
+    Array, FixedSizeBinaryArray, GenericStringArray, Int8Array, Int16Array, Int32Array, Int64Array,
+    LargeStringArray, OffsetSizeTrait, RecordBatch, StringArray, UInt8Array,
 };
 use arrow_schema::DataType;
 use hmac::{Hmac, KeyInit, Mac};
@@ -473,20 +473,8 @@ impl<'a> EntityKeyColumn<'a> {
     #[must_use]
     pub(crate) fn get(&self, row: usize) -> Option<&str> {
         match self {
-            Self::Utf8(arr) => {
-                if row >= arr.len() || arr.is_null(row) {
-                    None
-                } else {
-                    Some(arr.value(row))
-                }
-            }
-            Self::LargeUtf8(arr) => {
-                if row >= arr.len() || arr.is_null(row) {
-                    None
-                } else {
-                    Some(arr.value(row))
-                }
-            }
+            Self::Utf8(arr) => get_utf8_value(arr, row),
+            Self::LargeUtf8(arr) => get_utf8_value(arr, row),
             Self::Arena(arena) => arena.get(row),
             Self::BorrowedSlice(slice) => slice
                 .get(row)
@@ -546,18 +534,8 @@ pub fn extract_entity_keys(
                 out.push((!typed.is_null(i)).then(|| Sensitive::new(typed.value(i).to_string())));
             }
         }
-        DataType::Utf8 => {
-            let typed = downcast::<StringArray>(arr, key_column, "entity_key")?;
-            for i in 0..n {
-                out.push((!typed.is_null(i)).then(|| Sensitive::new(typed.value(i).to_owned())));
-            }
-        }
-        DataType::LargeUtf8 => {
-            let typed = downcast::<LargeStringArray>(arr, key_column, "entity_key")?;
-            for i in 0..n {
-                out.push((!typed.is_null(i)).then(|| Sensitive::new(typed.value(i).to_owned())));
-            }
-        }
+        DataType::Utf8 => extract_utf8_keys::<i32>(arr, key_column, &mut out)?,
+        DataType::LargeUtf8 => extract_utf8_keys::<i64>(arr, key_column, &mut out)?,
         DataType::FixedSizeBinary(_) => {
             let typed = downcast::<FixedSizeBinaryArray>(arr, key_column, "entity_key")?;
             for i in 0..n {
@@ -576,6 +554,26 @@ pub fn extract_entity_keys(
     }
 
     Ok(out)
+}
+
+fn get_utf8_value<O: OffsetSizeTrait>(arr: &GenericStringArray<O>, row: usize) -> Option<&str> {
+    if row >= arr.len() || arr.is_null(row) {
+        None
+    } else {
+        Some(arr.value(row))
+    }
+}
+
+fn extract_utf8_keys<O: OffsetSizeTrait>(
+    arr: &dyn Array,
+    key_column: &str,
+    out: &mut Vec<Option<Sensitive<String>>>,
+) -> Result<()> {
+    let typed = downcast::<GenericStringArray<O>>(arr, key_column, "entity_key")?;
+    for i in 0..arr.len() {
+        out.push((!typed.is_null(i)).then(|| Sensitive::new(typed.value(i).to_owned())));
+    }
+    Ok(())
 }
 
 /// Encode bytes as lowercase hexadecimal.

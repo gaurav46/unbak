@@ -5,14 +5,14 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow_array::builder::{
-    Date32Builder, Float32Builder, Float64Builder, Int8Builder, Int16Builder, Int32Builder,
-    Int64Builder, LargeStringBuilder, StringBuilder, TimestampMicrosecondBuilder,
-    TimestampNanosecondBuilder, UInt8Builder,
+    Date32Builder, Float32Builder, Float64Builder, GenericStringBuilder, Int8Builder, Int16Builder,
+    Int32Builder, Int64Builder, TimestampMicrosecondBuilder, TimestampNanosecondBuilder,
+    UInt8Builder,
 };
 use arrow_array::{
-    Array, ArrayRef, Date32Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-    Int64Array, LargeStringArray, StringArray, TimestampMicrosecondArray, TimestampNanosecondArray,
-    UInt8Array, new_null_array,
+    Array, ArrayRef, Date32Array, Float32Array, Float64Array, GenericStringArray, Int8Array,
+    Int16Array, Int32Array, Int64Array, OffsetSizeTrait, TimestampMicrosecondArray,
+    TimestampNanosecondArray, UInt8Array, new_null_array,
 };
 use arrow_schema::{DataType, TimeUnit};
 use unbak_core::Sensitive;
@@ -106,55 +106,43 @@ pub fn redact_array(
     mask_char: char,
     keep_last: usize,
 ) -> Result<ArrayRef> {
-    let n = array.len();
-    let mut scratch = RedactedScratch::with_capacity(64);
     match array.data_type() {
-        DataType::Utf8 => {
-            let typed = downcast::<StringArray>(array, column, "redact")?;
-            let mut builder = StringBuilder::with_capacity(n, n.saturating_mul(16));
-            for i in 0..n {
-                if typed.is_null(i) {
-                    builder.append_null();
-                } else {
-                    let val = Sensitive::new(typed.value(i));
-                    redact_str_into(
-                        val.expose_secret(),
-                        mask_char,
-                        keep_last,
-                        scratch.as_mut_string(),
-                    );
-                    builder.append_value(scratch.as_str());
-                    scratch.clear_and_zeroize();
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
-        DataType::LargeUtf8 => {
-            let typed = downcast::<LargeStringArray>(array, column, "redact")?;
-            let mut builder = LargeStringBuilder::with_capacity(n, n.saturating_mul(16));
-            for i in 0..n {
-                if typed.is_null(i) {
-                    builder.append_null();
-                } else {
-                    let val = Sensitive::new(typed.value(i));
-                    redact_str_into(
-                        val.expose_secret(),
-                        mask_char,
-                        keep_last,
-                        scratch.as_mut_string(),
-                    );
-                    builder.append_value(scratch.as_str());
-                    scratch.clear_and_zeroize();
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
+        DataType::Utf8 => redact_utf8_array::<i32>(column, array, mask_char, keep_last),
+        DataType::LargeUtf8 => redact_utf8_array::<i64>(column, array, mask_char, keep_last),
         other => Err(DeidError::UnsupportedType {
             column: column.to_owned(),
             operation: "redact",
             data_type: format!("{other:?}"),
         }),
     }
+}
+
+fn redact_utf8_array<O: OffsetSizeTrait>(
+    column: &str,
+    array: &dyn Array,
+    mask_char: char,
+    keep_last: usize,
+) -> Result<ArrayRef> {
+    let n = array.len();
+    let typed = downcast::<GenericStringArray<O>>(array, column, "redact")?;
+    let mut builder = GenericStringBuilder::<O>::with_capacity(n, n.saturating_mul(16));
+    let mut scratch = RedactedScratch::with_capacity(64);
+    for i in 0..n {
+        if typed.is_null(i) {
+            builder.append_null();
+        } else {
+            let val = Sensitive::new(typed.value(i));
+            redact_str_into(
+                val.expose_secret(),
+                mask_char,
+                keep_last,
+                scratch.as_mut_string(),
+            );
+            builder.append_value(scratch.as_str());
+            scratch.clear_and_zeroize();
+        }
+    }
+    Ok(Arc::new(builder.finish()))
 }
 
 /// Extract up to 3 ASCII digits into a stack buffer and apply HIPAA Safe Harbor low-population
@@ -216,42 +204,34 @@ pub fn cast_array(array: &dyn Array, target_type: &LogicalType) -> Result<ArrayR
 }
 
 fn generalize_zip_array(column: &str, array: &dyn Array) -> Result<ArrayRef> {
-    let n = array.len();
     match array.data_type() {
-        DataType::Utf8 => {
-            let typed = downcast::<StringArray>(array, column, "generalize_zip3")?;
-            let mut builder = StringBuilder::with_capacity(n, n.saturating_mul(3));
-            for i in 0..n {
-                if typed.is_null(i) {
-                    builder.append_null();
-                } else {
-                    let val = Sensitive::new(typed.value(i));
-                    let zip3 = generalize_zip3_bytes(val.expose_secret());
-                    builder.append_value(std::str::from_utf8(&zip3).unwrap_or("000"));
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
-        DataType::LargeUtf8 => {
-            let typed = downcast::<LargeStringArray>(array, column, "generalize_zip3")?;
-            let mut builder = LargeStringBuilder::with_capacity(n, n.saturating_mul(3));
-            for i in 0..n {
-                if typed.is_null(i) {
-                    builder.append_null();
-                } else {
-                    let val = Sensitive::new(typed.value(i));
-                    let zip3 = generalize_zip3_bytes(val.expose_secret());
-                    builder.append_value(std::str::from_utf8(&zip3).unwrap_or("000"));
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
+        DataType::Utf8 => generalize_zip_utf8_array::<i32>(column, array),
+        DataType::LargeUtf8 => generalize_zip_utf8_array::<i64>(column, array),
         other => Err(DeidError::UnsupportedType {
             column: column.to_owned(),
             operation: "generalize_zip3",
             data_type: format!("{other:?}"),
         }),
     }
+}
+
+fn generalize_zip_utf8_array<O: OffsetSizeTrait>(
+    column: &str,
+    array: &dyn Array,
+) -> Result<ArrayRef> {
+    let n = array.len();
+    let typed = downcast::<GenericStringArray<O>>(array, column, "generalize_zip3")?;
+    let mut builder = GenericStringBuilder::<O>::with_capacity(n, n.saturating_mul(3));
+    for i in 0..n {
+        if typed.is_null(i) {
+            builder.append_null();
+        } else {
+            let val = Sensitive::new(typed.value(i));
+            let zip3 = generalize_zip3_bytes(val.expose_secret());
+            builder.append_value(std::str::from_utf8(&zip3).unwrap_or("000"));
+        }
+    }
+    Ok(Arc::new(builder.finish()))
 }
 
 fn generalize_year_only_array(column: &str, array: &dyn Array) -> Result<ArrayRef> {
@@ -466,6 +446,8 @@ fn downcast<'a, T: 'static>(
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::{LargeStringArray, StringArray};
+
     use super::*;
 
     #[test]

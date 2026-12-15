@@ -132,7 +132,7 @@ export function OutlinedButton({
   );
 }
 
-export type ActionButtonTone =
+type ActionButtonTone =
   | 'primary'
   | 'success'
   | 'danger'
