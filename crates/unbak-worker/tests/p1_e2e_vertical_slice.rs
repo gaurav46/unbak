@@ -7,7 +7,7 @@
 //! -> `unbak-policy` (`PolicyCompiler` enforcing `LowerEnv` deny-by-default rules)
 //! -> `unbak-deid` (`DeidTransform`: Tokenize, FPE, Fake, DateShift, Safe Harbor ZIP3, Drop)
 //! -> `unbak-worker` (`WorkerRunner::run_coordinated_pool` with 1 vs 4 concurrent workers)
-//! -> `sink-clickhouse` (`ClickHouseSink` mock HTTP + live Docker ClickHouse 24.8 `EXCHANGE TABLES`)
+//! -> `sink-clickhouse` (`ClickHouseSink` mock HTTP + live Docker ClickHouse 26.7 `EXCHANGE TABLES`)
 //! -> `unbak-testkit` (`CanaryScanner` verifying 0 of 25 planted PHI canaries survive anywhere).
 
 #![forbid(unsafe_code)]
@@ -60,11 +60,18 @@ const KEY_REF_TOKENIZE: &str = "key-p1-e2e-tokenize";
 const KEY_REF_FAKE: &str = "key-p1-e2e-fake";
 const KEY_REF_DATE_SHIFT: &str = "key-p1-e2e-date-shift";
 
-const CLICKHOUSE_IMAGE: &str = "clickhouse/clickhouse-server:24.8-alpine";
+// Keep in step with the `clickhouse` service in deploy/docker-compose.yml (tag and digest).
+const CLICKHOUSE_IMAGE: &str = "clickhouse/clickhouse-server:26.7-alpine@sha256:6bbe0bff74fb1456b8113c30371aea860c5a8c7a84116b5b5508999ff838c474";
 const CH_ADMIN_USER: &str = "default";
 const CH_ADMIN_PASS: &str = "unbak_synthetic_e2e_admin_pw";
 const CH_WRITER_USER: &str = "unbak_e2e_writer";
 const CH_WRITER_PASS: &str = "unbak_synthetic_e2e_writer_pw";
+/// Per-worker `ByteBudget` for the live ClickHouse smoke pool.
+const SMOKE_WORKER_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+/// Coalesced `INSERT` target: leaves 12 MiB of the worker budget for queued batches.
+const SMOKE_TARGET_INSERT_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound for the 50-row live pool run (it normally takes well under a second).
+const SMOKE_POOL_TIMEOUT: Duration = Duration::from_secs(120);
 
 // ---------------------------------------------------------------------------
 // Environment & RAII Helpers (Zero Hardcoded Host Paths)
@@ -1501,7 +1508,7 @@ async fn p1_real_bak_to_deid_selective_e2e() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 3: Live Docker ClickHouse 24.8 E2E Smoke Test (`#[ignore]`)
+// Test 3: Live Docker ClickHouse 26.7 E2E Smoke Test (`#[ignore]`)
 //         (.bak or oracle -> EnvelopeKeyProvider -> PolicyCompiler -> DeidTransform
 //          -> ClickHouseSink EXCHANGE TABLES -> Query Back -> CanaryScanner 0 Leaks)
 // ---------------------------------------------------------------------------
@@ -1609,7 +1616,7 @@ async fn ch_query_admin(client: &reqwest::Client, endpoint: &str, sql: &str) -> 
 }
 
 #[tokio::test]
-#[ignore = "requires Docker (clickhouse/clickhouse-server:24.8-alpine); run in integration-smoke"]
+#[ignore = "requires Docker (clickhouse/clickhouse-server:26.7-alpine); run in integration-smoke"]
 async fn smoke_p1_e2e_bak_deid_clickhouse_docker() {
     let (_ch_guard, endpoint) = start_clickhouse_container().await;
     let client = reqwest::Client::builder()
@@ -1692,9 +1699,16 @@ async fn smoke_p1_e2e_bak_deid_clickhouse_docker() {
     let transforms: Arc<Vec<Arc<dyn Transform>>> = Arc::new(vec![deid]);
 
     // 2. Prepare ClickHouse target & stage tables, run 4-worker pool, commit atomically!
+    //
+    // The sink and the worker's bounded channel share each worker's `ByteBudget`, so
+    // `target_insert_bytes + (channel_capacity + 1) * max_batch_bytes` must fit in it (see
+    // `ClickHouseConfig::target_insert_bytes`). The default 16 MiB target equals the 16 MiB
+    // worker budget: the sink would wait for the whole budget up front while the producer holds
+    // permits for queued batches, and the pool would hang before the first `INSERT`.
     let ch_sink = Arc::new(
         ClickHouseSink::new(
             ClickHouseConfig::new(&endpoint, "default")
+                .with_target_insert_bytes(SMOKE_TARGET_INSERT_BYTES)
                 .with_insert_credentials(ClickHouseCredentials::new(CH_WRITER_USER, CH_WRITER_PASS))
                 .with_commit_credentials(ClickHouseCredentials::new(CH_ADMIN_USER, CH_ADMIN_PASS)),
         )
@@ -1716,17 +1730,22 @@ async fn smoke_p1_e2e_bak_deid_clickhouse_docker() {
         .expect("ch prepare");
     let stage_name = stage.stage_id.clone();
 
-    let (commit, _reports) = WorkerRunner::run_coordinated_pool(
-        &ctx,
-        4,
-        16 * 1024 * 1024,
-        source,
-        transforms,
-        ch_sink,
-        stage,
-        read_plan.partitions,
+    // Fail fast (instead of hanging the integration-smoke job) if the pool ever stalls again.
+    let (commit, _reports) = tokio::time::timeout(
+        SMOKE_POOL_TIMEOUT,
+        WorkerRunner::run_coordinated_pool(
+            &ctx,
+            4,
+            SMOKE_WORKER_BUDGET_BYTES,
+            source,
+            transforms,
+            ch_sink,
+            stage,
+            read_plan.partitions,
+        ),
     )
     .await
+    .expect("live ClickHouse E2E pool stalled; check the sink/worker ByteBudget sizing")
     .expect("run live ClickHouse E2E pool");
 
     assert_eq!(commit.total_rows, 50);
@@ -1746,10 +1765,13 @@ async fn smoke_p1_e2e_bak_deid_clickhouse_docker() {
     );
 
     // 3. Query landed ClickHouse table back and run CanaryScanner over the full query result!
+    // ClickHouse 25.8 changed the default of `output_format_json_quote_64bit_integers` to 0, so
+    // the query sets it explicitly: 64-bit integers stay JSON strings on every server version.
     let json_rows_text = ch_query_admin(
         &client,
         &endpoint,
-        "SELECT * FROM `default`.`dbo_p0_synthetic_patients` ORDER BY `patient_id` FORMAT JSONEachRow",
+        "SELECT * FROM `default`.`dbo_p0_synthetic_patients` ORDER BY `patient_id` \
+         SETTINGS output_format_json_quote_64bit_integers = 1 FORMAT JSONEachRow",
     )
     .await;
 

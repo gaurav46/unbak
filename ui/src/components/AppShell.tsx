@@ -17,7 +17,15 @@ import {
   UserCog,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from 'react';
 import { useSchemaChanges } from '../api/hooks';
 import { ChangePasswordDialog } from './ChangePasswordDialog';
 import { CountBadge } from './CountBadge';
@@ -45,7 +53,7 @@ export interface ScreenMeta {
   description: string;
 }
 
-export const ACCOUNT_SCREEN_META: ScreenMeta = {
+const ACCOUNT_SCREEN_META: ScreenMeta = {
   id: 'account',
   label: 'Account Settings',
   description: 'Personal profile and ML-DSA-65 API tokens for workers and automation',
@@ -56,7 +64,7 @@ export function getScreenMeta(screen: ScreenId): ScreenMeta {
   return NAV_ITEMS.find((item) => item.id === screen) ?? NAV_ITEMS[0]!;
 }
 
-export interface NavItem {
+interface NavItem {
   id: ScreenId;
   label: string;
   /** Shown under the icon in the navigation rail; must be contained in `label` (label-in-name). */
@@ -65,7 +73,7 @@ export interface NavItem {
   icon: typeof Database;
 }
 
-export const NAV_ITEMS: readonly NavItem[] = [
+const NAV_ITEMS: readonly NavItem[] = [
   {
     id: 'connections',
     label: 'Connections & Snapshots',
@@ -181,6 +189,17 @@ export function AppShell({
   const desktopMenuContainerRef = useRef<HTMLDivElement | null>(null);
   const desktopMenuButtonRef = useRef<HTMLButtonElement | null>(null);
   const desktopMenuPanelRef = useRef<HTMLDivElement | null>(null);
+  const desktopFocusTargetRef = useRef<'first' | 'last'>('first');
+
+  const getDesktopMenuItems = useCallback((): HTMLElement[] => {
+    const menu = desktopMenuPanelRef.current;
+    if (!menu) return [];
+    return Array.from(
+      menu.querySelectorAll<HTMLElement>(
+        '[role="menuitem"]:not([disabled]):not([aria-disabled="true"])',
+      ),
+    );
+  }, []);
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const mobileMenuContainerRef = useRef<HTMLDivElement | null>(null);
@@ -198,7 +217,14 @@ export function AppShell({
 
   useEffect(() => {
     if (!desktopMenuOpen) return;
-    desktopMenuPanelRef.current?.focus();
+
+    const items = getDesktopMenuItems();
+    if (items.length > 0) {
+      const target = desktopFocusTargetRef.current === 'last' ? items[items.length - 1] : items[0];
+      target?.focus();
+    } else {
+      desktopMenuPanelRef.current?.focus();
+    }
 
     const handlePointerDown = (ev: globalThis.MouseEvent) => {
       if (
@@ -214,13 +240,80 @@ export function AppShell({
         desktopMenuButtonRef.current?.focus();
       }
     };
+    const handleFocusIn = (ev: FocusEvent) => {
+      const target = ev.target;
+      if (!(target instanceof Node)) return;
+      if (desktopMenuContainerRef.current && !desktopMenuContainerRef.current.contains(target)) {
+        setDesktopMenuOpen(false);
+      }
+    };
     document.addEventListener('mousedown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('focusin', handleFocusIn);
     return () => {
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('focusin', handleFocusIn);
     };
-  }, [desktopMenuOpen]);
+  }, [desktopMenuOpen, getDesktopMenuItems]);
+
+  const handleDesktopTriggerKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      desktopFocusTargetRef.current = 'first';
+      if (desktopMenuOpen) {
+        getDesktopMenuItems()[0]?.focus();
+      } else {
+        setDesktopMenuOpen(true);
+      }
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      desktopFocusTargetRef.current = 'last';
+      if (desktopMenuOpen) {
+        const items = getDesktopMenuItems();
+        items[items.length - 1]?.focus();
+      } else {
+        setDesktopMenuOpen(true);
+      }
+    } else if (event.key === 'Escape' && desktopMenuOpen) {
+      event.preventDefault();
+      setDesktopMenuOpen(false);
+    }
+  };
+
+  const handleDesktopMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      setDesktopMenuOpen(false);
+      desktopMenuButtonRef.current?.focus();
+      return;
+    }
+    if (event.key === 'Tab') {
+      setDesktopMenuOpen(false);
+      return;
+    }
+
+    const items = getDesktopMenuItems();
+    if (items.length === 0) return;
+    const currentIndex = items.findIndex((item) => item === document.activeElement);
+
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      const next = items[(currentIndex + 1 + items.length) % items.length];
+      next?.focus();
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      const prev = currentIndex <= 0 ? items[items.length - 1] : items[currentIndex - 1];
+      prev?.focus();
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+    }
+  };
 
   const updateNavScrollCue = useCallback(() => {
     const nav = navRef.current;
@@ -281,11 +374,24 @@ export function AppShell({
         mobileMenuButtonRef.current?.focus();
       }
     };
+    const handleFocusIn = (ev: FocusEvent) => {
+      const target = ev.target;
+      if (!(target instanceof Node)) return;
+      if (
+        mobileMenuPanelRef.current &&
+        !mobileMenuPanelRef.current.contains(target) &&
+        !mobileMenuButtonRef.current?.contains(target)
+      ) {
+        setMobileMenuOpen(false);
+      }
+    };
     document.addEventListener('mousedown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('focusin', handleFocusIn);
     return () => {
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('focusin', handleFocusIn);
     };
   }, [mobileMenuOpen]);
 
@@ -500,7 +606,11 @@ export function AppShell({
                       aria-expanded={desktopMenuOpen}
                       aria-haspopup="menu"
                       aria-controls="desktop-user-menu"
-                      onClick={() => setDesktopMenuOpen((open) => !open)}
+                      onClick={() => {
+                        desktopFocusTargetRef.current = 'first';
+                        setDesktopMenuOpen((open) => !open);
+                      }}
+                      onKeyDown={handleDesktopTriggerKeyDown}
                       className={`relative inline-flex items-center gap-2 rounded-full border pl-1 pr-2 py-1 text-sm text-on-surface transition-colors ${
                         activeScreen === 'account'
                           ? 'border-primary bg-indigo-50 ring-2 ring-indigo-100'
@@ -523,6 +633,7 @@ export function AppShell({
                         role="menu"
                         aria-label="Account menu"
                         tabIndex={-1}
+                        onKeyDown={handleDesktopMenuKeyDown}
                         className="absolute right-0 top-full mt-2 z-40 w-56 rounded-xl border border-outline bg-white shadow-lg p-1.5 space-y-0.5 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
                       >
                         <a

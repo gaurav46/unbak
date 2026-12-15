@@ -1,6 +1,9 @@
 import { screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { API_BASE } from '../api/client';
+import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
 describe('AccountScreen', () => {
@@ -117,5 +120,53 @@ describe('AccountScreen', () => {
     expect(
       screen.queryByRole('dialog', { name: /account and theme menu/i }),
     ).not.toBeInTheDocument();
+  });
+
+  it('exposes LoadingStatus with role="status" while personal API tokens are loading', async () => {
+    let resolveTokens!: () => void;
+    const pendingTokens = new Promise<void>((resolve) => {
+      resolveTokens = resolve;
+    });
+    server.use(
+      http.get(`${API_BASE}/auth/tokens`, async () => {
+        await pendingTokens;
+        return HttpResponse.json([]);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'account');
+    const loading = await screen.findByText(/loading personal api tokens…/i);
+    expect(loading).toHaveAttribute('role', 'status');
+    expect(loading).toHaveAttribute('aria-live', 'polite');
+    expect(loading).toHaveAttribute('aria-atomic', 'true');
+
+    resolveTokens();
+    expect(await screen.findByText(/no personal api tokens yet/i)).toBeInTheDocument();
+  });
+
+  it('renders both the tokens table and revealed token inside focusable ScrollableRegion landmarks', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'account');
+
+    expect(await screen.findByText('nightly-iceberg-ci')).toBeInTheDocument();
+
+    const tableRegion = screen.getByRole('region', { name: 'Personal API tokens table' });
+    expect(tableRegion).toHaveAttribute('tabindex', '0');
+    expect(within(tableRegion).getByRole('table')).toBeInTheDocument();
+
+    // Create a token to reveal the one-time bearer token banner.
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
+    await user.type(within(dialog).getByLabelText(/token name/i), 'a11y-scroll-token');
+    await user.click(within(dialog).getByRole('button', { name: /^create token$/i }));
+
+    const tokenRegion = await screen.findByRole('region', {
+      name: 'New personal API token value',
+    });
+    expect(tokenRegion).toHaveAttribute('tabindex', '0');
+    const revealedCode = within(tokenRegion).getByTestId('revealed-token-value');
+    expect(revealedCode.textContent).toMatch(/^unbak_pqt_/);
+    expect(revealedCode).not.toHaveClass('overflow-x-auto');
+    expect(revealedCode).toHaveClass('select-all');
   });
 });

@@ -43,7 +43,7 @@ export interface ModalDialogProps {
 }
 
 const DEFAULT_BACKDROP_CLASS =
-  'fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4';
+  'fixed inset-0 z-50 flex items-center justify-center bg-scrim/50 dark:bg-scrim/70 p-4';
 
 const DEFAULT_DIALOG_CLASS =
   'w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl';

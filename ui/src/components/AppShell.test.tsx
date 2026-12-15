@@ -124,8 +124,8 @@ describe('AppShell', () => {
     expect(desktopMenuButton).toHaveAttribute('aria-expanded', 'true');
 
     const menu = screen.getByRole('menu', { name: /^account menu$/i });
-    expect(menu).toHaveFocus();
     const accountItem = within(menu).getByRole('menuitem', { name: /account & api tokens/i });
+    expect(accountItem).toHaveFocus();
     expect(accountItem).toHaveAttribute('href', '/account');
     expect(within(menu).getByRole('menuitem', { name: /change password/i })).toBeInTheDocument();
     expect(within(menu).getByRole('menuitem', { name: /sign out/i })).toBeInTheDocument();
@@ -134,6 +134,121 @@ describe('AppShell', () => {
     expect(screen.queryByRole('menu', { name: /^account menu$/i })).not.toBeInTheDocument();
     expect(desktopMenuButton).toHaveAttribute('aria-expanded', 'false');
     expect(desktopMenuButton).toHaveFocus();
+  });
+
+  it('supports keyboard navigation, Tab dismissal, and focusin dismissal on the desktop account menu', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+    const desktopMenuButton = within(signedInRegion).getByRole('button', {
+      name: /^casey\.admin account menu$/i,
+    });
+
+    // ArrowDown on trigger opens the menu on the first menuitem.
+    desktopMenuButton.focus();
+    await user.keyboard('{ArrowDown}');
+
+    let menu = screen.getByRole('menu', { name: /^account menu$/i });
+    let accountItem = within(menu).getByRole('menuitem', { name: /account & api tokens/i });
+    let changePasswordItem = within(menu).getByRole('menuitem', { name: /change password/i });
+    let signOutItem = within(menu).getByRole('menuitem', { name: /sign out/i });
+    expect(accountItem).toHaveFocus();
+
+    // ArrowDown moves through items and wraps from last back to first.
+    await user.keyboard('{ArrowDown}');
+    expect(changePasswordItem).toHaveFocus();
+    await user.keyboard('{ArrowDown}');
+    expect(signOutItem).toHaveFocus();
+    await user.keyboard('{ArrowDown}');
+    expect(accountItem).toHaveFocus();
+
+    // ArrowUp wraps from first to last, and Home/End jump to first/last.
+    await user.keyboard('{ArrowUp}');
+    expect(signOutItem).toHaveFocus();
+    await user.keyboard('{Home}');
+    expect(accountItem).toHaveFocus();
+    await user.keyboard('{End}');
+    expect(signOutItem).toHaveFocus();
+
+    // Tab dismisses the desktop menu without trapping focus.
+    await user.tab();
+    expect(screen.queryByRole('menu', { name: /^account menu$/i })).not.toBeInTheDocument();
+    expect(desktopMenuButton).toHaveAttribute('aria-expanded', 'false');
+
+    // ArrowUp on trigger opens the menu on the last menuitem.
+    desktopMenuButton.focus();
+    await user.keyboard('{ArrowUp}');
+    menu = screen.getByRole('menu', { name: /^account menu$/i });
+    accountItem = within(menu).getByRole('menuitem', { name: /account & api tokens/i });
+    changePasswordItem = within(menu).getByRole('menuitem', { name: /change password/i });
+    signOutItem = within(menu).getByRole('menuitem', { name: /sign out/i });
+    expect(signOutItem).toHaveFocus();
+    expect(accountItem).toBeInTheDocument();
+    expect(changePasswordItem).toBeInTheDocument();
+
+    // Moving focus outside the desktop menu container dismisses it via focusin.
+    const skipLink = screen.getByRole('link', { name: /skip to main content/i });
+    act(() => {
+      skipLink.focus();
+    });
+    expect(screen.queryByRole('menu', { name: /^account menu$/i })).not.toBeInTheDocument();
+    expect(desktopMenuButton).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('keeps the mobile account menu open while focusing internal controls and dismisses on focusin outside', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+    const mobileMenuButton = within(signedInRegion).getByRole('button', {
+      name: /account and theme menu for casey\.admin/i,
+    });
+
+    await user.click(mobileMenuButton);
+    const dialog = screen.getByRole('dialog', { name: /account and theme menu/i });
+    expect(dialog).toHaveFocus();
+
+    // Focusing controls inside the dialog (link, ThemeSwitcher button, action buttons) keeps it open.
+    const accountLink = within(dialog).getByRole('link', { name: /account & api tokens/i });
+    const themeGroup = within(dialog).getByRole('group', { name: 'Theme' });
+    const firstThemeButton = within(themeGroup).getAllByRole('button')[0]!;
+    const signOutButton = within(dialog).getByRole('button', { name: /sign out/i });
+
+    act(() => {
+      accountLink.focus();
+    });
+    expect(screen.getByRole('dialog', { name: /account and theme menu/i })).toBeInTheDocument();
+
+    act(() => {
+      firstThemeButton.focus();
+    });
+    expect(screen.getByRole('dialog', { name: /account and theme menu/i })).toBeInTheDocument();
+
+    act(() => {
+      signOutButton.focus();
+    });
+    expect(screen.getByRole('dialog', { name: /account and theme menu/i })).toBeInTheDocument();
+
+    // Moving focus to the mobile trigger button keeps the dialog open.
+    act(() => {
+      mobileMenuButton.focus();
+    });
+    expect(screen.getByRole('dialog', { name: /account and theme menu/i })).toBeInTheDocument();
+
+    // Moving focus to another control outside the dialog (even within Signed-in user) dismisses it.
+    const desktopMenuButton = within(signedInRegion).getByRole('button', {
+      name: /^casey\.admin account menu$/i,
+    });
+    act(() => {
+      desktopMenuButton.focus();
+    });
+    expect(
+      screen.queryByRole('dialog', { name: /account and theme menu/i }),
+    ).not.toBeInTheDocument();
+    expect(mobileMenuButton).toHaveAttribute('aria-expanded', 'false');
   });
 
   it('shows horizontal nav scroll cues when Primary navigation overflows and scrolls on chevron click', async () => {

@@ -5,7 +5,7 @@ import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { API_BASE } from '../api/client';
-import { RealtimeContext, type RealtimeContextValue } from '../context/RealtimeContext';
+import { RealtimeConnectionContext } from '../context/RealtimeContext';
 import { SessionProvider } from '../context/SessionContext';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { SECRET_CLICKHOUSE_INGEST, SECRET_PG_CLAIMS } from '../mocks/data';
@@ -164,7 +164,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(within(sinksSection).getByText('clickhouse-ingest-key (v1)')).toBeInTheDocument();
   });
 
-  it('supports inline Test probe, expandable inline Edit with Test and Save, and name-confirmed Delete (including 409 Conflict)', async () => {
+  it('supports inline Test probe, decoupled inline Edit with Test Connection and Save Changes, and name-confirmed Delete (including 409 Conflict)', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'connections');
 
@@ -183,27 +183,37 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.click(within(probeStatus).getByRole('button', { name: /dismiss test result/i }));
     expect(within(connectionsSection).queryByRole('status')).not.toBeInTheDocument();
 
-    // Expand inline Edit on claims-postgres -> unreachable host blocks Test and Save.
+    // Expand inline Edit on claims-postgres -> exposes Cancel, Test Connection, and Save Changes.
     await user.click(
       within(connectionsSection).getByRole('button', { name: /^edit claims-postgres$/i }),
     );
     const editForm = within(connectionsSection).getByRole('form', {
       name: /edit source connection claims-postgres/i,
     });
+    expect(within(editForm).getByRole('button', { name: /^cancel$/i })).toBeInTheDocument();
+    expect(within(editForm).getByRole('button', { name: /test connection/i })).toBeInTheDocument();
+    const saveChangesBtn = within(editForm).getByRole('button', { name: /save changes/i });
+    expect(saveChangesBtn).toBeEnabled();
+
+    // Missing required field blocks Save Changes with a validation alert.
     const hostInput = within(editForm).getByLabelText(/^host$/i);
     await user.clear(hostInput);
-    await user.type(hostInput, 'unreachable.synthetic.example');
-    await user.click(within(editForm).getByRole('button', { name: /test and save/i }));
-
-    // Probe fails -> form stays open and displays fatal alert with hint.
-    expect(await within(editForm).findByRole('alert')).toHaveTextContent(/timed out/i);
+    await user.click(saveChangesBtn);
+    expect(await within(editForm).findByRole('alert')).toHaveTextContent(/host is required/i);
     expect(editForm).toBeInTheDocument();
 
-    // Fix host & attach Secret Key -> Test and Save succeeds and closes inline edit form.
-    await user.clear(hostInput);
-    await user.type(hostInput, 'pg-v2.synthetic.example');
+    // Unreachable host fails Test Connection, but Save Changes still persists and closes the form.
+    await user.type(hostInput, 'unreachable.synthetic.example');
+    await user.click(within(editForm).getByRole('button', { name: /test connection/i }));
+
+    // Probe fails -> form stays open and displays fatal alert with hint, while Save Changes stays enabled.
+    expect(await within(editForm).findByRole('alert')).toHaveTextContent(/timed out/i);
+    expect(editForm).toBeInTheDocument();
+    expect(saveChangesBtn).toBeEnabled();
+
+    // Attach Secret Key and click Save Changes even though the probe failed -> persists and closes!
     await user.selectOptions(within(editForm).getByLabelText(/^secret key$/i), SECRET_PG_CLAIMS);
-    await user.click(within(editForm).getByRole('button', { name: /test and save/i }));
+    await user.click(saveChangesBtn);
 
     await waitFor(() => {
       expect(
@@ -213,10 +223,52 @@ describe('ConnectionsSnapshotsScreen', () => {
       ).not.toBeInTheDocument();
     });
     expect(
-      within(connectionsSection).getByText(/host=pg-v2\.synthetic\.example/),
+      within(connectionsSection).getByText(/host=unreachable\.synthetic\.example/),
     ).toBeInTheDocument();
     expect(
       within(connectionsSection).getByText('pg-claims-readonly-cred (v1)'),
+    ).toBeInTheDocument();
+
+    // Inline Edit on a target sink also exposes Cancel, Test Sink, and Save Changes,
+    // rejects embedded credentials, and saves edits even when the target host fails probing.
+    const sinksSection = screen.getByRole('region', { name: /target sinks/i });
+    await within(sinksSection).findByText('clickhouse-lower-env');
+    await user.click(
+      within(sinksSection).getByRole('button', { name: /^edit clickhouse-lower-env$/i }),
+    );
+    const editSinkForm = within(sinksSection).getByRole('form', {
+      name: /edit target sink clickhouse-lower-env/i,
+    });
+    expect(within(editSinkForm).getByRole('button', { name: /^cancel$/i })).toBeInTheDocument();
+    expect(within(editSinkForm).getByRole('button', { name: /test sink/i })).toBeInTheDocument();
+    const saveSinkChangesBtn = within(editSinkForm).getByRole('button', { name: /save changes/i });
+    expect(saveSinkChangesBtn).toBeEnabled();
+
+    // Embedded credentials in endpoint URL are rejected before saving (ADR 0008).
+    const endpointInput = within(editSinkForm).getByLabelText(/endpoint url/i);
+    await user.clear(endpointInput);
+    await user.type(endpointInput, 'http://user:pass@clickhouse.synthetic.example:8123');
+    await user.click(saveSinkChangesBtn);
+    expect(await within(editSinkForm).findByRole('alert')).toHaveTextContent(/credentials/i);
+    expect(editSinkForm).toBeInTheDocument();
+
+    // Unreachable sink endpoint fails Test Sink, yet Save Changes persists and closes the form.
+    await user.clear(endpointInput);
+    await user.type(endpointInput, 'http://unreachable.synthetic.example:8123');
+    await user.click(within(editSinkForm).getByRole('button', { name: /test sink/i }));
+    expect(await within(editSinkForm).findByRole('alert')).toHaveTextContent(/timed out/i);
+    expect(saveSinkChangesBtn).toBeEnabled();
+
+    await user.click(saveSinkChangesBtn);
+    await waitFor(() => {
+      expect(
+        within(sinksSection).queryByRole('form', {
+          name: /edit target sink clickhouse-lower-env/i,
+        }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      within(sinksSection).getByText(/endpoint=http:\/\/unreachable\.synthetic\.example:8123/),
     ).toBeInTheDocument();
 
     // Deleting a referenced connection (claims-postgres has snapshots) surfaces 409 Conflict inside dialog.
@@ -1012,27 +1064,14 @@ describe('ConnectionsSnapshotsScreen', () => {
     queryClient.setQueryData(['snapshots', completedSnapId, 'catalog'], { tables: [] });
     const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
 
-    const realtimeValue: RealtimeContextValue = {
-      connectionState: 'connected',
-      transportKind: 'direct-ws',
-      feed: [],
-      toasts: [],
-      unreadCount: 0,
-      persistToasts: false,
-      markAllRead: vi.fn(),
-      dismissToast: vi.fn(),
-      pauseToast: vi.fn(),
-      resumeToast: vi.fn(),
-      setPersistToasts: vi.fn(),
-      clearFeed: vi.fn(),
-    };
-
     render(
       <QueryClientProvider client={queryClient}>
         <SessionProvider initialSession={issueMockSession('riley.operator')}>
-          <RealtimeContext.Provider value={realtimeValue}>
+          <RealtimeConnectionContext.Provider
+            value={{ connectionState: 'connected', transportKind: 'direct-ws' }}
+          >
             <ConnectionsSnapshotsScreen onInspectSnapshot={() => {}} />
-          </RealtimeContext.Provider>
+          </RealtimeConnectionContext.Provider>
         </SessionProvider>
       </QueryClientProvider>,
     );
