@@ -4,6 +4,7 @@ import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import type { PolicyExport } from '../api/types';
+import { loadPolicyDraft } from '../lib/policyDraftStorage';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { CONN_CLAIMS, MOCK_USERS, SINK_ICEBERG } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
@@ -1121,5 +1122,105 @@ describe('PolicyEditorScreen', () => {
 
     expect(screen.getByRole('button', { name: /export json/i })).toBeEnabled();
     expect(screen.getByRole('button', { name: /import json/i })).toBeDisabled();
+  });
+
+  it('restores discarded drafts and deleted row rules via the 10-second inline undo banner and clears on dismiss or new edit', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+
+    // 1. Add a draft row rule, then discard draft -> undo restores exact draft in UI and sessionStorage.
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'UNDO01'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+    expect(screen.getByText(/exclude when facility_code = 'UNDO01'/i)).toBeInTheDocument();
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    const userId = '00000000-0000-4000-8001-000000000002';
+    const policyId = '00000000-0000-4000-8008-000000000001';
+    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('UNDO01');
+
+    await user.click(screen.getByRole('button', { name: /discard draft/i }));
+    expect(screen.queryByText(/exclude when facility_code = 'UNDO01'/i)).not.toBeInTheDocument();
+    expect(loadPolicyDraft(userId, policyId)).toBeNull();
+
+    const discardUndoBanner = screen.getByTestId('policy-undo-banner');
+    expect(discardUndoBanner).toHaveTextContent(/unsaved draft discarded/i);
+    await user.click(within(discardUndoBanner).getByRole('button', { name: /^undo$/i }));
+
+    expect(screen.getByText(/exclude when facility_code = 'UNDO01'/i)).toBeInTheDocument();
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('UNDO01');
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+
+    // 2. Delete a row rule -> undo restores the exact row rule.
+    await user.click(
+      within(rowRulesSection).getByRole('button', {
+        name: /delete row rule exclude when facility_code = 'UNDO01'/i,
+      }),
+    );
+    expect(
+      within(rowRulesSection).queryByText(/exclude when facility_code = 'UNDO01'/i),
+    ).not.toBeInTheDocument();
+    const rowRuleUndoBanner = screen.getByTestId('policy-undo-banner');
+    expect(rowRuleUndoBanner).toHaveTextContent(/removed row rule/i);
+
+    await user.click(within(rowRuleUndoBanner).getByRole('button', { name: /^undo$/i }));
+    expect(
+      within(rowRulesSection).getByText(/exclude when facility_code = 'UNDO01'/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+
+    // 3. Dismiss clears the undo banner.
+    await user.click(
+      within(rowRulesSection).getByRole('button', {
+        name: /delete row rule exclude when facility_code = 'UNDO01'/i,
+      }),
+    );
+    const dismissBanner = screen.getByTestId('policy-undo-banner');
+    await user.click(within(dismissBanner).getByRole('button', { name: /^dismiss$/i }));
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+
+    // 4. Making a new edit clears any pending undo banner.
+    await user.click(screen.getByRole('button', { name: /discard draft/i }));
+    expect(screen.getByTestId('policy-undo-banner')).toBeInTheDocument();
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'NEXT02'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+  });
+
+  it('expires the inline undo banner automatically after 10 seconds', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'TIMEOUT01'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await user.click(screen.getByRole('button', { name: /discard draft/i }));
+      expect(screen.getByTestId('policy-undo-banner')).toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_100);
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

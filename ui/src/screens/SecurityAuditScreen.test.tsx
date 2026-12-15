@@ -93,6 +93,10 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       'Scheduled Q4 NIST PQC rotation',
     );
     await user.click(within(rotateForm).getByRole('button', { name: /rotate pqc keys/i }));
+    const confirmDialog = await screen.findByRole('dialog', {
+      name: /confirm global post-quantum key rotation/i,
+    });
+    await user.click(within(confirmDialog).getByRole('button', { name: /confirm pqc rotation/i }));
 
     expect(await screen.findByText(/rotated pqc keys cleanly/i)).toBeInTheDocument();
     expect(within(activeKeysRegion).getByText('pqc-kem-v2')).toBeInTheDocument();
@@ -326,6 +330,12 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
         'Rotate mid-verify',
       );
       await user.click(within(rotateForm).getByRole('button', { name: /rotate pqc keys/i }));
+      const confirmDialog = await screen.findByRole('dialog', {
+        name: /confirm global post-quantum key rotation/i,
+      });
+      await user.click(
+        within(confirmDialog).getByRole('button', { name: /confirm pqc rotation/i }),
+      );
 
       expect(await screen.findByText(/rotated pqc keys cleanly/i)).toBeInTheDocument();
       expect(signals[0]?.aborted).toBe(true);
@@ -545,5 +555,65 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     expect(auditLoading).toHaveAttribute('role', 'status');
     expect(auditLoading).toHaveAttribute('aria-live', 'polite');
     expect(auditLoading).toHaveAttribute('aria-atomic', 'true');
+  });
+
+  it('opens confirmation modal with selected PQC keypairs and justification before rotating, focuses Cancel, and cancels on Escape', async () => {
+    const user = userEvent.setup();
+    let rotateCalls = 0;
+    const onRequest = ({ request }: { request: Request }) => {
+      if (request.method === 'POST' && new URL(request.url).pathname.includes('/rotate')) {
+        rotateCalls += 1;
+      }
+    };
+
+    server.events.on('request:start', onRequest);
+    try {
+      renderAppAs('casey.admin', 'security');
+      expect(await screen.findByText('pqc-kem-v1')).toBeInTheDocument();
+
+      const rotateForm = screen.getByRole('form', { name: /rotate post-quantum keys/i });
+      await user.type(
+        within(rotateForm).getByLabelText(/rotation justification/i),
+        'Annual compliance key rotation',
+      );
+      await user.click(within(rotateForm).getByRole('button', { name: /rotate pqc keys/i }));
+
+      expect(rotateCalls).toBe(0);
+      const dialog = screen.getByRole('dialog', {
+        name: /confirm global post-quantum key rotation/i,
+      });
+      expect(within(dialog).getByText('ML-KEM-768')).toBeInTheDocument();
+      expect(within(dialog).getByText('ML-DSA-65')).toBeInTheDocument();
+      expect(
+        within(dialog).getByText(/retired ml-dsa-65 verifying keys remain archived/i),
+      ).toBeInTheDocument();
+      expect(within(dialog).getByText('Annual compliance key rotation')).toBeInTheDocument();
+      expect(within(dialog).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
+
+      // Escape closes modal without rotating and restores focus to trigger.
+      await user.keyboard('{Escape}');
+      expect(
+        screen.queryByRole('dialog', { name: /confirm global post-quantum key rotation/i }),
+      ).not.toBeInTheDocument();
+      expect(rotateCalls).toBe(0);
+      expect(within(rotateForm).getByRole('button', { name: /rotate pqc keys/i })).toHaveFocus();
+
+      // Uncheck ML-KEM-768 -> modal only lists ML-DSA-65.
+      await user.click(within(rotateForm).getByLabelText(/rotate ml-kem-768/i));
+      await user.click(within(rotateForm).getByRole('button', { name: /rotate pqc keys/i }));
+      const signingOnlyDialog = screen.getByRole('dialog', {
+        name: /confirm global post-quantum key rotation/i,
+      });
+      expect(within(signingOnlyDialog).queryByText('ML-KEM-768')).not.toBeInTheDocument();
+      expect(within(signingOnlyDialog).getByText('ML-DSA-65')).toBeInTheDocument();
+
+      await user.click(
+        within(signingOnlyDialog).getByRole('button', { name: /confirm pqc rotation/i }),
+      );
+      expect(await screen.findByText(/rotated pqc keys cleanly/i)).toBeInTheDocument();
+      expect(rotateCalls).toBe(1);
+    } finally {
+      server.events.removeListener('request:start', onRequest);
+    }
   });
 });

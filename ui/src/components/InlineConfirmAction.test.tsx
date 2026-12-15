@@ -234,4 +234,45 @@ describe('InlineConfirmAction', () => {
       expect(screen.getByRole('button', { name: /reset item/i })).toBeInTheDocument();
     });
   });
+
+  it('respects onBeforeOpen guard and renders confirmSummary and confirmPendingLabel', async () => {
+    const user = userEvent.setup();
+    let allowOpen = false;
+    let resolveConfirm: (() => void) | null = null;
+    const onConfirm = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveConfirm = resolve;
+        }),
+    );
+
+    render(
+      <InlineConfirmAction
+        triggerLabel="Reject policy"
+        confirmLabel="Confirm reject"
+        confirmPendingLabel="Rejecting…"
+        onBeforeOpen={() => allowOpen}
+        confirmSummary={<span>Permanent audit decision</span>}
+        onConfirm={onConfirm}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /reject policy/i }));
+    expect(screen.queryByText(/permanent audit decision/i)).not.toBeInTheDocument();
+
+    allowOpen = true;
+    await user.click(screen.getByRole('button', { name: /reject policy/i }));
+    expect(screen.getByText(/permanent audit decision/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^cancel$/i })).toHaveFocus();
+
+    await user.click(screen.getByRole('button', { name: /confirm reject/i }));
+    const busyBtn = screen.getByRole('button', { name: /rejecting…/i });
+    expect(busyBtn).toBeDisabled();
+    expect(busyBtn).toHaveAttribute('aria-busy', 'true');
+
+    resolveConfirm!();
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /reject policy/i })).toBeInTheDocument();
+    });
+  });
 });

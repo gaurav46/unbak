@@ -59,6 +59,7 @@ test.describe('unbak governance UI: end-to-end smoke flow', () => {
     });
     await peer.getByLabel(/review comment/i).fill('Four-eyes sign-off in the smoke flow.');
     await peer.getByRole('button', { name: /approve policy v3/i }).click();
+    await peer.getByRole('button', { name: /confirm approve v3/i }).click();
     await expect(peer.getByText('Approved', { exact: true })).toBeVisible();
     await signOut(page);
 
