@@ -634,6 +634,7 @@ async fn websocket_route_is_excluded_from_global_http_request_timeout() {
         resource_kind: "user".to_owned(),
         resource_id: "probe-1".to_owned(),
         parent_id: None,
+        route_context: None,
         summary: "live event after http timeout".to_owned(),
         affected_user_ids: None,
         severity: EventSeverity::Info,

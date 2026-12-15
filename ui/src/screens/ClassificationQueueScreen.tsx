@@ -49,7 +49,11 @@ import {
   RulePackEditorDrawer,
   type RulePackFormSubmission,
 } from '../components/RulePackEditorDrawer';
-import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
+import {
+  SnapshotPicker,
+  type SnapshotChangeOptions,
+  type SnapshotSelection,
+} from '../components/SnapshotPicker';
 import { ClassificationBadge, SuggestionStatusBadge } from '../components/StatusBadge';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
@@ -128,7 +132,7 @@ interface ClassificationQueueScreenProps {
   selection: SnapshotSelection;
   selectedTable?: string | null;
   selectedColumn?: string | null;
-  onChangeSelection: (next: SnapshotSelection) => void;
+  onChangeSelection: (next: SnapshotSelection, options?: SnapshotChangeOptions) => void;
   onClearDeepLinkFilter?: () => void;
   onSelectScreen?: (screen: ScreenId) => void;
   selectedTab?: ClassificationTab | null;
@@ -506,7 +510,7 @@ export function ClassificationQueueScreen({
                   <SnapshotPicker
                     idPrefix="classifications"
                     value={selection}
-                    onChange={(next) => {
+                    onChange={(next, options) => {
                       if (
                         selection.snapshotId !== null &&
                         next.snapshotId !== selection.snapshotId
@@ -523,7 +527,7 @@ export function ClassificationQueueScreen({
                         };
                       }
                       focusHandoff.cancelFocus();
-                      onChangeSelection(next);
+                      onChangeSelection(next, options);
                     }}
                   />
                   <div className="flex flex-wrap items-center justify-between gap-4">

@@ -9,12 +9,18 @@ import { UsersTab } from './user-management/UsersTab';
 
 export interface UserManagementScreenProps {
   selectedTab?: AccessTab | null;
+  selectedUserId?: string | null;
+  selectedRoleId?: string | null;
   onSelectTab?: (tab: AccessTab) => void;
+  onSelectRole?: (roleId: string | null) => void;
 }
 
 export function UserManagementScreen({
   selectedTab: routeTab = null,
+  selectedUserId = null,
+  selectedRoleId = null,
   onSelectTab,
+  onSelectRole,
 }: UserManagementScreenProps = {}) {
   const currentUser = useCurrentUser();
   const { hasPermission } = useSession();
@@ -32,7 +38,8 @@ export function UserManagementScreen({
   }, [canManageUsers, canManageRoles]);
 
   const [localTab, setLocalTab] = useState<AccessTab | null>(null);
-  const selectedTab = onSelectTab ? routeTab : localTab;
+  const inferredTab: AccessTab | null = selectedRoleId ? 'roles' : selectedUserId ? 'users' : null;
+  const selectedTab = onSelectTab ? (routeTab ?? inferredTab) : (localTab ?? inferredTab);
   const activeTab: AccessTab | null =
     selectedTab && availableTabs.some((t) => t.id === selectedTab)
       ? selectedTab
@@ -72,11 +79,18 @@ export function UserManagementScreen({
                     currentUserId={currentUser.id}
                     callerPermissions={currentUser.permissions}
                     permissions={permissions}
+                    selectedUserId={selectedUserId}
                   />
                 );
               }
               if (tabId === 'roles' && canManageRoles) {
-                return <RolesTab permissions={permissions} />;
+                return (
+                  <RolesTab
+                    permissions={permissions}
+                    selectedRoleId={selectedRoleId}
+                    onSelectRole={onSelectRole}
+                  />
+                );
               }
               return null;
             }}

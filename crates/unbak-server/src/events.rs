@@ -233,6 +233,38 @@ pub enum EventSeverity {
     Warning,
 }
 
+/// Typed navigation metadata carried on [`RealtimeEvent`] so UI deep-links never guess
+/// query parameters from `resource_id` or `parent_id`.
+///
+/// Security invariant: only opaque resource identifiers and schema/table/column names —
+/// never raw PHI, sample values, or secrets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RealtimeEventRouteContext {
+    /// Target source connection UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<Uuid>,
+    /// Target source snapshot UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<Uuid>,
+    /// Schema-qualified table reference (e.g., `dbo.Patients`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+    /// Column name within `table`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+}
+
+impl RealtimeEventRouteContext {
+    /// Returns `true` when all route context fields are `None`.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.connection_id.is_none()
+            && self.snapshot_id.is_none()
+            && self.table.is_none()
+            && self.column.is_none()
+    }
+}
+
 /// Real-time control-plane notification payload streamed over `GET /api/events/ws`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealtimeEvent {
@@ -260,6 +292,9 @@ pub struct RealtimeEvent {
     /// Optional parent resource ID (e.g., `snapshot_id`, `policy_id`, `pipeline_id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
+    /// Optional typed navigation context for UI deep-links (never contains raw PHI or secrets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_context: Option<RealtimeEventRouteContext>,
     /// Safe human-readable notification summary (never contains raw PHI, passwords, or secrets).
     pub summary: String,
     /// Optional list of user IDs directly targeted by an access/session change.
@@ -286,6 +321,8 @@ pub struct RealtimeEventDraft {
     pub resource_id: String,
     /// Optional parent identifier.
     pub parent_id: Option<String>,
+    /// Optional typed navigation context for UI deep-links (zero PHI/secrets).
+    pub route_context: Option<RealtimeEventRouteContext>,
     /// Human-readable notification summary (zero PHI/secrets).
     pub summary: String,
     /// Optional affected user IDs.
@@ -603,6 +640,7 @@ impl EventHub {
             resource_kind: draft.resource_kind,
             resource_id: draft.resource_id,
             parent_id: draft.parent_id,
+            route_context: draft.route_context.filter(|ctx| !ctx.is_empty()),
             summary: draft.summary,
             affected_user_ids: draft.affected_user_ids,
             severity: draft.severity,
@@ -1485,6 +1523,7 @@ mod tests {
             resource_kind: "policy_version".to_owned(),
             resource_id: "pol-1".to_owned(),
             parent_id: None,
+            route_context: None,
             summary: "Submitted policy v2".to_owned(),
             affected_user_ids: None,
             severity: EventSeverity::Info,
@@ -1501,6 +1540,7 @@ mod tests {
             resource_kind: "user".to_owned(),
             resource_id: "u-1".to_owned(),
             parent_id: None,
+            route_context: None,
             summary: "Created user".to_owned(),
             affected_user_ids: None,
             severity: EventSeverity::Success,
@@ -1517,6 +1557,7 @@ mod tests {
             resource_kind: "sample".to_owned(),
             resource_id: "s-1".to_owned(),
             parent_id: None,
+            route_context: None,
             summary: "Audited unmask recorded".to_owned(),
             affected_user_ids: None,
             severity: EventSeverity::Warning,
@@ -1533,6 +1574,7 @@ mod tests {
             resource_kind: "pqc_key".to_owned(),
             resource_id: "pqc-kem-v2".to_owned(),
             parent_id: None,
+            route_context: None,
             summary: "Rotated PQC keys".to_owned(),
             affected_user_ids: None,
             severity: EventSeverity::Warning,
@@ -1573,6 +1615,7 @@ mod tests {
             resource_kind: "user".to_owned(),
             resource_id: target_id.to_string(),
             parent_id: None,
+            route_context: None,
             summary: "Updated single user".to_owned(),
             affected_user_ids: Some(vec![target_id]),
             severity: EventSeverity::Info,
@@ -1588,6 +1631,7 @@ mod tests {
             resource_kind: "role".to_owned(),
             resource_id: "role-1".to_owned(),
             parent_id: None,
+            route_context: None,
             summary: "Updated role".to_owned(),
             affected_user_ids: None,
             severity: EventSeverity::Warning,
@@ -1797,6 +1841,7 @@ mod tests {
             resource_kind: "connection".to_owned(),
             resource_id: "conn-idle".to_owned(),
             parent_id: None,
+            route_context: None,
             summary: "Idle publish".to_owned(),
             affected_user_ids: None,
             severity: EventSeverity::Info,
@@ -1818,6 +1863,12 @@ mod tests {
             resource_kind: "user".to_owned(),
             resource_id: affected_id.to_string(),
             parent_id: Some("tenant-1".to_owned()),
+            route_context: Some(RealtimeEventRouteContext {
+                connection_id: Some(Uuid::new_v4()),
+                snapshot_id: Some(Uuid::new_v4()),
+                table: Some("dbo.Patients".to_owned()),
+                column: None,
+            }),
             summary: "Updated synthetic user permissions".to_owned(),
             affected_user_ids: Some(vec![affected_id]),
             severity: EventSeverity::Warning,
@@ -1844,6 +1895,7 @@ mod tests {
             resource_kind: "policy".to_owned(),
             resource_id: "pol-1".to_owned(),
             parent_id: None,
+            route_context: None,
             summary: "Created policy".to_owned(),
             affected_user_ids: None,
             severity: EventSeverity::Success,
@@ -1856,6 +1908,7 @@ mod tests {
             event: sparse_event,
         })
         .expect("serialize expected sparse event");
+        assert!(!expected_sparse.contains("route_context"));
         assert_eq!(
             sparse_a.frame_json.as_ref().map(Utf8Bytes::as_str),
             Some(expected_sparse.as_str())

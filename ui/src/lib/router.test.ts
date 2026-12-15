@@ -235,6 +235,102 @@ describe('router', () => {
     expect(
       routeFromRealtimeEvent(
         makeEvent({
+          kind: 'catalog_doc_updated',
+          screen: 'catalog',
+          resource_kind: 'doc',
+          resource_id: 'doc-uuid-123',
+          parent_id: 'dbo.Patients',
+          route_context: { table: 'dbo.Patients' },
+        }),
+      ),
+    ).toEqual({
+      screen: 'catalog',
+      params: { table: 'dbo.Patients' },
+    });
+
+    // Legacy catalog_doc_updated without route_context still maps table and never puts doc UUID in snapshotId.
+    expect(
+      routeFromRealtimeEvent(
+        makeEvent({
+          kind: 'catalog_doc_updated',
+          screen: 'catalog',
+          resource_kind: 'doc',
+          resource_id: 'doc-uuid-123',
+          parent_id: 'dbo.Encounters',
+        }),
+      ),
+    ).toEqual({
+      screen: 'catalog',
+      params: { table: 'dbo.Encounters' },
+    });
+
+    expect(
+      routeFromRealtimeEvent(
+        makeEvent({
+          kind: 'classification_reviewed',
+          screen: 'classifications',
+          resource_kind: 'classification',
+          resource_id: 'cls-1',
+          parent_id: 'col-uuid-999',
+          route_context: { connection_id: 'conn-1', snapshot_id: 'snap-2' },
+        }),
+      ),
+    ).toEqual({
+      screen: 'classifications',
+      params: { connectionId: 'conn-1', snapshotId: 'snap-2' },
+    });
+
+    expect(
+      routeFromRealtimeEvent(
+        makeEvent({
+          kind: 'sample_unmasked',
+          screen: 'classifications',
+          resource_kind: 'sample',
+          resource_id: 'sample-uuid-1',
+          parent_id: null,
+          route_context: { connection_id: 'conn-1', snapshot_id: 'snap-2' },
+        }),
+      ),
+    ).toEqual({
+      screen: 'classifications',
+      params: { connectionId: 'conn-1', snapshotId: 'snap-2' },
+    });
+
+    // Legacy classification_reviewed without route_context must not put column_id (parent_id) into snapshotId.
+    expect(
+      routeFromRealtimeEvent(
+        makeEvent({
+          kind: 'classification_reviewed',
+          screen: 'classifications',
+          resource_kind: 'classification',
+          resource_id: 'cls-1',
+          parent_id: 'col-uuid-999',
+        }),
+      ),
+    ).toEqual({
+      screen: 'classifications',
+      params: {},
+    });
+
+    expect(
+      routeFromRealtimeEvent(
+        makeEvent({
+          kind: 'schema_drift_detected',
+          screen: 'catalog',
+          resource_kind: 'snapshot',
+          resource_id: 'snap-2',
+          parent_id: 'conn-1',
+          route_context: { connection_id: 'conn-1', snapshot_id: 'snap-2' },
+        }),
+      ),
+    ).toEqual({
+      screen: 'catalog',
+      params: { connectionId: 'conn-1', snapshotId: 'snap-2', view: 'changes' },
+    });
+
+    expect(
+      routeFromRealtimeEvent(
+        makeEvent({
           screen: 'nonexistent',
         }),
       ),

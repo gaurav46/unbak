@@ -469,6 +469,15 @@ pub trait MetadataStore: Send + Sync {
         req: UnmaskSampleRequest,
     ) -> Result<UnmaskSampleResponse>;
 
+    /// Resolve typed navigation context (`connection_id` and `snapshot_id`) for a classification
+    /// suggestion or sample handle without returning any raw sample values.
+    async fn get_suggestion_route_context(
+        &self,
+        _suggestion_id: Uuid,
+    ) -> Result<Option<crate::events::RealtimeEventRouteContext>> {
+        Ok(None)
+    }
+
     /// List read-only built-in classification rule packs (`hipaa-18`, `secrets`) alongside
     /// persisted custom rule packs.
     async fn list_classification_rule_packs(&self) -> Result<Vec<ClassificationRulePackRecord>>;

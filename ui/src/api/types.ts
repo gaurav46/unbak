@@ -110,4 +110,5 @@ export type AuditEntry = Schemas['AuditEntry'];
 
 export type RealtimeEventKind = Schemas['RealtimeEventKind'];
 export type EventSeverity = Schemas['EventSeverity'];
+export type RealtimeEventRouteContext = Schemas['RealtimeEventRouteContext'];
 export type RealtimeEvent = Schemas['RealtimeEvent'];

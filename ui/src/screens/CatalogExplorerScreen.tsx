@@ -17,7 +17,11 @@ import { Checkbox, TextInput } from '../components/FormControls';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import { SchemaChangesPanel } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
-import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
+import {
+  SnapshotPicker,
+  type SnapshotChangeOptions,
+  type SnapshotSelection,
+} from '../components/SnapshotPicker';
 import { ClassificationBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatBytes, formatNumber } from '../lib/format';
@@ -34,7 +38,8 @@ type CatalogTableFeatures = typeof CATALOG_TABLE_FEATURES;
 interface CatalogExplorerScreenProps {
   selection: SnapshotSelection;
   selectedTable?: string | null;
-  onChangeSelection: (next: SnapshotSelection) => void;
+  onSelectTable?: (table: string | null) => void;
+  onChangeSelection: (next: SnapshotSelection, options?: SnapshotChangeOptions) => void;
   onInspectClassification?: (target: {
     connectionId: string | null;
     snapshotId: string | null;
@@ -49,6 +54,7 @@ interface CatalogExplorerScreenProps {
 export function CatalogExplorerScreen({
   selection,
   selectedTable = null,
+  onSelectTable,
   onChangeSelection,
   onInspectClassification,
   view = 'tree',
@@ -91,21 +97,27 @@ export function CatalogExplorerScreen({
     return idx >= 0 && idx + 1 < sorted.length ? sorted[idx + 1]! : null;
   }, [snapshotChangesQuery.data, snapshotsQuery.data, selection.snapshotId]);
 
-  const [selectedTableId, setSelectedTableId] = useState<string | null>(null);
+  const [localSelectedTableId, setLocalSelectedTableId] = useState<string | null>(null);
   const [columnFilter, setColumnFilter] = useState('');
   const [unsupportedOnly, setUnsupportedOnly] = useState(false);
   const hasFilteredRef = useRef(false);
 
   const tables = useMemo(() => catalogQuery.data?.tables ?? [], [catalogQuery.data]);
-  const activeTable: CatalogTable | undefined = useMemo(
-    () =>
-      tables.find((t) => t.id === selectedTableId) ??
-      (selectedTable
-        ? tables.find((t) => `${t.schema_name}.${t.table_name}` === selectedTable)
-        : undefined) ??
-      tables[0],
-    [tables, selectedTableId, selectedTable],
-  );
+  const activeTable: CatalogTable | undefined = useMemo(() => {
+    const target = onSelectTable ? selectedTable : (localSelectedTableId ?? selectedTable);
+    if (target) {
+      const matched = tables.find(
+        (t) => t.id === target || `${t.schema_name}.${t.table_name}` === target,
+      );
+      if (matched) return matched;
+    }
+    return tables[0];
+  }, [tables, onSelectTable, selectedTable, localSelectedTableId]);
+  const handleSelectTable = (tbl: CatalogTable) => {
+    const tableRef = `${tbl.schema_name}.${tbl.table_name}`;
+    setLocalSelectedTableId(tbl.id);
+    onSelectTable?.(tableRef);
+  };
   const activeTableRef = activeTable
     ? `${activeTable.schema_name}.${activeTable.table_name}`
     : null;
@@ -455,7 +467,7 @@ export function CatalogExplorerScreen({
                               <button
                                 type="button"
                                 aria-pressed={isSelected}
-                                onClick={() => setSelectedTableId(tbl.id)}
+                                onClick={() => handleSelectTable(tbl)}
                                 className={`w-full rounded-lg px-2.5 py-2 text-left transition-colors ${
                                   isSelected
                                     ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'

@@ -220,17 +220,26 @@ export function isModifiedClick(event: {
 }
 
 /**
- * Build a deep-link {@link AppRoute} from a server-pushed {@link RealtimeEvent}, preserving
- * `event.screen`, `event.resource_id`, and `event.parent_id`.
+ * Build a deep-link {@link AppRoute} from a server-pushed {@link RealtimeEvent}, preferring typed
+ * `event.route_context` metadata before falling back to safe legacy `resource_id`/`parent_id`
+ * mappings.
  */
 export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
   if (!isScreenId(event.screen)) return null;
   const screen = event.screen;
   const resourceId = cleanParam(event.resource_id);
   const parentId = cleanParam(event.parent_id);
+  const ctx = event.route_context ?? undefined;
+  const ctxConnectionId = cleanParam(ctx?.connection_id);
+  const ctxSnapshotId = cleanParam(ctx?.snapshot_id);
+  const ctxTable = cleanParam(ctx?.table);
+  const ctxColumn = cleanParam(ctx?.column);
 
   switch (screen) {
     case 'connections':
+      if (ctxConnectionId) {
+        return { screen: 'connections', params: { connectionId: ctxConnectionId } };
+      }
       if (
         (event.kind === 'snapshot_discovered' || event.kind === 'discovery_job_updated') &&
         parentId
@@ -242,15 +251,32 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
       }
       return { screen: 'connections', params: {} };
 
-    case 'catalog':
+    case 'catalog': {
+      if (event.kind === 'catalog_doc_updated' || event.resource_kind === 'doc') {
+        const table = ctxTable ?? parentId;
+        return {
+          screen: 'catalog',
+          params: {
+            ...(ctxConnectionId ? { connectionId: ctxConnectionId } : {}),
+            ...(ctxSnapshotId ? { snapshotId: ctxSnapshotId } : {}),
+            ...(table ? { table } : {}),
+          },
+        };
+      }
+      const isSnapshotEvent =
+        event.kind === 'schema_drift_detected' || event.resource_kind === 'snapshot';
+      const connectionId = ctxConnectionId ?? (isSnapshotEvent ? parentId : undefined);
+      const snapshotId = ctxSnapshotId ?? (isSnapshotEvent ? resourceId : undefined);
       return {
         screen: 'catalog',
         params: {
-          ...(parentId ? { connectionId: parentId } : {}),
-          ...(resourceId ? { snapshotId: resourceId } : {}),
+          ...(connectionId ? { connectionId } : {}),
+          ...(snapshotId ? { snapshotId } : {}),
+          ...(ctxTable ? { table: ctxTable } : {}),
           ...(event.kind === 'schema_drift_detected' ? { view: 'changes' as const } : {}),
         },
       };
+    }
 
     case 'classifications':
       if (
@@ -267,7 +293,10 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
       return {
         screen: 'classifications',
         params: {
-          ...(parentId ? { snapshotId: parentId } : {}),
+          ...(ctxConnectionId ? { connectionId: ctxConnectionId } : {}),
+          ...(ctxSnapshotId ? { snapshotId: ctxSnapshotId } : {}),
+          ...(ctxTable ? { table: ctxTable } : {}),
+          ...(ctxColumn ? { column: ctxColumn } : {}),
         },
       };
 

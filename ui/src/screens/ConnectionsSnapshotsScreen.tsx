@@ -70,6 +70,7 @@ import { useSession } from '../context/SessionContext';
 import { formatShortHash } from '../lib/format';
 
 interface ConnectionsSnapshotsScreenProps {
+  selectedConnectionId?: string | null;
   onInspectSnapshot: (selection: SnapshotSelection) => void;
   onSelectScreen?: (screen: ScreenId) => void;
 }
@@ -89,6 +90,7 @@ function formatSecretLabel(secretId: string, keysById: Map<string, SecretRef>): 
 }
 
 export function ConnectionsSnapshotsScreen({
+  selectedConnectionId = null,
   onInspectSnapshot,
   onSelectScreen,
 }: ConnectionsSnapshotsScreenProps) {
@@ -785,13 +787,20 @@ export function ConnectionsSnapshotsScreen({
               }
             >
               {connections.map((conn) => {
+                const isSelected = selectedConnectionId === conn.id;
                 const isEditing = editingConnId === conn.id;
                 const isProbingRow = probingConnId === conn.id;
                 const rowProbe = connRowProbes[conn.id];
                 const rowProbeError = connRowProbeErrors[conn.id];
 
                 return (
-                  <div key={conn.id} className="px-5 py-3.5">
+                  <div
+                    key={conn.id}
+                    data-selected={isSelected ? 'true' : undefined}
+                    className={`px-5 py-3.5 transition-colors ${
+                      isSelected ? 'bg-indigo-50/60 ring-2 ring-inset ring-indigo-500/70' : ''
+                    }`}
+                  >
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2">

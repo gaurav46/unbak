@@ -3,12 +3,19 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { delay, http, HttpResponse } from 'msw';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { server } from '../mocks/server';
-import { SnapshotPicker, type SnapshotSelection } from './SnapshotPicker';
+import {
+  SnapshotPicker,
+  type SnapshotChangeOptions,
+  type SnapshotSelection,
+} from './SnapshotPicker';
 
-function renderPicker() {
+function renderPicker(
+  initial: SnapshotSelection = { connectionId: null, snapshotId: null },
+  onChangeSpy?: (next: SnapshotSelection, options?: SnapshotChangeOptions) => void,
+) {
   const client = new QueryClient({
     defaultOptions: {
       queries: { retry: false },
@@ -16,11 +23,17 @@ function renderPicker() {
   });
 
   function Harness() {
-    const [selection, setSelection] = useState<SnapshotSelection>({
-      connectionId: null,
-      snapshotId: null,
-    });
-    return <SnapshotPicker idPrefix="test" value={selection} onChange={setSelection} />;
+    const [selection, setSelection] = useState<SnapshotSelection>(initial);
+    return (
+      <SnapshotPicker
+        idPrefix="test"
+        value={selection}
+        onChange={(next, options) => {
+          onChangeSpy?.(next, options);
+          setSelection(next);
+        }}
+      />
+    );
   }
 
   return render(
@@ -162,5 +175,122 @@ describe('SnapshotPicker', () => {
       ).toBeInTheDocument(),
     );
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('resolves owning connection via catalog endpoint for snapshot-only deep links without clearing snapshotId', async () => {
+    const onChangeSpy = vi.fn();
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: 'conn-1',
+            name: 'clinical-s3',
+            kind: 'mssql-bak',
+            config: { bucket: 's3://clinical' },
+            secret_id: null,
+            created_at: '2026-12-01T00:00:00Z',
+          },
+          {
+            id: 'conn-2',
+            name: 'claims-pg',
+            kind: 'postgres',
+            config: { host: 'claims.example' },
+            secret_id: null,
+            created_at: '2026-12-02T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/snapshots/snap-claims/catalog`, () =>
+        HttpResponse.json({
+          snapshot: {
+            id: 'snap-claims',
+            connection_id: 'conn-2',
+            snapshot_key: 'claims@2026-12-05.bak',
+            database_name: 'ClaimsDB',
+            discovered_at: '2026-12-05T00:00:00Z',
+          },
+          tables: [],
+        }),
+      ),
+      http.get(`${API_BASE}/connections/conn-2/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: 'snap-claims',
+            connection_id: 'conn-2',
+            snapshot_key: 'claims@2026-12-05.bak',
+            database_name: 'ClaimsDB',
+            discovered_at: '2026-12-05T00:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    renderPicker({ connectionId: null, snapshotId: 'snap-claims' }, onChangeSpy);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('Connection')).toHaveValue('conn-2');
+      expect(screen.getByLabelText('Snapshot')).toHaveValue('snap-claims');
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(onChangeSpy).toHaveBeenCalledWith(
+      { connectionId: 'conn-2', snapshotId: 'snap-claims' },
+      { replace: true },
+    );
+    // Snapshot was never clobbered to null during resolution.
+    expect(onChangeSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({ snapshotId: null }),
+      expect.anything(),
+    );
+  });
+
+  it('recovers stale/deleted connectionId to the first valid connection without an error banner', async () => {
+    const onChangeSpy = vi.fn();
+    let staleSnapshotsRequested = false;
+
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: 'conn-valid',
+            name: 'clinical-s3',
+            kind: 'mssql-bak',
+            config: { bucket: 's3://clinical' },
+            secret_id: null,
+            created_at: '2026-12-01T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/conn-deleted/snapshots`, () => {
+        staleSnapshotsRequested = true;
+        return HttpResponse.json(
+          { error: { code: 'not_found', message: 'Connection not found' } },
+          { status: 404 },
+        );
+      }),
+      http.get(`${API_BASE}/connections/conn-valid/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: 'snap-valid',
+            connection_id: 'conn-valid',
+            snapshot_key: 'nightly-valid.bak',
+            database_name: 'ClinicalDB',
+            discovered_at: '2026-12-05T00:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    renderPicker({ connectionId: 'conn-deleted', snapshotId: null }, onChangeSpy);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('Connection')).toHaveValue('conn-valid');
+      expect(screen.getByLabelText('Snapshot')).toHaveValue('snap-valid');
+    });
+    expect(staleSnapshotsRequested).toBe(false);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(onChangeSpy).toHaveBeenCalledWith(
+      { connectionId: 'conn-valid', snapshotId: null },
+      { replace: true },
+    );
   });
 });

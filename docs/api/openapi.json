@@ -2984,6 +2984,16 @@
           "resource_kind": {
             "type": "string"
           },
+          "route_context": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RealtimeEventRouteContext"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "screen": {
             "type": "string"
           },
@@ -3056,6 +3066,37 @@
           "pqc_keys_rotated"
         ],
         "type": "string"
+      },
+      "RealtimeEventRouteContext": {
+        "properties": {
+          "column": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "connection_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snapshot_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "table": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
       },
       "ReportedClassificationSuggestion": {
         "properties": {
