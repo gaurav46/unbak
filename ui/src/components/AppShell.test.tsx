@@ -297,7 +297,7 @@ describe('AppShell sticky header offset', () => {
     document.documentElement.style.removeProperty('--app-header-offset');
   });
 
-  it('tracks sticky header height via ResizeObserver and resets on unmount', () => {
+  it('tracks sticky header height via ResizeObserver and resets on unmount', async () => {
     let observedHeight = 73;
     let resizeCallback: ResizeObserverCallback | null = null;
     const disconnect = vi.fn();
@@ -352,6 +352,7 @@ describe('AppShell sticky header offset', () => {
     });
 
     const { unmount } = renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('banner');
 
     expect(document.documentElement.style.getPropertyValue('--app-header-offset')).toBe('73px');
 
@@ -368,7 +369,7 @@ describe('AppShell sticky header offset', () => {
     expect(document.documentElement.style.getPropertyValue('--app-header-offset')).toBe('');
   });
 
-  it('sets --app-header-offset to 0px when header position is not sticky', () => {
+  it('sets --app-header-offset to 0px when header position is not sticky', async () => {
     const originalGetComputedStyle = window.getComputedStyle.bind(window);
     vi.spyOn(window, 'getComputedStyle').mockImplementation((el: Element) => {
       const style = originalGetComputedStyle(el);
@@ -379,6 +380,7 @@ describe('AppShell sticky header offset', () => {
     });
 
     const { unmount } = renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('banner');
 
     expect(document.documentElement.style.getPropertyValue('--app-header-offset')).toBe('0px');
 

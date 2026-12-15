@@ -9,7 +9,7 @@ import {
   Shield,
 } from 'lucide-react';
 import { ApiClientError, errorMessage } from '../api/client';
-import { usePqcKeys } from '../api/hooks';
+import { usePqcKeys } from '../api/pqcKeys';
 import { OutlinedButton } from '../components/FormControls';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useSession } from '../context/SessionContext';
