@@ -11,7 +11,7 @@ import { ModalDialog } from '../components/ModalDialog';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
-import { formatRoleLabel, useCurrentUser } from '../context/SessionContext';
+import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 
 const TTL_PRESETS = [
   { days: 7, label: '7 days' },
@@ -75,12 +75,92 @@ function TokenStatusBadge({ status }: { status: ApiTokenStatus }) {
   );
 }
 
-function buildTokenFileSnippet(accessToken: string): string {
-  return `printf '%s\\n' '${accessToken}' > ~/.unbak-token && chmod 600 ~/.unbak-token && unbak-worker --token-file ~/.unbak-token`;
+const FALLBACK_SERVER_URL = 'http://127.0.0.1:8080';
+
+function defaultServerUrl(): string {
+  if (
+    typeof window !== 'undefined' &&
+    window.location?.origin &&
+    window.location.origin !== 'null'
+  ) {
+    return window.location.origin;
+  }
+  return FALLBACK_SERVER_URL;
+}
+
+type ServerUrlValidation = { ok: true; url: string } | { ok: false; error: string };
+
+function hasControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function validateServerUrl(raw: string): ServerUrlValidation {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Enter a server URL starting with http:// or https://.' };
+  }
+  if (hasControlCharacters(trimmed) || /[\s'"`\\]/.test(trimmed)) {
+    return {
+      ok: false,
+      error: 'Server URL must not contain quotes, whitespace, or control characters.',
+    };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      error: 'Enter a valid http:// or https:// origin (for example https://unbak.example.com).',
+    };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      ok: false,
+      error: 'Server URL must use http:// or https://.',
+    };
+  }
+  if (parsed.origin === 'null' || !parsed.hostname) {
+    return {
+      ok: false,
+      error: 'Enter a valid http:// or https:// origin (for example https://unbak.example.com).',
+    };
+  }
+  if (parsed.username || parsed.password) {
+    return {
+      ok: false,
+      error: 'Server URL must not include embedded credentials.',
+    };
+  }
+  if ((parsed.pathname && !/^\/+$/.test(parsed.pathname)) || parsed.search || parsed.hash) {
+    return {
+      ok: false,
+      error: 'Enter an origin URL without a path, query string, or fragment.',
+    };
+  }
+  return { ok: true, url: parsed.origin.replace(/\/+$/, '') };
+}
+
+export function buildTokenFileSnippet(accessToken: string, serverUrl: string): string {
+  const normalizedUrl = serverUrl.replace(/\/+$/, '');
+  return `printf '%s\\n' '${accessToken}' > ~/.unbak-token && chmod 600 ~/.unbak-token && unbak-worker --server-url '${normalizedUrl}' --token-file ~/.unbak-token`;
+}
+
+export function buildCurlExampleSnippet(accessToken: string, serverUrl: string): string {
+  const normalizedUrl = serverUrl.replace(/\/+$/, '');
+  return `curl -fsS -H 'Authorization: Bearer ${accessToken}' '${normalizedUrl}/api/auth/me'`;
 }
 
 export function AccountScreen() {
   const user = useCurrentUser();
+  const { hasPermission } = useSession();
+  const canExecuteRuns = hasPermission('runs:execute');
   const announce = useLiveAnnounce();
   const tokensQuery = useApiTokens();
   const createToken = useCreateApiToken();
@@ -91,12 +171,17 @@ export function AccountScreen() {
   const [expiresInDays, setExpiresInDays] = useState<(typeof TTL_PRESETS)[number]['days']>(90);
   const [formError, setFormError] = useState<string | null>(null);
   const [revealedToken, setRevealedToken] = useState<CreateApiTokenResponse | null>(null);
-  const [copiedMode, setCopiedMode] = useState<'token' | 'snippet' | null>(null);
+  const [serverUrl, setServerUrl] = useState<string>(defaultServerUrl);
+  const [copiedMode, setCopiedMode] = useState<'token' | 'worker' | 'curl' | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
 
   const modalTitleId = useId();
   const modalDescId = useId();
+  const serverUrlInputId = useId();
+  const serverUrlHintId = useId();
+  const serverUrlErrorId = useId();
+  const serverUrlValidation = validateServerUrl(serverUrl);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const copyButtonRef = useRef<HTMLButtonElement | null>(null);
   const tokensHeadingRef = useRef<HTMLHeadingElement | null>(null);
@@ -155,6 +240,7 @@ export function AccountScreen() {
           restoreModalFocusRef.current = false;
           setCreateOpen(false);
           setRevealedToken(created);
+          setServerUrl(defaultServerUrl());
           setCopiedMode(null);
           announce(`Personal API token ${created.token.name} created. Copy it now.`);
           window.requestAnimationFrame(() => {
@@ -171,20 +257,28 @@ export function AccountScreen() {
     );
   }
 
-  function handleCopy(mode: 'token' | 'snippet') {
+  function handleCopy(mode: 'token' | 'worker' | 'curl') {
     if (!revealedToken) return;
-    const text =
-      mode === 'snippet'
-        ? buildTokenFileSnippet(revealedToken.access_token)
-        : revealedToken.access_token;
+    let text: string;
+    let label: string;
+    if (mode === 'token') {
+      text = revealedToken.access_token;
+      label = 'API token copied to clipboard.';
+    } else {
+      if (!serverUrlValidation.ok) return;
+      if (mode === 'worker') {
+        if (!canExecuteRuns) return;
+        text = buildTokenFileSnippet(revealedToken.access_token, serverUrlValidation.url);
+        label = 'Worker snippet copied to clipboard.';
+      } else {
+        text = buildCurlExampleSnippet(revealedToken.access_token, serverUrlValidation.url);
+        label = 'REST API curl example copied to clipboard.';
+      }
+    }
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(text).catch(() => {});
     }
     setCopiedMode(mode);
-    const label =
-      mode === 'snippet'
-        ? 'Worker --token-file snippet copied to clipboard.'
-        : 'API token copied to clipboard.';
     announce(label);
     if (copyTimerRef.current !== null) {
       clearTimeout(copyTimerRef.current);
@@ -245,10 +339,21 @@ export function AccountScreen() {
             </ul>
           </div>
         </div>
-        <p className="text-xs text-on-surface-variant">
-          Tokens inherit your {permCount} effective {permCount === 1 ? 'permission' : 'permissions'}{' '}
-          (ML-DSA-65 signed)
-        </p>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <p className="text-xs text-on-surface-variant">
+            Tokens inherit your {permCount} effective{' '}
+            {permCount === 1 ? 'permission' : 'permissions'} (ML-DSA-65 signed)
+          </p>
+          {canExecuteRuns ? (
+            <span className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-100 px-2.5 py-0.5 text-xs font-medium text-emerald-900">
+              Worker eligible (runs:execute)
+            </span>
+          ) : (
+            <span className="inline-flex items-center rounded-full border border-outline-variant bg-surface-container-low px-2.5 py-0.5 text-xs font-medium text-on-surface-variant">
+              REST API only (no runs:execute)
+            </span>
+          )}
+        </div>
       </section>
 
       {/* Personal API Tokens card */}
@@ -267,8 +372,8 @@ export function AccountScreen() {
               Personal API Tokens
             </h2>
             <p className="text-xs text-on-surface-variant mt-0.5">
-              Create named bearer tokens for unbak-worker and CLI scripts ({activeCount}/
-              {MAX_ACTIVE_TOKENS} active)
+              Create named bearer tokens for unbak-worker (requires runs:execute) and REST API
+              clients ({activeCount}/{MAX_ACTIVE_TOKENS} active)
             </p>
           </div>
           <ActionButton
@@ -335,7 +440,7 @@ export function AccountScreen() {
                 <OutlinedButton
                   ref={copyButtonRef}
                   onClick={() => handleCopy('token')}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium whitespace-nowrap"
                 >
                   {copiedMode === 'token' ? (
                     <>
@@ -349,23 +454,97 @@ export function AccountScreen() {
                     </>
                   )}
                 </OutlinedButton>
-                <OutlinedButton
-                  onClick={() => handleCopy('snippet')}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium"
-                >
-                  {copiedMode === 'snippet' ? (
-                    <>
-                      <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
-                      Copied
-                    </>
-                  ) : (
-                    <>
-                      <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
-                      Copy --token-file snippet
-                    </>
-                  )}
-                </OutlinedButton>
               </div>
+              <div className="border-t border-emerald-200 pt-3 flex flex-wrap items-start gap-2.5">
+                <div className="flex-1 min-w-[240px]">
+                  <label
+                    htmlFor={serverUrlInputId}
+                    className="block text-xs font-medium text-emerald-900 mb-1"
+                  >
+                    Server URL
+                  </label>
+                  <TextInput
+                    id={serverUrlInputId}
+                    type="url"
+                    value={serverUrl}
+                    onChange={(e) => {
+                      setServerUrl(e.target.value);
+                      if (copiedMode === 'worker' || copiedMode === 'curl') {
+                        setCopiedMode(null);
+                      }
+                    }}
+                    aria-invalid={!serverUrlValidation.ok}
+                    aria-describedby={serverUrlValidation.ok ? serverUrlHintId : serverUrlErrorId}
+                    className={`w-full rounded-lg px-3 py-1.5 text-xs font-mono ${
+                      serverUrlValidation.ok ? '' : 'border-rose-600'
+                    }`}
+                  />
+                  {serverUrlValidation.ok ? (
+                    <p id={serverUrlHintId} className="mt-1 text-[11px] text-emerald-800">
+                      {canExecuteRuns
+                        ? 'Included as --server-url in copied snippets; edit if workers reach a different host.'
+                        : 'Used as the base URL in copied curl examples; edit if clients reach a different host.'}
+                    </p>
+                  ) : (
+                    <p
+                      id={serverUrlErrorId}
+                      role="alert"
+                      className="mt-1 text-[11px] font-medium text-rose-800"
+                    >
+                      {serverUrlValidation.error}
+                    </p>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2 sm:pt-5">
+                  {canExecuteRuns && (
+                    <OutlinedButton
+                      onClick={() => handleCopy('worker')}
+                      disabled={!serverUrlValidation.ok}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium whitespace-nowrap"
+                    >
+                      {copiedMode === 'worker' ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
+                          Copy worker snippet
+                        </>
+                      )}
+                    </OutlinedButton>
+                  )}
+                  <OutlinedButton
+                    onClick={() => handleCopy('curl')}
+                    disabled={!serverUrlValidation.ok}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium whitespace-nowrap"
+                  >
+                    {copiedMode === 'curl' ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                        Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                        Copy curl example
+                      </>
+                    )}
+                  </OutlinedButton>
+                </div>
+              </div>
+              {!canExecuteRuns && (
+                <p
+                  data-testid="worker-permission-notice"
+                  className="rounded-lg border border-emerald-200 bg-white px-3 py-2 text-xs text-on-surface-variant"
+                >
+                  Running <code className="font-mono text-[11px]">unbak-worker</code> requires the{' '}
+                  <code className="font-mono text-[11px]">runs:execute</code> permission (Operator
+                  or Admin role). This token can still authenticate REST API requests permitted by
+                  your role.
+                </p>
+              )}
             </div>
           )}
 
@@ -384,7 +563,7 @@ export function AccountScreen() {
             <EmptyState
               icon={KeyRound}
               title="No personal API tokens yet"
-              description="Create a named ML-DSA-65 token to authenticate unbak-worker or CLI automation without re-logging in every 12 hours."
+              description="Create a named ML-DSA-65 token to authenticate unbak-worker (requires runs:execute) or REST API clients without re-logging in every 12 hours."
               action={
                 <ActionButton
                   type="button"

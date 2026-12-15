@@ -102,13 +102,15 @@ for benchmarks or realistic throughput.
 
 ### 5.1 The CLI (Standalone Demo Mode)
 
-The CLI works without any services. Every command accepts `--json` for the stable machine-readable
-envelope (`schema_version = "1"`).
+The CLI (`unbak-cli`) runs offline without any services, server authentication, or personal API
+tokens. Every command accepts `--json` for the stable machine-readable envelope
+(`schema_version = "1"`).
 
 Standalone `catalog`, `plan`, and `run` execute local synthetic simulations (no real source files
 are read and no sink files are written) and require `--demo` with a supported connector kind
 (`mssql-bak` or `postgres`). Local utility commands (`verify`, `openapi`, and `lake views`) perform
-real local operations without `--demo`.
+real local operations without `--demo`. To authenticate against `unbak-server`, use `unbak-worker`
+or an HTTP REST API client with a personal API token from **Account Settings** (`/account`).
 
 ```bash
 cargo run -p unbak-cli -- --help
@@ -185,11 +187,20 @@ configured and unreadable or invalid (permissions/format). Logging is controlled
 ### 5.3 A worker
 
 Workers lease partitions from the server with a bearer token of a user holding the `runs:execute`
-permission (`Operator` or `Admin` role). Locally, use the bootstrap admin's token (it expires; log in again when it does):
+permission (`Operator` or `Admin` role); accounts without `runs:execute` (such as `Viewer`,
+`Data Steward`, or `Approver`) can still use personal API tokens for permitted REST API requests,
+but worker lease routes return HTTP 403.
+
+You can mint a long-lived named personal API token from **Account Settings** (`/account`) in the
+console UI (which provides a copyable `--server-url` and `--token-file` command for eligible users),
+or locally log in as the bootstrap admin (short-lived session token; log in again when it expires):
 
 ```bash
 jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login | jq -r .access_token > .dev-secrets/worker-token && chmod 0600 .dev-secrets/worker-token
 ```
+
+Pass `--server-url` explicitly whenever the control-plane server is not running on the default
+`http://127.0.0.1:8080`:
 
 ```bash
 RUST_LOG=unbak_worker=info cargo run -p unbak-worker -- --server-url http://127.0.0.1:8080 --worker-id worker-local-1 --token-file .dev-secrets/worker-token --memory-limit-bytes 67108864
