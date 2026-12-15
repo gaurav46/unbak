@@ -29,8 +29,10 @@ import {
   type ReactNode,
 } from 'react';
 import { useSchemaChanges } from '../api/hooks';
+import { CountBadge } from './CountBadge';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
+import { UserAvatar } from './UserAvatar';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 import { getScreenMeta, NAV_SCREEN_META, type ScreenId, type ScreenMeta } from '../lib/screenMeta';
@@ -413,31 +415,45 @@ export function AppShell({
                   ? hrefForScreen(item.id)
                   : serializeRoute({ screen: item.id, params: {} });
                 const showDriftBadge = item.id === 'catalog' && unresolvedDriftCount > 0;
-                const badgeCount = unresolvedDriftCount > 99 ? '99+' : String(unresolvedDriftCount);
+                const shortIndex = item.label.indexOf(item.shortLabel);
+                const labelPrefix = shortIndex > 0 ? item.label.slice(0, shortIndex).trim() : '';
+                const labelSuffix =
+                  shortIndex >= 0
+                    ? item.label.slice(shortIndex + item.shortLabel.length).trim()
+                    : '';
                 return (
                   <a
                     key={item.id}
                     href={href}
                     aria-current={isActive ? 'page' : undefined}
-                    aria-label={
-                      showDriftBadge
-                        ? `${item.label} (${unresolvedDriftCount} unresolved schema changes)`
-                        : item.label
-                    }
                     title={item.label}
                     onClick={(event) => {
                       if (isModifiedClick(event)) return;
                       event.preventDefault();
                       onSelectScreen(item.id);
                     }}
-                    className={`group flex w-[76px] sm:w-20 lg:w-full shrink-0 flex-col items-center justify-center gap-1 rounded-xl min-h-11 py-1 lg:min-h-0 lg:py-0.5 text-center text-[11px] leading-tight transition-colors ${
+                    className={`group relative flex w-[76px] sm:w-20 lg:w-full shrink-0 flex-col items-center justify-center gap-1 rounded-xl min-h-11 py-1 lg:min-h-0 lg:py-0.5 text-center text-[11px] leading-tight transition-colors ${
                       isActive
                         ? 'font-bold text-on-surface'
                         : 'font-medium text-on-surface-variant hover:text-on-surface'
                     }`}
                   >
+                    <span className="order-2">
+                      {labelPrefix && (
+                        <>
+                          <span className="sr-only">{labelPrefix}</span>{' '}
+                        </>
+                      )}
+                      {item.shortLabel}
+                      {labelSuffix && (
+                        <>
+                          {' '}
+                          <span className="sr-only">{labelSuffix}</span>
+                        </>
+                      )}
+                    </span>{' '}
                     <span
-                      className={`relative flex h-8 w-14 items-center justify-center rounded-full transition-colors ${
+                      className={`relative order-1 flex h-8 w-14 items-center justify-center rounded-full transition-colors ${
                         isActive
                           ? 'bg-secondary-container text-on-secondary-container'
                           : 'group-hover:bg-surface-container-high'
@@ -445,16 +461,18 @@ export function AppShell({
                     >
                       <Icon className="h-5 w-5" aria-hidden="true" />
                       {showDriftBadge && (
-                        <span
+                        <CountBadge
+                          count={unresolvedDriftCount}
+                          srSuffix={
+                            unresolvedDriftCount === 1
+                              ? 'unresolved schema change'
+                              : 'unresolved schema changes'
+                          }
                           data-testid="catalog-drift-badge"
-                          aria-hidden="true"
-                          className="absolute -top-1 right-1.5 inline-flex min-w-[18px] h-[18px] items-center justify-center rounded-full bg-rose-700 px-1 text-[10px] font-bold leading-none text-white ring-2 ring-surface-container-low"
-                        >
-                          {badgeCount}
-                        </span>
+                          className="absolute -top-1 right-1.5 ring-2 ring-surface-container-low"
+                        />
                       )}
                     </span>
-                    {item.shortLabel}
                   </a>
                 );
               })}
@@ -518,25 +536,20 @@ export function AppShell({
                       aria-expanded={desktopMenuOpen}
                       aria-haspopup="menu"
                       aria-controls="desktop-user-menu"
-                      aria-label={`Account menu for ${user.username}`}
                       onClick={() => {
                         desktopFocusTargetRef.current = 'first';
                         setDesktopMenuOpen((open) => !open);
                       }}
                       onKeyDown={handleDesktopTriggerKeyDown}
-                      className={`inline-flex items-center gap-2 rounded-full border pl-1 pr-2 py-1 text-sm text-on-surface transition-colors ${
+                      className={`relative inline-flex items-center gap-2 rounded-full border pl-1 pr-2 py-1 text-sm text-on-surface transition-colors ${
                         activeScreen === 'account'
                           ? 'border-primary bg-indigo-50 ring-2 ring-indigo-100'
                           : 'border-transparent hover:bg-surface-container'
                       }`}
                     >
-                      <span
-                        aria-hidden="true"
-                        className="flex h-8 w-8 items-center justify-center rounded-full bg-sky-50 text-sky-800 text-xs font-bold uppercase"
-                      >
-                        {initials(user.username)}
-                      </span>
-                      <span className="font-medium">{user.username}</span>
+                      <UserAvatar size="md" />
+                      <span className="font-medium">{user.username}</span>{' '}
+                      <span className="sr-only">account menu</span>
                       <ChevronDown
                         className={`h-3.5 w-3.5 text-on-surface-variant transition-transform ${desktopMenuOpen ? 'rotate-180' : ''}`}
                         aria-hidden="true"
@@ -631,16 +644,11 @@ export function AppShell({
                   aria-expanded={mobileMenuOpen}
                   aria-haspopup="dialog"
                   aria-controls="mobile-user-menu"
-                  aria-label={`Account and theme menu for ${user.username}`}
                   onClick={() => setMobileMenuOpen((open) => !open)}
-                  className="sm:hidden inline-flex h-9 items-center gap-1 rounded-full border border-outline bg-surface-container-low pl-1 pr-2 text-xs font-semibold text-on-surface hover:bg-surface-container transition-colors"
+                  className="relative sm:hidden inline-flex h-9 items-center gap-1 rounded-full border border-outline bg-surface-container-low pl-1 pr-2 text-xs font-semibold text-on-surface hover:bg-surface-container transition-colors"
                 >
-                  <span
-                    aria-hidden="true"
-                    className="flex h-7 w-7 items-center justify-center rounded-full bg-sky-50 text-sky-800 text-[11px] font-bold uppercase"
-                  >
-                    {initials(user.username)}
-                  </span>
+                  <UserAvatar size="sm" />
+                  <span className="sr-only">{`Account and theme menu for ${user.username}`}</span>
                   <ChevronDown className="h-3.5 w-3.5 text-on-surface-variant" aria-hidden="true" />
                 </button>
 
@@ -655,12 +663,7 @@ export function AppShell({
                   >
                     <div className="space-y-2 border-b border-slate-200 pb-2.5">
                       <div className="flex items-center gap-2 text-sm text-on-surface">
-                        <span
-                          aria-hidden="true"
-                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-sky-50 text-sky-800 text-xs font-bold uppercase"
-                        >
-                          {initials(user.username)}
-                        </span>
+                        <UserAvatar size="md" className="shrink-0" />
                         <span className="font-medium truncate">{user.username}</span>
                       </div>
                       <ul aria-label="Roles" className="flex flex-wrap items-center gap-1">
@@ -781,13 +784,4 @@ export function AppShell({
       <RealtimeToastStack onNavigate={handleRouteNavigate} />
     </div>
   );
-}
-
-/** Up to two letters from a username such as `alex.steward` (display only). */
-function initials(username: string): string {
-  const parts = username.split(/[^A-Za-z0-9]+/).filter(Boolean);
-  return parts
-    .slice(0, 2)
-    .map((part) => part[0])
-    .join('');
 }
