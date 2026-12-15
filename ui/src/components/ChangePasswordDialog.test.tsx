@@ -159,4 +159,136 @@ describe('Self-service password change & server-side logout', () => {
       expect(await checkTokenValidity(activeToken!)).toBe(401);
     });
   });
+
+  it('preserves personal API tokens by default on password change and reports that they remain active', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'account');
+    await screen.findByRole('heading', { name: /account settings/i, level: 1 });
+
+    // Count existing active tokens before creating a new personal API token.
+    const existingTokens = await apiCall('get', '/auth/tokens');
+    const initialActiveCount = existingTokens.filter((t) => t.status === 'active').length;
+
+    // Create a personal API token for this user.
+    const created = await apiCall('post', '/auth/tokens', {
+      body: { name: 'nightly-worker', expires_in_days: 90 },
+    });
+    expect(await checkTokenValidity(created.access_token)).toBe(200);
+
+    // Open Change password dialog.
+    const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+    await user.click(
+      within(signedInRegion).getByRole('button', {
+        name: /^account menu for riley\.operator$/i,
+      }),
+    );
+    await user.click(
+      within(screen.getByRole('menu', { name: /^account menu$/i })).getByRole('menuitem', {
+        name: /change password/i,
+      }),
+    );
+
+    const modal = await screen.findByRole('dialog', { name: /^change password$/i });
+    expect(
+      await within(modal).findByText(/ml-kem-768 post-quantum encryption active/i),
+    ).toBeVisible();
+
+    const revokeCheckbox = within(modal).getByRole('checkbox', {
+      name: /also revoke active personal api tokens/i,
+    });
+    expect(revokeCheckbox).not.toBeChecked();
+    expect(
+      await within(modal).findByText(new RegExp(`\\(${initialActiveCount + 1} active\\)`, 'i')),
+    ).toBeVisible();
+
+    await user.type(within(modal).getByLabelText(/^current password$/i), 'demo-password');
+    await user.type(within(modal).getByLabelText(/^new password$/i), 'operator-new-pass-1');
+    await user.type(within(modal).getByLabelText(/^confirm new password$/i), 'operator-new-pass-1');
+    await user.click(within(modal).getByRole('button', { name: /update password/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /^change password$/i })).not.toBeInTheDocument();
+    });
+
+    expect(
+      await screen.findByText(
+        /password updated\. your current session remains active\. personal api tokens remain active\./i,
+      ),
+    ).toBeVisible();
+    // Personal API token remains valid after routine password rotation.
+    expect(await checkTokenValidity(created.access_token)).toBe(200);
+  });
+
+  it('revokes personal API tokens on opt-in and immediately refreshes AccountScreen for non-admin users without reload', async () => {
+    const user = userEvent.setup();
+    renderAppAs('pat.viewer', 'account');
+    await screen.findByRole('heading', { name: /account settings/i, level: 1 });
+
+    // Create two personal API tokens via AccountScreen / API.
+    const tok1 = await apiCall('post', '/auth/tokens', {
+      body: { name: 'viewer-worker-a', expires_in_days: 30 },
+    });
+    const tok2 = await apiCall('post', '/auth/tokens', {
+      body: { name: 'viewer-worker-b', expires_in_days: 30 },
+    });
+    expect(await checkTokenValidity(tok1.access_token)).toBe(200);
+    expect(await checkTokenValidity(tok2.access_token)).toBe(200);
+
+    // Open Change password dialog and check the opt-in revocation checkbox.
+    const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+    await user.click(
+      within(signedInRegion).getByRole('button', {
+        name: /^account menu for pat\.viewer$/i,
+      }),
+    );
+    await user.click(
+      within(screen.getByRole('menu', { name: /^account menu$/i })).getByRole('menuitem', {
+        name: /change password/i,
+      }),
+    );
+
+    const modal = await screen.findByRole('dialog', { name: /^change password$/i });
+    expect(
+      await within(modal).findByText(/ml-kem-768 post-quantum encryption active/i),
+    ).toBeVisible();
+    expect(await within(modal).findByText(/\(2 active\)/i)).toBeVisible();
+
+    const revokeCheckbox = within(modal).getByRole('checkbox', {
+      name: /also revoke active personal api tokens/i,
+    });
+    await user.click(revokeCheckbox);
+    expect(revokeCheckbox).toBeChecked();
+
+    await user.type(within(modal).getByLabelText(/^current password$/i), 'demo-password');
+    await user.type(within(modal).getByLabelText(/^new password$/i), 'viewer-compromise-pass-2');
+    await user.type(
+      within(modal).getByLabelText(/^confirm new password$/i),
+      'viewer-compromise-pass-2',
+    );
+    await user.click(within(modal).getByRole('button', { name: /update password/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /^change password$/i })).not.toBeInTheDocument();
+    });
+
+    // Confirmation banner reports separate session and API token counts.
+    expect(
+      await screen.findByText(
+        /password updated\. your current session remains active\. 2 personal api tokens revoked\./i,
+      ),
+    ).toBeVisible();
+
+    // Both API tokens are immediately rejected with 401.
+    expect(await checkTokenValidity(tok1.access_token)).toBe(401);
+    expect(await checkTokenValidity(tok2.access_token)).toBe(401);
+
+    // AccountScreen immediately refreshes badges to Revoked and removes Revoke controls without reload.
+    const main = screen.getByRole('main');
+    await waitFor(() => {
+      expect(within(main).getByText('viewer-worker-a')).toBeVisible();
+      expect(within(main).getByText('viewer-worker-b')).toBeVisible();
+      expect(within(main).queryAllByRole('button', { name: /^revoke$/i })).toHaveLength(0);
+      expect(within(main).getAllByText('Revoked').length).toBeGreaterThanOrEqual(2);
+    });
+  });
 });

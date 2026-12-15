@@ -572,22 +572,41 @@ function primaryRoleOf(user: UserProfile): string {
   return user.roles[0] ?? 'viewer';
 }
 
-function revokeUserTokens(userId: string): number {
-  let count = 0;
+function revokeUserTokens(
+  userId: string,
+  revokeApiTokens = true,
+): { revokedSessions: number; revokedApiTokens: number; total: number } {
+  const personalRawTokens = new Set(
+    state.personalTokens.filter((tok) => tok.user_id === userId).map((tok) => tok.raw_token),
+  );
+  let revokedSessions = 0;
   for (const [token, ownerId] of state.tokens.entries()) {
-    if (ownerId === userId) {
-      state.tokens.delete(token);
-      count += 1;
+    if (ownerId !== userId) continue;
+    if (personalRawTokens.has(token)) {
+      if (revokeApiTokens) {
+        state.tokens.delete(token);
+      }
+      continue;
+    }
+    state.tokens.delete(token);
+    revokedSessions += 1;
+  }
+  let revokedApiTokens = 0;
+  if (revokeApiTokens) {
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    for (const tok of state.personalTokens) {
+      if (tok.user_id === userId && !tok.revoked_at && Date.parse(tok.expires_at) > nowMs) {
+        tok.revoked_at = nowIso;
+        revokedApiTokens += 1;
+      }
     }
   }
-  const nowIso = new Date().toISOString();
-  const nowMs = Date.now();
-  for (const tok of state.personalTokens) {
-    if (tok.user_id === userId && !tok.revoked_at && Date.parse(tok.expires_at) > nowMs) {
-      tok.revoked_at = nowIso;
-    }
-  }
-  return count;
+  return {
+    revokedSessions,
+    revokedApiTokens,
+    total: revokedSessions + revokedApiTokens,
+  };
 }
 
 const ALLOWED_API_TOKEN_TTL_DAYS = new Set([7, 30, 90, 180, 365]);
@@ -1771,7 +1790,8 @@ export const handlers: HttpHandler[] = [
         : 'plaintext-over-tls';
 
     u.password = newPassword;
-    const revokedSessions = revokeUserTokens(u.id);
+    const revokeApiTokens = Boolean(body.revoke_api_tokens);
+    const { revokedSessions, revokedApiTokens } = revokeUserTokens(u.id, revokeApiTokens);
     const token = `unbak_pqt_mock_${u.username}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     state.tokens.set(token, u.id);
     const profile = toProfile(u, state);
@@ -1785,6 +1805,7 @@ export const handlers: HttpHandler[] = [
       metadata: {
         username: profile.username,
         revoked_sessions: revokedSessions,
+        revoked_api_tokens: revokedApiTokens,
         transport_crypto: transport,
         token_signature_algorithm: PQC_SIG_ALGORITHM,
       },
@@ -1793,7 +1814,7 @@ export const handlers: HttpHandler[] = [
       kind: 'user_sessions_revoked',
       resourceKind: 'user',
       resourceId: profile.id,
-      summary: `${profile.username} changed their password and revoked ${revokedSessions} active session(s)`,
+      summary: `${profile.username} changed their password and revoked ${revokedSessions} active session(s) and ${revokedApiTokens} personal API token(s)`,
       severity: 'warning',
       affectedUserIds: [profile.id],
       revokedUserIds: [profile.id],
@@ -1808,6 +1829,7 @@ export const handlers: HttpHandler[] = [
       pqc_transport: transport,
       token_signature_algorithm: PQC_SIG_ALGORITHM,
       revoked_sessions: revokedSessions,
+      revoked_api_tokens: revokedApiTokens,
       user: profile,
     };
   }),
@@ -1995,7 +2017,7 @@ export const handlers: HttpHandler[] = [
       newlyGrantedHighRisk ||
       touchesApproverPermissions(prevPerms) ||
       touchesApproverPermissions(nextPerms);
-    const revokedSessions = downgraded ? revokeUserTokens(userId) : 0;
+    const revokedSessions = downgraded ? revokeUserTokens(userId, true).total : 0;
 
     const updated = toProfile(existing, state);
     await appendMockAuditEntry(state, {
@@ -2047,7 +2069,7 @@ export const handlers: HttpHandler[] = [
       throw conflict('last-admin protection: cannot delete the last active administrator');
     }
     const [removed] = state.users.splice(idx, 1);
-    const revoked = revokeUserTokens(userId);
+    const revoked = revokeUserTokens(userId, true).total;
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
       actor_role: primaryRoleOf(caller),
@@ -2092,7 +2114,7 @@ export const handlers: HttpHandler[] = [
       throw validation('password must be between 8 and 256 characters');
     }
     existing.password = password;
-    const revoked = revokeUserTokens(userId);
+    const revoked = revokeUserTokens(userId, true).total;
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
       actor_role: primaryRoleOf(caller),
@@ -2133,7 +2155,7 @@ export const handlers: HttpHandler[] = [
       'target-dominance violation: cannot revoke sessions for a user with permissions you do not hold',
     );
     const highRisk = targetPrevPerms.some((p) => HIGH_RISK_PERMISSIONS.has(p));
-    const revoked = revokeUserTokens(userId);
+    const revoked = revokeUserTokens(userId, true).total;
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
       actor_role: primaryRoleOf(caller),
@@ -2239,7 +2261,7 @@ export const handlers: HttpHandler[] = [
       if (shrunk) {
         for (const u of state.users) {
           if (u.roles.includes(role.name)) {
-            revokedTotal += revokeUserTokens(u.id);
+            revokedTotal += revokeUserTokens(u.id, true).total;
             revokedUserIds.push(u.id);
           }
         }

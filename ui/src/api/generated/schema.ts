@@ -1370,12 +1370,15 @@ export interface components {
             new_password?: string | null;
             pqc_encrypted_current_password?: components["schemas"]["PqcEncryptedEnvelope"] | null;
             pqc_encrypted_new_password?: components["schemas"]["PqcEncryptedEnvelope"] | null;
+            /** @default false */
+            revoke_api_tokens: boolean;
         };
         ChangePasswordResponse: {
             access_token: string;
             /** Format: date-time */
             expires_at: string;
             pqc_transport: string;
+            revoked_api_tokens: number;
             revoked_sessions: number;
             token_signature_algorithm: string;
             token_type: string;

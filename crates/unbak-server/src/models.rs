@@ -855,6 +855,10 @@ pub struct ChangePasswordRequest {
     /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated new password envelope.
     #[serde(default)]
     pub pqc_encrypted_new_password: Option<PqcEncryptedEnvelope>,
+    /// When `true`, also revoke all active personal API tokens belonging to the caller.
+    /// Defaults to `false` so routine password rotation keeps worker/automation tokens active.
+    #[serde(default)]
+    pub revoke_api_tokens: bool,
 }
 
 impl fmt::Debug for ChangePasswordRequest {
@@ -873,12 +877,14 @@ impl fmt::Debug for ChangePasswordRequest {
                 "pqc_encrypted_new_password",
                 &self.pqc_encrypted_new_password.as_ref().map(|e| &e.key_id),
             )
+            .field("revoke_api_tokens", &self.revoke_api_tokens)
             .finish()
     }
 }
 
 /// Response returned by `POST /api/auth/change-password` containing a freshly rotated
-/// `ML-DSA-65` bearer token for the active caller after revoking all prior sessions.
+/// `ML-DSA-65` bearer token for the active caller after revoking prior interactive sessions
+/// (and optionally personal API tokens when requested).
 ///
 /// Custom [`fmt::Debug`] redacts `access_token`.
 #[derive(Clone, Serialize, Deserialize)]
@@ -893,8 +899,10 @@ pub struct ChangePasswordResponse {
     pub pqc_transport: String,
     /// Signature algorithm protecting the issued bearer token (`"ML-DSA-65"`).
     pub token_signature_algorithm: String,
-    /// Number of previously active bearer sessions revoked.
+    /// Number of previously active interactive bearer sessions revoked.
     pub revoked_sessions: u32,
+    /// Number of previously active personal API tokens revoked.
+    pub revoked_api_tokens: u32,
     /// Refreshed authenticated user profile.
     pub user: UserProfile,
 }
@@ -908,6 +916,7 @@ impl fmt::Debug for ChangePasswordResponse {
             .field("pqc_transport", &self.pqc_transport)
             .field("token_signature_algorithm", &self.token_signature_algorithm)
             .field("revoked_sessions", &self.revoked_sessions)
+            .field("revoked_api_tokens", &self.revoked_api_tokens)
             .field("user", &self.user)
             .finish()
     }

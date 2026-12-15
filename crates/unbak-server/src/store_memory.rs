@@ -70,14 +70,15 @@ use crate::store::{
     ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
     DEFAULT_RUNS_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
     MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
-    MAX_RUNS_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser, RunListParams,
-    SchemaChangeListParams, builtin_classification_rule_packs, compute_schema_drift,
-    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
-    is_builtin_rule_pack_id, policy_definition_references_change, reject_credential_keys_in_config,
-    render_duckdb_views_sql, sanitize_error_detail, validate_api_token_request,
-    validate_connection_config, validate_custom_rule_pack, validate_object_store_url,
-    validate_password_strength, validate_policy_definition, validate_policy_definition_with_lookup,
-    validate_role_slug, validate_username,
+    MAX_RUNS_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser,
+    PasswordChangeRevocations, RunListParams, SchemaChangeListParams,
+    builtin_classification_rule_packs, compute_schema_drift, format_schema_drift_warning,
+    has_full_admin_permissions, hash_policy_definition, is_builtin_rule_pack_id,
+    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
+    sanitize_error_detail, validate_api_token_request, validate_connection_config,
+    validate_custom_rule_pack, validate_object_store_url, validate_password_strength,
+    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
+    validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -1306,20 +1307,41 @@ impl StoreInner {
         }
     }
 
-    fn revoke_user_tokens_locked(&mut self, user_id: Uuid) -> u32 {
+    fn revoke_user_tokens_locked(
+        &mut self,
+        user_id: Uuid,
+        revoke_api_tokens: bool,
+    ) -> PasswordChangeRevocations {
         let now = Timestamp::now();
-        let mut revoked_count: u32 = 0;
+        let mut revoked_sessions: u32 = 0;
+        let mut revoked_api_tokens: u32 = 0;
         if let Some(hashes) = self.user_tokens.remove(&user_id) {
+            let mut retained = HashSet::new();
             for key in hashes {
+                let is_personal = self
+                    .tokens_by_hash
+                    .get(&key)
+                    .is_some_and(|tok| tok.personal_token_id.is_some());
+                if is_personal && !revoke_api_tokens {
+                    retained.insert(key);
+                    continue;
+                }
                 if let Some(tok) = self.tokens_by_hash.remove(&key) {
                     self.token_expiries.remove(&(tok.expires_at, key.0));
                     if tok.expires_at > now {
-                        revoked_count = revoked_count.saturating_add(1);
+                        if tok.personal_token_id.is_some() {
+                            revoked_api_tokens = revoked_api_tokens.saturating_add(1);
+                        } else {
+                            revoked_sessions = revoked_sessions.saturating_add(1);
+                        }
                     }
                 }
             }
+            if !retained.is_empty() {
+                self.user_tokens.insert(user_id, retained);
+            }
         }
-        if let Some(ids) = self.user_personal_tokens.get(&user_id) {
+        if revoke_api_tokens && let Some(ids) = self.user_personal_tokens.get(&user_id) {
             for id in ids {
                 if let Some(tok) = self.personal_tokens.get_mut(id)
                     && tok.revoked_at.is_none()
@@ -1329,7 +1351,10 @@ impl StoreInner {
                 }
             }
         }
-        revoked_count
+        PasswordChangeRevocations {
+            revoked_sessions,
+            revoked_api_tokens,
+        }
     }
 
     fn insert_run(&mut self, mut run: Run) {
@@ -7711,7 +7736,10 @@ impl MetadataStore for InMemoryStore {
                 }
 
                 let revoked_sessions = if downgraded {
-                    guard.revoke_user_tokens_locked(user_id)
+                    let revoked = guard.revoke_user_tokens_locked(user_id, true);
+                    revoked
+                        .revoked_sessions
+                        .saturating_add(revoked.revoked_api_tokens)
                 } else {
                     0
                 };
@@ -7787,7 +7815,10 @@ impl MetadataStore for InMemoryStore {
                     user.password_hash = secret_string(password_hash);
                     user.username.clone()
                 };
-                let revoked_count = guard.revoke_user_tokens_locked(user_id);
+                let revoked = guard.revoke_user_tokens_locked(user_id, true);
+                let revoked_count = revoked
+                    .revoked_sessions
+                    .saturating_add(revoked.revoked_api_tokens);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -7850,7 +7881,10 @@ impl MetadataStore for InMemoryStore {
                     "target-dominance violation: cannot revoke sessions for a user with permissions you do not hold",
                 )?;
                 let high_risk = target_prev_perms.iter().any(|p| p.is_high_risk());
-                let revoked_count = guard.revoke_user_tokens_locked(user_id);
+                let revoked = guard.revoke_user_tokens_locked(user_id, true);
+                let revoked_count = revoked
+                    .revoked_sessions
+                    .saturating_add(revoked.revoked_api_tokens);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -7884,8 +7918,9 @@ impl MetadataStore for InMemoryStore {
         current_password: ZeroizingSecret,
         new_password: ZeroizingSecret,
         pqc_transport: &str,
+        revoke_api_tokens: bool,
         argon2_limiter: &Argon2Limiter,
-    ) -> Result<u32> {
+    ) -> Result<PasswordChangeRevocations> {
         validate_password_strength(&new_password)?;
 
         let stored_hash = {
@@ -7953,7 +7988,7 @@ impl MetadataStore for InMemoryStore {
                 user.password_hash = secret_string(new_hash);
                 user.username.clone()
             };
-            let revoked_count = guard.revoke_user_tokens_locked(user_id);
+            let revoked = guard.revoke_user_tokens_locked(user_id, revoke_api_tokens);
             let audit_event = AuditEvent {
                 actor_id: Some(user_id),
                 actor_role: actor.primary_role_label(),
@@ -7962,13 +7997,14 @@ impl MetadataStore for InMemoryStore {
                 resource_id: user_id.to_string(),
                 metadata: json!({
                     "username": username,
-                    "revoked_sessions": revoked_count,
+                    "revoked_sessions": revoked.revoked_sessions,
+                    "revoked_api_tokens": revoked.revoked_api_tokens,
                     "transport_crypto": pqc_transport,
                     "token_signature_algorithm": PQC_SIG_ALGORITHM
                 }),
             };
             let audit_rx = audit_permit.enqueue(audit_event);
-            (revoked_count, audit_rx)
+            (revoked, audit_rx)
         };
         await_audit_entry(audit_rx).await?;
         Ok(revoked_count)
@@ -8040,7 +8076,10 @@ impl MetadataStore for InMemoryStore {
                     ));
                 }
 
-                let revoked = guard.revoke_user_tokens_locked(user_id);
+                let revoked_tokens = guard.revoke_user_tokens_locked(user_id, true);
+                let revoked = revoked_tokens
+                    .revoked_sessions
+                    .saturating_add(revoked_tokens.revoked_api_tokens);
                 guard.remove_user_personal_tokens_locked(user_id);
                 guard.users.remove(&user_id);
                 let audit_event = AuditEvent {
@@ -8248,8 +8287,12 @@ impl MetadataStore for InMemoryStore {
                             .map(|u| u.id)
                             .collect();
                         for uid in affected_users {
-                            revoked_sessions_total = revoked_sessions_total
-                                .saturating_add(guard.revoke_user_tokens_locked(uid));
+                            let revoked = guard.revoke_user_tokens_locked(uid, true);
+                            revoked_sessions_total = revoked_sessions_total.saturating_add(
+                                revoked
+                                    .revoked_sessions
+                                    .saturating_add(revoked.revoked_api_tokens),
+                            );
                         }
                     }
                 }

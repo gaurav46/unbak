@@ -60,7 +60,11 @@ interface SessionContextValue {
   hasAnyPermission: (...permissions: Permission[]) => boolean;
   login: (username: string, password: string) => Promise<UserProfile>;
   /** Rotate the signed-in user's own local password using ML-KEM-768 and keep this tab signed in. */
-  changePassword: (currentPassword: string, newPassword: string) => Promise<ChangePasswordResponse>;
+  changePassword: (
+    currentPassword: string,
+    newPassword: string,
+    options?: { revokeApiTokens?: boolean },
+  ) => Promise<ChangePasswordResponse>;
   logout: () => void;
   /** Apply a live server-pushed profile update (new roles/permissions) without signing out. */
   applyLiveProfileUpdate: (updated: UserProfile) => void;
@@ -158,7 +162,11 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
   );
 
   const changePassword = useCallback(
-    async (currentPassword: string, newPassword: string): Promise<ChangePasswordResponse> => {
+    async (
+      currentPassword: string,
+      newPassword: string,
+      options?: { revokeApiTokens?: boolean },
+    ): Promise<ChangePasswordResponse> => {
       if (!user) {
         throw new Error('You must be signed in to change your password.');
       }
@@ -206,12 +214,14 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
           body: {
             pqc_encrypted_current_password: pqcEncryptedCurrentPassword,
             pqc_encrypted_new_password: pqcEncryptedNewPassword,
+            revoke_api_tokens: Boolean(options?.revokeApiTokens),
           },
           skipUnauthorizedHandler: true,
         });
         setBearerToken(response.access_token);
         setUser(response.user);
         setTokenVersion((v) => v + 1);
+        void queryClient.invalidateQueries({ queryKey: ['auth', 'tokens'] });
         suppressTimerRef.current = setTimeout(() => {
           suppressRevocationRef.current = false;
           suppressTimerRef.current = null;
@@ -229,7 +239,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
         throw err;
       }
     },
-    [clearSuppressTimer, endSession, user],
+    [clearSuppressTimer, endSession, queryClient, user],
   );
 
   const logout = useCallback(() => {

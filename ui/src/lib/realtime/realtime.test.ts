@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildWsUrl } from '../../api/client';
 import type { Permission, RealtimeEvent, UserProfile } from '../../api/types';
 import { deriveSessionKey, RealtimeClient, type SharedWorkerLike } from './client';
+import { resolveRealtimeInvalidations } from './invalidationCoalescer';
 import { canUserReceiveEvent, emitSimulatedRemotePacket } from './mockRealtimeBus';
 import {
   WS_CLOSE_UNAUTHORIZED,
@@ -789,5 +790,12 @@ describe('canUserReceiveEvent RBAC parity', () => {
     expect(canUserReceiveEvent(adminPerms, unmaskEvent)).toBe(true);
     expect(canUserReceiveEvent(adminPerms, keyEvent)).toBe(true);
     expect(canUserReceiveEvent(adminPerms, pqcEvent)).toBe(true);
+  });
+
+  it('invalidates personal API tokens cache on user_sessions_revoked events', () => {
+    const targets = resolveRealtimeInvalidations(
+      makeEvent({ kind: 'user_sessions_revoked', screen: 'users', resource_kind: 'user' }),
+    );
+    expect(targets.map((t) => t.filter.queryKey)).toContainEqual(['auth', 'tokens']);
   });
 });
