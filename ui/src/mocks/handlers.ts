@@ -52,6 +52,7 @@ import type {
   ProbeStepResult,
   RealtimeEvent,
   RealtimeEventKind,
+  RealtimeEventRouteContext,
   ResetPasswordRequest,
   ResolveSchemaChangeRequest,
   ReviewClassificationRequest,
@@ -287,6 +288,7 @@ function emitMockEvent(
     resourceKind: string;
     resourceId: string;
     parentId?: string | null;
+    routeContext?: RealtimeEventRouteContext | null;
     summary: string;
     severity: EventSeverity;
     affectedUserIds?: readonly string[];
@@ -309,6 +311,7 @@ function emitMockEvent(
     resource_kind: opts.resourceKind,
     resource_id: opts.resourceId,
     parent_id: opts.parentId ?? null,
+    ...(opts.routeContext ? { route_context: opts.routeContext } : {}),
     summary: opts.summary,
     affected_user_ids: opts.affectedUserIds ? [...opts.affectedUserIds] : null,
     severity: opts.severity,
@@ -3181,11 +3184,16 @@ export const handlers: HttpHandler[] = [
         .find((c) => c.id === suggestion.column_id);
       if (column) column.classification_label = label;
     }
+    const reviewedSnapshot = state.snapshots.find((s) => s.id === suggestion.snapshot_id);
     emitMockEvent(caller, {
       kind: 'classification_reviewed',
       resourceKind: 'classification',
       resourceId: record.id,
-      parentId: suggestion.snapshot_id,
+      parentId: suggestion.column_id,
+      routeContext: {
+        connection_id: reviewedSnapshot?.connection_id ?? null,
+        snapshot_id: suggestion.snapshot_id,
+      },
       summary: `${caller.username} ${suggestion.status} ${suggestion.table_ref}.${suggestion.column_name} (${label})`,
       severity: 'info',
     });
@@ -3197,11 +3205,24 @@ export const handlers: HttpHandler[] = [
     if (!body.reason?.trim()) throw validation('unmasking samples requires a non-empty reason');
     const samples = state.unmaskedSamples.get(params.id ?? '');
     if (!samples) throw notFound('sample', params.id ?? '');
+    const suggestion = state.suggestions.find((s) => s.id === params.id);
+    const suggestionSnapshotId = suggestion?.snapshot_id ?? null;
+    const suggestionConnectionId = suggestionSnapshotId
+      ? (state.snapshots.find((s) => s.id === suggestionSnapshotId)?.connection_id ?? null)
+      : null;
     // SECURITY: never broadcast unmasked sample values — metadata only.
     emitMockEvent(caller, {
       kind: 'sample_unmasked',
       resourceKind: 'sample',
       resourceId: params.id ?? '',
+      ...(suggestionSnapshotId
+        ? {
+            routeContext: {
+              connection_id: suggestionConnectionId,
+              snapshot_id: suggestionSnapshotId,
+            },
+          }
+        : {}),
       summary: `${caller.username} performed an audited sample unmask`,
       severity: 'warning',
     });

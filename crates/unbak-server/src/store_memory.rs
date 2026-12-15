@@ -4047,6 +4047,26 @@ impl MetadataStore for InMemoryStore {
         })
     }
 
+    async fn get_suggestion_route_context(
+        &self,
+        suggestion_id: Uuid,
+    ) -> Result<Option<crate::events::RealtimeEventRouteContext>> {
+        let guard = self.read()?;
+        let Some(suggestion) = guard.suggestions.get(&suggestion_id) else {
+            return Ok(None);
+        };
+        let connection_id = guard
+            .snapshots
+            .get(&suggestion.snapshot_id)
+            .map(|snapshot| snapshot.connection_id);
+        Ok(Some(crate::events::RealtimeEventRouteContext {
+            connection_id,
+            snapshot_id: Some(suggestion.snapshot_id),
+            table: None,
+            column: None,
+        }))
+    }
+
     async fn list_classification_rule_packs(&self) -> Result<Vec<ClassificationRulePackRecord>> {
         let mut packs = builtin_classification_rule_packs();
         let mut custom: Vec<ClassificationRulePackRecord> = {

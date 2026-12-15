@@ -63,9 +63,15 @@ export interface UsersTabProps {
   currentUserId: string;
   callerPermissions: readonly Permission[];
   permissions: readonly PermissionInfo[];
+  selectedUserId?: string | null;
 }
 
-export function UsersTab({ currentUserId, callerPermissions, permissions }: UsersTabProps) {
+export function UsersTab({
+  currentUserId,
+  callerPermissions,
+  permissions,
+  selectedUserId = null,
+}: UsersTabProps) {
   const usersHeadingId = useId();
   const usersQuery = useUsers(true);
   const rolesQuery = useRoles(true);
@@ -321,6 +327,7 @@ export function UsersTab({ currentUserId, callerPermissions, permissions }: User
         ) : (
           filteredUsers.map((u) => {
             const isSelf = u.id === currentUserId;
+            const isSelected = selectedUserId === u.id;
             const isEditing = editingUserId === u.id;
             const isResetting = resetUserId === u.id;
             const rowPendingAction = pendingAction?.userId === u.id ? pendingAction : null;
@@ -344,7 +351,12 @@ export function UsersTab({ currentUserId, callerPermissions, permissions }: User
                 {(editDisclosure) => (
                   <article
                     aria-label={`User ${u.username}`}
-                    className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3"
+                    data-selected={isSelected ? 'true' : undefined}
+                    className={`rounded-2xl border bg-white p-4 space-y-3 transition-colors ${
+                      isSelected
+                        ? 'border-indigo-500 ring-2 ring-indigo-200 bg-indigo-50/30'
+                        : 'border-slate-200'
+                    }`}
                   >
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="min-w-0 space-y-1">

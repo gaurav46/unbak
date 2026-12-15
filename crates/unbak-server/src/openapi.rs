@@ -2831,6 +2831,18 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "RealtimeEventRouteContext",
+        json!({
+            "type": "object",
+            "properties": {
+                "connection_id": { "type": ["string", "null"], "format": "uuid" },
+                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "table": { "type": ["string", "null"] },
+                "column": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
         "RealtimeEvent",
         json!({
             "type": "object",
@@ -2860,6 +2872,7 @@ fn build_schemas() -> Value {
                 "resource_kind": { "type": "string" },
                 "resource_id": { "type": "string" },
                 "parent_id": { "type": ["string", "null"] },
+                "route_context": { "anyOf": [ref_schema("RealtimeEventRouteContext"), { "type": "null" }] },
                 "summary": { "type": "string" },
                 "affected_user_ids": {
                     "type": ["array", "null"],

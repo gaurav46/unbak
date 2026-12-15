@@ -281,6 +281,33 @@ fn emit_event(
     affected_user_ids: Option<Vec<Uuid>>,
     severity: EventSeverity,
 ) {
+    emit_event_with_route_context(
+        state,
+        actor,
+        kind,
+        resource_kind,
+        resource_id,
+        parent_id,
+        None,
+        summary,
+        affected_user_ids,
+        severity,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_event_with_route_context(
+    state: &AppState,
+    actor: &AuthUser,
+    kind: RealtimeEventKind,
+    resource_kind: &str,
+    resource_id: impl Into<String>,
+    parent_id: Option<String>,
+    route_context: Option<crate::events::RealtimeEventRouteContext>,
+    summary: String,
+    affected_user_ids: Option<Vec<Uuid>>,
+    severity: EventSeverity,
+) {
     state.events.publish(RealtimeEventDraft {
         kind,
         actor_id: Some(actor.id()),
@@ -289,6 +316,7 @@ fn emit_event(
         resource_kind: resource_kind.to_owned(),
         resource_id: resource_id.into(),
         parent_id,
+        route_context,
         summary,
         affected_user_ids,
         severity,
@@ -1448,13 +1476,17 @@ async fn upsert_doc(
 ) -> Result<Json<DocEntry>> {
     user.require_permission(Permission::DocsWrite)?;
     let saved = state.store.upsert_doc(&user, req).await?;
-    emit_event(
+    emit_event_with_route_context(
         &state,
         &user,
         RealtimeEventKind::CatalogDocUpdated,
         "doc",
         saved.id.to_string(),
         Some(saved.object_ref.clone()),
+        Some(crate::events::RealtimeEventRouteContext {
+            table: Some(saved.object_ref.clone()),
+            ..Default::default()
+        }),
         format!(
             "{} updated {:?} documentation for {}",
             user.profile.username, saved.object_kind, saved.object_ref
@@ -1493,13 +1525,20 @@ async fn review_classification(
         .store
         .review_classification(&user, suggestion_id, req)
         .await?;
-    emit_event(
+    let route_context = state
+        .store
+        .get_suggestion_route_context(suggestion_id)
+        .await
+        .ok()
+        .flatten();
+    emit_event_with_route_context(
         &state,
         &user,
         RealtimeEventKind::ClassificationReviewed,
         "classification",
         reviewed.id.to_string(),
         Some(reviewed.column_id.to_string()),
+        route_context,
         format!(
             "{} {} classification ({})",
             user.profile.username,
@@ -1614,14 +1653,21 @@ async fn unmask_sample(
     // Strictly requires `samples:unmask` (Approver by default, never Viewer/Steward/Operator/Admin).
     user.require_permission(Permission::SamplesUnmask)?;
     let resp = state.store.unmask_sample(&user, sample_id, req).await?;
+    let route_context = state
+        .store
+        .get_suggestion_route_context(sample_id)
+        .await
+        .ok()
+        .flatten();
     // SECURITY: NEVER include any sample values in real-time events — metadata only!
-    emit_event(
+    emit_event_with_route_context(
         &state,
         &user,
         RealtimeEventKind::SampleUnmasked,
         "sample",
         sample_id.to_string(),
         None,
+        route_context,
         format!(
             "{} performed an audited sample unmask",
             user.profile.username
@@ -2278,13 +2324,18 @@ async fn complete_discovery_job(
             } else {
                 EventSeverity::Info
             };
-            emit_event(
+            emit_event_with_route_context(
                 &state,
                 &user,
                 RealtimeEventKind::SchemaDriftDetected,
                 "snapshot",
                 completed.snapshot.id.to_string(),
                 Some(completed.snapshot.connection_id.to_string()),
+                Some(crate::events::RealtimeEventRouteContext {
+                    connection_id: Some(completed.snapshot.connection_id),
+                    snapshot_id: Some(completed.snapshot.id),
+                    ..Default::default()
+                }),
                 format!(
                     "Detected {} schema change(s) ({} breaking) in snapshot \"{}\"",
                     completed.schema_changes_detected,
