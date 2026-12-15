@@ -146,6 +146,12 @@ Enforce server runtime guards while InMemoryStore is the active backend:
 {{- if and .Values.server.bootstrap.approver.existingSecretName (not .Values.server.bootstrap.approver.user) -}}
 {{- fail "server.bootstrap.approver.user must not be empty when server.bootstrap.approver.existingSecretName is set" -}}
 {{- end -}}
+{{- if and (eq .Values.worker.auth.mode "credentials") (not .Values.server.bootstrap.worker.existingSecretName) (not .Values.server.bootstrap.allowEmptyAdmin) -}}
+{{- fail "server.bootstrap.worker.existingSecretName is required when worker.auth.mode is \"credentials\" while InMemoryStore is active so workers can authenticate as a dedicated Operator account via POST /api/auth/login (supply a dedicated bootstrap worker password Secret, or set server.bootstrap.allowEmptyAdmin=true for testing)." -}}
+{{- end -}}
+{{- if and .Values.server.bootstrap.worker.existingSecretName (not .Values.server.bootstrap.worker.user) -}}
+{{- fail "server.bootstrap.worker.user must not be empty when server.bootstrap.worker.existingSecretName is set" -}}
+{{- end -}}
 {{- end }}
 
 {{/*
@@ -168,6 +174,9 @@ worker auth, and server bootstrap Secrets at render time (ADR 0008 & Risk R7).
 {{- end -}}
 {{- if .Values.server.bootstrap.approver.existingSecretName -}}
   {{- $secrets = append $secrets (dict "path" "server.bootstrap.approver.existingSecretName" "name" .Values.server.bootstrap.approver.existingSecretName) -}}
+{{- end -}}
+{{- if .Values.server.bootstrap.worker.existingSecretName -}}
+  {{- $secrets = append $secrets (dict "path" "server.bootstrap.worker.existingSecretName" "name" .Values.server.bootstrap.worker.existingSecretName) -}}
 {{- end -}}
 {{- range $i, $a := $secrets -}}
   {{- range $j, $b := $secrets -}}
@@ -237,10 +246,20 @@ Postgres, worker auth, and approver Secrets).
 
 {{/*
 Enforce dedicated bootstrap approver password Secret reference (independent of
-KEK, Postgres, worker auth, and admin Secrets).
+KEK, Postgres, worker auth, admin, and worker Secrets).
 */}}
 {{- define "unbak.server.bootstrapApproverSecretName" -}}
 {{- $secret := required "server.bootstrap.approver.existingSecretName is required" .Values.server.bootstrap.approver.existingSecretName -}}
+{{- include "unbak.validateSecretNames" . -}}
+{{- $secret }}
+{{- end }}
+
+{{/*
+Enforce dedicated bootstrap worker password Secret reference (independent of
+KEK, Postgres, worker auth, admin, and approver Secrets).
+*/}}
+{{- define "unbak.server.bootstrapWorkerSecretName" -}}
+{{- $secret := required "server.bootstrap.worker.existingSecretName is required" .Values.server.bootstrap.worker.existingSecretName -}}
 {{- include "unbak.validateSecretNames" . -}}
 {{- $secret }}
 {{- end }}
@@ -263,6 +282,9 @@ failures at startup.
 {{- end -}}
 {{- if .Values.server.bootstrap.approver.existingSecretName -}}
   {{- $mounts = append $mounts (dict "key" "server.bootstrap.approver.mountPath" "path" (required "server.bootstrap.approver.mountPath must not be empty when server.bootstrap.approver.existingSecretName is set" .Values.server.bootstrap.approver.mountPath)) -}}
+{{- end -}}
+{{- if .Values.server.bootstrap.worker.existingSecretName -}}
+  {{- $mounts = append $mounts (dict "key" "server.bootstrap.worker.mountPath" "path" (required "server.bootstrap.worker.mountPath must not be empty when server.bootstrap.worker.existingSecretName is set" .Values.server.bootstrap.worker.mountPath)) -}}
 {{- end -}}
 {{- $dirs := list -}}
 {{- range $m := $mounts -}}

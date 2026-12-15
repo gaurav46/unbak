@@ -104,7 +104,7 @@ server:
       existingSecretName: ""
       passwordKey: "password"
       # Mounted read-only from parent directory (no subPath) in a sibling directory
-      # separate from kek.mountPath, approver.mountPath, and worker.auth.mountPath.
+      # separate from kek.mountPath, approver.mountPath, worker.mountPath, and worker.auth.mountPath.
       mountPath: "/run/secrets/unbak/bootstrap-admin/password"
       # 288 decimal (0440 octal, -r--r-----): readable by UID 65532 via fsGroup: 65532.
       defaultMode: 288
@@ -114,6 +114,16 @@ server:
       existingSecretName: ""
       passwordKey: "password"
       mountPath: "/run/secrets/unbak/bootstrap-approver/password"
+      defaultMode: 288
+    worker:
+      # Dedicated least-privilege Operator worker account (Role::Operator, runs:execute).
+      # REQUIRED when worker.auth.mode is "credentials" (unless bootstrap.allowEmptyAdmin is true):
+      # Pre-created Secret holding the bootstrap worker password (must be a separate Secret from
+      # worker.auth.existingSecretName per Risk R7, holding the same worker service password).
+      user: "worker"
+      existingSecretName: ""
+      passwordKey: "password"
+      mountPath: "/run/secrets/unbak/bootstrap-worker/password"
       defaultMode: 288
 
   # Built from the in-repo distroless Dockerfile (`--target unbak-server`,
@@ -292,8 +302,8 @@ worker:
     # - "tokenFile": passes --token-file for externally minted ML-DSA-65 tokens.
     mode: "credentials"
     # Control-plane username used when mode is "credentials" (must hold runs:execute,
-    # e.g. Operator or Admin role).
-    username: "admin"
+    # e.g. the dedicated Operator account provisioned by server.bootstrap.worker).
+    username: "worker"
     existingSecretName: ""
     # Secret key holding the password (when mode="credentials") or bearer token
     # (when mode="tokenFile"). When empty, defaults to "password" for credentials

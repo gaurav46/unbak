@@ -23,6 +23,7 @@ BASE_VALID_SETS = [
     "kek.existingSecretName=unbak-kek",
     "postgres.existingSecretName=unbak-postgres",
     "server.bootstrap.admin.existingSecretName=unbak-bootstrap-admin",
+    "server.bootstrap.worker.existingSecretName=unbak-bootstrap-worker",
     "worker.auth.existingSecretName=unbak-worker-auth",
     "networkPolicy.enabled=false",
 ]
@@ -187,6 +188,8 @@ def verify_default_render(server_flags: set[str], worker_flags: set[str]) -> Non
         "--bind=0.0.0.0:8080",
         "--bootstrap-admin-user=admin",
         "--bootstrap-admin-password-file=/run/secrets/unbak/bootstrap-admin/password",
+        "--bootstrap-worker-user=worker",
+        "--bootstrap-worker-password-file=/run/secrets/unbak/bootstrap-worker/password",
     ]
     assert server_args == expected_server_args, (
         f"unexpected server args:\n  got:      {server_args}\n  expected: {expected_server_args}"
@@ -210,8 +213,18 @@ def verify_default_render(server_flags: set[str], worker_flags: set[str]) -> Non
     assert server_mounts["bootstrap-admin"]["mountPath"] == "/run/secrets/unbak/bootstrap-admin"
     assert server_mounts["bootstrap-admin"]["readOnly"] is True
     assert "subPath" not in server_mounts["bootstrap-admin"]
+    assert server_mounts["bootstrap-worker"]["mountPath"] == "/run/secrets/unbak/bootstrap-worker"
+    assert server_mounts["bootstrap-worker"]["readOnly"] is True
+    assert "subPath" not in server_mounts["bootstrap-worker"]
     assert not paths_overlap(
         server_mounts["kek"]["mountPath"], server_mounts["bootstrap-admin"]["mountPath"]
+    )
+    assert not paths_overlap(
+        server_mounts["kek"]["mountPath"], server_mounts["bootstrap-worker"]["mountPath"]
+    )
+    assert not paths_overlap(
+        server_mounts["bootstrap-admin"]["mountPath"],
+        server_mounts["bootstrap-worker"]["mountPath"],
     )
     assert "bootstrap-approver" not in server_mounts
 
@@ -223,6 +236,11 @@ def verify_default_render(server_flags: set[str], worker_flags: set[str]) -> Non
     assert server_volumes["bootstrap-admin"]["secret"]["items"] == [
         {"key": "password", "path": "password"}
     ]
+    assert server_volumes["bootstrap-worker"]["secret"]["secretName"] == "unbak-bootstrap-worker"
+    assert server_volumes["bootstrap-worker"]["secret"]["defaultMode"] == 288
+    assert server_volumes["bootstrap-worker"]["secret"]["items"] == [
+        {"key": "password", "path": "password"}
+    ]
 
     worker = find_deployment(docs, "-worker")
     worker_container = worker["spec"]["template"]["spec"]["containers"][0]
@@ -230,7 +248,7 @@ def verify_default_render(server_flags: set[str], worker_flags: set[str]) -> Non
     expected_worker_args = [
         "--server-url=http://unbak-server:8080",
         "--worker-id=$(UNBAK_WORKER_ID)",
-        "--username=admin",
+        "--username=worker",
         "--password-file",
         "/run/secrets/unbak/worker/password",
         f"--memory-limit-bytes={MAX_BUDGET_CAPACITY}",
@@ -286,6 +304,7 @@ def verify_custom_overrides(server_flags: set[str], worker_flags: set[str]) -> N
             "server.bootstrap.admin.user=ops-admin",
             "server.bootstrap.approver.existingSecretName=unbak-bootstrap-approver",
             "server.bootstrap.approver.user=privacy-approver",
+            "server.bootstrap.worker.user=pool-worker",
             "worker.auth.mode=tokenFile",
             "worker.concurrency.leasePollIntervalSeconds=0.29",
             "kek.mountPath=/run/secrets/unbak/kek/kek.json",
@@ -304,6 +323,8 @@ def verify_custom_overrides(server_flags: set[str], worker_flags: set[str]) -> N
         "--bootstrap-admin-password-file=/run/secrets/unbak/bootstrap-admin/password",
         "--bootstrap-approver-user=privacy-approver",
         "--bootstrap-approver-password-file=/run/secrets/unbak/bootstrap-approver/password",
+        "--bootstrap-worker-user=pool-worker",
+        "--bootstrap-worker-password-file=/run/secrets/unbak/bootstrap-worker/password",
     ], f"unexpected custom server args: {server_args}"
     server_env = {e["name"]: e.get("value") for e in server_container.get("env", [])}
     assert server_env["UNBAK_LISTEN_ADDR"] == "0.0.0.0:9090"
@@ -325,6 +346,21 @@ def verify_custom_overrides(server_flags: set[str], worker_flags: set[str]) -> N
     assert not (extract_flag_names(worker_args) - worker_flags)
     worker_volumes = {v["name"]: v for v in worker["spec"]["template"]["spec"]["volumes"]}
     assert worker_volumes["worker-auth"]["secret"]["items"] == [{"key": "token", "path": "token"}]
+
+    # tokenFile mode does not require server.bootstrap.worker.existingSecretName
+    token_only_docs = render_chart(
+        [
+            "worker.auth.mode=tokenFile",
+            "server.bootstrap.worker.existingSecretName=",
+        ]
+    )
+    token_only_server = find_deployment(token_only_docs, "-server")
+    token_only_server_container = token_only_server["spec"]["template"]["spec"]["containers"][0]
+    assert not any(
+        a.startswith("--bootstrap-worker-") for a in token_only_server_container["args"]
+    )
+    token_only_mounts = {m["name"] for m in token_only_server_container["volumeMounts"]}
+    assert "bootstrap-worker" not in token_only_mounts
 
 
 def verify_fail_closed_guards() -> None:
@@ -428,10 +464,40 @@ def verify_fail_closed_guards() -> None:
         ["server.bootstrap.approver.existingSecretName=unbak-bootstrap-admin"],
         "Risk R7",
     )
-    # Missing bootstrap admin Secret and InMemoryStore multi-replica guard
+    render_chart_expect_failure(
+        ["server.bootstrap.worker.existingSecretName=unbak-kek"],
+        "Risk R7 violation",
+    )
+    render_chart_expect_failure(
+        ["server.bootstrap.worker.existingSecretName=unbak-postgres"],
+        "Risk R7",
+    )
+    render_chart_expect_failure(
+        ["server.bootstrap.worker.existingSecretName=unbak-bootstrap-admin"],
+        "Risk R7",
+    )
+    render_chart_expect_failure(
+        ["server.bootstrap.worker.existingSecretName=unbak-worker-auth"],
+        "Risk R7",
+    )
+    render_chart_expect_failure(
+        [
+            "server.bootstrap.approver.existingSecretName=unbak-bootstrap-worker",
+        ],
+        "Risk R7",
+    )
+    # Missing bootstrap admin/worker Secrets and InMemoryStore multi-replica guard
     render_chart_expect_failure(
         ["server.bootstrap.admin.existingSecretName="],
         "server.bootstrap.admin.existingSecretName is required",
+    )
+    render_chart_expect_failure(
+        ["server.bootstrap.worker.existingSecretName="],
+        "server.bootstrap.worker.existingSecretName is required",
+    )
+    render_chart_expect_failure(
+        ["server.bootstrap.worker.user="],
+        "server.bootstrap.worker.user must not be empty",
     )
     render_chart_expect_failure(
         ["server.replicaCount=2"],
@@ -440,6 +506,14 @@ def verify_fail_closed_guards() -> None:
     # Bootstrap Secret mount path collisions
     render_chart_expect_failure(
         ["server.bootstrap.admin.mountPath=/run/secrets/unbak/kek/password"],
+        "Secret mount path collision",
+    )
+    render_chart_expect_failure(
+        ["server.bootstrap.worker.mountPath=/run/secrets/unbak/bootstrap-admin/worker-pw"],
+        "Secret mount path collision",
+    )
+    render_chart_expect_failure(
+        ["server.bootstrap.worker.mountPath=/run/secrets/unbak/worker/bootstrap-pw"],
         "Secret mount path collision",
     )
     render_chart_expect_failure(
