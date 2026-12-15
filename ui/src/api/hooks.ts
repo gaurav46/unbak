@@ -10,6 +10,7 @@ import { apiCall, apiDownload } from './client';
 import type {
   AbortRunRequest,
   ApprovalDecisionRequest,
+  ClonePolicyRequest,
   CreateApiTokenRequest,
   CreateClassificationRulePackRequest,
   CreateConnectionRequest,
@@ -43,6 +44,7 @@ import type {
   UpdateConnectionRequest,
   UpdatePipelineRequest,
   UpdatePipelineScheduleRequest,
+  UpdatePolicyRequest,
   UpdateRoleRequest,
   UpdateSinkRequest,
   UpdateUserRequest,
@@ -412,11 +414,16 @@ export function useDeleteClassificationRulePack() {
 // Policies and approvals
 // ---------------------------------------------------------------------------------------------
 
-export function usePolicies(enabled = true) {
+export function usePolicies(enabled = true, options?: { includeArchived?: boolean }) {
+  const includeArchived = Boolean(options?.includeArchived);
   return useQuery({
-    queryKey: ['policies'],
+    queryKey: includeArchived ? ['policies', 'include-archived'] : ['policies'],
     enabled,
-    queryFn: ({ signal }) => apiCall('get', '/policies', { signal }),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/policies', {
+        query: includeArchived ? { include_archived: true } : undefined,
+        signal,
+      }),
   });
 }
 
@@ -424,6 +431,42 @@ export function useCreatePolicy() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreatePolicyRequest) => apiCall('post', '/policies', { body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['policies'] }),
+  });
+}
+
+export function useUpdatePolicy(policyId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: UpdatePolicyRequest) =>
+      apiCall('patch', '/policies/{id}', { path: { id: policyId }, body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['policies'] }),
+  });
+}
+
+export function useClonePolicy() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ sourcePolicyId, body }: { sourcePolicyId: string; body: ClonePolicyRequest }) =>
+      apiCall('post', '/policies/{id}/clone', { path: { id: sourcePolicyId }, body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['policies'] }),
+  });
+}
+
+export function useArchivePolicy() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (policyId: string) =>
+      apiCall('post', '/policies/{id}/archive', { path: { id: policyId } }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['policies'] }),
+  });
+}
+
+export function useRestorePolicy() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (policyId: string) =>
+      apiCall('post', '/policies/{id}/restore', { path: { id: policyId } }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['policies'] }),
   });
 }

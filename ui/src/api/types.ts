@@ -51,6 +51,8 @@ export type UnmaskSampleResponse = Schemas['UnmaskSampleResponse'];
 
 export type Policy = Schemas['Policy'];
 export type CreatePolicyRequest = Schemas['CreatePolicyRequest'];
+export type UpdatePolicyRequest = Schemas['UpdatePolicyRequest'];
+export type ClonePolicyRequest = Schemas['ClonePolicyRequest'];
 export type PolicyEnvironment = Schemas['PolicyEnvironment'];
 export type TargetMode = Schemas['TargetMode'];
 export type PolicyVersion = Schemas['PolicyVersion'];

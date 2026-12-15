@@ -43,16 +43,16 @@ use crate::models::{
     AbortRunRequest, ApiTokenStatus, ApiTokenSummary, ApprovalDecision, ApprovalDecisionRequest,
     ApprovalRecord, AuditEntry, AuditListResponse, AuditVerifyResponse, CatalogResponse,
     CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
-    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
-    CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceColumnSummary,
-    ComplianceReport, Connection, ConnectionOverview, CreateApiTokenRequest,
-    CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, DeleteClassificationRulePackResponse,
-    DeleteConnectionResponse, DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse,
-    DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry, DocObjectKind, DriftPolicy,
-    DryRunResponse, EntityType, FailDiscoveryJobRequest, FailPartitionRequest,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    ClassificationSuggestion, ClonePolicyRequest, ColumnAction, CommitRunRequest,
+    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
+    ComplianceColumnSummary, ComplianceReport, Connection, ConnectionOverview,
+    CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
+    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    DeleteClassificationRulePackResponse, DeleteConnectionResponse, DeletePipelineResponse,
+    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
+    DocEntry, DocObjectKind, DriftPolicy, DryRunResponse, EntityType, FailDiscoveryJobRequest,
+    FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, LogoutResponse, PartitionStatus,
     Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
     PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
@@ -64,7 +64,8 @@ use crate::models::{
     SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus,
     TargetMode, UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
     UpdateConnectionRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest,
+    UserProfile,
 };
 use crate::store::{
     ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
@@ -1455,6 +1456,12 @@ impl StoreInner {
                 resource: "policy",
                 id: pipeline.policy_id.to_string(),
             })?;
+        if policy.archived_at.is_some() {
+            return Err(ServerError::Conflict(format!(
+                "cannot execute pipeline `{}`: bound policy `{}` is archived",
+                pipeline.name, policy.name
+            )));
+        }
         validate_policy_bindings(
             policy,
             pipeline.connection_id,
@@ -3666,7 +3673,7 @@ impl MetadataStore for InMemoryStore {
                 let active_policies: Vec<ActivePolicyContext<'_>> = guard
                     .policies
                     .values()
-                    .filter(|p| p.connection_id == connection_id)
+                    .filter(|p| p.connection_id == connection_id && p.archived_at.is_none())
                     .filter_map(|p| {
                         guard
                             .policy_versions
@@ -4508,9 +4515,14 @@ impl MetadataStore for InMemoryStore {
         })
     }
 
-    async fn list_policies(&self) -> Result<Vec<Policy>> {
+    async fn list_policies(&self, include_archived: bool) -> Result<Vec<Policy>> {
         let guard = self.read()?;
-        Ok(guard.policies.values().cloned().collect())
+        Ok(guard
+            .policies
+            .values()
+            .filter(|p| include_archived || p.archived_at.is_none())
+            .cloned()
+            .collect())
     }
 
     async fn create_policy(&self, actor: &AuthUser, req: CreatePolicyRequest) -> Result<Policy> {
@@ -4535,7 +4547,11 @@ impl MetadataStore for InMemoryStore {
                         id: req.sink_id.to_string(),
                     });
                 }
-                if guard.policies.values().any(|p| p.name == req.name) {
+                if guard
+                    .policies
+                    .values()
+                    .any(|p| p.archived_at.is_none() && p.name == req.name)
+                {
                     return Err(ServerError::Conflict(format!(
                         "policy `{}` already exists",
                         req.name
@@ -4554,6 +4570,8 @@ impl MetadataStore for InMemoryStore {
                     created_at: Timestamp::now(),
                     latest_version: 0,
                     latest_version_state: None,
+                    archived_at: None,
+                    archived_by: None,
                 };
                 guard.policies.insert(policy.id, policy.clone());
                 let audit_event = AuditEvent {
@@ -4565,6 +4583,403 @@ impl MetadataStore for InMemoryStore {
                     metadata: json!({"name": policy.name, "environment": policy.environment}),
                 };
                 (policy, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn update_policy(
+        &self,
+        actor: &AuthUser,
+        policy_id: Uuid,
+        req: UpdatePolicyRequest,
+    ) -> Result<Policy> {
+        if let Some(ref name) = req.name
+            && name.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "policy name must be non-empty".to_owned(),
+            ));
+        }
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let existing =
+                    guard
+                        .policies
+                        .get(&policy_id)
+                        .cloned()
+                        .ok_or(ServerError::NotFound {
+                            resource: "policy",
+                            id: policy_id.to_string(),
+                        })?;
+                if existing.archived_at.is_some() {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be modified",
+                        existing.name
+                    )));
+                }
+
+                let next_name =
+                    match req.name {
+                        Some(name) => {
+                            if guard.policies.values().any(|p| {
+                                p.id != policy_id && p.archived_at.is_none() && p.name == name
+                            }) {
+                                return Err(ServerError::Conflict(format!(
+                                    "policy `{name}` already exists"
+                                )));
+                            }
+                            name
+                        }
+                        None => existing.name.clone(),
+                    };
+                let next_description = req
+                    .description
+                    .unwrap_or_else(|| existing.description.clone());
+                let next_connection_id = req.connection_id.unwrap_or(existing.connection_id);
+                let next_sink_id = req.sink_id.unwrap_or(existing.sink_id);
+                let next_environment = req.environment.unwrap_or(existing.environment);
+                let next_target_mode = req.target_mode.unwrap_or(existing.target_mode);
+
+                let bindings_changed = next_connection_id != existing.connection_id
+                    || next_sink_id != existing.sink_id
+                    || next_environment != existing.environment
+                    || next_target_mode != existing.target_mode;
+
+                if bindings_changed {
+                    if existing.latest_version != 0 {
+                        return Err(ServerError::Conflict(format!(
+                            "policy `{}` cannot change connection, sink, environment, or target_mode after versions exist (latest_version = {})",
+                            existing.name, existing.latest_version
+                        )));
+                    }
+                    if let Some(pipeline) = guard
+                        .pipelines
+                        .values()
+                        .find(|pl| pl.policy_id == policy_id)
+                    {
+                        return Err(ServerError::Conflict(format!(
+                            "policy `{}` cannot change bindings while referenced by pipeline `{}`",
+                            existing.name, pipeline.name
+                        )));
+                    }
+                    if !guard.connections.contains_key(&next_connection_id) {
+                        return Err(ServerError::NotFound {
+                            resource: "connection",
+                            id: next_connection_id.to_string(),
+                        });
+                    }
+                    if !guard.sinks.contains_key(&next_sink_id) {
+                        return Err(ServerError::NotFound {
+                            resource: "sink",
+                            id: next_sink_id.to_string(),
+                        });
+                    }
+                }
+
+                let updated = Policy {
+                    name: next_name,
+                    description: next_description,
+                    connection_id: next_connection_id,
+                    sink_id: next_sink_id,
+                    environment: next_environment,
+                    target_mode: next_target_mode,
+                    ..existing
+                };
+                guard.policies.insert(policy_id, updated.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "policy.update".to_owned(),
+                    resource_kind: "policy".to_owned(),
+                    resource_id: policy_id.to_string(),
+                    metadata: json!({
+                        "name": updated.name,
+                        "environment": updated.environment,
+                        "bindings_changed": bindings_changed,
+                    }),
+                };
+                (updated, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn clone_policy(
+        &self,
+        actor: &AuthUser,
+        source_policy_id: Uuid,
+        req: ClonePolicyRequest,
+    ) -> Result<Policy> {
+        if req.name.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "policy name must be non-empty".to_owned(),
+            ));
+        }
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let source = guard.policies.get(&source_policy_id).cloned().ok_or(
+                    ServerError::NotFound {
+                        resource: "policy",
+                        id: source_policy_id.to_string(),
+                    },
+                )?;
+
+                if guard
+                    .policies
+                    .values()
+                    .any(|p| p.archived_at.is_none() && p.name == req.name)
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "policy `{}` already exists",
+                        req.name
+                    )));
+                }
+
+                let target_sink_id = req.sink_id.unwrap_or(source.sink_id);
+                if !guard.sinks.contains_key(&target_sink_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "sink",
+                        id: target_sink_id.to_string(),
+                    });
+                }
+                let target_environment = req.environment.unwrap_or(source.environment);
+                let target_mode = req.target_mode.unwrap_or(source.target_mode);
+                let target_description = req.description.unwrap_or(source.description);
+
+                let copied_source = if req.copy_rules {
+                    let target_ver = match req.source_version {
+                        Some(v) => Some(v),
+                        None if source.latest_version > 0 => Some(source.latest_version),
+                        None => None,
+                    };
+                    match target_ver {
+                        Some(ver) => {
+                            let pv = guard.policy_versions.get(&(source_policy_id, ver)).ok_or(
+                                ServerError::NotFound {
+                                    resource: "policy_version",
+                                    id: format!("{source_policy_id}:v{ver}"),
+                                },
+                            )?;
+                            let def = pv.definition.clone();
+                            match target_environment {
+                                PolicyEnvironment::ProdAnalytics => {
+                                    validate_policy_definition(target_environment, &def)?;
+                                }
+                                PolicyEnvironment::LowerEnv => {
+                                    validate_policy_definition_with_lookup(
+                                        target_environment,
+                                        &def,
+                                        |schema, table, column| {
+                                            guard.latest_classification_for_column_name(
+                                                source.connection_id,
+                                                schema,
+                                                table,
+                                                column,
+                                            )
+                                        },
+                                    )?;
+                                }
+                            }
+                            let definition_hash = hash_policy_definition(&def)?;
+                            Some((ver, def, definition_hash))
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+
+                let now = Timestamp::now();
+                let new_policy_id = Uuid::new_v4();
+                let (latest_version, latest_version_state, copied_from_version) =
+                    if let Some((source_ver, definition, definition_hash)) = copied_source {
+                        let pv = PolicyVersion {
+                            id: Uuid::new_v4(),
+                            policy_id: new_policy_id,
+                            version: 1,
+                            state: PolicyVersionState::Draft,
+                            author_id: actor.id(),
+                            author_display_name: None,
+                            author_username: None,
+                            definition,
+                            definition_hash,
+                            created_at: now,
+                            submitted_at: None,
+                            finalized_at: None,
+                        };
+                        guard.policy_versions.insert((new_policy_id, 1), pv);
+                        (1, Some(PolicyVersionState::Draft), Some(source_ver))
+                    } else {
+                        (0, None, None)
+                    };
+
+                let cloned = Policy {
+                    id: new_policy_id,
+                    name: req.name,
+                    description: target_description,
+                    connection_id: source.connection_id,
+                    sink_id: target_sink_id,
+                    environment: target_environment,
+                    target_mode,
+                    created_by: actor.id(),
+                    created_at: now,
+                    latest_version,
+                    latest_version_state,
+                    archived_at: None,
+                    archived_by: None,
+                };
+                guard.policies.insert(cloned.id, cloned.clone());
+
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "policy.clone".to_owned(),
+                    resource_kind: "policy".to_owned(),
+                    resource_id: cloned.id.to_string(),
+                    metadata: json!({
+                        "name": cloned.name,
+                        "environment": cloned.environment,
+                        "source_policy_id": source_policy_id,
+                        "source_version": copied_from_version,
+                        "copy_rules": req.copy_rules,
+                    }),
+                };
+                (cloned, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn archive_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy> {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) =
+            {
+                let mut guard = self.write()?;
+                let (result, audit_event) =
+                    {
+                        let existing = guard.policies.get(&policy_id).cloned().ok_or(
+                            ServerError::NotFound {
+                                resource: "policy",
+                                id: policy_id.to_string(),
+                            },
+                        )?;
+                        if existing.archived_at.is_some() {
+                            return Err(ServerError::Conflict(format!(
+                                "policy `{}` is already archived",
+                                existing.name
+                            )));
+                        }
+                        if let Some(pipeline) = guard
+                            .pipelines
+                            .values()
+                            .find(|pl| pl.policy_id == policy_id)
+                        {
+                            return Err(ServerError::Conflict(format!(
+                                "policy `{}` cannot be archived while referenced by pipeline `{}`",
+                                existing.name, pipeline.name
+                            )));
+                        }
+                        let policy_version_ids: HashSet<Uuid> = guard
+                            .policy_versions
+                            .range((policy_id, 0)..=(policy_id, u32::MAX))
+                            .map(|(_, pv)| pv.id)
+                            .collect();
+                        if let Some(active_run) = guard.runs.values().find(|run| {
+                            policy_version_ids.contains(&run.policy_version_id)
+                                && matches!(
+                                    run.status,
+                                    RunStatus::Planned | RunStatus::Running | RunStatus::Committing
+                                )
+                        }) {
+                            return Err(ServerError::Conflict(format!(
+                                "policy `{}` cannot be archived while run `{}` is {}",
+                                existing.name,
+                                active_run.id,
+                                run_status_label(active_run.status)
+                            )));
+                        }
+
+                        let archived = Policy {
+                            archived_at: Some(Timestamp::now()),
+                            archived_by: Some(actor.id()),
+                            ..existing
+                        };
+                        guard.policies.insert(policy_id, archived.clone());
+                        let audit_event = AuditEvent {
+                            actor_id: Some(actor.id()),
+                            actor_role: actor.primary_role_label(),
+                            action: "policy.archive".to_owned(),
+                            resource_kind: "policy".to_owned(),
+                            resource_id: policy_id.to_string(),
+                            metadata: json!({"name": archived.name}),
+                        };
+                        (archived, audit_event)
+                    };
+                let audit_rx = audit_permit.enqueue(audit_event);
+                (result, audit_rx)
+            };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn restore_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy> {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let existing =
+                    guard
+                        .policies
+                        .get(&policy_id)
+                        .cloned()
+                        .ok_or(ServerError::NotFound {
+                            resource: "policy",
+                            id: policy_id.to_string(),
+                        })?;
+                if existing.archived_at.is_none() {
+                    return Err(ServerError::Conflict(format!(
+                        "policy `{}` is not archived",
+                        existing.name
+                    )));
+                }
+                if guard.policies.values().any(|p| {
+                    p.id != policy_id && p.archived_at.is_none() && p.name == existing.name
+                }) {
+                    return Err(ServerError::Conflict(format!(
+                        "cannot restore policy `{}` because an active policy with the same name already exists",
+                        existing.name
+                    )));
+                }
+
+                let restored = Policy {
+                    archived_at: None,
+                    archived_by: None,
+                    ..existing
+                };
+                guard.policies.insert(policy_id, restored.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "policy.restore".to_owned(),
+                    resource_kind: "policy".to_owned(),
+                    resource_id: policy_id.to_string(),
+                    metadata: json!({"name": restored.name}),
+                };
+                (restored, audit_event)
             };
             let audit_rx = audit_permit.enqueue(audit_event);
             (result, audit_rx)
@@ -4591,6 +5006,12 @@ impl MetadataStore for InMemoryStore {
                             resource: "policy",
                             id: policy_id.to_string(),
                         })?;
+                    if policy.archived_at.is_some() {
+                        return Err(ServerError::Conflict(format!(
+                            "archived policy `{}` cannot be modified",
+                            policy.name
+                        )));
+                    }
                     (policy.connection_id, policy.environment)
                 };
 
@@ -4674,6 +5095,14 @@ impl MetadataStore for InMemoryStore {
         let (result, audit_rx) = {
             let mut guard = self.write()?;
             let (result, audit_event) = {
+                if let Some(policy) = guard.policies.get(&policy_id)
+                    && policy.archived_at.is_some()
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be modified",
+                        policy.name
+                    )));
+                }
                 let pv = guard.policy_versions.get_mut(&(policy_id, version)).ok_or(
                     ServerError::NotFound {
                         resource: "policy_version",
@@ -4731,6 +5160,12 @@ impl MetadataStore for InMemoryStore {
                             resource: "policy",
                             id: policy_id.to_string(),
                         })?;
+                    if policy.archived_at.is_some() {
+                        return Err(ServerError::Conflict(format!(
+                            "archived policy `{}` cannot be modified",
+                            policy.name
+                        )));
+                    }
                     (policy.connection_id, policy.environment)
                 };
 
@@ -4903,6 +5338,14 @@ impl MetadataStore for InMemoryStore {
         let (result, audit_rx) = {
             let mut guard = self.write()?;
             let (result, audit_event) = {
+                if let Some(policy) = guard.policies.get(&policy_id)
+                    && policy.archived_at.is_some()
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be modified",
+                        policy.name
+                    )));
+                }
                 let pv = guard.policy_versions.get_mut(&(policy_id, version)).ok_or(
                     ServerError::NotFound {
                         resource: "policy_version",
@@ -5330,6 +5773,12 @@ impl MetadataStore for InMemoryStore {
                         resource: "policy",
                         id: req.policy_id.to_string(),
                     })?;
+                if policy.archived_at.is_some() {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be bound to a pipeline",
+                        policy.name
+                    )));
+                }
                 let pv = guard
                     .policy_versions
                     .get(&(req.policy_id, req.policy_version))
@@ -5504,6 +5953,12 @@ impl MetadataStore for InMemoryStore {
                             resource: "policy",
                             id: next_policy_id.to_string(),
                         })?;
+                if policy.archived_at.is_some() {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be bound to a pipeline",
+                        policy.name
+                    )));
+                }
                 let pv = guard
                     .policy_versions
                     .get(&(next_policy_id, next_policy_version))
@@ -5796,10 +6251,12 @@ impl MetadataStore for InMemoryStore {
                     .next_run_after(now)
                     .map_err(|err| ServerError::Internal(err.to_string()))?;
 
-                // Governance check: bound policy version must still exist and remain Approved.
+                // Governance check: bound policy must remain active (not archived) and
+                // its bound version must still exist and remain Approved.
                 let policy_approved = guard
                     .policies
                     .get(&pipeline_snapshot.policy_id)
+                    .filter(|policy| policy.archived_at.is_none())
                     .and_then(|policy| {
                         validate_policy_bindings(
                             policy,
@@ -13976,5 +14433,103 @@ mod tests {
         assert_eq!(reclaimed.job.id, job.id);
         assert_eq!(reclaimed.job.lease_owner.as_deref(), Some("worker-2"));
         assert_discovery_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn archived_policy_blocks_dry_run_start_run_and_scheduled_evaluation() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(
+            &store,
+            vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "id".to_owned(),
+                    action: ColumnAction::Keep,
+                    classification: Some(ClassificationLabel::Public),
+                    entity_type: None,
+                    key_name: None,
+                }],
+                rows: vec![],
+            }],
+        )
+        .await;
+
+        let scheduled = store
+            .update_pipeline_schedule(
+                &op,
+                pipeline.id,
+                UpdatePipelineScheduleRequest {
+                    schedule_cron: Some(Some("*/5 * * * *".to_owned())),
+                    schedule_enabled: Some(true),
+                },
+            )
+            .await
+            .expect("enable schedule");
+        let due_at = scheduled
+            .next_run_at
+            .expect("next_run_at must be populated");
+
+        // Simulate a corrupted/raced state where the bound policy is archived while still
+        // referenced by a pipeline so we can verify the defense-in-depth execution guards.
+        {
+            let mut guard = store.write().expect("write lock");
+            let policy = guard
+                .policies
+                .get_mut(&pipeline.policy_id)
+                .expect("bound policy exists");
+            policy.archived_at = Some(Timestamp::now());
+            policy.archived_by = Some(op.id());
+        }
+
+        let dry_run_err = store
+            .dry_run_pipeline(pipeline.id)
+            .await
+            .expect_err("dry_run_pipeline must reject archived policy");
+        assert!(
+            matches!(dry_run_err, ServerError::Conflict(ref msg) if msg.contains("archived")),
+            "expected Conflict mentioning archived, got: {dry_run_err:?}"
+        );
+
+        let start_err = store
+            .start_run(&op, pipeline.id, StartRunRequest::default())
+            .await
+            .expect_err("start_run must reject archived policy");
+        assert!(
+            matches!(start_err, ServerError::Conflict(ref msg) if msg.contains("archived")),
+            "expected Conflict mentioning archived, got: {start_err:?}"
+        );
+
+        let outcomes = store
+            .evaluate_scheduled_pipelines(due_at)
+            .await
+            .expect("evaluate scheduled pipelines");
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            matches!(
+                &outcomes[0],
+                ScheduledTickOutcome::Skipped {
+                    reason: "policy_not_approved",
+                    ..
+                }
+            ),
+            "expected scheduled tick to be skipped with policy_not_approved, got: {:?}",
+            outcomes[0]
+        );
+        let runs = store
+            .list_runs(RunListParams {
+                pipeline_id: Some(pipeline.id),
+                status: None,
+                limit: Some(10),
+                offset: Some(0),
+            })
+            .await
+            .expect("list runs");
+        assert!(
+            runs.is_empty(),
+            "archived policy must not allow scheduled runs to start"
+        );
     }
 }

@@ -273,7 +273,11 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
 
     case 'policies': {
       const policyId =
-        event.kind === 'policy_created' || event.resource_kind === 'policy'
+        event.kind === 'policy_created' ||
+        event.kind === 'policy_updated' ||
+        event.kind === 'policy_archived' ||
+        event.kind === 'policy_restored' ||
+        event.resource_kind === 'policy'
           ? resourceId
           : (parentId ?? resourceId);
       return {

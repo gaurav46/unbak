@@ -32,28 +32,28 @@ use crate::events::{
 use crate::models::{
     AbortRunRequest, ApiTokenSummary, ApprovalDecisionRequest, AuditEntry, AuditListResponse,
     AuditVerifyResponse, CatalogResponse, ChangePasswordRequest, ChangePasswordResponse,
-    ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion, CommitRunRequest,
-    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
-    ComplianceReport, Connection, ConnectionOverview, ConnectionTestResponse,
-    CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
-    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
-    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    CreateUserRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
-    DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
-    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
-    HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest, KeyMetadataResponse,
-    LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
-    LeasePartitionResponse, LineageEdge, LoginRequest, LoginResponse, LogoutResponse, Permission,
-    PermissionInfo, Pipeline, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
-    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
-    ResetPasswordRequest, ResolveSchemaChangeRequest, ReviewClassificationRequest,
-    RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion,
+    ClonePolicyRequest, CommitRunRequest, CompleteDiscoveryJobRequest,
+    CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceReport, Connection,
+    ConnectionOverview, ConnectionTestResponse, CreateApiTokenRequest, CreateApiTokenResponse,
+    CreateClassificationRulePackRequest, CreateConnectionRequest, CreatePipelineRequest,
+    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
+    CreateSinkRequest, CreateUserRequest, DeleteClassificationRulePackResponse,
+    DeleteConnectionResponse, DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse,
+    DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest,
+    FailPartitionRequest, HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    KeyMetadataResponse, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse,
+    LeasePartitionRequest, LeasePartitionResponse, LineageEdge, LoginRequest, LoginResponse,
+    LogoutResponse, Permission, PermissionInfo, Pipeline, Policy, PolicyDecisionResponse,
+    PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcPublicKeysResponse, ResetPasswordRequest, ResolveSchemaChangeRequest,
+    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SchemaChange,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
 use crate::probes::{ProbePolicy, probe_connection_with_policy, probe_sink_with_policy};
@@ -440,6 +440,10 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/samples/{id}/unmask", post(unmask_sample))
         .route("/api/policies", get(list_policies).post(create_policy))
+        .route("/api/policies/{id}", patch(update_policy))
+        .route("/api/policies/{id}/clone", post(clone_policy))
+        .route("/api/policies/{id}/archive", post(archive_policy))
+        .route("/api/policies/{id}/restore", post(restore_policy))
         .route(
             "/api/policies/{id}/versions",
             get(list_policy_versions).post(create_policy_version),
@@ -1634,9 +1638,21 @@ async fn unmask_sample(
     Ok(Json(resp))
 }
 
-async fn list_policies(user: AuthUser, State(state): State<AppState>) -> Result<Json<Vec<Policy>>> {
+#[derive(Debug, Default, Deserialize)]
+struct ListPoliciesQuery {
+    #[serde(default)]
+    include_archived: bool,
+}
+
+async fn list_policies(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<ListPoliciesQuery>,
+) -> Result<Json<Vec<Policy>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.list_policies().await?))
+    Ok(Json(
+        state.store.list_policies(query.include_archived).await?,
+    ))
 }
 
 async fn create_policy(
@@ -1661,6 +1677,107 @@ async fn create_policy(
         EventSeverity::Success,
     );
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_policy(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdatePolicyRequest>,
+) -> Result<Json<Policy>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let updated = state.store.update_policy(&user, policy_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyUpdated,
+        "policy",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated policy \"{}\"",
+            user.profile.username, updated.name
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
+async fn clone_policy(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(source_policy_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ClonePolicyRequest>,
+) -> Result<(StatusCode, Json<Policy>)> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let cloned = state
+        .store
+        .clone_policy(&user, source_policy_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyCreated,
+        "policy",
+        cloned.id.to_string(),
+        Some(source_policy_id.to_string()),
+        format!(
+            "{} cloned policy \"{}\"",
+            user.profile.username, cloned.name
+        ),
+        None,
+        EventSeverity::Success,
+    );
+    Ok((StatusCode::CREATED, Json(cloned)))
+}
+
+async fn archive_policy(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+) -> Result<Json<Policy>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let archived = state.store.archive_policy(&user, policy_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyArchived,
+        "policy",
+        archived.id.to_string(),
+        None,
+        format!(
+            "{} archived policy \"{}\"",
+            user.profile.username, archived.name
+        ),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(archived))
+}
+
+async fn restore_policy(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+) -> Result<Json<Policy>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let restored = state.store.restore_policy(&user, policy_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyRestored,
+        "policy",
+        restored.id.to_string(),
+        None,
+        format!(
+            "{} restored policy \"{}\"",
+            user.profile.username, restored.name
+        ),
+        None,
+        EventSeverity::Success,
+    );
+    Ok(Json(restored))
 }
 
 #[derive(Debug, Deserialize)]

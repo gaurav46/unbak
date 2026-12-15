@@ -17,15 +17,15 @@ use crate::models::{
     AbortRunRequest, AffectedPolicyRef, ApiTokenSummary, ApprovalDecisionRequest, AuditEntry,
     AuditListResponse, AuditVerifyResponse, CatalogColumnDto, CatalogResponse, CatalogTableDto,
     ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
-    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
-    CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceReport, Connection,
-    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
-    CreateClassificationRulePackRequest, CreateConnectionRequest, CreatePipelineRequest,
-    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
-    CreateSinkRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
-    DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
-    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    ClassificationSuggestion, ClonePolicyRequest, ColumnAction, CommitRunRequest,
+    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
+    ComplianceReport, Connection, ConnectionOverview, CreateApiTokenRequest,
+    CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
+    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
+    CreateSecretRequest, CreateSinkRequest, DeleteClassificationRulePackResponse,
+    DeleteConnectionResponse, DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse,
+    DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest,
+    FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, LogoutResponse, Permission,
     PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
     PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
@@ -35,8 +35,8 @@ use crate::models::{
     ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
     SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest,
     UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest,
-    UpdateUserRequest, UpsertDocRequest, UserProfile,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
@@ -495,11 +495,33 @@ pub trait MetadataStore: Send + Sync {
         pack_id: Uuid,
     ) -> Result<DeleteClassificationRulePackResponse>;
 
-    /// List all policies.
-    async fn list_policies(&self) -> Result<Vec<Policy>>;
+    /// List governance policies (active only by default; include archived when `include_archived` is `true`).
+    async fn list_policies(&self, include_archived: bool) -> Result<Vec<Policy>>;
 
     /// Create a policy header and append an audit entry.
     async fn create_policy(&self, actor: &AuthUser, req: CreatePolicyRequest) -> Result<Policy>;
+
+    /// Update metadata (and bindings if `latest_version == 0` and unbound) on an active policy.
+    async fn update_policy(
+        &self,
+        actor: &AuthUser,
+        policy_id: Uuid,
+        req: UpdatePolicyRequest,
+    ) -> Result<Policy>;
+
+    /// Atomically clone a policy header and optionally copy rules as a fresh `v1` draft.
+    async fn clone_policy(
+        &self,
+        actor: &AuthUser,
+        source_policy_id: Uuid,
+        req: ClonePolicyRequest,
+    ) -> Result<Policy>;
+
+    /// Soft-archive an unbound policy with no active runs.
+    async fn archive_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy>;
+
+    /// Restore a soft-archived policy if its name does not collide with an active policy.
+    async fn restore_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy>;
 
     /// List versions of a policy sorted by version descending, optionally filtered by lifecycle state.
     async fn list_policy_versions(

@@ -119,6 +119,12 @@ pub enum RealtimeEventKind {
     SampleUnmasked,
     /// A new governance policy was created.
     PolicyCreated,
+    /// A governance policy's metadata or bindings were updated.
+    PolicyUpdated,
+    /// A governance policy was soft-archived.
+    PolicyArchived,
+    /// A soft-archived governance policy was restored.
+    PolicyRestored,
     /// A new draft policy version was saved.
     PolicyVersionCreated,
     /// A draft policy version was submitted for four-eyes approval.
@@ -183,7 +189,11 @@ impl RealtimeEventKind {
             | Self::ClassificationRulePackUpdated
             | Self::ClassificationRulePackDeleted
             | Self::SampleUnmasked => "classifications",
-            Self::PolicyCreated | Self::PolicyVersionCreated => "policies",
+            Self::PolicyCreated
+            | Self::PolicyUpdated
+            | Self::PolicyArchived
+            | Self::PolicyRestored
+            | Self::PolicyVersionCreated => "policies",
             Self::PolicyVersionSubmitted
             | Self::PolicyVersionApproved
             | Self::PolicyVersionRejected => "approvals",
@@ -748,6 +758,9 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         | RealtimeEventKind::ClassificationRulePackUpdated
         | RealtimeEventKind::ClassificationRulePackDeleted
         | RealtimeEventKind::PolicyCreated
+        | RealtimeEventKind::PolicyUpdated
+        | RealtimeEventKind::PolicyArchived
+        | RealtimeEventKind::PolicyRestored
         | RealtimeEventKind::PolicyVersionCreated
         | RealtimeEventKind::PolicyVersionSubmitted
         | RealtimeEventKind::PolicyVersionApproved
