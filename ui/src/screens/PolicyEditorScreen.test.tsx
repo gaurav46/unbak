@@ -11,23 +11,83 @@ import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
 describe('PolicyEditorScreen', () => {
-  it('creates a new policy and reports missing connection/sink or server conflicts', async () => {
+  it('disables empty selects and renders static role="note" prerequisite guidance in CreatePolicyForm', async () => {
     const user = userEvent.setup();
     server.use(
       http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
     );
-    renderAppAs('alex.steward', 'policies');
 
+    // Data Steward lacks connections:manage -> sees disabled selects, static role="note" with role guidance, and disabled submit.
+    const stewardView = renderAppAs('alex.steward', 'policies');
     await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
     await user.click(screen.getByRole('button', { name: /new policy/i }));
 
-    const form = screen.getByRole('form', { name: /create policy/i });
-    await user.type(within(form).getByLabelText(/^name$/i), 'Empty Infra Policy');
-    await user.click(within(form).getByRole('button', { name: /^create policy$/i }));
-    expect(await within(form).findByRole('alert')).toHaveTextContent(
-      /register a source connection and a sink first/i,
+    const stewardForm = screen.getByRole('form', { name: /create policy/i });
+    const sourceSelect = within(stewardForm).getByLabelText(/source connection/i);
+    const sinkSelect = within(stewardForm).getByLabelText(/^sink$/i);
+    await waitFor(() => expect(sourceSelect).toBeDisabled());
+    expect(sinkSelect).toBeDisabled();
+    expect(
+      within(sourceSelect).getByRole('option', { name: /no source connections available/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(sinkSelect).getByRole('option', { name: /no target sinks available/i }),
+    ).toBeInTheDocument();
+
+    const stewardNote = within(stewardForm).getByRole('note');
+    expect(stewardNote).toHaveTextContent(
+      /register a source connection and a target sink before creating a policy/i,
     );
+    expect(stewardNote).toHaveTextContent(
+      /requires operator or admin role to register sources and sinks/i,
+    );
+    expect(within(stewardForm).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(stewardForm).getByRole('button', { name: /^create policy$/i })).toBeDisabled();
+    stewardView.unmount();
+
+    // Admin holds connections:manage -> gets Go to Connections & Snapshots link inside the role="note" banner.
+    renderAppAs('casey.admin', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await user.click(screen.getByRole('button', { name: /new policy/i }));
+    const adminForm = screen.getByRole('form', { name: /create policy/i });
+    const adminNote = await within(adminForm).findByRole('note');
+    await user.click(
+      within(adminNote).getByRole('button', { name: /go to connections & snapshots/i }),
+    );
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /connections & snapshots/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('shows role-appropriate empty states and disabled New Policy guidance for Viewer and Operator', async () => {
+    server.use(http.get(`${API_BASE}/policies`, () => HttpResponse.json([])));
+
+    for (const username of ['pat.viewer', 'riley.operator'] as const) {
+      const { unmount } = renderAppAs(username, 'policies');
+      expect(await screen.findByRole('heading', { name: /no policies yet/i })).toBeInTheDocument();
+
+      const newPolicyBtn = screen.getByRole('button', { name: /new policy/i });
+      expect(newPolicyBtn).toBeDisabled();
+      expect(newPolicyBtn).toHaveAttribute(
+        'title',
+        'Creating policies requires the Data Steward or Admin role.',
+      );
+      expect(newPolicyBtn).toHaveAccessibleDescription(
+        'Creating policies requires the Data Steward or Admin role.',
+      );
+
+      expect(screen.queryByText(/use new policy above to create one/i)).not.toBeInTheDocument();
+      const notes = screen.getAllByRole('note');
+      expect(
+        notes.some((n) =>
+          /requires data steward or admin role to create or edit policies/i.test(
+            n.textContent ?? '',
+          ),
+        ),
+      ).toBe(true);
+      unmount();
+    }
   });
 
   it('creates a new policy with chosen options and handles duplicate name errors', async () => {

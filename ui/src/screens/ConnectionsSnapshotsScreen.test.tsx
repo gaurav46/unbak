@@ -1145,4 +1145,193 @@ describe('ConnectionsSnapshotsScreen', () => {
       'Scanning sources requires the Operator or Admin role.',
     );
   });
+
+  it('activates Step 3 Jump to Snapshot Discovery with focus handoff and shows role-aware ConnectionSnapshots empty states', async () => {
+    const user = userEvent.setup();
+    const connId = '00000000-0000-4000-8002-000000000701';
+    const sinkId = '00000000-0000-4000-8003-000000000701';
+    const scrollIntoViewMock = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+    const overviewWithNoSnapshots = [
+      {
+        connection: {
+          id: connId,
+          name: 'clinical-backups-s3',
+          kind: 'mssql-bak',
+          config: { uri: 's3://synthetic-backups/mssql/clinical/' },
+          secret_id: null,
+          created_by: '00000000-0000-4000-8001-000000000006',
+          created_at: '2026-12-14T00:00:00Z',
+        },
+        snapshots: [],
+        discovery_jobs: [],
+      },
+    ];
+    const sinksPayload = [
+      {
+        id: sinkId,
+        name: 'clickhouse-lower-env',
+        kind: 'clickhouse',
+        config: { endpoint: 'http://clickhouse.synthetic.example:8123', database: 'lower_env' },
+        object_store_url: null,
+        secret_id: null,
+        created_by: '00000000-0000-4000-8001-000000000006',
+        created_at: '2026-12-14T00:00:00Z',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json(overviewWithNoSnapshots),
+      ),
+      http.get(`${API_BASE}/connections/${connId}/snapshots`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json(sinksPayload)),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+    );
+
+    // Admin sees 2 of 4 complete and Jump to Snapshot Discovery, which scrolls and focuses Scan for Snapshots.
+    const { unmount } = renderAppAs('casey.admin', 'connections');
+    const onboarding = await screen.findByRole('region', { name: /getting started/i });
+    expect(within(onboarding).getByText('2 of 4 complete')).toBeInTheDocument();
+
+    const jumpBtn = within(onboarding).getByRole('button', {
+      name: /jump to snapshot discovery/i,
+    });
+    await user.click(jumpBtn);
+    expect(scrollIntoViewMock).toHaveBeenCalled();
+    const scanBtn = screen.getByRole('button', {
+      name: /scan for snapshots on clinical-backups-s3/i,
+    });
+    expect(scanBtn).toHaveFocus();
+    unmount();
+
+    // Data Steward lacks connections:manage -> sees role note on Step 3, disabled button descriptions, and role-aware empty state.
+    renderAppAs('alex.steward', 'connections');
+    const stewardOnboarding = await screen.findByRole('region', { name: /getting started/i });
+    expect(
+      within(stewardOnboarding).queryByRole('button', { name: /jump to snapshot discovery/i }),
+    ).not.toBeInTheDocument();
+    expect(within(stewardOnboarding).getByRole('note')).toHaveTextContent(
+      /requires operator or admin role to run discovery scans/i,
+    );
+
+    const addSourceBtn = screen.getByRole('button', { name: /add source/i });
+    expect(addSourceBtn).toBeDisabled();
+    expect(addSourceBtn).toHaveAccessibleDescription(
+      'Registering source connections requires the Operator or Admin role.',
+    );
+
+    const addSinkBtn = screen.getByRole('button', { name: /add sink/i });
+    expect(addSinkBtn).toBeDisabled();
+    expect(addSinkBtn).toHaveAccessibleDescription(
+      'Registering target sinks requires the Operator or Admin role.',
+    );
+
+    const disabledScanBtn = screen.getByRole('button', {
+      name: /scan for snapshots on clinical-backups-s3/i,
+    });
+    expect(disabledScanBtn).toBeDisabled();
+    expect(disabledScanBtn).toHaveAccessibleDescription(
+      'Scanning sources requires the Operator or Admin role.',
+    );
+
+    const snapshotsSection = screen.getByRole('region', { name: /discovered snapshots/i });
+    expect(
+      within(snapshotsSection).queryByText(/click scan for snapshots/i),
+    ).not.toBeInTheDocument();
+    expect(
+      within(snapshotsSection).getByText(/no snapshots have been discovered for this source yet/i),
+    ).toBeInTheDocument();
+  });
+
+  it('keeps Step 4 incomplete until both a policy and a pipeline exist and gates CTAs by role', async () => {
+    const user = userEvent.setup();
+
+    // Case 1: Sources, sinks, snapshots exist, but 0 policies and 0 pipelines.
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+    );
+
+    // Operator lacks policies:author -> sees role note on Step 4.
+    const opView = renderAppAs('riley.operator', 'connections');
+    const opOnboarding = await screen.findByRole('region', { name: /getting started/i });
+    expect(within(opOnboarding).getByText('3 of 4 complete')).toBeInTheDocument();
+    expect(
+      within(opOnboarding).queryByRole('button', { name: /open policy editor/i }),
+    ).not.toBeInTheDocument();
+    expect(within(opOnboarding).getByRole('note')).toHaveTextContent(
+      /requires data steward or admin role to author policies/i,
+    );
+    opView.unmount();
+
+    // Data Steward holds policies:author -> sees Open Policy Editor on Step 4.
+    const stewardView = renderAppAs('alex.steward', 'connections');
+    const stewardOnboarding = await screen.findByRole('region', { name: /getting started/i });
+    expect(
+      within(stewardOnboarding).getByRole('button', { name: /open policy editor/i }),
+    ).toBeInTheDocument();
+    stewardView.unmount();
+
+    // Case 2: Policies exist, but 0 pipelines -> Step 4 remains incomplete!
+    server.resetHandlers();
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+
+    // Data Steward lacks pipelines:manage -> sees role note on Step 4.
+    const stewardNoPipelines = renderAppAs('alex.steward', 'connections');
+    const stewardStep4 = await screen.findByRole('region', { name: /getting started/i });
+    expect(within(stewardStep4).getByText('3 of 4 complete')).toBeInTheDocument();
+    expect(
+      within(stewardStep4).queryByRole('button', { name: /open pipelines/i }),
+    ).not.toBeInTheDocument();
+    expect(within(stewardStep4).getByRole('note')).toHaveTextContent(
+      /requires operator or admin role to create pipelines/i,
+    );
+    stewardNoPipelines.unmount();
+
+    // Operator holds pipelines:manage -> gets Open Pipelines CTA that navigates to Pipelines & Runs.
+    renderAppAs('riley.operator', 'connections');
+    const opStep4 = await screen.findByRole('region', { name: /getting started/i });
+    await user.click(within(opStep4).getByRole('button', { name: /open pipelines/i }));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /pipelines & runs/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('persists Getting Started dismissal per user in localStorage across reloads', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+    );
+
+    const operatorSession = issueMockSession('riley.operator');
+    const firstMount = render(<App initialScreen="connections" initialSession={operatorSession} />);
+    const onboarding = await screen.findByRole('region', { name: /getting started/i });
+    await user.click(within(onboarding).getByRole('button', { name: /dismiss getting started/i }));
+    expect(screen.queryByRole('region', { name: /getting started/i })).not.toBeInTheDocument();
+    expect(
+      window.localStorage.getItem(`unbak.onboardingDismissed.v1:${operatorSession.user.id}`),
+    ).toBe('true');
+    firstMount.unmount();
+
+    // Remounting as the same user keeps Getting Started dismissed.
+    const secondMount = render(
+      <App initialScreen="connections" initialSession={operatorSession} />,
+    );
+    const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
+    expect(
+      await within(sourcesSection).findByText('No source connections yet'),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: /getting started/i })).not.toBeInTheDocument();
+    secondMount.unmount();
+
+    // Another user in the same browser still sees Getting Started.
+    renderAppAs('casey.admin', 'connections');
+    expect(await screen.findByRole('region', { name: /getting started/i })).toBeInTheDocument();
+  });
 });

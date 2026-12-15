@@ -506,6 +506,7 @@ function AuthenticatedWorkspaceContent({
               onRegisterDirtyGuard={registerDirtyGuard}
               onRequestNavigation={requestNavigation}
               onOpenKeys={() => handleSelectScreen('keys')}
+              onSelectScreen={handleSelectScreen}
             />
           )}
           {activeScreen === 'approvals' && (

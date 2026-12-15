@@ -27,6 +27,7 @@ import {
   useDeleteSink,
   useDiscoveryJobs,
   useKeys,
+  usePipelines,
   usePolicies,
   useSinks,
   useSnapshots,
@@ -69,6 +70,13 @@ import { InlineDisclosure } from '../components/InlineDisclosure';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { useSession } from '../context/SessionContext';
 import { formatShortHash } from '../lib/format';
+import {
+  computeOnboardingState,
+  dismissOnboarding,
+  isOnboardingDismissed,
+  type OnboardingStepAction,
+} from '../lib/onboarding';
+import { formatRbacRequirement } from '../lib/rbacGuidance';
 
 interface ConnectionsSnapshotsScreenProps {
   onInspectSnapshot: (selection: SnapshotSelection) => void;
@@ -93,17 +101,20 @@ export function ConnectionsSnapshotsScreen({
   onInspectSnapshot,
   onSelectScreen,
 }: ConnectionsSnapshotsScreenProps) {
-  const { hasPermission } = useSession();
+  const { user, hasPermission } = useSession();
   // Mirrors the server's granular RBAC for /connections, /sinks, and /keys.
   const canRegister = hasPermission('connections:manage');
   const canReadKeys = hasPermission('keys:read');
   const canManageKeys = hasPermission('keys:manage');
   const canReadCatalog = hasPermission('catalog:read');
+  const canAuthorPolicies = hasPermission('policies:author');
+  const canManagePipelines = hasPermission('pipelines:manage');
 
   const overviewQuery = useConnectionsOverview();
   const connectionsQuery = useConnections({ enabled: overviewQuery.isSuccess });
   const sinksQuery = useSinks();
   const policiesQuery = usePolicies(canReadCatalog);
+  const pipelinesQuery = usePipelines(canReadCatalog);
   const keysQuery = useKeys(canReadKeys);
 
   const createConnection = useCreateConnection();
@@ -129,6 +140,7 @@ export function ConnectionsSnapshotsScreen({
     void (overviewQuery.error ? overviewQuery.refetch() : connectionsQuery.refetch());
   const sinks = sinksQuery.data ?? [];
   const policies = policiesQuery.data ?? [];
+  const pipelines = pipelinesQuery.data ?? [];
 
   // Reuse the exact per-connection snapshot query keys used by ConnectionSnapshots so we reflect
   // live discovery progress without duplicate network requests.
@@ -144,21 +156,53 @@ export function ConnectionsSnapshotsScreen({
     })),
   });
 
-  const [dismissedOnboarding, setDismissedOnboarding] = useState(false);
+  const snapshotsSectionRef = useRef<HTMLElement | null>(null);
+  const [dismissedUserIds, setDismissedUserIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [dismissedAnonymous, setDismissedAnonymous] = useState(false);
+  const userId = user?.id ?? null;
+  const dismissedOnboarding = userId
+    ? dismissedUserIds.has(userId) || isOnboardingDismissed(userId)
+    : dismissedAnonymous;
 
   const hasConnections = connections.length > 0;
   const hasSinks = sinks.length > 0;
   const hasSnapshots = snapshotQueries.some((q) => (q.data?.length ?? 0) > 0);
   const hasPolicies = policies.length > 0;
+  const hasPipelines = pipelines.length > 0;
   const snapshotsSettled = snapshotQueries.every((q) => !q.isLoading);
-  const isSetupComplete = hasConnections && hasSinks && hasSnapshots && hasPolicies;
+
+  const onboarding = useMemo(
+    () =>
+      computeOnboardingState({
+        hasConnections,
+        hasSinks,
+        hasSnapshots,
+        hasPolicies,
+        hasPipelines,
+        canManageConnections: canRegister,
+        canAuthorPolicies,
+        canManagePipelines,
+      }),
+    [
+      canAuthorPolicies,
+      canManagePipelines,
+      canRegister,
+      hasConnections,
+      hasPipelines,
+      hasPolicies,
+      hasSinks,
+      hasSnapshots,
+    ],
+  );
+
   const showOnboarding =
     !dismissedOnboarding &&
     overviewQuery.isSuccess &&
     sinksQuery.isSuccess &&
     policiesQuery.isSuccess &&
+    pipelinesQuery.isSuccess &&
     snapshotsSettled &&
-    !isSetupComplete;
+    !onboarding.isSetupComplete;
 
   const keysById = useMemo(() => {
     const map = new Map<string, SecretRef>();
@@ -523,44 +567,49 @@ export function ConnectionsSnapshotsScreen({
 
   const isDeleting = deleteConnection.isPending || deleteSink.isPending;
 
-  const onboardingSteps = [
-    {
-      id: 'source',
-      title: '1. Register a source',
-      description: 'Connect a backup or PostgreSQL source',
-      done: hasConnections,
-      action: canRegister
-        ? { label: 'Add Source', onClick: () => setShowConnForm(true) }
-        : undefined,
-    },
-    {
-      id: 'sink',
-      title: '2. Register a target sink',
-      description: 'Configure ClickHouse or Apache Iceberg',
-      done: hasSinks,
-      action: canRegister ? { label: 'Add Sink', onClick: () => setShowSinkForm(true) } : undefined,
-    },
-    {
-      id: 'snapshots',
-      title: '3. Discover snapshots',
-      description: 'Inspect tables in Catalog Explorer',
-      done: hasSnapshots,
-      action:
-        hasSnapshots && onSelectScreen
-          ? { label: 'Open Catalog', onClick: () => onSelectScreen('catalog') }
-          : undefined,
-    },
-    {
-      id: 'policy',
-      title: '4. Create policy & pipeline',
-      description: 'Define rules and run a dry-run plan',
-      done: hasPolicies,
-      action: onSelectScreen
-        ? { label: 'Open Policy Editor', onClick: () => onSelectScreen('policies') }
-        : undefined,
-    },
-  ];
-  const activeOnboardingIndex = onboardingSteps.findIndex((step) => !step.done);
+  const handleDismissOnboarding = () => {
+    if (userId) {
+      dismissOnboarding(userId);
+      setDismissedUserIds((prev) => new Set(prev).add(userId));
+    } else {
+      setDismissedAnonymous(true);
+    }
+  };
+
+  const handleJumpToSnapshotDiscovery = () => {
+    const heading = document.getElementById('snapshots-heading');
+    if (heading && typeof heading.scrollIntoView === 'function') {
+      heading.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    const firstScanButton = snapshotsSectionRef.current?.querySelector<HTMLButtonElement>(
+      'button[data-scan-trigger="true"]:not(:disabled)',
+    );
+    if (firstScanButton) {
+      firstScanButton.focus();
+    } else if (heading) {
+      heading.focus();
+    }
+  };
+
+  const handleOnboardingAction = (action: OnboardingStepAction) => {
+    switch (action.kind) {
+      case 'add-source':
+        setShowConnForm(true);
+        break;
+      case 'add-sink':
+        setShowSinkForm(true);
+        break;
+      case 'jump-to-snapshots':
+        handleJumpToSnapshotDiscovery();
+        break;
+      case 'open-policy-editor':
+        onSelectScreen?.('policies');
+        break;
+      case 'open-pipelines':
+        onSelectScreen?.('pipelines');
+        break;
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -576,21 +625,31 @@ export function ConnectionsSnapshotsScreen({
           className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
         >
           <div className="flex items-center justify-between gap-3">
-            <h2 id="getting-started-heading" className="text-sm font-semibold text-slate-900">
-              Getting Started
-            </h2>
+            <div className="flex items-baseline gap-2.5">
+              <h2 id="getting-started-heading" className="text-sm font-semibold text-slate-900">
+                Getting Started
+              </h2>
+              <span className="text-xs text-slate-500">
+                {onboarding.completedCount} of {onboarding.totalCount} complete
+              </span>
+            </div>
             <button
               type="button"
               aria-label="Dismiss Getting Started"
-              onClick={() => setDismissedOnboarding(true)}
+              onClick={handleDismissOnboarding}
               className="rounded-md p-1 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700"
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
           <ol className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
-            {onboardingSteps.map((step, index) => {
-              const isActive = index === activeOnboardingIndex;
+            {onboarding.steps.map((step, index) => {
+              const isActive = index === onboarding.activeIndex;
+              const canRunAction =
+                Boolean(step.action) &&
+                ((step.action?.kind !== 'open-policy-editor' &&
+                  step.action?.kind !== 'open-pipelines') ||
+                  Boolean(onSelectScreen));
               return (
                 <li
                   key={step.id}
@@ -635,16 +694,21 @@ export function ConnectionsSnapshotsScreen({
                       {step.description}
                     </p>
                   </div>
-                  {isActive && step.action && (
+                  {isActive && step.action && canRunAction && (
                     <div className="mt-2.5">
                       <button
                         type="button"
-                        onClick={step.action.onClick}
+                        onClick={() => handleOnboardingAction(step.action!)}
                         className="inline-flex items-center text-xs font-semibold text-indigo-800 underline underline-offset-2 hover:text-indigo-900"
                       >
                         {step.action.label}
                       </button>
                     </div>
+                  )}
+                  {isActive && !step.action && step.roleNote && (
+                    <p role="note" className="mt-2.5 text-[11px] text-slate-500">
+                      {step.roleNote}
+                    </p>
                   )}
                 </li>
               );
@@ -773,7 +837,16 @@ export function ConnectionsSnapshotsScreen({
                   surface="plain"
                   icon={Cloud}
                   title="No source connections yet"
-                  description="Connect a SQL Server backup or PostgreSQL database using structured fields and secret IDs."
+                  description={
+                    canRegister
+                      ? 'Connect a SQL Server backup or PostgreSQL database using structured fields and secret IDs.'
+                      : 'No source connections have been registered yet.'
+                  }
+                  note={
+                    !canRegister
+                      ? formatRbacRequirement('connections:manage', 'register source connections')
+                      : undefined
+                  }
                   action={
                     canRegister
                       ? {
@@ -1067,7 +1140,16 @@ export function ConnectionsSnapshotsScreen({
                   surface="plain"
                   icon={Server}
                   title="No target sinks yet"
-                  description="Add a ClickHouse or Apache Iceberg destination for transformed outputs."
+                  description={
+                    canRegister
+                      ? 'Add a ClickHouse or Apache Iceberg destination for transformed outputs.'
+                      : 'No target sinks have been configured yet.'
+                  }
+                  note={
+                    !canRegister
+                      ? formatRbacRequirement('connections:manage', 'register target sinks')
+                      : undefined
+                  }
                   action={
                     canRegister
                       ? {
@@ -1249,13 +1331,18 @@ export function ConnectionsSnapshotsScreen({
 
       {/* Discovered Snapshots */}
       <section
+        ref={snapshotsSectionRef}
         aria-labelledby="snapshots-heading"
         className="rounded-xl border border-slate-200 bg-white shadow-xs"
       >
         <div className="border-b border-slate-200 px-4 sm:px-5 py-4 flex items-center gap-2.5">
           <GitBranch className="h-5 w-5 text-indigo-600 shrink-0" aria-hidden="true" />
           <div>
-            <h2 id="snapshots-heading" className="text-base font-semibold text-slate-900">
+            <h2
+              id="snapshots-heading"
+              tabIndex={-1}
+              className="text-base font-semibold text-slate-900"
+            >
               Discovered Snapshots
             </h2>
             <p className="text-xs text-slate-500">Backup sets and database snapshots per source</p>
@@ -1278,7 +1365,19 @@ export function ConnectionsSnapshotsScreen({
                 surface="plain"
                 icon={GitBranch}
                 title="No snapshots discovered yet"
-                description="Snapshots appear here automatically after you register a source connection and run discovery."
+                description={
+                  canRegister
+                    ? 'Snapshots appear here automatically after you register a source connection and run discovery.'
+                    : 'Snapshots appear here once a source connection is registered and scanned.'
+                }
+                note={
+                  !canRegister
+                    ? formatRbacRequirement(
+                        'connections:manage',
+                        'register sources and run discovery scans',
+                      )
+                    : undefined
+                }
               />
             }
           >
@@ -1548,6 +1647,7 @@ function ConnectionSnapshots({
           </span>
         </div>
         <ActionButton
+          data-scan-trigger="true"
           disabled={!canScan}
           disabledReason="Scanning sources requires the Operator or Admin role."
           pending={isActiveJob || triggerDiscovery.isPending}
@@ -1589,10 +1689,19 @@ function ConnectionSnapshots({
             icon={GitBranch}
             title="No snapshots discovered yet"
             description={
-              <>
-                Click <strong>Scan for Snapshots</strong> to inspect this source with{' '}
-                <code className="font-mono">unbak-worker</code>.
-              </>
+              canScan ? (
+                <>
+                  Click <strong>Scan for Snapshots</strong> to inspect this source with{' '}
+                  <code className="font-mono">unbak-worker</code>.
+                </>
+              ) : (
+                'No snapshots have been discovered for this source yet.'
+              )
+            }
+            note={
+              !canScan
+                ? formatRbacRequirement('connections:manage', 'run discovery scans')
+                : undefined
             }
             className="border-dashed bg-white/70"
           />

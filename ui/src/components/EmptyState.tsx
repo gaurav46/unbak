@@ -24,6 +24,8 @@ export interface EmptyStateProps {
   title: ReactNode;
   /** Optional guidance explaining why the section is empty and what to do next. */
   description?: ReactNode;
+  /** Optional static role or prerequisite note rendered below `description` with `role="note"`. */
+  note?: ReactNode;
   /** Optional primary call-to-action control (structured `EmptyStateAction` or custom JSX such as `ActionButton`). */
   action?: ReactNode | EmptyStateAction;
   /** Heading element to render for `title`. Defaults to `'h3'`. */
@@ -114,6 +116,7 @@ export function EmptyState({
   icon,
   title,
   description,
+  note,
   action,
   headingAs,
   headingLevel,
@@ -182,6 +185,16 @@ export function EmptyState({
           } text-slate-500 leading-relaxed`}
         >
           {description}
+        </p>
+      )}
+      {note && (
+        <p
+          role="note"
+          className={`${
+            compact ? 'mt-1.5 text-[11px] max-w-sm' : 'mt-2 text-xs max-w-md'
+          } text-slate-500 leading-relaxed`}
+        >
+          {note}
         </p>
       )}
       {action && <div className="mt-4">{renderEmptyStateAction(action)}</div>}

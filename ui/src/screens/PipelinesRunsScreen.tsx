@@ -76,6 +76,7 @@ import {
   formatShortHash,
   formatTimestamp,
 } from '../lib/format';
+import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { buildAbsoluteRouteUrl } from '../lib/router';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 
@@ -175,6 +176,7 @@ export function PipelinesRunsScreen({
   const { hasPermission } = useSession();
   // UI hints mirroring the server's granular RBAC.
   const canCreate = hasPermission('pipelines:manage');
+  const canAuthorPolicies = hasPermission('policies:author');
   const canDryRun = hasPermission('pipelines:dry_run');
   const canStart = hasPermission('runs:execute');
   const accessNotice = pipelineAccessNotice({ canCreate, canDryRun, canStart });
@@ -371,7 +373,10 @@ export function PipelinesRunsScreen({
 
               {open && (
                 <div {...panelProps}>
-                  <CreatePipelineForm onDone={() => setShowCreate(false)} />
+                  <CreatePipelineForm
+                    onDone={() => setShowCreate(false)}
+                    onSelectScreen={onSelectScreen}
+                  />
                 </div>
               )}
             </>
@@ -400,14 +405,31 @@ export function PipelinesRunsScreen({
               title="No pipelines yet"
               description={
                 !policiesQuery.isLoading && policies.length === 0
-                  ? 'Create and approve a de-identification policy before configuring your first pipeline.'
-                  : 'Create a pipeline to link a source connection, approved policy, and target sink.'
+                  ? canAuthorPolicies
+                    ? 'Create and approve a de-identification policy before configuring your first pipeline.'
+                    : 'An approved de-identification policy is required before a pipeline can be configured.'
+                  : canCreate
+                    ? 'Create a pipeline to link a source connection, approved policy, and target sink.'
+                    : 'Pipelines link a source connection, approved policy, and target sink.'
+              }
+              note={
+                policiesQuery.isLoading
+                  ? undefined
+                  : policies.length === 0
+                    ? !canAuthorPolicies
+                      ? formatRbacRequirement('policies:author', 'author policies')
+                      : !canCreate
+                        ? formatRbacRequirement('pipelines:manage', 'create pipelines')
+                        : undefined
+                    : !canCreate
+                      ? formatRbacRequirement('pipelines:manage', 'create pipelines')
+                      : undefined
               }
               action={
                 policiesQuery.isLoading
                   ? undefined
                   : policies.length === 0
-                    ? onSelectScreen
+                    ? canAuthorPolicies && onSelectScreen
                       ? {
                           label: 'Open Policy Editor',
                           onClick: () => onSelectScreen('policies'),
@@ -1193,8 +1215,17 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   );
 }
 
-function CreatePipelineForm({ onDone }: { onDone: () => void }) {
-  const policies = usePolicies().data ?? [];
+function CreatePipelineForm({
+  onDone,
+  onSelectScreen,
+}: {
+  onDone: () => void;
+  onSelectScreen?: (screen: ScreenId) => void;
+}) {
+  const { hasPermission } = useSession();
+  const canAuthorPolicies = hasPermission('policies:author');
+  const policiesQuery = usePolicies();
+  const policies = policiesQuery.data ?? [];
   const create = useCreatePipeline();
   const [name, setName] = useState('');
   const [policyId, setPolicyId] = useState('');
@@ -1204,6 +1235,7 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
   const [error, setError] = useState<string | null>(null);
 
+  const missingPolicies = !policiesQuery.isLoading && policies.length === 0;
   const policy = policies.find((p) => p.id === policyId) ?? policies[0];
   const approvedVersionsQuery = usePolicyVersions(policy?.id ?? null, 'approved');
   const approvedVersions = approvedVersionsQuery.data ?? [];
@@ -1246,6 +1278,27 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
       aria-label="Create pipeline"
       className="rounded-xl border border-slate-200 bg-slate-50 p-4 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs"
     >
+      {missingPolicies && (
+        <div
+          role="note"
+          className="sm:col-span-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-600 space-y-1.5"
+        >
+          <p>An approved de-identification policy is required before creating a pipeline.</p>
+          {canAuthorPolicies && onSelectScreen ? (
+            <button
+              type="button"
+              onClick={() => onSelectScreen('policies')}
+              className="font-semibold text-indigo-800 underline underline-offset-2 hover:text-indigo-900"
+            >
+              Open Policy Editor
+            </button>
+          ) : (
+            <p className="text-[11px] text-slate-500">
+              {formatRbacRequirement('policies:author', 'author policies')}
+            </p>
+          )}
+        </div>
+      )}
       <label className="block">
         <span className="font-medium text-slate-700">Pipeline name</span>
         <TextInput
@@ -1259,6 +1312,7 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
         <span className="font-medium text-slate-700">Policy</span>
         <Select
           value={policy?.id ?? ''}
+          disabled={policiesQuery.isLoading || policies.length === 0}
           onChange={(e) => {
             setPolicyId(e.target.value);
             setSelectedVersion(null);
@@ -1266,11 +1320,17 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
           }}
           className="mt-1 w-full rounded-md px-2 py-1"
         >
-          {policies.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name}
-            </option>
-          ))}
+          {policiesQuery.isLoading ? (
+            <option value="">Loading policies…</option>
+          ) : policies.length === 0 ? (
+            <option value="">No policies available</option>
+          ) : (
+            policies.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))
+          )}
         </Select>
       </label>
       <label className="block">
@@ -1350,7 +1410,7 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
           ))}
       </label>
       {hasNoApprovedVersions && (
-        <p role="status" className="sm:col-span-2 text-amber-900 font-medium">
+        <p role="note" className="sm:col-span-2 text-amber-900 font-medium">
           An approved policy version is required before creating a pipeline. Submit and approve a
           version for this policy first.
         </p>
@@ -1372,7 +1432,11 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
         <ActionButton
           type="submit"
           disabled={
-            !policy || approvedVersionsQuery.isLoading || effectiveVersion === null || isCronInvalid
+            policiesQuery.isLoading ||
+            !policy ||
+            approvedVersionsQuery.isLoading ||
+            effectiveVersion === null ||
+            isCronInvalid
           }
           pending={create.isPending}
           pendingLabel="Creating…"
