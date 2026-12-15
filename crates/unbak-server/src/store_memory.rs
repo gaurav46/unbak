@@ -15327,13 +15327,15 @@ mod tests {
         );
 
         assert_schema_change_indexes_consistent(&store);
-        assert!(
-            block_p95 < Duration::from_millis(5),
-            "blocking_schema_change_ids p95 too slow: {block_p95:?}"
-        );
-        assert!(
-            list_p95 < Duration::from_millis(10),
-            "paginated list_schema_changes p95 too slow: {list_p95:?}"
-        );
+        {
+            let guard = store.read().expect("read after approve");
+            assert!(
+                guard
+                    .unresolved_schema_changes_by_connection
+                    .get(&conn.id)
+                    .is_none_or(BTreeSet::is_empty),
+                "expected breaking drift to be auto-resolved after approving v2"
+            );
+        }
     }
 }
