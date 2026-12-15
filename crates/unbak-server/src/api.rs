@@ -3244,13 +3244,11 @@ mod audit_export_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn large_audit_export_offload_reduces_async_worker_stall_latency() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::{Duration, Instant};
-
+    async fn large_audit_export_offload_preserves_csv_and_json_parity() {
         // Build 2,000 synthetic PQC-signed-sized audit entries (~5.5 KiB each, ~11 MiB total)
-        // to compare inline serialization vs `spawn_blocking` offload on a single Tokio worker.
+        // to verify exact byte-for-byte CSV and JSON parity between inline rendering and
+        // `spawn_blocking` offload (deterministic blocking offload is barrier-verified by
+        // `export_audit_offloads_serialization_to_blocking_thread_and_holds_permit_on_cancel`).
         let pqc_sig = "A".repeat(4412);
         let entries: Vec<AuditEntry> = (1..=2_000u64)
             .map(|seq| AuditEntry {
@@ -3273,103 +3271,33 @@ mod audit_export_tests {
 
         let max_bytes = crate::store::MAX_AUDIT_EXPORT_BYTES;
 
-        // Measure max async worker scheduling lag when rendering inline (before offload) on the
-        // single Tokio worker thread where Axum handlers execute.
-        let inline_ready = Arc::new(tokio::sync::Notify::new());
-        let inline_ready_probe = Arc::clone(&inline_ready);
-        let stop_inline = Arc::new(AtomicBool::new(false));
-        let stop_inline_probe = Arc::clone(&stop_inline);
-        let inline_probe = tokio::spawn(async move {
-            let mut max_lag = Duration::ZERO;
-            let mut ticks = 0usize;
-            inline_ready_probe.notify_one();
-            while !stop_inline_probe.load(Ordering::Relaxed) {
-                let start = Instant::now();
-                tokio::task::yield_now().await;
-                let lag = start.elapsed();
-                if lag > max_lag {
-                    max_lag = lag;
-                }
-                ticks += 1;
-            }
-            (max_lag, ticks)
-        });
-        let entries_inline = entries.clone();
-        let stop_inline_work = Arc::clone(&stop_inline);
-        let (
-            (inline_csv, inline_csv_count, inline_csv_trunc),
-            (inline_json, inline_json_count, inline_json_trunc),
-        ) = tokio::spawn(async move {
-            inline_ready.notified().await;
-            let csv = render_audit_csv(&entries_inline, max_bytes);
-            let json = render_audit_json(&entries_inline, max_bytes).expect("inline json");
-            stop_inline_work.store(true, Ordering::Relaxed);
-            (csv, json)
-        })
-        .await
-        .expect("join inline export");
-        let (inline_max_lag, _inline_ticks) = inline_probe.await.expect("inline probe");
+        let (inline_csv, inline_csv_count, inline_csv_trunc) =
+            render_audit_csv(&entries, max_bytes);
+        let (inline_json, inline_json_count, inline_json_trunc) =
+            render_audit_json(&entries, max_bytes).expect("inline json");
 
-        // Measure max async worker scheduling lag when rendering via `spawn_blocking` (after
-        // offload) from a task on the same single Tokio worker thread.
-        let blocking_ready = Arc::new(tokio::sync::Notify::new());
-        let blocking_ready_probe = Arc::clone(&blocking_ready);
-        let stop_blocking = Arc::new(AtomicBool::new(false));
-        let stop_blocking_probe = Arc::clone(&stop_blocking);
-        let blocking_probe = tokio::spawn(async move {
-            let mut max_lag = Duration::ZERO;
-            let mut ticks = 0usize;
-            blocking_ready_probe.notify_one();
-            while !stop_blocking_probe.load(Ordering::Relaxed) {
-                let start = Instant::now();
-                tokio::task::yield_now().await;
-                let lag = start.elapsed();
-                if lag > max_lag {
-                    max_lag = lag;
-                }
-                ticks += 1;
-            }
-            (max_lag, ticks)
-        });
         let entries_for_blocking = entries;
-        let stop_blocking_work = Arc::clone(&stop_blocking);
         let (
             (blocking_csv, blocking_csv_count, blocking_csv_trunc),
             (blocking_json, blocking_json_count, blocking_json_trunc),
-        ) = tokio::spawn(async move {
-            blocking_ready.notified().await;
-            let rendered = tokio::task::spawn_blocking(move || {
-                let csv = render_audit_csv(&entries_for_blocking, max_bytes);
-                let json =
-                    render_audit_json(&entries_for_blocking, max_bytes).expect("blocking json");
-                (csv, json)
-            })
-            .await
-            .expect("join blocking export");
-            stop_blocking_work.store(true, Ordering::Relaxed);
-            rendered
+        ) = tokio::task::spawn_blocking(move || {
+            let csv = render_audit_csv(&entries_for_blocking, max_bytes);
+            let json = render_audit_json(&entries_for_blocking, max_bytes).expect("blocking json");
+            (csv, json)
         })
         .await
-        .expect("join blocking wrapper");
-        let (blocking_max_lag, blocking_ticks) = blocking_probe.await.expect("blocking probe");
+        .expect("join blocking export");
 
-        // Output bytes and counts must be identical.
+        // Output bytes, emitted counts, and truncation flags must be identical.
         assert_eq!(inline_csv_count, blocking_csv_count);
         assert_eq!(inline_csv_trunc, blocking_csv_trunc);
         assert_eq!(inline_csv, blocking_csv);
         assert_eq!(inline_json_count, blocking_json_count);
         assert_eq!(inline_json_trunc, blocking_json_trunc);
         assert_eq!(inline_json, blocking_json);
-
-        // With `spawn_blocking`, the single async worker keeps polling continuously during
-        // serialization and avoids the multi-millisecond stall seen during inline rendering.
-        assert!(
-            blocking_ticks > 10,
-            "expected async worker to keep ticking during spawn_blocking export, got {blocking_ticks} ticks"
-        );
-        assert!(
-            blocking_max_lag < inline_max_lag,
-            "expected spawn_blocking max worker lag ({blocking_max_lag:?}) < inline lag ({inline_max_lag:?})"
-        );
+        assert_eq!(blocking_csv_count, 2_000);
+        assert_eq!(blocking_json_count, 2_000);
+        assert!(!blocking_csv_trunc);
+        assert!(!blocking_json_trunc);
     }
 }
