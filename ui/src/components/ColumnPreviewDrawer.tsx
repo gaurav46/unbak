@@ -20,6 +20,8 @@ export interface ColumnPreviewDrawerProps {
   tableRule: PolicyTableRule;
   columnRule: PolicyColumnRule;
   onClose: () => void;
+  /** Optional footer note overriding the default live-edit hint. */
+  footerNote?: string;
 }
 
 interface PreviewFetchState {
@@ -34,6 +36,7 @@ export function ColumnPreviewDrawer({
   tableRule,
   columnRule,
   onClose,
+  footerNote = 'Updates live as you edit Action, Classification, Key name, or Entity type.',
 }: ColumnPreviewDrawerProps) {
   const drawerRef = useRef<HTMLElement>(null);
   const { hasPermission } = useSession();
@@ -452,7 +455,7 @@ export function ColumnPreviewDrawer({
 
       {/* Drawer Footer */}
       <div className="border-t border-slate-200 bg-slate-50/70 px-5 py-3 text-[11px] text-slate-500">
-        Updates live as you edit Action, Classification, Key name, or Entity type.
+        {footerNote}
       </div>
     </aside>
   );

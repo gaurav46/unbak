@@ -26,16 +26,16 @@ function describeColumn(c: PolicyColumnRule): string {
   return parts.join(' · ');
 }
 
-function describeRow(r: PolicyRowRule): string {
+export function describeRowRule(r: PolicyRowRule): string {
   if (r.exclude_when) return `exclude when ${r.exclude_when}`;
   const overrides = Object.entries(r.column_overrides ?? {})
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([c, a]) => `${c} → ${a}`)
     .join(', ');
-  return `when ${r.when ?? '?'}: ${overrides}`;
+  return `when ${r.when ?? '?'}: ${overrides || '(no column overrides)'}`;
 }
 
-function describeBinding(t: PolicyTableRule): string | null {
+export function describeEntityBinding(t: PolicyTableRule): string | null {
   return t.entity_type || t.entity_key_column
     ? `${t.entity_type ?? '?'} via ${t.entity_key_column ?? '?'}`
     : null;
@@ -108,8 +108,8 @@ export function diffPolicyDefinitions(
       }
     }
 
-    const prevBinding = prev ? describeBinding(prev) : null;
-    const nextBinding = describeBinding(t);
+    const prevBinding = prev ? describeEntityBinding(prev) : null;
+    const nextBinding = describeEntityBinding(t);
     if (prev && prevBinding !== nextBinding) {
       entries.push({
         changeType: prevBinding && nextBinding ? 'changed' : nextBinding ? 'added' : 'removed',
@@ -120,8 +120,8 @@ export function diffPolicyDefinitions(
       });
     }
 
-    const prevRows = new Set((prev?.rows ?? []).map(describeRow));
-    const nextRows = new Set((t.rows ?? []).map(describeRow));
+    const prevRows = new Set((prev?.rows ?? []).map(describeRowRule));
+    const nextRows = new Set((t.rows ?? []).map(describeRowRule));
     for (const r of prevRows) {
       if (!nextRows.has(r))
         entries.push({
