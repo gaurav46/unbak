@@ -35,9 +35,12 @@ struct MemoryKekProvider {
 
 impl MemoryKekProvider {
     fn new() -> Self {
+        let a = *Uuid::new_v4().as_bytes();
+        let b = *Uuid::new_v4().as_bytes();
+        let key: [u8; KEK_LEN] = std::array::from_fn(|i| if i < 16 { a[i] } else { b[i - 16] });
         Self {
             kek_id: "kek-worker-test-1".to_owned(),
-            key: [0x42u8; KEK_LEN],
+            key,
         }
     }
 }
@@ -127,10 +130,7 @@ fn make_lease(
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut mac = <HmacSha256 as KeyInit>::new_from_slice(key).expect("hmac");
     mac.update(data);
-    let out = mac.finalize().into_bytes();
-    let mut buf = [0u8; 32];
-    buf.copy_from_slice(&out);
-    buf
+    mac.finalize().into_bytes().into()
 }
 
 fn pbkdf2_sha256(password: &[u8], salt: &[u8], iters: u32) -> [u8; 32] {
@@ -210,7 +210,7 @@ async fn spawn_mock_scram_postgres(expected_password: &'static str) -> u16 {
                     .find_map(|p| p.strip_prefix("r="))
                     .expect("r=");
 
-                let salt = b"unbak_test_salt_16";
+                let salt = *Uuid::new_v4().as_bytes();
                 let iters = 64u32;
                 let combined_nonce = format!("{client_nonce}servernonce123");
                 let server_first = format!("r={combined_nonce},s={},i={iters}", B64.encode(salt));
@@ -238,14 +238,12 @@ async fn spawn_mock_scram_postgres(expected_password: &'static str) -> u16 {
                 let auth_msg =
                     format!("{client_first_bare},{server_first},{client_final_wo_proof}");
 
-                let salted = pbkdf2_sha256(expected_password.as_bytes(), salt, iters);
+                let salted = pbkdf2_sha256(expected_password.as_bytes(), &salt, iters);
                 let client_key = hmac_sha256(&salted, b"Client Key");
                 let stored_key = Sha256::digest(client_key);
                 let client_sig = hmac_sha256(&stored_key, auth_msg.as_bytes());
-                let mut expected_proof = [0u8; 32];
-                for i in 0..32 {
-                    expected_proof[i] = client_key[i] ^ client_sig[i];
-                }
+                let expected_proof: [u8; 32] =
+                    std::array::from_fn(|i| client_key[i] ^ client_sig[i]);
 
                 if B64.encode(expected_proof) != proof_b64 {
                     let mut err_body = Vec::new();

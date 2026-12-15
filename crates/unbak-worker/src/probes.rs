@@ -144,8 +144,26 @@ impl WorkerProbeRuntime {
         host: &str,
         addr: SocketAddr,
     ) -> std::result::Result<reqwest::Client, String> {
+        self.build_http_client_inner(host, addr, false)
+    }
+
+    fn build_https_only_client(
+        &self,
+        host: &str,
+        addr: SocketAddr,
+    ) -> std::result::Result<reqwest::Client, String> {
+        self.build_http_client_inner(host, addr, true)
+    }
+
+    fn build_http_client_inner(
+        &self,
+        host: &str,
+        addr: SocketAddr,
+        https_only: bool,
+    ) -> std::result::Result<reqwest::Client, String> {
         let mut builder = reqwest::Client::builder()
             .no_proxy()
+            .https_only(https_only)
             .timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .resolve(host, addr);
@@ -2088,21 +2106,41 @@ async fn probe_object_store_list(
                 "Use `az://<container>/<prefix>`.".to_owned(),
             ));
         }
-        let account = config
-            .get("account_name")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("storageaccount");
-        let base_url = custom_endpoint
-            .map(|e| e.trim_end_matches('/').to_owned())
-            .unwrap_or_else(|| format!("https://{account}.blob.core.windows.net"));
+        let base_url = match custom_endpoint {
+            Some(endpoint) => endpoint.trim_end_matches('/').to_owned(),
+            None => {
+                let storage_host_label = config
+                    .get("account_name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("storageaccount");
+                if !storage_host_label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return Err((
+                        "Invalid Azure storage account host label".to_owned(),
+                        "Use only alphanumeric characters or hyphens for `account_name`."
+                            .to_owned(),
+                    ));
+                }
+                format!("https://{storage_host_label}.blob.core.windows.net")
+            }
+        };
         let mut query = "restype=container&comp=list&maxresults=1".to_owned();
         if !prefix.is_empty() {
             query.push_str("&prefix=");
             query.push_str(&url_encode_query(prefix));
         }
         if let Some(sas) = creds.and_then(|c| c.sas_token.as_deref()) {
+            if !base_url.starts_with("https://") && !runtime.probe_policy.allow_private_networks {
+                return Err((
+                    "Refusing to send Azure SAS token over unencrypted HTTP".to_owned(),
+                    "Use an `https://` endpoint URL for Azure Blob probes with SAS credentials."
+                        .to_owned(),
+                ));
+            }
             query.push('&');
             query.push_str(sas.trim_start_matches('?'));
         }
@@ -2121,9 +2159,12 @@ async fn probe_object_store_list(
                     "Verify endpoint host and worker SSRF network policy.".to_owned(),
                 )
             })?;
-        let client = runtime
-            .build_http_client(&host, addr)
-            .map_err(|e| (e, "Check TLS/HTTP configuration.".to_owned()))?;
+        let client = if full_url.starts_with("https://") {
+            runtime.build_https_only_client(&host, addr)
+        } else {
+            runtime.build_http_client(&host, addr)
+        }
+        .map_err(|e| (e, "Check TLS/HTTP configuration.".to_owned()))?;
 
         let mut req = client.get(&full_url);
         if creds.and_then(|c| c.sas_token.as_deref()).is_none()
