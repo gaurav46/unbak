@@ -1,5 +1,15 @@
-import { Check, CheckCircle2, Copy, KeyRound, Plus, Terminal, X } from 'lucide-react';
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  Copy,
+  KeyRound,
+  Plus,
+  Terminal,
+  X,
+} from 'lucide-react';
+import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { errorMessage } from '../api/client';
 import { useApiTokens, useCreateApiToken, useRevokeApiToken } from '../api/hooks';
 import type { ApiTokenStatus, ApiTokenSummary, CreateApiTokenResponse } from '../api/types';
@@ -22,6 +32,12 @@ const TTL_PRESETS = [
 ] as const;
 
 const MAX_ACTIVE_TOKENS = 25;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const EXPIRING_SOON_DAYS = 14;
+
+export interface AccountScreenProps {
+  onOpenChangePassword?: () => void;
+}
 
 function initials(name: string): string {
   return name
@@ -43,14 +59,33 @@ function formatDate(iso: string): string {
   });
 }
 
-function formatExpiry(tok: ApiTokenSummary): string {
+interface ExpiryInfo {
+  label: string;
+  expiringSoon: boolean;
+}
+
+function getExpiryInfo(tok: ApiTokenSummary, nowMs = Date.now()): ExpiryInfo {
   const formatted = formatDate(tok.expires_at);
-  if (tok.status !== 'active') return formatted;
-  const createdMs = Date.parse(tok.created_at);
+  if (tok.status !== 'active') {
+    return { label: formatted, expiringSoon: false };
+  }
   const expiresMs = Date.parse(tok.expires_at);
-  if (Number.isNaN(createdMs) || Number.isNaN(expiresMs)) return formatted;
-  const days = Math.max(1, Math.round((expiresMs - createdMs) / (24 * 3600 * 1000)));
-  return `${formatted} (${days}d)`;
+  if (Number.isNaN(expiresMs)) {
+    return { label: formatted, expiringSoon: false };
+  }
+  const remainingMs = expiresMs - nowMs;
+  if (remainingMs < MS_PER_DAY) {
+    return { label: `${formatted} (<1d left)`, expiringSoon: true };
+  }
+  const remainingDays = Math.floor(remainingMs / MS_PER_DAY);
+  return {
+    label: `${formatted} (${remainingDays}d left)`,
+    expiringSoon: remainingDays <= EXPIRING_SOON_DAYS,
+  };
+}
+
+export function formatExpiry(tok: ApiTokenSummary, nowMs = Date.now()): string {
+  return getExpiryInfo(tok, nowMs).label;
 }
 
 function TokenStatusBadge({ status }: { status: ApiTokenStatus }) {
@@ -79,7 +114,7 @@ function buildTokenFileSnippet(accessToken: string): string {
   return `printf '%s\\n' '${accessToken}' > ~/.unbak-token && chmod 600 ~/.unbak-token && unbak-worker --token-file ~/.unbak-token`;
 }
 
-export function AccountScreen() {
+export function AccountScreen({ onOpenChangePassword }: AccountScreenProps = {}) {
   const user = useCurrentUser();
   const announce = useLiveAnnounce();
   const tokensQuery = useApiTokens();
@@ -92,13 +127,21 @@ export function AccountScreen() {
   const [formError, setFormError] = useState<string | null>(null);
   const [revealedToken, setRevealedToken] = useState<CreateApiTokenResponse | null>(null);
   const [copiedMode, setCopiedMode] = useState<'token' | 'snippet' | null>(null);
+  const [hasCopied, setHasCopied] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
+  const [confirmingDismiss, setConfirmingDismiss] = useState(false);
+  const [permissionsExpanded, setPermissionsExpanded] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
 
   const modalTitleId = useId();
   const modalDescId = useId();
+  const permissionsListId = useId();
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const copyButtonRef = useRef<HTMLButtonElement | null>(null);
+  const revealedTokenRef = useRef<HTMLElement | null>(null);
+  const dismissButtonRef = useRef<HTMLButtonElement | null>(null);
+  const keepOpenButtonRef = useRef<HTMLButtonElement | null>(null);
   const tokensHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const restoreModalFocusRef = useRef(true);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -114,10 +157,39 @@ export function AccountScreen() {
     };
   }, []);
 
+  useEffect(() => {
+    if (confirmingDismiss) {
+      keepOpenButtonRef.current?.focus();
+    }
+  }, [confirmingDismiss]);
+
   const tokens = tokensQuery.data ?? [];
   const activeCount = tokens.filter((t) => t.status === 'active').length;
   const atLimit = activeCount >= MAX_ACTIVE_TOKENS;
   const permCount = user.permissions.length;
+
+  function clearRevealedToken() {
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setRevealedToken(null);
+    setCopiedMode(null);
+    setHasCopied(false);
+    setCopyError(null);
+    setConfirmingDismiss(false);
+  }
+
+  function selectRevealedTokenText() {
+    const el = revealedTokenRef.current;
+    if (!el || typeof window === 'undefined' || typeof document === 'undefined') return;
+    const selection = window.getSelection();
+    if (!selection) return;
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
 
   function openCreateDialog() {
     setFormError(null);
@@ -154,8 +226,15 @@ export function AccountScreen() {
           if (!mountedRef.current) return;
           restoreModalFocusRef.current = false;
           setCreateOpen(false);
+          if (copyTimerRef.current !== null) {
+            clearTimeout(copyTimerRef.current);
+            copyTimerRef.current = null;
+          }
           setRevealedToken(created);
           setCopiedMode(null);
+          setHasCopied(false);
+          setCopyError(null);
+          setConfirmingDismiss(false);
           announce(`Personal API token ${created.token.name} created. Copy it now.`);
           window.requestAnimationFrame(() => {
             if (mountedRef.current) {
@@ -171,29 +250,92 @@ export function AccountScreen() {
     );
   }
 
-  function handleCopy(mode: 'token' | 'snippet') {
+  async function handleCopy(mode: 'token' | 'snippet') {
     if (!revealedToken) return;
     const text =
       mode === 'snippet'
         ? buildTokenFileSnippet(revealedToken.access_token)
         : revealedToken.access_token;
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(text).catch(() => {});
+
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
     }
+
+    const writeText =
+      typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function'
+        ? navigator.clipboard.writeText.bind(navigator.clipboard)
+        : null;
+
+    if (!writeText) {
+      setCopiedMode(null);
+      const failureMsg =
+        'Clipboard unavailable. Select and copy the token below before dismissing.';
+      setCopyError(failureMsg);
+      selectRevealedTokenText();
+      announce(failureMsg);
+      return;
+    }
+
+    try {
+      await writeText(text);
+    } catch {
+      if (!mountedRef.current) return;
+      setCopiedMode(null);
+      const failureMsg =
+        'Clipboard unavailable. Select and copy the token below before dismissing.';
+      setCopyError(failureMsg);
+      selectRevealedTokenText();
+      announce(failureMsg);
+      return;
+    }
+
+    if (!mountedRef.current) return;
+    setCopyError(null);
+    setHasCopied(true);
+    setConfirmingDismiss(false);
     setCopiedMode(mode);
     const label =
       mode === 'snippet'
         ? 'Worker --token-file snippet copied to clipboard.'
         : 'API token copied to clipboard.';
     announce(label);
-    if (copyTimerRef.current !== null) {
-      clearTimeout(copyTimerRef.current);
-    }
     copyTimerRef.current = setTimeout(() => {
       if (mountedRef.current) {
         setCopiedMode(null);
       }
     }, 1800);
+  }
+
+  function handleDismissBanner() {
+    if (hasCopied) {
+      clearRevealedToken();
+      tokensHeadingRef.current?.focus();
+      return;
+    }
+    setConfirmingDismiss(true);
+  }
+
+  function handleCancelDismiss() {
+    setConfirmingDismiss(false);
+    window.requestAnimationFrame(() => {
+      if (mountedRef.current) {
+        dismissButtonRef.current?.focus();
+      }
+    });
+  }
+
+  function handleConfirmDismiss() {
+    clearRevealedToken();
+    tokensHeadingRef.current?.focus();
+  }
+
+  function handleDismissGroupKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key === 'Escape' && !event.defaultPrevented) {
+      event.preventDefault();
+      event.stopPropagation();
+      handleCancelDismiss();
+    }
   }
 
   async function handleRevoke(tok: ApiTokenSummary) {
@@ -203,7 +345,7 @@ export function AccountScreen() {
       await revokeToken.mutateAsync(tok.id);
       if (!mountedRef.current) return;
       if (revealedToken?.token.id === tok.id) {
-        setRevealedToken(null);
+        clearRevealedToken();
       }
       const msg = `Revoked API token "${tok.name}".`;
       announce(msg);
@@ -222,33 +364,87 @@ export function AccountScreen() {
       {/* User identity card */}
       <section
         aria-label="Account profile"
-        className="rounded-2xl border border-outline-variant bg-surface px-6 py-4 shadow-sm flex flex-wrap items-center justify-between gap-4"
+        className="rounded-2xl border border-outline-variant bg-surface px-6 py-5 shadow-sm space-y-4"
       >
-        <div className="flex items-center gap-3.5 min-w-0">
-          <div
-            aria-hidden="true"
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-sky-50 text-sky-800 font-semibold text-sm border border-sky-200"
-          >
-            {initials(user.username)}
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div
+              aria-hidden="true"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-sky-50 text-sky-800 font-semibold text-sm border border-sky-200"
+            >
+              {initials(user.username)}
+            </div>
+            <div className="flex items-center gap-2.5 flex-wrap min-w-0">
+              <span className="text-sm font-semibold text-on-surface truncate">
+                {user.username}
+              </span>
+              <ul aria-label="Assigned roles" className="flex flex-wrap items-center gap-1.5">
+                {user.roles.map((role) => (
+                  <li
+                    key={role}
+                    className="rounded-full border border-outline-variant bg-surface-container-low px-2.5 py-0.5 text-xs font-medium text-on-surface-variant"
+                  >
+                    {formatRoleLabel(role)}
+                  </li>
+                ))}
+              </ul>
+            </div>
           </div>
-          <div className="flex items-center gap-2.5 flex-wrap min-w-0">
-            <span className="text-sm font-semibold text-on-surface truncate">{user.username}</span>
-            <ul aria-label="Assigned roles" className="flex flex-wrap items-center gap-1.5">
-              {user.roles.map((role) => (
-                <li
-                  key={role}
-                  className="rounded-full border border-outline-variant bg-surface-container-low px-2.5 py-0.5 text-xs font-medium text-on-surface-variant"
-                >
-                  {formatRoleLabel(role)}
-                </li>
-              ))}
-            </ul>
-          </div>
+          {onOpenChangePassword && (
+            <OutlinedButton
+              onClick={onOpenChangePassword}
+              className="inline-flex h-9 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium whitespace-nowrap"
+            >
+              <KeyRound className="h-3.5 w-3.5 text-on-surface-variant" aria-hidden="true" />
+              Change password
+            </OutlinedButton>
+          )}
         </div>
-        <p className="text-xs text-on-surface-variant">
-          Tokens inherit your {permCount} effective {permCount === 1 ? 'permission' : 'permissions'}{' '}
-          (ML-DSA-65 signed)
-        </p>
+
+        <div className="border-t border-outline-variant pt-4">
+          <button
+            type="button"
+            aria-expanded={permissionsExpanded}
+            aria-controls={permissionsListId}
+            onClick={() => setPermissionsExpanded((open) => !open)}
+            className="w-full flex items-center justify-between gap-2 text-left text-xs font-medium text-on-surface-variant hover:text-on-surface transition-colors"
+          >
+            <span>
+              Tokens inherit your {permCount} effective{' '}
+              {permCount === 1 ? 'permission' : 'permissions'} (ML-DSA-65 signed)
+            </span>
+            <ChevronDown
+              className={`h-4 w-4 shrink-0 text-on-surface-variant transition-transform ${
+                permissionsExpanded ? 'rotate-180' : ''
+              }`}
+              aria-hidden="true"
+            />
+          </button>
+
+          {permissionsExpanded && (
+            <div id={permissionsListId} className="mt-3">
+              {user.permissions.length > 0 ? (
+                <ul
+                  aria-label="Effective permissions"
+                  className="flex flex-wrap items-center gap-2"
+                >
+                  {user.permissions.map((permission) => (
+                    <li
+                      key={permission}
+                      className="rounded-md border border-outline-variant bg-surface-container px-2.5 py-1 font-mono text-xs text-on-surface-variant"
+                    >
+                      {permission}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-xs text-on-surface-variant">
+                  No effective permissions assigned.
+                </p>
+              )}
+            </div>
+          )}
+        </div>
       </section>
 
       {/* Personal API Tokens card */}
@@ -301,31 +497,61 @@ export function AccountScreen() {
           {revealedToken && (
             <div
               data-testid="one-time-token-banner"
-              className="rounded-xl border border-emerald-300 bg-emerald-50 p-4 space-y-3"
+              className={`rounded-xl border p-4 space-y-3 ${
+                copyError ? 'border-amber-300 bg-amber-50' : 'border-emerald-300 bg-emerald-50'
+              }`}
             >
               <div className="flex items-start justify-between gap-3">
-                <div className="flex items-center gap-2 text-xs font-semibold text-emerald-900">
-                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+                <div
+                  className={`flex items-center gap-2 text-xs font-semibold ${
+                    copyError ? 'text-amber-950' : 'text-emerald-900'
+                  }`}
+                >
+                  {copyError ? (
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-800" aria-hidden="true" />
+                  ) : (
+                    <CheckCircle2
+                      className="h-4 w-4 shrink-0 text-emerald-700"
+                      aria-hidden="true"
+                    />
+                  )}
                   <span>
-                    Token created: {revealedToken.token.name} · Copy now, it will not be shown again
+                    Token created: <span className="font-mono">{revealedToken.token.name}</span> ·
+                    Copy now, it will not be shown again
                   </span>
                 </div>
                 <button
+                  ref={dismissButtonRef}
                   type="button"
                   aria-label="Dismiss new token banner"
-                  onClick={() => setRevealedToken(null)}
-                  className="rounded-md p-1 text-emerald-900 hover:bg-emerald-100"
+                  onClick={handleDismissBanner}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors ${
+                    copyError
+                      ? 'text-amber-900 hover:bg-amber-100'
+                      : 'text-emerald-900 hover:bg-emerald-100'
+                  }`}
                 >
-                  <X className="h-4 w-4" aria-hidden="true" />
+                  <span>Dismiss</span>
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
               </div>
+
+              {copyError && (
+                <p role="alert" className="text-xs font-medium text-amber-900">
+                  {copyError}
+                </p>
+              )}
+
               <div className="flex flex-wrap items-center gap-2.5">
                 <ScrollableRegion
                   axis="x"
                   ariaLabel="New personal API token value"
-                  className="flex-1 min-w-[min(240px,100%)] max-w-full rounded-lg border border-emerald-200 bg-white px-3 py-2"
+                  className={`flex-1 min-w-[min(240px,100%)] max-w-full rounded-lg border bg-white px-3 py-2 ${
+                    copyError ? 'border-amber-300' : 'border-emerald-200'
+                  }`}
                 >
                   <code
+                    ref={revealedTokenRef}
                     data-testid="revealed-token-value"
                     className="block whitespace-nowrap text-xs font-mono text-slate-900 select-all"
                   >
@@ -334,7 +560,7 @@ export function AccountScreen() {
                 </ScrollableRegion>
                 <OutlinedButton
                   ref={copyButtonRef}
-                  onClick={() => handleCopy('token')}
+                  onClick={() => void handleCopy('token')}
                   className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium"
                 >
                   {copiedMode === 'token' ? (
@@ -350,7 +576,7 @@ export function AccountScreen() {
                   )}
                 </OutlinedButton>
                 <OutlinedButton
-                  onClick={() => handleCopy('snippet')}
+                  onClick={() => void handleCopy('snippet')}
                   className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium"
                 >
                   {copiedMode === 'snippet' ? (
@@ -366,6 +592,36 @@ export function AccountScreen() {
                   )}
                 </OutlinedButton>
               </div>
+
+              {confirmingDismiss && (
+                // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
+                <div
+                  role="group"
+                  aria-label="Confirm dismissing uncopied token"
+                  onKeyDown={handleDismissGroupKeyDown}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-100/60 px-3 py-2.5 text-xs text-amber-950"
+                >
+                  <p className="font-medium">
+                    You have not copied this token yet. Once dismissed, it cannot be viewed again.
+                  </p>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <OutlinedButton
+                      ref={keepOpenButtonRef}
+                      onClick={handleCancelDismiss}
+                      className="h-8 rounded-full px-3 text-xs font-medium"
+                    >
+                      Keep open
+                    </OutlinedButton>
+                    <button
+                      type="button"
+                      onClick={handleConfirmDismiss}
+                      className="h-8 rounded-full bg-rose-600 px-3 text-xs font-semibold text-white hover:bg-rose-700 transition-colors"
+                    >
+                      Dismiss anyway
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -424,6 +680,7 @@ export function AccountScreen() {
                 <tbody className="divide-y divide-outline-variant text-sm">
                   {tokens.map((tok) => {
                     const isInactive = tok.status !== 'active';
+                    const expiry = getExpiryInfo(tok);
                     return (
                       <tr
                         key={tok.id}
@@ -444,7 +701,18 @@ export function AccountScreen() {
                           {tok.pqc_key_id ?? '—'}
                         </td>
                         <td className="py-4 px-4 text-slate-500">{formatDate(tok.created_at)}</td>
-                        <td className="py-4 px-4 text-slate-500">{formatExpiry(tok)}</td>
+                        <td className="py-4 px-4">
+                          {expiry.expiringSoon ? (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-medium text-amber-700">{expiry.label}</span>
+                              <span className="inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                                Expiring soon
+                              </span>
+                            </div>
+                          ) : (
+                            <span className="text-slate-500">{expiry.label}</span>
+                          )}
+                        </td>
                         <td className="py-4 px-4">
                           <TokenStatusBadge status={tok.status} />
                         </td>

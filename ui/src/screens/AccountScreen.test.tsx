@@ -1,10 +1,11 @@
-import { screen, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
+import { formatExpiry } from './AccountScreen';
 
 describe('AccountScreen', () => {
   afterEach(() => {
@@ -120,6 +121,192 @@ describe('AccountScreen', () => {
     expect(
       screen.queryByRole('dialog', { name: /account and theme menu/i }),
     ).not.toBeInTheDocument();
+  });
+
+  it('shows an error alert, selects the fallback secret, and keeps the banner open when clipboard write rejects', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockRejectedValue(new DOMException('Denied', 'NotAllowedError'));
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    renderAppAs('riley.operator', 'account');
+    await screen.findByText('nightly-iceberg-ci');
+
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
+    await user.type(within(dialog).getByLabelText(/token name/i), 'worker-restricted');
+    await user.click(within(dialog).getByRole('button', { name: /^create token$/i }));
+
+    const banner = await screen.findByTestId('one-time-token-banner');
+    const revealedValue = within(banner).getByTestId('revealed-token-value').textContent ?? '';
+    expect(revealedValue).toMatch(/^unbak_pqt_/);
+
+    await user.click(within(banner).getByRole('button', { name: /^copy token$/i }));
+    expect(writeText).toHaveBeenCalledWith(revealedValue);
+
+    const alert = await within(banner).findByRole('alert');
+    expect(alert).toHaveTextContent(/clipboard unavailable/i);
+    expect(within(banner).queryByRole('button', { name: /^copied$/i })).not.toBeInTheDocument();
+    expect(within(banner).getByRole('button', { name: /^copy token$/i })).toBeInTheDocument();
+    expect(window.getSelection()?.toString()).toBe(revealedValue);
+    expect(screen.getByTestId('one-time-token-banner')).toBeInTheDocument();
+  });
+
+  it('requires confirmation before dismissing an uncopied token banner, but closes immediately after a verified copy', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    renderAppAs('riley.operator', 'account');
+    await screen.findByText('nightly-iceberg-ci');
+
+    // Create first token and attempt to dismiss without copying.
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const dialog1 = screen.getByRole('dialog', { name: /create personal api token/i });
+    await user.type(within(dialog1).getByLabelText(/token name/i), 'worker-uncopied');
+    await user.click(within(dialog1).getByRole('button', { name: /^create token$/i }));
+
+    const banner1 = await screen.findByTestId('one-time-token-banner');
+    await user.click(within(banner1).getByRole('button', { name: /dismiss new token banner/i }));
+
+    const confirmGroup = within(banner1).getByRole('group', {
+      name: /confirm dismissing uncopied token/i,
+    });
+    expect(confirmGroup).toBeVisible();
+    expect(within(confirmGroup).getByRole('button', { name: /^keep open$/i })).toHaveFocus();
+
+    // Canceling keeps the banner open.
+    await user.click(within(confirmGroup).getByRole('button', { name: /^keep open$/i }));
+    expect(
+      within(banner1).queryByRole('group', { name: /confirm dismissing uncopied token/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId('one-time-token-banner')).toBeInTheDocument();
+
+    // Confirming dismissal closes the banner.
+    await user.click(within(banner1).getByRole('button', { name: /dismiss new token banner/i }));
+    await user.click(within(banner1).getByRole('button', { name: /^dismiss anyway$/i }));
+    expect(screen.queryByTestId('one-time-token-banner')).not.toBeInTheDocument();
+
+    // Create second token, copy successfully, and verify immediate dismissal.
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const dialog2 = screen.getByRole('dialog', { name: /create personal api token/i });
+    await user.type(within(dialog2).getByLabelText(/token name/i), 'worker-copied');
+    await user.click(within(dialog2).getByRole('button', { name: /^create token$/i }));
+
+    const banner2 = await screen.findByTestId('one-time-token-banner');
+    await user.click(within(banner2).getByRole('button', { name: /^copy token$/i }));
+    await within(banner2).findByRole('button', { name: /^copied$/i });
+
+    await user.click(within(banner2).getByRole('button', { name: /dismiss new token banner/i }));
+    expect(screen.queryByTestId('one-time-token-banner')).not.toBeInTheDocument();
+  });
+
+  it('computes remaining expiry days from Date.now() and highlights tokens expiring within 14 days', async () => {
+    const fixedNow = Date.parse('2026-12-15T01:00:00Z');
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+
+    // Direct helper checks including <24h remaining.
+    expect(
+      formatExpiry(
+        {
+          id: 'tok-under-day',
+          name: 'under-day',
+          pqc_key_id: 'pqc-token-v1',
+          created_at: '2026-12-01T00:00:00Z',
+          expires_at: '2026-12-15T12:00:00Z',
+          revoked_at: null,
+          status: 'active',
+        },
+        fixedNow,
+      ),
+    ).toBe('Dec 15, 2026 (<1d left)');
+
+    expect(
+      formatExpiry(
+        {
+          id: 'tok-long',
+          name: 'long-lived',
+          pqc_key_id: 'pqc-token-v1',
+          created_at: '2026-11-01T00:00:00Z',
+          expires_at: '2027-01-15T01:00:00Z',
+          revoked_at: null,
+          status: 'active',
+        },
+        fixedNow,
+      ),
+    ).toBe('Jan 15, 2027 (31d left)');
+
+    renderAppAs('riley.operator', 'account');
+
+    const table = await screen.findByRole('table');
+    const ciRow = within(table).getByText('nightly-iceberg-ci').closest('tr');
+    expect(ciRow).not.toBeNull();
+    expect(ciRow).toHaveTextContent('Dec 28, 2026 (13d left)');
+    expect(within(ciRow!).getByText('Expiring soon')).toBeVisible();
+
+    const revokedRow = within(table).getByText('dev-laptop-old').closest('tr');
+    expect(revokedRow).not.toBeNull();
+    expect(revokedRow).toHaveTextContent('Oct 09, 2026');
+    expect(within(revokedRow!).queryByText('Expiring soon')).not.toBeInTheDocument();
+  });
+
+  it('reveals all effective permissions when toggling the profile permissions disclosure', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'account');
+
+    const profileCard = await screen.findByRole('region', { name: /account profile/i });
+    const toggle = within(profileCard).getByRole('button', {
+      name: /tokens inherit your 5 effective permissions/i,
+    });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(within(profileCard).queryByText('catalog:read')).not.toBeInTheDocument();
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+
+    const permList = within(profileCard).getByRole('list', { name: /effective permissions/i });
+    for (const perm of [
+      'catalog:read',
+      'connections:manage',
+      'pipelines:manage',
+      'pipelines:dry_run',
+      'runs:execute',
+    ]) {
+      expect(within(permList).getByText(perm)).toBeVisible();
+    }
+  });
+
+  it('opens ChangePasswordDialog from the profile card and displays the password update notice on completion', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'account');
+
+    const profileCard = await screen.findByRole('region', { name: /account profile/i });
+    await user.click(within(profileCard).getByRole('button', { name: /^change password$/i }));
+
+    const modal = await screen.findByRole('dialog', { name: /^change password$/i });
+    expect(modal).toBeVisible();
+    expect(
+      await within(modal).findByText(/ml-kem-768 post-quantum encryption active/i),
+    ).toBeVisible();
+
+    await user.type(within(modal).getByLabelText(/^current password$/i), 'demo-password');
+    await user.type(within(modal).getByLabelText(/^new password$/i), 'rotated-operator-pass-1');
+    await user.type(
+      within(modal).getByLabelText(/^confirm new password$/i),
+      'rotated-operator-pass-1',
+    );
+    await user.click(within(modal).getByRole('button', { name: /update password/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /^change password$/i })).not.toBeInTheDocument();
+    });
+    const main = screen.getByRole('main');
+    expect(await within(main).findByRole('status')).toHaveTextContent(/password updated\./i);
   });
 
   it('exposes LoadingStatus with role="status" while personal API tokens are loading', async () => {
