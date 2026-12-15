@@ -58,7 +58,7 @@ spec:
             - {{ printf "--server-url=http://%s-server:%d" (include "unbak.fullname" .) (int64 .Values.server.service.port) | quote }}
             - "--worker-id=$(UNBAK_WORKER_ID)"
             {{- if eq .Values.worker.auth.mode "credentials" }}
-            - {{ printf "--username=%s" .Values.worker.auth.username | quote }}
+            - {{ printf "--username=%s" (include "unbak.worker.authUsername" .) | quote }}
             - "--password-file"
             - {{ clean .Values.worker.auth.mountPath | quote }}
             {{- else }}

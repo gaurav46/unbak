@@ -54,6 +54,10 @@ spec:
             - {{ printf "--bootstrap-approver-user=%s" .Values.server.bootstrap.approver.user | quote }}
             - {{ printf "--bootstrap-approver-password-file=%s" (clean .Values.server.bootstrap.approver.mountPath) | quote }}
             {{- end }}
+            {{- if .Values.server.bootstrap.worker.existingSecretName }}
+            - {{ printf "--bootstrap-worker-user=%s" .Values.server.bootstrap.worker.user | quote }}
+            - {{ printf "--bootstrap-worker-password-file=%s" (clean .Values.server.bootstrap.worker.mountPath) | quote }}
+            {{- end }}
           securityContext:
             {{- toYaml .Values.server.securityContext | nindent 12 }}
           ports:
@@ -136,6 +140,11 @@ spec:
               mountPath: {{ dir (clean .Values.server.bootstrap.approver.mountPath) | quote }}
               readOnly: true
             {{- end }}
+            {{- if .Values.server.bootstrap.worker.existingSecretName }}
+            - name: bootstrap-worker
+              mountPath: {{ dir (clean .Values.server.bootstrap.worker.mountPath) | quote }}
+              readOnly: true
+            {{- end }}
             - name: tmp
               mountPath: /tmp
       volumes:
@@ -166,6 +175,16 @@ spec:
             items:
               - key: {{ .Values.server.bootstrap.approver.passwordKey | quote }}
                 path: {{ base (clean .Values.server.bootstrap.approver.mountPath) | quote }}
+        {{- end }}
+        {{- if .Values.server.bootstrap.worker.existingSecretName }}
+        - name: bootstrap-worker
+          secret:
+            secretName: {{ include "unbak.server.bootstrapWorkerSecretName" . }}
+            defaultMode: {{ .Values.server.bootstrap.worker.defaultMode }}
+            optional: false
+            items:
+              - key: {{ .Values.server.bootstrap.worker.passwordKey | quote }}
+                path: {{ base (clean .Values.server.bootstrap.worker.mountPath) | quote }}
         {{- end }}
         - name: tmp
           emptyDir:

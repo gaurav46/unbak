@@ -146,6 +146,9 @@ Enforce server runtime guards while InMemoryStore is the active backend:
 {{- if and .Values.server.bootstrap.approver.existingSecretName (not .Values.server.bootstrap.approver.user) -}}
 {{- fail "server.bootstrap.approver.user must not be empty when server.bootstrap.approver.existingSecretName is set" -}}
 {{- end -}}
+{{- if and .Values.server.bootstrap.worker.existingSecretName (not .Values.server.bootstrap.worker.user) -}}
+{{- fail "server.bootstrap.worker.user must not be empty when server.bootstrap.worker.existingSecretName is set" -}}
+{{- end -}}
 {{- end }}
 
 {{/*
@@ -168,6 +171,9 @@ worker auth, and server bootstrap Secrets at render time (ADR 0008 & Risk R7).
 {{- end -}}
 {{- if .Values.server.bootstrap.approver.existingSecretName -}}
   {{- $secrets = append $secrets (dict "path" "server.bootstrap.approver.existingSecretName" "name" .Values.server.bootstrap.approver.existingSecretName) -}}
+{{- end -}}
+{{- if .Values.server.bootstrap.worker.existingSecretName -}}
+  {{- $secrets = append $secrets (dict "path" "server.bootstrap.worker.existingSecretName" "name" .Values.server.bootstrap.worker.existingSecretName) -}}
 {{- end -}}
 {{- range $i, $a := $secrets -}}
   {{- range $j, $b := $secrets -}}
@@ -237,10 +243,20 @@ Postgres, worker auth, and approver Secrets).
 
 {{/*
 Enforce dedicated bootstrap approver password Secret reference (independent of
-KEK, Postgres, worker auth, and admin Secrets).
+KEK, Postgres, worker auth, admin, and worker Secrets).
 */}}
 {{- define "unbak.server.bootstrapApproverSecretName" -}}
 {{- $secret := required "server.bootstrap.approver.existingSecretName is required" .Values.server.bootstrap.approver.existingSecretName -}}
+{{- include "unbak.validateSecretNames" . -}}
+{{- $secret }}
+{{- end }}
+
+{{/*
+Enforce dedicated bootstrap worker password Secret reference (independent of
+KEK, Postgres, worker auth, admin, and approver Secrets).
+*/}}
+{{- define "unbak.server.bootstrapWorkerSecretName" -}}
+{{- $secret := required "server.bootstrap.worker.existingSecretName is required" .Values.server.bootstrap.worker.existingSecretName -}}
 {{- include "unbak.validateSecretNames" . -}}
 {{- $secret }}
 {{- end }}
@@ -263,6 +279,9 @@ failures at startup.
 {{- end -}}
 {{- if .Values.server.bootstrap.approver.existingSecretName -}}
   {{- $mounts = append $mounts (dict "key" "server.bootstrap.approver.mountPath" "path" (required "server.bootstrap.approver.mountPath must not be empty when server.bootstrap.approver.existingSecretName is set" .Values.server.bootstrap.approver.mountPath)) -}}
+{{- end -}}
+{{- if .Values.server.bootstrap.worker.existingSecretName -}}
+  {{- $mounts = append $mounts (dict "key" "server.bootstrap.worker.mountPath" "path" (required "server.bootstrap.worker.mountPath must not be empty when server.bootstrap.worker.existingSecretName is set" .Values.server.bootstrap.worker.mountPath)) -}}
 {{- end -}}
 {{- $dirs := list -}}
 {{- range $m := $mounts -}}
@@ -287,7 +306,8 @@ failures at startup.
 
 {{/*
 Validate worker authentication mode and numeric CLI arguments at render time:
-- worker.auth.mode must be "credentials" or "tokenFile" (and username required for credentials).
+- worker.auth.mode must be "credentials" or "tokenFile" (the credentials username is resolved by
+  "unbak.worker.authUsername").
 - worker.byteBudgetBytes must be within [1, 4294967295] (unbak_core::MAX_BUDGET_CAPACITY = u32::MAX)
   so ByteBudget::new does not fail on startup.
 - worker.concurrency.leasePollIntervalSeconds must be >= 0.001 so --poll-interval-ms >= 1.
@@ -296,9 +316,6 @@ Validate worker authentication mode and numeric CLI arguments at render time:
 {{- $mode := .Values.worker.auth.mode -}}
 {{- if and (ne $mode "credentials") (ne $mode "tokenFile") -}}
 {{- fail (printf "Invalid worker.auth.mode (%v): must be \"credentials\" or \"tokenFile\"" $mode) -}}
-{{- end -}}
-{{- if and (eq $mode "credentials") (not .Values.worker.auth.username) -}}
-{{- fail "worker.auth.username must not be empty when worker.auth.mode is \"credentials\"" -}}
 {{- end -}}
 {{- $budget := int64 .Values.worker.byteBudgetBytes -}}
 {{- if or (lt $budget (int64 1)) (gt $budget (int64 4294967295)) -}}
@@ -384,4 +401,22 @@ Expects a dict with:
   {{- fail $msg -}}
 {{- end -}}
 {{- $rendered -}}
+{{- end }}
+
+{{/*
+Username unbak-worker signs in with when worker.auth.mode is "credentials":
+1. an explicit worker.auth.username;
+2. otherwise server.bootstrap.worker.user, when server.bootstrap.worker.existingSecretName
+   provisions that dedicated account;
+3. otherwise "admin", the chart's previous default, so existing releases keep
+   working on upgrade until they opt in to a dedicated worker account.
+*/}}
+{{- define "unbak.worker.authUsername" -}}
+{{- if .Values.worker.auth.username -}}
+{{- .Values.worker.auth.username -}}
+{{- else if .Values.server.bootstrap.worker.existingSecretName -}}
+{{- .Values.server.bootstrap.worker.user -}}
+{{- else -}}
+admin
+{{- end -}}
 {{- end }}
