@@ -238,4 +238,21 @@ describe('KeysSecretsScreen', () => {
     });
     expect(rotateTrigger).toHaveFocus();
   });
+
+  it('renders structured EmptyState with primary CTA when zero keys exist', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/keys`, () => HttpResponse.json([])));
+
+    renderAppAs('casey.admin', 'keys');
+    expect(
+      await screen.findByRole('heading', {
+        name: /no envelope-encrypted keys or secrets registered yet/i,
+      }),
+    ).toBeInTheDocument();
+
+    const createButtons = screen.getAllByRole('button', { name: /new key \/ secret/i });
+    expect(createButtons).toHaveLength(2);
+    await user.click(createButtons[1]!);
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+  });
 });

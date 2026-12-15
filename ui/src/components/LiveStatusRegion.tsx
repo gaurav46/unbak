@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import type { ReactNode, Ref } from 'react';
 import { AlertCircle, CheckCircle2, Info } from 'lucide-react';
 
 export type LiveStatusTone = 'success' | 'info' | 'error';
@@ -18,6 +18,8 @@ export interface LiveStatusRegionProps {
   testId?: string;
   /** Optional `data-testid` applied to the `role="alert"` error banner. */
   alertTestId?: string;
+  /** Optional ref forwarded to the persistent `role="status"` element for focus handoff. */
+  statusRef?: Ref<HTMLDivElement>;
 }
 
 const BANNER_STYLES: Record<LiveStatusTone, { container: string; icon: string; button: string }> = {
@@ -67,6 +69,7 @@ export function LiveStatusRegion({
   className,
   testId,
   alertTestId,
+  statusRef,
 }: LiveStatusRegionProps) {
   const text = message?.trim() ? message : null;
   const isError = tone === 'error';
@@ -86,6 +89,8 @@ export function LiveStatusRegion({
         <div className={politeMessage ? 'flex items-center gap-2.5 min-w-0' : undefined}>
           {politeMessage && <ToneIcon tone={tone} />}
           <div
+            ref={statusRef}
+            tabIndex={statusRef ? -1 : undefined}
             role="status"
             aria-live="polite"
             aria-atomic="true"

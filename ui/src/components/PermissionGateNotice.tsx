@@ -17,7 +17,7 @@ export function PermissionGateNotice({
   effectivePermissions,
 }: PermissionGateNoticeProps) {
   return (
-    <section className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+    <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
       <div className="flex items-start gap-3">
         <Lock className="h-5 w-5 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
         <div>
