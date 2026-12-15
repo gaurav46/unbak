@@ -91,10 +91,11 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
     expect(createEnv?.challenge).toMatch(/^[A-Za-z0-9_-]{32,}$/);
     expect(createEnv?.challenge).not.toBe(loginEnv?.challenge);
 
-    // 3. Open Security & Audit screen, rotate ML-KEM-768 & ML-DSA-65 keys, and verify all audit signatures client-side!
+    // 3. Open Security & Audit screen, switch to PQC Key Management to rotate ML-KEM-768 & ML-DSA-65 keys, and verify all audit signatures client-side!
     await page.getByRole('link', { name: /security & audit/i }).click();
     await expect(page.getByRole('heading', { name: 'Security & Audit', level: 1 })).toBeVisible();
     await expect(page.getByText(/end-to-end nist post-quantum cryptography active/i)).toBeVisible();
+    await page.getByRole('tab', { name: /^pqc key management$/i }).click();
     const activeKeys = page.getByRole('region', { name: /active post-quantum keys/i });
     await expect(activeKeys.getByText('pqc-kem-v1', { exact: true })).toBeVisible();
 
@@ -105,6 +106,7 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
     await expect(activeKeys.getByText('pqc-kem-v2', { exact: true })).toBeVisible();
     await expect(activeKeys.getByText('pqc-audit-v2', { exact: true })).toBeVisible();
 
+    await page.getByRole('tab', { name: /^audit log$/i }).click();
     await page
       .getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i })
       .click();
