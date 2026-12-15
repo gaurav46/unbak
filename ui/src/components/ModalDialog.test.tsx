@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { useRef, useState } from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -183,6 +185,48 @@ describe('ModalDialog', () => {
     );
 
     expect(beta).toHaveFocus();
+  });
+
+  it('uses semantic scrim backdrop classes by default instead of bg-slate-900/50', () => {
+    render(
+      <ModalDialog open onClose={() => {}} labelledBy="scrim-title">
+        <h2 id="scrim-title">Scrim Modal</h2>
+        <button type="button">Close</button>
+      </ModalDialog>,
+    );
+
+    const backdrop = screen.getByRole('presentation');
+    expect(backdrop).toHaveClass('bg-scrim/50', 'dark:bg-scrim/70');
+    expect(backdrop).not.toHaveClass('bg-slate-900/50');
+  });
+
+  it('defines theme-invariant --md-scrim (#000000) and --color-scrim tokens in light and dark themes', () => {
+    const indexCss = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
+    const lightRootMatch = indexCss.match(/:root\s*\{([^}]*)\}/);
+    const darkRootMatch = indexCss.match(/:root\[data-theme='dark'\]\s*\{([^}]*)\}/);
+    const themeInlineMatch = indexCss.match(/@theme inline\s*\{([^}]*)\}/);
+
+    expect(lightRootMatch?.[1]).toMatch(/--md-scrim:\s*#000000;/);
+    expect(darkRootMatch?.[1]).toMatch(/--md-scrim:\s*#000000;/);
+    expect(themeInlineMatch?.[1]).toMatch(/--color-scrim:\s*var\(--md-scrim\);/);
+
+    const style = document.createElement('style');
+    style.textContent = `${lightRootMatch?.[0] ?? ''}\n${darkRootMatch?.[0] ?? ''}`;
+    document.head.appendChild(style);
+    try {
+      document.documentElement.removeAttribute('data-theme');
+      expect(getComputedStyle(document.documentElement).getPropertyValue('--md-scrim').trim()).toBe(
+        '#000000',
+      );
+
+      document.documentElement.setAttribute('data-theme', 'dark');
+      expect(getComputedStyle(document.documentElement).getPropertyValue('--md-scrim').trim()).toBe(
+        '#000000',
+      );
+    } finally {
+      document.documentElement.removeAttribute('data-theme');
+      style.remove();
+    }
   });
 
   it('applies custom backdropClassName to the presentation backdrop container', () => {

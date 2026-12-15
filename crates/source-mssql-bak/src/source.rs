@@ -21,6 +21,7 @@ use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use futures::stream;
 use tokio::sync::{OnceCell, mpsc};
+use tokio_util::sync::CancellationToken;
 use unbak_core::{
     BudgetPermit, ByteBudget, Catalog, Ctx, Error as CoreError, Partition, PartitionSpec,
     Projection, ReadMode, ReadPlan, Result as CoreResult, SampleRequest, Selection,
@@ -199,53 +200,75 @@ impl MssqlBakSource {
         ctx: &Ctx,
         part: &Partition,
     ) -> CoreResult<SelectiveReadStats> {
+        if ctx.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
         let meta = self.ensure_metadata(ctx).await?;
-        let total_chunks = meta.container.chunks.len();
-        let total_compressed_bytes: u64 = meta
-            .container
-            .chunks
-            .iter()
-            .map(|c| u64::try_from(c.payload_len).unwrap_or(0))
-            .fold(0u64, u64::saturating_add);
+        let spec = part.spec.clone();
+        let cancel = ctx.cancel().clone();
 
-        let chunk_indices = match part.spec {
-            PartitionSpec::Selective {
-                file_id,
-                start_extent,
-                end_extent,
-            } => {
-                let range = ExtentRange {
+        tokio::task::spawn_blocking(move || -> CoreResult<SelectiveReadStats> {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            let total_chunks = meta.container.chunks.len();
+            let total_compressed_bytes: u64 = meta
+                .container
+                .chunks
+                .iter()
+                .map(|c| u64::try_from(c.payload_len).unwrap_or(0))
+                .fold(0u64, u64::saturating_add);
+
+            let chunk_indices = match spec {
+                PartitionSpec::Selective {
                     file_id,
                     start_extent,
                     end_extent,
-                };
-                meta.alloc_index
-                    .chunks_for_extent_range(&meta.container, range)
-            }
-            PartitionSpec::Streaming {
-                stripe: 0,
-                start_block,
-                end_block,
-            } => {
-                let s = usize::try_from(start_block).unwrap_or(0);
-                let e = usize::try_from(end_block).unwrap_or(0).min(total_chunks);
-                (s..e).collect()
-            }
-            _ => Vec::new(),
-        };
+                } => {
+                    let range = ExtentRange {
+                        file_id,
+                        start_extent,
+                        end_extent,
+                    };
+                    meta.alloc_index.chunks_for_extent_range_cancellable(
+                        &meta.container,
+                        range,
+                        Some(&cancel),
+                    )?
+                }
+                PartitionSpec::Streaming {
+                    stripe: 0,
+                    start_block,
+                    end_block,
+                } => {
+                    let s = usize::try_from(start_block).unwrap_or(0);
+                    let e = usize::try_from(end_block).unwrap_or(0).min(total_chunks);
+                    (s..e).collect()
+                }
+                _ => Vec::new(),
+            };
 
-        let compressed_bytes_read: u64 = chunk_indices
-            .iter()
-            .filter_map(|&idx| meta.container.chunks.get(idx))
-            .map(|c| u64::try_from(c.payload_len).unwrap_or(0))
-            .fold(0u64, u64::saturating_add);
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
 
-        Ok(SelectiveReadStats {
-            total_chunks,
-            chunks_decompressed: chunk_indices.len(),
-            compressed_bytes_read,
-            total_compressed_bytes,
+            let compressed_bytes_read: u64 = chunk_indices
+                .iter()
+                .filter_map(|&idx| meta.container.chunks.get(idx))
+                .map(|c| u64::try_from(c.payload_len).unwrap_or(0))
+                .fold(0u64, u64::saturating_add);
+
+            Ok(SelectiveReadStats {
+                total_chunks,
+                chunks_decompressed: chunk_indices.len(),
+                compressed_bytes_read,
+                total_compressed_bytes,
+            })
         })
+        .await
+        .map_err(|_| {
+            CoreError::transient("source_mssql_bak", "selective read stats task aborted")
+        })?
     }
 
     /// Open a safe random-access [`BakReader`] for range reads without loading the full `.bak`.
@@ -548,13 +571,17 @@ impl MssqlBakSource {
         let target_aus: HashSet<u64> = layout.allocation_unit_ids.iter().copied().collect();
         let cd_bit_mask = layout.cd_bit_column_mask();
 
-        // Resolve targeted LOB page offsets (and v2 chunk indices) ONLY if at least one projected
-        // column is variable-length (ADR 0006).
-        let lob_targets = resolve_projected_lob_targets(&meta, layout, &projected_cols);
-
-        // Dispatch into range-read Selective or Streaming paths reusing cached `meta.container`
-        // (never re-reading the full `.bak` or re-running `BakContainer::parse`).
-        let dispatch = resolve_decode_dispatch(&meta, spec, lob_targets, max_uncomp)?;
+        // Offload CPU-bound LOB target resolution and range-read Selective/Streaming dispatch
+        // setup onto Tokio's blocking pool while preserving upfront validation error propagation.
+        let (projected_cols, dispatch) = prepare_decode_dispatch(
+            Arc::clone(&meta),
+            table_id.clone(),
+            projected_cols,
+            spec.cloned(),
+            max_uncomp,
+            cancel.clone(),
+        )
+        .await?;
         let reader = self.open_reader(ctx).await?;
         let (tx, rx) = mpsc::channel(channel_cap);
         let rt_handle = tokio::runtime::Handle::current();
@@ -689,12 +716,62 @@ enum DecodeDispatch {
     },
 }
 
+async fn prepare_decode_dispatch(
+    meta: Arc<CachedBackupMetadata>,
+    table_id: unbak_core::TableId,
+    projected_cols: Vec<PhysicalColumn>,
+    spec: Option<PartitionSpec>,
+    max_uncomp: usize,
+    cancel: CancellationToken,
+) -> CoreResult<(Vec<PhysicalColumn>, DecodeDispatch)> {
+    tokio::task::spawn_blocking(
+        move || -> CoreResult<(Vec<PhysicalColumn>, DecodeDispatch)> {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            let layout = meta.discovered.layouts.get(&table_id).ok_or_else(|| {
+                CoreError::from(BakError::UnknownTable {
+                    table: table_id.to_string(),
+                })
+            })?;
+            // Resolve targeted LOB page offsets (and v2 chunk indices) ONLY if at least one
+            // projected column is variable-length (ADR 0006).
+            let lob_targets = resolve_projected_lob_targets_cancellable(
+                &meta,
+                layout,
+                &projected_cols,
+                Some(&cancel),
+            )?;
+            // Dispatch into range-read Selective or Streaming paths reusing cached
+            // `meta.container` (never re-reading the full `.bak` or re-running
+            // `BakContainer::parse`).
+            let dispatch = resolve_decode_dispatch(
+                &meta,
+                spec.as_ref(),
+                lob_targets,
+                max_uncomp,
+                Some(&cancel),
+            )?;
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            Ok((projected_cols, dispatch))
+        },
+    )
+    .await
+    .map_err(|_| CoreError::transient("source_mssql_bak", "decode dispatch task aborted"))?
+}
+
 fn resolve_decode_dispatch(
     meta: &CachedBackupMetadata,
     spec: Option<&PartitionSpec>,
     lob_targets: LobTargets,
     max_uncomp: usize,
+    cancel: Option<&CancellationToken>,
 ) -> CoreResult<DecodeDispatch> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(CoreError::Cancelled);
+    }
     match spec {
         Some(PartitionSpec::Selective {
             file_id,
@@ -714,9 +791,11 @@ fn resolve_decode_dispatch(
             };
             match meta.container.format {
                 ContainerFormat::MssqlBakV2 { .. } => {
-                    let target_chunks = meta
-                        .alloc_index
-                        .chunks_for_extent_range(&meta.container, extent_range);
+                    let target_chunks = meta.alloc_index.chunks_for_extent_range_cancellable(
+                        &meta.container,
+                        extent_range,
+                        cancel,
+                    )?;
                     Ok(DecodeDispatch::SelectiveV2 {
                         extent_range,
                         target_chunks,
@@ -758,21 +837,43 @@ fn resolve_decode_dispatch(
 
 /// Resolve targeted LOB chunk indices (for `MSSQLBAK` v2) and LOB page MTF offsets ONLY when at
 /// least one projected column is variable-length (ADR 0006).
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolve_projected_lob_targets(
     meta: &CachedBackupMetadata,
     layout: &TablePhysicalLayout,
     projected_cols: &[PhysicalColumn],
 ) -> LobTargets {
-    let has_projected_var = projected_cols.iter().any(|c| c.leaf_offset < 0);
-    if !has_projected_var || layout.lob_allocation_unit_ids.is_empty() {
-        return LobTargets {
+    resolve_projected_lob_targets_cancellable(meta, layout, projected_cols, None).unwrap_or_else(
+        |_| LobTargets {
             chunks: Vec::new(),
             page_offsets: Vec::new(),
-        };
+        },
+    )
+}
+
+/// Cancellable LOB target resolution for blocking dispatch setup.
+fn resolve_projected_lob_targets_cancellable(
+    meta: &CachedBackupMetadata,
+    layout: &TablePhysicalLayout,
+    projected_cols: &[PhysicalColumn],
+    cancel: Option<&CancellationToken>,
+) -> CoreResult<LobTargets> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(CoreError::Cancelled);
+    }
+    let has_projected_var = projected_cols.iter().any(|c| c.leaf_offset < 0);
+    if !has_projected_var || layout.lob_allocation_unit_ids.is_empty() {
+        return Ok(LobTargets {
+            chunks: Vec::new(),
+            page_offsets: Vec::new(),
+        });
     }
 
     let mut offsets: Vec<u64> = Vec::new();
     for &au in &layout.lob_allocation_unit_ids {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(CoreError::Cancelled);
+        }
         let single_au = HashSet::from([au]);
         let lob_pages = meta.alloc_index.page_set_for_aus(&single_au);
         let before_len = offsets.len();
@@ -796,6 +897,9 @@ fn resolve_projected_lob_targets(
     let lob_chunks = if matches!(meta.container.format, ContainerFormat::MssqlBakV2 { .. }) {
         let mut cset = BTreeSet::new();
         for &off in &offsets {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(CoreError::Cancelled);
+            }
             for c_idx in chunks_overlapping_page(&meta.container, off) {
                 cset.insert(c_idx);
             }
@@ -805,10 +909,10 @@ fn resolve_projected_lob_targets(
         Vec::new()
     };
 
-    LobTargets {
+    Ok(LobTargets {
         chunks: lob_chunks,
         page_offsets: offsets,
-    }
+    })
 }
 
 fn compute_effective_batch_bytes(
@@ -1617,6 +1721,9 @@ impl<'a> SelectiveV2Source<'a> {
         }
         let mut chunk_set = BTreeSet::new();
         for &mtf_off in remaining_pages {
+            if ctx.cancel.is_cancelled() {
+                return Err(BakError::Core(CoreError::Cancelled));
+            }
             for c_idx in chunks_overlapping_page(&self.meta.container, mtf_off) {
                 chunk_set.insert(c_idx);
             }
@@ -3229,187 +3336,260 @@ impl Source for MssqlBakSource {
 
     #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
     async fn plan(&self, ctx: &Ctx, sel: &Selection) -> CoreResult<ReadPlan> {
+        if ctx.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
         let meta = self.ensure_metadata(ctx).await?;
+        let sel_owned = sel.clone();
+        let config = self.config;
+        let source_kind = self.kind();
+        let cancel = ctx.cancel().clone();
 
-        let table_meta = meta.discovered.catalog.table(&sel.table).ok_or_else(|| {
-            CoreError::from(BakError::UnknownTable {
-                table: sel.table.to_string(),
-            })
-        })?;
-        let layout = meta.discovered.layouts.get(&sel.table).ok_or_else(|| {
-            CoreError::from(BakError::UnknownTable {
-                table: sel.table.to_string(),
-            })
-        })?;
-
-        // Validate projection against discovered schema (deny-by-default, ADR 0006).
-        let resolved_projection = sel.projection.resolve(table_meta)?;
-        let resolved_sel = Selection {
-            table: sel.table.clone(),
-            projection: resolved_projection,
-            row_predicate: sel.row_predicate.clone(),
-        };
-
-        let mut warnings = Vec::new();
-        if resolved_sel.row_predicate.is_some() {
-            warnings.push(
-                "row_predicate is not pushed down by mssql-bak; caller must evaluate predicate on output batches"
-                    .to_owned(),
-            );
-        }
-        if meta.fuzzy_report.affected_tables.contains(&sel.table) {
-            warnings.push(format!(
-                "fuzzy backup detected: {} pages modified after checkpoint LSN during backup",
-                meta.fuzzy_report.pages_modified_during_backup
-            ));
-        }
-
-        // Evaluate IAM + PFS selective extent plan for the requested table.
-        let target_aus: HashSet<u64> = layout.allocation_unit_ids.iter().copied().collect();
-        let page_set = meta.alloc_index.page_set_for_aus(&target_aus);
-        let extent_ranges = page_set.extent_ranges(self.config.extents_per_selective_partition);
-
-        let use_selective = match self.config.read_mode {
-            Some(ReadMode::Selective) => !extent_ranges.is_empty(),
-            Some(ReadMode::Streaming | ReadMode::Columnstore) => false,
-            None => {
-                if matches!(meta.container.format, ContainerFormat::MssqlBakV2 { .. })
-                    && !extent_ranges.is_empty()
-                    && !meta.container.chunks.is_empty()
-                    && self.config.chunks_per_partition == DEFAULT_CHUNKS_PER_PARTITION
-                {
-                    let mut unique_chunks = BTreeSet::new();
-                    for &range in &extent_ranges {
-                        for c in meta
-                            .alloc_index
-                            .chunks_for_extent_range(&meta.container, range)
-                        {
-                            unique_chunks.insert(c);
-                        }
-                    }
-                    let frac = unique_chunks.len() as f64 / meta.container.chunks.len() as f64;
-                    !unique_chunks.is_empty() && frac <= self.config.selective_max_chunk_fraction
-                } else {
-                    false
-                }
+        tokio::task::spawn_blocking(move || -> CoreResult<ReadPlan> {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
             }
-        };
 
-        if use_selective {
-            let mut partitions = Vec::with_capacity(extent_ranges.len());
-            let mut all_unique_chunks = BTreeSet::new();
+            let table_meta = meta
+                .discovered
+                .catalog
+                .table(&sel_owned.table)
+                .ok_or_else(|| {
+                    CoreError::from(BakError::UnknownTable {
+                        table: sel_owned.table.to_string(),
+                    })
+                })?;
+            let layout = meta
+                .discovered
+                .layouts
+                .get(&sel_owned.table)
+                .ok_or_else(|| {
+                    CoreError::from(BakError::UnknownTable {
+                        table: sel_owned.table.to_string(),
+                    })
+                })?;
 
-            for range in extent_ranges {
-                let spec = PartitionSpec::Selective {
-                    file_id: range.file_id,
-                    start_extent: range.start_extent,
-                    end_extent: range.end_extent,
-                };
-                let est_bytes = match meta.container.format {
-                    ContainerFormat::MssqlBakV2 { .. } => {
-                        let chunks = meta
-                            .alloc_index
-                            .chunks_for_extent_range(&meta.container, range);
-                        let mut sum = 0u64;
-                        for c_idx in chunks {
-                            all_unique_chunks.insert(c_idx);
-                            if let Some(c) = meta.container.chunks.get(c_idx) {
-                                sum = sum.saturating_add(u64::try_from(c.payload_len).unwrap_or(0));
-                            }
-                        }
-                        sum
-                    }
-                    ContainerFormat::MtfUncompressed => range
-                        .end_extent
-                        .saturating_sub(range.start_extent)
-                        .saturating_mul(8)
-                        .saturating_mul(PAGE_SIZE as u64),
-                };
+            // Validate projection against discovered schema (deny-by-default, ADR 0006).
+            let resolved_projection = sel_owned.projection.resolve(table_meta)?;
+            let resolved_sel = Selection {
+                table: sel_owned.table.clone(),
+                projection: resolved_projection,
+                row_predicate: sel_owned.row_predicate,
+            };
 
-                partitions.push(Partition::new(
-                    self.kind(),
-                    resolved_sel.clone(),
-                    spec,
-                    Some(est_bytes),
+            let mut warnings = Vec::new();
+            if resolved_sel.row_predicate.is_some() {
+                warnings.push(
+                    "row_predicate is not pushed down by mssql-bak; caller must evaluate predicate on output batches"
+                        .to_owned(),
+                );
+            }
+            if meta.fuzzy_report.affected_tables.contains(&sel_owned.table) {
+                warnings.push(format!(
+                    "fuzzy backup detected: {} pages modified after checkpoint LSN during backup",
+                    meta.fuzzy_report.pages_modified_during_backup
                 ));
             }
 
-            let estimated_bytes = match meta.container.format {
-                ContainerFormat::MssqlBakV2 { .. } => all_unique_chunks
-                    .iter()
-                    .filter_map(|&idx| meta.container.chunks.get(idx))
-                    .map(|c| u64::try_from(c.payload_len).unwrap_or(0))
-                    .fold(0u64, u64::saturating_add),
-                ContainerFormat::MtfUncompressed => u64::try_from(page_set.len())
-                    .unwrap_or(0)
-                    .saturating_mul(PAGE_SIZE as u64),
-            };
+            // Evaluate IAM + PFS selective extent plan in a single pass when selective mode is
+            // requested or eligible for automatic selection.
+            let maybe_selective = matches!(config.read_mode, None | Some(ReadMode::Selective));
+            if maybe_selective {
+                if cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                let target_aus: HashSet<u64> =
+                    layout.allocation_unit_ids.iter().copied().collect();
+                let page_set = meta.alloc_index.page_set_for_aus(&target_aus);
+                let extent_ranges = page_set.extent_ranges(config.extents_per_selective_partition);
 
-            return Ok(ReadPlan {
-                mode: ReadMode::Selective,
-                partitions,
-                estimated_bytes: Some(estimated_bytes),
-                estimated_rows: table_meta.estimated_rows,
-                warnings,
-            });
-        }
-
-        // Deterministic streaming partition boundaries (ADR 0010).
-        let partitions = match meta.container.format {
-            ContainerFormat::MtfUncompressed => {
-                let spec = PartitionSpec::Streaming {
-                    stripe: 0,
-                    start_block: 0,
-                    end_block: 1,
+                let (use_selective, per_range_chunks, all_unique_chunks) = match config.read_mode {
+                    Some(ReadMode::Selective) => {
+                        if extent_ranges.is_empty() {
+                            (false, Vec::new(), BTreeSet::new())
+                        } else if matches!(meta.container.format, ContainerFormat::MssqlBakV2 { .. })
+                        {
+                            let mut per_range = Vec::with_capacity(extent_ranges.len());
+                            let mut unique_chunks = BTreeSet::new();
+                            for &range in &extent_ranges {
+                                let chunks = meta.alloc_index.chunks_for_extent_range_cancellable(
+                                    &meta.container,
+                                    range,
+                                    Some(&cancel),
+                                )?;
+                                unique_chunks.extend(chunks.iter().copied());
+                                per_range.push(chunks);
+                            }
+                            (true, per_range, unique_chunks)
+                        } else {
+                            (true, Vec::new(), BTreeSet::new())
+                        }
+                    }
+                    None => {
+                        if matches!(meta.container.format, ContainerFormat::MssqlBakV2 { .. })
+                            && !extent_ranges.is_empty()
+                            && !meta.container.chunks.is_empty()
+                            && config.chunks_per_partition == DEFAULT_CHUNKS_PER_PARTITION
+                        {
+                            let mut per_range = Vec::with_capacity(extent_ranges.len());
+                            let mut unique_chunks = BTreeSet::new();
+                            for &range in &extent_ranges {
+                                let chunks = meta.alloc_index.chunks_for_extent_range_cancellable(
+                                    &meta.container,
+                                    range,
+                                    Some(&cancel),
+                                )?;
+                                unique_chunks.extend(chunks.iter().copied());
+                                per_range.push(chunks);
+                            }
+                            let frac =
+                                unique_chunks.len() as f64 / meta.container.chunks.len() as f64;
+                            let eligible = !unique_chunks.is_empty()
+                                && frac <= config.selective_max_chunk_fraction;
+                            (eligible, per_range, unique_chunks)
+                        } else {
+                            (false, Vec::new(), BTreeSet::new())
+                        }
+                    }
+                    Some(ReadMode::Streaming | ReadMode::Columnstore) => {
+                        (false, Vec::new(), BTreeSet::new())
+                    }
                 };
-                vec![Partition::new(
-                    self.kind(),
-                    resolved_sel,
-                    spec,
-                    Some(meta.container.total_uncompressed_bytes),
-                )]
+
+                if use_selective {
+                    let mut partitions = Vec::with_capacity(extent_ranges.len());
+                    match meta.container.format {
+                        ContainerFormat::MssqlBakV2 { .. } => {
+                            for (range, chunks) in extent_ranges.into_iter().zip(per_range_chunks) {
+                                if cancel.is_cancelled() {
+                                    return Err(CoreError::Cancelled);
+                                }
+                                let spec = PartitionSpec::Selective {
+                                    file_id: range.file_id,
+                                    start_extent: range.start_extent,
+                                    end_extent: range.end_extent,
+                                };
+                                let est_bytes = chunks
+                                    .into_iter()
+                                    .filter_map(|c_idx| meta.container.chunks.get(c_idx))
+                                    .map(|c| u64::try_from(c.payload_len).unwrap_or(0))
+                                    .fold(0u64, u64::saturating_add);
+                                partitions.push(Partition::new(
+                                    source_kind,
+                                    resolved_sel.clone(),
+                                    spec,
+                                    Some(est_bytes),
+                                ));
+                            }
+                        }
+                        ContainerFormat::MtfUncompressed => {
+                            for range in extent_ranges {
+                                if cancel.is_cancelled() {
+                                    return Err(CoreError::Cancelled);
+                                }
+                                let spec = PartitionSpec::Selective {
+                                    file_id: range.file_id,
+                                    start_extent: range.start_extent,
+                                    end_extent: range.end_extent,
+                                };
+                                let est_bytes = range
+                                    .end_extent
+                                    .saturating_sub(range.start_extent)
+                                    .saturating_mul(8)
+                                    .saturating_mul(PAGE_SIZE as u64);
+                                partitions.push(Partition::new(
+                                    source_kind,
+                                    resolved_sel.clone(),
+                                    spec,
+                                    Some(est_bytes),
+                                ));
+                            }
+                        }
+                    }
+
+                    let estimated_bytes = match meta.container.format {
+                        ContainerFormat::MssqlBakV2 { .. } => all_unique_chunks
+                            .iter()
+                            .filter_map(|&idx| meta.container.chunks.get(idx))
+                            .map(|c| u64::try_from(c.payload_len).unwrap_or(0))
+                            .fold(0u64, u64::saturating_add),
+                        ContainerFormat::MtfUncompressed => u64::try_from(page_set.len())
+                            .unwrap_or(0)
+                            .saturating_mul(PAGE_SIZE as u64),
+                    };
+
+                    return Ok(ReadPlan {
+                        mode: ReadMode::Selective,
+                        partitions,
+                        estimated_bytes: Some(estimated_bytes),
+                        estimated_rows: table_meta.estimated_rows,
+                        warnings,
+                    });
+                }
             }
-            ContainerFormat::MssqlBakV2 { .. } => {
-                let total_chunks = meta.container.chunks.len();
-                let step = self.config.chunks_per_partition.max(1);
-                let mut parts = Vec::new();
-                let mut start = 0usize;
-                while start < total_chunks {
-                    let end = start.saturating_add(step).min(total_chunks);
-                    let est_bytes: u64 = meta
-                        .container
-                        .chunks
-                        .get(start..end)
-                        .unwrap_or(&[])
-                        .iter()
-                        .map(|c| u64::try_from(c.payload_len).unwrap_or(u64::MAX))
-                        .fold(0u64, u64::saturating_add);
-                    let start_u64 = u64::try_from(start).unwrap_or(u64::MAX);
-                    let end_u64 = u64::try_from(end).unwrap_or(u64::MAX);
+
+            // Deterministic streaming partition boundaries (ADR 0010).
+            let partitions = match meta.container.format {
+                ContainerFormat::MtfUncompressed => {
                     let spec = PartitionSpec::Streaming {
                         stripe: 0,
-                        start_block: start_u64,
-                        end_block: end_u64,
+                        start_block: 0,
+                        end_block: 1,
                     };
-                    parts.push(Partition::new(
-                        self.kind(),
-                        resolved_sel.clone(),
+                    vec![Partition::new(
+                        source_kind,
+                        resolved_sel,
                         spec,
-                        Some(est_bytes),
-                    ));
-                    start = end;
+                        Some(meta.container.total_uncompressed_bytes),
+                    )]
                 }
-                parts
-            }
-        };
+                ContainerFormat::MssqlBakV2 { .. } => {
+                    let total_chunks = meta.container.chunks.len();
+                    let step = config.chunks_per_partition.max(1);
+                    let mut parts = Vec::new();
+                    let mut start = 0usize;
+                    while start < total_chunks {
+                        if cancel.is_cancelled() {
+                            return Err(CoreError::Cancelled);
+                        }
+                        let end = start.saturating_add(step).min(total_chunks);
+                        let est_bytes: u64 = meta
+                            .container
+                            .chunks
+                            .get(start..end)
+                            .unwrap_or(&[])
+                            .iter()
+                            .map(|c| u64::try_from(c.payload_len).unwrap_or(u64::MAX))
+                            .fold(0u64, u64::saturating_add);
+                        let start_u64 = u64::try_from(start).unwrap_or(u64::MAX);
+                        let end_u64 = u64::try_from(end).unwrap_or(u64::MAX);
+                        let spec = PartitionSpec::Streaming {
+                            stripe: 0,
+                            start_block: start_u64,
+                            end_block: end_u64,
+                        };
+                        parts.push(Partition::new(
+                            source_kind,
+                            resolved_sel.clone(),
+                            spec,
+                            Some(est_bytes),
+                        ));
+                        start = end;
+                    }
+                    parts
+                }
+            };
 
-        Ok(ReadPlan {
-            mode: ReadMode::Streaming,
-            partitions,
-            estimated_bytes: Some(meta.container.total_uncompressed_bytes),
-            estimated_rows: table_meta.estimated_rows,
-            warnings,
+            Ok(ReadPlan {
+                mode: ReadMode::Streaming,
+                partitions,
+                estimated_bytes: Some(meta.container.total_uncompressed_bytes),
+                estimated_rows: table_meta.estimated_rows,
+                warnings,
+            })
         })
+        .await
+        .map_err(|_| CoreError::transient("source_mssql_bak", "plan task aborted"))?
     }
 
     async fn read(&self, ctx: &Ctx, part: &Partition) -> CoreResult<SendableBatchStream> {
@@ -4935,5 +5115,129 @@ mod tests {
         }
         assert_eq!(collect_id_note_rows(&mtf_batches), fixture.expected);
         assert_eq!(mtf_budget.stats().in_use, 0);
+    }
+
+    #[tokio::test]
+    async fn plan_none_and_explicit_selective_produce_identical_read_plan() {
+        let fixture = build_four_mode_lob_fixture();
+        let sel = Selection::new(
+            fixture.table_id.clone(),
+            Projection::for_table(&fixture.table_id, vec!["id".to_owned(), "note".to_owned()])
+                .expect("projection"),
+        );
+
+        let ctx = Ctx::new(
+            RunId::new("plan-parity-test"),
+            Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+
+        let auto_source =
+            MssqlBakSource::from_bytes(fixture.v2.clone()).with_config(MssqlBakConfig {
+                read_mode: None,
+                selective_max_chunk_fraction: 1.0,
+                ..MssqlBakConfig::default()
+            });
+        let explicit_source =
+            MssqlBakSource::from_bytes(fixture.v2.clone()).with_config(MssqlBakConfig {
+                read_mode: Some(ReadMode::Selective),
+                selective_max_chunk_fraction: 1.0,
+                ..MssqlBakConfig::default()
+            });
+
+        let auto_plan = auto_source.plan(&ctx, &sel).await.expect("auto plan");
+        let explicit_plan = explicit_source
+            .plan(&ctx, &sel)
+            .await
+            .expect("explicit plan");
+
+        assert_eq!(auto_plan.mode, ReadMode::Selective);
+        assert_eq!(explicit_plan.mode, ReadMode::Selective);
+        assert_eq!(auto_plan.estimated_bytes, explicit_plan.estimated_bytes);
+        assert_eq!(auto_plan.estimated_rows, explicit_plan.estimated_rows);
+        assert_eq!(auto_plan.warnings, explicit_plan.warnings);
+        assert_eq!(auto_plan.partitions.len(), explicit_plan.partitions.len());
+        assert_ne!(auto_plan.partitions.len(), 0);
+
+        for (lhs, rhs) in auto_plan
+            .partitions
+            .iter()
+            .zip(explicit_plan.partitions.iter())
+        {
+            assert_eq!(lhs.id, rhs.id);
+            assert_eq!(lhs.spec, rhs.spec);
+            assert_eq!(lhs.estimated_bytes, rhs.estimated_bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn blocking_plan_stats_and_dispatch_honor_cancellation_and_errors() {
+        let fixture = build_four_mode_lob_fixture();
+        let sel = Selection::new(
+            fixture.table_id.clone(),
+            Projection::for_table(&fixture.table_id, vec!["id".to_owned(), "note".to_owned()])
+                .expect("projection"),
+        );
+
+        let source = MssqlBakSource::from_bytes(fixture.v2.clone()).with_config(MssqlBakConfig {
+            read_mode: Some(ReadMode::Selective),
+            ..MssqlBakConfig::default()
+        });
+
+        let ok_ctx = Ctx::new(
+            RunId::new("blocking-ok"),
+            Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+        let plan = source.plan(&ok_ctx, &sel).await.expect("plan");
+        let part = plan.partitions.first().expect("partition");
+
+        // Pre-cancelled context must fail with CoreError::Cancelled across plan, stats, and read.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let cancel_ctx = Ctx::new(
+            RunId::new("blocking-cancel"),
+            Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget")),
+            cancelled,
+        );
+        assert!(matches!(
+            source.plan(&cancel_ctx, &sel).await,
+            Err(CoreError::Cancelled)
+        ));
+        assert!(matches!(
+            source.selective_read_stats(&cancel_ctx, part).await,
+            Err(CoreError::Cancelled)
+        ));
+        assert!(matches!(
+            source.read(&cancel_ctx, part).await,
+            Err(CoreError::Cancelled)
+        ));
+
+        // Validation errors inside spawn_blocking must propagate identically.
+        let missing_table = unbak_core::TableId::new("dbo", "does_not_exist");
+        let bad_sel = Selection::new(
+            missing_table.clone(),
+            Projection::for_table(&missing_table, vec!["id".to_owned()]).expect("proj"),
+        );
+        let plan_err = source
+            .plan(&ok_ctx, &bad_sel)
+            .await
+            .expect_err("unknown table must fail");
+        assert_eq!(plan_err.kind(), unbak_core::ErrorKind::Data);
+
+        let bad_part = Partition::new(
+            source.kind(),
+            sel.clone(),
+            PartitionSpec::Selective {
+                file_id: 1,
+                start_extent: 10,
+                end_extent: 10,
+            },
+            None,
+        );
+        let Err(read_err) = source.read(&ok_ctx, &bad_part).await else {
+            panic!("inverted selective partition must fail");
+        };
+        assert_eq!(read_err.kind(), unbak_core::ErrorKind::Data);
     }
 }

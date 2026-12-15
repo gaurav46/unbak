@@ -1020,7 +1020,7 @@ const CLINICAL_SUGGESTIONS: SuggestionSeed[] = [
   },
 ];
 
-export interface MockPersonalApiToken {
+interface MockPersonalApiToken {
   id: string;
   user_id: string;
   name: string;

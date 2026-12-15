@@ -105,6 +105,60 @@ def _create_valid_fixture(root: Path) -> None:
     )
     _write(
         root,
+        "crates/unbak-core/src/classification.rs",
+        "pub enum ClassificationLabel {\n"
+        "    PhiDirect,\n"
+        "    Public,\n"
+        "    FreeTextPossiblePhi,\n"
+        "}\n"
+        "impl ClassificationLabel {\n"
+        "    pub const ALL: [Self; 3] = [\n"
+        "        Self::PhiDirect,\n"
+        "        Self::Public,\n"
+        "        Self::FreeTextPossiblePhi,\n"
+        "    ];\n"
+        "    pub const fn as_str(self) -> &'static str {\n"
+        "        match self {\n"
+        '            Self::PhiDirect => "phi.direct",\n'
+        '            Self::Public => "public",\n'
+        '            Self::FreeTextPossiblePhi => "free_text_possible_phi",\n'
+        "        }\n"
+        "    }\n"
+        "}\n",
+    )
+    _write(
+        root,
+        "docs/plan/03-governance-deid.md",
+        "# Governance\n\n"
+        "## 3.2 Sensitive-data detection\n\n"
+        "Labels: `phi.direct`, `public`, `free_text_possible_phi`.\n\n"
+        "## 3.6 UI surfaces (React)\n\n"
+        "The authenticated React app wires 3 authenticated screens:\n\n"
+        "1. **Connections & Snapshots** (`ConnectionsSnapshotsScreen`): sources and sinks.\n"
+        "2. **Users & Access** (`UserManagementScreen`): users and roles.\n"
+        "3. **Security & Audit** (`SecurityAuditScreen`): PQC keys and audit verification.\n",
+    )
+    _write(
+        root,
+        "docs/deck/source/slides/screens.html",
+        '<section id="screens">\n'
+        '<div class="head"><h2>Three authenticated screens, all shipped</h2></div>\n'
+        "<table>\n"
+        '<tr class="hd"><th>Screen</th><th>What it does</th></tr>\n'
+        "<tr><td>Connections &amp; Snapshots</td><td>Sources and sinks</td></tr>\n"
+        "<tr><td>Users &amp; Access</td><td>Users and roles</td></tr>\n"
+        "<tr><td>Security &amp; Audit</td><td>PQC keys and audit verification</td></tr>\n"
+        "</table>\n"
+        "</section>\n",
+    )
+    _write(
+        root,
+        "deploy/README.md",
+        "# Deploy\n\n"
+        "Uses HMAC-SHA256 / 8-round mixed-radix Feistel FPE tokenization.\n",
+    )
+    _write(
+        root,
         "crates/unbak-worker/README.md",
         "# unbak-worker\n\n"
         "Supports `--memory-limit-bytes` and `--poll-interval-ms`.\n",
@@ -281,6 +335,132 @@ struct SampleArgs {
             self.assertTrue(
                 any("--removed-worker-flag" in err and "unbak-worker" in err for err in errors),
                 msg=f"expected --removed-worker-flag error, got {errors}",
+            )
+
+    def test_plan_doc_stale_screen_count_and_missing_screen_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "docs/plan/03-governance-deid.md",
+                "# Governance\n\n"
+                "## 3.2 Sensitive-data detection\n\n"
+                "Labels: `phi.direct`, `public`, `free_text_possible_phi`.\n\n"
+                "## 3.6 UI surfaces (React)\n\n"
+                "The authenticated React app wires two screens:\n\n"
+                "1. **Connections & Snapshots** (`ConnectionsSnapshotsScreen`): sources and sinks.\n"
+                "2. **Users & Access** (`UserManagementScreen`): users and roles.\n",
+            )
+            _, errors = check_doc_sync.check_ui_screens(root)
+            self.assertTrue(
+                any("docs/plan/03-governance-deid.md:9" in err and "two screens" in err for err in errors),
+                msg=f"expected stale plan prose count error, got {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "docs/plan/03-governance-deid.md" in err and "SecurityAuditScreen.tsx" in err
+                    for err in errors
+                ),
+                msg=f"expected missing SecurityAuditScreen.tsx plan entry error, got {errors}",
+            )
+
+    def test_deck_slide_stale_screen_count_and_row_count_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "docs/deck/source/slides/screens.html",
+                '<section id="screens">\n'
+                '<div class="head"><h2>Two screens, both in the MVP</h2></div>\n'
+                "<table>\n"
+                '<tr class="hd"><th>Screen</th><th>What it does</th></tr>\n'
+                "<tr><td>Connections &amp; Snapshots</td><td>Sources and sinks</td></tr>\n"
+                "<tr><td>Users &amp; Access</td><td>Users and roles</td></tr>\n"
+                "</table>\n"
+                "</section>\n",
+            )
+            _, errors = check_doc_sync.check_ui_screens(root)
+            self.assertTrue(
+                any("docs/deck/source/slides/screens.html:2" in err and "Two screens" in err for err in errors),
+                msg=f"expected stale deck heading count error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/deck/source/slides/screens.html: lists 2 screen row(s)" in err for err in errors),
+                msg=f"expected deck row count mismatch error, got {errors}",
+            )
+
+    def test_missing_classification_label_in_plan_labels_list_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "docs/plan/03-governance-deid.md",
+                "# Governance\n\n"
+                "## 3.2 Sensitive-data detection\n\n"
+                "| Free-text | Flagged `free_text_possible_phi`. |\n\n"
+                "Labels: `phi.direct`, `public`.\n",
+            )
+            _, errors = check_doc_sync.check_classification_labels(root)
+            self.assertEqual(len(errors), 1, msg=f"unexpected errors: {errors}")
+            self.assertIn("docs/plan/03-governance-deid.md:7", errors[0])
+            self.assertIn("free_text_possible_phi", errors[0])
+
+    def test_banned_legacy_engine_terms_fail_and_adr_is_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "docs/plan/03-governance-deid.md",
+                "# Governance\n\nUses FF3-1 and DataFusion.\n",
+            )
+            _write(
+                root,
+                "docs/deck/source/slides/deid.html",
+                "<section><p>FF3-1 format-preserving encryption</p></section>\n",
+            )
+            _write(
+                root,
+                "docs/deck/source/slides/row-rules.html",
+                "<section><aside>Predicates are DataFusion expressions.</aside></section>\n",
+            )
+            _write(
+                root,
+                "deploy/README.md",
+                "# Deploy\n\nPerforms HMAC/FF3-1 tokenization.\n",
+            )
+            _write(
+                root,
+                "docs/adr/0004-historical.md",
+                "# Historical ADR\n\nOriginally considered FF3-1 and DataFusion.\n",
+            )
+            _, errors = check_doc_sync.check_banned_terms(root)
+            self.assertTrue(
+                any("docs/plan/03-governance-deid.md:3" in err and "FF3-1" in err for err in errors),
+                msg=f"expected plan FF3-1 error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/plan/03-governance-deid.md:3" in err and "DataFusion" in err for err in errors),
+                msg=f"expected plan DataFusion error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/deck/source/slides/deid.html:1" in err and "FF3-1" in err for err in errors),
+                msg=f"expected deck FF3-1 error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/deck/source/slides/row-rules.html:1" in err and "DataFusion" in err for err in errors),
+                msg=f"expected deck DataFusion error, got {errors}",
+            )
+            self.assertTrue(
+                any("deploy/README.md:3" in err and "FF3-1" in err for err in errors),
+                msg=f"expected deploy README FF3-1 error, got {errors}",
+            )
+            self.assertFalse(
+                any("docs/adr/" in err for err in errors),
+                msg=f"expected docs/adr/ to be excluded, got {errors}",
             )
 
 

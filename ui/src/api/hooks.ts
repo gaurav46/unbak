@@ -863,6 +863,14 @@ export function useKeys(enabled = true) {
   });
 }
 
+export function useKeyMetadata(enabled = true) {
+  return useQuery({
+    queryKey: ['keys', 'metadata'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/keys/metadata', { signal }),
+  });
+}
+
 export function useCreateKey() {
   const queryClient = useQueryClient();
   return useMutation({
