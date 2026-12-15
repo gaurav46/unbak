@@ -1,4 +1,4 @@
-//! Live Docker ClickHouse 24.8 round-trip smoke test (`#[ignore]`).
+//! Live Docker ClickHouse 26.7 round-trip smoke test (`#[ignore]`).
 //!
 //! Runs with:
 //! `cargo test -p sink-clickhouse --all-features --locked -- --ignored smoke_`
@@ -26,7 +26,8 @@ use unbak_core::{
 };
 use unbak_types::LogicalType;
 
-const CLICKHOUSE_IMAGE: &str = "clickhouse/clickhouse-server:24.8-alpine";
+// Keep in step with the `clickhouse` service in deploy/docker-compose.yml (tag and digest).
+const CLICKHOUSE_IMAGE: &str = "clickhouse/clickhouse-server:26.7-alpine@sha256:6bbe0bff74fb1456b8113c30371aea860c5a8c7a84116b5b5508999ff838c474";
 const ADMIN_USER: &str = "default";
 const ADMIN_PASS: &str = "unbak_synthetic_admin_pw";
 const WRITER_USER: &str = "unbak_writer";
@@ -136,7 +137,7 @@ async fn ch_query_admin(client: &reqwest::Client, endpoint: &str, sql: &str) -> 
 }
 
 #[tokio::test]
-#[ignore = "requires Docker (clickhouse/clickhouse-server:24.8-alpine); run in integration-smoke"]
+#[ignore = "requires Docker (clickhouse/clickhouse-server:26.7-alpine); run in integration-smoke"]
 async fn smoke_clickhouse_native_roundtrip() {
     let (_guard, endpoint) = start_clickhouse_container().await;
     let client = reqwest::Client::builder()
@@ -420,6 +421,8 @@ async fn smoke_clickhouse_native_roundtrip() {
     assert_eq!(stage_exists.trim(), "0", "staging table must be dropped");
 
     // 4. Query target table back and assert 100% exact cell-by-cell round-trip equality!
+    // ClickHouse 25.8 changed the default of `output_format_json_quote_64bit_integers` to 0, so
+    // the query sets it explicitly: 64-bit integers stay JSON strings on every server version.
     let json_rows_text = ch_query_admin(
         &client,
         &endpoint,
@@ -448,6 +451,7 @@ async fn smoke_clickhouse_native_roundtrip() {
             `c_ts_ns` \
          FROM `default`.`smoke_roundtrip` \
          ORDER BY `id` \
+         SETTINGS output_format_json_quote_64bit_integers = 1 \
          FORMAT JSONEachRow",
     )
     .await;

@@ -907,6 +907,12 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/keys/metadata",
+        json!({
+            "get": op("getKeyMetadata", "keys", "Get active KEK metadata (keys:read or keys:manage; never exposes key bytes)", true, json!([]), None, "200", ref_schema("KeyMetadataResponse"))
+        }),
+    );
+    add(
         "/api/keys/{id}/rotate",
         json!({ "post": op("rotateKey", "keys", "Rotate an envelope-encrypted secret version/KEK (keys:manage)", true, json!([id_param]), Some(req_body("RotateSecretRequest")), "200", ref_schema("SecretRef")) }),
     );
@@ -1551,14 +1557,24 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "KeyMetadataResponse",
+        json!({
+            "type": "object",
+            "required": ["active_kek_id"],
+            "properties": {
+                "active_kek_id": { "type": "string" }
+            }
+        }),
+    );
+    add(
         "CreateSecretRequest",
         json!({
             "type": "object",
-            "required": ["name", "purpose", "kek_id"],
+            "required": ["name", "purpose"],
             "properties": {
                 "name": { "type": "string" },
                 "purpose": { "type": "string" },
-                "kek_id": { "type": "string" },
+                "kek_id": { "type": ["string", "null"] },
                 "ciphertext_hex": { "type": ["string", "null"] },
                 "wrapped_dek_hex": { "type": ["string", "null"] },
                 "pqc_encrypted_secret": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }

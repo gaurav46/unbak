@@ -71,6 +71,59 @@ test.describe('Catalog Explorer accessibility', () => {
     }
   });
 
+  test('reflows without horizontal overflow at 320x568 on /catalog and /catalog?view=changes', async ({
+    page,
+  }) => {
+    await signInAsSteward(page);
+    await openCatalogExplorer(page);
+    await page.setViewportSize({ width: 320, height: 568 });
+
+    await expect(page).toHaveURL(/\/catalog(\?|$)/);
+    await expect(page).not.toHaveURL(/view=changes/);
+    await expect(page.getByRole('heading', { name: 'dbo.Patients' })).toBeVisible();
+    const connectionSelect = page.getByLabel('Connection', { exact: true });
+    const snapshotSelect = page.getByLabel('Snapshot', { exact: true });
+    await expect(connectionSelect).toBeVisible();
+    await expect(snapshotSelect).toBeVisible();
+
+    const treeMetrics = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+    }));
+    expect(treeMetrics.scrollWidth).toBeLessThanOrEqual(treeMetrics.clientWidth);
+
+    const connectionBox = await connectionSelect.boundingBox();
+    const snapshotBox = await snapshotSelect.boundingBox();
+    expect(connectionBox).not.toBeNull();
+    expect(snapshotBox).not.toBeNull();
+    expect((connectionBox?.x ?? 0) + (connectionBox?.width ?? 0)).toBeLessThanOrEqual(
+      treeMetrics.clientWidth,
+    );
+    expect((snapshotBox?.x ?? 0) + (snapshotBox?.width ?? 0)).toBeLessThanOrEqual(
+      treeMetrics.clientWidth,
+    );
+
+    await page.getByRole('tab', { name: /schema changes/i }).click();
+    await expect(page).toHaveURL(/\/catalog\?.*view=changes/);
+    await expect(page.getByRole('tab', { name: /schema changes/i })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    await expect(page.getByTestId('baseline-snapshot-label')).toBeVisible();
+
+    const changesMetrics = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+    }));
+    expect(changesMetrics.scrollWidth).toBeLessThanOrEqual(changesMetrics.clientWidth);
+
+    const baselineBox = await page.getByTestId('baseline-snapshot-label').boundingBox();
+    expect(baselineBox).not.toBeNull();
+    expect((baselineBox?.x ?? 0) + (baselineBox?.width ?? 0)).toBeLessThanOrEqual(
+      changesMetrics.clientWidth,
+    );
+  });
+
   test('supports keyboard scrolling via Tab and ArrowDown on WideClinicalRegistry', async ({
     page,
   }) => {
