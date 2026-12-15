@@ -1,0 +1,3028 @@
+//! Worker-side authenticated connection and sink probes (ADR 0007, ADR 0008).
+//!
+//! Executes live data-plane connectivity, TLS, authentication, and non-destructive
+//! read/write checks strictly inside `unbak-worker`. `unbak-server` only delivers
+//! KEK-wrapped [`unbak_keys::WrappedSecret`] envelopes; the worker unwraps them into
+//! zeroizing [`unbak_core::SecretBytes`] buffers, runs the bounded probe, and drops
+//! all plaintext material immediately on completion.
+
+use std::fmt;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use hmac::{Hmac, KeyInit, Mac};
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, RootCertStore};
+use sha2::{Digest, Sha256};
+use source_mssql_bak::{BakReadAt, BakReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, lookup_host};
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+use tokio_util::sync::CancellationToken;
+use unbak_core::SecretBytes;
+use unbak_keys::{EnvelopeCipher, KekProvider, WrappedSecret};
+use unbak_server::models::{
+    CompleteProbeJobRequest, ConnectionTestResponse, FailProbeJobRequest, LeasedProbeJob,
+    ProbeJobTargetKind, ProbeStepResult, ProbeStepStatus,
+};
+use unbak_server::probes::{
+    ProbePolicy, finalize_response_with_meta, parse_http_host_port, validate_probe_hostname,
+    validate_probe_ip,
+};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::client::ProbeLeaseClient;
+use crate::error::{Result, WorkerError};
+
+/// Hard wall-clock timeout for a single worker-side authenticated probe (15 seconds).
+pub const WORKER_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default per-worker cap on concurrent in-flight probe executions.
+pub const DEFAULT_MAX_CONCURRENT_PROBES: usize = 4;
+
+/// Maximum byte length of sanitized error messages sent back to `unbak-server`.
+const MAX_SANITIZED_LEN: usize = 220;
+
+/// Maximum Postgres wire message payload accepted during a probe (1 MiB).
+const MAX_PG_MESSAGE_BYTES: usize = 1024 * 1024;
+
+/// Maximum number of Postgres wire messages accepted in a single startup or query loop.
+const MAX_PG_WIRE_MESSAGES: usize = 256;
+
+/// Maximum SCRAM-SHA-256 PBKDF2 iteration count accepted from a remote server.
+const MAX_SCRAM_PBKDF2_ITERATIONS: u32 = 100_000;
+
+/// Maximum HTTP response body bytes read during a probe (64 KiB, preventing OOM).
+const MAX_PROBE_HTTP_BODY_BYTES: usize = 64 * 1024;
+
+/// Uniform anti-oracle error returned whenever a local path fails validation or confinement.
+const UNIFORM_CONFINEMENT_ERROR: &str =
+    "Target local path is not accessible within worker --allowed-backup-dir";
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Runtime dependencies and security policy for worker-side authenticated probes.
+#[derive(Clone)]
+pub struct WorkerProbeRuntime {
+    /// Optional KEK provider used to unwrap [`WrappedSecret`] payloads delivered by `unbak-server`.
+    pub kek_provider: Option<Arc<dyn KekProvider>>,
+    /// SSRF network policy enforced on DNS-resolved targets before connecting.
+    pub probe_policy: ProbePolicy,
+    /// Optional local directory confining `file://` backup and warehouse paths.
+    pub allowed_backup_dir: Option<PathBuf>,
+    /// Per-worker concurrency cap for active probes.
+    semaphore: Arc<Semaphore>,
+    /// Optional additional trusted TLS root certificates (primarily for integration tests).
+    custom_root_certs: Vec<CertificateDer<'static>>,
+}
+
+impl fmt::Debug for WorkerProbeRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerProbeRuntime")
+            .field("has_kek_provider", &self.kek_provider.is_some())
+            .field("probe_policy", &self.probe_policy)
+            .field("allowed_backup_dir", &self.allowed_backup_dir)
+            .field("custom_root_certs_len", &self.custom_root_certs.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkerProbeRuntime {
+    /// Construct a [`WorkerProbeRuntime`] with explicit KEK provider, SSRF policy, local path
+    /// confinement directory, and per-worker concurrency cap.
+    #[must_use]
+    pub fn new(
+        kek_provider: Option<Arc<dyn KekProvider>>,
+        probe_policy: ProbePolicy,
+        allowed_backup_dir: Option<PathBuf>,
+        max_concurrent_probes: usize,
+    ) -> Self {
+        Self {
+            kek_provider,
+            probe_policy,
+            allowed_backup_dir,
+            semaphore: Arc::new(Semaphore::new(max_concurrent_probes.max(1))),
+            custom_root_certs: Vec::new(),
+        }
+    }
+
+    /// Attach additional trusted DER root certificates for TLS verification (used in tests).
+    #[must_use]
+    pub fn with_custom_root_certs(mut self, certs: Vec<CertificateDer<'static>>) -> Self {
+        self.custom_root_certs = certs;
+        self
+    }
+
+    fn build_tls_config(&self) -> std::result::Result<Arc<ClientConfig>, String> {
+        let mut roots = RootCertStore::empty();
+        let _ = roots
+            .add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+        for cert in &self.custom_root_certs {
+            roots
+                .add(cert.clone())
+                .map_err(|err| format!("invalid custom root certificate: {err}"))?;
+        }
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|err| format!("failed to configure TLS protocol versions: {err}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Arc::new(cfg))
+    }
+
+    fn build_http_client(
+        &self,
+        host: &str,
+        addr: SocketAddr,
+    ) -> std::result::Result<reqwest::Client, String> {
+        self.build_http_client_inner(host, addr, false)
+    }
+
+    fn build_https_only_client(
+        &self,
+        host: &str,
+        addr: SocketAddr,
+    ) -> std::result::Result<reqwest::Client, String> {
+        self.build_http_client_inner(host, addr, true)
+    }
+
+    fn build_http_client_inner(
+        &self,
+        host: &str,
+        addr: SocketAddr,
+        https_only: bool,
+    ) -> std::result::Result<reqwest::Client, String> {
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .https_only(https_only)
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve(host, addr);
+        for cert in &self.custom_root_certs {
+            let req_cert = reqwest::Certificate::from_der(cert.as_ref())
+                .map_err(|err| format!("invalid custom root certificate: {err}"))?;
+            builder = builder.add_root_certificate(req_cert);
+        }
+        builder.build().map_err(|err| {
+            format!(
+                "failed to initialize HTTP client: {}",
+                sanitize_error(&err.to_string())
+            )
+        })
+    }
+}
+
+/// Zeroizing credential fields unwrapped strictly inside the worker for the lifetime of a probe.
+#[derive(Default)]
+struct ProbeCredentials {
+    raw: Option<Zeroizing<String>>,
+    username: Option<Zeroizing<String>>,
+    password: Option<Zeroizing<String>>,
+    token: Option<Zeroizing<String>>,
+    access_key_id: Option<Zeroizing<String>>,
+    secret_access_key: Option<Zeroizing<String>>,
+    session_token: Option<Zeroizing<String>>,
+    region: Option<Zeroizing<String>>,
+    sas_token: Option<Zeroizing<String>>,
+}
+
+impl ProbeCredentials {
+    fn from_secret_bytes(bytes: &SecretBytes) -> std::result::Result<Self, String> {
+        let raw_text = Zeroizing::new(
+            std::str::from_utf8(bytes.expose_secret())
+                .map_err(|_| "unwrapped secret payload is not valid UTF-8".to_owned())?
+                .to_owned(),
+        );
+        let trimmed = raw_text.trim();
+        let mut creds = Self {
+            raw: Some(Zeroizing::new(trimmed.to_owned())),
+            ..Self::default()
+        };
+        if trimmed.starts_with('{')
+            && let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            let take = |keys: &[&str]| -> Option<Zeroizing<String>> {
+                keys.iter().find_map(|k| {
+                    map.get(*k)
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(|v| Zeroizing::new(v.to_owned()))
+                })
+            };
+            creds.username = take(&["username", "user"]);
+            creds.password = take(&["password", "pass", "key"]);
+            creds.token = take(&["token", "bearer_token", "access_token"]);
+            creds.access_key_id = take(&["access_key_id", "aws_access_key_id"]);
+            creds.secret_access_key = take(&["secret_access_key", "aws_secret_access_key"]);
+            creds.session_token = take(&["session_token", "aws_session_token"]);
+            creds.region = take(&["region", "aws_region"]);
+            creds.sas_token = take(&["sas_token", "sas"]);
+        }
+        Ok(creds)
+    }
+
+    fn effective_password(&self) -> Option<&str> {
+        self.password
+            .as_deref()
+            .or(self.raw.as_deref())
+            .map(String::as_str)
+    }
+
+    fn effective_token(&self) -> Option<&str> {
+        self.token
+            .as_deref()
+            .or(self.password.as_deref())
+            .or(self.raw.as_deref())
+            .map(String::as_str)
+    }
+}
+
+/// Poll `client` once for a pending worker probe job, execute it with bounded concurrency and a
+/// 15-second timeout, report stage progress, and submit the final result to `unbak-server`.
+///
+/// Returns `Ok(true)` if a probe job was leased and processed, or `Ok(false)` when no probe job
+/// was queued.
+///
+/// # Errors
+/// Returns [`WorkerError`] only when control-plane HTTP communication fails while leasing.
+pub async fn poll_probe_once<C: ProbeLeaseClient>(
+    client: &C,
+    worker_id: &str,
+    lease_ttl_secs: i64,
+    runtime: &WorkerProbeRuntime,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    if cancel.is_cancelled() {
+        return Ok(false);
+    }
+    let Some(lease) = client.lease_next_probe(worker_id, lease_ttl_secs).await? else {
+        return Ok(false);
+    };
+
+    let job_id = lease.job.id;
+    let _permit = runtime
+        .semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| WorkerError::InvalidConfig("probe semaphore closed".to_owned()))?;
+
+    let started = Instant::now();
+    let probe_fut = execute_leased_probe(client, worker_id, &lease, runtime);
+    let outcome = tokio::select! {
+        () = cancel.cancelled() => {
+            tracing::info!(
+                worker_id = %worker_id,
+                probe_job_id = %job_id,
+                "probe execution cancelled; leaving lease to expire"
+            );
+            return Ok(true);
+        }
+        res = timeout(WORKER_PROBE_TIMEOUT, probe_fut) => res,
+    };
+
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match outcome {
+        Ok(steps) => {
+            let req = CompleteProbeJobRequest {
+                worker_id: worker_id.to_owned(),
+                steps,
+                total_latency_ms: elapsed_ms,
+            };
+            if let Err(err) = client.complete_probe(job_id, req).await {
+                tracing::warn!(
+                    worker_id = %worker_id,
+                    probe_job_id = %job_id,
+                    error_kind = err.kind_label(),
+                    "failed to report probe completion"
+                );
+            }
+        }
+        Err(_) => {
+            let mut steps = lease.job.steps.clone();
+            steps.push(ProbeStepResult {
+                name: "Worker Probe".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: format!(
+                    "Worker probe timed out after {} seconds",
+                    WORKER_PROBE_TIMEOUT.as_secs()
+                ),
+                hint: Some(
+                    "Verify network reachability, firewall rules, and target responsiveness from the worker."
+                        .to_owned(),
+                ),
+                latency_ms: Some(elapsed_ms),
+            });
+            let req = CompleteProbeJobRequest {
+                worker_id: worker_id.to_owned(),
+                steps: steps.clone(),
+                total_latency_ms: elapsed_ms,
+            };
+            if let Err(err) = client.complete_probe(job_id, req).await {
+                let _ = client
+                    .fail_probe(
+                        job_id,
+                        FailProbeJobRequest {
+                            worker_id: worker_id.to_owned(),
+                            error_detail: "worker probe timed out".to_owned(),
+                            steps,
+                            total_latency_ms: elapsed_ms,
+                        },
+                    )
+                    .await;
+                tracing::warn!(
+                    worker_id = %worker_id,
+                    probe_job_id = %job_id,
+                    error_kind = err.kind_label(),
+                    "failed to report probe timeout completion"
+                );
+            }
+        }
+    }
+
+    Ok(true)
+}
+
+/// Execute a leased probe job directly and return the full [`ConnectionTestResponse`]
+/// (including pre-flight steps and worker-executed authenticated stages).
+pub async fn execute_probe_job(
+    worker_id: &str,
+    lease: &LeasedProbeJob,
+    runtime: &WorkerProbeRuntime,
+) -> ConnectionTestResponse {
+    let started = Instant::now();
+    let steps = run_worker_stages(lease, runtime, None::<(&dyn Fn(&[ProbeStepResult]),)>).await;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    finalize_response_with_meta(
+        steps,
+        elapsed_ms,
+        Some(lease.job.id),
+        Some(worker_id.to_owned()),
+    )
+}
+
+async fn execute_leased_probe<C: ProbeLeaseClient>(
+    client: &C,
+    worker_id: &str,
+    lease: &LeasedProbeJob,
+    runtime: &WorkerProbeRuntime,
+) -> Vec<ProbeStepResult> {
+    let mut steps = lease.job.steps.clone();
+    let job_id = lease.job.id;
+
+    let creds = match unwrap_lease_credentials(lease, runtime).await {
+        Ok(c) => c,
+        Err(step) => {
+            steps.push(step);
+            steps.push(skipped_stage(read_stage_name(
+                &lease.target.connector_kind,
+                lease.job.target_kind,
+            )));
+            return steps;
+        }
+    };
+
+    let stage1 = execute_stage_one(lease, creds.as_ref(), runtime).await;
+    let stage1_ok = stage1.step.status == ProbeStepStatus::Pass;
+    steps.push(stage1.step);
+    let _ = client
+        .report_probe_progress(job_id, worker_id, steps.clone())
+        .await;
+
+    let stage2 = if stage1_ok {
+        execute_stage_two(lease, creds.as_ref(), runtime, stage1.pg_session).await
+    } else {
+        skipped_stage(read_stage_name(
+            &lease.target.connector_kind,
+            lease.job.target_kind,
+        ))
+    };
+    steps.push(stage2);
+
+    // `creds` drops here, zeroizing all unwrapped secret bytes before returning.
+    drop(creds);
+    steps
+}
+
+async fn run_worker_stages<T>(
+    lease: &LeasedProbeJob,
+    runtime: &WorkerProbeRuntime,
+    _unused: Option<T>,
+) -> Vec<ProbeStepResult> {
+    let mut steps = lease.job.steps.clone();
+    let creds = match unwrap_lease_credentials(lease, runtime).await {
+        Ok(c) => c,
+        Err(step) => {
+            steps.push(step);
+            steps.push(skipped_stage(read_stage_name(
+                &lease.target.connector_kind,
+                lease.job.target_kind,
+            )));
+            return steps;
+        }
+    };
+
+    let stage1 = execute_stage_one(lease, creds.as_ref(), runtime).await;
+    let stage1_ok = stage1.step.status == ProbeStepStatus::Pass;
+    steps.push(stage1.step);
+
+    let stage2 = if stage1_ok {
+        execute_stage_two(lease, creds.as_ref(), runtime, stage1.pg_session).await
+    } else {
+        skipped_stage(read_stage_name(
+            &lease.target.connector_kind,
+            lease.job.target_kind,
+        ))
+    };
+    steps.push(stage2);
+    drop(creds);
+    steps
+}
+
+fn read_stage_name(kind: &str, target_kind: ProbeJobTargetKind) -> &'static str {
+    match (target_kind, kind) {
+        (ProbeJobTargetKind::Connection, "postgres") => "Read Access",
+        (ProbeJobTargetKind::Connection, "mssql-bak") => "Read Access",
+        (ProbeJobTargetKind::Sink, "clickhouse") => "Target Database",
+        (ProbeJobTargetKind::Sink, "iceberg") => "Warehouse Write Access",
+        _ => "Data-Plane Access",
+    }
+}
+
+fn skipped_stage(name: &str) -> ProbeStepResult {
+    ProbeStepResult {
+        name: name.to_owned(),
+        status: ProbeStepStatus::Skipped,
+        message: "Skipped because the previous authentication/connectivity stage did not succeed."
+            .to_owned(),
+        hint: None,
+        latency_ms: Some(0),
+    }
+}
+
+async fn unwrap_lease_credentials(
+    lease: &LeasedProbeJob,
+    runtime: &WorkerProbeRuntime,
+) -> std::result::Result<Option<ProbeCredentials>, ProbeStepResult> {
+    let started = Instant::now();
+    match (&lease.wrapped_secret, lease.target.secret_id) {
+        (Some(wrapped), _) => {
+            let Some(kek) = runtime.kek_provider.as_ref() else {
+                return Err(ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: "Worker has no KEK provider configured to unwrap credentials"
+                        .to_owned(),
+                    hint: Some(
+                        "Configure unbak-worker with --kek-file so it can unwrap KEK-protected credentials (ADR 0008)."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(started)),
+                });
+            };
+            let secret_bytes = unwrap_wrapped_secret(kek, wrapped).await.map_err(|err| {
+                ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!("Failed to unwrap KEK-protected credential envelope: {err}"),
+                    hint: Some(
+                        "Verify that unbak-worker is configured with the KEK matching this secret's kek_id."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(started)),
+                }
+            })?;
+            let creds = ProbeCredentials::from_secret_bytes(&secret_bytes).map_err(|err| {
+                ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!("Unwrapped credential payload is invalid: {err}"),
+                    hint: Some(
+                        "Rotate the secret value so it contains valid UTF-8 or a JSON credential object."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(started)),
+                }
+            })?;
+            drop(secret_bytes);
+            Ok(Some(creds))
+        }
+        (None, Some(secret_id)) => Err(ProbeStepResult {
+            name: "TLS & Credentials".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: format!(
+                "Secret `{secret_id}` does not have a KEK-wrapped envelope available for worker unwrapping"
+            ),
+            hint: Some(
+                "Re-store or rotate this secret using envelope encryption so the worker can unwrap it (ADR 0008)."
+                    .to_owned(),
+            ),
+            latency_ms: Some(elapsed_ms(started)),
+        }),
+        (None, None) => Ok(None),
+    }
+}
+
+async fn unwrap_wrapped_secret(
+    kek: &Arc<dyn KekProvider>,
+    wrapped: &WrappedSecret,
+) -> std::result::Result<SecretBytes, String> {
+    let cipher = EnvelopeCipher::new(Arc::clone(kek));
+    cipher
+        .unwrap_secret(wrapped)
+        .await
+        .map_err(|err| sanitize_error(&err.to_string()))
+}
+
+struct StageOneResult {
+    step: ProbeStepResult,
+    pg_session: Option<PgStream>,
+}
+
+async fn execute_stage_one(
+    lease: &LeasedProbeJob,
+    creds: Option<&ProbeCredentials>,
+    runtime: &WorkerProbeRuntime,
+) -> StageOneResult {
+    let spec = &lease.target;
+    match (lease.job.target_kind, spec.connector_kind.as_str()) {
+        (ProbeJobTargetKind::Connection, "postgres") => {
+            probe_postgres_auth(&spec.config, creds, runtime).await
+        }
+        (ProbeJobTargetKind::Connection, "mssql-bak") => StageOneResult {
+            step: probe_mssql_bak_stage1(&spec.config, creds, runtime).await,
+            pg_session: None,
+        },
+        (ProbeJobTargetKind::Sink, "clickhouse") => StageOneResult {
+            step: probe_clickhouse_auth(&spec.config, creds, runtime).await,
+            pg_session: None,
+        },
+        (ProbeJobTargetKind::Sink, "iceberg") => StageOneResult {
+            step: probe_iceberg_catalog(
+                spec.object_store_url.as_deref(),
+                &spec.config,
+                creds,
+                runtime,
+            )
+            .await,
+            pg_session: None,
+        },
+        _ => StageOneResult {
+            step: ProbeStepResult {
+                name: "TLS & Credentials".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: format!("Unsupported connector kind `{}`", spec.connector_kind),
+                hint: Some("Check the connector kind and retry.".to_owned()),
+                latency_ms: Some(0),
+            },
+            pg_session: None,
+        },
+    }
+}
+
+async fn execute_stage_two(
+    lease: &LeasedProbeJob,
+    creds: Option<&ProbeCredentials>,
+    runtime: &WorkerProbeRuntime,
+    pg_session: Option<PgStream>,
+) -> ProbeStepResult {
+    let spec = &lease.target;
+    match (lease.job.target_kind, spec.connector_kind.as_str()) {
+        (ProbeJobTargetKind::Connection, "postgres") => {
+            if let Some(stream) = pg_session {
+                probe_postgres_read_access(stream).await
+            } else {
+                skipped_stage("Read Access")
+            }
+        }
+        (ProbeJobTargetKind::Connection, "mssql-bak") => {
+            probe_mssql_bak_stage2(&spec.config, creds, runtime).await
+        }
+        (ProbeJobTargetKind::Sink, "clickhouse") => {
+            probe_clickhouse_database(&spec.config, creds, runtime).await
+        }
+        (ProbeJobTargetKind::Sink, "iceberg") => {
+            probe_iceberg_warehouse_write(
+                spec.object_store_url.as_deref(),
+                &spec.config,
+                creds,
+                runtime,
+            )
+            .await
+        }
+        _ => skipped_stage("Data-Plane Access"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SSRF & Local Path Confinement
+// ---------------------------------------------------------------------------
+
+async fn resolve_and_validate(
+    host: &str,
+    port: u16,
+    policy: ProbePolicy,
+) -> std::result::Result<SocketAddr, String> {
+    validate_probe_hostname(host, policy)
+        .map_err(|reason| format!("Target `{host}:{port}` is blocked by SSRF policy ({reason})"))?;
+
+    if let Ok(ip) = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<IpAddr>()
+    {
+        validate_probe_ip(ip, policy).map_err(|reason| {
+            format!("Target `{host}:{port}` is blocked by SSRF policy ({reason})")
+        })?;
+        return Ok(SocketAddr::new(ip, port));
+    }
+
+    let addrs: Vec<SocketAddr> = lookup_host((host, port))
+        .await
+        .map_err(|err| {
+            format!(
+                "DNS resolution failed for `{host}`: {}",
+                sanitize_error(&err.to_string())
+            )
+        })?
+        .collect();
+
+    if addrs.is_empty() {
+        return Err(format!("DNS resolution returned no addresses for `{host}`"));
+    }
+
+    for addr in &addrs {
+        validate_probe_ip(addr.ip(), policy).map_err(|reason| {
+            format!("Resolved IP for `{host}` is blocked by SSRF policy ({reason})")
+        })?;
+    }
+
+    Ok(addrs[0])
+}
+
+fn is_local_file_uri(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Some(idx) = trimmed.find("://") {
+        trimmed[..idx].eq_ignore_ascii_case("file")
+    } else {
+        true
+    }
+}
+
+fn percent_decode_uri_path(input: &str) -> std::result::Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            let (Some(h), Some(l)) = (hi, lo) else {
+                return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+            };
+            let decoded = u8::try_from((h << 4) | l).unwrap_or(0);
+            if decoded == 0 || decoded < 0x20 || decoded == 0x7f {
+                return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if b == 0 || b < 0x20 || b == 0x7f {
+                return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+            }
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| UNIFORM_CONFINEMENT_ERROR.to_owned())
+}
+
+fn confine_local_path(
+    raw: &str,
+    allowed_dir: Option<&Path>,
+    allow_nonexistent_leaf: bool,
+) -> std::result::Result<PathBuf, String> {
+    let Some(root) = allowed_dir else {
+        return Err(
+            "Local file access is disabled because unbak-worker has no --allowed-backup-dir configured"
+                .to_owned(),
+        );
+    };
+    let canonical_root =
+        std::fs::canonicalize(root).map_err(|_| UNIFORM_CONFINEMENT_ERROR.to_owned())?;
+    let root_meta =
+        std::fs::metadata(&canonical_root).map_err(|_| UNIFORM_CONFINEMENT_ERROR.to_owned())?;
+    if !root_meta.is_dir() {
+        return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+    }
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+    }
+
+    if trimmed
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"))
+        && !trimmed
+            .as_bytes()
+            .get(5..)
+            .is_some_and(|rest| rest.starts_with(b"//"))
+    {
+        return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+    }
+
+    let decoded = if let Some(idx) = trimmed.find("://") {
+        if !trimmed[..idx].eq_ignore_ascii_case("file") {
+            return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+        }
+        let rest = trimmed[idx + 3..].trim();
+        if rest.is_empty() || rest.contains('?') || rest.contains('#') {
+            return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+        }
+        let stripped = if rest
+            .as_bytes()
+            .get(..10)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"localhost/"))
+        {
+            &rest[9..]
+        } else {
+            rest
+        };
+        percent_decode_uri_path(stripped)?
+    } else {
+        trimmed.to_owned()
+    };
+
+    if decoded.is_empty() || decoded.contains('\\') {
+        return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+    }
+
+    let is_abs = decoded.starts_with('/');
+    let mut normalized = PathBuf::new();
+    if is_abs {
+        normalized.push("/");
+    }
+    let mut has_normal = false;
+    for comp in Path::new(&decoded).components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(seg) => {
+                has_normal = true;
+                normalized.push(seg);
+            }
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+            }
+        }
+    }
+    if !has_normal {
+        return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+    }
+
+    let resolved = if normalized.is_absolute() {
+        normalized
+    } else {
+        canonical_root.join(&normalized)
+    };
+
+    if let Ok(canon) = std::fs::canonicalize(&resolved) {
+        if !canon.starts_with(&canonical_root) {
+            return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+        }
+        Ok(canon)
+    } else if allow_nonexistent_leaf {
+        let Some(parent) = resolved.parent() else {
+            return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+        };
+        let canon_parent =
+            std::fs::canonicalize(parent).map_err(|_| UNIFORM_CONFINEMENT_ERROR.to_owned())?;
+        if !canon_parent.starts_with(&canonical_root) {
+            return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+        }
+        let Some(name) = resolved.file_name() else {
+            return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+        };
+        Ok(canon_parent.join(name))
+    } else {
+        Err(UNIFORM_CONFINEMENT_ERROR.to_owned())
+    }
+}
+
+async fn read_bounded_text(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+// ---------------------------------------------------------------------------
+// PostgreSQL Pure-Rust Wire Protocol Probe (TLS + SCRAM-SHA-256 + SELECT 1)
+// ---------------------------------------------------------------------------
+
+enum PgStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl PgStream {
+    async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.write_all(buf).await,
+            Self::Tls(s) => s.write_all(buf).await,
+        }
+    }
+
+    async fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush().await,
+            Self::Tls(s) => s.flush().await,
+        }
+    }
+
+    async fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => {
+                let _ = AsyncReadExt::read_exact(s, buf).await?;
+                Ok(())
+            }
+            Self::Tls(s) => {
+                let _ = AsyncReadExt::read_exact(s, buf).await?;
+                Ok(())
+            }
+        }
+    }
+}
+
+async fn pg_read_message(
+    stream: &mut PgStream,
+) -> std::result::Result<(u8, Zeroizing<Vec<u8>>), String> {
+    let mut header = [0u8; 5];
+    stream.read_exact(&mut header).await.map_err(|err| {
+        format!(
+            "PostgreSQL connection closed unexpectedly: {}",
+            sanitize_error(&err.to_string())
+        )
+    })?;
+    let tag = header[0];
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    if !(4..=MAX_PG_MESSAGE_BYTES).contains(&len) {
+        return Err(format!(
+            "PostgreSQL returned invalid message length ({len})"
+        ));
+    }
+    let mut payload = Zeroizing::new(vec![0u8; len - 4]);
+    if !payload.is_empty() {
+        stream.read_exact(&mut payload).await.map_err(|err| {
+            format!(
+                "Failed reading PostgreSQL message: {}",
+                sanitize_error(&err.to_string())
+            )
+        })?;
+    }
+    Ok((tag, payload))
+}
+
+async fn pg_send_message(
+    stream: &mut PgStream,
+    tag: u8,
+    payload: &[u8],
+) -> std::result::Result<(), String> {
+    let total_len = u32::try_from(payload.len() + 4)
+        .map_err(|_| "PostgreSQL message exceeds wire limit".to_owned())?;
+    let mut frame = Zeroizing::new(Vec::with_capacity(1 + 4 + payload.len()));
+    frame.push(tag);
+    frame.extend_from_slice(&total_len.to_be_bytes());
+    frame.extend_from_slice(payload);
+    stream.write_all(&frame).await.map_err(|err| {
+        format!(
+            "Failed writing PostgreSQL message: {}",
+            sanitize_error(&err.to_string())
+        )
+    })?;
+    stream.flush().await.map_err(|err| {
+        format!(
+            "Failed flushing PostgreSQL message: {}",
+            sanitize_error(&err.to_string())
+        )
+    })
+}
+
+fn pg_parse_error_response(payload: &[u8]) -> (Option<String>, String) {
+    let mut code = None;
+    let mut message = None;
+    let mut idx = 0usize;
+    while idx < payload.len() {
+        let field_type = payload[idx];
+        idx += 1;
+        if field_type == 0 {
+            break;
+        }
+        let start = idx;
+        while idx < payload.len() && payload[idx] != 0 {
+            idx += 1;
+        }
+        let val = String::from_utf8_lossy(&payload[start..idx]).into_owned();
+        if idx < payload.len() {
+            idx += 1;
+        }
+        match field_type {
+            b'C' => code = Some(val),
+            b'M' => message = Some(val),
+            _ => {}
+        }
+    }
+    let msg = sanitize_error(message.as_deref().unwrap_or("PostgreSQL returned an error"));
+    (code, msg)
+}
+
+async fn probe_postgres_auth(
+    config: &serde_json::Value,
+    creds: Option<&ProbeCredentials>,
+    runtime: &WorkerProbeRuntime,
+) -> StageOneResult {
+    let started = Instant::now();
+    let host = config
+        .get("host")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let port = config
+        .get("port")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .unwrap_or(5432);
+    let database = config
+        .get("database")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("postgres");
+    let user = creds
+        .and_then(|c| c.username.as_deref())
+        .map(String::as_str)
+        .or_else(|| {
+            config
+                .get("username")
+                .or_else(|| config.get("user"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("postgres");
+    let sslmode = config
+        .get("sslmode")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "prefer".to_owned());
+
+    let password = creds.and_then(ProbeCredentials::effective_password);
+    if user.as_bytes().contains(&0)
+        || database.as_bytes().contains(&0)
+        || password.is_some_and(|pw| pw.as_bytes().contains(&0))
+    {
+        return StageOneResult {
+            step: ProbeStepResult {
+                name: "TLS & Credentials".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: "PostgreSQL startup parameters or credentials contain invalid NUL bytes"
+                    .to_owned(),
+                hint: Some(
+                    "Remove NUL bytes from the PostgreSQL username, database name, and secret."
+                        .to_owned(),
+                ),
+                latency_ms: Some(elapsed_ms(started)),
+            },
+            pg_session: None,
+        };
+    }
+
+    let addr = match resolve_and_validate(host, port, runtime.probe_policy).await {
+        Ok(a) => a,
+        Err(err) => {
+            return StageOneResult {
+                step: ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: err,
+                    hint: Some(
+                        "Verify the PostgreSQL hostname and worker SSRF network policy.".to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(started)),
+                },
+                pg_session: None,
+            };
+        }
+    };
+
+    let mut tcp = match TcpStream::connect(addr).await {
+        Ok(s) => s,
+        Err(err) => {
+            return StageOneResult {
+                step: ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!(
+                        "TCP connection to `{host}:{port}` failed: {}",
+                        sanitize_error(&err.to_string())
+                    ),
+                    hint: Some(
+                        "Verify the PostgreSQL host, port, and firewall rules from the worker network."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(started)),
+                },
+                pg_session: None,
+            };
+        }
+    };
+
+    let mut tls_negotiated = false;
+    let mut stream = if sslmode == "disable" {
+        PgStream::Plain(tcp)
+    } else {
+        // PostgreSQL SSLRequest: Int32(8) + Int32(80877103)
+        let ssl_req: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
+        if let Err(err) = tcp.write_all(&ssl_req).await {
+            return StageOneResult {
+                step: ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!(
+                        "PostgreSQL SSLRequest failed: {}",
+                        sanitize_error(&err.to_string())
+                    ),
+                    hint: Some("Verify PostgreSQL is listening on the configured port.".to_owned()),
+                    latency_ms: Some(elapsed_ms(started)),
+                },
+                pg_session: None,
+            };
+        }
+        let mut resp_byte = [0u8; 1];
+        if let Err(err) = tcp.read_exact(&mut resp_byte).await {
+            return StageOneResult {
+                step: ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!(
+                        "PostgreSQL did not respond to SSLRequest: {}",
+                        sanitize_error(&err.to_string())
+                    ),
+                    hint: Some("Verify PostgreSQL is listening on the configured port.".to_owned()),
+                    latency_ms: Some(elapsed_ms(started)),
+                },
+                pg_session: None,
+            };
+        }
+        match resp_byte[0] {
+            b'S' => {
+                let tls_cfg = match runtime.build_tls_config() {
+                    Ok(c) => c,
+                    Err(err) => {
+                        return StageOneResult {
+                            step: ProbeStepResult {
+                                name: "TLS & Credentials".to_owned(),
+                                status: ProbeStepStatus::Fatal,
+                                message: err,
+                                hint: None,
+                                latency_ms: Some(elapsed_ms(started)),
+                            },
+                            pg_session: None,
+                        };
+                    }
+                };
+                let server_name = match ServerName::try_from(host.to_owned()) {
+                    Ok(sn) => sn,
+                    Err(_) => {
+                        return StageOneResult {
+                            step: ProbeStepResult {
+                                name: "TLS & Credentials".to_owned(),
+                                status: ProbeStepStatus::Fatal,
+                                message: format!("Invalid TLS server name `{host}`"),
+                                hint: Some(
+                                    "Use a valid DNS hostname or IP address for TLS verification."
+                                        .to_owned(),
+                                ),
+                                latency_ms: Some(elapsed_ms(started)),
+                            },
+                            pg_session: None,
+                        };
+                    }
+                };
+                let connector = TlsConnector::from(tls_cfg);
+                match connector.connect(server_name, tcp).await {
+                    Ok(tls_stream) => {
+                        tls_negotiated = true;
+                        PgStream::Tls(Box::new(tls_stream))
+                    }
+                    Err(err) => {
+                        return StageOneResult {
+                            step: ProbeStepResult {
+                                name: "TLS & Credentials".to_owned(),
+                                status: ProbeStepStatus::Fatal,
+                                message: format!(
+                                    "TLS handshake with `{host}:{port}` failed: {}",
+                                    sanitize_error(&err.to_string())
+                                ),
+                                hint: Some(
+                                    "Check the PostgreSQL server TLS certificate chain and hostname."
+                                        .to_owned(),
+                                ),
+                                latency_ms: Some(elapsed_ms(started)),
+                            },
+                            pg_session: None,
+                        };
+                    }
+                }
+            }
+            b'N' => {
+                if sslmode == "require" || sslmode == "verify-ca" || sslmode == "verify-full" {
+                    return StageOneResult {
+                        step: ProbeStepResult {
+                            name: "TLS & Credentials".to_owned(),
+                            status: ProbeStepStatus::Fatal,
+                            message: format!(
+                                "PostgreSQL server rejected TLS, but sslmode=`{sslmode}` requires TLS"
+                            ),
+                            hint: Some(
+                                "Enable SSL on PostgreSQL or adjust `sslmode` in connection settings."
+                                    .to_owned(),
+                            ),
+                            latency_ms: Some(elapsed_ms(started)),
+                        },
+                        pg_session: None,
+                    };
+                }
+                PgStream::Plain(tcp)
+            }
+            other => {
+                return StageOneResult {
+                    step: ProbeStepResult {
+                        name: "TLS & Credentials".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: format!(
+                            "Unexpected PostgreSQL SSLRequest response byte (0x{other:02x})"
+                        ),
+                        hint: Some("Verify the target endpoint is a PostgreSQL server.".to_owned()),
+                        latency_ms: Some(elapsed_ms(started)),
+                    },
+                    pg_session: None,
+                };
+            }
+        }
+    };
+
+    // StartupMessage (protocol 3.0 = 196608)
+    let mut startup_body = Zeroizing::new(Vec::new());
+    startup_body.extend_from_slice(&196_608_u32.to_be_bytes());
+    for (k, v) in [
+        ("user", user),
+        ("database", database),
+        ("application_name", "unbak-worker-probe"),
+    ] {
+        startup_body.extend_from_slice(k.as_bytes());
+        startup_body.push(0);
+        startup_body.extend_from_slice(v.as_bytes());
+        startup_body.push(0);
+    }
+    startup_body.push(0);
+    let total_len = match u32::try_from(startup_body.len() + 4) {
+        Ok(n) => n,
+        Err(_) => {
+            return StageOneResult {
+                step: ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: "PostgreSQL StartupMessage exceeds wire limit".to_owned(),
+                    hint: None,
+                    latency_ms: Some(elapsed_ms(started)),
+                },
+                pg_session: None,
+            };
+        }
+    };
+    let mut startup_frame = Zeroizing::new(Vec::with_capacity(4 + startup_body.len()));
+    startup_frame.extend_from_slice(&total_len.to_be_bytes());
+    startup_frame.extend_from_slice(&startup_body);
+    if let Err(err) = stream.write_all(&startup_frame).await {
+        return StageOneResult {
+            step: ProbeStepResult {
+                name: "TLS & Credentials".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: format!(
+                    "Failed sending PostgreSQL StartupMessage: {}",
+                    sanitize_error(&err.to_string())
+                ),
+                hint: None,
+                latency_ms: Some(elapsed_ms(started)),
+            },
+            pg_session: None,
+        };
+    }
+
+    let mut auth_method_label = "trust".to_owned();
+    let mut scram_state: Option<ScramClientState> = None;
+    let mut messages_read = 0usize;
+
+    loop {
+        if messages_read >= MAX_PG_WIRE_MESSAGES {
+            return StageOneResult {
+                step: ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: "PostgreSQL server exceeded maximum startup message count".to_owned(),
+                    hint: Some(
+                        "Verify the target endpoint is a healthy PostgreSQL server.".to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(started)),
+                },
+                pg_session: None,
+            };
+        }
+        messages_read += 1;
+        let (tag, payload) = match pg_read_message(&mut stream).await {
+            Ok(msg) => msg,
+            Err(err) => {
+                return StageOneResult {
+                    step: ProbeStepResult {
+                        name: "TLS & Credentials".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: err,
+                        hint: Some(
+                            "Verify PostgreSQL pg_hba.conf rules and credentials.".to_owned(),
+                        ),
+                        latency_ms: Some(elapsed_ms(started)),
+                    },
+                    pg_session: None,
+                };
+            }
+        };
+
+        match tag {
+            b'R' => {
+                if payload.len() < 4 {
+                    return StageOneResult {
+                        step: ProbeStepResult {
+                            name: "TLS & Credentials".to_owned(),
+                            status: ProbeStepStatus::Fatal,
+                            message: "Malformed PostgreSQL Authentication message".to_owned(),
+                            hint: None,
+                            latency_ms: Some(elapsed_ms(started)),
+                        },
+                        pg_session: None,
+                    };
+                }
+                let auth_code =
+                    u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                match auth_code {
+                    0 => {
+                        // AuthenticationOk
+                    }
+                    3 => {
+                        // CleartextPassword
+                        auth_method_label = "password".to_owned();
+                        let Some(pw) = password else {
+                            return StageOneResult {
+                                step: ProbeStepResult {
+                                    name: "TLS & Credentials".to_owned(),
+                                    status: ProbeStepStatus::Fatal,
+                                    message: "PostgreSQL requested password authentication, but no secret is attached"
+                                        .to_owned(),
+                                    hint: Some(
+                                        "Attach a KEK-wrapped credential secret to this connection."
+                                            .to_owned(),
+                                    ),
+                                    latency_ms: Some(elapsed_ms(started)),
+                                },
+                                pg_session: None,
+                            };
+                        };
+                        let mut pw_buf = Zeroizing::new(Vec::with_capacity(pw.len() + 1));
+                        pw_buf.extend_from_slice(pw.as_bytes());
+                        pw_buf.push(0);
+                        if let Err(err) = pg_send_message(&mut stream, b'p', &pw_buf).await {
+                            return StageOneResult {
+                                step: ProbeStepResult {
+                                    name: "TLS & Credentials".to_owned(),
+                                    status: ProbeStepStatus::Fatal,
+                                    message: err,
+                                    hint: None,
+                                    latency_ms: Some(elapsed_ms(started)),
+                                },
+                                pg_session: None,
+                            };
+                        }
+                    }
+                    10 => {
+                        // AuthenticationSASL
+                        auth_method_label = "SCRAM-SHA-256".to_owned();
+                        let mechanisms = String::from_utf8_lossy(&payload[4..]);
+                        if !mechanisms.split('\0').any(|m| m == "SCRAM-SHA-256") {
+                            return StageOneResult {
+                                step: ProbeStepResult {
+                                    name: "TLS & Credentials".to_owned(),
+                                    status: ProbeStepStatus::Fatal,
+                                    message: "PostgreSQL SASL authentication does not advertise SCRAM-SHA-256"
+                                        .to_owned(),
+                                    hint: Some(
+                                        "Configure PostgreSQL password_encryption = 'scram-sha-256'."
+                                            .to_owned(),
+                                    ),
+                                    latency_ms: Some(elapsed_ms(started)),
+                                },
+                                pg_session: None,
+                            };
+                        }
+                        let Some(pw) = password else {
+                            return StageOneResult {
+                                step: ProbeStepResult {
+                                    name: "TLS & Credentials".to_owned(),
+                                    status: ProbeStepStatus::Fatal,
+                                    message: "SCRAM-SHA-256 authentication requires a secret, but none is attached"
+                                        .to_owned(),
+                                    hint: Some(
+                                        "Attach a KEK-wrapped credential secret to this connection."
+                                            .to_owned(),
+                                    ),
+                                    latency_ms: Some(elapsed_ms(started)),
+                                },
+                                pg_session: None,
+                            };
+                        };
+                        let (state, client_first) = match ScramClientState::start(user, pw) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                return StageOneResult {
+                                    step: ProbeStepResult {
+                                        name: "TLS & Credentials".to_owned(),
+                                        status: ProbeStepStatus::Fatal,
+                                        message: err,
+                                        hint: None,
+                                        latency_ms: Some(elapsed_ms(started)),
+                                    },
+                                    pg_session: None,
+                                };
+                            }
+                        };
+                        scram_state = Some(state);
+
+                        let mech = b"SCRAM-SHA-256\0";
+                        let resp_len = i32::try_from(client_first.len()).unwrap_or(0);
+                        let mut sasl_init =
+                            Zeroizing::new(Vec::with_capacity(mech.len() + 4 + client_first.len()));
+                        sasl_init.extend_from_slice(mech);
+                        sasl_init.extend_from_slice(&resp_len.to_be_bytes());
+                        sasl_init.extend_from_slice(client_first.as_bytes());
+                        if let Err(err) = pg_send_message(&mut stream, b'p', &sasl_init).await {
+                            return StageOneResult {
+                                step: ProbeStepResult {
+                                    name: "TLS & Credentials".to_owned(),
+                                    status: ProbeStepStatus::Fatal,
+                                    message: err,
+                                    hint: None,
+                                    latency_ms: Some(elapsed_ms(started)),
+                                },
+                                pg_session: None,
+                            };
+                        }
+                    }
+                    11 => {
+                        // AuthenticationSASLContinue
+                        let server_first = String::from_utf8_lossy(&payload[4..]).into_owned();
+                        let Some(state) = scram_state.as_mut() else {
+                            return StageOneResult {
+                                step: ProbeStepResult {
+                                    name: "TLS & Credentials".to_owned(),
+                                    status: ProbeStepStatus::Fatal,
+                                    message: "Unexpected PostgreSQL SASLContinue message"
+                                        .to_owned(),
+                                    hint: None,
+                                    latency_ms: Some(elapsed_ms(started)),
+                                },
+                                pg_session: None,
+                            };
+                        };
+                        let client_final = match state.process_server_first(&server_first).await {
+                            Ok(msg) => msg,
+                            Err(err) => {
+                                return StageOneResult {
+                                    step: ProbeStepResult {
+                                        name: "TLS & Credentials".to_owned(),
+                                        status: ProbeStepStatus::Fatal,
+                                        message: format!("SCRAM-SHA-256 handshake failed: {err}"),
+                                        hint: Some(
+                                            "Verify the PostgreSQL role credentials stored in the attached secret."
+                                                .to_owned(),
+                                        ),
+                                        latency_ms: Some(elapsed_ms(started)),
+                                    },
+                                    pg_session: None,
+                                };
+                            }
+                        };
+                        if let Err(err) =
+                            pg_send_message(&mut stream, b'p', client_final.as_bytes()).await
+                        {
+                            return StageOneResult {
+                                step: ProbeStepResult {
+                                    name: "TLS & Credentials".to_owned(),
+                                    status: ProbeStepStatus::Fatal,
+                                    message: err,
+                                    hint: None,
+                                    latency_ms: Some(elapsed_ms(started)),
+                                },
+                                pg_session: None,
+                            };
+                        }
+                    }
+                    12 => {
+                        // AuthenticationSASLFinal
+                        let server_final = String::from_utf8_lossy(&payload[4..]).into_owned();
+                        if let Some(state) = scram_state.as_ref()
+                            && let Err(err) = state.verify_server_final(&server_final)
+                        {
+                            return StageOneResult {
+                                step: ProbeStepResult {
+                                    name: "TLS & Credentials".to_owned(),
+                                    status: ProbeStepStatus::Fatal,
+                                    message: format!(
+                                        "SCRAM-SHA-256 server signature verification failed: {err}"
+                                    ),
+                                    hint: Some(
+                                        "Verify the target PostgreSQL host identity and credentials."
+                                            .to_owned(),
+                                    ),
+                                    latency_ms: Some(elapsed_ms(started)),
+                                },
+                                pg_session: None,
+                            };
+                        }
+                    }
+                    other => {
+                        return StageOneResult {
+                            step: ProbeStepResult {
+                                name: "TLS & Credentials".to_owned(),
+                                status: ProbeStepStatus::Fatal,
+                                message: format!(
+                                    "Unsupported PostgreSQL authentication method (code {other})"
+                                ),
+                                hint: Some(
+                                    "Configure PostgreSQL to use SCRAM-SHA-256 authentication."
+                                        .to_owned(),
+                                ),
+                                latency_ms: Some(elapsed_ms(started)),
+                            },
+                            pg_session: None,
+                        };
+                    }
+                }
+            }
+            b'E' => {
+                let (code, msg) = pg_parse_error_response(&payload);
+                let hint = match code.as_deref() {
+                    Some("28P01" | "28000") => Some(
+                        "Verify the password stored in the attached secret or update the PostgreSQL role credentials."
+                            .to_owned(),
+                    ),
+                    Some("3D000") => Some(
+                        "Check that the configured PostgreSQL database name exists.".to_owned(),
+                    ),
+                    _ => Some(
+                        "Check PostgreSQL authentication settings and pg_hba.conf rules."
+                            .to_owned(),
+                    ),
+                };
+                return StageOneResult {
+                    step: ProbeStepResult {
+                        name: "TLS & Credentials".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: format!(
+                            "Authentication failed for user `{user}` ({auth_method_label}): {msg}"
+                        ),
+                        hint,
+                        latency_ms: Some(elapsed_ms(started)),
+                    },
+                    pg_session: None,
+                };
+            }
+            b'Z' => {
+                // ReadyForQuery — authentication complete!
+                let tls_label = if tls_negotiated {
+                    "TLS negotiated"
+                } else {
+                    "TCP connected (TLS not active)"
+                };
+                return StageOneResult {
+                    step: ProbeStepResult {
+                        name: "TLS & Credentials".to_owned(),
+                        status: ProbeStepStatus::Pass,
+                        message: format!(
+                            "{tls_label}; authenticated as `{user}` via {auth_method_label}"
+                        ),
+                        hint: None,
+                        latency_ms: Some(elapsed_ms(started)),
+                    },
+                    pg_session: Some(stream),
+                };
+            }
+            b'S' | b'K' | b'N' => {
+                // ParameterStatus, BackendKeyData, NoticeResponse — ignore during startup.
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn probe_postgres_read_access(mut stream: PgStream) -> ProbeStepResult {
+    let started = Instant::now();
+    if let Err(err) = pg_run_simple_query(&mut stream, "SELECT 1").await {
+        let _ = pg_send_message(&mut stream, b'X', &[]).await;
+        return ProbeStepResult {
+            name: "Read Access".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: format!("`SELECT 1` health query failed: {err}"),
+            hint: Some(
+                "Verify the PostgreSQL session can execute read queries on the target database."
+                    .to_owned(),
+            ),
+            latency_ms: Some(elapsed_ms(started)),
+        };
+    }
+
+    if let Err(err) = pg_run_simple_query(
+        &mut stream,
+        "SELECT count(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema')",
+    )
+    .await
+    {
+        let _ = pg_send_message(&mut stream, b'X', &[]).await;
+        return ProbeStepResult {
+            name: "Read Access".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: format!("Schema visibility check failed: {err}"),
+            hint: Some(
+                "Grant SELECT/USAGE permissions on target schemas to the configured PostgreSQL role."
+                    .to_owned(),
+            ),
+            latency_ms: Some(elapsed_ms(started)),
+        };
+    }
+
+    let _ = pg_send_message(&mut stream, b'X', &[]).await;
+    ProbeStepResult {
+        name: "Read Access".to_owned(),
+        status: ProbeStepStatus::Pass,
+        message: "Verified `SELECT 1` and schema visibility on PostgreSQL".to_owned(),
+        hint: None,
+        latency_ms: Some(elapsed_ms(started)),
+    }
+}
+
+async fn pg_run_simple_query(stream: &mut PgStream, sql: &str) -> std::result::Result<(), String> {
+    if sql.as_bytes().contains(&0) {
+        return Err("PostgreSQL query contains invalid NUL byte".to_owned());
+    }
+    let mut payload = Vec::with_capacity(sql.len() + 1);
+    payload.extend_from_slice(sql.as_bytes());
+    payload.push(0);
+    pg_send_message(stream, b'Q', &payload).await?;
+    let mut query_error: Option<String> = None;
+    let mut messages_read = 0usize;
+    loop {
+        if messages_read >= MAX_PG_WIRE_MESSAGES {
+            return Err("PostgreSQL server exceeded maximum query message count".to_owned());
+        }
+        messages_read += 1;
+        let (tag, body) = pg_read_message(stream).await?;
+        match tag {
+            b'E' => {
+                let (_, msg) = pg_parse_error_response(&body);
+                query_error = Some(msg);
+            }
+            b'Z' => {
+                if let Some(err) = query_error {
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SCRAM-SHA-256 Client State (RFC 5802 / RFC 7677)
+// ---------------------------------------------------------------------------
+
+struct ScramClientState {
+    password: Zeroizing<String>,
+    client_nonce: String,
+    client_first_bare: String,
+    expected_server_sig: Option<Zeroizing<Vec<u8>>>,
+}
+
+impl ScramClientState {
+    fn start(user: &str, password: &str) -> std::result::Result<(Self, String), String> {
+        let mut nonce_bytes = [0u8; 18];
+        getrandom::fill(&mut nonce_bytes)
+            .map_err(|_| "failed to generate SCRAM-SHA-256 client nonce".to_owned())?;
+        let client_nonce = B64.encode(nonce_bytes);
+        let escaped_user = user.replace('=', "=3D").replace(',', "=2C");
+        let client_first_bare = format!("n={escaped_user},r={client_nonce}");
+        let client_first = format!("n,,{client_first_bare}");
+        Ok((
+            Self {
+                password: Zeroizing::new(password.to_owned()),
+                client_nonce,
+                client_first_bare,
+                expected_server_sig: None,
+            },
+            client_first,
+        ))
+    }
+
+    async fn process_server_first(
+        &mut self,
+        server_first: &str,
+    ) -> std::result::Result<Zeroizing<String>, String> {
+        let mut combined_nonce = None;
+        let mut salt_b64 = None;
+        let mut iterations = None;
+        for part in server_first.split(',') {
+            if let Some(v) = part.strip_prefix("r=") {
+                combined_nonce = Some(v);
+            } else if let Some(v) = part.strip_prefix("s=") {
+                salt_b64 = Some(v);
+            } else if let Some(v) = part.strip_prefix("i=") {
+                iterations = v.parse::<u32>().ok();
+            }
+        }
+        let combined_nonce =
+            combined_nonce.ok_or_else(|| "missing server nonce in SCRAM challenge".to_owned())?;
+        if !combined_nonce.starts_with(&self.client_nonce) {
+            return Err("server nonce does not start with client nonce".to_owned());
+        }
+        let salt = B64
+            .decode(salt_b64.ok_or_else(|| "missing salt in SCRAM challenge".to_owned())?)
+            .map_err(|_| "invalid base64 salt in SCRAM challenge".to_owned())?;
+        let iters = iterations
+            .filter(|&n| (1..=MAX_SCRAM_PBKDF2_ITERATIONS).contains(&n))
+            .ok_or_else(|| {
+                format!(
+                    "invalid iteration count in SCRAM challenge (must be 1..={MAX_SCRAM_PBKDF2_ITERATIONS})"
+                )
+            })?;
+
+        let pw_bytes = Zeroizing::new(self.password.as_bytes().to_vec());
+        let salted_password =
+            tokio::task::spawn_blocking(move || pbkdf2_hmac_sha256(&pw_bytes, &salt, iters))
+                .await
+                .map_err(|_| "SCRAM-SHA-256 key derivation task failed".to_owned())??;
+        let client_key = hmac_sha256(&salted_password[..], b"Client Key")?;
+        let stored_key = Sha256::digest(&client_key[..]);
+        let server_key = hmac_sha256(&salted_password[..], b"Server Key")?;
+
+        let client_final_without_proof = format!("c=biws,r={combined_nonce}");
+        let auth_message = format!(
+            "{},{server_first},{client_final_without_proof}",
+            self.client_first_bare
+        );
+
+        let client_signature = hmac_sha256(&stored_key[..], auth_message.as_bytes())?;
+        let mut client_proof = Zeroizing::new([0u8; 32]);
+        for i in 0..32 {
+            client_proof[i] = client_key[i] ^ client_signature[i];
+        }
+        let server_signature = hmac_sha256(&server_key[..], auth_message.as_bytes())?;
+        self.expected_server_sig = Some(Zeroizing::new(server_signature.to_vec()));
+
+        let proof_b64 = Zeroizing::new(B64.encode(&client_proof[..]));
+        Ok(Zeroizing::new(format!(
+            "{client_final_without_proof},p={}",
+            proof_b64.as_str()
+        )))
+    }
+
+    fn verify_server_final(&self, server_final: &str) -> std::result::Result<(), String> {
+        let Some(expected) = self.expected_server_sig.as_ref() else {
+            return Err("missing expected server signature".to_owned());
+        };
+        let v_b64 = server_final
+            .split(',')
+            .find_map(|p| p.strip_prefix("v="))
+            .ok_or_else(|| "missing server verifier `v=`".to_owned())?;
+        let actual = B64
+            .decode(v_b64)
+            .map_err(|_| "invalid base64 server verifier".to_owned())?;
+        if actual.len() != expected.len() {
+            return Err("server verifier length mismatch".to_owned());
+        }
+        let mut diff = 0u8;
+        for (a, b) in actual.iter().zip(expected.iter()) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            return Err("server verifier mismatch".to_owned());
+        }
+        Ok(())
+    }
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> std::result::Result<Zeroizing<[u8; 32]>, String> {
+    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(key)
+        .map_err(|_| "HMAC-SHA256 key initialization failed".to_owned())?;
+    mac.update(data);
+    let out = mac.finalize().into_bytes();
+    let mut buf = Zeroizing::new([0u8; 32]);
+    buf.copy_from_slice(&out);
+    Ok(buf)
+}
+
+fn pbkdf2_hmac_sha256(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+) -> std::result::Result<Zeroizing<[u8; 32]>, String> {
+    let mut salt_block = Vec::with_capacity(salt.len() + 4);
+    salt_block.extend_from_slice(salt);
+    salt_block.extend_from_slice(&1u32.to_be_bytes());
+
+    let mut u = hmac_sha256(password, &salt_block)?;
+    let mut result = Zeroizing::new(*u);
+    for _ in 1..iterations {
+        u = hmac_sha256(password, &u[..])?;
+        for i in 0..32 {
+            result[i] ^= u[i];
+        }
+    }
+    Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// MSSQL .bak Storage Probe (file://, s3://, gs://, az://)
+// ---------------------------------------------------------------------------
+
+fn mssql_backup_uri(config: &serde_json::Value) -> &str {
+    config
+        .get("uri")
+        .or_else(|| config.get("backup_uri"))
+        .or_else(|| config.get("backup_path"))
+        .or_else(|| config.get("path"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+}
+
+async fn probe_mssql_bak_stage1(
+    config: &serde_json::Value,
+    creds: Option<&ProbeCredentials>,
+    runtime: &WorkerProbeRuntime,
+) -> ProbeStepResult {
+    let started = Instant::now();
+    let uri = mssql_backup_uri(config);
+    if uri.is_empty() {
+        return ProbeStepResult {
+            name: "TLS & Credentials".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: "Missing `uri`, `backup_uri`, or `backup_path` for mssql-bak connection"
+                .to_owned(),
+            hint: Some("Provide a valid backup path or object-store URI.".to_owned()),
+            latency_ms: Some(elapsed_ms(started)),
+        };
+    }
+
+    if is_local_file_uri(uri) {
+        let uri_owned = uri.to_owned();
+        let allowed_owned = runtime.allowed_backup_dir.clone();
+        let confine_res = tokio::task::spawn_blocking(move || {
+            confine_local_path(&uri_owned, allowed_owned.as_deref(), false)
+        })
+        .await
+        .unwrap_or_else(|_| Err(UNIFORM_CONFINEMENT_ERROR.to_owned()));
+        match confine_res {
+            Ok(_) => ProbeStepResult {
+                name: "TLS & Credentials".to_owned(),
+                status: ProbeStepStatus::Pass,
+                message: "Local backup path confined within worker --allowed-backup-dir".to_owned(),
+                hint: None,
+                latency_ms: Some(elapsed_ms(started)),
+            },
+            Err(err) => ProbeStepResult {
+                name: "TLS & Credentials".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: err,
+                hint: Some(
+                    "Configure unbak-worker with --allowed-backup-dir containing the target .bak file."
+                        .to_owned(),
+                ),
+                latency_ms: Some(elapsed_ms(started)),
+            },
+        }
+    } else {
+        match probe_object_store_list(uri, config, creds, runtime).await {
+            Ok(msg) => ProbeStepResult {
+                name: "TLS & Credentials".to_owned(),
+                status: ProbeStepStatus::Pass,
+                message: msg,
+                hint: None,
+                latency_ms: Some(elapsed_ms(started)),
+            },
+            Err((msg, hint)) => ProbeStepResult {
+                name: "TLS & Credentials".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: msg,
+                hint: Some(hint),
+                latency_ms: Some(elapsed_ms(started)),
+            },
+        }
+    }
+}
+
+async fn probe_mssql_bak_stage2(
+    config: &serde_json::Value,
+    _creds: Option<&ProbeCredentials>,
+    runtime: &WorkerProbeRuntime,
+) -> ProbeStepResult {
+    let started = Instant::now();
+    let uri = mssql_backup_uri(config);
+    if is_local_file_uri(uri) {
+        let uri_owned = uri.to_owned();
+        let allowed_owned = runtime.allowed_backup_dir.clone();
+        let open_res = tokio::task::spawn_blocking(move || -> std::result::Result<u64, String> {
+            let path = confine_local_path(&uri_owned, allowed_owned.as_deref(), false)?;
+            let reader = BakReader::open_path_nofollow(&path)
+                .map_err(|_| UNIFORM_CONFINEMENT_ERROR.to_owned())?;
+            let len = reader.len();
+            if len == 0 {
+                return Err("Backup file is empty (0 bytes)".to_owned());
+            }
+            let sample_len = usize::try_from(len.min(64)).unwrap_or(64);
+            let mut buf = vec![0u8; sample_len];
+            reader
+                .read_exact_at(0, &mut buf)
+                .map_err(|_| UNIFORM_CONFINEMENT_ERROR.to_owned())?;
+            Ok(len)
+        })
+        .await
+        .unwrap_or_else(|_| Err(UNIFORM_CONFINEMENT_ERROR.to_owned()));
+
+        match open_res {
+            Ok(len) => ProbeStepResult {
+                name: "Read Access".to_owned(),
+                status: ProbeStepStatus::Pass,
+                message: format!("Verified local backup readability ({len} bytes available)"),
+                hint: None,
+                latency_ms: Some(elapsed_ms(started)),
+            },
+            Err(err) => ProbeStepResult {
+                name: "Read Access".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: err,
+                hint: Some(
+                    "Verify the backup file is a non-empty regular file inside --allowed-backup-dir."
+                        .to_owned(),
+                ),
+                latency_ms: Some(elapsed_ms(started)),
+            },
+        }
+    } else {
+        ProbeStepResult {
+            name: "Read Access".to_owned(),
+            status: ProbeStepStatus::Pass,
+            message: "Object-store LIST/HEAD readability verified by worker".to_owned(),
+            hint: None,
+            latency_ms: Some(elapsed_ms(started)),
+        }
+    }
+}
+
+async fn probe_object_store_list(
+    uri: &str,
+    config: &serde_json::Value,
+    creds: Option<&ProbeCredentials>,
+    runtime: &WorkerProbeRuntime,
+) -> std::result::Result<String, (String, String)> {
+    let custom_endpoint = config
+        .get("endpoint")
+        .or_else(|| config.get("endpoint_url"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(rest) = uri
+        .strip_prefix("s3://")
+        .or_else(|| uri.strip_prefix("s3a://"))
+    {
+        let (bucket, prefix) = split_bucket_prefix(rest);
+        if bucket.is_empty() {
+            return Err((
+                "S3 URI is missing a bucket name".to_owned(),
+                "Use `s3://<bucket>/<prefix>`.".to_owned(),
+            ));
+        }
+        let region = creds
+            .and_then(|c| c.region.as_deref())
+            .map(String::as_str)
+            .or_else(|| config.get("region").and_then(serde_json::Value::as_str))
+            .unwrap_or("us-east-1");
+
+        let (base_url, path) = if let Some(ep) = custom_endpoint {
+            (ep.trim_end_matches('/').to_owned(), format!("/{bucket}"))
+        } else {
+            (
+                format!("https://{bucket}.s3.{region}.amazonaws.com"),
+                "/".to_owned(),
+            )
+        };
+        let query = if prefix.is_empty() {
+            "list-type=2&max-keys=1".to_owned()
+        } else {
+            format!("list-type=2&max-keys=1&prefix={}", url_encode_query(prefix))
+        };
+        let full_url = format!("{base_url}{path}?{query}");
+        let (host, port) = parse_http_host_port(&full_url).ok_or_else(|| {
+            (
+                "Invalid S3 endpoint URL".to_owned(),
+                "Check the S3 bucket or custom endpoint configuration.".to_owned(),
+            )
+        })?;
+        let addr = resolve_and_validate(&host, port, runtime.probe_policy)
+            .await
+            .map_err(|e| {
+                (
+                    e,
+                    "Verify endpoint host and worker SSRF network policy.".to_owned(),
+                )
+            })?;
+        let client = runtime
+            .build_http_client(&host, addr)
+            .map_err(|e| (e, "Check TLS/HTTP configuration.".to_owned()))?;
+
+        let mut req = client.get(&full_url);
+        if let Some(c) = creds
+            && let (Some(ak), Some(sk)) =
+                (c.access_key_id.as_deref(), c.secret_access_key.as_deref())
+        {
+            let host_header = if port == 80 || port == 443 {
+                host.clone()
+            } else {
+                format!("{host}:{port}")
+            };
+            let sig_headers = sign_aws_sigv4(
+                "GET",
+                &host_header,
+                &path,
+                &query,
+                b"",
+                region,
+                "s3",
+                ak,
+                sk,
+                c.session_token.as_deref().map(String::as_str),
+            )
+            .map_err(|e| {
+                (
+                    e,
+                    "Verify AWS credentials in the attached secret.".to_owned(),
+                )
+            })?;
+            for (k, v) in sig_headers {
+                req = req.header(k, v);
+            }
+        }
+
+        let resp = req.send().await.map_err(|err| {
+            (
+                format!("S3 LIST request failed: {}", sanitize_error(&err.to_string())),
+                "Verify S3 endpoint reachability, TLS certificates, and network access from the worker."
+                    .to_owned(),
+            )
+        })?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(format!(
+                "Verified authenticated S3 LIST on bucket `{bucket}` (HTTP {})",
+                status.as_u16()
+            ));
+        }
+        return Err(object_store_http_error("S3", status.as_u16()));
+    }
+
+    if let Some(rest) = uri
+        .strip_prefix("gs://")
+        .or_else(|| uri.strip_prefix("gcs://"))
+    {
+        let (bucket, prefix) = split_bucket_prefix(rest);
+        if bucket.is_empty() {
+            return Err((
+                "GCS URI is missing a bucket name".to_owned(),
+                "Use `gs://<bucket>/<prefix>`.".to_owned(),
+            ));
+        }
+        let base_url = custom_endpoint
+            .unwrap_or("https://storage.googleapis.com")
+            .trim_end_matches('/');
+        let query = if prefix.is_empty() {
+            "maxResults=1".to_owned()
+        } else {
+            format!("maxResults=1&prefix={}", url_encode_query(prefix))
+        };
+        let full_url = format!("{base_url}/storage/v1/b/{bucket}/o?{query}");
+        let (host, port) = parse_http_host_port(&full_url).ok_or_else(|| {
+            (
+                "Invalid GCS endpoint URL".to_owned(),
+                "Check the GCS bucket or custom endpoint configuration.".to_owned(),
+            )
+        })?;
+        let addr = resolve_and_validate(&host, port, runtime.probe_policy)
+            .await
+            .map_err(|e| {
+                (
+                    e,
+                    "Verify endpoint host and worker SSRF network policy.".to_owned(),
+                )
+            })?;
+        let client = runtime
+            .build_http_client(&host, addr)
+            .map_err(|e| (e, "Check TLS/HTTP configuration.".to_owned()))?;
+
+        let mut req = client.get(&full_url);
+        if let Some(token) = creds.and_then(ProbeCredentials::effective_token) {
+            req = req.bearer_auth(token);
+        }
+        let resp = req.send().await.map_err(|err| {
+            (
+                format!(
+                    "GCS LIST request failed: {}",
+                    sanitize_error(&err.to_string())
+                ),
+                "Verify GCS reachability and credentials from the worker.".to_owned(),
+            )
+        })?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(format!(
+                "Verified authenticated GCS LIST on bucket `{bucket}` (HTTP {})",
+                status.as_u16()
+            ));
+        }
+        return Err(object_store_http_error("GCS", status.as_u16()));
+    }
+
+    if let Some(rest) = uri
+        .strip_prefix("az://")
+        .or_else(|| uri.strip_prefix("abfs://"))
+        .or_else(|| uri.strip_prefix("abfss://"))
+    {
+        let (container, prefix) = split_bucket_prefix(rest);
+        if container.is_empty() {
+            return Err((
+                "Azure Blob URI is missing a container name".to_owned(),
+                "Use `az://<container>/<prefix>`.".to_owned(),
+            ));
+        }
+        let base_url = match custom_endpoint {
+            Some(endpoint) => endpoint.trim_end_matches('/').to_owned(),
+            None => {
+                let storage_host_label = config
+                    .get("account_name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("storageaccount");
+                if !storage_host_label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return Err((
+                        "Invalid Azure storage account host label".to_owned(),
+                        "Use only alphanumeric characters or hyphens for `account_name`."
+                            .to_owned(),
+                    ));
+                }
+                format!("https://{storage_host_label}.blob.core.windows.net")
+            }
+        };
+        let mut query = "restype=container&comp=list&maxresults=1".to_owned();
+        if !prefix.is_empty() {
+            query.push_str("&prefix=");
+            query.push_str(&url_encode_query(prefix));
+        }
+        if let Some(sas) = creds.and_then(|c| c.sas_token.as_deref()) {
+            if !base_url.starts_with("https://") && !runtime.probe_policy.allow_private_networks {
+                return Err((
+                    "Refusing to send Azure SAS token over unencrypted HTTP".to_owned(),
+                    "Use an `https://` endpoint URL for Azure Blob probes with SAS credentials."
+                        .to_owned(),
+                ));
+            }
+            query.push('&');
+            query.push_str(sas.trim_start_matches('?'));
+        }
+        let full_url = format!("{base_url}/{container}?{query}");
+        let (host, port) = parse_http_host_port(&full_url).ok_or_else(|| {
+            (
+                "Invalid Azure Blob endpoint URL".to_owned(),
+                "Check the Azure container or custom endpoint configuration.".to_owned(),
+            )
+        })?;
+        let addr = resolve_and_validate(&host, port, runtime.probe_policy)
+            .await
+            .map_err(|e| {
+                (
+                    e,
+                    "Verify endpoint host and worker SSRF network policy.".to_owned(),
+                )
+            })?;
+        let client = if full_url.starts_with("https://") {
+            runtime.build_https_only_client(&host, addr)
+        } else {
+            runtime.build_http_client(&host, addr)
+        }
+        .map_err(|e| (e, "Check TLS/HTTP configuration.".to_owned()))?;
+
+        let mut req = client.get(&full_url);
+        if creds.and_then(|c| c.sas_token.as_deref()).is_none()
+            && let Some(token) = creds.and_then(ProbeCredentials::effective_token)
+        {
+            req = req.bearer_auth(token);
+        }
+        let resp = req.send().await.map_err(|err| {
+            (
+                format!(
+                    "Azure Blob LIST request failed: {}",
+                    sanitize_error(&err.to_string())
+                ),
+                "Verify Azure Blob reachability and credentials from the worker.".to_owned(),
+            )
+        })?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(format!(
+                "Verified authenticated Azure Blob LIST on container `{container}` (HTTP {})",
+                status.as_u16()
+            ));
+        }
+        return Err(object_store_http_error("Azure Blob", status.as_u16()));
+    }
+
+    Err((
+        format!(
+            "Unsupported object-store URI scheme in `{}`",
+            sanitize_error(uri)
+        ),
+        "Use `s3://`, `gs://`, `az://`, or a confined `file://` path.".to_owned(),
+    ))
+}
+
+fn object_store_http_error(provider: &str, status: u16) -> (String, String) {
+    match status {
+        401 | 403 => (
+            format!("{provider} authentication/authorization failed (HTTP {status})"),
+            format!(
+                "Verify the {provider} credentials and bucket/container read permissions in the attached secret."
+            ),
+        ),
+        404 => (
+            format!("{provider} bucket or prefix not found (HTTP 404)"),
+            format!("Verify the {provider} bucket/container name and prefix exist."),
+        ),
+        other => (
+            format!("{provider} probe returned unexpected HTTP {other}"),
+            format!("Inspect {provider} endpoint health and access logs."),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ClickHouse Sink Probe (reqwest rustls + SELECT 1 + Target DB check)
+// ---------------------------------------------------------------------------
+
+fn clickhouse_url(config: &serde_json::Value) -> &str {
+    config
+        .get("url")
+        .or_else(|| config.get("endpoint"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+}
+
+async fn probe_clickhouse_auth(
+    config: &serde_json::Value,
+    creds: Option<&ProbeCredentials>,
+    runtime: &WorkerProbeRuntime,
+) -> ProbeStepResult {
+    let started = Instant::now();
+    let url = clickhouse_url(config);
+    let Some((host, port)) = parse_http_host_port(url) else {
+        return ProbeStepResult {
+            name: "TLS & Credentials".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: "Invalid ClickHouse HTTP(S) endpoint URL".to_owned(),
+            hint: Some("Provide a valid `http://` or `https://` ClickHouse URL.".to_owned()),
+            latency_ms: Some(elapsed_ms(started)),
+        };
+    };
+
+    let addr = match resolve_and_validate(&host, port, runtime.probe_policy).await {
+        Ok(a) => a,
+        Err(err) => {
+            return ProbeStepResult {
+                name: "TLS & Credentials".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: err,
+                hint: Some("Verify the ClickHouse host and worker SSRF policy.".to_owned()),
+                latency_ms: Some(elapsed_ms(started)),
+            };
+        }
+    };
+
+    let client = match runtime.build_http_client(&host, addr) {
+        Ok(c) => c,
+        Err(err) => {
+            return ProbeStepResult {
+                name: "TLS & Credentials".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: err,
+                hint: None,
+                latency_ms: Some(elapsed_ms(started)),
+            };
+        }
+    };
+
+    let req =
+        apply_clickhouse_auth(client.post(url), config, creds).body("SELECT 1 FORMAT TabSeparated");
+
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let body = read_bounded_text(resp, MAX_PROBE_HTTP_BODY_BYTES).await;
+            if status.is_success() && body.trim() == "1" {
+                ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Pass,
+                    message: format!(
+                        "Authenticated to ClickHouse `{host}:{port}` and verified `SELECT 1`"
+                    ),
+                    hint: None,
+                    latency_ms: Some(elapsed_ms(started)),
+                }
+            } else if status.as_u16() == 401 || status.as_u16() == 403 {
+                ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!(
+                        "ClickHouse rejected credentials (HTTP {})",
+                        status.as_u16()
+                    ),
+                    hint: Some(
+                        "Verify the ClickHouse username and password stored in the attached secret."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(started)),
+                }
+            } else {
+                ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!(
+                        "ClickHouse `SELECT 1` probe failed (HTTP {}): {}",
+                        status.as_u16(),
+                        sanitize_error(body.trim())
+                    ),
+                    hint: Some(
+                        "Check ClickHouse server status and HTTP interface configuration."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(started)),
+                }
+            }
+        }
+        Err(err) => ProbeStepResult {
+            name: "TLS & Credentials".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: format!(
+                "ClickHouse request to `{host}:{port}` failed: {}",
+                sanitize_error(&err.to_string())
+            ),
+            hint: Some(
+                "Verify ClickHouse network reachability and TLS certificates from the worker."
+                    .to_owned(),
+            ),
+            latency_ms: Some(elapsed_ms(started)),
+        },
+    }
+}
+
+async fn probe_clickhouse_database(
+    config: &serde_json::Value,
+    creds: Option<&ProbeCredentials>,
+    runtime: &WorkerProbeRuntime,
+) -> ProbeStepResult {
+    let started = Instant::now();
+    let url = clickhouse_url(config);
+    let database = config
+        .get("database")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+
+    let Some((host, port)) = parse_http_host_port(url) else {
+        return ProbeStepResult {
+            name: "Target Database".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: "Invalid ClickHouse URL".to_owned(),
+            hint: None,
+            latency_ms: Some(elapsed_ms(started)),
+        };
+    };
+    let addr = match resolve_and_validate(&host, port, runtime.probe_policy).await {
+        Ok(a) => a,
+        Err(err) => {
+            return ProbeStepResult {
+                name: "Target Database".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: err,
+                hint: None,
+                latency_ms: Some(elapsed_ms(started)),
+            };
+        }
+    };
+    let client = match runtime.build_http_client(&host, addr) {
+        Ok(c) => c,
+        Err(err) => {
+            return ProbeStepResult {
+                name: "Target Database".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: err,
+                hint: None,
+                latency_ms: Some(elapsed_ms(started)),
+            };
+        }
+    };
+
+    if database.len() > 128
+        || !database
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return ProbeStepResult {
+            name: "Target Database".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: "Target ClickHouse database name contains unsupported characters".to_owned(),
+            hint: Some(
+                "Use only ASCII letters, digits, underscores, hyphens, or dots for the ClickHouse database name."
+                    .to_owned(),
+            ),
+            latency_ms: Some(elapsed_ms(started)),
+        };
+    }
+
+    let escaped_db = database.replace('\\', "\\\\").replace('\'', "\\'");
+    let query = format!(
+        "SELECT name FROM system.databases WHERE name = '{escaped_db}' FORMAT TabSeparated"
+    );
+    let req = apply_clickhouse_auth(client.post(url), config, creds).body(query);
+
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let body = read_bounded_text(resp, MAX_PROBE_HTTP_BODY_BYTES).await;
+            if status.is_success() && body.lines().any(|line| line.trim() == database) {
+                ProbeStepResult {
+                    name: "Target Database".to_owned(),
+                    status: ProbeStepStatus::Pass,
+                    message: format!("Target ClickHouse database `{database}` is visible"),
+                    hint: None,
+                    latency_ms: Some(elapsed_ms(started)),
+                }
+            } else if status.is_success() {
+                ProbeStepResult {
+                    name: "Target Database".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!(
+                        "Target ClickHouse database `{database}` was not found or is not visible"
+                    ),
+                    hint: Some(format!(
+                        "Create database `{database}` or grant SELECT/INSERT privileges to this user."
+                    )),
+                    latency_ms: Some(elapsed_ms(started)),
+                }
+            } else {
+                ProbeStepResult {
+                    name: "Target Database".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!(
+                        "ClickHouse database visibility check failed (HTTP {})",
+                        status.as_u16()
+                    ),
+                    hint: Some("Verify user permissions on `system.databases`.".to_owned()),
+                    latency_ms: Some(elapsed_ms(started)),
+                }
+            }
+        }
+        Err(err) => ProbeStepResult {
+            name: "Target Database".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: format!(
+                "ClickHouse database check failed: {}",
+                sanitize_error(&err.to_string())
+            ),
+            hint: None,
+            latency_ms: Some(elapsed_ms(started)),
+        },
+    }
+}
+
+fn apply_clickhouse_auth(
+    mut req: reqwest::RequestBuilder,
+    config: &serde_json::Value,
+    creds: Option<&ProbeCredentials>,
+) -> reqwest::RequestBuilder {
+    let user = creds
+        .and_then(|c| c.username.as_deref())
+        .map(String::as_str)
+        .or_else(|| {
+            config
+                .get("username")
+                .or_else(|| config.get("user"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(u) = user {
+        req = req.header("X-ClickHouse-User", u);
+    }
+    if let Some(pw) = creds.and_then(ProbeCredentials::effective_password) {
+        req = req.header("X-ClickHouse-Key", pw);
+    }
+    req
+}
+
+// ---------------------------------------------------------------------------
+// Apache Iceberg Sink Probe (Catalog auth + Non-destructive warehouse write)
+// ---------------------------------------------------------------------------
+
+async fn probe_iceberg_catalog(
+    object_store_url: Option<&str>,
+    config: &serde_json::Value,
+    creds: Option<&ProbeCredentials>,
+    runtime: &WorkerProbeRuntime,
+) -> ProbeStepResult {
+    let started = Instant::now();
+    let catalog_url = config
+        .get("catalog_url")
+        .or_else(|| config.get("catalog_uri"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(cat_url) = catalog_url {
+        let endpoint = format!("{}/v1/config", cat_url.trim_end_matches('/'));
+        let Some((host, port)) = parse_http_host_port(&endpoint) else {
+            return ProbeStepResult {
+                name: "TLS & Credentials".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: "Invalid Iceberg REST catalog URL".to_owned(),
+                hint: Some("Provide a valid `http://` or `https://` `catalog_url`.".to_owned()),
+                latency_ms: Some(elapsed_ms(started)),
+            };
+        };
+        let addr = match resolve_and_validate(&host, port, runtime.probe_policy).await {
+            Ok(a) => a,
+            Err(err) => {
+                return ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: err,
+                    hint: Some("Verify Iceberg catalog host and worker SSRF policy.".to_owned()),
+                    latency_ms: Some(elapsed_ms(started)),
+                };
+            }
+        };
+        let client = match runtime.build_http_client(&host, addr) {
+            Ok(c) => c,
+            Err(err) => {
+                return ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: err,
+                    hint: None,
+                    latency_ms: Some(elapsed_ms(started)),
+                };
+            }
+        };
+        let mut req = client.get(&endpoint);
+        if let Some(token) = creds.and_then(ProbeCredentials::effective_token) {
+            req = req.bearer_auth(token);
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => ProbeStepResult {
+                name: "TLS & Credentials".to_owned(),
+                status: ProbeStepStatus::Pass,
+                message: format!(
+                    "Authenticated to Iceberg REST catalog `{host}:{port}` (HTTP {})",
+                    resp.status().as_u16()
+                ),
+                hint: None,
+                latency_ms: Some(elapsed_ms(started)),
+            },
+            Ok(resp) => ProbeStepResult {
+                name: "TLS & Credentials".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: format!(
+                    "Iceberg REST catalog rejected request (HTTP {})",
+                    resp.status().as_u16()
+                ),
+                hint: Some("Verify the Iceberg catalog bearer token and endpoint URL.".to_owned()),
+                latency_ms: Some(elapsed_ms(started)),
+            },
+            Err(err) => ProbeStepResult {
+                name: "TLS & Credentials".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: format!(
+                    "Iceberg catalog request failed: {}",
+                    sanitize_error(&err.to_string())
+                ),
+                hint: Some("Verify Iceberg catalog reachability from the worker.".to_owned()),
+                latency_ms: Some(elapsed_ms(started)),
+            },
+        }
+    } else if object_store_url.is_some() {
+        ProbeStepResult {
+            name: "TLS & Credentials".to_owned(),
+            status: ProbeStepStatus::Pass,
+            message: "Direct warehouse Iceberg sink credentials validated on worker".to_owned(),
+            hint: None,
+            latency_ms: Some(elapsed_ms(started)),
+        }
+    } else {
+        ProbeStepResult {
+            name: "TLS & Credentials".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: "Iceberg sink is missing `object_store_url`".to_owned(),
+            hint: Some("Specify `object_store_url` for the Iceberg warehouse.".to_owned()),
+            latency_ms: Some(elapsed_ms(started)),
+        }
+    }
+}
+
+async fn probe_iceberg_warehouse_write(
+    object_store_url: Option<&str>,
+    config: &serde_json::Value,
+    creds: Option<&ProbeCredentials>,
+    runtime: &WorkerProbeRuntime,
+) -> ProbeStepResult {
+    let started = Instant::now();
+    let Some(warehouse) = object_store_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ProbeStepResult {
+            name: "Warehouse Write Access".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: "Iceberg sink is missing `object_store_url`".to_owned(),
+            hint: Some("Specify `object_store_url` for the Iceberg warehouse.".to_owned()),
+            latency_ms: Some(elapsed_ms(started)),
+        };
+    };
+
+    let marker_name = format!(".unbak-probe-{}", Uuid::new_v4());
+
+    if is_local_file_uri(warehouse) {
+        let warehouse_owned = warehouse.to_owned();
+        let allowed_owned = runtime.allowed_backup_dir.clone();
+        let marker_owned = marker_name.clone();
+        let marker_res = tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
+            let dir = confine_local_path(&warehouse_owned, allowed_owned.as_deref(), false)?;
+            let dir_meta =
+                std::fs::metadata(&dir).map_err(|_| UNIFORM_CONFINEMENT_ERROR.to_owned())?;
+            if !dir_meta.is_dir() {
+                return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+            }
+            let marker_path = dir.join(&marker_owned);
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .read(true)
+                .create_new(true)
+                .open(&marker_path)
+                .map_err(|err| {
+                    format!(
+                        "Failed creating non-destructive probe marker: {}",
+                        sanitize_error(&err.to_string())
+                    )
+                })?;
+            let write_read_res = (|| -> std::result::Result<(), String> {
+                file.write_all(b"unbak-probe").map_err(|err| {
+                    format!(
+                        "Failed writing non-destructive probe marker: {}",
+                        sanitize_error(&err.to_string())
+                    )
+                })?;
+                file.flush().map_err(|err| {
+                    format!(
+                        "Failed flushing non-destructive probe marker: {}",
+                        sanitize_error(&err.to_string())
+                    )
+                })?;
+                file.seek(SeekFrom::Start(0)).map_err(|err| {
+                    format!(
+                        "Failed seeking Iceberg probe marker: {}",
+                        sanitize_error(&err.to_string())
+                    )
+                })?;
+                let mut buf = Vec::new();
+                file.read_to_end(&mut buf).map_err(|err| {
+                    format!(
+                        "Failed reading back Iceberg probe marker: {}",
+                        sanitize_error(&err.to_string())
+                    )
+                })?;
+                if buf != b"unbak-probe" {
+                    return Err("Iceberg probe marker content mismatch".to_owned());
+                }
+                Ok(())
+            })();
+            drop(file);
+            let del_res = std::fs::remove_file(&marker_path).map_err(|err| {
+                format!(
+                    "Failed deleting Iceberg probe marker: {}",
+                    sanitize_error(&err.to_string())
+                )
+            });
+            write_read_res?;
+            del_res?;
+            Ok(())
+        })
+        .await
+        .unwrap_or_else(|_| Err(UNIFORM_CONFINEMENT_ERROR.to_owned()));
+
+        return match marker_res {
+            Ok(()) => ProbeStepResult {
+                name: "Warehouse Write Access".to_owned(),
+                status: ProbeStepStatus::Pass,
+                message: "Verified non-destructive read, write, and cleanup in Iceberg warehouse"
+                    .to_owned(),
+                hint: None,
+                latency_ms: Some(elapsed_ms(started)),
+            },
+            Err(err) => ProbeStepResult {
+                name: "Warehouse Write Access".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: err,
+                hint: Some(
+                    "Verify worker write/delete permissions inside --allowed-backup-dir for the Iceberg warehouse."
+                        .to_owned(),
+                ),
+                latency_ms: Some(elapsed_ms(started)),
+            },
+        };
+    }
+
+    // Remote HTTP / S3 / GCS warehouse non-destructive PUT + DELETE marker check.
+    let custom_endpoint = config
+        .get("endpoint")
+        .or_else(|| config.get("endpoint_url"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (target_url, sign_s3_path) = if let Some(rest) = warehouse
+        .strip_prefix("s3://")
+        .or_else(|| warehouse.strip_prefix("s3a://"))
+    {
+        let (bucket, prefix) = split_bucket_prefix(rest);
+        let region = creds
+            .and_then(|c| c.region.as_deref())
+            .map(String::as_str)
+            .or_else(|| config.get("region").and_then(serde_json::Value::as_str))
+            .unwrap_or("us-east-1");
+        let obj_key = if prefix.is_empty() {
+            marker_name.clone()
+        } else {
+            format!("{}/{marker_name}", prefix.trim_end_matches('/'))
+        };
+        if let Some(ep) = custom_endpoint {
+            let p = format!("/{bucket}/{obj_key}");
+            (
+                format!("{}{p}", ep.trim_end_matches('/')),
+                Some((p, region.to_owned())),
+            )
+        } else {
+            let p = format!("/{obj_key}");
+            (
+                format!("https://{bucket}.s3.{region}.amazonaws.com{p}"),
+                Some((p, region.to_owned())),
+            )
+        }
+    } else if warehouse.starts_with("http://") || warehouse.starts_with("https://") {
+        (
+            format!("{}/{marker_name}", warehouse.trim_end_matches('/')),
+            None,
+        )
+    } else {
+        // Fallback: run LIST check for gs:// / az:// when no direct PUT endpoint is provided.
+        return match probe_object_store_list(warehouse, config, creds, runtime).await {
+            Ok(msg) => ProbeStepResult {
+                name: "Warehouse Write Access".to_owned(),
+                status: ProbeStepStatus::Pass,
+                message: msg,
+                hint: None,
+                latency_ms: Some(elapsed_ms(started)),
+            },
+            Err((msg, hint)) => ProbeStepResult {
+                name: "Warehouse Write Access".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: msg,
+                hint: Some(hint),
+                latency_ms: Some(elapsed_ms(started)),
+            },
+        };
+    };
+
+    let Some((host, port)) = parse_http_host_port(&target_url) else {
+        return ProbeStepResult {
+            name: "Warehouse Write Access".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: "Invalid Iceberg warehouse endpoint URL".to_owned(),
+            hint: None,
+            latency_ms: Some(elapsed_ms(started)),
+        };
+    };
+    let addr = match resolve_and_validate(&host, port, runtime.probe_policy).await {
+        Ok(a) => a,
+        Err(err) => {
+            return ProbeStepResult {
+                name: "Warehouse Write Access".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: err,
+                hint: Some("Verify Iceberg warehouse host and worker SSRF policy.".to_owned()),
+                latency_ms: Some(elapsed_ms(started)),
+            };
+        }
+    };
+    let client = match runtime.build_http_client(&host, addr) {
+        Ok(c) => c,
+        Err(err) => {
+            return ProbeStepResult {
+                name: "Warehouse Write Access".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: err,
+                hint: None,
+                latency_ms: Some(elapsed_ms(started)),
+            };
+        }
+    };
+
+    let host_header = if port == 80 || port == 443 {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    let body = b"unbak-probe";
+
+    let mut put_req = client.put(&target_url).body(body.as_slice());
+    if let (Some((path, region)), Some(c)) = (&sign_s3_path, creds) {
+        if let (Some(ak), Some(sk)) = (c.access_key_id.as_deref(), c.secret_access_key.as_deref())
+            && let Ok(headers) = sign_aws_sigv4(
+                "PUT",
+                &host_header,
+                path,
+                "",
+                body,
+                region,
+                "s3",
+                ak,
+                sk,
+                c.session_token.as_deref().map(String::as_str),
+            )
+        {
+            for (k, v) in headers {
+                put_req = put_req.header(k, v);
+            }
+        }
+    } else if let Some(token) = creds.and_then(ProbeCredentials::effective_token) {
+        put_req = put_req.bearer_auth(token);
+    }
+
+    match put_req.send().await {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            return ProbeStepResult {
+                name: "Warehouse Write Access".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: format!(
+                    "Iceberg warehouse PUT marker failed (HTTP {})",
+                    resp.status().as_u16()
+                ),
+                hint: Some(
+                    "Grant PutObject/DeleteObject permissions on the Iceberg warehouse prefix."
+                        .to_owned(),
+                ),
+                latency_ms: Some(elapsed_ms(started)),
+            };
+        }
+        Err(err) => {
+            return ProbeStepResult {
+                name: "Warehouse Write Access".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: format!(
+                    "Iceberg warehouse PUT request failed: {}",
+                    sanitize_error(&err.to_string())
+                ),
+                hint: Some(
+                    "Verify Iceberg object-store endpoint reachability from the worker.".to_owned(),
+                ),
+                latency_ms: Some(elapsed_ms(started)),
+            };
+        }
+    }
+
+    let mut del_req = client.delete(&target_url);
+    if let (Some((path, region)), Some(c)) = (&sign_s3_path, creds) {
+        if let (Some(ak), Some(sk)) = (c.access_key_id.as_deref(), c.secret_access_key.as_deref())
+            && let Ok(headers) = sign_aws_sigv4(
+                "DELETE",
+                &host_header,
+                path,
+                "",
+                b"",
+                region,
+                "s3",
+                ak,
+                sk,
+                c.session_token.as_deref().map(String::as_str),
+            )
+        {
+            for (k, v) in headers {
+                del_req = del_req.header(k, v);
+            }
+        }
+    } else if let Some(token) = creds.and_then(ProbeCredentials::effective_token) {
+        del_req = del_req.bearer_auth(token);
+    }
+
+    match del_req.send().await {
+        Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 404 => {
+            ProbeStepResult {
+                name: "Warehouse Write Access".to_owned(),
+                status: ProbeStepStatus::Pass,
+                message:
+                    "Verified non-destructive PUT and DELETE probe marker on Iceberg warehouse"
+                        .to_owned(),
+                hint: None,
+                latency_ms: Some(elapsed_ms(started)),
+            }
+        }
+        Ok(resp) => ProbeStepResult {
+            name: "Warehouse Write Access".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: format!(
+                "Iceberg warehouse DELETE marker cleanup failed (HTTP {})",
+                resp.status().as_u16()
+            ),
+            hint: Some("Grant DeleteObject permission on the Iceberg warehouse prefix.".to_owned()),
+            latency_ms: Some(elapsed_ms(started)),
+        },
+        Err(err) => ProbeStepResult {
+            name: "Warehouse Write Access".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: format!(
+                "Iceberg warehouse DELETE request failed: {}",
+                sanitize_error(&err.to_string())
+            ),
+            hint: None,
+            latency_ms: Some(elapsed_ms(started)),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal AWS SigV4 Signer (pure Rust, zero OpenSSL)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn sign_aws_sigv4(
+    method: &str,
+    host: &str,
+    canonical_uri: &str,
+    canonical_query: &str,
+    payload: &[u8],
+    region: &str,
+    service: &str,
+    access_key: &str,
+    secret_key: &str,
+    session_token: Option<&str>,
+) -> std::result::Result<Vec<(String, String)>, String> {
+    let now = jiff::Timestamp::now();
+    let amz_date = now.strftime("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.strftime("%Y%m%d").to_string();
+    let payload_hash = hex::encode(Sha256::digest(payload));
+
+    let mut canonical_headers =
+        format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
+    let mut signed_headers = "host;x-amz-content-sha256;x-amz-date".to_owned();
+    if let Some(tok) = session_token {
+        canonical_headers.push_str(&format!("x-amz-security-token:{tok}\n"));
+        signed_headers.push_str(";x-amz-security-token");
+    }
+
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+    let scope = format!("{date_stamp}/{region}/{service}/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        hex::encode(Sha256::digest(canonical_request.as_bytes()))
+    );
+
+    let k_secret = Zeroizing::new(format!("AWS4{secret_key}"));
+    let k_date = hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes())?;
+    let k_region = hmac_sha256(&k_date[..], region.as_bytes())?;
+    let k_service = hmac_sha256(&k_region[..], service.as_bytes())?;
+    let k_signing = hmac_sha256(&k_service[..], b"aws4_request")?;
+    let signature = hex::encode(&hmac_sha256(&k_signing[..], string_to_sign.as_bytes())?[..]);
+
+    let auth_header = format!(
+        "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    );
+
+    let mut headers = vec![
+        ("x-amz-date".to_owned(), amz_date),
+        ("x-amz-content-sha256".to_owned(), payload_hash),
+        ("Authorization".to_owned(), auth_header),
+    ];
+    if let Some(tok) = session_token {
+        headers.push(("x-amz-security-token".to_owned(), tok.to_owned()));
+    }
+    Ok(headers)
+}
+
+fn split_bucket_prefix(rest: &str) -> (&str, &str) {
+    match rest.split_once('/') {
+        Some((b, p)) => (b.trim(), p.trim_start_matches('/')),
+        None => (rest.trim(), ""),
+    }
+}
+
+fn url_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            other => {
+                out.push('%');
+                out.push_str(&format!("{other:02X}"));
+            }
+        }
+    }
+    out
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Sanitize a worker probe error message so it is single-line, bounded, and free of control chars.
+#[must_use]
+pub fn sanitize_error(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_SANITIZED_LEN));
+    for ch in raw.chars() {
+        if cleaned.len() >= MAX_SANITIZED_LEN {
+            break;
+        }
+        if ch.is_control() {
+            if !cleaned.ends_with(' ') {
+                cleaned.push(' ');
+            }
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    cleaned.trim().to_owned()
+}

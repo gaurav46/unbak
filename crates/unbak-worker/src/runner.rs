@@ -1,6 +1,7 @@
 //! Partition-aware worker execution engine (`WorkerRunner`) and multi-worker pool coordinator.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -15,12 +16,15 @@ use unbak_core::{
     BudgetPermit, ByteBudget, CommitInfo, Ctx, Error, Partition, SendableBatchStream, Sink, Source,
     StageHandle, Transform,
 };
+use unbak_keys::KekProvider;
 use unbak_server::models::{PartitionWriteManifest, ReportedLineageEdge};
+use unbak_server::probes::ProbePolicy;
 
-use crate::client::{DiscoveryLeaseClient, PartitionLeaseClient};
+use crate::client::{DiscoveryLeaseClient, PartitionLeaseClient, ProbeLeaseClient};
 use crate::discovery::poll_discovery_once;
 use crate::error::{Result, WorkerError};
 use crate::lineage::{PartitionExecutionReport, PartitionStats};
+use crate::probes::{DEFAULT_MAX_CONCURRENT_PROBES, WorkerProbeRuntime, poll_probe_once};
 
 /// Default bounded channel capacity between `Source -> Transform` and `Sink::write`.
 pub const DEFAULT_CHANNEL_CAPACITY: usize = 8;
@@ -29,7 +33,7 @@ pub const DEFAULT_CHANNEL_CAPACITY: usize = 8;
 pub const DEFAULT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 /// Configuration for a [`WorkerRunner`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WorkerConfig {
     /// Unique worker identifier reported on control-plane leases.
     pub worker_id: String,
@@ -41,9 +45,32 @@ pub struct WorkerConfig {
     pub lease_ttl_secs: i64,
     /// Delay between polls when no leaseable partition is available.
     pub poll_interval: Duration,
-    /// Optional local backup root directory confining local `mssql-bak` discovery.
-    /// When `None`, local `mssql-bak` discovery fails closed.
+    /// Optional local backup root directory confining local `mssql-bak` discovery and probes.
+    /// When `None`, local `mssql-bak` discovery and local file probes fail closed.
     pub allowed_backup_dir: Option<PathBuf>,
+    /// Optional KEK provider used by worker-side authenticated probes to unwrap KEK-protected
+    /// credential envelopes (ADR 0008).
+    pub kek_provider: Option<Arc<dyn KekProvider>>,
+    /// Network SSRF policy enforced by worker-side authenticated probes.
+    pub probe_policy: ProbePolicy,
+    /// Per-worker concurrency cap for active probe executions.
+    pub max_concurrent_probes: usize,
+}
+
+impl fmt::Debug for WorkerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerConfig")
+            .field("worker_id", &self.worker_id)
+            .field("byte_budget_bytes", &self.byte_budget_bytes)
+            .field("channel_capacity", &self.channel_capacity)
+            .field("lease_ttl_secs", &self.lease_ttl_secs)
+            .field("poll_interval", &self.poll_interval)
+            .field("allowed_backup_dir", &self.allowed_backup_dir)
+            .field("has_kek_provider", &self.kek_provider.is_some())
+            .field("probe_policy", &self.probe_policy)
+            .field("max_concurrent_probes", &self.max_concurrent_probes)
+            .finish()
+    }
 }
 
 impl WorkerConfig {
@@ -56,6 +83,9 @@ impl WorkerConfig {
             lease_ttl_secs: 60,
             poll_interval: Duration::from_millis(250),
             allowed_backup_dir: None,
+            kek_provider: None,
+            probe_policy: ProbePolicy::strict(),
+            max_concurrent_probes: DEFAULT_MAX_CONCURRENT_PROBES,
         }
     }
 }
@@ -573,17 +603,61 @@ impl WorkerRunner {
         mut executor: F,
     ) -> Result<usize>
     where
-        C: PartitionLeaseClient + DiscoveryLeaseClient,
+        C: PartitionLeaseClient + DiscoveryLeaseClient + ProbeLeaseClient,
         F: FnMut(unbak_server::models::RunPartition) -> Fut,
         Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
     {
         let budget =
             Arc::new(ByteBudget::new(self.config.byte_budget_bytes).map_err(WorkerError::Core)?);
+        let probe_runtime = WorkerProbeRuntime::new(
+            self.config.kek_provider.clone(),
+            self.config.probe_policy,
+            self.config.allowed_backup_dir.clone(),
+            self.config.max_concurrent_probes,
+        );
         let mut completed = 0usize;
         let mut idle_polls = 0usize;
         let mut backoff = self.config.poll_interval;
 
         while !cancel.is_cancelled() {
+            match poll_probe_once(
+                client,
+                &self.config.worker_id,
+                self.config.lease_ttl_secs,
+                &probe_runtime,
+                cancel,
+            )
+            .await
+            {
+                Ok(true) => {
+                    idle_polls = 0;
+                    backoff = self.config.poll_interval;
+                    completed = completed.saturating_add(1);
+                    continue;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        worker_id = %self.config.worker_id,
+                        error_kind = err.kind_label(),
+                        "transient probe poll error; backing off"
+                    );
+                    idle_polls = idle_polls.saturating_add(1);
+                    if let Some(limit) = max_idle_polls
+                        && idle_polls >= limit
+                    {
+                        break;
+                    }
+                    let delay = backoff;
+                    backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+                    tokio::select! {
+                        () = cancel.cancelled() => break,
+                        () = tokio::time::sleep(delay) => {}
+                    }
+                    continue;
+                }
+            }
+
             match poll_discovery_once(
                 client,
                 &self.config.worker_id,

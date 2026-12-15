@@ -23,6 +23,9 @@ export type UpdateSinkRequest = Schemas['UpdateSinkRequest'];
 export type TestSinkRequest = Schemas['TestSinkRequest'];
 export type ProbeStepResult = Schemas['ProbeStepResult'];
 export type ConnectionTestResponse = Schemas['ConnectionTestResponse'];
+export type ProbeJobTargetKind = Schemas['ProbeJobTargetKind'];
+export type ProbeJobStatus = Schemas['ProbeJobStatus'];
+export type ProbeJob = Schemas['ProbeJob'];
 export type SourceSnapshot = Schemas['SourceSnapshot'];
 export type DiscoveryJob = Schemas['DiscoveryJob'];
 

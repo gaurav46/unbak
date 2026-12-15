@@ -10,7 +10,6 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
 use tower::ServiceExt;
 use unbak_server::models::{
     Connection, ConnectionTestResponse, DeleteConnectionResponse, DeleteSinkResponse,
@@ -599,17 +598,12 @@ async fn delete_blocks_with_409_when_referenced_by_snapshots_or_pipelines() {
 
 #[tokio::test]
 async fn synchronous_test_probes_validate_config_secrets_and_reachability_within_timeout() {
-    // Explicitly opt into loopback probing for the ephemeral 127.0.0.1 test listener.
-    let h = setup_with(|s| s.with_probe_policy(ProbePolicy::allow_loopback_for_tests())).await;
-
-    // Spin up a local ephemeral TCP listener to simulate a reachable Postgres / ClickHouse / S3 port.
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    let accept_task = tokio::spawn(async move {
-        for _ in 0..8 {
-            let _ = listener.accept().await;
-        }
-    });
+    // Explicitly opt into loopback probing with a short long-poll window for fast timeout assertions.
+    let h = setup_with(|s| {
+        s.with_probe_policy(ProbePolicy::allow_loopback_for_tests())
+            .with_probe_long_poll_timeout(std::time::Duration::from_millis(250))
+    })
+    .await;
 
     // Register a synthetic secret so secret_id check passes.
     let (_, key_val) = send_json(
@@ -629,7 +623,65 @@ async fn synchronous_test_probes_validate_config_secrets_and_reachability_within
     .await;
     let secret: SecretRef = serde_json::from_value(key_val).expect("secret");
 
-    // 1. Draft Postgres probe against live TCP listener -> all 3 steps pass!
+    // 1. Draft Postgres probe with a worker leasing and completing -> ok=true, Pass, worker_id set!
+    let worker_app = h.app.clone();
+    let worker_tok = h.operator_token.clone();
+    let worker_task = tokio::spawn(async move {
+        for _ in 0..40 {
+            let (st, lease_val) = send_json(
+                &worker_app,
+                Method::POST,
+                "/api/worker/probes/lease",
+                Some(&worker_tok),
+                Some(json!({"worker_id": "worker-test-1", "lease_ttl_secs": 30})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{lease_val}");
+            if let Some(lease) = lease_val.get("lease").and_then(|v| v.as_object()) {
+                let job_id = lease["job"]["id"].as_str().expect("job id");
+                let mut steps: Vec<serde_json::Value> =
+                    serde_json::from_value(lease["job"]["steps"].clone()).expect("steps");
+                steps.push(json!({
+                    "name": "TLS & Credentials",
+                    "status": "pass",
+                    "message": "TLS negotiated; authenticated as `postgres` via SCRAM-SHA-256",
+                    "latency_ms": 12
+                }));
+                let (pst, _) = send_json(
+                    &worker_app,
+                    Method::POST,
+                    &format!("/api/worker/probes/{job_id}/progress"),
+                    Some(&worker_tok),
+                    Some(json!({"worker_id": "worker-test-1", "steps": steps})),
+                )
+                .await;
+                assert_eq!(pst, StatusCode::OK);
+
+                steps.push(json!({
+                    "name": "Read Access",
+                    "status": "pass",
+                    "message": "Verified `SELECT 1` and schema visibility on PostgreSQL",
+                    "latency_ms": 8
+                }));
+                let (cst, _) = send_json(
+                    &worker_app,
+                    Method::POST,
+                    &format!("/api/worker/probes/{job_id}/complete"),
+                    Some(&worker_tok),
+                    Some(json!({
+                        "worker_id": "worker-test-1",
+                        "steps": steps,
+                        "total_latency_ms": 20
+                    })),
+                )
+                .await;
+                assert_eq!(cst, StatusCode::OK);
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
+
     let started = Instant::now();
     let (status, resp_val) = send_json(
         &h.app,
@@ -638,20 +690,35 @@ async fn synchronous_test_probes_validate_config_secrets_and_reachability_within
         Some(&h.operator_token),
         Some(json!({
             "kind": "postgres",
-            "config": {"host": "127.0.0.1", "port": port, "database": "claims"},
+            "config": {"host": "127.0.0.1", "port": 5432, "database": "claims"},
             "secret_id": secret.id
         })),
     )
     .await;
+    worker_task.await.expect("worker join");
     assert_eq!(status, StatusCode::OK, "{resp_val}");
     assert!(started.elapsed().as_secs() < 5);
     let resp: ConnectionTestResponse = serde_json::from_value(resp_val).expect("parse probe");
-    assert!(resp.ok);
+    assert!(resp.ok, "expected worker-verified probe to pass: {resp:?}");
     assert_eq!(resp.status, ProbeStepStatus::Pass);
-    assert_eq!(resp.steps.len(), 3);
+    assert_eq!(resp.worker_id.as_deref(), Some("worker-test-1"));
+    let job_id = resp.job_id.expect("job_id present");
+    assert_eq!(resp.steps.len(), 4);
     assert!(resp.steps.iter().all(|s| s.status == ProbeStepStatus::Pass));
 
-    // 2. Saved connection probe (`POST /api/connections/{id}/test`) with no secret -> warning, ok=true.
+    // Polling GET /api/probe-jobs/{job_id} returns the completed job.
+    let (get_st, job_val) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/probe-jobs/{job_id}"),
+        Some(&h.operator_token),
+        None,
+    )
+    .await;
+    assert_eq!(get_st, StatusCode::OK, "{job_val}");
+    assert_eq!(job_val["status"], "completed");
+
+    // 2. Saved connection probe (`POST /api/connections/{id}/test`) with no worker -> Partial check (warning, ok=false).
     let (_, conn_val) = send_json(
         &h.app,
         Method::POST,
@@ -660,7 +727,7 @@ async fn synchronous_test_probes_validate_config_secrets_and_reachability_within
         Some(json!({
             "name": "live-pg",
             "kind": "postgres",
-            "config": {"host": "127.0.0.1", "port": port, "database": "claims"}
+            "config": {"host": "127.0.0.1", "port": 5432, "database": "claims"}
         })),
     )
     .await;
@@ -676,8 +743,18 @@ async fn synchronous_test_probes_validate_config_secrets_and_reachability_within
     .await;
     assert_eq!(status, StatusCode::OK, "{by_id_val}");
     let by_id: ConnectionTestResponse = serde_json::from_value(by_id_val).expect("probe by id");
-    assert!(by_id.ok);
+    assert!(
+        !by_id.ok,
+        "partial check with warning/skipped steps must never report ok=true"
+    );
     assert_eq!(by_id.status, ProbeStepStatus::Warning);
+    assert!(by_id.job_id.is_some());
+    assert!(
+        by_id
+            .steps
+            .iter()
+            .any(|s| s.status == ProbeStepStatus::Skipped)
+    );
     assert!(
         by_id
             .steps
@@ -685,7 +762,7 @@ async fn synchronous_test_probes_validate_config_secrets_and_reachability_within
             .any(|s| s.status == ProbeStepStatus::Warning && s.hint.is_some())
     );
 
-    // 3. Misconfigured Postgres probe (missing host + nonexistent secret) -> fatal with hints.
+    // 3. Misconfigured Postgres probe (missing host + nonexistent secret) -> fatal immediately (no worker job).
     let (status, bad_val) = send_json(
         &h.app,
         Method::POST,
@@ -702,6 +779,7 @@ async fn synchronous_test_probes_validate_config_secrets_and_reachability_within
     let bad: ConnectionTestResponse = serde_json::from_value(bad_val).expect("bad probe");
     assert!(!bad.ok);
     assert_eq!(bad.status, ProbeStepStatus::Fatal);
+    assert!(bad.job_id.is_none());
     for step in bad
         .steps
         .iter()
@@ -713,7 +791,7 @@ async fn synchronous_test_probes_validate_config_secrets_and_reachability_within
         );
     }
 
-    // 4. Draft ClickHouse sink probe against live TCP listener -> pass.
+    // 4. Draft ClickHouse sink probe without a worker -> Partial check (warning, ok=false, job_id set).
     let (status, ch_val) = send_json(
         &h.app,
         Method::POST,
@@ -721,17 +799,18 @@ async fn synchronous_test_probes_validate_config_secrets_and_reachability_within
         Some(&h.operator_token),
         Some(json!({
             "kind": "clickhouse",
-            "config": {"endpoint": format!("http://127.0.0.1:{port}"), "database": "clinical"},
+            "config": {"endpoint": "http://127.0.0.1:8123", "database": "clinical"},
             "secret_id": secret.id
         })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{ch_val}");
     let ch: ConnectionTestResponse = serde_json::from_value(ch_val).expect("ch probe");
-    assert!(ch.ok);
-    assert_eq!(ch.status, ProbeStepStatus::Pass);
+    assert!(!ch.ok);
+    assert_eq!(ch.status, ProbeStepStatus::Warning);
+    assert!(ch.job_id.is_some());
 
-    // 5. Saved Iceberg sink probe (`POST /api/sinks/{id}/test`) -> warning (cloud URI) with hint.
+    // 5. Saved Iceberg sink probe (`POST /api/sinks/{id}/test`) without a worker -> Partial check (warning, ok=false).
     let (_, ice_val) = send_json(
         &h.app,
         Method::POST,
@@ -759,40 +838,16 @@ async fn synchronous_test_probes_validate_config_secrets_and_reachability_within
     assert_eq!(status, StatusCode::OK, "{ice_probe_val}");
     let ice_probe: ConnectionTestResponse =
         serde_json::from_value(ice_probe_val).expect("ice probe");
-    assert!(ice_probe.ok);
+    assert!(!ice_probe.ok);
     assert_eq!(ice_probe.status, ProbeStepStatus::Warning);
-
-    // 6. mssql-bak custom `endpoint_url` is honored during reachability probe.
-    let (status, bak_val) = send_json(
-        &h.app,
-        Method::POST,
-        "/api/connections/test",
-        Some(&h.operator_token),
-        Some(json!({
-            "kind": "mssql-bak",
-            "config": {
-                "uri": "s3://synthetic-bucket/bak/",
-                "endpoint_url": format!("http://127.0.0.1:{port}")
-            },
-            "secret_id": secret.id
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{bak_val}");
-    let bak: ConnectionTestResponse = serde_json::from_value(bak_val).expect("bak probe");
-    assert!(
-        bak.ok,
-        "expected mssql-bak custom endpoint_url probe to pass: {bak:?}"
-    );
-    assert_eq!(bak.status, ProbeStepStatus::Pass);
-
-    accept_task.abort();
+    assert!(ice_probe.job_id.is_some());
 }
 
 #[tokio::test]
 async fn probes_reject_ssrf_targets_and_do_not_leak_local_filesystem_existence() {
     // Default strict policy: blocks loopback, metadata, link-local, RFC 1918, CGNAT, ULA, etc.
-    let h = setup().await;
+    let h =
+        setup_with(|s| s.with_probe_long_poll_timeout(std::time::Duration::from_millis(50))).await;
 
     let blocked_hosts = [
         "169.254.169.254",
@@ -1018,7 +1073,8 @@ async fn probes_reject_ssrf_targets_and_do_not_leak_local_filesystem_existence()
         );
     }
 
-    // Verify file:// URIs never probe the control-plane filesystem (no existence oracle).
+    // Verify file:// URIs never probe the control-plane filesystem (no existence oracle) and
+    // preserve #264 lexical allowed_backup_dir confinement at preflight.
     let (_, existing_file_val) = send_json(
         &h.app,
         Method::POST,
@@ -1045,16 +1101,54 @@ async fn probes_reject_ssrf_targets_and_do_not_leak_local_filesystem_existence()
         serde_json::from_value(existing_file_val).expect("existing file probe");
     let missing_probe: ConnectionTestResponse =
         serde_json::from_value(missing_file_val).expect("missing file probe");
-    assert_eq!(existing_probe.status, ProbeStepStatus::Warning);
-    assert_eq!(missing_probe.status, ProbeStepStatus::Warning);
+    assert!(!existing_probe.ok);
+    assert!(!missing_probe.ok);
+    assert_eq!(existing_probe.status, ProbeStepStatus::Fatal);
+    assert_eq!(missing_probe.status, ProbeStepStatus::Fatal);
     assert_eq!(
-        existing_probe.steps.last().unwrap().status,
-        ProbeStepStatus::Warning
+        existing_probe.steps[0].message, missing_probe.steps[0].message,
+        "absolute file:// preflight rejection must not expose an existence oracle"
+    );
+
+    // Relative file:// URIs pass lexical preflight and dispatch identically without probing control-plane FS.
+    let (_, rel_a_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "mssql-bak",
+            "config": {"uri": "file://claims-a.bak"}
+        })),
+    )
+    .await;
+    let (_, rel_b_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "mssql-bak",
+            "config": {"uri": "file://nonexistent-unbak-control-plane-path-12345.bak"}
+        })),
+    )
+    .await;
+    let rel_a_probe: ConnectionTestResponse =
+        serde_json::from_value(rel_a_val).expect("rel a probe");
+    let rel_b_probe: ConnectionTestResponse =
+        serde_json::from_value(rel_b_val).expect("rel b probe");
+    assert!(!rel_a_probe.ok);
+    assert!(!rel_b_probe.ok);
+    assert_eq!(rel_a_probe.status, ProbeStepStatus::Warning);
+    assert_eq!(rel_b_probe.status, ProbeStepStatus::Warning);
+    assert_eq!(
+        rel_a_probe.steps.last().unwrap().status,
+        ProbeStepStatus::Skipped
     );
     assert_eq!(
-        existing_probe.steps.last().unwrap().message,
-        missing_probe.steps.last().unwrap().message,
-        "file:// probe must not expose an existence oracle"
+        rel_a_probe.steps.last().unwrap().message,
+        rel_b_probe.steps.last().unwrap().message,
+        "relative mssql-bak probe must not expose an existence oracle"
     );
 }
 

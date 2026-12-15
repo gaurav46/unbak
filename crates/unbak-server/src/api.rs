@@ -2,7 +2,7 @@
 //! for `unbak-server`.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -12,7 +12,7 @@ use axum::{Json, Router};
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, broadcast};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
@@ -34,18 +34,20 @@ use crate::models::{
     AuditVerifyResponse, CatalogResponse, ChangePasswordRequest, ChangePasswordResponse,
     ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion, CommitRunRequest,
     CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
-    ComplianceReport, Connection, ConnectionOverview, ConnectionTestResponse,
-    CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
-    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
-    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    CreateUserRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
-    DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
-    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
-    HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest, KeyMetadataResponse,
-    LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
-    LeasePartitionResponse, LineageEdge, LoginRequest, LoginResponse, LogoutResponse, Permission,
-    PermissionInfo, Pipeline, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
-    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
+    CompleteProbeJobRequest, ComplianceReport, Connection, ConnectionOverview,
+    ConnectionTestResponse, CreateApiTokenRequest, CreateApiTokenResponse,
+    CreateClassificationRulePackRequest, CreateConnectionRequest, CreatePipelineRequest,
+    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
+    CreateSinkRequest, CreateUserRequest, DeleteClassificationRulePackResponse,
+    DeleteConnectionResponse, DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse,
+    DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest,
+    FailPartitionRequest, FailProbeJobRequest, HealthResponse, HeartbeatDiscoveryJobRequest,
+    HeartbeatRequest, KeyMetadataResponse, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse,
+    LeasePartitionRequest, LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse,
+    LineageEdge, LoginRequest, LoginResponse, LogoutResponse, Permission, PermissionInfo, Pipeline,
+    Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus,
+    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepStatus, ReportProbeProgressRequest,
     ResetPasswordRequest, ResolveSchemaChangeRequest, ReviewClassificationRequest,
     RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
     RotateSecretRequest, Run, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
@@ -56,7 +58,10 @@ use crate::models::{
     UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
-use crate::probes::{ProbePolicy, probe_connection_with_policy, probe_sink_with_policy};
+use crate::probes::{
+    ProbePolicy, finalize_response_with_meta, partial_timeout_response, preflight_connection_probe,
+    preflight_sink_probe,
+};
 use crate::store::{
     AuditListParams, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MetadataStore, RunListParams,
     SchemaChangeListParams, validate_password_strength,
@@ -93,8 +98,12 @@ pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default maximum simultaneous in-flight `GET /api/audit/export` requests per server instance.
 pub const DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT: usize = 2;
 
-/// Default maximum number of simultaneous in-flight synchronous test probes per server instance.
+/// Default maximum number of simultaneous in-flight test probes per server instance.
 pub const DEFAULT_PROBE_MAX_CONCURRENCY: usize = 8;
+
+/// Default bounded long-poll window while waiting for an active worker to lease and complete a
+/// dispatched probe job before returning a `Partial check` response with the `job_id`.
+pub const DEFAULT_PROBE_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Shared application state injected into Axum handlers.
 #[derive(Clone)]
@@ -123,11 +132,14 @@ pub struct AppState {
     pub request_timeout: Duration,
     /// Per-instance Argon2id concurrency limiter for authenticated password hashing.
     pub argon2_limiter: Argon2Limiter,
-    /// Network SSRF policy enforced by synchronous connection/sink test probes.
+    /// Network SSRF policy enforced by connection/sink test probes.
     pub probe_policy: ProbePolicy,
-    /// Maximum simultaneous in-flight synchronous test probes before returning HTTP 429.
+    /// Maximum simultaneous in-flight test probes before returning HTTP 429.
     pub probe_concurrency_limit: usize,
     probe_semaphore: Arc<Semaphore>,
+    /// Bounded long-poll duration waiting for a worker to finish a dispatched probe job.
+    pub probe_long_poll_timeout: Duration,
+    probe_notify: Arc<broadcast::Sender<Uuid>>,
 }
 
 impl AppState {
@@ -156,7 +168,17 @@ impl AppState {
             probe_policy: ProbePolicy::strict(),
             probe_concurrency_limit,
             probe_semaphore: Arc::new(Semaphore::new(probe_concurrency_limit)),
+            probe_long_poll_timeout: DEFAULT_PROBE_LONG_POLL_TIMEOUT,
+            probe_notify: Arc::new(broadcast::channel(256).0),
         }
+    }
+
+    /// Override the bounded long-poll timeout used by connection and sink test endpoints when
+    /// waiting for an active worker to complete a dispatched probe job.
+    #[must_use]
+    pub fn with_probe_long_poll_timeout(mut self, timeout: Duration) -> Self {
+        self.probe_long_poll_timeout = timeout;
+        self
     }
 
     /// Override the SSRF network policy applied to synchronous connection/sink test probes.
@@ -406,6 +428,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/sinks/test", post(test_sink_draft))
         .route("/api/sinks/{id}", patch(update_sink).delete(delete_sink))
         .route("/api/sinks/{id}/test", post(test_sink_by_id))
+        .route("/api/probe-jobs/{job_id}", get(get_probe_job))
         .route("/api/connections/{id}/snapshots", get(list_snapshots))
         .route(
             "/api/connections/{id}/discover",
@@ -500,6 +523,16 @@ pub fn build_router(mut state: AppState) -> Router {
             "/api/worker/discovery/{job_id}/fail",
             post(fail_discovery_job),
         )
+        .route("/api/worker/probes/lease", post(lease_probe_job))
+        .route(
+            "/api/worker/probes/{job_id}/progress",
+            post(report_probe_progress),
+        )
+        .route(
+            "/api/worker/probes/{job_id}/complete",
+            post(complete_probe_job),
+        )
+        .route("/api/worker/probes/{job_id}/fail", post(fail_probe_job))
         .route("/api/keys", get(list_keys).post(create_key))
         .route("/api/keys/metadata", get(get_key_metadata))
         .route("/api/keys/{id}/rotate", post(rotate_key))
@@ -1178,6 +1211,82 @@ async fn delete_connection(
     Ok(Json(deleted))
 }
 
+async fn dispatch_and_wait_probe(
+    user: &AuthUser,
+    state: &AppState,
+    target: ProbeJobTargetSpec,
+    preflight: crate::probes::PreflightOutcome,
+    started: Instant,
+) -> Result<ConnectionTestResponse> {
+    if preflight.has_fatal {
+        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        return Ok(finalize_response_with_meta(
+            preflight.steps,
+            elapsed,
+            None,
+            None,
+        ));
+    }
+
+    let mut notify_rx = state.probe_notify.subscribe();
+    let job = state
+        .store
+        .enqueue_probe_job(user, target.clone(), preflight.steps.clone())
+        .await?;
+    let job_id = job.id;
+
+    emit_event(
+        state,
+        user,
+        RealtimeEventKind::ProbeJobUpdated,
+        "probe_job",
+        job_id.to_string(),
+        target.target_id.map(|id| id.to_string()),
+        format!(
+            "Queued worker verification probe for {} `{}`",
+            match target.target_kind {
+                ProbeJobTargetKind::Connection => "source",
+                ProbeJobTargetKind::Sink => "sink",
+            },
+            target.connector_kind
+        ),
+        None,
+        EventSeverity::Info,
+    );
+
+    let deadline = tokio::time::Instant::now() + state.probe_long_poll_timeout;
+    loop {
+        if let Ok(current) = state.store.get_probe_job(job_id).await
+            && matches!(
+                current.status,
+                ProbeJobStatus::Completed | ProbeJobStatus::Failed
+            )
+            && let Some(result) = current.result
+        {
+            return Ok(result);
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        match tokio::time::timeout(remaining, notify_rx.recv()).await {
+            Ok(Ok(notified_id)) if notified_id == job_id => continue,
+            Ok(Ok(_)) => continue,
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
+        }
+    }
+
+    Ok(partial_timeout_response(
+        preflight.steps,
+        target.target_kind,
+        job_id,
+        started,
+    ))
+}
+
 async fn test_connection_draft(
     user: AuthUser,
     State(state): State<AppState>,
@@ -1190,11 +1299,22 @@ async fn test_connection_draft(
         .try_acquire_owned()
         .map_err(|_| {
             ServerError::TooManyRequests(
-                "synchronous test probe concurrency limit reached; retry shortly".to_owned(),
+                "test probe concurrency limit reached; retry shortly".to_owned(),
             )
         })?;
+    let started = Instant::now();
+    let preflight =
+        preflight_connection_probe(state.store.as_ref(), &req, state.probe_policy).await;
+    let target = ProbeJobTargetSpec {
+        target_kind: ProbeJobTargetKind::Connection,
+        target_id: None,
+        connector_kind: req.kind,
+        config: req.config,
+        object_store_url: None,
+        secret_id: req.secret_id,
+    };
     Ok(Json(
-        probe_connection_with_policy(state.store.as_ref(), &req, state.probe_policy).await,
+        dispatch_and_wait_probe(&user, &state, target, preflight, started).await?,
     ))
 }
 
@@ -1210,18 +1330,29 @@ async fn test_connection_by_id(
         .try_acquire_owned()
         .map_err(|_| {
             ServerError::TooManyRequests(
-                "synchronous test probe concurrency limit reached; retry shortly".to_owned(),
+                "test probe concurrency limit reached; retry shortly".to_owned(),
             )
         })?;
+    let started = Instant::now();
     let conn = state.store.get_connection(connection_id).await?;
     let req = TestConnectionRequest {
         name: Some(conn.name),
-        kind: conn.kind,
+        kind: conn.kind.clone(),
+        config: conn.config.clone(),
+        secret_id: conn.secret_id,
+    };
+    let preflight =
+        preflight_connection_probe(state.store.as_ref(), &req, state.probe_policy).await;
+    let target = ProbeJobTargetSpec {
+        target_kind: ProbeJobTargetKind::Connection,
+        target_id: Some(connection_id),
+        connector_kind: conn.kind,
         config: conn.config,
+        object_store_url: None,
         secret_id: conn.secret_id,
     };
     Ok(Json(
-        probe_connection_with_policy(state.store.as_ref(), &req, state.probe_policy).await,
+        dispatch_and_wait_probe(&user, &state, target, preflight, started).await?,
     ))
 }
 
@@ -1315,11 +1446,21 @@ async fn test_sink_draft(
         .try_acquire_owned()
         .map_err(|_| {
             ServerError::TooManyRequests(
-                "synchronous test probe concurrency limit reached; retry shortly".to_owned(),
+                "test probe concurrency limit reached; retry shortly".to_owned(),
             )
         })?;
+    let started = Instant::now();
+    let preflight = preflight_sink_probe(state.store.as_ref(), &req, state.probe_policy).await;
+    let target = ProbeJobTargetSpec {
+        target_kind: ProbeJobTargetKind::Sink,
+        target_id: None,
+        connector_kind: req.kind,
+        config: req.config,
+        object_store_url: req.object_store_url,
+        secret_id: req.secret_id,
+    };
     Ok(Json(
-        probe_sink_with_policy(state.store.as_ref(), &req, state.probe_policy).await,
+        dispatch_and_wait_probe(&user, &state, target, preflight, started).await?,
     ))
 }
 
@@ -1335,20 +1476,39 @@ async fn test_sink_by_id(
         .try_acquire_owned()
         .map_err(|_| {
             ServerError::TooManyRequests(
-                "synchronous test probe concurrency limit reached; retry shortly".to_owned(),
+                "test probe concurrency limit reached; retry shortly".to_owned(),
             )
         })?;
+    let started = Instant::now();
     let sink = state.store.get_sink(sink_id).await?;
     let req = TestSinkRequest {
         name: Some(sink.name),
-        kind: sink.kind,
-        object_store_url: sink.object_store_url,
+        kind: sink.kind.clone(),
+        object_store_url: sink.object_store_url.clone(),
+        config: sink.config.clone(),
+        secret_id: sink.secret_id,
+    };
+    let preflight = preflight_sink_probe(state.store.as_ref(), &req, state.probe_policy).await;
+    let target = ProbeJobTargetSpec {
+        target_kind: ProbeJobTargetKind::Sink,
+        target_id: Some(sink_id),
+        connector_kind: sink.kind,
         config: sink.config,
+        object_store_url: sink.object_store_url,
         secret_id: sink.secret_id,
     };
     Ok(Json(
-        probe_sink_with_policy(state.store.as_ref(), &req, state.probe_policy).await,
+        dispatch_and_wait_probe(&user, &state, target, preflight, started).await?,
     ))
+}
+
+async fn get_probe_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(job_id): ApiPath<Uuid>,
+) -> Result<Json<ProbeJob>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    Ok(Json(state.store.get_probe_job(job_id).await?))
 }
 
 async fn list_snapshots(
@@ -2319,6 +2479,127 @@ async fn fail_discovery_job(
         format!(
             "Snapshot discovery scan failed (worker: {})",
             job.lease_owner.as_deref().unwrap_or("worker")
+        ),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(job))
+}
+
+async fn lease_probe_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<LeaseProbeJobRequest>,
+) -> Result<Json<LeaseProbeJobResponse>> {
+    user.require_permission(Permission::RunsExecute)?;
+    let lease = state
+        .store
+        .lease_next_probe_job(req, Timestamp::now())
+        .await?;
+    if let Some(ref leased) = lease {
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::ProbeJobUpdated,
+            "probe_job",
+            leased.job.id.to_string(),
+            leased.job.target_id.map(|id| id.to_string()),
+            format!(
+                "Worker `{}` leased {} verification probe",
+                leased.job.lease_owner.as_deref().unwrap_or("worker"),
+                leased.job.connector_kind
+            ),
+            None,
+            EventSeverity::Info,
+        );
+    }
+    Ok(Json(LeaseProbeJobResponse { lease }))
+}
+
+async fn report_probe_progress(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(job_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ReportProbeProgressRequest>,
+) -> Result<Json<ProbeJob>> {
+    user.require_permission(Permission::RunsExecute)?;
+    let job = state
+        .store
+        .report_probe_progress(job_id, req, Timestamp::now())
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::ProbeJobUpdated,
+        "probe_job",
+        job.id.to_string(),
+        job.target_id.map(|id| id.to_string()),
+        format!(
+            "Worker `{}` reported {} probe stage(s) for `{}`",
+            job.lease_owner.as_deref().unwrap_or("worker"),
+            job.steps.len(),
+            job.connector_kind
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(job))
+}
+
+async fn complete_probe_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(job_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<CompleteProbeJobRequest>,
+) -> Result<Json<ProbeJob>> {
+    user.require_permission(Permission::RunsExecute)?;
+    let job = state.store.complete_probe_job(&user, job_id, req).await?;
+    let _ = state.probe_notify.send(job_id);
+    let severity = match job.result.as_ref().map(|r| r.status) {
+        Some(ProbeStepStatus::Pass) => EventSeverity::Success,
+        Some(ProbeStepStatus::Fatal | ProbeStepStatus::Warning | ProbeStepStatus::Skipped) => {
+            EventSeverity::Warning
+        }
+        None => EventSeverity::Info,
+    };
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::ProbeJobUpdated,
+        "probe_job",
+        job.id.to_string(),
+        job.target_id.map(|id| id.to_string()),
+        format!(
+            "Worker `{}` completed `{}` verification probe",
+            job.lease_owner.as_deref().unwrap_or("worker"),
+            job.connector_kind
+        ),
+        None,
+        severity,
+    );
+    Ok(Json(job))
+}
+
+async fn fail_probe_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(job_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<FailProbeJobRequest>,
+) -> Result<Json<ProbeJob>> {
+    user.require_permission(Permission::RunsExecute)?;
+    let job = state.store.fail_probe_job(&user, job_id, req).await?;
+    let _ = state.probe_notify.send(job_id);
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::ProbeJobUpdated,
+        "probe_job",
+        job.id.to_string(),
+        job.target_id.map(|id| id.to_string()),
+        format!(
+            "Worker `{}` reported verification probe failure for `{}`",
+            job.lease_owner.as_deref().unwrap_or("worker"),
+            job.connector_kind
         ),
         None,
         EventSeverity::Warning,

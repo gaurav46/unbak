@@ -335,6 +335,33 @@ export function ConnectionsSnapshotsScreen({
     );
   };
 
+  const handleSaveConnectionWithoutLiveVerification = async (connId: string) => {
+    const built = validateAndBuildConnectionPayload(editConnForm, {
+      requireName: true,
+      validateUuid: !canReadKeys,
+    });
+    if (built.error) {
+      setEditConnError(built.error);
+      return;
+    }
+    setEditConnError(null);
+    try {
+      await updateConnection.mutateAsync({
+        id: connId,
+        body: {
+          name: built.name,
+          kind: built.kind,
+          config: built.config,
+          secret_id: built.secret_id,
+        },
+      });
+      setEditingConnId(null);
+      setEditConnProbe(null);
+    } catch (err) {
+      setEditConnError(errorMessage(err));
+    }
+  };
+
   const handleTestConnectionRow = (connId: string) => {
     setProbingConnId(connId);
     setConnRowProbeErrors((prev) => {
@@ -476,6 +503,34 @@ export function ConnectionsSnapshotsScreen({
         onError: (err) => setEditSinkError(errorMessage(err)),
       },
     );
+  };
+
+  const handleSaveSinkWithoutLiveVerification = async (sinkId: string) => {
+    const built = validateAndBuildSinkPayload(editSinkForm, {
+      requireName: true,
+      validateUuid: !canReadKeys,
+    });
+    if (built.error) {
+      setEditSinkError(built.error);
+      return;
+    }
+    setEditSinkError(null);
+    try {
+      await updateSink.mutateAsync({
+        id: sinkId,
+        body: {
+          name: built.name,
+          kind: built.kind,
+          config: built.config,
+          object_store_url: built.object_store_url,
+          secret_id: built.secret_id,
+        },
+      });
+      setEditingSinkId(null);
+      setEditSinkProbe(null);
+    } catch (err) {
+      setEditSinkError(errorMessage(err));
+    }
   };
 
   const handleTestSinkRow = (sinkId: string) => {
@@ -720,7 +775,14 @@ export function ConnectionsSnapshotsScreen({
                           {addConnError}
                         </div>
                       )}
-                      {addConnProbe && <TestResultBox result={addConnProbe} />}
+                      {addConnProbe && (
+                        <TestResultBox
+                          result={addConnProbe}
+                          onDismiss={() => setAddConnProbe(null)}
+                          onRetry={handleTestAddConnection}
+                          retrying={testConnection.isPending}
+                        />
+                      )}
                       <div className="flex flex-wrap justify-end gap-2">
                         <OutlinedButton
                           onClick={() => setShowConnForm(false)}
@@ -871,6 +933,8 @@ export function ConnectionsSnapshotsScreen({
                               return next;
                             })
                           }
+                          onRetry={() => handleTestConnectionRow(conn.id)}
+                          retrying={isProbingRow}
                         />
                       </div>
                     )}
@@ -899,7 +963,18 @@ export function ConnectionsSnapshotsScreen({
                             {editConnError}
                           </div>
                         )}
-                        {editConnProbe && <TestResultBox result={editConnProbe} />}
+                        {editConnProbe && (
+                          <TestResultBox
+                            result={editConnProbe}
+                            onDismiss={() => setEditConnProbe(null)}
+                            onRetry={handleTestEditConnection}
+                            retrying={testConnection.isPending}
+                            onSaveWithoutLiveVerification={() =>
+                              void handleSaveConnectionWithoutLiveVerification(conn.id)
+                            }
+                            savingWithoutLiveVerification={updateConnection.isPending}
+                          />
+                        )}
                         <div className="flex flex-wrap justify-end gap-2 pt-1">
                           <OutlinedButton
                             onClick={() => {
@@ -1007,7 +1082,14 @@ export function ConnectionsSnapshotsScreen({
                           {addSinkError}
                         </div>
                       )}
-                      {addSinkProbe && <TestResultBox result={addSinkProbe} />}
+                      {addSinkProbe && (
+                        <TestResultBox
+                          result={addSinkProbe}
+                          onDismiss={() => setAddSinkProbe(null)}
+                          onRetry={handleTestAddSink}
+                          retrying={testSink.isPending}
+                        />
+                      )}
                       <div className="flex flex-wrap justify-end gap-2">
                         <OutlinedButton
                           onClick={() => setShowSinkForm(false)}
@@ -1160,6 +1242,8 @@ export function ConnectionsSnapshotsScreen({
                               return next;
                             })
                           }
+                          onRetry={() => handleTestSinkRow(sink.id)}
+                          retrying={isProbingRow}
                         />
                       </div>
                     )}
@@ -1188,7 +1272,18 @@ export function ConnectionsSnapshotsScreen({
                             {editSinkError}
                           </div>
                         )}
-                        {editSinkProbe && <TestResultBox result={editSinkProbe} />}
+                        {editSinkProbe && (
+                          <TestResultBox
+                            result={editSinkProbe}
+                            onDismiss={() => setEditSinkProbe(null)}
+                            onRetry={handleTestEditSink}
+                            retrying={testSink.isPending}
+                            onSaveWithoutLiveVerification={() =>
+                              void handleSaveSinkWithoutLiveVerification(sink.id)
+                            }
+                            savingWithoutLiveVerification={updateSink.isPending}
+                          />
+                        )}
                         <div className="flex flex-wrap justify-end gap-2 pt-1">
                           <OutlinedButton
                             onClick={() => {

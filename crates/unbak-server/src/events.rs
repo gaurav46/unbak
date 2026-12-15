@@ -103,6 +103,8 @@ pub enum RealtimeEventKind {
     SnapshotDiscovered,
     /// A snapshot discovery job was queued, leased, or failed.
     DiscoveryJobUpdated,
+    /// A worker-dispatched connection or sink probe job was queued, progressed, completed, or failed.
+    ProbeJobUpdated,
     /// Schema drift was detected when comparing a newly discovered snapshot against its predecessor.
     SchemaDriftDetected,
     /// Catalog documentation was created or updated.
@@ -176,7 +178,8 @@ impl RealtimeEventKind {
             | Self::SinkUpdated
             | Self::SinkDeleted
             | Self::SnapshotDiscovered
-            | Self::DiscoveryJobUpdated => "connections",
+            | Self::DiscoveryJobUpdated
+            | Self::ProbeJobUpdated => "connections",
             Self::CatalogDocUpdated | Self::SchemaDriftDetected => "catalog",
             Self::ClassificationReviewed
             | Self::ClassificationRulePackCreated
@@ -741,6 +744,7 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         | RealtimeEventKind::SinkDeleted
         | RealtimeEventKind::SnapshotDiscovered
         | RealtimeEventKind::DiscoveryJobUpdated
+        | RealtimeEventKind::ProbeJobUpdated
         | RealtimeEventKind::SchemaDriftDetected
         | RealtimeEventKind::CatalogDocUpdated
         | RealtimeEventKind::ClassificationReviewed
