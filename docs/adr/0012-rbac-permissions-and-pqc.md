@@ -16,16 +16,16 @@ Real governance teams need:
 
 ### 1. Granular Permission Matrix, Custom Roles & Per-User Overrides
 
-- Authorization is governed by **16 colon-namespaced permissions** enforced server-side on every control-plane endpoint:
+- Authorization is governed by **17 colon-namespaced permissions** enforced server-side on every control-plane endpoint:
   - **Catalog & Sources:** `catalog:read`, `connections:manage`, `docs:write`
-  - **Classification & Samples:** `classifications:review`, `samples:view_masked`, `samples:unmask`
+  - **Classification & Samples:** `classifications:review`, `classifications:rules_manage`, `samples:view_masked`, `samples:unmask`
   - **Policies & Approvals:** `policies:author`, `policies:approve`
   - **Pipelines & Runs:** `pipelines:manage`, `pipelines:dry_run`, `runs:execute`
   - **Keys & Audit:** `keys:read`, `keys:manage`, `audit:read`
   - **Administration:** `users:manage`, `roles:manage`
 - **Built-in roles remain seeded with strict separation-of-duties defaults:**
   - `viewer`: `catalog:read`
-  - `data_steward`: `catalog:read`, `docs:write`, `classifications:review`, `samples:view_masked`, `policies:author`, `pipelines:dry_run`
+  - `data_steward`: `catalog:read`, `docs:write`, `classifications:review`, `classifications:rules_manage`, `samples:view_masked`, `policies:author`, `pipelines:dry_run`
   - `approver`: `catalog:read`, `classifications:review`, `samples:view_masked`, `samples:unmask`, `policies:approve`, `keys:read`, `audit:read`
   - `operator`: `catalog:read`, `connections:manage`, `pipelines:manage`, `pipelines:dry_run`, `runs:execute`
   - `admin`: all permissions **except** `samples:unmask` and `policies:approve`, preserving separation of duties unless explicitly delegated.
@@ -47,8 +47,9 @@ All post-quantum cryptography uses pure-Rust, `#![forbid(unsafe_code)]`, permiss
 1. **Application-layer credential and secret encapsulation (`NIST FIPS 203 ML-KEM-768`):**
    - `GET /api/crypto/pqc-keys` publishes the server's active `ML-KEM-768` encapsulation key (1,184 bytes) and `ML-DSA-65` verifying keys (1,952 bytes) with SHA-256 fingerprints.
    - `POST /api/crypto/pqc-challenge` (public, capped at `PQC_CHALLENGE_MAX_BODY_BYTES` and `DEFAULT_PQC_CHALLENGE_CONCURRENCY_LIMIT`) issues a 60-second stateless, HMAC-SHA256-authenticated base64url challenge token (`nonce || expires_at || key_id || tag`) scoped to the active `ML-KEM-768` `key_id`, storing zero server-side state for unredeemed challenges.
-   - Before calling `POST /api/auth/login`, `POST /api/users`, `POST /api/users/{id}/reset-password`, or `POST /api/keys` (`pqc_encrypted_secret`), the client fetches a fresh challenge, sets `PqcEncryptedEnvelope.challenge`, encapsulates a fresh `ML-KEM-768` shared secret, derives a 256-bit AES-GCM key via `HKDF-SHA256` with `salt = SHA-256(kem_ciphertext)` and `info = "unbak:pqc-cred:ml-kem-768:v1\0" || aad`, and encrypts the credential or secret with `AES-256-GCM`. AAD binds `<op>:<principal>:<challenge>` across all four endpoints:
+   - Before calling `POST /api/auth/login`, `POST /api/auth/change-password`, `POST /api/users`, `POST /api/users/{id}/reset-password`, or `POST /api/keys` (`pqc_encrypted_secret`), the client fetches a fresh challenge, sets `PqcEncryptedEnvelope.challenge`, encapsulates a fresh `ML-KEM-768` shared secret, derives a 256-bit AES-GCM key via `HKDF-SHA256` with `salt = SHA-256(kem_ciphertext)` and `info = "unbak:pqc-cred:ml-kem-768:v1\0" || aad`, and encrypts the credential or secret with `AES-256-GCM`. AAD binds `<op>:<principal>:<challenge>` across all five endpoints:
      - `auth.login:<username>:<challenge>` (`POST /api/auth/login`)
+     - `auth.change-password.current:<user_id>:<challenge>` & `auth.change-password.new:<user_id>:<challenge>` (`POST /api/auth/change-password`)
      - `users.create:<username>:<challenge>` (`POST /api/users`)
      - `users.reset-password:<user_id>:<challenge>` (`POST /api/users/{id}/reset-password`)
      - `keys.create:<name>:<purpose>:<challenge>` (`POST /api/keys`)
@@ -94,3 +95,7 @@ Subsequent server hardening in `crates/unbak-server` extends the accepted design
 
 - **Full-administrator gating (`users:manage` + `roles:manage`):** To resolve the day-one provisioning deadlock where built-in `admin` omits `samples:unmask` and `policies:approve`, active full administrators holding **both** `users:manage` and `roles:manage` receive `delegable_permissions(actor) = actor.permissions ∪ {samples:unmask, policies:approve}` strictly when creating or managing *other* user accounts (`create_user_admin`, `update_user`, `reset_user_password`, `revoke_user_sessions`, `delete_user`). Narrow `users:manage`-only callers (without `roles:manage`) receive no delegation, and delegation never applies to the caller's own account or to role definitions (`create_role`, `update_role`, `delete_role`).
 - **Audited local-auth trade-off & production OIDC/SSO guidance:** Retaining `reset_user_password` and `delete_user` for full administrators over other local approver accounts accepts a local-auth password-reset trade-off so operators are not locked out without an external IdP. Every approver-touching mutation emits a `high_risk: true` `ML-DSA-65`-signed audit record and revokes active sessions immediately, while `author_id != approver_id` stays unconditionally enforced. Production deployments requiring strong cryptographic four-eyes separation between administrators and approvers should integrate external OIDC/SSO authentication so administrators never control approver credentials.
+- **Self-service PQC password change, server-side logout, personal API tokens, and `classifications:rules_manage` (2026-12-14):**
+  - `Permission::ALL` expanded to **17** permissions with `classifications:rules_manage` (granted by default to `data_steward` and `admin`) governing custom classification rule packs (`0011_custom_rule_packs`).
+  - Authenticated users can mint up to 25 active personal `ML-DSA-65` API tokens (`GET/POST /api/auth/tokens`, `DELETE /api/auth/tokens/{id}`, preset lifetimes `7–365` days) that inherit live effective RBAC permissions (zero self-escalation, four-eyes intact), store only SHA-256 hashes at rest, and support isolated single-token revocation.
+  - Self-service password change (`POST /api/auth/change-password`) seals both current and new passwords under `POST /api/crypto/pqc-challenge` with separate AADs (`auth.change-password.current:<user_id>:<challenge>` and `auth.change-password.new:<user_id>:<challenge>`), re-verifies the current password under `Argon2Limiter`, and revokes all other sessions; `POST /api/auth/logout` revokes the caller's current token immediately and closes matching WebSocket sessions with `4401`.
