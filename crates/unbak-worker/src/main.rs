@@ -112,6 +112,18 @@ async fn run_worker(
         let provider = FileKekProvider::from_path(&kek_path, true)
             .with_context(|| format!("failed to load KEK file `{}`", kek_path.display()))?;
         cfg.kek_provider = Some(Arc::new(provider));
+    } else if let Some(env_kek) = std::env::var_os(unbak_keys::UNBAK_KEK_FILE_ENV)
+        .filter(|v| !v.to_string_lossy().trim().is_empty())
+    {
+        let kek_path = PathBuf::from(env_kek);
+        let provider = FileKekProvider::from_path(&kek_path, true).with_context(|| {
+            format!(
+                "failed to load KEK file from {} (`{}`)",
+                unbak_keys::UNBAK_KEK_FILE_ENV,
+                kek_path.display()
+            )
+        })?;
+        cfg.kek_provider = Some(Arc::new(provider));
     }
     cfg.probe_policy = ProbePolicy {
         allow_private_networks: args.allow_private_probe_networks,

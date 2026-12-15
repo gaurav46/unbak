@@ -7,6 +7,7 @@
 //! all plaintext material immediately on completion.
 
 use std::fmt;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use sha2::{Digest, Sha256};
+use source_mssql_bak::{BakReadAt, BakReader};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::Semaphore;
@@ -51,6 +53,19 @@ const MAX_SANITIZED_LEN: usize = 220;
 
 /// Maximum Postgres wire message payload accepted during a probe (1 MiB).
 const MAX_PG_MESSAGE_BYTES: usize = 1024 * 1024;
+
+/// Maximum number of Postgres wire messages accepted in a single startup or query loop.
+const MAX_PG_WIRE_MESSAGES: usize = 256;
+
+/// Maximum SCRAM-SHA-256 PBKDF2 iteration count accepted from a remote server.
+const MAX_SCRAM_PBKDF2_ITERATIONS: u32 = 100_000;
+
+/// Maximum HTTP response body bytes read during a probe (64 KiB, preventing OOM).
+const MAX_PROBE_HTTP_BODY_BYTES: usize = 64 * 1024;
+
+/// Uniform anti-oracle error returned whenever a local path fails validation or confinement.
+const UNIFORM_CONFINEMENT_ERROR: &str =
+    "Target local path is not accessible within worker --allowed-backup-dir";
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -130,6 +145,7 @@ impl WorkerProbeRuntime {
         addr: SocketAddr,
     ) -> std::result::Result<reqwest::Client, String> {
         let mut builder = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .resolve(host, addr);
@@ -636,6 +652,47 @@ async fn resolve_and_validate(
     Ok(addrs[0])
 }
 
+fn is_local_file_uri(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Some(idx) = trimmed.find("://") {
+        trimmed[..idx].eq_ignore_ascii_case("file")
+    } else {
+        true
+    }
+}
+
+fn percent_decode_uri_path(input: &str) -> std::result::Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            let (Some(h), Some(l)) = (hi, lo) else {
+                return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+            };
+            let decoded = u8::try_from((h << 4) | l).unwrap_or(0);
+            if decoded == 0 || decoded < 0x20 || decoded == 0x7f {
+                return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if b == 0 || b < 0x20 || b == 0x7f {
+                return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+            }
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| UNIFORM_CONFINEMENT_ERROR.to_owned())
+}
+
 fn confine_local_path(
     raw: &str,
     allowed_dir: Option<&Path>,
@@ -647,49 +704,122 @@ fn confine_local_path(
                 .to_owned(),
         );
     };
-    let canonical_root = std::fs::canonicalize(root)
-        .map_err(|_| "Configured --allowed-backup-dir is not accessible".to_owned())?;
-
-    let stripped = raw.strip_prefix("file://").unwrap_or(raw).trim();
-    if stripped.is_empty() {
-        return Err("Local file path is empty".to_owned());
+    let canonical_root =
+        std::fs::canonicalize(root).map_err(|_| UNIFORM_CONFINEMENT_ERROR.to_owned())?;
+    let root_meta =
+        std::fs::metadata(&canonical_root).map_err(|_| UNIFORM_CONFINEMENT_ERROR.to_owned())?;
+    if !root_meta.is_dir() {
+        return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
     }
-    let candidate = Path::new(stripped);
-    for comp in candidate.components() {
-        if matches!(comp, Component::ParentDir) {
-            return Err("Path traversal (`..`) is not permitted".to_owned());
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+    }
+
+    if trimmed
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"))
+        && !trimmed
+            .as_bytes()
+            .get(5..)
+            .is_some_and(|rest| rest.starts_with(b"//"))
+    {
+        return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+    }
+
+    let decoded = if let Some(idx) = trimmed.find("://") {
+        if !trimmed[..idx].eq_ignore_ascii_case("file") {
+            return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
         }
-    }
-
-    let resolved = if candidate.is_absolute() {
-        candidate.to_path_buf()
+        let rest = trimmed[idx + 3..].trim();
+        if rest.is_empty() || rest.contains('?') || rest.contains('#') {
+            return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+        }
+        let stripped = if rest
+            .as_bytes()
+            .get(..10)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"localhost/"))
+        {
+            &rest[9..]
+        } else {
+            rest
+        };
+        percent_decode_uri_path(stripped)?
     } else {
-        canonical_root.join(candidate)
+        trimmed.to_owned()
     };
 
-    if resolved.exists() {
-        let canon = std::fs::canonicalize(&resolved)
-            .map_err(|_| "Target local path is not accessible".to_owned())?;
+    if decoded.is_empty() || decoded.contains('\\') {
+        return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+    }
+
+    let is_abs = decoded.starts_with('/');
+    let mut normalized = PathBuf::new();
+    if is_abs {
+        normalized.push("/");
+    }
+    let mut has_normal = false;
+    for comp in Path::new(&decoded).components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(seg) => {
+                has_normal = true;
+                normalized.push(seg);
+            }
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+            }
+        }
+    }
+    if !has_normal {
+        return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
+    }
+
+    let resolved = if normalized.is_absolute() {
+        normalized
+    } else {
+        canonical_root.join(&normalized)
+    };
+
+    if let Ok(canon) = std::fs::canonicalize(&resolved) {
         if !canon.starts_with(&canonical_root) {
-            return Err("Target local path escapes --allowed-backup-dir".to_owned());
+            return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
         }
         Ok(canon)
     } else if allow_nonexistent_leaf {
         let Some(parent) = resolved.parent() else {
-            return Err("Target local path has no parent directory".to_owned());
+            return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
         };
-        let canon_parent = std::fs::canonicalize(parent)
-            .map_err(|_| "Target parent directory is not accessible".to_owned())?;
+        let canon_parent =
+            std::fs::canonicalize(parent).map_err(|_| UNIFORM_CONFINEMENT_ERROR.to_owned())?;
         if !canon_parent.starts_with(&canonical_root) {
-            return Err("Target local path escapes --allowed-backup-dir".to_owned());
+            return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
         }
         let Some(name) = resolved.file_name() else {
-            return Err("Target local path has no file name".to_owned());
+            return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
         };
         Ok(canon_parent.join(name))
     } else {
-        Err("Target local path does not exist or is not accessible".to_owned())
+        Err(UNIFORM_CONFINEMENT_ERROR.to_owned())
     }
+}
+
+async fn read_bounded_text(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -730,7 +860,9 @@ impl PgStream {
     }
 }
 
-async fn pg_read_message(stream: &mut PgStream) -> std::result::Result<(u8, Vec<u8>), String> {
+async fn pg_read_message(
+    stream: &mut PgStream,
+) -> std::result::Result<(u8, Zeroizing<Vec<u8>>), String> {
     let mut header = [0u8; 5];
     stream.read_exact(&mut header).await.map_err(|err| {
         format!(
@@ -745,7 +877,7 @@ async fn pg_read_message(stream: &mut PgStream) -> std::result::Result<(u8, Vec<
             "PostgreSQL returned invalid message length ({len})"
         ));
     }
-    let mut payload = vec![0u8; len - 4];
+    let mut payload = Zeroizing::new(vec![0u8; len - 4]);
     if !payload.is_empty() {
         stream.read_exact(&mut payload).await.map_err(|err| {
             format!(
@@ -764,7 +896,7 @@ async fn pg_send_message(
 ) -> std::result::Result<(), String> {
     let total_len = u32::try_from(payload.len() + 4)
         .map_err(|_| "PostgreSQL message exceeds wire limit".to_owned())?;
-    let mut frame = Vec::with_capacity(1 + 4 + payload.len());
+    let mut frame = Zeroizing::new(Vec::with_capacity(1 + 4 + payload.len()));
     frame.push(tag);
     frame.extend_from_slice(&total_len.to_be_bytes());
     frame.extend_from_slice(payload);
@@ -850,6 +982,27 @@ async fn probe_postgres_auth(
         .map(str::trim)
         .map(str::to_ascii_lowercase)
         .unwrap_or_else(|| "prefer".to_owned());
+
+    let password = creds.and_then(ProbeCredentials::effective_password);
+    if user.as_bytes().contains(&0)
+        || database.as_bytes().contains(&0)
+        || password.is_some_and(|pw| pw.as_bytes().contains(&0))
+    {
+        return StageOneResult {
+            step: ProbeStepResult {
+                name: "TLS & Credentials".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: "PostgreSQL startup parameters or credentials contain invalid NUL bytes"
+                    .to_owned(),
+                hint: Some(
+                    "Remove NUL bytes from the PostgreSQL username, database name, and secret."
+                        .to_owned(),
+                ),
+                latency_ms: Some(elapsed_ms(started)),
+            },
+            pg_session: None,
+        };
+    }
 
     let addr = match resolve_and_validate(host, port, runtime.probe_policy).await {
         Ok(a) => a,
@@ -1027,7 +1180,7 @@ async fn probe_postgres_auth(
     };
 
     // StartupMessage (protocol 3.0 = 196608)
-    let mut startup_body = Vec::new();
+    let mut startup_body = Zeroizing::new(Vec::new());
     startup_body.extend_from_slice(&196_608_u32.to_be_bytes());
     for (k, v) in [
         ("user", user),
@@ -1055,7 +1208,7 @@ async fn probe_postgres_auth(
             };
         }
     };
-    let mut startup_frame = Vec::with_capacity(4 + startup_body.len());
+    let mut startup_frame = Zeroizing::new(Vec::with_capacity(4 + startup_body.len()));
     startup_frame.extend_from_slice(&total_len.to_be_bytes());
     startup_frame.extend_from_slice(&startup_body);
     if let Err(err) = stream.write_all(&startup_frame).await {
@@ -1074,11 +1227,26 @@ async fn probe_postgres_auth(
         };
     }
 
-    let password = creds.and_then(ProbeCredentials::effective_password);
     let mut auth_method_label = "trust".to_owned();
     let mut scram_state: Option<ScramClientState> = None;
+    let mut messages_read = 0usize;
 
     loop {
+        if messages_read >= MAX_PG_WIRE_MESSAGES {
+            return StageOneResult {
+                step: ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: "PostgreSQL server exceeded maximum startup message count".to_owned(),
+                    hint: Some(
+                        "Verify the target endpoint is a healthy PostgreSQL server.".to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(started)),
+                },
+                pg_session: None,
+            };
+        }
+        messages_read += 1;
         let (tag, payload) = match pg_read_message(&mut stream).await {
             Ok(msg) => msg,
             Err(err) => {
@@ -1207,7 +1375,8 @@ async fn probe_postgres_auth(
 
                         let mech = b"SCRAM-SHA-256\0";
                         let resp_len = i32::try_from(client_first.len()).unwrap_or(0);
-                        let mut sasl_init = Vec::with_capacity(mech.len() + 4 + client_first.len());
+                        let mut sasl_init =
+                            Zeroizing::new(Vec::with_capacity(mech.len() + 4 + client_first.len()));
                         sasl_init.extend_from_slice(mech);
                         sasl_init.extend_from_slice(&resp_len.to_be_bytes());
                         sasl_init.extend_from_slice(client_first.as_bytes());
@@ -1240,7 +1409,7 @@ async fn probe_postgres_auth(
                                 pg_session: None,
                             };
                         };
-                        let client_final = match state.process_server_first(&server_first) {
+                        let client_final = match state.process_server_first(&server_first).await {
                             Ok(msg) => msg,
                             Err(err) => {
                                 return StageOneResult {
@@ -1417,12 +1586,20 @@ async fn probe_postgres_read_access(mut stream: PgStream) -> ProbeStepResult {
 }
 
 async fn pg_run_simple_query(stream: &mut PgStream, sql: &str) -> std::result::Result<(), String> {
+    if sql.as_bytes().contains(&0) {
+        return Err("PostgreSQL query contains invalid NUL byte".to_owned());
+    }
     let mut payload = Vec::with_capacity(sql.len() + 1);
     payload.extend_from_slice(sql.as_bytes());
     payload.push(0);
     pg_send_message(stream, b'Q', &payload).await?;
     let mut query_error: Option<String> = None;
+    let mut messages_read = 0usize;
     loop {
+        if messages_read >= MAX_PG_WIRE_MESSAGES {
+            return Err("PostgreSQL server exceeded maximum query message count".to_owned());
+        }
+        messages_read += 1;
         let (tag, body) = pg_read_message(stream).await?;
         match tag {
             b'E' => {
@@ -1448,7 +1625,7 @@ struct ScramClientState {
     password: Zeroizing<String>,
     client_nonce: String,
     client_first_bare: String,
-    expected_server_sig: Option<Vec<u8>>,
+    expected_server_sig: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl ScramClientState {
@@ -1471,7 +1648,10 @@ impl ScramClientState {
         ))
     }
 
-    fn process_server_first(&mut self, server_first: &str) -> std::result::Result<String, String> {
+    async fn process_server_first(
+        &mut self,
+        server_first: &str,
+    ) -> std::result::Result<Zeroizing<String>, String> {
         let mut combined_nonce = None;
         let mut salt_b64 = None;
         let mut iterations = None;
@@ -1493,10 +1673,18 @@ impl ScramClientState {
             .decode(salt_b64.ok_or_else(|| "missing salt in SCRAM challenge".to_owned())?)
             .map_err(|_| "invalid base64 salt in SCRAM challenge".to_owned())?;
         let iters = iterations
-            .filter(|&n| (1..=1_000_000).contains(&n))
-            .ok_or_else(|| "invalid iteration count in SCRAM challenge".to_owned())?;
+            .filter(|&n| (1..=MAX_SCRAM_PBKDF2_ITERATIONS).contains(&n))
+            .ok_or_else(|| {
+                format!(
+                    "invalid iteration count in SCRAM challenge (must be 1..={MAX_SCRAM_PBKDF2_ITERATIONS})"
+                )
+            })?;
 
-        let salted_password = pbkdf2_hmac_sha256(self.password.as_bytes(), &salt, iters)?;
+        let pw_bytes = Zeroizing::new(self.password.as_bytes().to_vec());
+        let salted_password =
+            tokio::task::spawn_blocking(move || pbkdf2_hmac_sha256(&pw_bytes, &salt, iters))
+                .await
+                .map_err(|_| "SCRAM-SHA-256 key derivation task failed".to_owned())??;
         let client_key = hmac_sha256(&salted_password[..], b"Client Key")?;
         let stored_key = Sha256::digest(&client_key[..]);
         let server_key = hmac_sha256(&salted_password[..], b"Server Key")?;
@@ -1513,10 +1701,13 @@ impl ScramClientState {
             client_proof[i] = client_key[i] ^ client_signature[i];
         }
         let server_signature = hmac_sha256(&server_key[..], auth_message.as_bytes())?;
-        self.expected_server_sig = Some(server_signature.to_vec());
+        self.expected_server_sig = Some(Zeroizing::new(server_signature.to_vec()));
 
-        let proof_b64 = B64.encode(&client_proof[..]);
-        Ok(format!("{client_final_without_proof},p={proof_b64}"))
+        let proof_b64 = Zeroizing::new(B64.encode(&client_proof[..]));
+        Ok(Zeroizing::new(format!(
+            "{client_final_without_proof},p={}",
+            proof_b64.as_str()
+        )))
     }
 
     fn verify_server_final(&self, server_final: &str) -> std::result::Result<(), String> {
@@ -1580,7 +1771,8 @@ fn pbkdf2_hmac_sha256(
 
 fn mssql_backup_uri(config: &serde_json::Value) -> &str {
     config
-        .get("backup_uri")
+        .get("uri")
+        .or_else(|| config.get("backup_uri"))
         .or_else(|| config.get("backup_path"))
         .or_else(|| config.get("path"))
         .and_then(serde_json::Value::as_str)
@@ -1599,14 +1791,22 @@ async fn probe_mssql_bak_stage1(
         return ProbeStepResult {
             name: "TLS & Credentials".to_owned(),
             status: ProbeStepStatus::Fatal,
-            message: "Missing `backup_uri` or `backup_path` for mssql-bak connection".to_owned(),
+            message: "Missing `uri`, `backup_uri`, or `backup_path` for mssql-bak connection"
+                .to_owned(),
             hint: Some("Provide a valid backup path or object-store URI.".to_owned()),
             latency_ms: Some(elapsed_ms(started)),
         };
     }
 
-    if uri.starts_with("file://") || !uri.contains("://") {
-        match confine_local_path(uri, runtime.allowed_backup_dir.as_deref(), false) {
+    if is_local_file_uri(uri) {
+        let uri_owned = uri.to_owned();
+        let allowed_owned = runtime.allowed_backup_dir.clone();
+        let confine_res = tokio::task::spawn_blocking(move || {
+            confine_local_path(&uri_owned, allowed_owned.as_deref(), false)
+        })
+        .await
+        .unwrap_or_else(|_| Err(UNIFORM_CONFINEMENT_ERROR.to_owned()));
+        match confine_res {
             Ok(_) => ProbeStepResult {
                 name: "TLS & Credentials".to_owned(),
                 status: ProbeStepStatus::Pass,
@@ -1652,79 +1852,42 @@ async fn probe_mssql_bak_stage2(
 ) -> ProbeStepResult {
     let started = Instant::now();
     let uri = mssql_backup_uri(config);
-    if uri.starts_with("file://") || !uri.contains("://") {
-        let path = match confine_local_path(uri, runtime.allowed_backup_dir.as_deref(), false) {
-            Ok(p) => p,
-            Err(err) => {
-                return ProbeStepResult {
-                    name: "Read Access".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: err,
-                    hint: Some("Verify file permissions inside --allowed-backup-dir.".to_owned()),
-                    latency_ms: Some(elapsed_ms(started)),
-                };
+    if is_local_file_uri(uri) {
+        let uri_owned = uri.to_owned();
+        let allowed_owned = runtime.allowed_backup_dir.clone();
+        let open_res = tokio::task::spawn_blocking(move || -> std::result::Result<u64, String> {
+            let path = confine_local_path(&uri_owned, allowed_owned.as_deref(), false)?;
+            let reader = BakReader::open_path_nofollow(&path)
+                .map_err(|_| UNIFORM_CONFINEMENT_ERROR.to_owned())?;
+            let len = reader.len();
+            if len == 0 {
+                return Err("Backup file is empty (0 bytes)".to_owned());
             }
-        };
-        match tokio::fs::metadata(&path).await {
-            Ok(meta) if meta.is_file() => match tokio::fs::File::open(&path).await {
-                Ok(mut f) => {
-                    let mut buf = [0u8; 64];
-                    match f.read(&mut buf).await {
-                        Ok(n) if n > 0 => ProbeStepResult {
-                            name: "Read Access".to_owned(),
-                            status: ProbeStepStatus::Pass,
-                            message: format!(
-                                "Verified local backup readability ({} bytes available)",
-                                meta.len()
-                            ),
-                            hint: None,
-                            latency_ms: Some(elapsed_ms(started)),
-                        },
-                        Ok(_) => ProbeStepResult {
-                            name: "Read Access".to_owned(),
-                            status: ProbeStepStatus::Fatal,
-                            message: "Backup file is empty (0 bytes)".to_owned(),
-                            hint: Some("Verify the .bak file finished uploading.".to_owned()),
-                            latency_ms: Some(elapsed_ms(started)),
-                        },
-                        Err(err) => ProbeStepResult {
-                            name: "Read Access".to_owned(),
-                            status: ProbeStepStatus::Fatal,
-                            message: format!(
-                                "Failed reading backup file header: {}",
-                                sanitize_error(&err.to_string())
-                            ),
-                            hint: Some(
-                                "Check worker read permissions on the backup file.".to_owned(),
-                            ),
-                            latency_ms: Some(elapsed_ms(started)),
-                        },
-                    }
-                }
-                Err(err) => ProbeStepResult {
-                    name: "Read Access".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!(
-                        "Failed opening backup file: {}",
-                        sanitize_error(&err.to_string())
-                    ),
-                    hint: Some("Check worker read permissions on the backup file.".to_owned()),
-                    latency_ms: Some(elapsed_ms(started)),
-                },
-            },
-            Ok(_) => ProbeStepResult {
+            let sample_len = usize::try_from(len.min(64)).unwrap_or(64);
+            let mut buf = vec![0u8; sample_len];
+            reader
+                .read_exact_at(0, &mut buf)
+                .map_err(|_| UNIFORM_CONFINEMENT_ERROR.to_owned())?;
+            Ok(len)
+        })
+        .await
+        .unwrap_or_else(|_| Err(UNIFORM_CONFINEMENT_ERROR.to_owned()));
+
+        match open_res {
+            Ok(len) => ProbeStepResult {
                 name: "Read Access".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: "Target backup path is not a regular file".to_owned(),
-                hint: Some("Point `backup_uri` to a regular `.bak` file.".to_owned()),
+                status: ProbeStepStatus::Pass,
+                message: format!("Verified local backup readability ({len} bytes available)"),
+                hint: None,
                 latency_ms: Some(elapsed_ms(started)),
             },
-            Err(_) => ProbeStepResult {
+            Err(err) => ProbeStepResult {
                 name: "Read Access".to_owned(),
                 status: ProbeStepStatus::Fatal,
-                message: "Failed to inspect target backup file".to_owned(),
+                message: err,
                 hint: Some(
-                    "Verify the backup file exists and is readable by the worker.".to_owned(),
+                    "Verify the backup file is a non-empty regular file inside --allowed-backup-dir."
+                        .to_owned(),
                 ),
                 latency_ms: Some(elapsed_ms(started)),
             },
@@ -2077,7 +2240,7 @@ async fn probe_clickhouse_auth(
     match req.send().await {
         Ok(resp) => {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_bounded_text(resp, MAX_PROBE_HTTP_BODY_BYTES).await;
             if status.is_success() && body.trim() == "1" {
                 ProbeStepResult {
                     name: "TLS & Credentials".to_owned(),
@@ -2183,7 +2346,24 @@ async fn probe_clickhouse_database(
         }
     };
 
-    let escaped_db = database.replace('\'', "''");
+    if database.len() > 128
+        || !database
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return ProbeStepResult {
+            name: "Target Database".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: "Target ClickHouse database name contains unsupported characters".to_owned(),
+            hint: Some(
+                "Use only ASCII letters, digits, underscores, hyphens, or dots for the ClickHouse database name."
+                    .to_owned(),
+            ),
+            latency_ms: Some(elapsed_ms(started)),
+        };
+    }
+
+    let escaped_db = database.replace('\\', "\\\\").replace('\'', "\\'");
     let query = format!(
         "SELECT name FROM system.databases WHERE name = '{escaped_db}' FORMAT TabSeparated"
     );
@@ -2192,7 +2372,7 @@ async fn probe_clickhouse_database(
     match req.send().await {
         Ok(resp) => {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_bounded_text(resp, MAX_PROBE_HTTP_BODY_BYTES).await;
             if status.is_success() && body.lines().any(|line| line.trim() == database) {
                 ProbeStepResult {
                     name: "Target Database".to_owned(),
@@ -2391,43 +2571,76 @@ async fn probe_iceberg_warehouse_write(
 
     let marker_name = format!(".unbak-probe-{}", Uuid::new_v4());
 
-    if warehouse.starts_with("file://") || !warehouse.contains("://") {
-        let dir = match confine_local_path(warehouse, runtime.allowed_backup_dir.as_deref(), false)
-        {
-            Ok(p) => p,
-            Err(err) => {
-                return ProbeStepResult {
-                    name: "Warehouse Write Access".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: err,
-                    hint: Some(
-                        "Configure unbak-worker --allowed-backup-dir to include the Iceberg warehouse directory."
-                            .to_owned(),
-                    ),
-                    latency_ms: Some(elapsed_ms(started)),
-                };
+    if is_local_file_uri(warehouse) {
+        let warehouse_owned = warehouse.to_owned();
+        let allowed_owned = runtime.allowed_backup_dir.clone();
+        let marker_owned = marker_name.clone();
+        let marker_res = tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
+            let dir = confine_local_path(&warehouse_owned, allowed_owned.as_deref(), false)?;
+            let dir_meta =
+                std::fs::metadata(&dir).map_err(|_| UNIFORM_CONFINEMENT_ERROR.to_owned())?;
+            if !dir_meta.is_dir() {
+                return Err(UNIFORM_CONFINEMENT_ERROR.to_owned());
             }
-        };
-        let marker_path = dir.join(&marker_name);
-        if let Err(err) = tokio::fs::write(&marker_path, b"unbak-probe").await {
-            return ProbeStepResult {
-                name: "Warehouse Write Access".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: format!(
-                    "Failed writing non-destructive probe marker: {}",
+            let marker_path = dir.join(&marker_owned);
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .read(true)
+                .create_new(true)
+                .open(&marker_path)
+                .map_err(|err| {
+                    format!(
+                        "Failed creating non-destructive probe marker: {}",
+                        sanitize_error(&err.to_string())
+                    )
+                })?;
+            let write_read_res = (|| -> std::result::Result<(), String> {
+                file.write_all(b"unbak-probe").map_err(|err| {
+                    format!(
+                        "Failed writing non-destructive probe marker: {}",
+                        sanitize_error(&err.to_string())
+                    )
+                })?;
+                file.flush().map_err(|err| {
+                    format!(
+                        "Failed flushing non-destructive probe marker: {}",
+                        sanitize_error(&err.to_string())
+                    )
+                })?;
+                file.seek(SeekFrom::Start(0)).map_err(|err| {
+                    format!(
+                        "Failed seeking Iceberg probe marker: {}",
+                        sanitize_error(&err.to_string())
+                    )
+                })?;
+                let mut buf = Vec::new();
+                file.read_to_end(&mut buf).map_err(|err| {
+                    format!(
+                        "Failed reading back Iceberg probe marker: {}",
+                        sanitize_error(&err.to_string())
+                    )
+                })?;
+                if buf != b"unbak-probe" {
+                    return Err("Iceberg probe marker content mismatch".to_owned());
+                }
+                Ok(())
+            })();
+            drop(file);
+            let del_res = std::fs::remove_file(&marker_path).map_err(|err| {
+                format!(
+                    "Failed deleting Iceberg probe marker: {}",
                     sanitize_error(&err.to_string())
-                ),
-                hint: Some(
-                    "Verify worker write permissions on the Iceberg warehouse directory."
-                        .to_owned(),
-                ),
-                latency_ms: Some(elapsed_ms(started)),
-            };
-        }
-        let read_res = tokio::fs::read(&marker_path).await;
-        let del_res = tokio::fs::remove_file(&marker_path).await;
-        return match (read_res, del_res) {
-            (Ok(bytes), Ok(())) if bytes == b"unbak-probe" => ProbeStepResult {
+                )
+            });
+            write_read_res?;
+            del_res?;
+            Ok(())
+        })
+        .await
+        .unwrap_or_else(|_| Err(UNIFORM_CONFINEMENT_ERROR.to_owned()));
+
+        return match marker_res {
+            Ok(()) => ProbeStepResult {
                 name: "Warehouse Write Access".to_owned(),
                 status: ProbeStepStatus::Pass,
                 message: "Verified non-destructive read, write, and cleanup in Iceberg warehouse"
@@ -2435,31 +2648,14 @@ async fn probe_iceberg_warehouse_write(
                 hint: None,
                 latency_ms: Some(elapsed_ms(started)),
             },
-            (Err(err), _) => ProbeStepResult {
+            Err(err) => ProbeStepResult {
                 name: "Warehouse Write Access".to_owned(),
                 status: ProbeStepStatus::Fatal,
-                message: format!(
-                    "Failed reading back Iceberg probe marker: {}",
-                    sanitize_error(&err.to_string())
+                message: err,
+                hint: Some(
+                    "Verify worker write/delete permissions inside --allowed-backup-dir for the Iceberg warehouse."
+                        .to_owned(),
                 ),
-                hint: Some("Check warehouse read/write permissions.".to_owned()),
-                latency_ms: Some(elapsed_ms(started)),
-            },
-            (_, Err(err)) => ProbeStepResult {
-                name: "Warehouse Write Access".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: format!(
-                    "Failed deleting Iceberg probe marker: {}",
-                    sanitize_error(&err.to_string())
-                ),
-                hint: Some("Grant delete permissions on the Iceberg warehouse path.".to_owned()),
-                latency_ms: Some(elapsed_ms(started)),
-            },
-            _ => ProbeStepResult {
-                name: "Warehouse Write Access".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: "Iceberg probe marker content mismatch".to_owned(),
-                hint: None,
                 latency_ms: Some(elapsed_ms(started)),
             },
         };

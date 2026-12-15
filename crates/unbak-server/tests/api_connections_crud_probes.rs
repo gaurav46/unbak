@@ -1073,7 +1073,8 @@ async fn probes_reject_ssrf_targets_and_do_not_leak_local_filesystem_existence()
         );
     }
 
-    // Verify file:// URIs never probe the control-plane filesystem (no existence oracle).
+    // Verify file:// URIs never probe the control-plane filesystem (no existence oracle) and
+    // preserve #264 lexical allowed_backup_dir confinement at preflight.
     let (_, existing_file_val) = send_json(
         &h.app,
         Method::POST,
@@ -1102,16 +1103,52 @@ async fn probes_reject_ssrf_targets_and_do_not_leak_local_filesystem_existence()
         serde_json::from_value(missing_file_val).expect("missing file probe");
     assert!(!existing_probe.ok);
     assert!(!missing_probe.ok);
-    assert_eq!(existing_probe.status, ProbeStepStatus::Warning);
-    assert_eq!(missing_probe.status, ProbeStepStatus::Warning);
+    assert_eq!(existing_probe.status, ProbeStepStatus::Fatal);
+    assert_eq!(missing_probe.status, ProbeStepStatus::Fatal);
     assert_eq!(
-        existing_probe.steps.last().unwrap().status,
+        existing_probe.steps[0].message, missing_probe.steps[0].message,
+        "absolute file:// preflight rejection must not expose an existence oracle"
+    );
+
+    // Relative file:// URIs pass lexical preflight and dispatch identically without probing control-plane FS.
+    let (_, rel_a_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "mssql-bak",
+            "config": {"uri": "file://claims-a.bak"}
+        })),
+    )
+    .await;
+    let (_, rel_b_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "mssql-bak",
+            "config": {"uri": "file://nonexistent-unbak-control-plane-path-12345.bak"}
+        })),
+    )
+    .await;
+    let rel_a_probe: ConnectionTestResponse =
+        serde_json::from_value(rel_a_val).expect("rel a probe");
+    let rel_b_probe: ConnectionTestResponse =
+        serde_json::from_value(rel_b_val).expect("rel b probe");
+    assert!(!rel_a_probe.ok);
+    assert!(!rel_b_probe.ok);
+    assert_eq!(rel_a_probe.status, ProbeStepStatus::Warning);
+    assert_eq!(rel_b_probe.status, ProbeStepStatus::Warning);
+    assert_eq!(
+        rel_a_probe.steps.last().unwrap().status,
         ProbeStepStatus::Skipped
     );
     assert_eq!(
-        existing_probe.steps.last().unwrap().message,
-        missing_probe.steps.last().unwrap().message,
-        "file:// probe must not expose an existence oracle"
+        rel_a_probe.steps.last().unwrap().message,
+        rel_b_probe.steps.last().unwrap().message,
+        "relative mssql-bak probe must not expose an existence oracle"
     );
 }
 

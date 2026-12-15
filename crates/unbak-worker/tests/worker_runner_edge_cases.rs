@@ -803,6 +803,42 @@ impl DiscoveryLeaseClient for MockDiscoveryLeaseClient {
     }
 }
 
+#[async_trait]
+impl unbak_worker::ProbeLeaseClient for MockDiscoveryLeaseClient {
+    async fn lease_next_probe(
+        &self,
+        _worker_id: &str,
+        _lease_ttl_secs: i64,
+    ) -> WorkerResult<Option<unbak_server::models::LeasedProbeJob>> {
+        Ok(None)
+    }
+
+    async fn report_probe_progress(
+        &self,
+        _job_id: Uuid,
+        _worker_id: &str,
+        _steps: Vec<unbak_server::models::ProbeStepResult>,
+    ) -> WorkerResult<unbak_server::models::ProbeJob> {
+        unreachable!("unexpected report_probe_progress in partition lease loop test")
+    }
+
+    async fn complete_probe(
+        &self,
+        _job_id: Uuid,
+        _req: unbak_server::models::CompleteProbeJobRequest,
+    ) -> WorkerResult<unbak_server::models::ProbeJob> {
+        unreachable!("unexpected complete_probe in partition lease loop test")
+    }
+
+    async fn fail_probe(
+        &self,
+        _job_id: Uuid,
+        _req: unbak_server::models::FailProbeJobRequest,
+    ) -> WorkerResult<unbak_server::models::ProbeJob> {
+        unreachable!("unexpected fail_probe in partition lease loop test")
+    }
+}
+
 fn mk_manifest(partition_id: String) -> PartitionWriteManifest {
     PartitionWriteManifest {
         partition_id,

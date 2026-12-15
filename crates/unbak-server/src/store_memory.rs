@@ -134,6 +134,16 @@ pub const MAX_ACTIVE_PROBE_JOBS: usize = 256;
 /// Documented cap on total worker probe jobs retained in memory (oldest terminal jobs are evicted).
 pub const MAX_PROBE_JOBS: usize = 1_024;
 
+/// Maximum number of probe stages accepted from a worker in a single progress/complete/fail report.
+pub const MAX_PROBE_STEPS: usize = 16;
+
+/// Maximum character length for a probe stage name reported by a worker.
+const MAX_PROBE_STEP_NAME_CHARS: usize = 128;
+
+/// Unleased `Pending` probe jobs older than this TTL are automatically expired into `TimedOut`
+/// so the [`MAX_ACTIVE_PROBE_JOBS`] cap cannot wedge when no worker is attached.
+const STALE_PENDING_PROBE_TTL_SECS: i64 = 60;
+
 /// Default lease TTL (in seconds) for worker probe jobs.
 const DEFAULT_PROBE_LEASE_TTL_SECS: i64 = 30;
 
@@ -149,6 +159,64 @@ fn sanitize_probe_error_detail(raw: &str) -> String {
         "worker probe failed".to_owned()
     } else {
         sanitized
+    }
+}
+
+fn sanitize_probe_step_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        "Probe stage".to_owned()
+    } else {
+        collapsed.chars().take(MAX_PROBE_STEP_NAME_CHARS).collect()
+    }
+}
+
+fn sanitize_probe_steps(steps: Vec<ProbeStepResult>) -> Vec<ProbeStepResult> {
+    steps
+        .into_iter()
+        .take(MAX_PROBE_STEPS)
+        .map(|step| ProbeStepResult {
+            name: sanitize_probe_step_name(&step.name),
+            status: step.status,
+            message: sanitize_error_detail(&step.message),
+            hint: step
+                .hint
+                .as_deref()
+                .map(sanitize_error_detail)
+                .filter(|s| !s.is_empty()),
+            latency_ms: step.latency_ms,
+        })
+        .collect()
+}
+
+fn expire_stale_pending_probe_jobs(state: &mut StoreInner, now: Timestamp) {
+    let cutoff = now - SignedDuration::from_secs(STALE_PENDING_PROBE_TTL_SECS);
+    let expired: Vec<(Timestamp, Uuid)> = state
+        .pending_probe_jobs
+        .range(..=(cutoff, Uuid::max()))
+        .copied()
+        .collect();
+    for (created_at, job_id) in expired {
+        state.pending_probe_jobs.remove(&(created_at, job_id));
+        if let Some(entry) = state.probe_jobs.get_mut(&job_id)
+            && entry.job.status == ProbeJobStatus::Pending
+        {
+            entry.job.status = ProbeJobStatus::Failed;
+            entry.job.finished_at = Some(now);
+            entry.job.error_detail =
+                Some("probe job expired before an active worker leased it".to_owned());
+            state.terminal_probe_jobs.insert((created_at, job_id));
+        }
+    }
+    while state.probe_jobs.len() > MAX_PROBE_JOBS {
+        let Some((_, evict_id)) = state.terminal_probe_jobs.pop_first() else {
+            break;
+        };
+        state.probe_jobs.remove(&evict_id);
     }
 }
 
@@ -2392,6 +2460,10 @@ fn plan_deterministic_partitions(
 
 #[async_trait]
 impl MetadataStore for InMemoryStore {
+    fn allowed_backup_dir(&self) -> Option<&std::path::Path> {
+        self.allowed_backup_dir.as_deref()
+    }
+
     async fn create_user(&self, user: NewUser) -> Result<UserProfile> {
         if user.username.trim().is_empty() {
             return Err(ServerError::Validation(
@@ -3891,7 +3963,9 @@ impl MetadataStore for InMemoryStore {
         target: ProbeJobTargetSpec,
         initial_steps: Vec<ProbeStepResult>,
     ) -> Result<ProbeJob> {
+        let now = Timestamp::now();
         let mut guard = self.write()?;
+        expire_stale_pending_probe_jobs(&mut guard, now);
         let active_count = guard
             .probe_jobs
             .values()
@@ -3908,7 +3982,6 @@ impl MetadataStore for InMemoryStore {
             ));
         }
 
-        let now = Timestamp::now();
         let job_id = Uuid::new_v4();
         let job = ProbeJob {
             id: job_id,
@@ -3919,7 +3992,7 @@ impl MetadataStore for InMemoryStore {
             requested_by: Some(actor.id()),
             lease_owner: None,
             lease_expires_at: None,
-            steps: initial_steps,
+            steps: sanitize_probe_steps(initial_steps),
             result: None,
             error_detail: None,
             created_at: now,
@@ -3934,6 +4007,12 @@ impl MetadataStore for InMemoryStore {
             },
         );
         guard.pending_probe_jobs.insert((now, job_id));
+        while guard.probe_jobs.len() > MAX_PROBE_JOBS {
+            let Some((_, evict_id)) = guard.terminal_probe_jobs.pop_first() else {
+                break;
+            };
+            guard.probe_jobs.remove(&evict_id);
+        }
         Ok(job)
     }
 
@@ -3975,6 +4054,7 @@ impl MetadataStore for InMemoryStore {
         }
 
         let mut guard = self.write()?;
+        expire_stale_pending_probe_jobs(&mut guard, now);
         let mut best: Option<(Timestamp, Uuid)> = guard.pending_probe_jobs.first().copied();
         for &(_, candidate_id) in guard.probe_lease_expiries.range(..=(now, Uuid::max())) {
             let Some(entry) = guard.probe_jobs.get(&candidate_id) else {
@@ -4079,7 +4159,7 @@ impl MetadataStore for InMemoryStore {
         }
         let old_exp = entry.job.lease_expires_at;
         let new_exp = now + SignedDuration::from_secs(DEFAULT_PROBE_LEASE_TTL_SECS);
-        entry.job.steps = req.steps;
+        entry.job.steps = sanitize_probe_steps(req.steps);
         entry.job.lease_expires_at = Some(new_exp);
         let updated = entry.job.clone();
         if let Some(prev_exp) = old_exp {
@@ -4126,15 +4206,16 @@ impl MetadataStore for InMemoryStore {
                 }
                 let old_exp = entry.job.lease_expires_at;
                 let created_at = entry.job.created_at;
+                let sanitized_steps = sanitize_probe_steps(req.steps);
                 let response = crate::probes::finalize_response_with_meta(
-                    req.steps.clone(),
+                    sanitized_steps.clone(),
                     req.total_latency_ms,
                     Some(job_id),
                     Some(worker_id.clone()),
                 );
                 entry.job.status = ProbeJobStatus::Completed;
                 entry.job.lease_expires_at = None;
-                entry.job.steps = req.steps;
+                entry.job.steps = sanitized_steps;
                 entry.job.result = Some(response);
                 entry.job.finished_at = Some(Timestamp::now());
                 (old_exp, created_at, entry.job.clone())
@@ -4217,8 +4298,11 @@ impl MetadataStore for InMemoryStore {
                 }
                 let old_exp = entry.job.lease_expires_at;
                 let created_at = entry.job.created_at;
-                let mut steps = req.steps;
+                let mut steps = sanitize_probe_steps(req.steps);
                 if !steps.iter().any(|s| s.status == ProbeStepStatus::Fatal) {
+                    if steps.len() >= MAX_PROBE_STEPS {
+                        steps.truncate(MAX_PROBE_STEPS - 1);
+                    }
                     steps.push(ProbeStepResult {
                         name: "Worker verification".to_owned(),
                         status: ProbeStepStatus::Fatal,

@@ -93,6 +93,24 @@ pub async fn preflight_connection_probe(
     let mut steps = Vec::with_capacity(3);
     let (mut config_step, target) = validate_connection_config(&req.kind, &req.config);
     config_step.name = "Configuration".to_owned();
+    if config_step.status != ProbeStepStatus::Fatal
+        && let Err(err) = crate::store::validate_connection_config(
+            &req.kind,
+            &req.config,
+            store.allowed_backup_dir(),
+        )
+    {
+        config_step = ProbeStepResult {
+            name: "Configuration".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: err.to_string(),
+            hint: Some(
+                "Ensure local mssql-bak paths have no traversal segments and stay within the server's configured --allowed-backup-dir."
+                    .to_owned(),
+            ),
+            latency_ms: Some(0),
+        };
+    }
     let config_fatal = config_step.status == ProbeStepStatus::Fatal;
     steps.push(config_step);
 
@@ -103,17 +121,17 @@ pub async fn preflight_connection_probe(
     let mut ssrf_fatal = false;
     if !config_fatal
         && let Some(ProbeTarget::Tcp { host, label, .. }) = target
-        && let Err(reason) = validate_probe_hostname(&host, policy)
+        && let Err(rejection) = validate_probe_hostname_classified(&host, policy)
     {
         ssrf_fatal = true;
         steps.push(ProbeStepResult {
             name: "TLS & Credentials".to_owned(),
             status: ProbeStepStatus::Fatal,
-            message: format!("Target `{label}` is blocked by SSRF policy ({reason})"),
-            hint: Some(
-                "Probing loopback, link-local, cloud metadata, and disallowed internal addresses is blocked by security policy."
-                    .to_owned(),
+            message: format!(
+                "Target `{label}` is blocked by SSRF policy ({})",
+                rejection.reason
             ),
+            hint: Some(ssrf_rejection_hint(rejection.kind)),
             latency_ms: Some(0),
         });
     }
@@ -146,17 +164,17 @@ pub async fn preflight_sink_probe(
     let mut ssrf_fatal = false;
     if !config_fatal
         && let Some(ProbeTarget::Tcp { host, label, .. }) = target
-        && let Err(reason) = validate_probe_hostname(&host, policy)
+        && let Err(rejection) = validate_probe_hostname_classified(&host, policy)
     {
         ssrf_fatal = true;
         steps.push(ProbeStepResult {
             name: "TLS & Credentials".to_owned(),
             status: ProbeStepStatus::Fatal,
-            message: format!("Target `{label}` is blocked by SSRF policy ({reason})"),
-            hint: Some(
-                "Probing loopback, link-local, cloud metadata, and disallowed internal addresses is blocked by security policy."
-                    .to_owned(),
+            message: format!(
+                "Target `{label}` is blocked by SSRF policy ({})",
+                rejection.reason
             ),
+            hint: Some(ssrf_rejection_hint(rejection.kind)),
             latency_ms: Some(0),
         });
     }
@@ -1121,7 +1139,18 @@ fn validate_ipv6(v6: Ipv6Addr, policy: ProbePolicy) -> std::result::Result<(), S
 /// Rejects scoped IPv6 zone identifiers, empty hostnames, cloud metadata hostnames
 /// (`metadata.google.internal`, `metadata.goog`), `localhost` (unless `policy.allow_loopback`),
 /// and literal IPs disallowed by [`validate_probe_ip`].
+/// Validate a raw hostname or literal IP string against the SSRF [`ProbePolicy`].
+///
+/// # Errors
+/// Returns a static error description if the hostname or IP is blocked by `policy`.
 pub fn validate_probe_hostname(
+    host: &str,
+    policy: ProbePolicy,
+) -> std::result::Result<(), &'static str> {
+    validate_probe_hostname_classified(host, policy).map_err(|rej| rej.reason)
+}
+
+fn validate_probe_hostname_classified(
     host: &str,
     policy: ProbePolicy,
 ) -> std::result::Result<(), SsrfRejection> {
@@ -1175,7 +1204,7 @@ async fn probe_target(
 
     match target {
         ProbeTarget::Tcp { host, port, label } => {
-            if let Err(rejection) = validate_probe_hostname(&host, policy) {
+            if let Err(rejection) = validate_probe_hostname_classified(&host, policy) {
                 return ProbeStepResult {
                     name: "Network reachable".to_owned(),
                     status: ProbeStepStatus::Fatal,

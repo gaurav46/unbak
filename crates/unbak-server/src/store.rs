@@ -967,6 +967,11 @@ pub trait MetadataStore: Send + Sync {
         req: UpdateRoleRequest,
     ) -> Result<RoleRecord>;
 
+    /// Optional configured allowed root directory for local `mssql-bak` backup paths (#264).
+    fn allowed_backup_dir(&self) -> Option<&Path> {
+        None
+    }
+
     /// Delete an unassigned custom role (built-in roles and roles assigned to users are rejected).
     ///
     /// # Security invariants

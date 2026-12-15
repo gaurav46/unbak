@@ -578,3 +578,115 @@ async fn mssql_bak_and_iceberg_probes_verify_confinement_sigv4_and_nondestructiv
     let _ = HashMap::<String, String>::new();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn worker_probes_enforce_uri_priority_anti_oracle_confinement_and_injection_guards() {
+    let tmp_dir = std::env::temp_dir().join(format!("unbak-probe-hardening-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    let bak_file = tmp_dir.join("clinical claims.bak");
+    std::fs::write(&bak_file, b"TAPE_SYNTHETIC_BAK_HEADER_BYTES").expect("write bak");
+
+    let kek: Arc<dyn KekProvider> = Arc::new(MemoryKekProvider::new());
+    let runtime = WorkerProbeRuntime::new(
+        Some(Arc::clone(&kek)),
+        ProbePolicy::allow_loopback_for_tests(),
+        Some(tmp_dir.clone()),
+        4,
+    );
+
+    // 1. `config["uri"]` takes priority and supports case-insensitive FILE:// + percent-decoding.
+    let encoded_uri = format!(
+        "FILE://{}",
+        bak_file.display().to_string().replace(' ', "%20")
+    );
+    let uri_lease = make_lease(
+        ProbeJobTargetKind::Connection,
+        "mssql-bak",
+        json!({
+            "uri": encoded_uri,
+            "backup_uri": "file:///etc/hosts"
+        }),
+        None,
+        None,
+        None,
+    );
+    let uri_resp = execute_probe_job("worker-hard-1", &uri_lease, &runtime).await;
+    assert!(
+        uri_resp.ok,
+        "expected config.uri FILE:// with %20 to pass: {uri_resp:?}"
+    );
+
+    // 2. Anti-oracle confinement: out-of-root existing path, nonexistent path, and control-byte
+    //    percent escape all produce the exact same uniform error message.
+    let out_of_root = make_lease(
+        ProbeJobTargetKind::Connection,
+        "mssql-bak",
+        json!({"uri": "file:///etc/hosts"}),
+        None,
+        None,
+        None,
+    );
+    let missing_in_root = make_lease(
+        ProbeJobTargetKind::Connection,
+        "mssql-bak",
+        json!({"uri": format!("file://{}/does-not-exist.bak", tmp_dir.display())}),
+        None,
+        None,
+        None,
+    );
+    let nul_escape = make_lease(
+        ProbeJobTargetKind::Connection,
+        "mssql-bak",
+        json!({"uri": format!("file://{}/claims%00.bak", tmp_dir.display())}),
+        None,
+        None,
+        None,
+    );
+    let r1 = execute_probe_job("worker-hard-1", &out_of_root, &runtime).await;
+    let r2 = execute_probe_job("worker-hard-1", &missing_in_root, &runtime).await;
+    let r3 = execute_probe_job("worker-hard-1", &nul_escape, &runtime).await;
+    assert!(!r1.ok && !r2.ok && !r3.ok);
+    assert_eq!(r1.steps[2].message, r2.steps[2].message);
+    assert_eq!(r2.steps[2].message, r3.steps[2].message);
+
+    // 3. Postgres rejects NUL bytes in startup parameters before opening any socket.
+    let pg_nul = make_lease(
+        ProbeJobTargetKind::Connection,
+        "postgres",
+        json!({"host": "127.0.0.1", "port": 5432, "database": "claims\0evil", "sslmode": "disable"}),
+        None,
+        None,
+        None,
+    );
+    let pg_nul_resp = execute_probe_job("worker-hard-1", &pg_nul, &runtime).await;
+    assert!(!pg_nul_resp.ok);
+    assert_eq!(pg_nul_resp.steps[2].status, ProbeStepStatus::Fatal);
+    assert!(pg_nul_resp.steps[2].message.contains("NUL"));
+
+    // 4. ClickHouse rejects unsafe database names before issuing SQL.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let app = Router::new().route("/", post(|| async { (StatusCode::OK, "1\n") }));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let ch_sqli = make_lease(
+        ProbeJobTargetKind::Sink,
+        "clickhouse",
+        json!({"endpoint": format!("http://127.0.0.1:{port}"), "database": "default' OR '1'='1"}),
+        None,
+        None,
+        None,
+    );
+    let ch_sqli_resp = execute_probe_job("worker-hard-1", &ch_sqli, &runtime).await;
+    assert!(!ch_sqli_resp.ok);
+    assert_eq!(ch_sqli_resp.steps[2].status, ProbeStepStatus::Pass);
+    assert_eq!(ch_sqli_resp.steps[3].status, ProbeStepStatus::Fatal);
+    assert!(
+        ch_sqli_resp.steps[3]
+            .message
+            .contains("unsupported characters")
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
