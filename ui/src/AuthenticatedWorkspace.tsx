@@ -1,0 +1,588 @@
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { errorMessage } from './api/client';
+import type { UserProfile } from './api/types';
+import { AppShell } from './components/AppShell';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { ScreenLoadingFallback } from './components/ScreenLoadingFallback';
+import type { SnapshotSelection } from './components/SnapshotPicker';
+import { RealtimeProvider } from './context/RealtimeContext';
+import {
+  parseRoute,
+  resolveInitialRoute,
+  routesEqual,
+  serializeRoute,
+  type AccessTab,
+  type AppRoute,
+  type CatalogView,
+  type ClassificationTab,
+} from './lib/router';
+import { getScreenMeta, type ScreenId } from './lib/screenMeta';
+import type { PolicyDirtyGuard } from './screens/PolicyEditorScreen';
+
+const AccountScreen = lazy(() =>
+  import('./screens/AccountScreen').then((m) => ({ default: m.AccountScreen })),
+);
+const ApprovalsScreen = lazy(() =>
+  import('./screens/ApprovalsScreen').then((m) => ({ default: m.ApprovalsScreen })),
+);
+const CatalogExplorerScreen = lazy(() =>
+  import('./screens/CatalogExplorerScreen').then((m) => ({ default: m.CatalogExplorerScreen })),
+);
+const ClassificationQueueScreen = lazy(() =>
+  import('./screens/ClassificationQueueScreen').then((m) => ({
+    default: m.ClassificationQueueScreen,
+  })),
+);
+const ConnectionsSnapshotsScreen = lazy(() =>
+  import('./screens/ConnectionsSnapshotsScreen').then((m) => ({
+    default: m.ConnectionsSnapshotsScreen,
+  })),
+);
+const KeysSecretsScreen = lazy(() =>
+  import('./screens/KeysSecretsScreen').then((m) => ({ default: m.KeysSecretsScreen })),
+);
+const PipelinesRunsScreen = lazy(() =>
+  import('./screens/PipelinesRunsScreen').then((m) => ({ default: m.PipelinesRunsScreen })),
+);
+const PolicyEditorScreen = lazy(() =>
+  import('./screens/PolicyEditorScreen').then((m) => ({ default: m.PolicyEditorScreen })),
+);
+const SecurityAuditScreen = lazy(() =>
+  import('./screens/SecurityAuditScreen').then((m) => ({ default: m.SecurityAuditScreen })),
+);
+const UserManagementScreen = lazy(() =>
+  import('./screens/UserManagementScreen').then((m) => ({ default: m.UserManagementScreen })),
+);
+const UnsavedChangesDialog = lazy(() =>
+  import('./components/UnsavedChangesDialog').then((m) => ({ default: m.UnsavedChangesDialog })),
+);
+
+interface PendingNavigation {
+  execute: () => void;
+  policyName: string;
+  nextVersion: number;
+}
+
+export interface AuthenticatedWorkspaceProps {
+  initialScreen: ScreenId;
+  user: UserProfile;
+  onActiveScreenChange: (screen: ScreenId) => void;
+}
+
+export function AuthenticatedWorkspace({
+  initialScreen,
+  user,
+  onActiveScreenChange,
+}: AuthenticatedWorkspaceProps) {
+  return (
+    <RealtimeProvider>
+      <AuthenticatedWorkspaceContent
+        initialScreen={initialScreen}
+        user={user}
+        onActiveScreenChange={onActiveScreenChange}
+      />
+    </RealtimeProvider>
+  );
+}
+
+function AuthenticatedWorkspaceContent({
+  initialScreen,
+  user,
+  onActiveScreenChange,
+}: AuthenticatedWorkspaceProps) {
+  const [route, setRoute] = useState<AppRoute>(() => resolveInitialRoute(initialScreen));
+  const [savedSnapshot, setSavedSnapshot] = useState<SnapshotSelection>(() => ({
+    connectionId: route.params.connectionId ?? null,
+    snapshotId: route.params.snapshotId ?? null,
+  }));
+  const [pendingNav, setPendingNav] = useState<PendingNavigation | null>(null);
+  const [guardSaving, setGuardSaving] = useState(false);
+  const [guardError, setGuardError] = useState<string | null>(null);
+
+  const [trackedUserId, setTrackedUserId] = useState<string>(user.id);
+  if (trackedUserId !== user.id) {
+    setTrackedUserId(user.id);
+    // Reset cross-session navigation, snapshot selection, and guard modal state on direct user switch.
+    setRoute({ screen: initialScreen, params: {} });
+    setSavedSnapshot({ connectionId: null, snapshotId: null });
+    setPendingNav(null);
+    setGuardSaving(false);
+    setGuardError(null);
+  }
+
+  const dirtyGuardRef = useRef<PolicyDirtyGuard | null>(null);
+  const routeRef = useRef(route);
+  const activeUserIdRef = useRef<string | null>(user.id);
+
+  useEffect(() => {
+    activeUserIdRef.current = user.id;
+    return () => {
+      activeUserIdRef.current = null;
+      dirtyGuardRef.current = null;
+    };
+  }, [user.id]);
+
+  // Keep routeRef aligned on direct user switches.
+  const prevUserIdRef = useRef<string>(user.id);
+  useEffect(() => {
+    if (prevUserIdRef.current !== user.id) {
+      dirtyGuardRef.current = null;
+      routeRef.current = { screen: initialScreen, params: {} };
+    }
+    prevUserIdRef.current = user.id;
+  }, [user.id, initialScreen]);
+
+  const activeScreen = route.screen;
+
+  useEffect(() => {
+    onActiveScreenChange(activeScreen);
+  }, [activeScreen, onActiveScreenChange]);
+
+  const snapshotSelection: SnapshotSelection = useMemo(
+    () =>
+      activeScreen === 'catalog' || activeScreen === 'classifications'
+        ? {
+            connectionId: route.params.connectionId ?? savedSnapshot.connectionId,
+            snapshotId: route.params.snapshotId ?? savedSnapshot.snapshotId,
+          }
+        : savedSnapshot,
+    [activeScreen, route.params.connectionId, route.params.snapshotId, savedSnapshot],
+  );
+
+  const commitRoute = useCallback((nextRoute: AppRoute, options?: { replace?: boolean }) => {
+    routeRef.current = nextRoute;
+    setRoute(nextRoute);
+    if (nextRoute.params.connectionId || nextRoute.params.snapshotId) {
+      setSavedSnapshot((prev) => ({
+        connectionId: nextRoute.params.connectionId ?? prev.connectionId,
+        snapshotId: nextRoute.params.snapshotId ?? prev.snapshotId,
+      }));
+    }
+    const nextUrl = serializeRoute(nextRoute);
+    const currentUrl = `${window.location.pathname}${window.location.search}`;
+    if (nextUrl !== currentUrl) {
+      if (options?.replace) {
+        window.history.replaceState(null, '', nextUrl);
+      } else {
+        window.history.pushState(null, '', nextUrl);
+      }
+    }
+  }, []);
+
+  const requestNavigation = useCallback((execute: () => void): boolean => {
+    const guard = dirtyGuardRef.current;
+    if (!guard) {
+      execute();
+      return true;
+    }
+    setGuardError(null);
+    setPendingNav({
+      execute,
+      policyName: guard.policyName,
+      nextVersion: guard.nextVersion,
+    });
+    return false;
+  }, []);
+
+  const navigate = useCallback(
+    (nextRoute: AppRoute, options?: { replace?: boolean; onComplete?: () => void }): boolean => {
+      if (routesEqual(nextRoute, routeRef.current)) {
+        options?.onComplete?.();
+        return true;
+      }
+      return requestNavigation(() => {
+        commitRoute(nextRoute, options);
+        options?.onComplete?.();
+      });
+    },
+    [commitRoute, requestNavigation],
+  );
+
+  // Sync browser Back/Forward (popstate) into React state, guarding unsaved drafts.
+  useEffect(() => {
+    const handlePopState = () => {
+      const nextRoute = parseRoute(window.location.pathname, window.location.search, initialScreen);
+      if (routesEqual(nextRoute, routeRef.current)) return;
+
+      const guard = dirtyGuardRef.current;
+      if (guard) {
+        // Keep the current URL visible while the user decides whether to leave.
+        window.history.pushState(null, '', serializeRoute(routeRef.current));
+        setGuardError(null);
+        setPendingNav({
+          execute: () => commitRoute(nextRoute, { replace: true }),
+          policyName: guard.policyName,
+          nextVersion: guard.nextVersion,
+        });
+        return;
+      }
+
+      routeRef.current = nextRoute;
+      setRoute(nextRoute);
+      if (nextRoute.params.connectionId || nextRoute.params.snapshotId) {
+        setSavedSnapshot((prev) => ({
+          connectionId: nextRoute.params.connectionId ?? prev.connectionId,
+          snapshotId: nextRoute.params.snapshotId ?? prev.snapshotId,
+        }));
+      }
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [commitRoute, initialScreen]);
+
+  const registerDirtyGuard = useCallback((guard: PolicyDirtyGuard | null) => {
+    dirtyGuardRef.current = guard;
+  }, []);
+
+  const activeNav = getScreenMeta(activeScreen);
+
+  const routeForScreen = useCallback(
+    (screen: ScreenId): AppRoute => {
+      if (
+        (screen === 'catalog' || screen === 'classifications') &&
+        (savedSnapshot.connectionId || savedSnapshot.snapshotId)
+      ) {
+        return {
+          screen,
+          params: {
+            ...(savedSnapshot.connectionId ? { connectionId: savedSnapshot.connectionId } : {}),
+            ...(savedSnapshot.snapshotId ? { snapshotId: savedSnapshot.snapshotId } : {}),
+          },
+        };
+      }
+      return { screen, params: {} };
+    },
+    [savedSnapshot.connectionId, savedSnapshot.snapshotId],
+  );
+
+  const hrefForScreen = useCallback(
+    (screen: ScreenId) => serializeRoute(routeForScreen(screen)),
+    [routeForScreen],
+  );
+
+  const handleSelectScreen = useCallback(
+    (screen: ScreenId) => {
+      navigate(routeForScreen(screen));
+    },
+    [navigate, routeForScreen],
+  );
+
+  const handleChangeSnapshot = useCallback(
+    (next: SnapshotSelection) => {
+      const current = routeRef.current;
+      const hadFullSelection = Boolean(current.params.connectionId && current.params.snapshotId);
+      setSavedSnapshot(next);
+      if (current.screen === 'catalog' || current.screen === 'classifications') {
+        const preserveDeepLinkFilters =
+          !hadFullSelection || next.snapshotId === current.params.snapshotId;
+        commitRoute(
+          {
+            screen: current.screen,
+            params: {
+              ...(current.screen === 'classifications' && current.params.tab
+                ? { tab: current.params.tab }
+                : {}),
+              ...(next.connectionId ? { connectionId: next.connectionId } : {}),
+              ...(next.snapshotId ? { snapshotId: next.snapshotId } : {}),
+              ...(current.screen === 'catalog' && current.params.view
+                ? { view: current.params.view }
+                : {}),
+              ...(preserveDeepLinkFilters && current.params.table
+                ? { table: current.params.table }
+                : {}),
+              ...(preserveDeepLinkFilters && current.params.column
+                ? { column: current.params.column }
+                : {}),
+            },
+          },
+          { replace: !hadFullSelection },
+        );
+      }
+    },
+    [commitRoute],
+  );
+
+  const handleInspectClassification = useCallback(
+    (target: {
+      connectionId: string | null;
+      snapshotId: string | null;
+      table: string;
+      column: string;
+    }) => {
+      navigate({
+        screen: 'classifications',
+        params: {
+          ...(target.connectionId ? { connectionId: target.connectionId } : {}),
+          ...(target.snapshotId ? { snapshotId: target.snapshotId } : {}),
+          table: target.table,
+          column: target.column,
+        },
+      });
+    },
+    [navigate],
+  );
+
+  const handleClearClassificationDeepLink = useCallback(() => {
+    const current = routeRef.current;
+    if (current.screen !== 'classifications') return;
+    if (!current.params.table && !current.params.column) return;
+    commitRoute(
+      {
+        screen: 'classifications',
+        params: {
+          ...(current.params.connectionId ? { connectionId: current.params.connectionId } : {}),
+          ...(current.params.snapshotId ? { snapshotId: current.params.snapshotId } : {}),
+        },
+      },
+      { replace: true },
+    );
+  }, [commitRoute]);
+
+  const handleOpenPolicy = useCallback(
+    (policyId: string) => {
+      navigate({ screen: 'policies', params: { policyId } });
+    },
+    [navigate],
+  );
+
+  const handleInspectSnapshot = useCallback(
+    (selection: SnapshotSelection) => {
+      navigate({
+        screen: 'catalog',
+        params: {
+          ...(selection.connectionId ? { connectionId: selection.connectionId } : {}),
+          ...(selection.snapshotId ? { snapshotId: selection.snapshotId } : {}),
+        },
+      });
+    },
+    [navigate],
+  );
+
+  const handleSelectCatalogView = useCallback(
+    (view: CatalogView) => {
+      const current = routeRef.current;
+      const connectionId = current.params.connectionId ?? snapshotSelection.connectionId;
+      const snapshotId = current.params.snapshotId ?? snapshotSelection.snapshotId;
+      commitRoute(
+        {
+          screen: 'catalog',
+          params: {
+            ...(connectionId ? { connectionId } : {}),
+            ...(snapshotId ? { snapshotId } : {}),
+            ...(view === 'changes' ? { view: 'changes' } : {}),
+          },
+        },
+        { replace: current.screen === 'catalog' },
+      );
+    },
+    [commitRoute, snapshotSelection.connectionId, snapshotSelection.snapshotId],
+  );
+
+  const handleOpenPolicyFromDrift = useCallback(
+    (policyId: string, tableKey?: string) => {
+      navigate({
+        screen: 'policies',
+        params: {
+          policyId,
+          ...(tableKey ? { table: tableKey } : {}),
+        },
+      });
+    },
+    [navigate],
+  );
+
+  const handleSelectPolicy = useCallback(
+    (policyId: string) => {
+      commitRoute({ screen: 'policies', params: { policyId } });
+    },
+    [commitRoute],
+  );
+
+  const handleSelectPolicyTable = useCallback(
+    (policyId: string, tableKey: string | null) => {
+      commitRoute(
+        {
+          screen: 'policies',
+          params: { policyId, ...(tableKey ? { table: tableKey } : {}) },
+        },
+        { replace: true },
+      );
+    },
+    [commitRoute],
+  );
+
+  const handleSelectRun = useCallback(
+    (runId: string | null) => {
+      commitRoute({
+        screen: 'pipelines',
+        params: { ...(runId ? { runId } : {}) },
+      });
+    },
+    [commitRoute],
+  );
+
+  const handleSelectAccessTab = useCallback(
+    (tab: AccessTab) => {
+      commitRoute({ screen: 'users', params: { tab } }, { replace: true });
+    },
+    [commitRoute],
+  );
+
+  const handleSelectClassificationTab = useCallback(
+    (tab: ClassificationTab) => {
+      const current = routeRef.current;
+      const connectionId = current.params.connectionId ?? savedSnapshot.connectionId;
+      const snapshotId = current.params.snapshotId ?? savedSnapshot.snapshotId;
+      commitRoute(
+        {
+          screen: 'classifications',
+          params: {
+            ...(tab === 'rules' ? { tab } : {}),
+            ...(connectionId ? { connectionId } : {}),
+            ...(snapshotId ? { snapshotId } : {}),
+          },
+        },
+        { replace: true },
+      );
+    },
+    [commitRoute, savedSnapshot.connectionId, savedSnapshot.snapshotId],
+  );
+
+  return (
+    // Keyed by user so no screen state (e.g. unmasked samples) survives a change of user.
+    <AppShell
+      key={user.id}
+      activeScreen={activeScreen}
+      onSelectScreen={handleSelectScreen}
+      onNavigate={navigate}
+      hrefForScreen={hrefForScreen}
+    >
+      <ErrorBoundary
+        key={activeScreen}
+        title={`Unable to display ${activeNav.label}.`}
+        description="Your session is still active. Click Try again or choose another screen from the navigation rail."
+      >
+        <Suspense fallback={<ScreenLoadingFallback />}>
+          {activeScreen === 'connections' && (
+            <ConnectionsSnapshotsScreen
+              onInspectSnapshot={handleInspectSnapshot}
+              onSelectScreen={handleSelectScreen}
+            />
+          )}
+          {activeScreen === 'catalog' && (
+            <CatalogExplorerScreen
+              selection={snapshotSelection}
+              selectedTable={route.params.table ?? null}
+              onChangeSelection={handleChangeSnapshot}
+              onInspectClassification={handleInspectClassification}
+              view={route.params.view ?? 'tree'}
+              onChangeView={handleSelectCatalogView}
+              onOpenPolicy={handleOpenPolicyFromDrift}
+            />
+          )}
+          {activeScreen === 'classifications' && (
+            <ClassificationQueueScreen
+              selection={snapshotSelection}
+              selectedTable={route.params.table ?? null}
+              selectedColumn={route.params.column ?? null}
+              onChangeSelection={handleChangeSnapshot}
+              onClearDeepLinkFilter={handleClearClassificationDeepLink}
+              onSelectScreen={handleSelectScreen}
+              selectedTab={
+                route.params.tab === 'rules' || route.params.tab === 'queue'
+                  ? route.params.tab
+                  : null
+              }
+              onSelectTab={handleSelectClassificationTab}
+            />
+          )}
+          {activeScreen === 'policies' && (
+            <PolicyEditorScreen
+              selectedPolicyId={route.params.policyId ?? null}
+              selectedTable={route.params.table ?? null}
+              onSelectPolicy={handleSelectPolicy}
+              onSelectTable={handleSelectPolicyTable}
+              onRegisterDirtyGuard={registerDirtyGuard}
+              onRequestNavigation={requestNavigation}
+              onOpenKeys={() => handleSelectScreen('keys')}
+            />
+          )}
+          {activeScreen === 'approvals' && (
+            <ApprovalsScreen
+              selectedPolicyId={route.params.policyId ?? null}
+              selectedVersionId={route.params.versionId ?? null}
+              onOpenPolicy={handleOpenPolicy}
+            />
+          )}
+          {activeScreen === 'pipelines' && (
+            <PipelinesRunsScreen
+              selectedRunId={route.params.runId ?? null}
+              onSelectRun={handleSelectRun}
+              onSelectScreen={handleSelectScreen}
+            />
+          )}
+          {activeScreen === 'keys' && <KeysSecretsScreen />}
+          {activeScreen === 'users' && (
+            <UserManagementScreen
+              selectedTab={
+                route.params.tab === 'users' || route.params.tab === 'roles'
+                  ? route.params.tab
+                  : null
+              }
+              onSelectTab={handleSelectAccessTab}
+            />
+          )}
+          {activeScreen === 'security' && <SecurityAuditScreen />}
+          {activeScreen === 'account' && <AccountScreen />}
+        </Suspense>
+      </ErrorBoundary>
+
+      {pendingNav !== null && (
+        <Suspense fallback={null}>
+          <UnsavedChangesDialog
+            open={true}
+            policyName={pendingNav.policyName}
+            nextVersion={pendingNav.nextVersion}
+            saving={guardSaving}
+            saveError={guardError}
+            onStay={() => {
+              setPendingNav(null);
+              setGuardError(null);
+            }}
+            onDiscard={() => {
+              const pending = pendingNav;
+              dirtyGuardRef.current?.discard();
+              dirtyGuardRef.current = null;
+              setPendingNav(null);
+              setGuardError(null);
+              pending.execute();
+            }}
+            onSaveAndContinue={() => {
+              const guard = dirtyGuardRef.current;
+              const pending = pendingNav;
+              if (!guard || !pending) return;
+              const sessionUserId = user.id;
+              setGuardSaving(true);
+              setGuardError(null);
+              void guard
+                .save()
+                .then(() => {
+                  if (activeUserIdRef.current !== sessionUserId) return;
+                  dirtyGuardRef.current = null;
+                  setGuardSaving(false);
+                  setPendingNav(null);
+                  pending.execute();
+                })
+                .catch((err: unknown) => {
+                  if (activeUserIdRef.current !== sessionUserId) return;
+                  setGuardSaving(false);
+                  setGuardError(errorMessage(err));
+                });
+            }}
+          />
+        </Suspense>
+      )}
+    </AppShell>
+  );
+}

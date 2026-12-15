@@ -18,6 +18,8 @@ import {
   X,
 } from 'lucide-react';
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -27,40 +29,17 @@ import {
   type ReactNode,
 } from 'react';
 import { useSchemaChanges } from '../api/hooks';
-import { ChangePasswordDialog } from './ChangePasswordDialog';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
+import { getScreenMeta, NAV_SCREEN_META, type ScreenId, type ScreenMeta } from '../lib/screenMeta';
 
-export type ScreenId =
-  | 'connections'
-  | 'catalog'
-  | 'classifications'
-  | 'policies'
-  | 'approvals'
-  | 'pipelines'
-  | 'keys'
-  | 'users'
-  | 'security'
-  | 'account';
+const ChangePasswordDialog = lazy(() =>
+  import('./ChangePasswordDialog').then((m) => ({ default: m.ChangePasswordDialog })),
+);
 
-export interface ScreenMeta {
-  id: ScreenId;
-  label: string;
-  description: string;
-}
-
-const ACCOUNT_SCREEN_META: ScreenMeta = {
-  id: 'account',
-  label: 'Account Settings',
-  description: 'Personal profile and ML-DSA-65 API tokens for workers and automation',
-};
-
-export function getScreenMeta(screen: ScreenId): ScreenMeta {
-  if (screen === 'account') return ACCOUNT_SCREEN_META;
-  return NAV_ITEMS.find((item) => item.id === screen) ?? NAV_ITEMS[0]!;
-}
+export { getScreenMeta, type ScreenId, type ScreenMeta };
 
 interface NavItem {
   id: ScreenId;
@@ -71,71 +50,22 @@ interface NavItem {
   icon: typeof Database;
 }
 
-const NAV_ITEMS: readonly NavItem[] = [
-  {
-    id: 'connections',
-    label: 'Connections & Snapshots',
-    shortLabel: 'Connections',
-    description: 'Backup sources, target sinks, and discovered snapshots',
-    icon: Database,
-  },
-  {
-    id: 'catalog',
-    label: 'Catalog Explorer',
-    shortLabel: 'Catalog',
-    description: 'Browse schemas, tables, and column classifications',
-    icon: FolderTree,
-  },
-  {
-    id: 'classifications',
-    label: 'Classification Queue',
-    shortLabel: 'Classification',
-    description: 'Detector evidence, review decisions, and audited unmask',
-    icon: CheckSquare,
-  },
-  {
-    id: 'policies',
-    label: 'Policy Editor',
-    shortLabel: 'Policy',
-    description: 'Deny-by-default allow-list, entity bindings, and row rules',
-    icon: SlidersHorizontal,
-  },
-  {
-    id: 'approvals',
-    label: 'Approvals (Four-Eyes)',
-    shortLabel: 'Approvals',
-    description: 'Policy version diffs and enforced dual-control sign-off',
-    icon: FileCheck2,
-  },
-  {
-    id: 'pipelines',
-    label: 'Pipelines & Runs',
-    shortLabel: 'Pipelines',
-    description: 'Dry-run plan, run progress, compliance reports, and lineage',
-    icon: PlayCircle,
-  },
-  {
-    id: 'keys',
-    label: 'Keys & Secrets',
-    shortLabel: 'Keys',
-    description: 'Envelope-encrypted tokenization keys and connector credentials',
-    icon: KeyRound,
-  },
-  {
-    id: 'users',
-    label: 'Users & Access',
-    shortLabel: 'Access',
-    description: 'Users, custom roles, and granular permissions',
-    icon: UserCog,
-  },
-  {
-    id: 'security',
-    label: 'Security & Audit',
-    shortLabel: 'Security',
-    description: 'Post-quantum cryptography posture, key rotation, and ML-DSA-65 audit verifier',
-    icon: ShieldCheck,
-  },
-] as const;
+const NAV_ICONS: Record<Exclude<ScreenId, 'account'>, typeof Database> = {
+  connections: Database,
+  catalog: FolderTree,
+  classifications: CheckSquare,
+  policies: SlidersHorizontal,
+  approvals: FileCheck2,
+  pipelines: PlayCircle,
+  keys: KeyRound,
+  users: UserCog,
+  security: ShieldCheck,
+};
+
+const NAV_ITEMS: readonly NavItem[] = NAV_SCREEN_META.map((item) => ({
+  ...item,
+  icon: NAV_ICONS[item.id],
+}));
 
 export interface NavigateOptions {
   replace?: boolean;
@@ -831,18 +761,22 @@ export function AppShell({
         </main>
       </div>
 
-      <ChangePasswordDialog
-        open={changePasswordOpen}
-        onClose={() => setChangePasswordOpen(false)}
-        onSuccess={(revokedSessions) => {
-          const otherCount = Math.max(0, revokedSessions - 1);
-          setPasswordNotice(
-            otherCount > 0
-              ? `Password updated. ${otherCount} other active session${otherCount === 1 ? '' : 's'} signed out.`
-              : 'Password updated. Your current session remains active.',
-          );
-        }}
-      />
+      {changePasswordOpen && (
+        <Suspense fallback={null}>
+          <ChangePasswordDialog
+            open={true}
+            onClose={() => setChangePasswordOpen(false)}
+            onSuccess={(revokedSessions) => {
+              const otherCount = Math.max(0, revokedSessions - 1);
+              setPasswordNotice(
+                otherCount > 0
+                  ? `Password updated. ${otherCount} other active session${otherCount === 1 ? '' : 's'} signed out.`
+                  : 'Password updated. Your current session remains active.',
+              );
+            }}
+          />
+        </Suspense>
+      )}
 
       <RealtimeToastStack onNavigate={handleRouteNavigate} />
     </div>

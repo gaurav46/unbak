@@ -1,7 +1,7 @@
 import { useId, useRef, useState, type FormEvent } from 'react';
 import { AlertTriangle, KeyRound, Loader2, RefreshCw, X } from 'lucide-react';
 import { ApiClientError, errorMessage } from '../api/client';
-import { usePqcKeys } from '../api/hooks';
+import { usePqcKeys } from '../api/pqcKeys';
 import { useSession } from '../context/SessionContext';
 import { shortFingerprint } from '../lib/pqcCommon';
 import { ActionButton, OutlinedButton, TextInput } from './FormControls';
