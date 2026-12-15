@@ -76,10 +76,10 @@ async fn create_and_login(
     app: &Router,
     store: &InMemoryStore,
     username: &str,
-    password: &str,
     roles: Vec<Role>,
 ) -> String {
-    let pw = secret_string(password);
+    let password = format!("synthetic-{}!", Uuid::new_v4().simple());
+    let pw = secret_string(&password);
     let hash = hash_password_async(pw).await.expect("hash password");
     store
         .create_user(NewUser {
@@ -109,40 +109,11 @@ async fn setup_harness() -> LifecycleHarness {
     let state = AppState::new(store.clone());
     let app = build_router(state.clone());
 
-    let admin_tok =
-        create_and_login(&app, &store, "admin", "Admin-Pass-2026!", vec![Role::Admin]).await;
-    let viewer_tok = create_and_login(
-        &app,
-        &store,
-        "viewer",
-        "Viewer-Pass-2026!",
-        vec![Role::Viewer],
-    )
-    .await;
-    let steward_tok = create_and_login(
-        &app,
-        &store,
-        "steward",
-        "Steward-Pass-2026!",
-        vec![Role::DataSteward],
-    )
-    .await;
-    let approver_tok = create_and_login(
-        &app,
-        &store,
-        "approver",
-        "Approver-Pass-2026!",
-        vec![Role::Approver],
-    )
-    .await;
-    let operator_tok = create_and_login(
-        &app,
-        &store,
-        "operator",
-        "Operator-Pass-2026!",
-        vec![Role::Operator],
-    )
-    .await;
+    let admin_tok = create_and_login(&app, &store, "admin", vec![Role::Admin]).await;
+    let viewer_tok = create_and_login(&app, &store, "viewer", vec![Role::Viewer]).await;
+    let steward_tok = create_and_login(&app, &store, "steward", vec![Role::DataSteward]).await;
+    let approver_tok = create_and_login(&app, &store, "approver", vec![Role::Approver]).await;
+    let operator_tok = create_and_login(&app, &store, "operator", vec![Role::Operator]).await;
 
     let (status, conn_body) = send_json(
         &app,
