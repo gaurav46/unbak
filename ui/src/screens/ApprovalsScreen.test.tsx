@@ -35,14 +35,19 @@ describe('ApprovalsScreen', () => {
         ),
       ),
     );
+    await user.type(
+      within(peer).getByLabelText(/review comment/i),
+      'SSN removal needs privacy sign-off.',
+    );
     await user.click(within(peer).getByRole('button', { name: /reject policy v3/i }));
+    await user.click(within(peer).getByRole('button', { name: /confirm reject v3/i }));
     expect(await within(peer).findByRole('alert')).toHaveTextContent(
       /already finalized elsewhere/i,
     );
 
-    // Reset handlers and reject cleanly without a comment.
+    // Reset handlers and reject cleanly via confirmation strip.
     server.resetHandlers();
-    await user.click(within(peer).getByRole('button', { name: /reject policy v3/i }));
+    await user.click(within(peer).getByRole('button', { name: /confirm reject v3/i }));
     expect(await within(peer).findByText('Rejected')).toBeInTheDocument();
   });
 
@@ -75,6 +80,7 @@ describe('ApprovalsScreen', () => {
     });
     await user.type(within(peer).getByLabelText(/review comment/i), 'Verified four-eyes sign-off.');
     await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
+    await user.click(within(peer).getByRole('button', { name: /confirm approve v3/i }));
 
     expect(await within(peer).findByText('Approved')).toBeInTheDocument();
     expect(within(peer).getByText(/verified four-eyes sign-off\./i)).toBeInTheDocument();
@@ -132,6 +138,7 @@ describe('ApprovalsScreen', () => {
       policyGets.length = 0;
       exportGets.length = 0;
       await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
+      await user.click(within(peer).getByRole('button', { name: /confirm approve v3/i }));
       expect(await within(peer).findByText('Approved')).toBeInTheDocument();
       expect(policyGets).toHaveLength(1);
       expect(exportGets).toHaveLength(1);
@@ -167,7 +174,12 @@ describe('ApprovalsScreen', () => {
 
       policyGets.length = 0;
       exportGets.length = 0;
+      await user.type(
+        within(peer).getByLabelText(/review comment/i),
+        'Missing justification for column removal.',
+      );
       await user.click(within(peer).getByRole('button', { name: /reject policy v3/i }));
+      await user.click(within(peer).getByRole('button', { name: /confirm reject v3/i }));
       expect(await within(peer).findByText('Rejected')).toBeInTheDocument();
       expect(policyGets).toHaveLength(1);
       expect(exportGets).toHaveLength(1);
@@ -286,6 +298,9 @@ describe('ApprovalsScreen', () => {
     expect(document.activeElement).toBe(approveBtn);
 
     await user.keyboard('{Enter}');
+    const confirmApproveBtn = within(peer).getByRole('button', { name: /confirm approve v3/i });
+    confirmApproveBtn.focus();
+    await user.keyboard('{Enter}');
 
     expect(await within(peer).findByText('Approved')).toBeInTheDocument();
     expect(statusRegion).toHaveTextContent(
@@ -326,6 +341,7 @@ describe('ApprovalsScreen', () => {
     // After approval, the next policies refetch returns empty so the decided card unmounts.
     returnEmpty = true;
     await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
+    await user.click(within(peer).getByRole('button', { name: /confirm approve v3/i }));
 
     expect(
       await screen.findByText(/no policy versions are waiting for review/i),
@@ -346,8 +362,15 @@ describe('ApprovalsScreen', () => {
     const peer = await screen.findByRole('article', {
       name: /approval review for Lower-Env Clinical De-ID version 3/i,
     });
+    await user.type(
+      within(peer).getByLabelText(/review comment/i),
+      'Requires additional privacy review.',
+    );
     const rejectBtn = within(peer).getByRole('button', { name: /reject policy v3/i });
     rejectBtn.focus();
+    await user.keyboard('{Enter}');
+    const confirmRejectBtn = within(peer).getByRole('button', { name: /confirm reject v3/i });
+    confirmRejectBtn.focus();
     await user.keyboard('{Enter}');
 
     expect(await within(peer).findByText('Rejected')).toBeInTheDocument();
@@ -446,6 +469,7 @@ describe('ApprovalsScreen', () => {
 
       // Approve and verify recorded decision shows formatted timestamp and zero /api/users calls.
       await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
+      await user.click(within(peer).getByRole('button', { name: /confirm approve v3/i }));
       expect(await within(peer).findByText('Approved')).toBeInTheDocument();
       expect(within(peer).getByText(/recorded decisions/i)).toBeInTheDocument();
       expect(
@@ -482,6 +506,7 @@ describe('ApprovalsScreen', () => {
       name: /approval review for Lower-Env Clinical De-ID version 3/i,
     });
     await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
+    await user.click(within(peer).getByRole('button', { name: /confirm approve v3/i }));
 
     const approvingBtn = await within(peer).findByRole('button', { name: /approving…/i });
     expect(approvingBtn).toBeDisabled();
@@ -686,5 +711,72 @@ describe('ApprovalsScreen', () => {
 
     await user.click(within(peer).getByRole('tab', { name: /full policy/i }));
     expect(within(peer).queryByRole('button', { name: /preview/i })).not.toBeInTheDocument();
+  });
+
+  it('requires a non-empty comment for rejection, focuses Cancel by default on inline confirmation, and cancels on Escape', async () => {
+    const user = userEvent.setup();
+    const postCalls: string[] = [];
+    const onRequest = ({ request }: { request: Request }) => {
+      if (request.method === 'POST') {
+        postCalls.push(new URL(request.url).pathname);
+      }
+    };
+
+    server.events.on('request:start', onRequest);
+    try {
+      renderAppAs('morgan.approver', 'approvals');
+      const peer = await screen.findByRole('article', {
+        name: /approval review for Lower-Env Clinical De-ID version 3/i,
+      });
+
+      // Clicking Reject with empty comment blocks submission, shows error, and focuses textarea.
+      const commentBox = within(peer).getByLabelText(/review comment/i);
+      await user.click(within(peer).getByRole('button', { name: /reject policy v3/i }));
+      expect(within(peer).getByRole('alert')).toHaveTextContent(/rejection reason is required/i);
+      expect(commentBox).toHaveFocus();
+      expect(commentBox).toHaveAttribute('aria-invalid', 'true');
+      expect(
+        within(peer).queryByRole('button', { name: /confirm reject v3/i }),
+      ).not.toBeInTheDocument();
+      expect(postCalls).toHaveLength(0);
+
+      // Typing whitespace-only still blocks rejection.
+      await user.type(commentBox, '   ');
+      await user.click(within(peer).getByRole('button', { name: /reject policy v3/i }));
+      expect(within(peer).getByRole('alert')).toHaveTextContent(/rejection reason is required/i);
+      expect(commentBox).toHaveFocus();
+      expect(postCalls).toHaveLength(0);
+
+      // Entering a real comment opens the inline confirmation strip with Cancel focused.
+      await user.clear(commentBox);
+      await user.type(commentBox, 'SSN column removal requires privacy sign-off.');
+      expect(within(peer).queryByRole('alert')).not.toBeInTheDocument();
+
+      await user.click(within(peer).getByRole('button', { name: /reject policy v3/i }));
+      expect(within(peer).getByRole('button', { name: /approve policy v3/i })).toBeDisabled();
+      expect(
+        within(peer).getByText(/recorded permanently in the signed audit log/i),
+      ).toBeInTheDocument();
+      const cancelRejectBtn = within(peer).getByRole('button', { name: /^cancel$/i });
+      expect(cancelRejectBtn).toHaveFocus();
+
+      // Escape closes the strip without sending a request and restores focus to Reject Policy v3.
+      await user.keyboard('{Escape}');
+      expect(
+        within(peer).queryByRole('button', { name: /confirm reject v3/i }),
+      ).not.toBeInTheDocument();
+      expect(within(peer).getByRole('button', { name: /reject policy v3/i })).toHaveFocus();
+      expect(postCalls).toHaveLength(0);
+
+      // Approve also opens an inline confirmation strip with Cancel focused and closes on Escape.
+      await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
+      expect(within(peer).getByRole('button', { name: /reject policy v3/i })).toBeDisabled();
+      expect(within(peer).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
+      await user.keyboard('{Escape}');
+      expect(within(peer).getByRole('button', { name: /approve policy v3/i })).toHaveFocus();
+      expect(postCalls).toHaveLength(0);
+    } finally {
+      server.events.removeListener('request:start', onRequest);
+    }
   });
 });

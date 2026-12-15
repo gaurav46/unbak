@@ -468,6 +468,8 @@ test.describe('WCAG 2.2 AA color contrast regression checks', () => {
       });
       await peerCard.getByLabel(/review comment/i).fill('Contrast regression verification.');
       await peerCard.getByRole('button', { name: /approve policy v3/i }).click();
+      await expectZeroContrastViolations(page, `Approvals inline confirm (${theme})`);
+      await peerCard.getByRole('button', { name: /confirm approve v3/i }).click();
       await expect(peerCard.getByText('Recorded decisions')).toBeVisible();
       await expectZeroContrastViolations(page, `Approvals (${theme})`);
     });

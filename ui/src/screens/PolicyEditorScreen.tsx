@@ -112,6 +112,13 @@ import type { AppRoute } from '../lib/router';
 const COLUMN_ACTIONS = POLICY_COLUMN_ACTIONS;
 const ROW_OVERRIDE_ACTIONS = POLICY_ROW_OVERRIDE_ACTIONS;
 const LABELS = POLICY_CLASSIFICATION_LABELS;
+const UNDO_WINDOW_MS = 10_000;
+
+interface PendingUndoState {
+  kind: 'discard' | 'row-rule';
+  message: string;
+  snapshot: PolicyDraftState | null;
+}
 
 type AllowStateFilter = 'all' | 'allowed' | 'denied';
 type ClassificationFilterValue = '' | '__unclassified__' | ClassificationLabel;
@@ -664,6 +671,7 @@ function PolicyVersionEditor({
   const [editState, setEditState] = useState<PolicyDraftState | null>(() =>
     loadPolicyDraft(user.id, policy.id),
   );
+  const [pendingUndo, setPendingUndo] = useState<PendingUndoState | null>(null);
   const [message, setMessage] = useState<{
     tone: 'ok' | 'error';
     text: string;
@@ -724,6 +732,15 @@ function PolicyVersionEditor({
     }
   }, [dirty, editState, user.id]);
 
+  // Automatically expire pending undo snapshot after 10 seconds.
+  useEffect(() => {
+    if (!pendingUndo) return;
+    const timer = window.setTimeout(() => {
+      setPendingUndo(null);
+    }, UNDO_WINDOW_MS);
+    return () => window.clearTimeout(timer);
+  }, [pendingUndo]);
+
   // Warn before closing or reloading the browser tab while edits are unsaved.
   useEffect(() => {
     if (!dirty) return;
@@ -755,6 +772,7 @@ function PolicyVersionEditor({
   };
 
   const update = (mutator: (tables: PolicyTableRule[]) => PolicyTableRule[]) => {
+    setPendingUndo(null);
     setEditState((prev) => {
       const hasActiveDraft = prev !== null && prev.policyId === policy.id;
       const current = hasActiveDraft
@@ -773,6 +791,37 @@ function PolicyVersionEditor({
     setMessage(null);
   };
 
+  const deleteRowRule = (
+    tableKeyToUpdate: string,
+    nextRule: PolicyTableRule,
+    ruleLabel: string,
+  ) => {
+    const snapshot = dirty && editState ? structuredClone(editState) : null;
+    setEditState((prev) => {
+      const hasActiveDraft = prev !== null && prev.policyId === policy.id;
+      const current = hasActiveDraft
+        ? prev.draft
+        : structuredClone(latest?.definition ?? { tables: [] });
+      return {
+        policyId: policy.id,
+        baseVersionId: hasActiveDraft ? prev.baseVersionId : (latest?.id ?? null),
+        baseVersionNumber: hasActiveDraft
+          ? prev.baseVersionNumber
+          : (latest?.version ?? policy.latest_version),
+        draft: {
+          tables: current.tables.map((t) => (tableKey(t) === tableKeyToUpdate ? nextRule : t)),
+        },
+        updatedAt: new Date().toISOString(),
+      };
+    });
+    setMessage(null);
+    setPendingUndo({
+      kind: 'row-rule',
+      message: `Removed row rule "${ruleLabel}".`,
+      snapshot,
+    });
+  };
+
   const toggleTable = (key: string, include: boolean) => {
     const [schema_name = '', ...rest] = key.split('.');
     const table_name = rest.join('.');
@@ -785,15 +834,45 @@ function PolicyVersionEditor({
   };
 
   const discardDraft = useCallback(() => {
+    const snapshot = dirty && editState ? structuredClone(editState) : null;
     clearPolicyDraft(user.id, policy.id);
     setEditState(null);
     setShowConflictDiff(false);
-    setMessage({ tone: 'ok', text: 'Unsaved draft discarded.' });
-  }, [user.id, policy.id]);
+    if (snapshot) {
+      setMessage(null);
+      setPendingUndo({
+        kind: 'discard',
+        message: 'Unsaved draft discarded.',
+        snapshot,
+      });
+    } else {
+      setPendingUndo(null);
+      setMessage({ tone: 'ok', text: 'Unsaved draft discarded.' });
+    }
+  }, [dirty, editState, user.id, policy.id]);
+
+  const handleUndo = useCallback(() => {
+    if (!pendingUndo) return;
+    const { kind, snapshot } = pendingUndo;
+    setPendingUndo(null);
+    if (snapshot) {
+      const restored = structuredClone(snapshot);
+      savePolicyDraft(user.id, restored);
+      setEditState(restored);
+    } else {
+      clearPolicyDraft(user.id, policy.id);
+      setEditState(null);
+    }
+    setMessage({
+      tone: 'ok',
+      text: kind === 'discard' ? 'Unsaved draft restored.' : 'Row rule restored.',
+    });
+  }, [pendingUndo, user.id, policy.id]);
 
   const reloadLatestVersion = useCallback(() => {
     clearPolicyDraft(user.id, policy.id);
     setEditState(null);
+    setPendingUndo(null);
     setShowConflictDiff(false);
     setMessage({
       tone: 'ok',
@@ -805,6 +884,7 @@ function PolicyVersionEditor({
     const created = await createVersion.mutateAsync(draft);
     clearPolicyDraft(user.id, policy.id);
     setEditState(null);
+    setPendingUndo(null);
     setShowConflictDiff(false);
     setMessage({ tone: 'ok', text: `Saved as draft v${created.version}.` });
   }, [createVersion, draft, user.id, policy.id]);
@@ -946,6 +1026,7 @@ function PolicyVersionEditor({
       return;
     }
 
+    setPendingUndo(null);
     setEditState((prev) => {
       const hasActiveDraft = prev !== null && prev.policyId === policy.id;
       return {
@@ -1212,6 +1293,36 @@ function PolicyVersionEditor({
               )}
             </div>
           </div>
+          {pendingUndo && (
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="policy-undo-banner"
+              className="mt-3 w-full rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-sm font-medium text-amber-950"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <RotateCcw className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+                <span className="break-words">{pendingUndo.message}</span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleUndo}
+                  className="inline-flex min-h-8 items-center gap-1.5 rounded-full bg-amber-700 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-800 transition-colors"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                  Undo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingUndo(null)}
+                  className="min-h-8 rounded-full border border-amber-600 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100 transition-colors"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
           <LiveStatusRegion
             message={message?.text ?? null}
             tone={message?.tone === 'error' ? 'error' : 'success'}
@@ -1596,6 +1707,9 @@ function PolicyVersionEditor({
               previewColumn={activePreviewColumn?.column ?? null}
               onPreviewColumn={handlePreviewColumn}
               onOpenKeys={onOpenKeys}
+              onDeleteRowRule={(nextRule, ruleLabel) =>
+                deleteRowRule(activeKey, nextRule, ruleLabel)
+              }
               onChange={(next) =>
                 update((tables) => tables.map((t) => (tableKey(t) === activeKey ? next : t)))
               }
@@ -1657,6 +1771,7 @@ interface TableRuleEditorProps {
   previewColumn: string | null;
   onPreviewColumn?: (column: string, trigger?: HTMLButtonElement | null) => void;
   onOpenKeys?: () => void;
+  onDeleteRowRule?: (next: PolicyTableRule, ruleLabel: string) => void;
   onChange: (next: PolicyTableRule) => void;
 }
 
@@ -1729,6 +1844,7 @@ function TableRuleEditor({
   previewColumn,
   onPreviewColumn,
   onOpenKeys,
+  onDeleteRowRule,
   onChange,
 }: TableRuleEditorProps) {
   const announce = useLiveAnnounce();
@@ -2564,9 +2680,17 @@ function TableRuleEditor({
                   type="button"
                   aria-label={`Delete row rule ${text}`}
                   disabled={!editable}
-                  onClick={() =>
-                    onChange({ ...rule, rows: (rule.rows ?? []).filter((_, i) => i !== idx) })
-                  }
+                  onClick={() => {
+                    const nextRule = {
+                      ...rule,
+                      rows: (rule.rows ?? []).filter((_, i) => i !== idx),
+                    };
+                    if (onDeleteRowRule) {
+                      onDeleteRowRule(nextRule, text);
+                    } else {
+                      onChange(nextRule);
+                    }
+                  }}
                   className="text-rose-700 shrink-0 disabled:opacity-40"
                 >
                   <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />

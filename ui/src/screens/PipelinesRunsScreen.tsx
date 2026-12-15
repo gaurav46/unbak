@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Check,
   Clock,
   Copy,
@@ -52,6 +53,7 @@ import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import { EmptyState } from '../components/EmptyState';
 import { ActionButton, OutlinedButton, Select, TextInput } from '../components/FormControls';
+import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import { PermissionNotice } from '../components/PermissionNotice';
@@ -1536,6 +1538,7 @@ function RunDetail({
   const abort = useAbortRun();
   const rerun = useStartRun();
   const [abortReason, setAbortReason] = useState('');
+  const [abortConfirming, setAbortConfirming] = useState(false);
   const [abortError, setAbortError] = useState<string | null>(null);
   const [rerunError, setRerunError] = useState<string | null>(null);
 
@@ -1559,6 +1562,14 @@ function RunDetail({
   }
 
   const done = run.partitions.filter((p) => p.status === 'completed').length;
+  const activePartitions = run.partitions.filter(
+    (p) => p.status === 'leased' || p.status === 'pending',
+  ).length;
+  const partitionRowsWritten = run.partitions.reduce(
+    (sum, p) => sum + (p.write_manifest?.rows_out ?? 0),
+    0,
+  );
+  const writtenRows = partitionRowsWritten > 0 ? partitionRowsWritten : run.rows_out;
   const total = run.partitions.length;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
   const report = reportQuery.data;
@@ -1767,33 +1778,68 @@ function RunDetail({
         </ScrollableRegion>
 
         {canExecute && isRunActive(run) && (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <label htmlFor="abort-reason">Abort reason</label>
-            <TextInput
-              id="abort-reason"
-              value={abortReason}
-              onChange={(e) => setAbortReason(e.target.value)}
-              className="min-w-0 flex-1 w-full sm:w-auto sm:min-w-[200px] rounded-md px-2 py-1"
-            />
-            <ActionButton
-              tone="danger"
-              disabled={!abortReason.trim()}
-              pending={abort.isPending}
-              pendingLabel="Aborting…"
-              onClick={() =>
-                abort.mutate(
-                  { runId: run.id, body: { reason: abortReason.trim() } },
-                  { onError: (err) => setAbortError(errorMessage(err)) },
-                )
-              }
-              className="rounded-full px-2.5 py-1 text-xs font-semibold"
-            >
-              Abort Run
-            </ActionButton>
+          <div className="space-y-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <label htmlFor="abort-reason">Abort reason</label>
+              <TextInput
+                id="abort-reason"
+                value={abortReason}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setAbortReason(next);
+                  if (abortConfirming && !next.trim()) {
+                    setAbortConfirming(false);
+                  }
+                }}
+                className="min-w-0 flex-1 w-full sm:w-auto sm:min-w-[200px] rounded-md px-2 py-1"
+              />
+              <InlineConfirmAction
+                confirming={abortConfirming}
+                onConfirmingChange={(next) => {
+                  setAbortError(null);
+                  setAbortConfirming(next);
+                }}
+                triggerLabel="Abort Run"
+                triggerDisabled={!abortReason.trim() || abort.isPending}
+                confirmLabel="Confirm Abort"
+                confirmPendingLabel="Aborting…"
+                confirmGroupLabel={`Confirm aborting run ${run.id}`}
+                pending={abort.isPending}
+                onConfirm={async () => {
+                  setAbortError(null);
+                  try {
+                    await abort.mutateAsync({
+                      runId: run.id,
+                      body: { reason: abortReason.trim() },
+                    });
+                    setAbortConfirming(false);
+                  } catch (err) {
+                    setAbortError(errorMessage(err));
+                    throw err;
+                  }
+                }}
+                triggerClassName="inline-flex min-h-9 items-center gap-1.5 rounded-full bg-rose-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                confirmGroupClassName="basis-full w-full rounded-xl border border-rose-200 bg-rose-50/90 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+                confirmClassName="inline-flex min-h-9 items-center justify-center rounded-full bg-rose-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-800 disabled:opacity-50 transition-colors"
+                cancelClassName="inline-flex min-h-9 items-center justify-center rounded-full border border-outline bg-white px-3.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 transition-colors"
+                confirmSummary={
+                  <div className="flex items-center gap-2.5 min-w-0 text-xs text-rose-950">
+                    <AlertTriangle className="h-4 w-4 text-rose-700 shrink-0" aria-hidden="true" />
+                    <p className="min-w-0">
+                      <strong className="font-semibold">Abort active run?</strong>{' '}
+                      <span className="text-rose-900">
+                        {done} of {total} {total === 1 ? 'partition' : 'partitions'} completed ·{' '}
+                        {activePartitions} active · {formatNumber(writtenRows)} rows written.
+                      </span>
+                    </p>
+                  </div>
+                }
+              />
+            </div>
             {abortError && (
-              <span role="alert" className="text-rose-700">
+              <div role="alert" className="text-rose-700">
                 {abortError}
-              </span>
+              </div>
             )}
           </div>
         )}

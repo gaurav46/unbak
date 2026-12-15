@@ -29,6 +29,7 @@ import {
   TextInput,
 } from '../components/FormControls';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
+import { ModalDialog } from '../components/ModalDialog';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { Tabs, type TabItem } from '../components/Tabs';
@@ -219,9 +220,12 @@ export function SecurityAuditScreen() {
   const [rotateReason, setRotateReason] = useState('');
   const [rotateKem, setRotateKem] = useState(true);
   const [rotateSigning, setRotateSigning] = useState(true);
+  const [confirmRotateOpen, setConfirmRotateOpen] = useState(false);
+  const [rotateModalError, setRotateModalError] = useState<string | null>(null);
   const [rotateFeedback, setRotateFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
     null,
   );
+  const cancelRotateModalRef = useRef<HTMLButtonElement | null>(null);
   const [clientVerifyResult, setClientVerifyResult] = useState<ClientAuditVerifyResult | null>(
     null,
   );
@@ -305,9 +309,25 @@ export function SecurityAuditScreen() {
     }
   };
 
-  const handleRotate = async (e: FormEvent<HTMLFormElement>) => {
+  const handleRotate = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (!rotateReason.trim() || (!rotateKem && !rotateSigning)) {
+      return;
+    }
     setRotateFeedback(null);
+    setRotateModalError(null);
+    setConfirmRotateOpen(true);
+  };
+
+  const closeRotateModal = () => {
+    if (rotateKeys.isPending) return;
+    setConfirmRotateOpen(false);
+    setRotateModalError(null);
+  };
+
+  const handleConfirmRotate = async () => {
+    setRotateFeedback(null);
+    setRotateModalError(null);
     abortClientVerify();
     try {
       const updated = await rotateKeys.mutateAsync({
@@ -315,6 +335,7 @@ export function SecurityAuditScreen() {
         rotate_kem: rotateKem,
         rotate_signing: rotateSigning,
       });
+      setConfirmRotateOpen(false);
       setRotateReason('');
       abortClientVerify();
       setClientVerifyResult(null);
@@ -324,9 +345,11 @@ export function SecurityAuditScreen() {
         text: `Rotated PQC keys cleanly. Active keys: ${updated.credential_kem.key_id}, ${updated.audit_signing.key_id}, ${updated.token_signing.key_id}.`,
       });
     } catch (err) {
+      const msg = errorMessage(err, 'Failed to rotate PQC keys.');
+      setRotateModalError(msg);
       setRotateFeedback({
         kind: 'err',
-        text: errorMessage(err, 'Failed to rotate PQC keys.'),
+        text: msg,
       });
     }
   };
@@ -510,8 +533,9 @@ export function SecurityAuditScreen() {
 
                     {/* Key Rotation Panel */}
                     {canManageKeys && (
-                      <form
-                        onSubmit={(e) => void handleRotate(e)}
+                      <>
+                        <form
+                          onSubmit={handleRotate}
                         aria-label="Rotate post-quantum keys"
                         className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3"
                       >
@@ -586,6 +610,104 @@ export function SecurityAuditScreen() {
                           />
                         </div>
                       </form>
+
+                        <ModalDialog
+                          open={confirmRotateOpen}
+                          onClose={closeRotateModal}
+                          labelledBy="pqc-rotate-dialog-title"
+                          describedBy="pqc-rotate-dialog-description"
+                          initialFocusRef={cancelRotateModalRef}
+                          preventClose={rotateKeys.isPending}
+                        >
+                          <div className="border-b border-slate-200 px-5 py-3.5">
+                            <h3 id="pqc-rotate-dialog-title" className="text-sm font-semibold text-slate-900">
+                              Confirm Global Post-Quantum Key Rotation
+                            </h3>
+                            <p id="pqc-rotate-dialog-description" className="mt-0.5 text-xs text-slate-500">
+                              Review the cryptographic keypairs affected before replacing active global keys.
+                            </p>
+                          </div>
+          
+                          <div className="space-y-3.5 px-5 py-4">
+                            <div className="flex items-start gap-2.5 rounded-lg border border-amber-600 bg-amber-50 p-3 text-xs text-amber-900">
+                              <AlertTriangle
+                                className="h-4 w-4 text-amber-700 shrink-0 mt-0.5"
+                                aria-hidden="true"
+                              />
+                              <div>
+                                <p className="font-semibold">Global cryptographic keypair rotation</p>
+                                <p className="mt-0.5">
+                                  Fresh NIST FIPS 203/204 keypairs take effect immediately for all new
+                                  operations. Retired ML-DSA-65 verifying keys remain archived so historical
+                                  audit entries and unexpired sessions verify cleanly.
+                                </p>
+                              </div>
+                            </div>
+          
+                            <div className="space-y-1.5">
+                              <div className="text-xs font-semibold text-slate-700">Selected keypairs</div>
+                              <ul className="space-y-1.5 text-xs text-slate-700">
+                                {rotateKem && (
+                                  <li className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+                                    <span className="font-mono font-semibold text-slate-900">ML-KEM-768</span>{' '}
+                                    — Credential encapsulation
+                                    {pqcKeys && (
+                                      <span className="block font-mono text-[11px] text-slate-500 mt-0.5">
+                                        Current active key: {pqcKeys.credential_kem.key_id}
+                                      </span>
+                                    )}
+                                  </li>
+                                )}
+                                {rotateSigning && (
+                                  <li className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+                                    <span className="font-mono font-semibold text-slate-900">ML-DSA-65</span>{' '}
+                                    — Audit log &amp; bearer token signing
+                                    {pqcKeys && (
+                                      <span className="block font-mono text-[11px] text-slate-500 mt-0.5">
+                                        Current active keys: {pqcKeys.audit_signing.key_id},{' '}
+                                        {pqcKeys.token_signing.key_id}
+                                      </span>
+                                    )}
+                                  </li>
+                                )}
+                              </ul>
+                            </div>
+          
+                            <div className="space-y-1">
+                              <div className="text-xs font-semibold text-slate-700">Audit justification</div>
+                              <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-800 break-words">
+                                {rotateReason.trim()}
+                              </p>
+                            </div>
+          
+                            {rotateModalError && (
+                              <div role="alert" className="text-xs text-rose-700">
+                                {rotateModalError}
+                              </div>
+                            )}
+          
+                            <div className="flex justify-end gap-2 pt-1">
+                              <OutlinedButton
+                                ref={cancelRotateModalRef}
+                                disabled={rotateKeys.isPending}
+                                onClick={closeRotateModal}
+                                className="rounded-full px-3.5 py-1.5 text-xs font-medium hover:bg-slate-100"
+                              >
+                                Cancel
+                              </OutlinedButton>
+                              <button
+                                type="button"
+                                disabled={rotateKeys.isPending}
+                                aria-busy={rotateKeys.isPending || undefined}
+                                onClick={() => void handleConfirmRotate()}
+                                className="rounded-full bg-amber-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
+                              >
+                                {rotateKeys.isPending ? 'Rotating…' : 'Confirm PQC Rotation'}
+                              </button>
+                            </div>
+                          </div>
+                        </ModalDialog>
+                      </>
                     )}
                   </div>
                 );

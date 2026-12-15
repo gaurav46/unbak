@@ -285,6 +285,7 @@ describe('Governance stage handoffs', () => {
       name: /approval review for Lower-Env Clinical De-ID version 3/i,
     });
     await user.click(within(card).getByRole('button', { name: /approve policy v3/i }));
+    await user.click(within(card).getByRole('button', { name: /confirm approve v3/i }));
 
     const statusRegion = await screen.findByTestId('approval-status-region');
     await waitFor(() =>
