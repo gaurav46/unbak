@@ -1195,4 +1195,51 @@ describe('ClassificationQueueScreen', () => {
       expect(document.activeElement).toBe(firstHeading);
     });
   });
+
+  it('keeps both results when two cards are unmasked before the first response arrives', async () => {
+    const items = makeSyntheticSuggestions(3);
+    const firstId = items[0]!.id;
+    let releaseFirst: (() => void) | undefined;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/classifications`, () => HttpResponse.json(items)),
+      http.post(`${API_BASE}/samples/:id/unmask`, async ({ params }) => {
+        const id = String(params.id);
+        if (id === firstId) await firstGate;
+        return HttpResponse.json({
+          unmasked_samples: [`SYNTH-UNMASKED-${id.slice(-4)}`],
+          audit_entry_id: `audit-${id.slice(-4)}`,
+        });
+      }),
+    );
+    const user = userEvent.setup();
+    renderAppAs('morgan.approver', 'classifications');
+
+    const card0 = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+    });
+    const card1 = screen.getByRole('article', {
+      name: /classification suggestion for dbo\.Table_01\.col_0001/i,
+    });
+
+    for (const [card, reason] of [
+      [card0, 'First quick unmask'],
+      [card1, 'Second quick unmask'],
+    ] as const) {
+      await user.click(within(card).getByRole('button', { name: /unmask \(audited\)/i }));
+      await user.type(within(card).getByLabelText(/audit justification/i), reason);
+      await user.click(within(card).getByRole('button', { name: /confirm audited unmask/i }));
+    }
+
+    expect(
+      await within(card1).findByText(`SYNTH-UNMASKED-${items[1]!.id.slice(-4)}`),
+    ).toBeInTheDocument();
+    releaseFirst?.();
+    expect(
+      await within(card0).findByText(`SYNTH-UNMASKED-${firstId.slice(-4)}`),
+    ).toBeInTheDocument();
+    expect(within(card1).getByText(`SYNTH-UNMASKED-${items[1]!.id.slice(-4)}`)).toBeInTheDocument();
+  });
 });

@@ -107,7 +107,10 @@ const INITIAL_QUEUE_RECT = { width: 800, height: 720 };
 export const UNMASK_VISIBLE_MS = 120_000;
 
 function useSuggestionUnmaskState() {
-  const { mutate: unmaskMutate } = useUnmaskSample();
+  // `mutateAsync` settles once per call. Per-call `mutate(vars, { onSuccess })` callbacks only fire
+  // for the latest call on a shared observer, so a second unmask started before the first returned
+  // would silently drop the first card's result.
+  const { mutateAsync: unmaskMutateAsync } = useUnmaskSample();
   const announce = useLiveAnnounce();
   const [unmaskedById, setUnmaskedById] = useState<ReadonlyMap<string, UnmaskSampleResponse>>(
     () => new Map(),
@@ -187,10 +190,9 @@ function useSuggestionUnmaskState() {
         return next;
       });
 
-      unmaskMutate(
-        { suggestionId, body: { reason: trimmed } },
-        {
-          onSuccess: (response) => {
+      void unmaskMutateAsync({ suggestionId, body: { reason: trimmed } })
+        .then(
+          (response) => {
             if (resetGenRef.current !== startGen) return;
             clearTimer(suggestionId);
             setUnmaskedById((prev) => {
@@ -215,7 +217,7 @@ function useSuggestionUnmaskState() {
             );
             onSuccess?.();
           },
-          onError: (err) => {
+          (err: unknown) => {
             if (resetGenRef.current !== startGen) return;
             setErrorsById((prev) => {
               const next = new Map(prev);
@@ -223,19 +225,18 @@ function useSuggestionUnmaskState() {
               return next;
             });
           },
-          onSettled: () => {
-            if (resetGenRef.current !== startGen) return;
-            setPendingIds((prev) => {
-              if (!prev.has(suggestionId)) return prev;
-              const next = new Set(prev);
-              next.delete(suggestionId);
-              return next;
-            });
-          },
-        },
-      );
+        )
+        .finally(() => {
+          if (resetGenRef.current !== startGen) return;
+          setPendingIds((prev) => {
+            if (!prev.has(suggestionId)) return prev;
+            const next = new Set(prev);
+            next.delete(suggestionId);
+            return next;
+          });
+        });
     },
-    [announce, clearTimer, unmaskMutate],
+    [announce, clearTimer, unmaskMutateAsync],
   );
 
   return {
