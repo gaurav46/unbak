@@ -401,7 +401,7 @@ describe('AccountScreen', () => {
 
     const profileCard = await screen.findByRole('region', { name: /account profile/i });
     const toggle = within(profileCard).getByRole('button', {
-      name: /tokens inherit your 5 effective permissions/i,
+      name: /tokens inherit your 6 effective permissions/i,
     });
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(within(profileCard).queryByText('catalog:read')).not.toBeInTheDocument();
@@ -413,6 +413,7 @@ describe('AccountScreen', () => {
     for (const perm of [
       'catalog:read',
       'connections:manage',
+      'notifications:manage',
       'pipelines:manage',
       'pipelines:dry_run',
       'runs:execute',

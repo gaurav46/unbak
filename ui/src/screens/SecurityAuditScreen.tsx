@@ -1269,122 +1269,127 @@ export function SecurityAuditScreen({
                     />
                   </div>
 
-                  <AsyncSection
-                    isLoading={auditQuery.isLoading}
-                    error={auditQuery.error}
-                    isEmpty={!dateRangeInvalid && !actorIdInvalid && reversedEntries.length === 0}
-                    onRetry={() => void auditQuery.refetch()}
-                    isRetrying={auditQuery.isFetching}
-                    loadingLabel="Loading audit log…"
-                    errorTitle="Unable to load audit log."
-                    errorFallback="Could not load audit log."
-                    empty={
-                      hasActiveFilters ? (
-                        <EmptyState
-                          icon={Search}
-                          title="No audit entries match the current filters"
-                          description="Adjust the date range, action, resource, actor, or role filters, or reset filters to view all signed audit events."
-                          action={{
-                            label: 'Reset filters',
-                            onClick: resetAuditFilters,
-                          }}
-                        />
-                      ) : (
-                        <EmptyState
-                          icon={ShieldCheck}
-                          title="No audit entries recorded yet"
-                          description="Signed governance, authentication, and key rotation events will appear here."
-                          action={
-                            auditOffset > 0
-                              ? {
-                                  label: 'Return to first page',
-                                  onClick: () => goToAuditOffset(0),
-                                }
-                              : undefined
-                          }
-                        />
-                      )
+                  <div
+                    className={
+                      selectedEntry ? 'grid grid-cols-1 lg:grid-cols-12 gap-4 items-start' : ''
                     }
                   >
-                    {!dateRangeInvalid && !actorIdInvalid && (
-                      <div
-                        className={
-                          selectedEntry ? 'grid grid-cols-1 lg:grid-cols-12 gap-4 items-start' : ''
+                    <div className={selectedEntry ? 'lg:col-span-7 min-w-0' : ''}>
+                      <AsyncSection
+                        isLoading={auditQuery.isLoading}
+                        error={auditQuery.error}
+                        isEmpty={
+                          !dateRangeInvalid && !actorIdInvalid && reversedEntries.length === 0
+                        }
+                        onRetry={() => void auditQuery.refetch()}
+                        isRetrying={auditQuery.isFetching}
+                        loadingLabel="Loading audit log…"
+                        errorTitle="Unable to load audit log."
+                        errorFallback="Could not load audit log."
+                        empty={
+                          hasActiveFilters ? (
+                            <EmptyState
+                              icon={Search}
+                              title="No audit entries match the current filters"
+                              description="Adjust the date range, action, resource, actor, or role filters, or reset filters to view all signed audit events."
+                              action={{
+                                label: 'Reset filters',
+                                onClick: resetAuditFilters,
+                              }}
+                            />
+                          ) : (
+                            <EmptyState
+                              icon={ShieldCheck}
+                              title="No audit entries recorded yet"
+                              description="Signed governance, authentication, and key rotation events will appear here."
+                              action={
+                                auditOffset > 0
+                                  ? {
+                                      label: 'Return to first page',
+                                      onClick: () => goToAuditOffset(0),
+                                    }
+                                  : undefined
+                              }
+                            />
+                          )
                         }
                       >
-                        <div
-                          className={
-                            selectedEntry ? 'lg:col-span-7 space-y-3 min-w-0' : 'space-y-3'
-                          }
-                        >
-                          <AuditEntriesList
-                            entries={reversedEntries}
-                            verifiedBySeq={clientVerifyResult?.bySeq}
-                            selectedEntryId={selectedEntry?.id ?? null}
-                            onSelectEntry={handleSelectEntry}
-                          />
-
-                          {isPartialPage && (
-                            <nav
-                              aria-label="Audit log pagination"
-                              className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 text-xs text-slate-600"
-                            >
-                              <span>
-                                Page <strong>{currentPage}</strong> of <strong>{totalPages}</strong>{' '}
-                                · Showing {rangeStart}–{rangeEnd} of {totalEntries} entries
-                              </span>
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <OutlinedButton
-                                  disabled={effectiveOffset === 0}
-                                  onClick={() => goToAuditOffset(0)}
-                                  className="min-h-9 rounded-full px-3 py-1 font-semibold"
-                                >
-                                  First
-                                </OutlinedButton>
-                                <OutlinedButton
-                                  disabled={effectiveOffset === 0}
-                                  onClick={() => goToAuditOffset(effectiveOffset - effectiveLimit)}
-                                  className="min-h-9 rounded-full px-3 py-1 font-semibold"
-                                >
-                                  Previous
-                                </OutlinedButton>
-                                <OutlinedButton
-                                  disabled={!hasMore}
-                                  onClick={() => goToAuditOffset(effectiveOffset + effectiveLimit)}
-                                  className="min-h-9 rounded-full px-3 py-1 font-semibold"
-                                >
-                                  Next
-                                </OutlinedButton>
-                                <OutlinedButton
-                                  disabled={!hasMore}
-                                  onClick={() => goToAuditOffset(lastPageOffset)}
-                                  className="min-h-9 rounded-full px-3 py-1 font-semibold"
-                                >
-                                  Latest
-                                </OutlinedButton>
-                              </div>
-                            </nav>
-                          )}
-                        </div>
-
-                        {selectedEntry && (
-                          <div className="lg:col-span-5 lg:sticky lg:top-4">
-                            <AuditEventDetailDrawer
-                              entry={selectedEntry}
-                              actorUsername={
-                                selectedEntry.actor_id
-                                  ? (usersById.get(selectedEntry.actor_id)?.username ?? null)
-                                  : null
-                              }
-                              onClose={handleCloseDetailDrawer}
-                              onFilterByActor={handleFilterByActor}
-                              onFilterByResource={handleFilterByResource}
+                        {!dateRangeInvalid && !actorIdInvalid && (
+                          <div className="space-y-3">
+                            <AuditEntriesList
+                              entries={reversedEntries}
+                              verifiedBySeq={clientVerifyResult?.bySeq}
+                              selectedEntryId={selectedEntry?.id ?? null}
+                              onSelectEntry={handleSelectEntry}
                             />
+
+                            {isPartialPage && (
+                              <nav
+                                aria-label="Audit log pagination"
+                                className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 text-xs text-slate-600"
+                              >
+                                <span>
+                                  Page <strong>{currentPage}</strong> of{' '}
+                                  <strong>{totalPages}</strong> · Showing {rangeStart}–{rangeEnd} of{' '}
+                                  {totalEntries} entries
+                                </span>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <OutlinedButton
+                                    disabled={effectiveOffset === 0}
+                                    onClick={() => goToAuditOffset(0)}
+                                    className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                                  >
+                                    First
+                                  </OutlinedButton>
+                                  <OutlinedButton
+                                    disabled={effectiveOffset === 0}
+                                    onClick={() =>
+                                      goToAuditOffset(effectiveOffset - effectiveLimit)
+                                    }
+                                    className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                                  >
+                                    Previous
+                                  </OutlinedButton>
+                                  <OutlinedButton
+                                    disabled={!hasMore}
+                                    onClick={() =>
+                                      goToAuditOffset(effectiveOffset + effectiveLimit)
+                                    }
+                                    className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                                  >
+                                    Next
+                                  </OutlinedButton>
+                                  <OutlinedButton
+                                    disabled={!hasMore}
+                                    onClick={() => goToAuditOffset(lastPageOffset)}
+                                    className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                                  >
+                                    Latest
+                                  </OutlinedButton>
+                                </div>
+                              </nav>
+                            )}
                           </div>
                         )}
+                      </AsyncSection>
+                    </div>
+
+                    {selectedEntry && (
+                      <div className="lg:col-span-5 lg:sticky lg:top-4">
+                        <AuditEventDetailDrawer
+                          entry={selectedEntry}
+                          actorUsername={
+                            selectedEntry.actor_id
+                              ? (usersById.get(selectedEntry.actor_id)?.username ?? null)
+                              : null
+                          }
+                          onClose={handleCloseDetailDrawer}
+                          onFilterByActor={handleFilterByActor}
+                          onFilterByResource={handleFilterByResource}
+                        />
                       </div>
                     )}
-                  </AsyncSection>
+                  </div>
                 </section>
               );
             }}

@@ -181,7 +181,7 @@ describe('Self-service password change & server-side logout', () => {
     const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
     await user.click(
       within(signedInRegion).getByRole('button', {
-        name: /^account menu for riley\.operator$/i,
+        name: /^riley\.operator account menu$/i,
       }),
     );
     await user.click(
@@ -240,7 +240,7 @@ describe('Self-service password change & server-side logout', () => {
     const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
     await user.click(
       within(signedInRegion).getByRole('button', {
-        name: /^account menu for pat\.viewer$/i,
+        name: /^pat\.viewer account menu$/i,
       }),
     );
     await user.click(
