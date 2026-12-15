@@ -38,3 +38,7 @@ unbak-keys.workspace = true
 [[bench]]
 name = "decode_throughput"
 harness = false
+
+[[bench]]
+name = "selective_planning"
+harness = false
