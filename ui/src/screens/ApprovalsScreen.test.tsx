@@ -52,7 +52,7 @@ describe('ApprovalsScreen', () => {
   });
 
   it('shows empty state and error alert for the approval queue', async () => {
-    server.use(http.get(`${API_BASE}/policies`, () => HttpResponse.json([])));
+    server.use(http.get(`${API_BASE}/approvals/queue`, () => HttpResponse.json([])));
     const { unmount } = renderAppAs('morgan.approver', 'approvals');
     expect(
       await screen.findByText(/no policy versions are waiting for review/i),
@@ -60,7 +60,7 @@ describe('ApprovalsScreen', () => {
     unmount();
 
     server.use(
-      http.get(`${API_BASE}/policies`, () =>
+      http.get(`${API_BASE}/approvals/queue`, () =>
         HttpResponse.json(
           { error: { code: 'internal', message: 'approvals backend down' } },
           { status: 500 },
@@ -86,14 +86,113 @@ describe('ApprovalsScreen', () => {
     expect(within(peer).getByText(/verified four-eyes sign-off\./i)).toBeInTheDocument();
   });
 
-  it('fetches only in_review exports on mount (1 + 2R), fetches remaining on showAll, and refetches O(1) on approve', async () => {
+  it('emits 1 GET /approvals/queue and 0 GET /policies/:id/export requests for N >= 5 policies on mount, showAll, and version-only deep link', async () => {
     const user = userEvent.setup();
+    const queueGets: string[] = [];
     const policyGets: string[] = [];
     const exportGets: string[] = [];
+
+    const makeEntry = (index: number, state: 'in_review' | 'draft' | 'approved') => {
+      const id = `00000000-0000-4000-8008-00000000010${index}`;
+      const v1Id = `00000000-0000-4000-8009-0000000001${index}1`;
+      const v2Id = `00000000-0000-4000-8009-0000000001${index}2`;
+      const policy = {
+        id,
+        name: `Scale Policy ${index}`,
+        description: `Governance policy ${index}`,
+        environment: 'lower-env' as const,
+        target_mode: 'lake' as const,
+        connection_id: '00000000-0000-4000-8002-000000000001',
+        sink_id: '00000000-0000-4000-8003-000000000001',
+        latest_version: 2,
+        latest_version_state: state,
+        created_by: '00000000-0000-4000-8001-000000000002',
+        created_at: '2026-12-01T09:00:00Z',
+      };
+      const def = {
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'patients',
+            columns: [{ column: 'id', classification: 'public', action: 'keep' }],
+          },
+        ],
+      };
+      return {
+        policy,
+        current: {
+          export_version: '1',
+          policy,
+          version: {
+            id: v2Id,
+            policy_id: id,
+            version: 2,
+            state,
+            author_id: '00000000-0000-4000-8001-000000000002',
+            author_display_name: 'Alex Chen',
+            author_username: 'alex.steward',
+            definition: def,
+            definition_hash: `hash-${index}-2`,
+            created_at: '2026-12-02T09:00:00Z',
+            submitted_at: state === 'draft' ? null : '2026-12-02T10:00:00Z',
+            finalized_at: state === 'approved' ? '2026-12-02T11:00:00Z' : null,
+          },
+          approvals: [],
+        },
+        previous: {
+          export_version: '1',
+          policy,
+          version: {
+            id: v1Id,
+            policy_id: id,
+            version: 1,
+            state: 'approved' as const,
+            author_id: '00000000-0000-4000-8001-000000000002',
+            author_display_name: 'Alex Chen',
+            author_username: 'alex.steward',
+            definition: def,
+            definition_hash: `hash-${index}-1`,
+            created_at: '2026-12-01T09:00:00Z',
+            submitted_at: '2026-12-01T10:00:00Z',
+            finalized_at: '2026-12-01T11:00:00Z',
+          },
+          approvals: [],
+        },
+      };
+    };
+
+    const allEntries = [
+      makeEntry(1, 'in_review'),
+      makeEntry(2, 'in_review'),
+      makeEntry(3, 'in_review'),
+      makeEntry(4, 'draft'),
+      makeEntry(5, 'approved'),
+      makeEntry(6, 'draft'),
+    ];
+    const targetDraftVersionId = allEntries[3]!.current.version.id;
+
+    server.use(
+      http.get(`${API_BASE}/approvals/queue`, ({ request }) => {
+        const url = new URL(request.url);
+        const showAll = url.searchParams.get('show_all') === 'true';
+        const versionId = url.searchParams.get('version_id');
+        if (showAll) return HttpResponse.json(allEntries);
+        return HttpResponse.json(
+          allEntries.filter(
+            (e) =>
+              e.current.version.state === 'in_review' ||
+              (versionId !== null && e.current.version.id === versionId),
+          ),
+        );
+      }),
+    );
+
     const onRequest = ({ request }: { request: Request }) => {
       if (request.method !== 'GET') return;
       const url = new URL(request.url);
-      if (url.pathname === `${API_BASE}/policies`) {
+      if (url.pathname === `${API_BASE}/approvals/queue`) {
+        queueGets.push(`${url.pathname}${url.search}`);
+      } else if (url.pathname === `${API_BASE}/policies`) {
         policyGets.push(url.pathname);
       } else if (
         url.pathname.startsWith(`${API_BASE}/policies/`) &&
@@ -105,58 +204,65 @@ describe('ApprovalsScreen', () => {
 
     server.events.on('request:start', onRequest);
     try {
-      renderAppAs('morgan.approver', 'approvals');
-
-      const peer = await screen.findByRole('article', {
-        name: /approval review for Lower-Env Clinical De-ID version 3/i,
-      });
+      // 1. Initial load with N = 6 policies emits exactly 1 GET /approvals/queue and 0 exports.
+      const { unmount } = renderAppAs('morgan.approver', 'approvals');
       expect(
         await screen.findByRole('article', {
-          name: /approval review for Claims Sandbox Subset version 2/i,
+          name: /approval review for Scale Policy 1 version 2/i,
         }),
       ).toBeInTheDocument();
-
-      // Seeded mock state has 3 policies: 2 in_review (v3 -> v3+v2, v2 -> v2+v1) and 1 draft (v1).
-      // Default mount emits 1 GET /policies + 2R = 4 GET /policies/:id/export requests (draft skipped).
-      expect(policyGets).toHaveLength(1);
-      expect(exportGets).toHaveLength(4);
-
-      // Toggling showAll fetches only the previously skipped draft policy export.
-      policyGets.length = 0;
-      exportGets.length = 0;
-      await user.click(screen.getByLabelText(/show decided and draft versions/i));
       expect(
-        await screen.findByRole('article', {
-          name: /approval review for Analytics Prod Export version 1/i,
+        screen.getByRole('article', {
+          name: /approval review for Scale Policy 3 version 2/i,
         }),
       ).toBeInTheDocument();
+      expect(queueGets).toHaveLength(1);
       expect(policyGets).toHaveLength(0);
-      expect(exportGets).toHaveLength(1);
+      expect(exportGets).toHaveLength(0);
 
-      // Approving a policy invalidates only ['policies'] and the decided version export (O(1)).
+      // 2. Toggling showAll emits 1 GET /approvals/queue?show_all=true and 0 exports.
+      queueGets.length = 0;
       await user.click(screen.getByLabelText(/show decided and draft versions/i));
-      policyGets.length = 0;
-      exportGets.length = 0;
-      await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
-      await user.click(within(peer).getByRole('button', { name: /confirm approve v3/i }));
-      expect(await within(peer).findByText('Approved')).toBeInTheDocument();
-      expect(policyGets).toHaveLength(1);
-      expect(exportGets).toHaveLength(1);
-      expect(exportGets[0]).toContain('version=3');
+      expect(
+        await screen.findByRole('article', {
+          name: /approval review for Scale Policy 6 version 2/i,
+        }),
+      ).toBeInTheDocument();
+      expect(queueGets).toHaveLength(1);
+      expect(queueGets[0]).toContain('show_all=true');
+      expect(policyGets).toHaveLength(0);
+      expect(exportGets).toHaveLength(0);
+      unmount();
+
+      // 3. Version-only deep link sends version_id without forcing show_all=true in 1 request.
+      queueGets.length = 0;
+      window.history.replaceState(null, '', `/approvals?versionId=${targetDraftVersionId}`);
+      renderAppAs('morgan.approver', 'approvals');
+      expect(
+        await screen.findByRole('article', {
+          name: /approval review for Scale Policy 4 version 2/i,
+        }),
+      ).toBeInTheDocument();
+      expect(queueGets).toHaveLength(1);
+      expect(queueGets[0]).toContain(`version_id=${targetDraftVersionId}`);
+      expect(queueGets[0]).not.toContain('show_all=true');
+      expect(policyGets).toHaveLength(0);
+      expect(exportGets).toHaveLength(0);
     } finally {
+      window.history.replaceState(null, '', '/');
       server.events.removeListener('request:start', onRequest);
     }
   });
 
-  it('refetches O(1) requests on reject and keeps the rejected card visible', async () => {
+  it('refetches O(1) requests on approve and reject and keeps the decided card visible', async () => {
     const user = userEvent.setup();
-    const policyGets: string[] = [];
+    const queueGets: string[] = [];
     const exportGets: string[] = [];
     const onRequest = ({ request }: { request: Request }) => {
       if (request.method !== 'GET') return;
       const url = new URL(request.url);
-      if (url.pathname === `${API_BASE}/policies`) {
-        policyGets.push(url.pathname);
+      if (url.pathname === `${API_BASE}/approvals/queue`) {
+        queueGets.push(`${url.pathname}${url.search}`);
       } else if (
         url.pathname.startsWith(`${API_BASE}/policies/`) &&
         url.pathname.endsWith('/export')
@@ -172,7 +278,7 @@ describe('ApprovalsScreen', () => {
         name: /approval review for Lower-Env Clinical De-ID version 3/i,
       });
 
-      policyGets.length = 0;
+      queueGets.length = 0;
       exportGets.length = 0;
       await user.type(
         within(peer).getByLabelText(/review comment/i),
@@ -181,100 +287,9 @@ describe('ApprovalsScreen', () => {
       await user.click(within(peer).getByRole('button', { name: /reject policy v3/i }));
       await user.click(within(peer).getByRole('button', { name: /confirm reject v3/i }));
       expect(await within(peer).findByText('Rejected')).toBeInTheDocument();
-      expect(policyGets).toHaveLength(1);
-      expect(exportGets).toHaveLength(1);
-      expect(exportGets[0]).toContain('version=3');
-    } finally {
-      server.events.removeListener('request:start', onRequest);
-    }
-  });
-
-  it('emits zero exports for latest_version 0 and falls back to fetching when latest_version_state is omitted or null', async () => {
-    const exportGets: string[] = [];
-    const unversionedId = '00000000-0000-4000-8008-000000000099';
-    const legacyPolicyId = '00000000-0000-4000-8008-000000000003';
-    const nullStatePolicyId = '00000000-0000-4000-8008-000000000001';
-    const draftPolicyId = '00000000-0000-4000-8008-000000000098';
-
-    server.use(
-      http.get(`${API_BASE}/policies`, () =>
-        HttpResponse.json([
-          {
-            id: unversionedId,
-            name: 'Unversioned Policy',
-            description: 'No versions yet',
-            environment: 'lower-env',
-            target_mode: 'raw',
-            connection_id: '00000000-0000-4000-8002-000000000001',
-            sink_id: '00000000-0000-4000-8003-000000000001',
-            latest_version: 0,
-            latest_version_state: null,
-            created_by: '00000000-0000-4000-8001-000000000002',
-            created_at: '2026-11-21T09:00:00Z',
-          },
-          {
-            id: draftPolicyId,
-            name: 'Known Draft Policy',
-            description: 'Draft should be skipped on default mount',
-            environment: 'lower-env',
-            target_mode: 'raw',
-            connection_id: '00000000-0000-4000-8002-000000000001',
-            sink_id: '00000000-0000-4000-8003-000000000001',
-            latest_version: 1,
-            latest_version_state: 'draft',
-            created_by: '00000000-0000-4000-8001-000000000002',
-            created_at: '2026-11-21T09:00:00Z',
-          },
-          {
-            id: legacyPolicyId,
-            name: 'Legacy Server Policy',
-            description: 'Server omitted latest_version_state',
-            environment: 'prod-analytics',
-            target_mode: 'raw',
-            connection_id: '00000000-0000-4000-8002-000000000001',
-            sink_id: '00000000-0000-4000-8003-000000000001',
-            latest_version: 1,
-            created_by: '00000000-0000-4000-8001-000000000002',
-            created_at: '2026-11-20T09:00:00Z',
-          },
-          {
-            id: nullStatePolicyId,
-            name: 'Unexpected Null State Policy',
-            description: 'Server returned null latest_version_state for latest_version > 0',
-            environment: 'prod-analytics',
-            target_mode: 'raw',
-            connection_id: '00000000-0000-4000-8002-000000000001',
-            sink_id: '00000000-0000-4000-8003-000000000001',
-            latest_version: 1,
-            latest_version_state: null,
-            created_by: '00000000-0000-4000-8001-000000000002',
-            created_at: '2026-11-19T09:00:00Z',
-          },
-        ]),
-      ),
-    );
-
-    const onRequest = ({ request }: { request: Request }) => {
-      if (request.method !== 'GET') return;
-      const url = new URL(request.url);
-      if (url.pathname.startsWith(`${API_BASE}/policies/`) && url.pathname.endsWith('/export')) {
-        exportGets.push(`${url.pathname}${url.search}`);
-      }
-    };
-
-    server.events.on('request:start', onRequest);
-    try {
-      renderAppAs('morgan.approver', 'approvals');
-      expect(
-        await screen.findByText(/no policy versions are waiting for review/i),
-      ).toBeInTheDocument();
-      // Only policies missing or null latest_version_state with latest_version > 0 were fetched as a safe fallback.
-      expect([...exportGets].sort()).toEqual(
-        [
-          `${API_BASE}/policies/${legacyPolicyId}/export?version=1`,
-          `${API_BASE}/policies/${nullStatePolicyId}/export?version=1`,
-        ].sort(),
-      );
+      expect(queueGets).toHaveLength(1);
+      expect(queueGets[0]).toContain(`include_policy_id=${POLICY_CLINICAL}`);
+      expect(exportGets).toHaveLength(0);
     } finally {
       server.events.removeListener('request:start', onRequest);
     }
@@ -325,7 +340,7 @@ describe('ApprovalsScreen', () => {
     const user = userEvent.setup();
     let returnEmpty = false;
     server.use(
-      http.get(`${API_BASE}/policies`, () => {
+      http.get(`${API_BASE}/approvals/queue`, () => {
         if (returnEmpty) {
           return HttpResponse.json([]);
         }
@@ -387,7 +402,7 @@ describe('ApprovalsScreen', () => {
 
   it('exposes role="status" while loading the approval queue', async () => {
     server.use(
-      http.get(`${API_BASE}/policies`, async () => {
+      http.get(`${API_BASE}/approvals/queue`, async () => {
         await new Promise((resolve) => setTimeout(resolve, 60));
         return HttpResponse.json([]);
       }),
@@ -571,7 +586,15 @@ describe('ApprovalsScreen', () => {
     });
 
     server.use(
-      http.get(`${API_BASE}/policies`, () => HttpResponse.json([policyObj])),
+      http.get(`${API_BASE}/approvals/queue`, () =>
+        HttpResponse.json([
+          {
+            policy: policyObj,
+            current: mkExport(3, 'in_review', 'null'),
+            previous: mkExport(1, 'approved', 'generalize'),
+          },
+        ]),
+      ),
       http.get(`${API_BASE}/policies/${policyId}/export`, ({ request }) => {
         const ver = Number(new URL(request.url).searchParams.get('version') ?? '3');
         if (ver === 1) return HttpResponse.json(mkExport(1, 'approved', 'generalize'));

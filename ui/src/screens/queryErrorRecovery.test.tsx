@@ -105,7 +105,7 @@ describe('Inline query error recovery and automatic retries', () => {
     const user = userEvent.setup();
     let fail = true;
     server.use(
-      http.get(`${API_BASE}/policies`, () => {
+      http.get(`${API_BASE}/approvals/queue`, () => {
         if (fail) {
           return HttpResponse.json(
             { error: { code: 'unavailable', message: 'Approvals backend unavailable' } },

@@ -96,8 +96,9 @@ export function ApprovalsScreen({
     return next;
   }, [decidedPolicyIds, selectedPolicyId]);
   const { entries, isLoading, isFetching, error, refetch } = useApprovalQueue({
-    showAll: showAll || Boolean(selectedVersionId && !selectedPolicyId),
+    showAll,
     includePolicyIds: includedPolicyIds,
+    versionId: selectedVersionId,
   });
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [lastDecidedId, setLastDecidedId] = useState<string | null>(null);
@@ -390,7 +391,7 @@ function ApprovalCard({
     };
   }, []);
 
-  const { policy, current, previous, baselineIsApproved } = entry;
+  const { policy, current, previous } = entry;
   const version = current.version;
   const tables = version.definition.tables;
   const tableByKey = useMemo(() => {
@@ -400,8 +401,13 @@ function ApprovalCard({
     }
     return map;
   }, [tables]);
+  const baselineIsApproved =
+    previous != null &&
+    (previous.version.state === 'approved' ||
+      (policy.latest_approved_version != null &&
+        previous.version.version === policy.latest_approved_version));
   const hasDistinctPriorVersion =
-    baselineIsApproved && previous !== undefined && previous.version.version < version.version - 1;
+    baselineIsApproved && previous != null && previous.version.version < version.version - 1;
   const immediatePriorVersion = hasDistinctPriorVersion ? version.version - 1 : null;
   const skippedDraftCount = hasDistinctPriorVersion
     ? version.version - previous.version.version - 1
