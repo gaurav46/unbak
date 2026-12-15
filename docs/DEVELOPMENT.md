@@ -172,15 +172,18 @@ Server flags: `--bind`, `--cors-origin` (repeatable), `--bootstrap-admin-user` +
 `--bootstrap-admin-password-file` (paired; provisions an `admin` + `operator` + `data_steward`
 account), `--bootstrap-approver-user` + `--bootstrap-approver-password-file` (paired;
 provisions an initial `approver` account with `policies:approve` and `samples:unmask` under strict
-separation of duties), `--allowed-backup-dir` (explicit allowed directory prefix for absolute local
-`mssql-bak` connection paths), and `--probe-allow-private-networks` (allows synchronous
-connection/sink test probes to reach RFC 1918, CGNAT, and IPv6 ULA private networks while keeping
-loopback, link-local, and cloud metadata addresses blocked). Passing only one flag from either
-bootstrap pair returns a CLI argument error. Omitting all bootstrap flags starts `InMemoryStore`
-with zero users and logs a startup warning. `unbak-server` loads `UNBAK_KEK_FILE` via
-`InMemoryStore::try_from_env()` / `FileKekProvider::from_env()`, falling back to
-`EphemeralKekProvider` only when `UNBAK_KEK_FILE` is unset and failing closed at startup if
-configured and unreadable or invalid (permissions/format). Logging is controlled by `RUST_LOG`.
+separation of duties), `--bootstrap-worker-user` + `--bootstrap-worker-password-file` (paired;
+provisions a worker account with the built-in `operator` role: `catalog:read`, `connections:manage`,
+`pipelines:manage`, `pipelines:dry_run`, and `runs:execute`), `--allowed-backup-dir`
+(explicit allowed directory prefix for absolute local `mssql-bak` connection paths), and
+`--probe-allow-private-networks` (allows synchronous connection/sink test probes to reach RFC 1918,
+CGNAT, and IPv6 ULA private networks while keeping loopback, link-local, and cloud metadata
+addresses blocked). Passing only one flag from any bootstrap pair returns a CLI argument error.
+Omitting all bootstrap flags starts `InMemoryStore` with zero users and logs a startup warning.
+`unbak-server` loads `UNBAK_KEK_FILE` via `InMemoryStore::try_from_env()` /
+`FileKekProvider::from_env()`, falling back to `EphemeralKekProvider` only when `UNBAK_KEK_FILE` is
+unset and failing closed at startup if configured and unreadable or invalid (permissions/format).
+Logging defaults to `unbak_server=info,warn` and can be overridden via `RUST_LOG`.
 
 ### 5.3 A worker
 
@@ -201,7 +204,8 @@ It logs `starting lease loop` and polls until you press Ctrl-C. Worker flags: `-
 mutually exclusive with `--token-file`), `--memory-limit-bytes` (the worker's `ByteBudget`),
 `--poll-interval-ms` (default 500; how often an idle worker polls), and `--allowed-backup-dir`
 (allowed root directory for local `mssql-bak` backup files; fails closed if omitted). `unbak-worker`
-reads `RUST_LOG` and still ignores `UNBAK_KEK_FILE`. Workers never open an inbound port. The
+defaults logging to `unbak_worker=info,warn` (overridable via `RUST_LOG`) and still ignores
+`UNBAK_KEK_FILE`. Workers never open an inbound port. The
 standalone binary's partition handler is still a no-op (it acknowledges leased partitions without
 writing data); the real decode → de-id → sink path is exercised by the end-to-end tests in
 `crates/unbak-worker/tests/`.
