@@ -130,6 +130,8 @@ services:
       - ${UNBAK_DEV_APPROVER_USER:-approver}
       - --bootstrap-approver-password-file
       - /run/secrets/approver_password
+      # DEV-ONLY: allow synchronous probes to reach bundled RFC 1918 Compose services (postgres, clickhouse, minio).
+      - --probe-allow-private-networks
     # The server drains on Ctrl-C (SIGINT); Docker would otherwise send SIGTERM and wait 10 s.
     stop_signal: SIGINT
     environment:
