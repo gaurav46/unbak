@@ -967,6 +967,13 @@ fn build_paths() -> Value {
             "schema": { "type": "string" }
         },
         {
+            "name": "resource_id",
+            "in": "query",
+            "required": false,
+            "description": "Filter by exact target resource ID (case-insensitive, e.g. policy UUID or table name)",
+            "schema": { "type": "string" }
+        },
+        {
             "name": "from",
             "in": "query",
             "required": false,

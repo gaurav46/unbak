@@ -2416,6 +2416,7 @@ struct AuditListQuery {
     actor_role: Option<String>,
     action: Option<String>,
     resource_kind: Option<String>,
+    resource_id: Option<String>,
     from: Option<Timestamp>,
     to: Option<Timestamp>,
 }
@@ -2436,6 +2437,7 @@ async fn list_audit(
                 actor_role: query.actor_role,
                 action: query.action,
                 resource_kind: query.resource_kind,
+                resource_id: query.resource_id,
                 from: query.from,
                 to: query.to,
             })
@@ -2451,6 +2453,7 @@ struct AuditExportQuery {
     actor_role: Option<String>,
     action: Option<String>,
     resource_kind: Option<String>,
+    resource_id: Option<String>,
     from: Option<Timestamp>,
     to: Option<Timestamp>,
 }
@@ -2585,6 +2588,7 @@ async fn export_audit(
         actor_role: query.actor_role,
         action: query.action,
         resource_kind: query.resource_kind,
+        resource_id: query.resource_id,
         from: query.from,
         to: query.to,
     }
@@ -2651,6 +2655,7 @@ async fn export_audit(
                 "actor_role": params.actor_role,
                 "action": params.action,
                 "resource_kind": params.resource_kind,
+                "resource_id": params.resource_id,
                 "from": params.from.map(|t| t.to_string()),
                 "to": params.to.map(|t| t.to_string()),
             }),

@@ -106,6 +106,11 @@ fn matches_audit_filters(entry: &AuditEntry, params: &AuditListParams) -> bool {
     {
         return false;
     }
+    if let Some(ref resource_id) = params.resource_id
+        && !entry.resource_id.eq_ignore_ascii_case(resource_id)
+    {
+        return false;
+    }
     if let Some(from) = params.from
         && entry.occurred_at < from
     {
@@ -9341,6 +9346,7 @@ mod tests {
                 actor_role: Some("ADMIN".to_owned()),
                 action: Some("policy.".to_owned()),
                 resource_kind: Some("POLICY".to_owned()),
+                resource_id: None,
                 from: Some(e1.occurred_at),
                 to: Some(e3.occurred_at),
             })
@@ -9352,6 +9358,37 @@ mod tests {
         assert!(filtered.has_more);
         assert_eq!(filtered.entries.len(), 1);
         assert_eq!(filtered.entries[0].id, e1.id);
+
+        // Filter by resource_id (trimmed, case-insensitive) narrows to exact resource.
+        let by_resource = store
+            .list_audit(AuditListParams {
+                resource_id: Some("  POL-2  ".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("filtered by resource_id");
+        assert!(by_resource.chain_valid);
+        assert!(by_resource.pqc_verified);
+        assert_eq!(by_resource.total, 1);
+        assert!(!by_resource.has_more);
+        assert_eq!(by_resource.entries.len(), 1);
+        assert_eq!(by_resource.entries[0].id, e3.id);
+
+        // Export respects resource_id filtering as well.
+        let exported_by_resource = store
+            .list_audit_export(
+                AuditListParams {
+                    resource_id: Some("DBO.PATIENTS".to_owned()),
+                    ..Default::default()
+                },
+                10,
+            )
+            .await
+            .expect("export filtered by resource_id");
+        assert_eq!(exported_by_resource.total_matching, 1);
+        assert!(!exported_by_resource.truncated);
+        assert_eq!(exported_by_resource.entries.len(), 1);
+        assert_eq!(exported_by_resource.entries[0].id, e2.id);
 
         // Export enforces bounded cap and reports truncation accurately.
         let exported = store

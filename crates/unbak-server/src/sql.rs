@@ -275,10 +275,11 @@ RETURNING seq, id, occurred_at, actor_id, actor_role, action,
 /// - `$2`: optional `actor_role` (`TEXT`, nullable, case-insensitive exact match)
 /// - `$3`: optional `action` prefix (`TEXT`, nullable, matched via `starts_with(action, $3)`)
 /// - `$4`: optional `resource_kind` (`TEXT`, nullable, case-insensitive exact match)
-/// - `$5`: optional `from` inclusive UTC timestamp (`TIMESTAMPTZ`, nullable)
-/// - `$6`: optional `to` inclusive UTC timestamp (`TIMESTAMPTZ`, nullable)
-/// - `$7`: `limit` (`BIGINT`)
-/// - `$8`: `offset` (`BIGINT`)
+/// - `$5`: optional `resource_id` (`TEXT`, nullable, case-insensitive exact match)
+/// - `$6`: optional `from` inclusive UTC timestamp (`TIMESTAMPTZ`, nullable)
+/// - `$7`: optional `to` inclusive UTC timestamp (`TIMESTAMPTZ`, nullable)
+/// - `$8`: `limit` (`BIGINT`)
+/// - `$9`: `offset` (`BIGINT`)
 pub const LIST_AUDIT_LOG_SQL: &str = r#"
 SELECT seq, id, occurred_at, actor_id, actor_role, action,
        resource_kind, resource_id, metadata, prev_hash, entry_hash,
@@ -288,11 +289,12 @@ WHERE ($1::uuid IS NULL OR actor_id = $1)
   AND ($2::text IS NULL OR lower(actor_role) = lower($2))
   AND ($3::text IS NULL OR starts_with(action, $3))
   AND ($4::text IS NULL OR lower(resource_kind) = lower($4))
-  AND ($5::timestamptz IS NULL OR occurred_at >= $5)
-  AND ($6::timestamptz IS NULL OR occurred_at <= $6)
+  AND ($5::text IS NULL OR lower(resource_id) = lower($5))
+  AND ($6::timestamptz IS NULL OR occurred_at >= $6)
+  AND ($7::timestamptz IS NULL OR occurred_at <= $7)
 ORDER BY seq ASC
-LIMIT $7
-OFFSET $8;
+LIMIT $8
+OFFSET $9;
 "#;
 
 /// Count audit log entries matching the same optional filter predicates as [`LIST_AUDIT_LOG_SQL`].
@@ -303,8 +305,9 @@ WHERE ($1::uuid IS NULL OR actor_id = $1)
   AND ($2::text IS NULL OR lower(actor_role) = lower($2))
   AND ($3::text IS NULL OR starts_with(action, $3))
   AND ($4::text IS NULL OR lower(resource_kind) = lower($4))
-  AND ($5::timestamptz IS NULL OR occurred_at >= $5)
-  AND ($6::timestamptz IS NULL OR occurred_at <= $6);
+  AND ($5::text IS NULL OR lower(resource_id) = lower($5))
+  AND ($6::timestamptz IS NULL OR occurred_at >= $6)
+  AND ($7::timestamptz IS NULL OR occurred_at <= $7);
 "#;
 
 /// Resolve effective permissions for a user in PostgreSQL (`(role_permissions U grants) \ denies`).
@@ -737,12 +740,14 @@ mod tests {
         assert!(MIGRATION_0006_DOWN.contains("DROP INDEX IF EXISTS idx_audit_log_actor_id_seq;"));
         assert!(LIST_AUDIT_LOG_SQL.contains("FROM audit_log"));
         assert!(LIST_AUDIT_LOG_SQL.contains("starts_with(action, $3)"));
+        assert!(LIST_AUDIT_LOG_SQL.contains("lower(resource_id) = lower($5)"));
         assert!(!LIST_AUDIT_LOG_SQL.contains("LIKE"));
         assert!(LIST_AUDIT_LOG_SQL.contains("ORDER BY seq ASC"));
-        assert!(LIST_AUDIT_LOG_SQL.contains("LIMIT $7"));
-        assert!(LIST_AUDIT_LOG_SQL.contains("OFFSET $8"));
+        assert!(LIST_AUDIT_LOG_SQL.contains("LIMIT $8"));
+        assert!(LIST_AUDIT_LOG_SQL.contains("OFFSET $9"));
         assert!(COUNT_AUDIT_LOG_SQL.contains("SELECT COUNT(*) AS total"));
         assert!(COUNT_AUDIT_LOG_SQL.contains("starts_with(action, $3)"));
+        assert!(COUNT_AUDIT_LOG_SQL.contains("lower(resource_id) = lower($5)"));
         assert!(!COUNT_AUDIT_LOG_SQL.contains("LIKE"));
 
         // Migration 0007: composite runs listing indexes and clean rollback.
