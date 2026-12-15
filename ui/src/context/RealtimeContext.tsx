@@ -488,15 +488,13 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
   );
 
   return (
-    <RealtimeActionsContext.Provider value={actionsValue}>
-      <RealtimeConnectionContext.Provider value={connectionValue}>
-        <RealtimeFeedContext.Provider value={feedValue}>
-          <RealtimeToastsContext.Provider value={toastsValue}>
-            {children}
-          </RealtimeToastsContext.Provider>
-        </RealtimeFeedContext.Provider>
-      </RealtimeConnectionContext.Provider>
-    </RealtimeActionsContext.Provider>
+    <RealtimeActionsContext value={actionsValue}>
+      <RealtimeConnectionContext value={connectionValue}>
+        <RealtimeFeedContext value={feedValue}>
+          <RealtimeToastsContext value={toastsValue}>{children}</RealtimeToastsContext>
+        </RealtimeFeedContext>
+      </RealtimeConnectionContext>
+    </RealtimeActionsContext>
   );
 }
 
