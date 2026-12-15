@@ -507,6 +507,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
             <ConnectionsSnapshotsScreen
               onInspectSnapshot={handleInspectSnapshot}
               onSelectScreen={handleSelectScreen}
+              onNavigate={navigate}
             />
           )}
           {activeScreen === 'catalog' && (
@@ -518,6 +519,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
               view={route.params.view ?? 'tree'}
               onChangeView={handleSelectCatalogView}
               onOpenPolicy={handleOpenPolicyFromDrift}
+              onNavigate={navigate}
             />
           )}
           {activeScreen === 'classifications' && (
@@ -528,6 +530,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
               onChangeSelection={handleChangeSnapshot}
               onClearDeepLinkFilter={handleClearClassificationDeepLink}
               onSelectScreen={handleSelectScreen}
+              onNavigate={navigate}
               selectedTab={
                 route.params.tab === 'rules' || route.params.tab === 'queue'
                   ? route.params.tab
@@ -545,6 +548,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
               onRegisterDirtyGuard={registerDirtyGuard}
               onRequestNavigation={requestNavigation}
               onOpenKeys={() => handleSelectScreen('keys')}
+              onNavigate={navigate}
             />
           )}
           {activeScreen === 'approvals' && (
@@ -552,13 +556,16 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
               selectedPolicyId={route.params.policyId ?? null}
               selectedVersionId={route.params.versionId ?? null}
               onOpenPolicy={handleOpenPolicy}
+              onNavigate={navigate}
             />
           )}
           {activeScreen === 'pipelines' && (
             <PipelinesRunsScreen
               selectedRunId={route.params.runId ?? null}
+              selectedPolicyId={route.params.policyId ?? null}
               onSelectRun={handleSelectRun}
               onSelectScreen={handleSelectScreen}
+              onNavigate={navigate}
             />
           )}
           {activeScreen === 'keys' && <KeysSecretsScreen />}

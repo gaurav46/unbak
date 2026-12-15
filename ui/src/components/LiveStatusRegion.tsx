@@ -3,11 +3,18 @@ import { AlertCircle, CheckCircle2, Info } from 'lucide-react';
 
 export type LiveStatusTone = 'success' | 'info' | 'error';
 
+export interface LiveStatusAction {
+  label: string;
+  onClick: () => void;
+}
+
 export interface LiveStatusRegionProps {
   /** Current status or error message. Pass `null` or `""` when idle. */
   message: string | null;
   /** Visual and semantic tone. `'error'` uses `role="alert"`; others use `role="status"`. */
   tone?: LiveStatusTone;
+  /** Optional inline next-step action button rendered beside Dismiss. */
+  action?: LiveStatusAction;
   /** Optional callback to render a Dismiss button inside the inline banner. */
   onDismiss?: () => void;
   /** Accessible label for the Dismiss button. Defaults to `"Dismiss"`. */
@@ -20,21 +27,27 @@ export interface LiveStatusRegionProps {
   alertTestId?: string;
 }
 
-const BANNER_STYLES: Record<LiveStatusTone, { container: string; icon: string; button: string }> = {
+const BANNER_STYLES: Record<
+  LiveStatusTone,
+  { container: string; icon: string; button: string; actionButton: string }
+> = {
   success: {
     container: 'border-emerald-200 bg-emerald-50 text-emerald-900',
     icon: 'text-emerald-700',
     button: 'border-emerald-600 text-emerald-900 hover:bg-emerald-100',
+    actionButton: 'border-emerald-600 bg-white text-emerald-900 hover:bg-emerald-100',
   },
   info: {
     container: 'border-indigo-200 bg-indigo-50 text-indigo-900',
     icon: 'text-indigo-700',
     button: 'border-primary text-indigo-900 hover:bg-indigo-100',
+    actionButton: 'border-primary bg-white text-indigo-900 hover:bg-indigo-100',
   },
   error: {
     container: 'border-rose-200 bg-rose-50 text-rose-800',
     icon: 'text-rose-700',
     button: 'border-rose-600 text-rose-900 hover:bg-rose-100',
+    actionButton: 'border-rose-600 bg-white text-rose-900 hover:bg-rose-100',
   },
 };
 
@@ -62,6 +75,7 @@ function ToneIcon({ tone }: { tone: LiveStatusTone }) {
 export function LiveStatusRegion({
   message,
   tone = 'success',
+  action,
   onDismiss,
   dismissLabel = 'Dismiss',
   className,
@@ -79,7 +93,7 @@ export function LiveStatusRegion({
       <div
         className={
           politeMessage
-            ? `w-full rounded-xl border px-4 py-2.5 flex items-center justify-between gap-4 text-sm font-medium ${styles.container} ${className ?? ''}`
+            ? `w-full rounded-xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-sm font-medium ${styles.container} ${className ?? ''}`
             : undefined
         }
       >
@@ -95,14 +109,27 @@ export function LiveStatusRegion({
             {politeMessage}
           </div>
         </div>
-        {politeMessage && onDismiss && (
-          <button
-            type="button"
-            onClick={onDismiss}
-            className={`rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.button}`}
-          >
-            {dismissLabel}
-          </button>
+        {politeMessage && (action || onDismiss) && (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {action && (
+              <button
+                type="button"
+                onClick={action.onClick}
+                className={`rounded-full border px-3 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.actionButton}`}
+              >
+                {action.label}
+              </button>
+            )}
+            {onDismiss && (
+              <button
+                type="button"
+                onClick={onDismiss}
+                className={`rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.button}`}
+              >
+                {dismissLabel}
+              </button>
+            )}
+          </div>
         )}
       </div>
 
@@ -110,20 +137,33 @@ export function LiveStatusRegion({
         <div
           role="alert"
           data-testid={alertTestId}
-          className={`w-full rounded-xl border px-4 py-2.5 flex items-center justify-between gap-4 text-sm font-medium ${styles.container} ${className ?? ''}`}
+          className={`w-full rounded-xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-sm font-medium ${styles.container} ${className ?? ''}`}
         >
           <div className="flex items-center gap-2.5 min-w-0">
             <ToneIcon tone="error" />
             <span className="break-words">{alertMessage}</span>
           </div>
-          {onDismiss && (
-            <button
-              type="button"
-              onClick={onDismiss}
-              className={`rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.button}`}
-            >
-              {dismissLabel}
-            </button>
+          {(action || onDismiss) && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {action && (
+                <button
+                  type="button"
+                  onClick={action.onClick}
+                  className={`rounded-full border px-3 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.actionButton}`}
+                >
+                  {action.label}
+                </button>
+              )}
+              {onDismiss && (
+                <button
+                  type="button"
+                  onClick={onDismiss}
+                  className={`rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.button}`}
+                >
+                  {dismissLabel}
+                </button>
+              )}
+            </div>
           )}
         </div>
       )}

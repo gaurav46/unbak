@@ -18,11 +18,12 @@ import { LoadingStatus } from '../components/LiveStatusRegion';
 import { SchemaChangesPanel } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
+import { StageHandoffBar } from '../components/StageHandoffBar';
 import { ClassificationBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatBytes, formatNumber } from '../lib/format';
 import { formatClassificationLabel } from '../lib/presentation';
-import { isModifiedClick, serializeRoute, type CatalogView } from '../lib/router';
+import { isModifiedClick, serializeRoute, type AppRoute, type CatalogView } from '../lib/router';
 
 export const FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
 
@@ -44,6 +45,7 @@ interface CatalogExplorerScreenProps {
   view?: CatalogView;
   onChangeView?: (view: CatalogView) => void;
   onOpenPolicy?: (policyId: string, tableKey?: string) => void;
+  onNavigate?: (route: AppRoute) => boolean;
 }
 
 export function CatalogExplorerScreen({
@@ -54,6 +56,7 @@ export function CatalogExplorerScreen({
   view = 'tree',
   onChangeView,
   onOpenPolicy,
+  onNavigate,
 }: CatalogExplorerScreenProps) {
   const catalogQuery = useCatalog(selection.snapshotId);
   const snapshotsQuery = useSnapshots(selection.connectionId);
@@ -331,6 +334,24 @@ export function CatalogExplorerScreen({
 
   return (
     <div className="space-y-4">
+      <StageHandoffBar
+        activeStage="catalog"
+        action={
+          onNavigate
+            ? {
+                label: 'Review Classifications',
+                onClick: () =>
+                  onNavigate({
+                    screen: 'classifications',
+                    params: {
+                      ...(selection.connectionId ? { connectionId: selection.connectionId } : {}),
+                      ...(selection.snapshotId ? { snapshotId: selection.snapshotId } : {}),
+                    },
+                  }),
+              }
+            : undefined
+        }
+      />
       <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-4 shadow-xs">
         <div className="flex flex-wrap items-center gap-3">
           <SnapshotPicker idPrefix="catalog" value={selection} onChange={onChangeSelection} />

@@ -50,13 +50,14 @@ import {
   type RulePackFormSubmission,
 } from '../components/RulePackEditorDrawer';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
+import { StageHandoffBar } from '../components/StageHandoffBar';
 import { ClassificationBadge, SuggestionStatusBadge } from '../components/StatusBadge';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { formatPercent } from '../lib/format';
 import { formatClassificationLabel } from '../lib/presentation';
-import type { ClassificationTab } from '../lib/router';
+import type { AppRoute, ClassificationTab } from '../lib/router';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 
 const CLASSIFICATION_TABS: readonly TabItem<ClassificationTab>[] = [
@@ -131,6 +132,7 @@ interface ClassificationQueueScreenProps {
   onChangeSelection: (next: SnapshotSelection) => void;
   onClearDeepLinkFilter?: () => void;
   onSelectScreen?: (screen: ScreenId) => void;
+  onNavigate?: (route: AppRoute) => boolean;
   selectedTab?: ClassificationTab | null;
   onSelectTab?: (tab: ClassificationTab) => void;
 }
@@ -169,6 +171,7 @@ export function ClassificationQueueScreen({
   onChangeSelection,
   onClearDeepLinkFilter,
   onSelectScreen,
+  onNavigate,
   selectedTab = null,
   onSelectTab,
 }: ClassificationQueueScreenProps) {
@@ -473,8 +476,24 @@ export function ClassificationQueueScreen({
     );
   };
 
+  const openPolicyEditor = () => {
+    if (onNavigate) {
+      onNavigate({ screen: 'policies', params: {} });
+    } else {
+      onSelectScreen?.('policies');
+    }
+  };
+
   return (
     <div className="space-y-5">
+      <StageHandoffBar
+        activeStage="classifications"
+        action={
+          onNavigate || onSelectScreen
+            ? { label: 'Open Policy Editor', onClick: openPolicyEditor }
+            : undefined
+        }
+      />
       <div
         role="note"
         className="rounded-xl border border-indigo-200 bg-indigo-50/70 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3"
@@ -725,6 +744,11 @@ export function ClassificationQueueScreen({
                   tone={reviewTone}
                   testId="classification-status-region"
                   className="mt-4"
+                  action={
+                    reviewMessage && reviewTone === 'success' && (onNavigate || onSelectScreen)
+                      ? { label: 'Open Policy Editor', onClick: openPolicyEditor }
+                      : undefined
+                  }
                   onDismiss={() => {
                     setQueueState((prev) => ({
                       snapshotId: selection.snapshotId,
