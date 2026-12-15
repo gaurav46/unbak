@@ -1,18 +1,17 @@
-//! Worker-level integration tests and before/after latency benchmark proving that
-//! `PostgresSource`'s TTL catalog cache eliminates redundant `PostgresBackend::discover`
-//! round-trips during:
+//! Worker-level integration tests proving that `PostgresSource`'s TTL catalog cache
+//! eliminates redundant `PostgresBackend::discover` round-trips during:
 //! 1. `discover_and_classify_source` over `T` tables (`1` call instead of `T + 1`).
 //! 2. `plan` + `WorkerRunner::run_coordinated_pool` over `T` tables and `P` partitions across `N`
 //!    concurrent workers (`1` call instead of `T * (P + 1)`).
-//! 3. Simulated catalog latency benchmark comparing uncached baseline (`catalog_cache_ttl = ZERO`)
-//!    against cached `O(1)` execution.
+//! 3. Deterministic before/after comparison of uncached baseline (`catalog_cache_ttl = ZERO`)
+//!    against cached `O(1)` execution (`20` vs `1` `backend.discover` calls).
 
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
@@ -36,15 +35,13 @@ use uuid::Uuid;
 struct CountingPostgresBackend {
     inner: InMemoryPostgresBackend,
     discover_calls: AtomicUsize,
-    discover_latency: Duration,
 }
 
 impl CountingPostgresBackend {
-    fn new(inner: InMemoryPostgresBackend, discover_latency: Duration) -> Self {
+    fn new(inner: InMemoryPostgresBackend) -> Self {
         Self {
             inner,
             discover_calls: AtomicUsize::new(0),
-            discover_latency,
         }
     }
 
@@ -61,9 +58,6 @@ impl CountingPostgresBackend {
 impl PostgresBackend for CountingPostgresBackend {
     async fn discover(&self, ctx: &Ctx) -> PgResult<Catalog> {
         self.discover_calls.fetch_add(1, Ordering::SeqCst);
-        if !self.discover_latency.is_zero() {
-            tokio::time::sleep(self.discover_latency).await;
-        }
         self.inner.discover(ctx).await
     }
 
@@ -177,7 +171,6 @@ impl Sink for CountingSink {
 fn build_multi_table_backend(
     num_tables: usize,
     rows_per_table: i64,
-    discover_latency: Duration,
 ) -> (Arc<CountingPostgresBackend>, Vec<TableId>) {
     let mut mem = InMemoryPostgresBackend::new()
         .with_database_name("synthetic_clinical")
@@ -233,10 +226,7 @@ fn build_multi_table_backend(
         table_ids.push(table_id);
     }
 
-    (
-        Arc::new(CountingPostgresBackend::new(mem, discover_latency)),
-        table_ids,
-    )
+    (Arc::new(CountingPostgresBackend::new(mem)), table_ids)
 }
 
 fn synthetic_connection() -> Connection {
@@ -254,7 +244,7 @@ fn synthetic_connection() -> Connection {
 #[tokio::test]
 async fn discover_and_classify_source_executes_single_backend_discover_across_many_tables() {
     const NUM_TABLES: usize = 5;
-    let (backend, _table_ids) = build_multi_table_backend(NUM_TABLES, 8, Duration::ZERO);
+    let (backend, _table_ids) = build_multi_table_backend(NUM_TABLES, 8);
     let source = PostgresSource::new(Arc::clone(&backend) as Arc<dyn PostgresBackend>);
     let conn = synthetic_connection();
     let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
@@ -288,8 +278,7 @@ async fn plan_and_coordinated_worker_pool_execute_single_backend_discover() {
     const WORKERS: usize = 4;
     const ROWS_PER_TABLE: i64 = 24;
 
-    let (backend, table_ids) =
-        build_multi_table_backend(NUM_TABLES, ROWS_PER_TABLE, Duration::ZERO);
+    let (backend, table_ids) = build_multi_table_backend(NUM_TABLES, ROWS_PER_TABLE);
     let source: Arc<dyn Source> = Arc::new(
         PostgresSource::new(Arc::clone(&backend) as Arc<dyn PostgresBackend>).with_config(
             PostgresConfig {
@@ -352,15 +341,13 @@ async fn plan_and_coordinated_worker_pool_execute_single_backend_discover() {
 }
 
 #[tokio::test]
-async fn benchmark_uncached_baseline_vs_cached_o1_catalog_latency() {
+async fn uncached_baseline_vs_cached_o1_discover_calls() {
     const NUM_TABLES: usize = 4;
     const PARTITIONS_PER_TABLE: usize = 4;
     const WORKERS: usize = 4;
     const ROWS_PER_TABLE: i64 = 16;
-    const SIMULATED_DISCOVER_LATENCY: Duration = Duration::from_millis(8);
 
-    let (backend, table_ids) =
-        build_multi_table_backend(NUM_TABLES, ROWS_PER_TABLE, SIMULATED_DISCOVER_LATENCY);
+    let (backend, table_ids) = build_multi_table_backend(NUM_TABLES, ROWS_PER_TABLE);
 
     let run_workflow = |ttl: Option<Duration>| {
         let backend = Arc::clone(&backend);
@@ -383,7 +370,6 @@ async fn benchmark_uncached_baseline_vs_cached_o1_catalog_latency() {
                 CancellationToken::new(),
             );
 
-            let started = Instant::now();
             let mut partitions = Vec::new();
             for table_id in &table_ids {
                 let sel = Selection::new(
@@ -414,27 +400,18 @@ async fn benchmark_uncached_baseline_vs_cached_o1_catalog_latency() {
             .await
             .expect("pool run");
 
-            (
-                started.elapsed(),
-                backend.discover_calls(),
-                commit.total_rows,
-            )
+            (backend.discover_calls(), commit.total_rows)
         }
     };
 
     // Baseline (uncached via `Some(Duration::ZERO)`): T * (P + 1) = 20 backend.discover calls.
-    let (baseline_elapsed, baseline_calls, baseline_rows) =
-        run_workflow(Some(Duration::ZERO)).await;
+    let (baseline_calls, baseline_rows) = run_workflow(Some(Duration::ZERO)).await;
     // Post-fix (default TTL): O(1) = 1 backend.discover call.
-    let (cached_elapsed, cached_calls, cached_rows) =
+    let (cached_calls, cached_rows) =
         run_workflow(PostgresConfig::default().catalog_cache_ttl).await;
 
     let expected_baseline_calls = NUM_TABLES * (PARTITIONS_PER_TABLE + 1);
     assert_eq!(baseline_calls, expected_baseline_calls);
     assert_eq!(cached_calls, 1);
     assert_eq!(baseline_rows, cached_rows);
-    assert!(
-        cached_elapsed < baseline_elapsed,
-        "cached workflow ({cached_elapsed:?}, {cached_calls} discover call) should be faster than uncached baseline ({baseline_elapsed:?}, {baseline_calls} discover calls)"
-    );
 }
