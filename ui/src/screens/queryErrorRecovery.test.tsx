@@ -1,4 +1,4 @@
-import { screen, waitFor } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it } from 'vitest';
@@ -183,5 +183,304 @@ describe('Inline query error recovery and automatic retries', () => {
       server.resetHandlers();
       window.history.replaceState(null, '', '/');
     }
+  });
+});
+
+describe('Secondary query error recovery and retry controls', () => {
+  it('recovers SecurityAuditScreen post-quantum keys and enables client-side verification on Retry', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/crypto/pqc-keys`, () =>
+        HttpResponse.json(
+          { error: { code: 'unavailable', message: 'PQC key store temporarily unavailable' } },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'security');
+
+    const banner = await screen.findByTestId('pqc-keys-error-banner');
+    expect(banner).toHaveAttribute('role', 'alert');
+    expect(banner).toHaveTextContent('Unable to load post-quantum keys.');
+    expect(banner).toHaveTextContent('PQC key store temporarily unavailable');
+
+    // Audit log remains readable while client-side verify is disabled with an accessible reason.
+    const auditHeading = await screen.findByText(
+      /Tamper-Evident Audit Log \(SHA-256 Chain \+ ML-DSA-65\)/i,
+    );
+    // The banner is screen-level (before the audit log), not tucked inside the key-card section,
+    // so it stays visible on whichever view hosts the client-side verify button.
+    expect(banner.compareDocumentPosition(auditHeading) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+    expect(banner.closest('[aria-label="Active post-quantum keys"]')).toBeNull();
+    const verifyBtn = screen.getByRole('button', {
+      name: /Verify ML-DSA-65 Signatures \(Client-Side\)/i,
+    });
+    expect(verifyBtn).toBeDisabled();
+    expect(
+      screen.getByText('Client-side verification requires active post-quantum keys.'),
+    ).toBeInTheDocument();
+    expect(verifyBtn).toHaveAccessibleDescription(
+      'Client-side verification requires active post-quantum keys.',
+    );
+
+    // Recover on Retry.
+    server.resetHandlers();
+    await user.click(within(banner).getByRole('button', { name: 'Retry' }));
+
+    const posture = screen.getByRole('region', { name: 'Post-quantum security posture' });
+    expect(await within(posture).findByText(/KEM:/)).toBeInTheDocument();
+    expect(screen.queryByTestId('pqc-keys-error-banner')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('Client-side verification requires active post-quantum keys.'),
+    ).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(verifyBtn).toBeEnabled();
+    });
+  });
+
+  it('recovers UserManagementScreen permissions catalog on Retry while keeping tabs usable', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/permissions`, () =>
+        HttpResponse.json(
+          { error: { code: 'unavailable', message: 'Permissions catalog unavailable' } },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'users');
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Unable to load permissions.');
+    expect(alert).toHaveTextContent('Permissions catalog unavailable');
+
+    // Tabs and non-permission directory controls remain usable.
+    expect(screen.getByRole('tab', { name: 'Users' })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Roles & Permissions' })).toBeInTheDocument();
+    expect(await screen.findByRole('article', { name: 'User casey.admin' })).toBeInTheDocument();
+
+    // Recover on Retry and verify permission editors populate.
+    server.resetHandlers();
+    await user.click(within(alert).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(screen.queryByText('Unable to load permissions.')).not.toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('tab', { name: 'Roles & Permissions' }));
+    await user.click(await screen.findByRole('button', { name: /New custom role/i }));
+    const roleForm = await screen.findByRole('form', { name: 'Create custom role' });
+    expect(await within(roleForm).findByText('audit:read')).toBeInTheDocument();
+  });
+
+  it('recovers UsersTab roles lookup on Retry and shows non-numeric placeholder instead of zero', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/roles`, () =>
+        HttpResponse.json(
+          { error: { code: 'unavailable', message: 'Roles service offline' } },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'users');
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Unable to load roles.');
+    expect(alert).toHaveTextContent('Roles service offline');
+
+    const rolesKpiLabel = screen.getByText('Available roles');
+    const rolesKpiCard = rolesKpiLabel.parentElement;
+    expect(rolesKpiCard).not.toBeNull();
+    expect(rolesKpiCard).toHaveTextContent('—');
+    expect(rolesKpiCard).not.toHaveTextContent('0');
+
+    // User directory remains browsable.
+    expect(await screen.findByRole('article', { name: 'User casey.admin' })).toBeInTheDocument();
+
+    // Recover on Retry.
+    server.resetHandlers();
+    await user.click(within(alert).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(screen.queryByText('Unable to load roles.')).not.toBeInTheDocument();
+    });
+    expect(rolesKpiCard?.textContent).toMatch(/Available roles[1-9]\d*/);
+  });
+
+  it('surfaces pqcKeys failure with Retry in CreateUserForm without false waiting text', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/crypto/pqc-keys`, () =>
+        HttpResponse.json(
+          { error: { code: 'unavailable', message: 'Encryption key endpoint unreachable' } },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'users');
+    await screen.findByRole('article', { name: 'User casey.admin' });
+
+    await user.click(screen.getByRole('button', { name: /New user/i }));
+    const createForm = screen.getByRole('form', { name: 'Create user' });
+    const createAlert = await within(createForm).findByRole('alert');
+    expect(createAlert).toHaveTextContent('Unable to load encryption key.');
+    expect(createAlert).toHaveTextContent('Encryption key endpoint unreachable');
+
+    // Submitting during key failure should NOT show the misleading waiting message.
+    await user.type(within(createForm).getByLabelText('Username'), 'sam.tester');
+    await user.type(within(createForm).getByLabelText('Display name'), 'Sam Tester');
+    await user.type(within(createForm).getByLabelText(/Initial password/i), 'ValidPassword123!');
+    await user.click(within(createForm).getByRole('button', { name: 'Create user' }));
+    expect(
+      within(createForm).queryByText(/Waiting for encryption key from server/i),
+    ).not.toBeInTheDocument();
+    expect(within(createForm).getByText(/Encryption key failed to load/i)).toBeInTheDocument();
+
+    server.resetHandlers();
+    await user.click(within(createAlert).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(
+        within(createForm).queryByText('Unable to load encryption key.'),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it('surfaces pqcKeys failure with Retry in ResetPasswordPanel and re-enables password reset on recovery', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/crypto/pqc-keys`, () =>
+        HttpResponse.json(
+          { error: { code: 'unavailable', message: 'PQC reset key failed' } },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'users');
+    const stewardCard = await screen.findByRole('article', { name: 'User alex.steward' });
+    await user.click(within(stewardCard).getByRole('button', { name: /More actions/i }));
+    await user.click(await screen.findByRole('menuitem', { name: /Reset password/i }));
+
+    const resetForm = await within(stewardCard).findByRole('form', {
+      name: 'Reset password for alex.steward',
+    });
+    const resetAlert = await within(resetForm).findByRole('alert');
+    expect(resetAlert).toHaveTextContent('Unable to load encryption key.');
+    expect(resetAlert).toHaveTextContent('PQC reset key failed');
+    expect(within(resetForm).getByRole('button', { name: 'Set password' })).toBeDisabled();
+
+    server.resetHandlers();
+    await user.click(within(resetAlert).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(
+        within(resetForm).queryByText('Unable to load encryption key.'),
+      ).not.toBeInTheDocument();
+      expect(within(resetForm).getByRole('button', { name: 'Set password' })).toBeEnabled();
+    });
+  });
+
+  it('surfaces connection and sink errors with Retry in CreatePolicyForm and suppresses missing-registration text', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json(
+          { error: { code: 'unavailable', message: 'Connections list failed' } },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+    await user.click(screen.getByRole('button', { name: /New Policy/i }));
+
+    const form = await screen.findByRole('form', { name: 'Create policy' });
+    const alert = await within(form).findByRole('alert');
+    expect(alert).toHaveTextContent('Unable to load source connections.');
+    expect(alert).toHaveTextContent('Connections list failed');
+
+    // Submitting during dependency error must not claim connections/sinks are unregistered.
+    await user.type(within(form).getByLabelText('Name'), 'my-new-policy');
+    await user.click(within(form).getByRole('button', { name: 'Create Policy' }));
+    expect(
+      within(form).queryByText('Register a source connection and a sink first.'),
+    ).not.toBeInTheDocument();
+
+    // Recover on Retry.
+    server.resetHandlers();
+    await user.click(within(alert).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(
+        within(form).queryByText('Unable to load source connections.'),
+      ).not.toBeInTheDocument();
+    });
+    const connectionSelect = within(form).getByLabelText<HTMLSelectElement>('Source connection');
+    expect(connectionSelect.options.length).toBeGreaterThan(0);
+  });
+
+  it('surfaces sink query errors with Retry in CreatePolicyForm', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/sinks`, () =>
+        HttpResponse.json(
+          { error: { code: 'unavailable', message: 'Sinks list failed' } },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+    await user.click(screen.getByRole('button', { name: /New Policy/i }));
+
+    const form = await screen.findByRole('form', { name: 'Create policy' });
+    const alert = await within(form).findByRole('alert');
+    expect(alert).toHaveTextContent('Unable to load sinks.');
+    expect(alert).toHaveTextContent('Sinks list failed');
+
+    server.resetHandlers();
+    await user.click(within(alert).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(within(form).queryByText('Unable to load sinks.')).not.toBeInTheDocument();
+    });
+    const sinkSelect = within(form).getByLabelText<HTMLSelectElement>('Sink');
+    expect(sinkSelect.options.length).toBeGreaterThan(0);
+  });
+
+  it('recovers ColumnPreviewDrawer preview failures when clicking Retry', async () => {
+    const user = userEvent.setup();
+    let previewAttempts = 0;
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, () => {
+        previewAttempts += 1;
+        return HttpResponse.json(
+          { error: { code: 'unavailable', message: 'Preview worker timed out' } },
+          { status: 503 },
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+    await user.click(await screen.findByRole('button', { name: /^preview mrn$/i }));
+
+    const drawer = await screen.findByRole('complementary', { name: /column preview/i });
+    const errorBanner = await within(drawer).findByTestId('column-preview-error');
+    expect(errorBanner).toHaveAttribute('role', 'alert');
+    expect(errorBanner).toHaveTextContent('Unable to load column preview.');
+    expect(errorBanner).toHaveTextContent('Preview worker timed out');
+    expect(previewAttempts).toBe(1);
+
+    // Recover on Retry without closing the drawer or editing rules.
+    server.resetHandlers();
+    await user.click(within(errorBanner).getByRole('button', { name: 'Retry' }));
+
+    expect(await within(drawer).findByText('MRN-****-4821')).toBeInTheDocument();
+    expect(within(drawer).queryByTestId('column-preview-error')).not.toBeInTheDocument();
   });
 });
