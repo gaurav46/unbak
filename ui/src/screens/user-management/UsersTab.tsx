@@ -40,7 +40,8 @@ import {
   TextInput,
 } from '../../components/FormControls';
 import { InlineDisclosure } from '../../components/InlineDisclosure';
-import { LiveStatusRegion } from '../../components/LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
+import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { formatRoleLabel } from '../../context/SessionContext';
 import { formatTimestamp } from '../../lib/format';
 import {
@@ -228,8 +229,21 @@ export function UsersTab({ currentUserId, callerPermissions, permissions }: User
           <KpiCard label="Total users" value={String(users.length)} />
           <KpiCard label="Active accounts" value={String(activeCount)} />
           <KpiCard label="Active sessions" value={String(totalSessions)} />
-          <KpiCard label="Available roles" value={String(roles.length)} />
+          <KpiCard
+            label="Available roles"
+            value={rolesQuery.isLoading || rolesQuery.error ? '—' : String(roles.length)}
+          />
         </div>
+
+        {rolesQuery.error && (
+          <QueryErrorBanner
+            error={rolesQuery.error}
+            title="Unable to load roles."
+            fallback="Could not load available roles. Role filters and role assignment lists are unavailable."
+            onRetry={() => void rolesQuery.refetch()}
+            isRetrying={rolesQuery.isFetching}
+          />
+        )}
 
         <InlineDisclosure open={showCreateForm} onOpenChange={setShowCreateForm}>
           {({ open, triggerProps, panelProps, toggle }) => (
@@ -305,6 +319,10 @@ export function UsersTab({ currentUserId, callerPermissions, permissions }: User
                     permissions={permissions}
                     callerPermissions={callerPermissions}
                     pqcKeys={pqcKeys}
+                    pqcKeysError={pqcKeysQuery.error}
+                    pqcKeysLoading={pqcKeysQuery.isLoading}
+                    pqcKeysFetching={pqcKeysQuery.isFetching}
+                    onRetryPqcKeys={() => void pqcKeysQuery.refetch()}
                     pending={createUser.isPending}
                     onSubmit={async (payload) => {
                       const created = await createUser.mutateAsync(payload);
@@ -532,9 +550,19 @@ export function UsersTab({ currentUserId, callerPermissions, permissions }: User
                         <ResetPasswordPanel
                           user={u}
                           pqcKeys={pqcKeys}
+                          pqcKeysError={pqcKeysQuery.error}
+                          pqcKeysLoading={pqcKeysQuery.isLoading}
+                          pqcKeysFetching={pqcKeysQuery.isFetching}
+                          onRetryPqcKeys={() => void pqcKeysQuery.refetch()}
                           pending={resetPassword.isPending}
                           onSubmit={async (newPassword) => {
-                            if (!pqcKeys) throw new Error('PQC keys are still loading.');
+                            if (!pqcKeys) {
+                              throw new Error(
+                                pqcKeysQuery.error
+                                  ? 'Encryption key failed to load. Retry loading the encryption key first.'
+                                  : 'PQC keys are still loading.',
+                              );
+                            }
                             const [initialChallengeRes, { encapsulateChallengedPassword }] =
                               await Promise.all([
                                 apiCall('post', '/crypto/pqc-challenge'),
@@ -890,6 +918,10 @@ interface CreateUserFormProps {
   permissions: readonly PermissionInfo[];
   callerPermissions: readonly Permission[];
   pqcKeys: PqcPublicKeysResponse | undefined;
+  pqcKeysError: unknown;
+  pqcKeysLoading: boolean;
+  pqcKeysFetching: boolean;
+  onRetryPqcKeys: () => void;
   pending: boolean;
   onSubmit: (body: {
     username: string;
@@ -906,6 +938,10 @@ function CreateUserForm({
   permissions,
   callerPermissions,
   pqcKeys,
+  pqcKeysError,
+  pqcKeysLoading,
+  pqcKeysFetching,
+  onRetryPqcKeys,
   pending,
   onSubmit,
   onCancel,
@@ -951,7 +987,11 @@ function CreateUserForm({
     e.preventDefault();
     setError(null);
     if (!pqcKeys) {
-      setError('Waiting for encryption key from server.');
+      setError(
+        pqcKeysError
+          ? 'Encryption key failed to load. Retry loading the encryption key before creating this user.'
+          : 'Waiting for encryption key from server.',
+      );
       return;
     }
     if (selectedRoles.length === 0) {
@@ -1007,6 +1047,23 @@ function CreateUserForm({
           Encrypted transport
         </span>
       </div>
+
+      {pqcKeysError ? (
+        <QueryErrorBanner
+          error={pqcKeysError}
+          title="Unable to load encryption key."
+          fallback="Could not fetch the server ML-KEM-768 public key required to encrypt the initial password."
+          onRetry={onRetryPqcKeys}
+          isRetrying={pqcKeysFetching}
+        />
+      ) : (
+        pqcKeysLoading &&
+        !pqcKeys && (
+          <LoadingStatus as="p" className="text-xs text-slate-600">
+            Loading server encryption key…
+          </LoadingStatus>
+        )
+      )}
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div>
@@ -1427,6 +1484,10 @@ function EditUserAccessPanel({
 interface ResetPasswordPanelProps {
   user: UserProfile;
   pqcKeys: PqcPublicKeysResponse | undefined;
+  pqcKeysError: unknown;
+  pqcKeysLoading: boolean;
+  pqcKeysFetching: boolean;
+  onRetryPqcKeys: () => void;
   pending: boolean;
   onSubmit: (newPassword: string) => Promise<void>;
   onCancel: () => void;
@@ -1435,6 +1496,10 @@ interface ResetPasswordPanelProps {
 function ResetPasswordPanel({
   user,
   pqcKeys,
+  pqcKeysError,
+  pqcKeysLoading,
+  pqcKeysFetching,
+  onRetryPqcKeys,
   pending,
   onSubmit,
   onCancel,
@@ -1477,6 +1542,24 @@ function ResetPasswordPanel({
       aria-label={`Reset password for ${user.username}`}
       className="border-t border-slate-200 pt-3 flex flex-wrap items-end gap-3"
     >
+      {pqcKeysError ? (
+        <div className="w-full">
+          <QueryErrorBanner
+            error={pqcKeysError}
+            title="Unable to load encryption key."
+            fallback="Could not fetch the server ML-KEM-768 public key required to encrypt the password reset."
+            onRetry={onRetryPqcKeys}
+            isRetrying={pqcKeysFetching}
+          />
+        </div>
+      ) : (
+        pqcKeysLoading &&
+        !pqcKeys && (
+          <LoadingStatus as="p" className="w-full text-xs text-slate-600">
+            Loading server encryption key…
+          </LoadingStatus>
+        )
+      )}
       <div className="flex-1 min-w-[200px]">
         <label htmlFor={`reset-pw-${user.id}`} className="block text-xs font-medium text-slate-700">
           New password for {user.username} (encrypted · revokes sessions)

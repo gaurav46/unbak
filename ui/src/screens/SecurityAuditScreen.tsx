@@ -28,8 +28,9 @@ import {
   Select,
   TextInput,
 } from '../components/FormControls';
-import { LiveStatusRegion } from '../components/LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
+import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
@@ -430,6 +431,26 @@ export function SecurityAuditScreen() {
         )}
       </section>
 
+      {/* Key-load status sits at screen level, not inside the key-card section, so it stays
+          visible wherever the key cards and the client-side verify button are laid out. */}
+      {(canReadAudit || canManageKeys) &&
+        (pqcKeysQuery.isLoading ? (
+          <LoadingStatus as="p" className="text-sm text-slate-600">
+            Loading post-quantum keys…
+          </LoadingStatus>
+        ) : (
+          pqcKeysQuery.error && (
+            <QueryErrorBanner
+              error={pqcKeysQuery.error}
+              title="Unable to load post-quantum keys."
+              fallback="The server did not respond. Active key details and client-side verification are unavailable."
+              onRetry={() => void pqcKeysQuery.refetch()}
+              isRetrying={pqcKeysQuery.isFetching}
+              testId="pqc-keys-error-banner"
+            />
+          )
+        ))}
+
       {!canManageKeys && !canReadAudit ? (
         <PermissionGateNotice
           title="Security & audit permissions required"
@@ -601,42 +622,57 @@ export function SecurityAuditScreen() {
                       </p>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
-                      <ActionButton
-                        type="button"
-                        tone="primary"
-                        disabled={!pqcKeys || entries.length === 0}
-                        pending={isVerifying}
-                        pendingLabel="Verifying…"
-                        onClick={() => void handleClientVerify()}
-                        icon={<CheckCircle2 className="h-4 w-4" aria-hidden="true" />}
-                        className="min-h-10 rounded-full bg-emerald-600! hover:bg-emerald-700! px-4 py-2 text-xs font-semibold"
-                      >
-                        Verify ML-DSA-65 Signatures (Client-Side)
-                      </ActionButton>
-                      <OutlinedButton
-                        disabled={serverVerify.isPending}
-                        onClick={() => serverVerify.mutate()}
-                        className="min-h-10 rounded-full px-3.5 py-2 text-xs font-semibold"
-                      >
-                        {serverVerify.isPending ? 'Verifying…' : 'Server verify'}
-                      </OutlinedButton>
-                      <OutlinedButton
-                        disabled={exportingFormat !== null || dateRangeInvalid}
-                        onClick={() => void handleExportAudit('csv')}
-                        className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold"
-                      >
-                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                        {exportingFormat === 'csv' ? 'Exporting…' : 'Export CSV'}
-                      </OutlinedButton>
-                      <OutlinedButton
-                        disabled={exportingFormat !== null || dateRangeInvalid}
-                        onClick={() => void handleExportAudit('json')}
-                        className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold"
-                      >
-                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                        {exportingFormat === 'json' ? 'Exporting…' : 'Export JSON'}
-                      </OutlinedButton>
+                    <div className="flex flex-col items-end">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <ActionButton
+                          type="button"
+                          tone="primary"
+                          disabled={!pqcKeys || entries.length === 0}
+                          pending={isVerifying}
+                          pendingLabel="Verifying…"
+                          aria-describedby={
+                            !pqcKeys && pqcKeysQuery.error
+                              ? 'client-verify-disabled-reason'
+                              : undefined
+                          }
+                          onClick={() => void handleClientVerify()}
+                          icon={<CheckCircle2 className="h-4 w-4" aria-hidden="true" />}
+                          className="min-h-10 rounded-full bg-emerald-600! hover:bg-emerald-700! px-4 py-2 text-xs font-semibold"
+                        >
+                          Verify ML-DSA-65 Signatures (Client-Side)
+                        </ActionButton>
+                        <OutlinedButton
+                          disabled={serverVerify.isPending}
+                          onClick={() => serverVerify.mutate()}
+                          className="min-h-10 rounded-full px-3.5 py-2 text-xs font-semibold"
+                        >
+                          {serverVerify.isPending ? 'Verifying…' : 'Server verify'}
+                        </OutlinedButton>
+                        <OutlinedButton
+                          disabled={exportingFormat !== null || dateRangeInvalid}
+                          onClick={() => void handleExportAudit('csv')}
+                          className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold"
+                        >
+                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                          {exportingFormat === 'csv' ? 'Exporting…' : 'Export CSV'}
+                        </OutlinedButton>
+                        <OutlinedButton
+                          disabled={exportingFormat !== null || dateRangeInvalid}
+                          onClick={() => void handleExportAudit('json')}
+                          className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold"
+                        >
+                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                          {exportingFormat === 'json' ? 'Exporting…' : 'Export JSON'}
+                        </OutlinedButton>
+                      </div>
+                      {!pqcKeys && pqcKeysQuery.error && (
+                        <p
+                          id="client-verify-disabled-reason"
+                          className="mt-1.5 text-xs text-rose-700"
+                        >
+                          Client-side verification requires active post-quantum keys.
+                        </p>
+                      )}
                     </div>
                   </div>
 

@@ -1,6 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
-import { AlertTriangle, Eye, Info, Lock, ShieldAlert, X } from 'lucide-react';
-import { errorMessage } from '../api/client';
+import { AlertTriangle, Eye, Info, Lock, X } from 'lucide-react';
 import { previewPolicyColumns } from '../api/hooks';
 import type {
   PolicyColumnRule,
@@ -10,6 +9,7 @@ import type {
 } from '../api/types';
 import { OutlinedButton, TextInput } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
+import { QueryErrorBanner } from './QueryErrorBanner';
 import { useSession } from '../context/SessionContext';
 
 const PREVIEW_DEBOUNCE_MS = 250;
@@ -25,7 +25,7 @@ export interface ColumnPreviewDrawerProps {
 interface PreviewFetchState {
   key: string | null;
   data: PolicyPreviewResponse | null;
-  error: string | null;
+  error: unknown;
 }
 
 export function ColumnPreviewDrawer({
@@ -45,6 +45,7 @@ export function ColumnPreviewDrawer({
   const [reasonError, setReasonError] = useState<string | null>(null);
   const [unmaskedReason, setUnmaskedReason] = useState<string | null>(null);
 
+  const [retryToken, setRetryToken] = useState(0);
   const [fetchState, setFetchState] = useState<PreviewFetchState>({
     key: null,
     data: null,
@@ -104,8 +105,8 @@ export function ColumnPreviewDrawer({
   );
 
   const requestKey = useMemo(
-    () => JSON.stringify({ policyId, requestPayload }),
-    [policyId, requestPayload],
+    () => JSON.stringify({ policyId, requestPayload, retryToken }),
+    [policyId, requestPayload, retryToken],
   );
 
   useEffect(() => {
@@ -121,7 +122,7 @@ export function ColumnPreviewDrawer({
           setFetchState({
             key: requestKey,
             data: null,
-            error: errorMessage(err),
+            error: err,
           });
         });
     }, PREVIEW_DEBOUNCE_MS);
@@ -218,15 +219,15 @@ export function ColumnPreviewDrawer({
           </LoadingStatus>
         )}
 
-        {fetchState.error && (
-          <div
-            role="alert"
-            data-testid="column-preview-error"
-            className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800"
-          >
-            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
-            <span>{fetchState.error}</span>
-          </div>
+        {Boolean(fetchState.error) && (
+          <QueryErrorBanner
+            error={fetchState.error}
+            title="Unable to load column preview."
+            fallback="Could not preview column output."
+            onRetry={() => setRetryToken((n) => n + 1)}
+            isRetrying={isLoading}
+            testId="column-preview-error"
+          />
         )}
 
         {columnResult && columnResult.warnings.length > 0 && (

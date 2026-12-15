@@ -390,8 +390,24 @@ function CreatePolicyForm({
   const [sinkId, setSinkId] = useState('');
   const [error, setError] = useState<string | null>(null);
 
-  const missingConnections = !connectionsQuery.isLoading && connections.length === 0;
-  const missingSinks = !sinksQuery.isLoading && sinks.length === 0;
+  const depsLoading = connectionsQuery.isLoading || sinksQuery.isLoading;
+  const depsError = connectionsQuery.error ?? sinksQuery.error;
+  const depsFetching = connectionsQuery.isFetching || sinksQuery.isFetching;
+  const depsErrorTitle =
+    connectionsQuery.error && sinksQuery.error
+      ? 'Unable to load connections and sinks.'
+      : connectionsQuery.error
+        ? 'Unable to load source connections.'
+        : 'Unable to load sinks.';
+
+  const handleRetryDeps = () => {
+    if (connectionsQuery.error) void connectionsQuery.refetch();
+    if (sinksQuery.error) void sinksQuery.refetch();
+  };
+
+  const missingConnections =
+    !connectionsQuery.isLoading && !connectionsQuery.error && connections.length === 0;
+  const missingSinks = !sinksQuery.isLoading && !sinksQuery.error && sinks.length === 0;
   const missingPrerequisites = missingConnections || missingSinks;
   const prerequisiteLabel =
     missingConnections && missingSinks
@@ -402,6 +418,14 @@ function CreatePolicyForm({
 
   const submit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (depsLoading) {
+      setError('Loading source connections and sinks. Please wait.');
+      return;
+    }
+    if (depsError) {
+      setError('Retry loading source connections and sinks before creating a policy.');
+      return;
+    }
     const conn = connectionId || connections[0]?.id;
     const sink = sinkId || sinks[0]?.id;
     if (!conn || !sink) {
@@ -488,11 +512,25 @@ function CreatePolicyForm({
           <option value="lake">lake</option>
         </Select>
       </label>
+      {depsLoading && (
+        <LoadingStatus as="p" className="text-xs text-slate-600">
+          Loading source connections and sinks…
+        </LoadingStatus>
+      )}
+      {depsError && (
+        <QueryErrorBanner
+          error={depsError}
+          title={depsErrorTitle}
+          fallback="Could not load source connections or sinks."
+          onRetry={handleRetryDeps}
+          isRetrying={depsFetching}
+        />
+      )}
       <label className="block">
         <span className="font-medium text-slate-700">Source connection</span>
         <Select
           value={connectionId}
-          disabled={connectionsQuery.isLoading || connections.length === 0}
+          disabled={depsLoading || Boolean(connectionsQuery.error) || connections.length === 0}
           onChange={(e) => setConnectionId(e.target.value)}
           className="mt-1 w-full rounded-md px-2 py-1 text-xs"
         >
@@ -513,7 +551,7 @@ function CreatePolicyForm({
         <span className="font-medium text-slate-700">Sink</span>
         <Select
           value={sinkId}
-          disabled={sinksQuery.isLoading || sinks.length === 0}
+          disabled={depsLoading || Boolean(sinksQuery.error) || sinks.length === 0}
           onChange={(e) => setSinkId(e.target.value)}
           className="mt-1 w-full rounded-md px-2 py-1 text-xs"
         >
