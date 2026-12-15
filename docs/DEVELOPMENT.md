@@ -176,7 +176,7 @@ account), `--bootstrap-approver-user` + `--bootstrap-approver-password-file` (pa
 provisions an initial `approver` account with `policies:approve` and `samples:unmask` under strict
 separation of duties), `--bootstrap-worker-user` + `--bootstrap-worker-password-file` (paired;
 provisions a worker account with the built-in `operator` role: `catalog:read`, `connections:manage`,
-`pipelines:manage`, `pipelines:dry_run`, and `runs:execute`), `--allowed-backup-dir`
+`pipelines:manage`, `pipelines:dry_run`, `runs:execute`, and `notifications:manage`), `--allowed-backup-dir`
 (explicit allowed directory prefix for absolute local `mssql-bak` connection paths), and
 `--probe-allow-private-networks` (allows synchronous connection/sink test probes to reach RFC 1918,
 CGNAT, and IPv6 ULA private networks while keeping loopback, link-local, and cloud metadata
@@ -217,10 +217,13 @@ It logs `starting lease loop` and polls until you press Ctrl-C. Worker flags: `-
 `--worker-id`, authentication via either `--token-file` or paired `--username` + `--password-file`
 (exchanges credentials via `POST /api/auth/login` and re-authenticates automatically on HTTP 401;
 mutually exclusive with `--token-file`), `--memory-limit-bytes` (the worker's `ByteBudget`),
-`--poll-interval-ms` (default 500; how often an idle worker polls), and `--allowed-backup-dir`
-(allowed root directory for local `mssql-bak` backup files; fails closed if omitted). `unbak-worker`
-defaults logging to `unbak_worker=info,warn` (overridable via `RUST_LOG`) and still ignores
-`UNBAK_KEK_FILE`. Workers never open an inbound port. The
+`--poll-interval-ms` (default 500; how often an idle worker polls), `--allowed-backup-dir`
+(allowed root directory for local `mssql-bak` backup files; fails closed if omitted), `--kek-file`
+(KEK file path for unwrapping KEK-protected credentials during worker-side probes; falls back to
+`UNBAK_KEK_FILE` when unset), and `--allow-private-probe-networks` (allows worker-side probes to
+reach RFC 1918, CGNAT, and IPv6 ULA private networks while keeping loopback, link-local, and cloud
+metadata addresses blocked). `unbak-worker` defaults logging to `unbak_worker=info,warn`
+(overridable via `RUST_LOG`). Workers never open an inbound port. The
 standalone binary's partition handler is still a no-op (it acknowledges leased partitions without
 writing data); the real decode → de-id → sink path is exercised by the end-to-end tests in
 `crates/unbak-worker/tests/`.

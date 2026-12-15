@@ -42,7 +42,8 @@ kek:
   # and worker.auth.mountPath (render fails closed if parent directories match or nest).
   # Note: unbak-server loads UNBAK_KEK_FILE via FileKekProvider::from_env()
   # (falls back to EphemeralKekProvider only when unset; fails closed at startup
-  # if configured and unreadable or invalid); unbak-worker still ignores UNBAK_KEK_FILE.
+  # if configured and unreadable or invalid); unbak-worker loads --kek-file or
+  # UNBAK_KEK_FILE for worker-side credential probes (ADR 0008).
   mountPath: "/run/secrets/unbak/kek/kek.json"
   # 288 decimal (0440 octal, -r--r-----): readable by non-root UID 65532 via
   # fsGroup: 65532 when Kubernetes mounts Secret files owned by root:<fsGroup>.
@@ -117,7 +118,8 @@ server:
       defaultMode: 288
     worker:
       # Optional (recommended): dedicated worker account with the built-in Operator role
-      # (catalog:read, connections:manage, pipelines:manage, pipelines:dry_run, runs:execute).
+      # (catalog:read, connections:manage, pipelines:manage, pipelines:dry_run, runs:execute,
+      # notifications:manage).
       # Set existingSecretName to a pre-created Secret holding the worker password (a separate
       # Secret from worker.auth.existingSecretName per Risk R7, holding the same password).
       # When set and worker.auth.username is empty, workers sign in as this user.
