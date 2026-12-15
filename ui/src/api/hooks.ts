@@ -609,9 +609,10 @@ export function usePolicyDecision() {
 // Pipelines and runs
 // ---------------------------------------------------------------------------------------------
 
-export function usePipelines() {
+export function usePipelines(enabled = true) {
   return useQuery({
     queryKey: ['pipelines'],
+    enabled,
     queryFn: ({ signal }) => apiCall('get', '/pipelines', { signal }),
   });
 }

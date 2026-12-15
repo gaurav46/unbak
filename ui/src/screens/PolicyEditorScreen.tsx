@@ -53,6 +53,7 @@ import type {
   SchemaChange,
   TargetMode,
 } from '../api/types';
+import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
 import { ColumnPreviewDrawer } from '../components/ColumnPreviewDrawer';
 import { EmptyState } from '../components/EmptyState';
@@ -90,6 +91,7 @@ import {
   policyExportFilename,
 } from '../lib/policyJson';
 import { formatClassificationLabel } from '../lib/presentation';
+import { formatRbacRequirement, getDisabledButtonGuidance } from '../lib/rbacGuidance';
 
 const COLUMN_ACTIONS = POLICY_COLUMN_ACTIONS;
 const ROW_OVERRIDE_ACTIONS = POLICY_ROW_OVERRIDE_ACTIONS;
@@ -141,6 +143,7 @@ export interface PolicyEditorScreenProps {
   onRegisterDirtyGuard?: (guard: PolicyDirtyGuard | null) => void;
   onRequestNavigation?: (action: () => void) => boolean;
   onOpenKeys?: () => void;
+  onSelectScreen?: (screen: ScreenId) => void;
 }
 
 export function PolicyEditorScreen({
@@ -151,9 +154,15 @@ export function PolicyEditorScreen({
   onRegisterDirtyGuard,
   onRequestNavigation,
   onOpenKeys,
+  onSelectScreen,
 }: PolicyEditorScreenProps = {}) {
   const { hasPermission } = useSession();
   const canAuthor = hasPermission('policies:author');
+  const newPolicyGuidance = getDisabledButtonGuidance(
+    'policies:author',
+    'policy-author-role-note',
+    'create or edit policies',
+  );
 
   const policiesQuery = usePolicies();
   const policies = useMemo(() => policiesQuery.data ?? [], [policiesQuery.data]);
@@ -193,12 +202,19 @@ export function PolicyEditorScreen({
                   {...triggerProps}
                   type="button"
                   disabled={!canAuthor}
+                  title={!canAuthor ? newPolicyGuidance.title : undefined}
+                  aria-describedby={!canAuthor ? newPolicyGuidance.ariaDescribedBy : undefined}
                   onClick={toggle}
-                  className="inline-flex items-center gap-1 rounded-full bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white whitespace-nowrap shrink-0 disabled:opacity-50"
+                  className="inline-flex items-center gap-1 rounded-full bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                   New Policy
                 </button>
+                {!canAuthor && (
+                  <span id={newPolicyGuidance.noteId} role="note" className="sr-only">
+                    {newPolicyGuidance.noteText}
+                  </span>
+                )}
               </div>
               {open && (
                 <div {...panelProps}>
@@ -207,6 +223,7 @@ export function PolicyEditorScreen({
                       setShowCreate(false);
                       handleSelectPolicy(created.id);
                     }}
+                    onSelectScreen={onSelectScreen}
                   />
                 </div>
               )}
@@ -229,7 +246,16 @@ export function PolicyEditorScreen({
                 compact
                 icon={<ShieldCheck className="h-4 w-4" />}
                 title="No policies"
-                description="Use New Policy above to create one."
+                description={
+                  canAuthor
+                    ? 'Use New Policy above to create one.'
+                    : 'No de-identification policies have been created yet.'
+                }
+                note={
+                  !canAuthor
+                    ? formatRbacRequirement('policies:author', 'create or edit policies')
+                    : undefined
+                }
               />
             </div>
           }
@@ -274,7 +300,16 @@ export function PolicyEditorScreen({
             <EmptyState
               icon={<ShieldCheck className="h-5 w-5" />}
               title="No policies yet"
-              description="Create your first deny-by-default policy to configure table allow-lists and column de-identification rules."
+              description={
+                canAuthor
+                  ? 'Create your first deny-by-default policy to configure table allow-lists and column de-identification rules.'
+                  : 'Deny-by-default policies define table allow-lists and column de-identification rules.'
+              }
+              note={
+                !canAuthor
+                  ? formatRbacRequirement('policies:author', 'create or edit policies')
+                  : undefined
+              }
               action={
                 canAuthor ? (
                   <ActionButton
@@ -294,9 +329,19 @@ export function PolicyEditorScreen({
   );
 }
 
-function CreatePolicyForm({ onCreated }: { onCreated: (policy: Policy) => void }) {
-  const connections = useConnections().data ?? [];
-  const sinks = useSinks().data ?? [];
+function CreatePolicyForm({
+  onCreated,
+  onSelectScreen,
+}: {
+  onCreated: (policy: Policy) => void;
+  onSelectScreen?: (screen: ScreenId) => void;
+}) {
+  const { hasPermission } = useSession();
+  const canManageConnections = hasPermission('connections:manage');
+  const connectionsQuery = useConnections();
+  const sinksQuery = useSinks();
+  const connections = connectionsQuery.data ?? [];
+  const sinks = sinksQuery.data ?? [];
   const createPolicy = useCreatePolicy();
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -305,6 +350,16 @@ function CreatePolicyForm({ onCreated }: { onCreated: (policy: Policy) => void }
   const [connectionId, setConnectionId] = useState('');
   const [sinkId, setSinkId] = useState('');
   const [error, setError] = useState<string | null>(null);
+
+  const missingConnections = !connectionsQuery.isLoading && connections.length === 0;
+  const missingSinks = !sinksQuery.isLoading && sinks.length === 0;
+  const missingPrerequisites = missingConnections || missingSinks;
+  const prerequisiteLabel =
+    missingConnections && missingSinks
+      ? 'a source connection and a target sink'
+      : missingConnections
+        ? 'a source connection'
+        : 'a target sink';
 
   const submit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -334,6 +389,27 @@ function CreatePolicyForm({ onCreated }: { onCreated: (policy: Policy) => void }
       aria-label="Create policy"
       className="border-b border-slate-200 bg-slate-50 p-3 space-y-2 text-xs"
     >
+      {missingPrerequisites && (
+        <div
+          role="note"
+          className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-600 space-y-1.5"
+        >
+          <p>Register {prerequisiteLabel} before creating a policy.</p>
+          {canManageConnections && onSelectScreen ? (
+            <button
+              type="button"
+              onClick={() => onSelectScreen('connections')}
+              className="font-semibold text-indigo-800 underline underline-offset-2 hover:text-indigo-900"
+            >
+              Go to Connections &amp; Snapshots
+            </button>
+          ) : (
+            <p className="text-[11px] text-slate-500">
+              {formatRbacRequirement('connections:manage', 'register sources and sinks')}
+            </p>
+          )}
+        </div>
+      )}
       <label className="block">
         <span className="font-medium text-slate-700">Name</span>
         <TextInput
@@ -377,28 +453,42 @@ function CreatePolicyForm({ onCreated }: { onCreated: (policy: Policy) => void }
         <span className="font-medium text-slate-700">Source connection</span>
         <Select
           value={connectionId}
+          disabled={connectionsQuery.isLoading || connections.length === 0}
           onChange={(e) => setConnectionId(e.target.value)}
           className="mt-1 w-full rounded-md px-2 py-1 text-xs"
         >
-          {connections.map((c) => (
-            <option key={c.id} value={c.id}>
-              {c.name}
-            </option>
-          ))}
+          {connectionsQuery.isLoading ? (
+            <option value="">Loading source connections…</option>
+          ) : connections.length === 0 ? (
+            <option value="">No source connections available</option>
+          ) : (
+            connections.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))
+          )}
         </Select>
       </label>
       <label className="block">
         <span className="font-medium text-slate-700">Sink</span>
         <Select
           value={sinkId}
+          disabled={sinksQuery.isLoading || sinks.length === 0}
           onChange={(e) => setSinkId(e.target.value)}
           className="mt-1 w-full rounded-md px-2 py-1 text-xs"
         >
-          {sinks.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.name}
-            </option>
-          ))}
+          {sinksQuery.isLoading ? (
+            <option value="">Loading target sinks…</option>
+          ) : sinks.length === 0 ? (
+            <option value="">No target sinks available</option>
+          ) : (
+            sinks.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))
+          )}
         </Select>
       </label>
       {error && (
@@ -408,6 +498,12 @@ function CreatePolicyForm({ onCreated }: { onCreated: (policy: Policy) => void }
       )}
       <ActionButton
         type="submit"
+        disabled={
+          connectionsQuery.isLoading ||
+          sinksQuery.isLoading ||
+          connections.length === 0 ||
+          sinks.length === 0
+        }
         pending={createPolicy.isPending}
         pendingLabel="Creating…"
         className="rounded-full px-2.5 py-1 text-xs font-semibold"
