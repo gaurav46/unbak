@@ -545,13 +545,15 @@ DO NOTHING
 RETURNING *;
 "#;
 
-/// List persisted schema changes with optional connection, snapshot, status, and severity filters.
+/// List persisted schema changes with optional connection, snapshot, status, severity, and pagination filters.
 ///
 /// Parameters:
 /// - `$1`: optional `connection_id` (`UUID`, nullable)
 /// - `$2`: optional `snapshot_id` (`UUID`, nullable)
 /// - `$3`: optional `status` (`TEXT`, nullable)
 /// - `$4`: optional `severity` (`TEXT`, nullable)
+/// - `$5`: `limit` (`BIGINT`)
+/// - `$6`: `offset` (`BIGINT`)
 pub const LIST_SCHEMA_CHANGES_SQL: &str = r#"
 SELECT id, connection_id, previous_snapshot_id, snapshot_id,
        schema_name, table_name, column_name, change_kind, severity, status,
@@ -567,7 +569,10 @@ ORDER BY detected_at DESC,
          CASE severity WHEN 'breaking' THEN 0 ELSE 1 END ASC,
          schema_name ASC,
          table_name ASC,
-         COALESCE(column_name, '') ASC;
+         COALESCE(column_name, '') ASC,
+         id ASC
+LIMIT $5
+OFFSET $6;
 "#;
 
 /// Update resolution status (`acknowledged` or `resolved`) for a schema change record.
@@ -786,6 +791,9 @@ mod tests {
         assert!(INSERT_SCHEMA_CHANGE_SQL.contains("INSERT INTO schema_changes"));
         assert!(INSERT_SCHEMA_CHANGE_SQL.contains("DO NOTHING"));
         assert!(LIST_SCHEMA_CHANGES_SQL.contains("FROM schema_changes"));
+        assert!(LIST_SCHEMA_CHANGES_SQL.contains("id ASC"));
+        assert!(LIST_SCHEMA_CHANGES_SQL.contains("LIMIT $5"));
+        assert!(LIST_SCHEMA_CHANGES_SQL.contains("OFFSET $6"));
         assert!(RESOLVE_SCHEMA_CHANGE_SQL.contains("UPDATE schema_changes"));
 
         // Migration 0011: custom sensitivity rule packs and `classifications:rules_manage`.

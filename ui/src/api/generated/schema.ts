@@ -907,7 +907,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List persisted schema drift records with optional connection, snapshot, status, and severity filters (catalog:read) */
+        /** List persisted schema drift records with optional connection, snapshot, status, severity, and pagination filters (catalog:read) */
         get: operations["listSchemaChanges"];
         put?: never;
         post?: never;
@@ -7315,6 +7315,10 @@ export interface operations {
                 snapshot_id?: string;
                 status?: components["schemas"]["SchemaChangeStatus"];
                 severity?: components["schemas"]["SchemaChangeSeverity"];
+                /** @description Maximum number of schema changes to return (default 100, max 500) */
+                limit?: number;
+                /** @description Zero-based starting offset into the canonical schema-change ordering (default 0) */
+                offset?: number;
             };
             header?: never;
             path?: never;

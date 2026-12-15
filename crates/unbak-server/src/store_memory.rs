@@ -2,6 +2,7 @@
 //! governance enforcement, granular RBAC permissions, NIST PQC (`ML-KEM-768` + `ML-DSA-65`),
 //! envelope-encrypted secret storage, and hash-chained + PQC-signed audit logging.
 
+use std::cmp::Reverse;
 use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -68,16 +69,17 @@ use crate::models::{
 };
 use crate::store::{
     ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
-    DEFAULT_RUNS_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
-    MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
-    MAX_RUNS_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser, RunListParams,
-    SchemaChangeListParams, builtin_classification_rule_packs, compute_schema_drift,
-    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
-    is_builtin_rule_pack_id, policy_definition_references_change, reject_credential_keys_in_config,
-    render_duckdb_views_sql, sanitize_error_detail, validate_api_token_request,
-    validate_connection_config, validate_custom_rule_pack, validate_object_store_url,
-    validate_password_strength, validate_policy_definition, validate_policy_definition_with_lookup,
-    validate_role_slug, validate_username,
+    DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER,
+    MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS,
+    MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUNS_PAGE_LIMIT, MAX_SCHEMA_CHANGES_PAGE_LIMIT,
+    MetadataStore, NewClassificationSuggestion, NewUser, RunListParams, SchemaChangeListParams,
+    builtin_classification_rule_packs, compute_schema_drift, format_schema_drift_warning,
+    has_full_admin_permissions, hash_policy_definition, is_builtin_rule_pack_id,
+    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
+    sanitize_error_detail, validate_api_token_request, validate_connection_config,
+    validate_custom_rule_pack, validate_object_store_url, validate_password_strength,
+    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
+    validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -887,6 +889,28 @@ struct ColumnCatalogLocation {
 type LatestConnectionClassifications =
     BTreeMap<String, BTreeMap<String, BTreeMap<String, (SnapshotOrderKey, ClassificationLabel)>>>;
 
+/// Canonical sort key for persisted schema changes:
+/// `(detected_at DESC, breaking before non_breaking, schema_name ASC, table_name ASC, column_name ASC, id ASC)`.
+type SchemaChangeOrderKey = (Reverse<Timestamp>, u8, String, String, Option<String>, Uuid);
+
+fn schema_change_severity_rank(severity: SchemaChangeSeverity) -> u8 {
+    match severity {
+        SchemaChangeSeverity::Breaking => 0,
+        SchemaChangeSeverity::NonBreaking => 1,
+    }
+}
+
+fn schema_change_order_key(change: &SchemaChange) -> SchemaChangeOrderKey {
+    (
+        Reverse(change.detected_at),
+        schema_change_severity_rank(change.severity),
+        change.schema_name.clone(),
+        change.table_name.clone(),
+        change.column_name.clone(),
+        change.id,
+    )
+}
+
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     users: BTreeMap<Uuid, StoredUser>,
@@ -905,8 +929,12 @@ struct StoreInner {
     active_discovery_by_connection: HashMap<Uuid, Uuid>,
     terminal_discovery_jobs: BTreeSet<(Timestamp, Uuid)>,
     discovery_jobs_by_connection: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
-    catalog_tables: BTreeMap<Uuid, Vec<CatalogTableDto>>,
+    catalog_tables: BTreeMap<Uuid, Arc<Vec<CatalogTableDto>>>,
     schema_changes: BTreeMap<Uuid, SchemaChange>,
+    unresolved_schema_changes_by_connection: BTreeMap<Uuid, BTreeSet<Uuid>>,
+    schema_changes_by_snapshot: BTreeMap<Uuid, BTreeSet<Uuid>>,
+    schema_changes_ordered: BTreeSet<SchemaChangeOrderKey>,
+    schema_changes_by_connection: BTreeMap<Uuid, BTreeSet<SchemaChangeOrderKey>>,
     column_locations: BTreeMap<Uuid, ColumnCatalogLocation>,
     latest_classifications_by_connection: BTreeMap<Uuid, LatestConnectionClassifications>,
     doc_entries: BTreeMap<String, DocEntry>,
@@ -1011,6 +1039,10 @@ impl StoreInner {
             discovery_jobs_by_connection: BTreeMap::new(),
             catalog_tables: BTreeMap::new(),
             schema_changes: BTreeMap::new(),
+            unresolved_schema_changes_by_connection: BTreeMap::new(),
+            schema_changes_by_snapshot: BTreeMap::new(),
+            schema_changes_ordered: BTreeSet::new(),
+            schema_changes_by_connection: BTreeMap::new(),
             column_locations: BTreeMap::new(),
             latest_classifications_by_connection: BTreeMap::new(),
             doc_entries: BTreeMap::new(),
@@ -1380,30 +1412,185 @@ impl StoreInner {
         }
     }
 
+    fn insert_schema_change(&mut self, change: SchemaChange) {
+        let id = change.id;
+        let connection_id = change.connection_id;
+        let snapshot_id = change.snapshot_id;
+        let status = change.status;
+        let order_key = schema_change_order_key(&change);
+
+        if let Some(prev) = self.schema_changes.insert(id, change) {
+            let prev_key = schema_change_order_key(&prev);
+            self.schema_changes_ordered.remove(&prev_key);
+            if let Some(by_conn) = self
+                .schema_changes_by_connection
+                .get_mut(&prev.connection_id)
+            {
+                by_conn.remove(&prev_key);
+                if by_conn.is_empty() {
+                    self.schema_changes_by_connection
+                        .remove(&prev.connection_id);
+                }
+            }
+            if let Some(by_snap) = self.schema_changes_by_snapshot.get_mut(&prev.snapshot_id) {
+                by_snap.remove(&prev.id);
+                if by_snap.is_empty() {
+                    self.schema_changes_by_snapshot.remove(&prev.snapshot_id);
+                }
+            }
+            if prev.status == SchemaChangeStatus::Unresolved
+                && let Some(unresolved) = self
+                    .unresolved_schema_changes_by_connection
+                    .get_mut(&prev.connection_id)
+            {
+                unresolved.remove(&prev.id);
+                if unresolved.is_empty() {
+                    self.unresolved_schema_changes_by_connection
+                        .remove(&prev.connection_id);
+                }
+            }
+        }
+
+        self.schema_changes_ordered.insert(order_key.clone());
+        self.schema_changes_by_connection
+            .entry(connection_id)
+            .or_default()
+            .insert(order_key);
+        self.schema_changes_by_snapshot
+            .entry(snapshot_id)
+            .or_default()
+            .insert(id);
+        if status == SchemaChangeStatus::Unresolved {
+            self.unresolved_schema_changes_by_connection
+                .entry(connection_id)
+                .or_default()
+                .insert(id);
+        }
+    }
+
+    fn set_schema_change_status(
+        &mut self,
+        change_id: Uuid,
+        status: SchemaChangeStatus,
+        resolved_by: Option<Uuid>,
+        resolved_at: Option<Timestamp>,
+        resolution_note: Option<String>,
+    ) -> Option<SchemaChange> {
+        let change = self.schema_changes.get_mut(&change_id)?;
+        let connection_id = change.connection_id;
+        change.status = status;
+        change.resolved_by = resolved_by;
+        change.resolved_at = resolved_at;
+        change.resolution_note = resolution_note;
+        let updated = change.clone();
+
+        if status == SchemaChangeStatus::Unresolved {
+            self.unresolved_schema_changes_by_connection
+                .entry(connection_id)
+                .or_default()
+                .insert(change_id);
+        } else if let Some(unresolved) = self
+            .unresolved_schema_changes_by_connection
+            .get_mut(&connection_id)
+        {
+            unresolved.remove(&change_id);
+            if unresolved.is_empty() {
+                self.unresolved_schema_changes_by_connection
+                    .remove(&connection_id);
+            }
+        }
+
+        Some(updated)
+    }
+
+    fn remove_schema_changes_for_connection(&mut self, connection_id: Uuid) {
+        self.unresolved_schema_changes_by_connection
+            .remove(&connection_id);
+        if let Some(keys) = self.schema_changes_by_connection.remove(&connection_id) {
+            for key in keys {
+                self.schema_changes_ordered.remove(&key);
+                let change_id = key.5;
+                if let Some(removed) = self.schema_changes.remove(&change_id)
+                    && let Some(by_snap) = self
+                        .schema_changes_by_snapshot
+                        .get_mut(&removed.snapshot_id)
+                {
+                    by_snap.remove(&change_id);
+                    if by_snap.is_empty() {
+                        self.schema_changes_by_snapshot.remove(&removed.snapshot_id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn latest_snapshot_id_for_connection(&self, connection_id: Uuid) -> Option<Uuid> {
+        self.snapshots
+            .values()
+            .filter(|s| s.connection_id == connection_id)
+            .max_by(|a, b| {
+                a.discovered_at
+                    .cmp(&b.discovered_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            })
+            .map(|s| s.id)
+    }
+
+    fn active_policy_fingerprint(&self, connection_id: Uuid) -> Vec<(Uuid, u32, String)> {
+        self.policies
+            .values()
+            .filter(|p| p.connection_id == connection_id)
+            .filter_map(|p| {
+                self.policy_versions
+                    .range((p.id, 0)..=(p.id, u32::MAX))
+                    .rev()
+                    .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                    .map(|(_, pv)| (p.id, pv.version, p.name.clone()))
+            })
+            .collect()
+    }
+
+    fn count_snapshot_schema_changes(&self, snapshot_id: Uuid) -> (u32, u32) {
+        let Some(ids) = self.schema_changes_by_snapshot.get(&snapshot_id) else {
+            return (0, 0);
+        };
+        let mut total = 0u32;
+        let mut breaking = 0u32;
+        for id in ids {
+            if let Some(change) = self.schema_changes.get(id) {
+                total = total.saturating_add(1);
+                if change.severity == SchemaChangeSeverity::Breaking {
+                    breaking = breaking.saturating_add(1);
+                }
+            }
+        }
+        (total, breaking)
+    }
+
     fn blocking_schema_change_ids(&self, pipeline: &Pipeline, pv: &PolicyVersion) -> Vec<Uuid> {
         if pipeline.drift_policy == DriftPolicy::Warn {
             return Vec::new();
         }
-        let mut blocking: Vec<Uuid> = self
-            .schema_changes
-            .values()
-            .filter(|c| {
-                c.connection_id == pipeline.connection_id
-                    && c.status == SchemaChangeStatus::Unresolved
-                    && match pipeline.drift_policy {
-                        DriftPolicy::Warn => false,
-                        DriftPolicy::BlockBreaking => {
-                            c.severity == SchemaChangeSeverity::Breaking
-                                && (policy_definition_references_change(&pv.definition, c)
-                                    || c.affected_policy_ids.contains(&pipeline.policy_id))
-                        }
-                        DriftPolicy::BlockAll => true,
-                    }
+        let Some(unresolved_ids) = self
+            .unresolved_schema_changes_by_connection
+            .get(&pipeline.connection_id)
+        else {
+            return Vec::new();
+        };
+        unresolved_ids
+            .iter()
+            .filter_map(|id| self.schema_changes.get(id))
+            .filter(|c| match pipeline.drift_policy {
+                DriftPolicy::Warn => false,
+                DriftPolicy::BlockBreaking => {
+                    c.severity == SchemaChangeSeverity::Breaking
+                        && (policy_definition_references_change(&pv.definition, c)
+                            || c.affected_policy_ids.contains(&pipeline.policy_id))
+                }
+                DriftPolicy::BlockAll => true,
             })
             .map(|c| c.id)
-            .collect();
-        blocking.sort();
-        blocking
+            .collect()
     }
 
     fn is_run_active(&self, run_id: Uuid) -> bool {
@@ -2351,6 +2538,398 @@ fn plan_deterministic_partitions(
     Ok((mode, out))
 }
 
+impl InMemoryStore {
+    #[allow(clippy::too_many_lines)]
+    async fn complete_discovery_job_inner<F, Fut>(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: CompleteDiscoveryJobRequest,
+        after_precompute_hook: F,
+    ) -> Result<CompleteDiscoveryJobResponse>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        if req.worker_id.trim().is_empty() || req.snapshot_key.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id and snapshot_key must be non-empty".to_owned(),
+            ));
+        }
+
+        // Phase 1: Under a brief read lock, check idempotency/lease/uniqueness and capture
+        // O(1) Arc handle to previous catalog tables + active policy snapshots so drift
+        // computation can run without holding the global write lock.
+        let (connection_id, precompute_inputs) = {
+            let guard = self.read()?;
+            let job = guard
+                .discovery_jobs
+                .get(&job_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "discovery_job",
+                    id: job_id.to_string(),
+                })?;
+
+            // Support idempotent completion retries from the same worker for the same snapshot key.
+            if job.status == DiscoveryJobStatus::Completed
+                && job.lease_owner.as_deref() == Some(req.worker_id.as_str())
+                && let Some(existing_snap_id) = job.snapshot_id
+                && let Some(existing_snap) = guard.snapshots.get(&existing_snap_id)
+                && existing_snap.snapshot_key == req.snapshot_key
+            {
+                let (existing_total, existing_breaking) =
+                    guard.count_snapshot_schema_changes(existing_snap_id);
+                return Ok(CompleteDiscoveryJobResponse {
+                    job: job.clone(),
+                    snapshot: existing_snap.clone(),
+                    schema_changes_detected: existing_total,
+                    breaking_changes_detected: existing_breaking,
+                    idempotent_retry: true,
+                });
+            }
+
+            if job.status != DiscoveryJobStatus::Leased
+                || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
+            {
+                return Err(ServerError::Conflict(
+                    "discovery job lease is not owned by this worker".to_owned(),
+                ));
+            }
+            let connection_id = job.connection_id;
+
+            if !guard.connections.contains_key(&connection_id) {
+                return Err(ServerError::NotFound {
+                    resource: "connection",
+                    id: connection_id.to_string(),
+                });
+            }
+
+            // Enforce PostgreSQL `UNIQUE (connection_id, snapshot_key)` early before doing work.
+            if guard
+                .snapshots
+                .values()
+                .any(|s| s.connection_id == connection_id && s.snapshot_key == req.snapshot_key)
+            {
+                return Err(ServerError::Conflict(format!(
+                    "snapshot `{}` is already registered for connection `{connection_id}`",
+                    req.snapshot_key
+                )));
+            }
+
+            let previous_snapshot_id = guard.latest_snapshot_id_for_connection(connection_id);
+            let precompute_inputs = previous_snapshot_id.map(|prev_snap_id| {
+                let prev_tables = guard
+                    .catalog_tables
+                    .get(&prev_snap_id)
+                    .map(Arc::clone)
+                    .unwrap_or_else(|| Arc::new(Vec::new()));
+                let owned_policies: Vec<(Policy, PolicyVersion)> = guard
+                    .policies
+                    .values()
+                    .filter(|p| p.connection_id == connection_id)
+                    .filter_map(|p| {
+                        guard
+                            .policy_versions
+                            .range((p.id, 0)..=(p.id, u32::MAX))
+                            .rev()
+                            .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                            .map(|(_, pv)| (p.clone(), pv.clone()))
+                    })
+                    .collect();
+                let policy_fingerprint: Vec<(Uuid, u32, String)> = owned_policies
+                    .iter()
+                    .map(|(p, pv)| (p.id, pv.version, p.name.clone()))
+                    .collect();
+                (
+                    prev_snap_id,
+                    prev_tables,
+                    owned_policies,
+                    policy_fingerprint,
+                )
+            });
+
+            (connection_id, precompute_inputs)
+        };
+
+        // Unlocked phase: prepare column lookup map, snapshot hash, and compute schema drift
+        // without holding any store lock.
+        let new_tables = Arc::new(req.tables);
+        let mut column_ids: HashMap<(String, String), Uuid> = HashMap::new();
+        for table in new_tables.iter() {
+            let table_ref = format!("{}.{}", table.schema_name, table.table_name);
+            for col in &table.columns {
+                column_ids.insert((table_ref.clone(), col.name.clone()), col.id);
+            }
+        }
+        let tables_discovered = u32::try_from(new_tables.len()).unwrap_or(u32::MAX);
+
+        let snapshot_id = Uuid::new_v4();
+        let precompute_ts = Timestamp::now();
+        let mut snap_hasher = Sha256::new();
+        snap_hasher.update(connection_id.as_bytes());
+        snap_hasher.update(req.snapshot_key.as_bytes());
+        let content_hash = hex::encode(snap_hasher.finalize());
+
+        let precomputed_prev_snapshot_id = precompute_inputs.as_ref().map(|(id, _, _, _)| *id);
+        let precomputed_policy_fingerprint: Vec<(Uuid, u32, String)> = precompute_inputs
+            .as_ref()
+            .map(|(_, _, _, fp)| fp.clone())
+            .unwrap_or_default();
+        let precomputed_drift: Vec<SchemaChange> =
+            if let Some((prev_snap_id, ref prev_tables, ref owned_policies, _)) = precompute_inputs
+            {
+                let active_policies: Vec<ActivePolicyContext<'_>> = owned_policies
+                    .iter()
+                    .map(|(p, pv)| ActivePolicyContext {
+                        policy: p,
+                        version: pv,
+                    })
+                    .collect();
+                compute_schema_drift(
+                    connection_id,
+                    prev_snap_id,
+                    snapshot_id,
+                    prev_tables,
+                    &new_tables,
+                    &active_policies,
+                    precompute_ts,
+                )
+            } else {
+                Vec::new()
+            };
+
+        // Hook point used by unit tests to inject concurrent mutations (e.g., policy approval)
+        // during the unlocked window before Phase 2 revalidation.
+        after_precompute_hook().await;
+
+        // Phase 2: Perform lease verification, idempotency check, revalidation, snapshot +
+        // drift + suggestion registration, job completion, and audit enqueue atomically under
+        // a single write lock so a losing worker in a lease-expiry race can never persist
+        // orphaned snapshots, drift records, or suggestions.
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (response, audit_rx) = {
+            let mut guard = self.write()?;
+            let connection_id = {
+                let job = guard
+                    .discovery_jobs
+                    .get(&job_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "discovery_job",
+                        id: job_id.to_string(),
+                    })?;
+
+                // Re-check idempotent completion retries from the same worker for the same snapshot key.
+                if job.status == DiscoveryJobStatus::Completed
+                    && job.lease_owner.as_deref() == Some(req.worker_id.as_str())
+                    && let Some(existing_snap_id) = job.snapshot_id
+                    && let Some(existing_snap) = guard.snapshots.get(&existing_snap_id)
+                    && existing_snap.snapshot_key == req.snapshot_key
+                {
+                    let (existing_total, existing_breaking) =
+                        guard.count_snapshot_schema_changes(existing_snap_id);
+                    return Ok(CompleteDiscoveryJobResponse {
+                        job: job.clone(),
+                        snapshot: existing_snap.clone(),
+                        schema_changes_detected: existing_total,
+                        breaking_changes_detected: existing_breaking,
+                        idempotent_retry: true,
+                    });
+                }
+
+                if job.status != DiscoveryJobStatus::Leased
+                    || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
+                {
+                    return Err(ServerError::Conflict(
+                        "discovery job lease is not owned by this worker".to_owned(),
+                    ));
+                }
+                job.connection_id
+            };
+
+            if !guard.connections.contains_key(&connection_id) {
+                return Err(ServerError::NotFound {
+                    resource: "connection",
+                    id: connection_id.to_string(),
+                });
+            }
+
+            // Enforce PostgreSQL `UNIQUE (connection_id, snapshot_key)` before mutating any state.
+            if guard
+                .snapshots
+                .values()
+                .any(|s| s.connection_id == connection_id && s.snapshot_key == req.snapshot_key)
+            {
+                return Err(ServerError::Conflict(format!(
+                    "snapshot `{}` is already registered for connection `{connection_id}`",
+                    req.snapshot_key
+                )));
+            }
+
+            let now = Timestamp::now();
+            // Revalidate previous snapshot and active approved policy versions before committing.
+            let current_previous_snapshot_id =
+                guard.latest_snapshot_id_for_connection(connection_id);
+            let inputs_unchanged = current_previous_snapshot_id == precomputed_prev_snapshot_id
+                && (current_previous_snapshot_id.is_none()
+                    || guard.active_policy_fingerprint(connection_id)
+                        == precomputed_policy_fingerprint);
+
+            let detected = if inputs_unchanged {
+                let mut changes = precomputed_drift;
+                for change in &mut changes {
+                    change.detected_at = now;
+                }
+                changes
+            } else if let Some(prev_snap_id) = current_previous_snapshot_id {
+                let empty_tables: Vec<CatalogTableDto> = Vec::new();
+                let prev_tables: &[CatalogTableDto] = guard
+                    .catalog_tables
+                    .get(&prev_snap_id)
+                    .map_or(&empty_tables, |t| t.as_slice());
+                let active_policies: Vec<ActivePolicyContext<'_>> = guard
+                    .policies
+                    .values()
+                    .filter(|p| p.connection_id == connection_id)
+                    .filter_map(|p| {
+                        guard
+                            .policy_versions
+                            .range((p.id, 0)..=(p.id, u32::MAX))
+                            .rev()
+                            .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                            .map(|(_, pv)| ActivePolicyContext {
+                                policy: p,
+                                version: pv,
+                            })
+                    })
+                    .collect();
+                compute_schema_drift(
+                    connection_id,
+                    prev_snap_id,
+                    snapshot_id,
+                    prev_tables,
+                    &new_tables,
+                    &active_policies,
+                    now,
+                )
+            } else {
+                Vec::new()
+            };
+
+            let snapshot = SourceSnapshot {
+                id: snapshot_id,
+                connection_id,
+                snapshot_key: req.snapshot_key,
+                database_name: req.database_name,
+                backup_lsn: req.backup_lsn,
+                content_hash: Some(content_hash),
+                discovered_at: now,
+            };
+            guard.snapshots.insert(snapshot.id, snapshot.clone());
+            guard.index_snapshot_catalog(&snapshot, &new_tables);
+            guard.catalog_tables.insert(snapshot.id, new_tables);
+
+            let mut schema_changes_detected = 0u32;
+            let mut breaking_changes_detected = 0u32;
+            for change in detected {
+                schema_changes_detected = schema_changes_detected.saturating_add(1);
+                if change.severity == SchemaChangeSeverity::Breaking {
+                    breaking_changes_detected = breaking_changes_detected.saturating_add(1);
+                }
+                guard.insert_schema_change(change);
+            }
+
+            let mut suggestions_registered = 0u32;
+            for reported in req.suggestions {
+                let Some(&column_id) =
+                    column_ids.get(&(reported.table_ref.clone(), reported.column_name.clone()))
+                else {
+                    continue;
+                };
+                let suggestion_id = Uuid::new_v4();
+                let mut hasher = Sha256::new();
+                hasher.update(snapshot.id.as_bytes());
+                hasher.update(column_id.as_bytes());
+                hasher.update(reported.detector.as_bytes());
+                hasher.update(reported.suggested_label.as_str().as_bytes());
+                let evidence_hash = hex::encode(hasher.finalize());
+
+                let record = ClassificationSuggestion {
+                    id: suggestion_id,
+                    snapshot_id: snapshot.id,
+                    column_id,
+                    table_ref: reported.table_ref,
+                    column_name: reported.column_name,
+                    suggested_label: reported.suggested_label,
+                    detector: reported.detector,
+                    score: reported.score.clamp(0.0, 1.0),
+                    match_rate: reported.match_rate.map(|r| r.clamp(0.0, 1.0)),
+                    evidence_hash,
+                    masked_samples: reported.masked_samples,
+                    status: SuggestionStatus::Pending,
+                    approved_classification: None,
+                };
+                guard.suggestions.insert(suggestion_id, record);
+                guard
+                    .unmasked_samples
+                    .insert(suggestion_id, Sensitive::new(Zeroizing::new(Vec::new())));
+                suggestions_registered = suggestions_registered.saturating_add(1);
+            }
+
+            let (old_exp, created_at, job) = {
+                let job = guard
+                    .discovery_jobs
+                    .get_mut(&job_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "discovery_job",
+                        id: job_id.to_string(),
+                    })?;
+                let old_exp = job.lease_expires_at;
+                let created_at = job.created_at;
+                job.status = DiscoveryJobStatus::Completed;
+                job.lease_expires_at = None;
+                job.snapshot_id = Some(snapshot.id);
+                job.tables_discovered = tables_discovered;
+                job.suggestions_registered = suggestions_registered;
+                job.error_detail = None;
+                job.finished_at = Some(now);
+                (old_exp, created_at, job.clone())
+            };
+            guard.mark_discovery_job_terminal(job_id, connection_id, created_at, old_exp);
+
+            let audit_rx = audit_permit.enqueue(AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "discovery.complete".to_owned(),
+                resource_kind: "discovery_job".to_owned(),
+                resource_id: job.id.to_string(),
+                metadata: json!({
+                    "connection_id": connection_id,
+                    "snapshot_id": snapshot.id,
+                    "snapshot_key": snapshot.snapshot_key,
+                    "worker_id": req.worker_id,
+                    "tables_discovered": tables_discovered,
+                    "suggestions_registered": suggestions_registered,
+                    "schema_changes_detected": schema_changes_detected,
+                    "breaking_changes_detected": breaking_changes_detected,
+                }),
+            });
+
+            (
+                CompleteDiscoveryJobResponse {
+                    job,
+                    snapshot,
+                    schema_changes_detected,
+                    breaking_changes_detected,
+                    idempotent_retry: false,
+                },
+                audit_rx,
+            )
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(response)
+    }
+}
+
 #[async_trait]
 impl MetadataStore for InMemoryStore {
     async fn create_user(&self, user: NewUser) -> Result<UserProfile> {
@@ -2739,9 +3318,7 @@ impl MetadataStore for InMemoryStore {
                 }
                 guard.connections.remove(&connection_id);
                 guard.remove_discovery_jobs_for_connection(connection_id);
-                guard
-                    .schema_changes
-                    .retain(|_, c| c.connection_id != connection_id);
+                guard.remove_schema_changes_for_connection(connection_id);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -3266,7 +3843,7 @@ impl MetadataStore for InMemoryStore {
         };
         guard.snapshots.insert(snapshot.id, snapshot.clone());
         guard.index_snapshot_catalog(&snapshot, &tables);
-        guard.catalog_tables.insert(snapshot.id, tables);
+        guard.catalog_tables.insert(snapshot.id, Arc::new(tables));
         Ok(snapshot)
     }
 
@@ -3532,260 +4109,8 @@ impl MetadataStore for InMemoryStore {
         job_id: Uuid,
         req: CompleteDiscoveryJobRequest,
     ) -> Result<CompleteDiscoveryJobResponse> {
-        if req.worker_id.trim().is_empty() || req.snapshot_key.trim().is_empty() {
-            return Err(ServerError::Validation(
-                "worker_id and snapshot_key must be non-empty".to_owned(),
-            ));
-        }
-
-        // Perform lease verification, idempotency check, snapshot + suggestion registration, job
-        // completion, and audit enqueue atomically under a single write lock so a losing worker in
-        // a lease-expiry race can never persist orphaned snapshots or suggestions.
-        let audit_permit = self.reserve_audit_slot().await?;
-        let (response, audit_rx) = {
-            let mut guard = self.write()?;
-            let connection_id = {
-                let job = guard
-                    .discovery_jobs
-                    .get(&job_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "discovery_job",
-                        id: job_id.to_string(),
-                    })?;
-
-                // Support idempotent completion retries from the same worker for the same snapshot key.
-                if job.status == DiscoveryJobStatus::Completed
-                    && job.lease_owner.as_deref() == Some(req.worker_id.as_str())
-                    && let Some(existing_snap_id) = job.snapshot_id
-                    && let Some(existing_snap) = guard.snapshots.get(&existing_snap_id)
-                    && existing_snap.snapshot_key == req.snapshot_key
-                {
-                    let mut existing_total = 0u32;
-                    let mut existing_breaking = 0u32;
-                    for change in guard.schema_changes.values() {
-                        if change.snapshot_id == existing_snap_id {
-                            existing_total = existing_total.saturating_add(1);
-                            if change.severity == SchemaChangeSeverity::Breaking {
-                                existing_breaking = existing_breaking.saturating_add(1);
-                            }
-                        }
-                    }
-                    return Ok(CompleteDiscoveryJobResponse {
-                        job: job.clone(),
-                        snapshot: existing_snap.clone(),
-                        schema_changes_detected: existing_total,
-                        breaking_changes_detected: existing_breaking,
-                        idempotent_retry: true,
-                    });
-                }
-
-                if job.status != DiscoveryJobStatus::Leased
-                    || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
-                {
-                    return Err(ServerError::Conflict(
-                        "discovery job lease is not owned by this worker".to_owned(),
-                    ));
-                }
-                job.connection_id
-            };
-
-            if !guard.connections.contains_key(&connection_id) {
-                return Err(ServerError::NotFound {
-                    resource: "connection",
-                    id: connection_id.to_string(),
-                });
-            }
-
-            // Enforce PostgreSQL `UNIQUE (connection_id, snapshot_key)` before mutating any state.
-            if guard
-                .snapshots
-                .values()
-                .any(|s| s.connection_id == connection_id && s.snapshot_key == req.snapshot_key)
-            {
-                return Err(ServerError::Conflict(format!(
-                    "snapshot `{}` is already registered for connection `{connection_id}`",
-                    req.snapshot_key
-                )));
-            }
-
-            let mut column_ids: HashMap<(String, String), Uuid> = HashMap::new();
-            for table in &req.tables {
-                let table_ref = format!("{}.{}", table.schema_name, table.table_name);
-                for col in &table.columns {
-                    column_ids.insert((table_ref.clone(), col.name.clone()), col.id);
-                }
-            }
-            let tables_discovered = u32::try_from(req.tables.len()).unwrap_or(u32::MAX);
-
-            let now = Timestamp::now();
-            // Identify the connection's immediately preceding snapshot before inserting the new one.
-            // First snapshot for a connection cleanly produces zero drift records.
-            let previous_snapshot_id = guard
-                .snapshots
-                .values()
-                .filter(|s| s.connection_id == connection_id)
-                .max_by(|a, b| {
-                    a.discovered_at
-                        .cmp(&b.discovered_at)
-                        .then_with(|| a.id.cmp(&b.id))
-                })
-                .map(|s| s.id);
-
-            let mut snap_hasher = Sha256::new();
-            snap_hasher.update(connection_id.as_bytes());
-            snap_hasher.update(req.snapshot_key.as_bytes());
-            let content_hash = hex::encode(snap_hasher.finalize());
-
-            let snapshot = SourceSnapshot {
-                id: Uuid::new_v4(),
-                connection_id,
-                snapshot_key: req.snapshot_key,
-                database_name: req.database_name,
-                backup_lsn: req.backup_lsn,
-                content_hash: Some(content_hash),
-                discovered_at: now,
-            };
-            guard.snapshots.insert(snapshot.id, snapshot.clone());
-            guard.index_snapshot_catalog(&snapshot, &req.tables);
-            guard.catalog_tables.insert(snapshot.id, req.tables);
-
-            // Compute and persist schema drift against the immediately preceding snapshot.
-            let mut schema_changes_detected = 0u32;
-            let mut breaking_changes_detected = 0u32;
-            if let Some(prev_snap_id) = previous_snapshot_id {
-                let prev_tables = guard
-                    .catalog_tables
-                    .get(&prev_snap_id)
-                    .cloned()
-                    .unwrap_or_default();
-                let new_tables = guard
-                    .catalog_tables
-                    .get(&snapshot.id)
-                    .cloned()
-                    .unwrap_or_default();
-                let active_policies: Vec<ActivePolicyContext<'_>> = guard
-                    .policies
-                    .values()
-                    .filter(|p| p.connection_id == connection_id)
-                    .filter_map(|p| {
-                        guard
-                            .policy_versions
-                            .range((p.id, 0)..=(p.id, u32::MAX))
-                            .rev()
-                            .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
-                            .map(|(_, pv)| ActivePolicyContext {
-                                policy: p,
-                                version: pv,
-                            })
-                    })
-                    .collect();
-                let detected = compute_schema_drift(
-                    connection_id,
-                    prev_snap_id,
-                    snapshot.id,
-                    &prev_tables,
-                    &new_tables,
-                    &active_policies,
-                    now,
-                );
-                for change in detected {
-                    schema_changes_detected = schema_changes_detected.saturating_add(1);
-                    if change.severity == SchemaChangeSeverity::Breaking {
-                        breaking_changes_detected = breaking_changes_detected.saturating_add(1);
-                    }
-                    guard.schema_changes.insert(change.id, change);
-                }
-            }
-
-            let mut suggestions_registered = 0u32;
-            for reported in req.suggestions {
-                let Some(&column_id) =
-                    column_ids.get(&(reported.table_ref.clone(), reported.column_name.clone()))
-                else {
-                    continue;
-                };
-                let suggestion_id = Uuid::new_v4();
-                let mut hasher = Sha256::new();
-                hasher.update(snapshot.id.as_bytes());
-                hasher.update(column_id.as_bytes());
-                hasher.update(reported.detector.as_bytes());
-                hasher.update(reported.suggested_label.as_str().as_bytes());
-                let evidence_hash = hex::encode(hasher.finalize());
-
-                let record = ClassificationSuggestion {
-                    id: suggestion_id,
-                    snapshot_id: snapshot.id,
-                    column_id,
-                    table_ref: reported.table_ref,
-                    column_name: reported.column_name,
-                    suggested_label: reported.suggested_label,
-                    detector: reported.detector,
-                    score: reported.score.clamp(0.0, 1.0),
-                    match_rate: reported.match_rate.map(|r| r.clamp(0.0, 1.0)),
-                    evidence_hash,
-                    masked_samples: reported.masked_samples,
-                    status: SuggestionStatus::Pending,
-                    approved_classification: None,
-                };
-                guard.suggestions.insert(suggestion_id, record);
-                guard
-                    .unmasked_samples
-                    .insert(suggestion_id, Sensitive::new(Zeroizing::new(Vec::new())));
-                suggestions_registered = suggestions_registered.saturating_add(1);
-            }
-
-            let (old_exp, created_at, job) = {
-                let job = guard
-                    .discovery_jobs
-                    .get_mut(&job_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "discovery_job",
-                        id: job_id.to_string(),
-                    })?;
-                let old_exp = job.lease_expires_at;
-                let created_at = job.created_at;
-                job.status = DiscoveryJobStatus::Completed;
-                job.lease_expires_at = None;
-                job.snapshot_id = Some(snapshot.id);
-                job.tables_discovered = tables_discovered;
-                job.suggestions_registered = suggestions_registered;
-                job.error_detail = None;
-                job.finished_at = Some(now);
-                (old_exp, created_at, job.clone())
-            };
-            guard.mark_discovery_job_terminal(job_id, connection_id, created_at, old_exp);
-
-            let audit_rx = audit_permit.enqueue(AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "discovery.complete".to_owned(),
-                resource_kind: "discovery_job".to_owned(),
-                resource_id: job.id.to_string(),
-                metadata: json!({
-                    "connection_id": connection_id,
-                    "snapshot_id": snapshot.id,
-                    "snapshot_key": snapshot.snapshot_key,
-                    "worker_id": req.worker_id,
-                    "tables_discovered": tables_discovered,
-                    "suggestions_registered": suggestions_registered,
-                    "schema_changes_detected": schema_changes_detected,
-                    "breaking_changes_detected": breaking_changes_detected,
-                }),
-            });
-
-            (
-                CompleteDiscoveryJobResponse {
-                    job,
-                    snapshot,
-                    schema_changes_detected,
-                    breaking_changes_detected,
-                    idempotent_retry: false,
-                },
-                audit_rx,
-            )
-        };
-        await_audit_entry(audit_rx).await?;
-        Ok(response)
+        self.complete_discovery_job_inner(actor, job_id, req, || async {})
+            .await
     }
 
     async fn fail_discovery_job(
@@ -3859,7 +4184,7 @@ impl MetadataStore for InMemoryStore {
         let mut tables = guard
             .catalog_tables
             .get(&snapshot_id)
-            .cloned()
+            .map(|t| (**t).clone())
             .unwrap_or_default();
 
         // Hydrate live documentation descriptions and latest approved classifications.
@@ -3886,36 +4211,66 @@ impl MetadataStore for InMemoryStore {
         &self,
         params: SchemaChangeListParams,
     ) -> Result<Vec<SchemaChange>> {
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT)
+            .clamp(1, MAX_SCHEMA_CHANGES_PAGE_LIMIT);
+        let offset = params.offset.unwrap_or(0);
         let guard = self.read()?;
-        let mut results: Vec<SchemaChange> = guard
-            .schema_changes
-            .values()
+
+        if let Some(snapshot_id) = params.snapshot_id {
+            let Some(ids) = guard.schema_changes_by_snapshot.get(&snapshot_id) else {
+                return Ok(Vec::new());
+            };
+            let mut matches: Vec<&SchemaChange> = ids
+                .iter()
+                .filter_map(|id| guard.schema_changes.get(id))
+                .filter(|c| {
+                    params
+                        .connection_id
+                        .is_none_or(|cid| c.connection_id == cid)
+                        && params.status.is_none_or(|st| c.status == st)
+                        && params.severity.is_none_or(|sev| c.severity == sev)
+                })
+                .collect();
+            matches.sort_by(|a, b| {
+                b.detected_at
+                    .cmp(&a.detected_at)
+                    .then_with(|| {
+                        schema_change_severity_rank(a.severity)
+                            .cmp(&schema_change_severity_rank(b.severity))
+                    })
+                    .then_with(|| a.schema_name.cmp(&b.schema_name))
+                    .then_with(|| a.table_name.cmp(&b.table_name))
+                    .then_with(|| a.column_name.cmp(&b.column_name))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            return Ok(matches
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .cloned()
+                .collect());
+        }
+
+        let index: Option<&BTreeSet<SchemaChangeOrderKey>> = match params.connection_id {
+            Some(connection_id) => guard.schema_changes_by_connection.get(&connection_id),
+            None => Some(&guard.schema_changes_ordered),
+        };
+        let Some(index) = index else {
+            return Ok(Vec::new());
+        };
+        Ok(index
+            .iter()
+            .filter_map(|key| guard.schema_changes.get(&key.5))
             .filter(|c| {
-                params
-                    .connection_id
-                    .is_none_or(|cid| c.connection_id == cid)
-                    && params.snapshot_id.is_none_or(|sid| c.snapshot_id == sid)
-                    && params.status.is_none_or(|st| c.status == st)
+                params.status.is_none_or(|st| c.status == st)
                     && params.severity.is_none_or(|sev| c.severity == sev)
             })
+            .skip(offset)
+            .take(limit)
             .cloned()
-            .collect();
-        results.sort_by(|a, b| {
-            b.detected_at
-                .cmp(&a.detected_at)
-                .then_with(|| {
-                    let rank = |s: SchemaChangeSeverity| match s {
-                        SchemaChangeSeverity::Breaking => 0u8,
-                        SchemaChangeSeverity::NonBreaking => 1u8,
-                    };
-                    rank(a.severity).cmp(&rank(b.severity))
-                })
-                .then_with(|| a.schema_name.cmp(&b.schema_name))
-                .then_with(|| a.table_name.cmp(&b.table_name))
-                .then_with(|| a.column_name.cmp(&b.column_name))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        Ok(results)
+            .collect())
     }
 
     async fn resolve_schema_change(
@@ -3951,20 +4306,19 @@ impl MetadataStore for InMemoryStore {
         let audit_permit = self.reserve_audit_slot().await?;
         let (updated, audit_rx) = {
             let mut guard = self.write()?;
-            let change = guard
-                .schema_changes
-                .get_mut(&change_id)
+            let now = Timestamp::now();
+            let updated = guard
+                .set_schema_change_status(
+                    change_id,
+                    req.status,
+                    Some(actor.id()),
+                    Some(now),
+                    clean_note.clone(),
+                )
                 .ok_or(ServerError::NotFound {
                     resource: "schema_change",
                     id: change_id.to_string(),
                 })?;
-
-            let now = Timestamp::now();
-            change.status = req.status;
-            change.resolved_by = Some(actor.id());
-            change.resolved_at = Some(now);
-            change.resolution_note = clean_note.clone();
-            let updated = change.clone();
 
             let audit_rx = audit_permit.enqueue(AuditEvent {
                 actor_id: Some(actor.id()),
@@ -4827,40 +5181,53 @@ impl MetadataStore for InMemoryStore {
                 // approved policy version.
                 let auto_resolve_now = Timestamp::now();
                 let mut auto_resolved_drift_ids: Vec<Uuid> = Vec::new();
-                for change in guard.schema_changes.values_mut() {
-                    if change.connection_id != connection_id
-                        || change.status != SchemaChangeStatus::Unresolved
-                    {
-                        continue;
-                    }
-                    let only_this_or_no_other_policy = change
-                        .affected_policy_ids
-                        .iter()
-                        .all(|pid| *pid == policy_id);
-                    if !only_this_or_no_other_policy {
-                        continue;
-                    }
-                    let addressed = match change.change_kind {
-                        SchemaChangeKind::TableRemoved | SchemaChangeKind::ColumnRemoved => {
-                            change.affected_policy_ids.contains(&policy_id)
-                                && !policy_definition_references_change(&updated.definition, change)
-                        }
-                        SchemaChangeKind::TypeChanged
-                        | SchemaChangeKind::NullabilityChanged
-                        | SchemaChangeKind::PrimaryKeyChanged => {
-                            change.affected_policy_ids.contains(&policy_id)
-                        }
-                        SchemaChangeKind::TableAdded | SchemaChangeKind::ColumnAdded => {
-                            policy_definition_references_change(&updated.definition, change)
+                let candidate_ids: Vec<Uuid> = guard
+                    .unresolved_schema_changes_by_connection
+                    .get(&connection_id)
+                    .map(|ids| ids.iter().copied().collect())
+                    .unwrap_or_default();
+                let resolution_note = format!("Auto-resolved by approving policy v{version}");
+                for change_id in candidate_ids {
+                    let addressed = {
+                        let Some(change) = guard.schema_changes.get(&change_id) else {
+                            continue;
+                        };
+                        let only_this_or_no_other_policy = change
+                            .affected_policy_ids
+                            .iter()
+                            .all(|pid| *pid == policy_id);
+                        if !only_this_or_no_other_policy {
+                            false
+                        } else {
+                            match change.change_kind {
+                                SchemaChangeKind::TableRemoved
+                                | SchemaChangeKind::ColumnRemoved => {
+                                    change.affected_policy_ids.contains(&policy_id)
+                                        && !policy_definition_references_change(
+                                            &updated.definition,
+                                            change,
+                                        )
+                                }
+                                SchemaChangeKind::TypeChanged
+                                | SchemaChangeKind::NullabilityChanged
+                                | SchemaChangeKind::PrimaryKeyChanged => {
+                                    change.affected_policy_ids.contains(&policy_id)
+                                }
+                                SchemaChangeKind::TableAdded | SchemaChangeKind::ColumnAdded => {
+                                    policy_definition_references_change(&updated.definition, change)
+                                }
+                            }
                         }
                     };
                     if addressed {
-                        change.status = SchemaChangeStatus::Resolved;
-                        change.resolved_by = Some(actor.id());
-                        change.resolved_at = Some(auto_resolve_now);
-                        change.resolution_note =
-                            Some(format!("Auto-resolved by approving policy v{version}"));
-                        auto_resolved_drift_ids.push(change.id);
+                        guard.set_schema_change_status(
+                            change_id,
+                            SchemaChangeStatus::Resolved,
+                            Some(actor.id()),
+                            Some(auto_resolve_now),
+                            Some(resolution_note.clone()),
+                        );
+                        auto_resolved_drift_ids.push(change_id);
                     }
                 }
                 let audit_event = AuditEvent {
@@ -5950,23 +6317,22 @@ impl MetadataStore for InMemoryStore {
         let estimated_bytes = estimated_rows.saturating_mul(256);
 
         let mut drift_changes: Vec<&SchemaChange> = guard
-            .schema_changes
-            .values()
-            .filter(|c| {
-                c.connection_id == pipeline.connection_id
-                    && c.status == SchemaChangeStatus::Unresolved
-                    && (pipeline.drift_policy == DriftPolicy::BlockAll
-                        || policy_definition_references_change(&pv.definition, c)
-                        || c.affected_policy_ids.contains(&pipeline.policy_id))
+            .unresolved_schema_changes_by_connection
+            .get(&pipeline.connection_id)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| guard.schema_changes.get(id))
+                    .filter(|c| {
+                        pipeline.drift_policy == DriftPolicy::BlockAll
+                            || policy_definition_references_change(&pv.definition, c)
+                            || c.affected_policy_ids.contains(&pipeline.policy_id)
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
         drift_changes.sort_by(|a, b| {
-            let rank = |s: SchemaChangeSeverity| match s {
-                SchemaChangeSeverity::Breaking => 0u8,
-                SchemaChangeSeverity::NonBreaking => 1u8,
-            };
-            rank(a.severity)
-                .cmp(&rank(b.severity))
+            schema_change_severity_rank(a.severity)
+                .cmp(&schema_change_severity_rank(b.severity))
                 .then_with(|| a.schema_name.cmp(&b.schema_name))
                 .then_with(|| a.table_name.cmp(&b.table_name))
                 .then_with(|| a.column_name.cmp(&b.column_name))
@@ -12105,7 +12471,7 @@ mod tests {
             )];
             guard.snapshots.insert(snap0.id, snap0.clone());
             guard.index_snapshot_catalog(&snap0, &tables0);
-            guard.catalog_tables.insert(snap0.id, tables0);
+            guard.catalog_tables.insert(snap0.id, Arc::new(tables0));
 
             assert_eq!(
                 guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "ssn"),
@@ -12119,7 +12485,7 @@ mod tests {
             )];
             guard.snapshots.insert(snap1.id, snap1.clone());
             guard.index_snapshot_catalog(&snap1, &tables1);
-            guard.catalog_tables.insert(snap1.id, tables1);
+            guard.catalog_tables.insert(snap1.id, Arc::new(tables1));
 
             assert_eq!(
                 guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "ssn"),
@@ -12134,7 +12500,7 @@ mod tests {
             )];
             guard.snapshots.insert(snap2.id, snap2.clone());
             guard.index_snapshot_catalog(&snap2, &tables2);
-            guard.catalog_tables.insert(snap2.id, tables2);
+            guard.catalog_tables.insert(snap2.id, Arc::new(tables2));
 
             assert_eq!(
                 guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "ssn"),
@@ -12658,7 +13024,7 @@ mod tests {
                 let tables = vec![table];
                 guard.snapshots.insert(snap.id, snap.clone());
                 guard.index_snapshot_catalog(&snap, &tables);
-                guard.catalog_tables.insert(snap.id, tables);
+                guard.catalog_tables.insert(snap.id, Arc::new(tables));
             }
 
             assert_eq!(guard.snapshots.len(), SNAPSHOT_COUNT);
@@ -13976,5 +14342,970 @@ mod tests {
         assert_eq!(reclaimed.job.id, job.id);
         assert_eq!(reclaimed.job.lease_owner.as_deref(), Some("worker-2"));
         assert_discovery_indexes_consistent(&store);
+    }
+
+    fn assert_schema_change_indexes_consistent(store: &InMemoryStore) {
+        let guard = store.read().expect("read store");
+        let mut expected_ordered: BTreeSet<SchemaChangeOrderKey> = BTreeSet::new();
+        let mut expected_by_conn: BTreeMap<Uuid, BTreeSet<SchemaChangeOrderKey>> = BTreeMap::new();
+        let mut expected_by_snap: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+        let mut expected_unresolved: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+
+        for change in guard.schema_changes.values() {
+            let key = schema_change_order_key(change);
+            expected_ordered.insert(key.clone());
+            expected_by_conn
+                .entry(change.connection_id)
+                .or_default()
+                .insert(key);
+            expected_by_snap
+                .entry(change.snapshot_id)
+                .or_default()
+                .insert(change.id);
+            if change.status == SchemaChangeStatus::Unresolved {
+                expected_unresolved
+                    .entry(change.connection_id)
+                    .or_default()
+                    .insert(change.id);
+            }
+        }
+
+        assert_eq!(
+            guard.schema_changes_ordered, expected_ordered,
+            "schema_changes_ordered out of sync"
+        );
+        assert_eq!(
+            guard.schema_changes_by_connection, expected_by_conn,
+            "schema_changes_by_connection out of sync"
+        );
+        assert_eq!(
+            guard.schema_changes_by_snapshot, expected_by_snap,
+            "schema_changes_by_snapshot out of sync"
+        );
+        assert_eq!(
+            guard.unresolved_schema_changes_by_connection, expected_unresolved,
+            "unresolved_schema_changes_by_connection out of sync"
+        );
+    }
+
+    async fn run_discovery_snapshot(
+        store: &InMemoryStore,
+        op: &AuthUser,
+        connection_id: Uuid,
+        worker_id: &str,
+        snapshot_key: &str,
+        tables: Vec<CatalogTableDto>,
+    ) -> CompleteDiscoveryJobResponse {
+        let job = store
+            .enqueue_discovery_job(op, connection_id)
+            .await
+            .expect("enqueue discovery");
+        let leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: worker_id.to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease discovery")
+            .expect("leased job");
+        assert_eq!(leased.job.id, job.id);
+        store
+            .complete_discovery_job(
+                op,
+                job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: worker_id.to_owned(),
+                    snapshot_key: snapshot_key.to_owned(),
+                    database_name: Some("clinical_synth".to_owned()),
+                    backup_lsn: None,
+                    tables,
+                    suggestions: Vec::new(),
+                },
+            )
+            .await
+            .expect("complete discovery")
+    }
+
+    #[tokio::test]
+    async fn schema_change_secondary_indexes_stay_consistent_across_lifecycle() {
+        use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule};
+
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op", vec![Role::Operator]).await;
+        let author = mk_fast_user(&store, "author", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "approver", vec![Role::Approver]).await;
+        let conn_a = mk_discovery_connection(&store, &op, "drift-idx-a").await;
+        let conn_b = mk_discovery_connection(&store, &op, "drift-idx-b").await;
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "drift-idx-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        // Initial snapshot on conn_a and conn_b.
+        let base_tables = vec![mk_catalog_table(
+            "dbo",
+            "patients",
+            vec![
+                (Uuid::new_v4(), "id", Some("public")),
+                (Uuid::new_v4(), "ssn", Some("phi.direct")),
+                (Uuid::new_v4(), "email", Some("phi.direct")),
+            ],
+        )];
+        let snap_a1 =
+            run_discovery_snapshot(&store, &op, conn_a.id, "w1", "a-1.bak", base_tables.clone())
+                .await;
+        assert_eq!(snap_a1.schema_changes_detected, 0);
+        let _snap_b1 =
+            run_discovery_snapshot(&store, &op, conn_b.id, "w1", "b-1.bak", base_tables.clone())
+                .await;
+        assert_schema_change_indexes_consistent(&store);
+
+        // Approve a policy on conn_a referencing `dbo.patients.ssn` and `dbo.patients.email`.
+        let policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "patients-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: conn_a.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        let v1_def = PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "ssn".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Tokenize,
+                        entity_type: Some("patient".to_owned()),
+                        key_name: None,
+                    },
+                    PolicyColumnRule {
+                        column: "email".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                    },
+                ],
+                rows: Vec::new(),
+            }],
+        };
+        let v1 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest { definition: v1_def },
+            )
+            .await
+            .expect("create v1");
+        store
+            .submit_policy_version(&author, policy.id, v1.version)
+            .await
+            .expect("submit v1");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v1.version,
+                ApprovalDecisionRequest {
+                    comment: "approve v1".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v1");
+
+        // Second snapshot on conn_a: drop `ssn`, add `phone`, keep `email`.
+        let tables_a2 = vec![mk_catalog_table(
+            "dbo",
+            "patients",
+            vec![
+                (Uuid::new_v4(), "id", Some("public")),
+                (Uuid::new_v4(), "email", Some("phi.direct")),
+                (Uuid::new_v4(), "phone", Some("phi.direct")),
+            ],
+        )];
+        let snap_a2 =
+            run_discovery_snapshot(&store, &op, conn_a.id, "w1", "a-2.bak", tables_a2.clone())
+                .await;
+        assert_eq!(snap_a2.schema_changes_detected, 2);
+        assert_eq!(snap_a2.breaking_changes_detected, 1);
+        assert_schema_change_indexes_consistent(&store);
+
+        // Idempotent retry on the completed job must return identical counts via snapshot index.
+        let retry = store
+            .complete_discovery_job(
+                &op,
+                snap_a2.job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "w1".to_owned(),
+                    snapshot_key: "a-2.bak".to_owned(),
+                    database_name: Some("clinical_synth".to_owned()),
+                    backup_lsn: None,
+                    tables: tables_a2,
+                    suggestions: Vec::new(),
+                },
+            )
+            .await
+            .expect("idempotent retry");
+        assert!(retry.idempotent_retry);
+        assert_eq!(retry.schema_changes_detected, 2);
+        assert_eq!(retry.breaking_changes_detected, 1);
+        assert_schema_change_indexes_consistent(&store);
+
+        // Also generate 1 drift record on conn_b so we verify connection deletion isolation.
+        let tables_b2 = vec![mk_catalog_table(
+            "dbo",
+            "patients",
+            vec![
+                (Uuid::new_v4(), "id", Some("public")),
+                (Uuid::new_v4(), "ssn", Some("phi.direct")),
+            ],
+        )];
+        let snap_b2 =
+            run_discovery_snapshot(&store, &op, conn_b.id, "w1", "b-2.bak", tables_b2).await;
+        assert_eq!(snap_b2.schema_changes_detected, 1);
+        assert_schema_change_indexes_consistent(&store);
+
+        // Manually acknowledge `phone` (ColumnAdded) on conn_a.
+        let conn_a_changes = store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: Some(conn_a.id),
+                ..Default::default()
+            })
+            .await
+            .expect("list conn_a changes");
+        let phone_change = conn_a_changes
+            .iter()
+            .find(|c| c.column_name.as_deref() == Some("phone"))
+            .expect("phone change");
+        store
+            .resolve_schema_change(
+                &author,
+                phone_change.id,
+                ResolveSchemaChangeRequest {
+                    status: SchemaChangeStatus::Acknowledged,
+                    note: Some("will add later".to_owned()),
+                },
+            )
+            .await
+            .expect("ack phone change");
+        assert_schema_change_indexes_consistent(&store);
+
+        // Approve policy v2 removing `ssn`: must auto-resolve `ssn` drift and remove it from unresolved index.
+        let v2_def = mk_single_col_policy_def("dbo", "patients", "email", None, ColumnAction::Keep);
+        let v2 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest { definition: v2_def },
+            )
+            .await
+            .expect("create v2");
+        store
+            .submit_policy_version(&author, policy.id, v2.version)
+            .await
+            .expect("submit v2");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v2.version,
+                ApprovalDecisionRequest {
+                    comment: "drop ssn from policy".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v2");
+        assert_schema_change_indexes_consistent(&store);
+
+        let remaining_unresolved_a = store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: Some(conn_a.id),
+                status: Some(SchemaChangeStatus::Unresolved),
+                ..Default::default()
+            })
+            .await
+            .expect("list unresolved a");
+        assert!(remaining_unresolved_a.is_empty());
+
+        // Clear snapshot refs for conn_b so delete_connection exercises schema_change index cleanup.
+        {
+            let mut guard = store.write().expect("write");
+            guard.snapshots.retain(|_, s| s.connection_id != conn_b.id);
+        }
+        // Delete conn_b: must remove conn_b's drift records from all indexes while preserving conn_a.
+        store
+            .delete_connection(&op, conn_b.id)
+            .await
+            .expect("delete conn_b");
+        assert_schema_change_indexes_consistent(&store);
+        let after_del_b = store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: Some(conn_b.id),
+                ..Default::default()
+            })
+            .await
+            .expect("list conn_b after delete");
+        assert!(after_del_b.is_empty());
+        let after_del_a = store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: Some(conn_a.id),
+                ..Default::default()
+            })
+            .await
+            .expect("list conn_a after delete");
+        assert_eq!(after_del_a.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn complete_discovery_job_revalidates_on_concurrent_policy_approval() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op", vec![Role::Operator]).await;
+        let author = mk_fast_user(&store, "author", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "approver", vec![Role::Approver]).await;
+        let conn = mk_discovery_connection(&store, &op, "reval-conn").await;
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "reval-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        // Snapshot 1 with `id` and `ssn`.
+        let tables_v1 = vec![mk_catalog_table(
+            "dbo",
+            "patients",
+            vec![
+                (Uuid::new_v4(), "id", Some("public")),
+                (Uuid::new_v4(), "ssn", Some("phi.direct")),
+            ],
+        )];
+        run_discovery_snapshot(&store, &op, conn.id, "w1", "snap-1.bak", tables_v1).await;
+
+        // Create and submit policy referencing `ssn`, but do NOT approve yet.
+        let policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "reval-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        let pv = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_single_col_policy_def(
+                        "dbo",
+                        "patients",
+                        "ssn",
+                        Some(ClassificationLabel::PhiDirect),
+                        ColumnAction::Tokenize,
+                    ),
+                },
+            )
+            .await
+            .expect("create pv");
+        store
+            .submit_policy_version(&author, policy.id, pv.version)
+            .await
+            .expect("submit pv");
+
+        // Enqueue and lease snapshot 2 where `ssn` is dropped.
+        let job = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue");
+        let leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "w1".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease")
+            .expect("leased");
+        assert_eq!(leased.job.id, job.id);
+
+        let tables_v2 = vec![mk_catalog_table(
+            "dbo",
+            "patients",
+            vec![(Uuid::new_v4(), "id", Some("public"))],
+        )];
+
+        // Approve the policy during the unlocked window between Phase 1 and Phase 2!
+        let completed = store
+            .complete_discovery_job_inner(
+                &op,
+                job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "w1".to_owned(),
+                    snapshot_key: "snap-2.bak".to_owned(),
+                    database_name: Some("clinical_synth".to_owned()),
+                    backup_lsn: None,
+                    tables: tables_v2,
+                    suggestions: Vec::new(),
+                },
+                || async {
+                    store
+                        .approve_policy_version(
+                            &approver,
+                            policy.id,
+                            pv.version,
+                            ApprovalDecisionRequest {
+                                comment: "concurrent approval during discovery".to_owned(),
+                            },
+                        )
+                        .await
+                        .expect("approve during unlocked window");
+                },
+            )
+            .await
+            .expect("complete discovery with revalidation");
+
+        assert_eq!(completed.schema_changes_detected, 1);
+        assert_eq!(completed.breaking_changes_detected, 1);
+
+        let changes = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(completed.snapshot.id),
+                ..Default::default()
+            })
+            .await
+            .expect("list changes");
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].column_name.as_deref(), Some("ssn"));
+        assert_eq!(
+            changes[0].affected_policy_ids,
+            vec![policy.id],
+            "Phase 2 revalidation must recompute drift so concurrently approved policy is linked"
+        );
+        assert_eq!(changes[0].affected_policies.len(), 1);
+        assert_eq!(changes[0].affected_policies[0].policy_id, policy.id);
+        assert_eq!(changes[0].affected_policies[0].policy_version, pv.version);
+        assert_schema_change_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn list_schema_changes_pagination_clamping_and_canonical_ordering() {
+        let store = InMemoryStore::new();
+        let conn_a = Uuid::new_v4();
+        let conn_b = Uuid::new_v4();
+        let snap_1 = Uuid::new_v4();
+        let snap_2 = Uuid::new_v4();
+        let t_old = Timestamp::from_second(1_700_000_100).expect("ts");
+        let t_new = Timestamp::from_second(1_700_000_200).expect("ts");
+
+        let mk_change = |id_num: u128,
+                         connection_id: Uuid,
+                         snapshot_id: Uuid,
+                         detected_at: Timestamp,
+                         severity: SchemaChangeSeverity,
+                         status: SchemaChangeStatus,
+                         schema_name: &str,
+                         table_name: &str,
+                         column_name: Option<&str>| SchemaChange {
+            id: Uuid::from_u128(id_num),
+            connection_id,
+            previous_snapshot_id: Uuid::from_u128(1),
+            snapshot_id,
+            schema_name: schema_name.to_owned(),
+            table_name: table_name.to_owned(),
+            column_name: column_name.map(str::to_owned),
+            change_kind: SchemaChangeKind::ColumnRemoved,
+            severity,
+            status,
+            previous_native_type: None,
+            new_native_type: None,
+            previous_logical_type: None,
+            new_logical_type: None,
+            previous_nullable: None,
+            new_nullable: None,
+            previous_is_primary_key: None,
+            new_is_primary_key: None,
+            details: "test".to_owned(),
+            affected_policy_ids: Vec::new(),
+            affected_policies: Vec::new(),
+            detected_at,
+            resolved_by: None,
+            resolved_at: None,
+            resolution_note: None,
+        };
+
+        {
+            let mut guard = store.write().expect("write");
+            // Insert out of canonical order to verify BTreeSet index ordering.
+            guard.insert_schema_change(mk_change(
+                20,
+                conn_a,
+                snap_1,
+                t_old,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                "dbo",
+                "a_tbl",
+                Some("col_a"),
+            ));
+            guard.insert_schema_change(mk_change(
+                12,
+                conn_a,
+                snap_2,
+                t_new,
+                SchemaChangeSeverity::NonBreaking,
+                SchemaChangeStatus::Unresolved,
+                "dbo",
+                "a_tbl",
+                Some("col_a"),
+            ));
+            guard.insert_schema_change(mk_change(
+                11,
+                conn_a,
+                snap_2,
+                t_new,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Resolved,
+                "dbo",
+                "a_tbl",
+                Some("col_b"),
+            ));
+            guard.insert_schema_change(mk_change(
+                10,
+                conn_a,
+                snap_2,
+                t_new,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                "dbo",
+                "a_tbl",
+                None,
+            ));
+            guard.insert_schema_change(mk_change(
+                15,
+                conn_b,
+                snap_2,
+                t_new,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                "dbo",
+                "b_tbl",
+                Some("col_a"),
+            ));
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        // Expected canonical order across all 5 records:
+        // 1. id=10 (t_new, Breaking, dbo, a_tbl, None)
+        // 2. id=11 (t_new, Breaking, dbo, a_tbl, Some("col_b"))
+        // 3. id=15 (t_new, Breaking, dbo, b_tbl, Some("col_a"))
+        // 4. id=12 (t_new, NonBreaking, dbo, a_tbl, Some("col_a"))
+        // 5. id=20 (t_old, Breaking, dbo, a_tbl, Some("col_a"))
+        let expected_ids: Vec<Uuid> = [10u128, 11, 15, 12, 20]
+            .into_iter()
+            .map(Uuid::from_u128)
+            .collect();
+        let all = store
+            .list_schema_changes(SchemaChangeListParams::default())
+            .await
+            .expect("list all");
+        assert_eq!(all.iter().map(|c| c.id).collect::<Vec<_>>(), expected_ids);
+
+        // Pagination slices.
+        let page1 = store
+            .list_schema_changes(SchemaChangeListParams {
+                limit: Some(2),
+                offset: Some(0),
+                ..Default::default()
+            })
+            .await
+            .expect("page1");
+        assert_eq!(
+            page1.iter().map(|c| c.id).collect::<Vec<_>>(),
+            expected_ids[0..2]
+        );
+        let page2 = store
+            .list_schema_changes(SchemaChangeListParams {
+                limit: Some(2),
+                offset: Some(2),
+                ..Default::default()
+            })
+            .await
+            .expect("page2");
+        assert_eq!(
+            page2.iter().map(|c| c.id).collect::<Vec<_>>(),
+            expected_ids[2..4]
+        );
+        let page3 = store
+            .list_schema_changes(SchemaChangeListParams {
+                limit: Some(2),
+                offset: Some(4),
+                ..Default::default()
+            })
+            .await
+            .expect("page3");
+        assert_eq!(
+            page3.iter().map(|c| c.id).collect::<Vec<_>>(),
+            expected_ids[4..5]
+        );
+
+        // Snapshot-filtered pagination must preserve the same canonical ordering.
+        let snap2_page = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_2),
+                limit: Some(2),
+                offset: Some(1),
+                ..Default::default()
+            })
+            .await
+            .expect("snap2 page");
+        assert_eq!(
+            snap2_page.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![Uuid::from_u128(11), Uuid::from_u128(15)]
+        );
+
+        // Clamping: limit=0 clamps to 1.
+        let zero_limit = store
+            .list_schema_changes(SchemaChangeListParams {
+                limit: Some(0),
+                ..Default::default()
+            })
+            .await
+            .expect("zero limit");
+        assert_eq!(zero_limit.len(), 1);
+        assert_eq!(zero_limit[0].id, Uuid::from_u128(10));
+
+        // Seed > MAX_SCHEMA_CHANGES_PAGE_LIMIT records to verify default and max clamping.
+        {
+            let mut guard = store.write().expect("write bulk");
+            for i in 0..600u128 {
+                guard.insert_schema_change(mk_change(
+                    10_000 + i,
+                    conn_a,
+                    snap_1,
+                    t_old,
+                    SchemaChangeSeverity::NonBreaking,
+                    SchemaChangeStatus::Resolved,
+                    "dbo",
+                    "bulk",
+                    Some("c"),
+                ));
+            }
+        }
+        let default_page = store
+            .list_schema_changes(SchemaChangeListParams::default())
+            .await
+            .expect("default page");
+        assert_eq!(default_page.len(), DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT);
+
+        let max_clamped = store
+            .list_schema_changes(SchemaChangeListParams {
+                limit: Some(10_000),
+                ..Default::default()
+            })
+            .await
+            .expect("max clamped");
+        assert_eq!(max_clamped.len(), MAX_SCHEMA_CHANGES_PAGE_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn schema_drift_benchmark_10k_history_and_500_col_catalog() {
+        let store = Arc::new(InMemoryStore::new());
+        let op = mk_fast_user(&store, "op", vec![Role::Operator]).await;
+        let author = mk_fast_user(&store, "author", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "approver", vec![Role::Approver]).await;
+        let conn = mk_discovery_connection(&store, &op, "bench-drift-conn").await;
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "bench-drift-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        // Build a 500-column catalog (10 tables x 50 columns).
+        let build_500_col_catalog = |drop_last_col: bool| -> Vec<CatalogTableDto> {
+            (0..10usize)
+                .map(|t_idx| {
+                    let col_count = if drop_last_col && t_idx == 9 { 49 } else { 50 };
+                    let cols: Vec<(Uuid, String, Option<&str>)> = (0..col_count)
+                        .map(|c_idx| {
+                            (
+                                Uuid::new_v4(),
+                                format!("col_{c_idx:02}"),
+                                if c_idx == 0 {
+                                    Some("phi.direct")
+                                } else {
+                                    Some("public")
+                                },
+                            )
+                        })
+                        .collect();
+                    mk_catalog_table(
+                        "dbo",
+                        &format!("table_{t_idx:02}"),
+                        cols.iter()
+                            .map(|(id, name, lbl)| (*id, name.as_str(), *lbl))
+                            .collect(),
+                    )
+                })
+                .collect()
+        };
+
+        let snap1 = run_discovery_snapshot(
+            &store,
+            &op,
+            conn.id,
+            "bench-w1",
+            "bench-snap-1.bak",
+            build_500_col_catalog(false),
+        )
+        .await;
+
+        // Seed 10,000 historical resolved drift records + 1 unresolved drift record.
+        let base_ts = 1_700_000_000i64;
+        {
+            let mut guard = store.write().expect("write 10k drift");
+            for i in 0..10_000u64 {
+                let change = SchemaChange {
+                    id: Uuid::from_u128(1_000_000 + u128::from(i)),
+                    connection_id: conn.id,
+                    previous_snapshot_id: snap1.snapshot.id,
+                    snapshot_id: snap1.snapshot.id,
+                    schema_name: "dbo".to_owned(),
+                    table_name: format!("hist_tbl_{:02}", i % 50),
+                    column_name: Some(format!("col_{:04}", i)),
+                    change_kind: SchemaChangeKind::ColumnAdded,
+                    severity: SchemaChangeSeverity::NonBreaking,
+                    status: SchemaChangeStatus::Resolved,
+                    previous_native_type: None,
+                    new_native_type: Some("int".to_owned()),
+                    previous_logical_type: None,
+                    new_logical_type: Some("int64".to_owned()),
+                    previous_nullable: None,
+                    new_nullable: Some(true),
+                    previous_is_primary_key: None,
+                    new_is_primary_key: Some(false),
+                    details: "historical resolved drift".to_owned(),
+                    affected_policy_ids: Vec::new(),
+                    affected_policies: Vec::new(),
+                    detected_at: Timestamp::from_second(base_ts + i64::try_from(i).unwrap_or(0))
+                        .expect("ts"),
+                    resolved_by: Some(approver.id()),
+                    resolved_at: Some(Timestamp::now()),
+                    resolution_note: Some("resolved".to_owned()),
+                };
+                guard.insert_schema_change(change);
+            }
+        }
+
+        // Create approved policy & BlockBreaking pipeline.
+        let policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "bench-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        let pv1 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_single_col_policy_def(
+                        "dbo",
+                        "table_09",
+                        "col_49",
+                        None,
+                        ColumnAction::Keep,
+                    ),
+                },
+            )
+            .await
+            .expect("create pv1");
+        store
+            .submit_policy_version(&author, policy.id, pv1.version)
+            .await
+            .expect("submit pv1");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv1.version,
+                ApprovalDecisionRequest {
+                    comment: "approve v1".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v1");
+
+        let pipeline = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "bench-pipeline".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id: policy.id,
+                    policy_version: pv1.version,
+                    target_mode: TargetMode::Lake,
+                    schedule_cron: None,
+                    drift_policy: Some(DriftPolicy::BlockBreaking),
+                },
+            )
+            .await
+            .expect("create pipeline");
+
+        // Run discovery job for 500-column catalog diff (drops `dbo.table_09.col_49`).
+        let t_disc = std::time::Instant::now();
+        let snap2 = run_discovery_snapshot(
+            &store,
+            &op,
+            conn.id,
+            "bench-w1",
+            "bench-snap-2.bak",
+            build_500_col_catalog(true),
+        )
+        .await;
+        let disc_elapsed = t_disc.elapsed();
+        assert_eq!(snap2.schema_changes_detected, 1);
+        assert_eq!(snap2.breaking_changes_detected, 1);
+
+        // Benchmark blocking_schema_change_ids across 50 iterations with 10,001 records.
+        let mut block_samples = Vec::with_capacity(50);
+        {
+            let guard = store.read().expect("read");
+            let stored_pv = guard
+                .policy_versions
+                .get(&(policy.id, pv1.version))
+                .expect("pv1");
+            for _ in 0..50 {
+                let start = std::time::Instant::now();
+                let blocking = guard.blocking_schema_change_ids(&pipeline, stored_pv);
+                block_samples.push(start.elapsed());
+                assert_eq!(blocking.len(), 1);
+            }
+        }
+        block_samples.sort();
+        let block_p95 = block_samples[47];
+
+        // Benchmark paginated list_schema_changes across 50 iterations with 10,001 records.
+        let mut list_samples = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let start = std::time::Instant::now();
+            let page = store
+                .list_schema_changes(SchemaChangeListParams {
+                    connection_id: Some(conn.id),
+                    limit: Some(50),
+                    offset: Some(0),
+                    ..Default::default()
+                })
+                .await
+                .expect("list page");
+            list_samples.push(start.elapsed());
+            assert_eq!(page.len(), 50);
+        }
+        list_samples.sort();
+        let list_p95 = list_samples[47];
+
+        // Benchmark approve_policy_version auto-resolution with 10,001 records.
+        let pv2 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_single_col_policy_def(
+                        "dbo",
+                        "table_00",
+                        "col_01",
+                        None,
+                        ColumnAction::Keep,
+                    ),
+                },
+            )
+            .await
+            .expect("create pv2");
+        store
+            .submit_policy_version(&author, policy.id, pv2.version)
+            .await
+            .expect("submit pv2");
+        let t_approve = std::time::Instant::now();
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv2.version,
+                ApprovalDecisionRequest {
+                    comment: "auto-resolve bench".to_owned(),
+                },
+            )
+            .await
+            .expect("approve pv2");
+        let approve_elapsed = t_approve.elapsed();
+
+        eprintln!(
+            "[schema_drift_benchmark] 10k_history + 500_cols: blocking_p95={block_p95:?}, list_page_p95={list_p95:?}, approve={approve_elapsed:?}, complete_discovery={disc_elapsed:?}"
+        );
+
+        assert_schema_change_indexes_consistent(&store);
+        {
+            let guard = store.read().expect("read after approve");
+            assert!(
+                guard
+                    .unresolved_schema_changes_by_connection
+                    .get(&conn.id)
+                    .is_none_or(BTreeSet::is_empty),
+                "expected breaking drift to be auto-resolved after approving v2"
+            );
+        }
     }
 }
