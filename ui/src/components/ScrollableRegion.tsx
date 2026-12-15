@@ -1,6 +1,6 @@
 import type { ComponentPropsWithRef } from 'react';
 
-export type ScrollableRegionAxis = 'x' | 'y' | 'both';
+type ScrollableRegionAxis = 'x' | 'y' | 'both';
 
 const AXIS_CLASSES: Record<ScrollableRegionAxis, string> = {
   x: 'overflow-x-auto',

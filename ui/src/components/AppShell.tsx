@@ -43,7 +43,7 @@ export interface ScreenMeta {
   description: string;
 }
 
-export const ACCOUNT_SCREEN_META: ScreenMeta = {
+const ACCOUNT_SCREEN_META: ScreenMeta = {
   id: 'account',
   label: 'Account Settings',
   description: 'Personal profile and ML-DSA-65 API tokens for workers and automation',
@@ -54,7 +54,7 @@ export function getScreenMeta(screen: ScreenId): ScreenMeta {
   return NAV_ITEMS.find((item) => item.id === screen) ?? NAV_ITEMS[0]!;
 }
 
-export interface NavItem {
+interface NavItem {
   id: ScreenId;
   label: string;
   /** Shown under the icon in the navigation rail; must be contained in `label` (label-in-name). */
@@ -63,7 +63,7 @@ export interface NavItem {
   icon: typeof Database;
 }
 
-export const NAV_ITEMS: readonly NavItem[] = [
+const NAV_ITEMS: readonly NavItem[] = [
   {
     id: 'connections',
     label: 'Connections & Snapshots',
