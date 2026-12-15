@@ -64,14 +64,20 @@ import {
   TextInput,
 } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
-import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
+import {
+  LiveStatusRegion,
+  LoadingStatus,
+  type LiveStatusAction,
+} from '../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { formatChangeKindLabel, SchemaDriftInlineBadge } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
+import { StageHandoffBar } from '../components/StageHandoffBar';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
+import { pipelineHandoff } from '../lib/pipelineHandoff';
 import { formatNumber } from '../lib/format';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
 import {
@@ -90,6 +96,7 @@ import {
   policyExportFilename,
 } from '../lib/policyJson';
 import { formatClassificationLabel } from '../lib/presentation';
+import type { AppRoute } from '../lib/router';
 
 const COLUMN_ACTIONS = POLICY_COLUMN_ACTIONS;
 const ROW_OVERRIDE_ACTIONS = POLICY_ROW_OVERRIDE_ACTIONS;
@@ -141,6 +148,7 @@ export interface PolicyEditorScreenProps {
   onRegisterDirtyGuard?: (guard: PolicyDirtyGuard | null) => void;
   onRequestNavigation?: (action: () => void) => boolean;
   onOpenKeys?: () => void;
+  onNavigate?: (route: AppRoute) => boolean;
 }
 
 export function PolicyEditorScreen({
@@ -151,6 +159,7 @@ export function PolicyEditorScreen({
   onRegisterDirtyGuard,
   onRequestNavigation,
   onOpenKeys,
+  onNavigate,
 }: PolicyEditorScreenProps = {}) {
   const { hasPermission } = useSession();
   const canAuthor = hasPermission('policies:author');
@@ -161,6 +170,11 @@ export function PolicyEditorScreen({
   const [showCreate, setShowCreate] = useState(false);
   const effectivePolicyId = onSelectPolicy ? routePolicyId : localPolicyId;
   const policy = policies.find((p) => p.id === effectivePolicyId) ?? policies[0];
+  const activeVersionQuery = usePolicyVersion(
+    policy?.id ?? null,
+    policy ? policy.latest_version : null,
+  );
+  const activeVersion = activeVersionQuery.data?.version;
 
   const handleSelectPolicy = (nextPolicyId: string) => {
     if (nextPolicyId === policy?.id) return;
@@ -178,117 +192,146 @@ export function PolicyEditorScreen({
     }
   };
 
-  return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-      <aside
-        aria-label="Policies"
-        className="lg:col-span-3 rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden self-start"
-      >
-        <InlineDisclosure open={showCreate} onOpenChange={setShowCreate}>
-          {({ open, triggerProps, panelProps, toggle }) => (
-            <>
-              <div className="border-b border-slate-200 px-4 py-3 flex items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold text-slate-900">Policies</h2>
-                <button
-                  {...triggerProps}
-                  type="button"
-                  disabled={!canAuthor}
-                  onClick={toggle}
-                  className="inline-flex items-center gap-1 rounded-full bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white whitespace-nowrap shrink-0 disabled:opacity-50"
-                >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  New Policy
-                </button>
-              </div>
-              {open && (
-                <div {...panelProps}>
-                  <CreatePolicyForm
-                    onCreated={(created) => {
-                      setShowCreate(false);
-                      handleSelectPolicy(created.id);
-                    }}
-                  />
-                </div>
-              )}
-            </>
-          )}
-        </InlineDisclosure>
-        <AsyncSection
-          isLoading={policiesQuery.isLoading}
-          error={policiesQuery.error}
-          isEmpty={policies.length === 0}
-          onRetry={() => void policiesQuery.refetch()}
-          isRetrying={policiesQuery.isFetching}
-          loadingLabel="Loading policies…"
-          loadingClassName="p-4 text-xs"
-          errorTitle="Unable to load policies."
-          errorClassName="p-3"
-          empty={
-            <div className="p-3">
-              <EmptyState
-                compact
-                icon={<ShieldCheck className="h-4 w-4" />}
-                title="No policies"
-                description="Use New Policy above to create one."
-              />
-            </div>
-          }
-        >
-          <ul className="p-2 space-y-1">
-            {policies.map((p) => (
-              <li key={p.id}>
-                <button
-                  type="button"
-                  aria-pressed={policy?.id === p.id}
-                  onClick={() => handleSelectPolicy(p.id)}
-                  className={`w-full rounded-lg px-2.5 py-2 text-left text-sm ${
-                    policy?.id === p.id
-                      ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
-                      : 'hover:bg-slate-50 text-slate-800'
-                  }`}
-                >
-                  <div className="font-medium">{p.name}</div>
-                  <div className="text-[11px] text-slate-500">
-                    {p.environment} · {p.target_mode} · v{p.latest_version}
-                  </div>
-                </button>
-              </li>
-            ))}
-          </ul>
-        </AsyncSection>
-      </aside>
+  const approvedPipelineHandoff = pipelineHandoff(
+    hasPermission('pipelines:manage'),
+    policy?.id ?? null,
+  );
+  const stageAction = onNavigate
+    ? activeVersion?.state === 'approved' && policy
+      ? {
+          label: approvedPipelineHandoff.label,
+          onClick: () => onNavigate(approvedPipelineHandoff.route),
+        }
+      : {
+          label: 'Open in Approvals',
+          onClick: () =>
+            onNavigate({
+              screen: 'approvals',
+              params: policy
+                ? {
+                    policyId: policy.id,
+                    ...(activeVersion?.id ? { versionId: activeVersion.id } : {}),
+                  }
+                : {},
+            }),
+        }
+    : undefined;
 
-      <div className="lg:col-span-9 min-w-0">
-        {policy ? (
-          <PolicyVersionEditor
-            key={policy.id}
-            policy={policy}
-            routeTable={selectedTable}
-            onSelectTable={onSelectTable}
-            onRegisterDirtyGuard={onRegisterDirtyGuard}
-            onOpenKeys={onOpenKeys}
-          />
-        ) : (
-          !policiesQuery.isLoading &&
-          !policiesQuery.error && (
-            <EmptyState
-              icon={<ShieldCheck className="h-5 w-5" />}
-              title="No policies yet"
-              description="Create your first deny-by-default policy to configure table allow-lists and column de-identification rules."
-              action={
-                canAuthor ? (
-                  <ActionButton
-                    onClick={() => setShowCreate(true)}
-                    icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-                    className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+  return (
+    <div className="space-y-4">
+      <StageHandoffBar activeStage="policies" action={stageAction} />
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <aside
+          aria-label="Policies"
+          className="lg:col-span-3 rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden self-start"
+        >
+          <InlineDisclosure open={showCreate} onOpenChange={setShowCreate}>
+            {({ open, triggerProps, panelProps, toggle }) => (
+              <>
+                <div className="border-b border-slate-200 px-4 py-3 flex items-center justify-between gap-2">
+                  <h2 className="text-sm font-semibold text-slate-900">Policies</h2>
+                  <button
+                    {...triggerProps}
+                    type="button"
+                    disabled={!canAuthor}
+                    onClick={toggle}
+                    className="inline-flex items-center gap-1 rounded-full bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white whitespace-nowrap shrink-0 disabled:opacity-50"
                   >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                     New Policy
-                  </ActionButton>
-                ) : undefined
-              }
+                  </button>
+                </div>
+                {open && (
+                  <div {...panelProps}>
+                    <CreatePolicyForm
+                      onCreated={(created) => {
+                        setShowCreate(false);
+                        handleSelectPolicy(created.id);
+                      }}
+                    />
+                  </div>
+                )}
+              </>
+            )}
+          </InlineDisclosure>
+          <AsyncSection
+            isLoading={policiesQuery.isLoading}
+            error={policiesQuery.error}
+            isEmpty={policies.length === 0}
+            onRetry={() => void policiesQuery.refetch()}
+            isRetrying={policiesQuery.isFetching}
+            loadingLabel="Loading policies…"
+            loadingClassName="p-4 text-xs"
+            errorTitle="Unable to load policies."
+            errorClassName="p-3"
+            empty={
+              <div className="p-3">
+                <EmptyState
+                  compact
+                  icon={<ShieldCheck className="h-4 w-4" />}
+                  title="No policies"
+                  description="Use New Policy above to create one."
+                />
+              </div>
+            }
+          >
+            <ul className="p-2 space-y-1">
+              {policies.map((p) => (
+                <li key={p.id}>
+                  <button
+                    type="button"
+                    aria-pressed={policy?.id === p.id}
+                    onClick={() => handleSelectPolicy(p.id)}
+                    className={`w-full rounded-lg px-2.5 py-2 text-left text-sm ${
+                      policy?.id === p.id
+                        ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
+                        : 'hover:bg-slate-50 text-slate-800'
+                    }`}
+                  >
+                    <div className="font-medium">{p.name}</div>
+                    <div className="text-[11px] text-slate-500">
+                      {p.environment} · {p.target_mode} · v{p.latest_version}
+                    </div>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </AsyncSection>
+        </aside>
+
+        <div className="lg:col-span-9 min-w-0">
+          {policy ? (
+            <PolicyVersionEditor
+              key={policy.id}
+              policy={policy}
+              routeTable={selectedTable}
+              onSelectTable={onSelectTable}
+              onRegisterDirtyGuard={onRegisterDirtyGuard}
+              onOpenKeys={onOpenKeys}
+              onNavigate={onNavigate}
             />
-          )
-        )}
+          ) : (
+            !policiesQuery.isLoading &&
+            !policiesQuery.error && (
+              <EmptyState
+                icon={<ShieldCheck className="h-5 w-5" />}
+                title="No policies yet"
+                description="Create your first deny-by-default policy to configure table allow-lists and column de-identification rules."
+                action={
+                  canAuthor ? (
+                    <ActionButton
+                      onClick={() => setShowCreate(true)}
+                      icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                      className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                    >
+                      New Policy
+                    </ActionButton>
+                  ) : undefined
+                }
+              />
+            )
+          )}
+        </div>
       </div>
     </div>
   );
@@ -424,6 +467,7 @@ interface PolicyVersionEditorProps {
   onSelectTable?: (policyId: string, tableKey: string | null) => void;
   onRegisterDirtyGuard?: (guard: PolicyDirtyGuard | null) => void;
   onOpenKeys?: () => void;
+  onNavigate?: (route: AppRoute) => boolean;
 }
 
 function PolicyVersionEditor({
@@ -432,6 +476,7 @@ function PolicyVersionEditor({
   onSelectTable,
   onRegisterDirtyGuard,
   onOpenKeys,
+  onNavigate,
 }: PolicyVersionEditorProps) {
   const user = useCurrentUser();
   const { hasPermission } = useSession();
@@ -468,7 +513,11 @@ function PolicyVersionEditor({
   const [editState, setEditState] = useState<PolicyDraftState | null>(() =>
     loadPolicyDraft(user.id, policy.id),
   );
-  const [message, setMessage] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+  const [message, setMessage] = useState<{
+    tone: 'ok' | 'error';
+    text: string;
+    action?: LiveStatusAction;
+  } | null>(null);
   const [localSelectedTable, setLocalSelectedTable] = useState<string | null>(null);
   const [showConflictDiff, setShowConflictDiff] = useState(false);
   const [previewTarget, setPreviewTarget] = useState<{
@@ -615,7 +664,21 @@ function PolicyVersionEditor({
   const submitForApproval = () => {
     if (!latest) return;
     submitVersion.mutate(latest.version, {
-      onSuccess: (pv) => setMessage({ tone: 'ok', text: `v${pv.version} submitted for approval.` }),
+      onSuccess: (pv) =>
+        setMessage({
+          tone: 'ok',
+          text: `v${pv.version} submitted for approval.`,
+          action: onNavigate
+            ? {
+                label: 'Open in Approvals',
+                onClick: () =>
+                  onNavigate({
+                    screen: 'approvals',
+                    params: { policyId: policy.id, versionId: pv.id },
+                  }),
+              }
+            : undefined,
+        }),
       onError: (err) => setMessage({ tone: 'error', text: errorMessage(err) }),
     });
   };
@@ -841,6 +904,7 @@ function PolicyVersionEditor({
           <LiveStatusRegion
             message={message?.text ?? null}
             tone={message?.tone === 'error' ? 'error' : 'success'}
+            action={message?.action}
             testId="policy-status-region"
             alertTestId="policy-status-alert"
             className="mt-3"

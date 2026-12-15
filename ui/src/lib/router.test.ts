@@ -106,6 +106,13 @@ describe('router', () => {
     const pipelinesRoute = parseRoute('/pipelines', '?runId=run-99');
     expect(serializeRoute(pipelinesRoute)).toBe('/pipelines?runId=run-99');
 
+    const pipelinesPolicyRoute = parseRoute('/pipelines', '?policyId=pol-42');
+    expect(pipelinesPolicyRoute).toEqual({
+      screen: 'pipelines',
+      params: { policyId: 'pol-42' },
+    });
+    expect(serializeRoute(pipelinesPolicyRoute)).toBe('/pipelines?policyId=pol-42');
+
     const usersRoute = parseRoute('/users', '?tab=roles&roleId=role-1');
     expect(usersRoute).toEqual({
       screen: 'users',

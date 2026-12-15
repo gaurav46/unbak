@@ -21,13 +21,20 @@ import { EmptyState } from '../components/EmptyState';
 import { ActionButton, Checkbox, OutlinedButton, TextArea } from '../components/FormControls';
 import { LiveStatusRegion } from '../components/LiveStatusRegion';
 import { ScrollableRegion } from '../components/ScrollableRegion';
+import { StageHandoffBar } from '../components/StageHandoffBar';
 import { PolicyStateBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
 import { diffPolicyDefinitions, type ChangeType } from '../lib/policyDiff';
+import { pipelineHandoff } from '../lib/pipelineHandoff';
 import { formatActorName } from '../lib/presentation';
-import { buildAbsoluteRouteUrl, isModifiedClick, serializeRoute } from '../lib/router';
+import {
+  buildAbsoluteRouteUrl,
+  isModifiedClick,
+  serializeRoute,
+  type AppRoute,
+} from '../lib/router';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 
@@ -60,14 +67,18 @@ export interface ApprovalsScreenProps {
   selectedPolicyId?: string | null;
   selectedVersionId?: string | null;
   onOpenPolicy?: (policyId: string) => void;
+  onNavigate?: (route: AppRoute) => boolean;
 }
 
 export function ApprovalsScreen({
   selectedPolicyId = null,
   selectedVersionId = null,
   onOpenPolicy,
+  onNavigate,
 }: ApprovalsScreenProps = {}) {
   const user = useCurrentUser();
+  const { hasPermission } = useSession();
+  const canManagePipelines = hasPermission('pipelines:manage');
   const announce = useLiveAnnounce();
   const { copiedValue: copiedLinkUrl, copy: copyLink } = useCopyFeedback();
   const [showAll, setShowAll] = useState(false);
@@ -86,6 +97,10 @@ export function ApprovalsScreen({
   });
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [lastDecidedId, setLastDecidedId] = useState<string | null>(null);
+  const [lastDecision, setLastDecision] = useState<{
+    policyId: string;
+    kind: 'approve' | 'reject';
+  } | null>(null);
 
   const visible = useMemo(
     () =>
@@ -124,8 +139,48 @@ export function ApprovalsScreen({
     focusHandoff.requestFocus([matchedId]);
   }, [targetKey, matchedEntry, focusHandoff]);
 
+  const handoffPolicyId =
+    (lastDecision?.kind === 'approve' ? lastDecision.policyId : null) ??
+    matchedEntry?.policy.id ??
+    visible.find((e) => e.current.version.state === 'approved')?.policy.id ??
+    visible[0]?.policy.id ??
+    null;
+
+  const barPipelineHandoff = pipelineHandoff(canManagePipelines, handoffPolicyId);
+  const decisionPipelineHandoff = pipelineHandoff(
+    canManagePipelines,
+    lastDecision?.policyId ?? null,
+  );
+  const statusAction =
+    statusMessage && lastDecision && onNavigate
+      ? lastDecision.kind === 'approve'
+        ? {
+            label: decisionPipelineHandoff.label,
+            onClick: () => onNavigate(decisionPipelineHandoff.route),
+          }
+        : {
+            label: 'Open in Policy Editor',
+            onClick: () =>
+              onNavigate({
+                screen: 'policies',
+                params: { policyId: lastDecision.policyId },
+              }),
+          }
+      : undefined;
+
   return (
     <div className="space-y-5">
+      <StageHandoffBar
+        activeStage="approvals"
+        action={
+          onNavigate
+            ? {
+                label: barPipelineHandoff.label,
+                onClick: () => onNavigate(barPipelineHandoff.route),
+              }
+            : undefined
+        }
+      />
       <div>
         <div
           ref={focusHandoff.register('approvals-notice')}
@@ -149,10 +204,12 @@ export function ApprovalsScreen({
         <LiveStatusRegion
           message={statusMessage}
           tone="success"
+          action={statusAction}
           testId="approval-status-region"
           className="mt-4"
           onDismiss={() => {
             setStatusMessage(null);
+            setLastDecision(null);
             const firstVisibleId = visible[0]?.current.version.id;
             const candidates = [
               ...(lastDecidedId ? [lastDecidedId] : []),
@@ -199,11 +256,15 @@ export function ApprovalsScreen({
               }}
               onOpenPolicy={onOpenPolicy}
               headingRef={focusHandoff.register(entry.current.version.id)}
-              onDecisionStart={() => setStatusMessage(null)}
+              onDecisionStart={() => {
+                setStatusMessage(null);
+                setLastDecision(null);
+              }}
               onDecided={(id, policyName, versionNumber, kind) => {
                 setDecidedIds((prev) => new Set(prev).add(id));
                 setDecidedPolicyIds((prev) => new Set(prev).add(entry.policy.id));
                 setLastDecidedId(id);
+                setLastDecision({ policyId: entry.policy.id, kind });
                 const verb = kind === 'approve' ? 'Approved' : 'Rejected';
                 setStatusMessage(`${verb} ${policyName} v${versionNumber}. Audit record saved.`);
                 focusHandoff.requestFocus([id]);
