@@ -10,6 +10,7 @@ import {
 } from 'react';
 import {
   AlertTriangle,
+  Bell,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -43,6 +44,7 @@ import {
 } from '../components/FormControls';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
+import { NotificationChannelsPanel } from '../components/NotificationChannelsPanel';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { Tabs, type TabItem } from '../components/Tabs';
@@ -51,6 +53,7 @@ import { triggerBlobDownload } from '../lib/export';
 import { formatTimestamp } from '../lib/format';
 import { shortFingerprint } from '../lib/pqcCommon';
 import { verifyAuditEntriesInWorker, type ClientAuditVerifyResult } from '../lib/pqcVerifyClient';
+import type { SecurityTab } from '../lib/router';
 
 const AUDIT_PAGE_SIZE = 100;
 
@@ -76,6 +79,9 @@ const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'discovery.fail',
   'key.create',
   'key.rotate',
+  'notification.channel.create',
+  'notification.channel.delete',
+  'notification.channel.update',
   'pipeline.create',
   'pipeline.delete',
   'pipeline.schedule.skipped',
@@ -116,6 +122,7 @@ const AUDIT_RESOURCE_OPTIONS: readonly string[] = [
   'discovery_job',
   'doc',
   'glossary',
+  'notification_channel',
   'pipeline',
   'policy',
   'policy_version',
@@ -140,8 +147,6 @@ const DEFAULT_AUDIT_ACTOR_ROLE_OPTIONS: readonly string[] = [
   'system',
   'anonymous',
 ];
-
-type SecurityAuditTab = 'audit' | 'pqc';
 
 const JUSTIFICATION_KEYS = ['reason', 'comment', 'justification'] as const;
 
@@ -184,27 +189,49 @@ function formatMetadataEntries(metadata: unknown): Array<{ key: string; value: s
   return [{ key: 'value', value: formatMetadataValue(metadata) }];
 }
 
-export function SecurityAuditScreen() {
+export interface SecurityAuditScreenProps {
+  selectedTab?: SecurityTab | null;
+  onSelectTab?: (tab: SecurityTab) => void;
+}
+
+export function SecurityAuditScreen({
+  selectedTab: routeTab = null,
+  onSelectTab,
+}: SecurityAuditScreenProps = {}) {
   const currentUser = useCurrentUser();
   const { hasPermission } = useSession();
 
   const canManageKeys = hasPermission('keys:manage');
   const canReadAudit = hasPermission('audit:read');
+  const canManageNotifications = hasPermission('notifications:manage');
   const canReadUsers = hasPermission('users:manage');
   const canReadRoles = canReadUsers || hasPermission('roles:manage');
 
-  const availableTabs = useMemo<TabItem<SecurityAuditTab>[]>(() => {
-    const tabs: TabItem<SecurityAuditTab>[] = [];
+  const availableTabs = useMemo<TabItem<SecurityTab>[]>(() => {
+    const tabs: TabItem<SecurityTab>[] = [];
     if (canReadAudit) tabs.push({ id: 'audit', label: 'Audit Log' });
     if (canReadAudit || canManageKeys) tabs.push({ id: 'pqc', label: 'PQC Key Management' });
+    if (canManageNotifications) {
+      tabs.push({
+        id: 'notifications',
+        label: 'Alert Channels & Webhooks',
+        icon: <Bell className="h-3.5 w-3.5" aria-hidden="true" />,
+      });
+    }
     return tabs;
-  }, [canReadAudit, canManageKeys]);
+  }, [canReadAudit, canManageKeys, canManageNotifications]);
 
-  const [selectedTab, setSelectedTab] = useState<SecurityAuditTab | null>(null);
-  const activeTab: SecurityAuditTab | null =
-    selectedTab && availableTabs.some((t) => t.id === selectedTab)
-      ? selectedTab
+  const [localTab, setLocalTab] = useState<SecurityTab | null>(routeTab);
+  const requestedTab = onSelectTab ? (routeTab ?? localTab) : localTab;
+  const activeTab: SecurityTab | null =
+    requestedTab && availableTabs.some((t) => t.id === requestedTab)
+      ? requestedTab
       : (availableTabs[0]?.id ?? null);
+
+  const handleSelectTab = (nextTab: SecurityTab) => {
+    setLocalTab(nextTab);
+    onSelectTab?.(nextTab);
+  };
 
   const pqcKeysQuery = usePqcKeys();
   const rotateKeys = useRotatePqcKeys();
@@ -578,11 +605,11 @@ export function SecurityAuditScreen() {
           )
         ))}
 
-      {!canManageKeys && !canReadAudit ? (
+      {!canManageKeys && !canReadAudit && !canManageNotifications ? (
         <PermissionGateNotice
           title="Security & audit permissions required"
-          actionDescription="Inspecting audit logs or rotating post-quantum keys"
-          requiredPermissions={['audit:read', 'keys:manage']}
+          actionDescription="Inspecting audit logs, rotating post-quantum keys, or managing alert channels"
+          requiredPermissions={['audit:read', 'keys:manage', 'notifications:manage']}
           username={currentUser.username}
           effectivePermissions={currentUser.permissions}
         />
@@ -591,10 +618,13 @@ export function SecurityAuditScreen() {
           <Tabs
             tabs={availableTabs}
             activeTab={activeTab}
-            onTabChange={setSelectedTab}
+            onTabChange={handleSelectTab}
             ariaLabel="Security and audit sections"
             className="space-y-4"
             renderPanel={(tabId) => {
+              if (tabId === 'notifications') {
+                return <NotificationChannelsPanel />;
+              }
               if (tabId === 'pqc') {
                 return (
                   <div className="space-y-4">

@@ -30,6 +30,7 @@ import type {
   CreateApiTokenRequest,
   CreateClassificationRulePackRequest,
   CreateConnectionRequest,
+  CreateNotificationChannelRequest,
   CreatePipelineRequest,
   CreatePolicyRequest,
   CreatePolicyVersionRequest,
@@ -40,6 +41,8 @@ import type {
   DiscoveryJob,
   EventSeverity,
   LoginRequest,
+  NotificationChannel,
+  NotificationDelivery,
   Permission,
   PermissionOverride,
   PolicyColumnRule,
@@ -70,6 +73,7 @@ import type {
   UnmaskSampleRequest,
   UpdateClassificationRulePackRequest,
   UpdateConnectionRequest,
+  UpdateNotificationChannelRequest,
   UpdatePipelineRequest,
   UpdatePipelineScheduleRequest,
   UpdatePolicyRequest,
@@ -273,6 +277,7 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   run_started: 'pipelines',
   run_updated: 'pipelines',
   run_committed: 'pipelines',
+  run_failed: 'pipelines',
   run_aborted: 'pipelines',
   user_created: 'users',
   user_updated: 'users',
@@ -4688,6 +4693,132 @@ export const handlers: HttpHandler[] = [
     requirePermission(caller, 'catalog:read');
     findRun(params.id ?? '');
     return state.lineage.filter((e) => e.run_id === params.id);
+  }),
+  route('get', '/notifications/channels', ({ caller }) => {
+    requirePermission(caller, 'notifications:manage');
+    return [...state.notificationChannels];
+  }),
+  route(
+    'post',
+    '/notifications/channels',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'notifications:manage');
+      const body = await jsonBody<CreateNotificationChannelRequest>(request);
+      const name = body.name?.trim() ?? '';
+      const url = body.url?.trim() ?? '';
+      if (!name) throw validation('notification channel name must not be empty');
+      if (!url.startsWith('https://')) {
+        throw validation('notification webhook URL must use https://');
+      }
+      if (!body.events || body.events.length === 0) {
+        throw validation('notification channel must subscribe to at least one event');
+      }
+      if (state.notificationChannels.some((c) => c.name.toLowerCase() === name.toLowerCase())) {
+        throw conflict(`notification channel named \`${name}\` already exists`);
+      }
+      if (body.secret_id && !state.secrets.some((s) => s.id === body.secret_id)) {
+        throw notFound('secret', body.secret_id);
+      }
+      const now = new Date().toISOString();
+      const channel: NotificationChannel = {
+        id: nextMockId(MOCK_ID_KIND.notificationChannel),
+        name,
+        kind: body.kind,
+        url,
+        events: [...new Set(body.events)],
+        enabled: body.enabled ?? true,
+        secret_id: body.secret_id ?? null,
+        created_at: now,
+        updated_at: now,
+      };
+      state.notificationChannels.push(channel);
+      return channel;
+    },
+    { status: 201 },
+  ),
+  route('patch', '/notifications/channels/{id}', async ({ request, params, caller }) => {
+    requirePermission(caller, 'notifications:manage');
+    const channel = state.notificationChannels.find((c) => c.id === params.id);
+    if (!channel) throw notFound('notification_channel', params.id ?? '');
+    const body = await jsonBody<UpdateNotificationChannelRequest>(request);
+    if (body.name !== undefined && body.name !== null) {
+      const nextName = body.name.trim();
+      if (!nextName) throw validation('notification channel name must not be empty');
+      if (
+        state.notificationChannels.some(
+          (c) => c.id !== channel.id && c.name.toLowerCase() === nextName.toLowerCase(),
+        )
+      ) {
+        throw conflict(`notification channel named \`${nextName}\` already exists`);
+      }
+      channel.name = nextName;
+    }
+    if (body.kind !== undefined && body.kind !== null) {
+      channel.kind = body.kind;
+    }
+    if (body.url !== undefined && body.url !== null) {
+      const nextUrl = body.url.trim();
+      if (!nextUrl.startsWith('https://')) {
+        throw validation('notification webhook URL must use https://');
+      }
+      channel.url = nextUrl;
+    }
+    if (body.events !== undefined && body.events !== null) {
+      if (body.events.length === 0) {
+        throw validation('notification channel must subscribe to at least one event');
+      }
+      channel.events = [...new Set(body.events)];
+    }
+    if (body.enabled !== undefined && body.enabled !== null) {
+      channel.enabled = body.enabled;
+    }
+    if (body.secret_id !== undefined) {
+      if (body.secret_id !== null && !state.secrets.some((s) => s.id === body.secret_id)) {
+        throw notFound('secret', body.secret_id);
+      }
+      channel.secret_id = body.secret_id;
+    }
+    channel.updated_at = new Date().toISOString();
+    return channel;
+  }),
+  route('delete', '/notifications/channels/{id}', ({ params, caller }) => {
+    requirePermission(caller, 'notifications:manage');
+    const idx = state.notificationChannels.findIndex((c) => c.id === params.id);
+    if (idx === -1) throw notFound('notification_channel', params.id ?? '');
+    const [removed] = state.notificationChannels.splice(idx, 1);
+    return { id: removed!.id, deleted: true };
+  }),
+  route('post', '/notifications/channels/{id}/test', ({ params, caller }) => {
+    requirePermission(caller, 'notifications:manage');
+    const channel = state.notificationChannels.find((c) => c.id === params.id);
+    if (!channel) throw notFound('notification_channel', params.id ?? '');
+    const delivery: NotificationDelivery = {
+      id: nextMockId(MOCK_ID_KIND.notificationDelivery),
+      channel_id: channel.id,
+      channel_name: channel.name,
+      channel_kind: channel.kind,
+      event_id: nextMockId(MOCK_ID_KIND.audit),
+      event_kind: channel.events[0] ?? 'run_failed',
+      status: 'delivered',
+      http_status: 200,
+      attempts: 1,
+      error_detail: null,
+      is_test: true,
+      attempted_at: new Date().toISOString(),
+    };
+    state.notificationDeliveries.unshift(delivery);
+    return delivery;
+  }),
+  route('get', '/notifications/deliveries', ({ request, caller }) => {
+    requirePermission(caller, 'notifications:manage');
+    const url = new URL(request.url);
+    const channelId = url.searchParams.get('channel_id');
+    const rawLimit = Number.parseInt(url.searchParams.get('limit') ?? '50', 10);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 200) : 50;
+    const filtered = channelId
+      ? state.notificationDeliveries.filter((d) => d.channel_id === channelId)
+      : state.notificationDeliveries;
+    return filtered.slice(0, limit);
   }),
 ];
 

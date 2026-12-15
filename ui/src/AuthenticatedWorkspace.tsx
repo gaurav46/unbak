@@ -15,6 +15,7 @@ import {
   type AppRoute,
   type CatalogView,
   type ClassificationTab,
+  type SecurityTab,
 } from './lib/router';
 import { getScreenMeta, type ScreenId } from './lib/screenMeta';
 import type { PolicyDirtyGuard } from './screens/PolicyEditorScreen';
@@ -487,6 +488,19 @@ function AuthenticatedWorkspaceContent({
     [commitRoute],
   );
 
+  const handleSelectSecurityTab = useCallback(
+    (tab: SecurityTab) => {
+      commitRoute(
+        {
+          screen: 'security',
+          params: tab === 'pqc' || tab === 'notifications' ? { tab } : {},
+        },
+        { replace: true },
+      );
+    },
+    [commitRoute],
+  );
+
   const handleSelectClassificationTab = useCallback(
     (tab: ClassificationTab) => {
       const current = routeRef.current;
@@ -606,7 +620,18 @@ function AuthenticatedWorkspaceContent({
               onSelectRole={handleSelectRole}
             />
           )}
-          {activeScreen === 'security' && <SecurityAuditScreen />}
+          {activeScreen === 'security' && (
+            <SecurityAuditScreen
+              selectedTab={
+                route.params.tab === 'audit' ||
+                route.params.tab === 'pqc' ||
+                route.params.tab === 'notifications'
+                  ? route.params.tab
+                  : null
+              }
+              onSelectTab={handleSelectSecurityTab}
+            />
+          )}
           {activeScreen === 'account' && <AccountScreen />}
         </Suspense>
       </ErrorBoundary>

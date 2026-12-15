@@ -15,6 +15,8 @@ import type {
   Connection,
   DiscoveryJob,
   LineageEdge,
+  NotificationChannel,
+  NotificationDelivery,
   Permission,
   PermissionInfo,
   PermissionOverride,
@@ -75,6 +77,8 @@ const ID = {
   schemaChange: 21,
   apiToken: 22,
   rulePack: 23,
+  notificationChannel: 24,
+  notificationDelivery: 25,
 } as const;
 export { ID as MOCK_ID_KIND };
 
@@ -211,6 +215,14 @@ export const PERMISSION_CATALOG: readonly PermissionInfo[] = [
       'Create, edit, and delete custom roles and customize granular permission matrices.',
     high_risk: true,
   },
+  {
+    permission: 'notifications:manage',
+    category: 'Administration',
+    label: 'Manage Alert Channels & Webhooks',
+    description:
+      'Configure outbound Slack and HTTPS webhook alert channels, send test notifications, and inspect delivery logs.',
+    high_risk: false,
+  },
 ];
 
 const PERMISSION_ORDER = new Map<Permission, number>(
@@ -243,6 +255,7 @@ function createInitialRoles(): RoleRecord[] {
         'audit:read',
         'users:manage',
         'roles:manage',
+        'notifications:manage',
       ],
       user_count: 1,
       created_at: created,
@@ -301,6 +314,7 @@ function createInitialRoles(): RoleRecord[] {
         'pipelines:manage',
         'pipelines:dry_run',
         'runs:execute',
+        'notifications:manage',
       ],
       user_count: 1,
       created_at: created,
@@ -1057,6 +1071,8 @@ export interface MockState {
   runs: Run[];
   reports: ComplianceReport[];
   lineage: LineageEdge[];
+  notificationChannels: NotificationChannel[];
+  notificationDeliveries: NotificationDelivery[];
   auditCount: number;
 }
 
@@ -1832,6 +1848,78 @@ export function createInitialMockState(): MockState {
     }
   }
 
+  const seededSecrets = initialSecrets();
+  const slackChannelId = mockId(ID.notificationChannel, 1);
+  const webhookChannelId = mockId(ID.notificationChannel, 2);
+  const notificationChannels: NotificationChannel[] = [
+    {
+      id: slackChannelId,
+      name: 'Slack #data-platform-ops',
+      kind: 'slack_webhook',
+      url: 'https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXX',
+      events: ['run_failed', 'schema_drift_detected'],
+      enabled: true,
+      secret_id: null,
+      created_at: '2026-12-01T10:00:00Z',
+      updated_at: '2026-12-01T10:00:00Z',
+    },
+    {
+      id: webhookChannelId,
+      name: 'PagerDuty Security Webhook',
+      kind: 'generic_webhook',
+      url: 'https://events.pagerduty.example.com/v2/enqueue',
+      events: ['run_failed', 'run_aborted', 'policy_version_submitted'],
+      enabled: true,
+      secret_id: seededSecrets[0]?.id ?? null,
+      created_at: '2026-12-02T11:30:00Z',
+      updated_at: '2026-12-02T11:30:00Z',
+    },
+  ];
+  const notificationDeliveries: NotificationDelivery[] = [
+    {
+      id: mockId(ID.notificationDelivery, 1),
+      channel_id: slackChannelId,
+      channel_name: 'Slack #data-platform-ops',
+      channel_kind: 'slack_webhook',
+      event_id: '00000000-0000-4000-80ff-000000000001',
+      event_kind: 'run_failed',
+      status: 'delivered',
+      http_status: 200,
+      attempts: 1,
+      error_detail: null,
+      is_test: false,
+      attempted_at: '2026-12-08T14:22:08Z',
+    },
+    {
+      id: mockId(ID.notificationDelivery, 2),
+      channel_id: webhookChannelId,
+      channel_name: 'PagerDuty Security Webhook',
+      channel_kind: 'generic_webhook',
+      event_id: '00000000-0000-4000-80ff-000000000002',
+      event_kind: 'schema_drift_detected',
+      status: 'failed',
+      http_status: 502,
+      attempts: 4,
+      error_detail: 'upstream returned HTTP 502 Bad Gateway',
+      is_test: false,
+      attempted_at: '2026-12-08T14:15:30Z',
+    },
+    {
+      id: mockId(ID.notificationDelivery, 3),
+      channel_id: slackChannelId,
+      channel_name: 'Slack #data-platform-ops',
+      channel_kind: 'slack_webhook',
+      event_id: '00000000-0000-4000-80ff-000000000003',
+      event_kind: 'policy_version_submitted',
+      status: 'delivered',
+      http_status: 200,
+      attempts: 1,
+      error_detail: null,
+      is_test: false,
+      attempted_at: '2026-12-08T13:40:12Z',
+    },
+  ];
+
   return {
     users: MOCK_USERS.map((u) => ({
       ...u,
@@ -1844,7 +1932,7 @@ export function createInitialMockState(): MockState {
     pqc: null,
     pqcInit: null,
     auditEntries: [],
-    secrets: initialSecrets(),
+    secrets: seededSecrets,
     connections: initialConnections(),
     sinks: initialSinks(),
     snapshots,
@@ -1861,6 +1949,8 @@ export function createInitialMockState(): MockState {
     runs: [],
     reports: [],
     lineage: [],
+    notificationChannels,
+    notificationDeliveries,
     auditCount: 0,
   };
 }

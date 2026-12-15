@@ -15,6 +15,7 @@ import type {
   CreateApiTokenRequest,
   CreateClassificationRulePackRequest,
   CreateConnectionRequest,
+  CreateNotificationChannelRequest,
   CreatePipelineRequest,
   CreatePolicyRequest,
   CreateRoleRequest,
@@ -43,6 +44,7 @@ import type {
   UnmaskSampleRequest,
   UpdateClassificationRulePackRequest,
   UpdateConnectionRequest,
+  UpdateNotificationChannelRequest,
   UpdatePipelineRequest,
   UpdatePipelineScheduleRequest,
   UpdatePolicyRequest,
@@ -1193,5 +1195,82 @@ export function useRevokeApiToken() {
       void queryClient.invalidateQueries({ queryKey: ['auth', 'tokens'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Outbound notifications (webhook & Slack channels + recent deliveries)
+// ---------------------------------------------------------------------------------------------
+
+export function useNotificationChannels(enabled = true) {
+  return useQuery({
+    queryKey: ['notifications', 'channels'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/notifications/channels', { signal }),
+  });
+}
+
+export function useCreateNotificationChannel() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateNotificationChannelRequest) =>
+      apiCall('post', '/notifications/channels', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notifications', 'channels'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useUpdateNotificationChannel() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: UpdateNotificationChannelRequest }) =>
+      apiCall('patch', '/notifications/channels/{id}', { path: { id }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notifications', 'channels'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useDeleteNotificationChannel() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => apiCall('delete', '/notifications/channels/{id}', { path: { id } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notifications', 'channels'] });
+      void queryClient.invalidateQueries({ queryKey: ['notifications', 'deliveries'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useTestNotificationChannel() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      apiCall('post', '/notifications/channels/{id}/test', { path: { id } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notifications', 'deliveries'] });
+    },
+  });
+}
+
+export function useNotificationDeliveries(
+  enabled = true,
+  params?: { channel_id?: string; limit?: number },
+) {
+  return useQuery({
+    queryKey: ['notifications', 'deliveries', params ?? {}],
+    enabled,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/notifications/deliveries', {
+        query: {
+          ...(params?.channel_id ? { channel_id: params.channel_id } : {}),
+          ...(params?.limit ? { limit: params.limit } : {}),
+        },
+        signal,
+      }),
   });
 }

@@ -182,6 +182,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         auditTarget(),
       ];
     case 'run_committed':
+    case 'run_failed':
     case 'run_aborted':
       return [
         opTarget(['runs', event.resource_id], { exact: false, immediate: true }),
