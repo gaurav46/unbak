@@ -3,13 +3,36 @@ import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
+import * as apiHooks from '../api/hooks';
+import type { ClassificationSuggestion } from '../api/types';
+import * as ProgressBarModule from '../components/ProgressBar';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 import { UNMASK_VISIBLE_MS } from './ClassificationQueueScreen';
+import * as filterModule from './classificationQueueFilters';
+
+function makeSyntheticSuggestions(count: number): ClassificationSuggestion[] {
+  return Array.from({ length: count }, (_, i) => ({
+    id: `00000000-0000-4000-8007-${String(i + 1).padStart(12, '0')}`,
+    snapshot_id: '00000000-0000-4000-8005-000000000001',
+    column_id: `00000000-0000-4000-8006-${String(i + 1).padStart(12, '0')}`,
+    table_ref: `dbo.Table_${String(i % 20).padStart(2, '0')}`,
+    column_name: `col_${String(i).padStart(4, '0')}`,
+    suggested_label: i % 3 === 0 ? 'phi.direct' : i % 3 === 1 ? 'pii' : 'confidential',
+    score: 0.75 + (i % 25) / 100,
+    detector: 'regex.synthetic',
+    match_rate: 0.95,
+    status: 'pending',
+    masked_samples: ['***-**-1234', 'MASKED_VAL'],
+    evidence_hash: `hash-${i}`,
+    approved_classification: null,
+  }));
+}
 
 describe('ClassificationQueueScreen', () => {
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   it('supports status filters, toggle select all, bulk reject, and card-level accept/reject', async () => {
@@ -888,5 +911,361 @@ describe('ClassificationQueueScreen', () => {
       expect(screen.queryByRole('dialog', { name: /add rule pack/i })).not.toBeInTheDocument();
     });
     expect(addButton).toHaveFocus();
+  });
+
+  it('virtualizes 1,000 suggestions inside a keyboard-focusable ScrollableRegion and registers one unmask observer', async () => {
+    const unmaskSpy = vi.spyOn(apiHooks, 'useUnmaskSample');
+    const items = makeSyntheticSuggestions(1000);
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/classifications`, () => HttpResponse.json(items)),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+    });
+
+    const scrollRegion = screen.getByTestId('classification-suggestion-list');
+    expect(scrollRegion).toHaveAttribute('role', 'region');
+    expect(scrollRegion).toHaveAttribute('tabindex', '0');
+    expect(scrollRegion).toHaveAttribute('aria-label', 'Classification suggestion queue');
+
+    const mountedCards = screen.getAllByRole('article');
+    expect(mountedCards.length).toBeGreaterThan(0);
+    expect(mountedCards.length).toBeLessThan(30);
+    expect(screen.getByTestId('classification-match-count')).toHaveTextContent(
+      /showing 1000 of 1000 suggestions/i,
+    );
+
+    // One mutation observer at screen level, not one per mounted SuggestionCard.
+    unmaskSpy.mockClear();
+    fireEvent.click(screen.getByRole('checkbox', { name: /select dbo\.Table_00\.col_0000/i }));
+    expect(unmaskSpy).toHaveBeenCalledTimes(1);
+
+    // Scrolling down mounts later cards and unmounts earlier cards.
+    scrollRegion.scrollTop = 240 * 50;
+    fireEvent.scroll(scrollRegion);
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('article', {
+          name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+        }),
+      ).not.toBeInTheDocument();
+    });
+    expect(screen.getAllByRole('article').length).toBeLessThan(30);
+  });
+
+  it('re-renders only the toggled SuggestionCard when clicking a checkbox', async () => {
+    const progressSpy = vi.spyOn(ProgressBarModule, 'ProgressBar');
+    renderAppAs('alex.steward', 'classifications');
+
+    const ssnCard = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+    expect(screen.getAllByRole('article')).toHaveLength(5);
+
+    progressSpy.mockClear();
+    fireEvent.click(within(ssnCard).getByRole('checkbox', { name: /select dbo\.Patients\.ssn/i }));
+
+    expect(progressSpy).toHaveBeenCalledTimes(1);
+    expect(progressSpy.mock.calls[0]?.[0]).toMatchObject({
+      ariaLabel: 'Detector score for ssn',
+    });
+  });
+
+  it('invokes filterSuggestions once per filter change while still pruning hidden selections', async () => {
+    const filterSpy = vi.spyOn(filterModule, 'filterSuggestions');
+    renderAppAs('alex.steward', 'classifications');
+
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+
+    // Select all 5 cards so applyFilterChange exercises selection pruning.
+    fireEvent.click(screen.getByRole('button', { name: /toggle select all/i }));
+    expect(screen.getByRole('button', { name: /accept selected \(5\)/i })).toBeEnabled();
+
+    filterSpy.mockClear();
+    const searchInput = screen.getByLabelText(/filter suggestions by table or column/i);
+    fireEvent.change(searchInput, { target: { value: 'ssn' } });
+
+    expect(filterSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: /accept selected \(1\)/i })).toBeEnabled();
+
+    filterSpy.mockClear();
+    fireEvent.change(searchInput, { target: { value: 'no_match_column' } });
+    expect(filterSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: /accept selected \(0\)/i })).toBeDisabled();
+  });
+
+  it('preserves unmasked samples and auto re-mask timer across scroll virtualization', async () => {
+    const items = makeSyntheticSuggestions(100);
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/classifications`, () => HttpResponse.json(items)),
+      http.post(`${API_BASE}/samples/:id/unmask`, () =>
+        HttpResponse.json({
+          unmasked_samples: ['SYNTH-UNMASKED-0000'],
+          audit_entry_id: 'audit-virtual-001',
+        }),
+      ),
+    );
+
+    renderAppAs('morgan.approver', 'classifications');
+
+    const card0 = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+    });
+
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    fireEvent.click(within(card0).getByRole('button', { name: /unmask \(audited\)/i }));
+    fireEvent.change(within(card0).getByLabelText(/audit justification/i), {
+      target: { value: 'Scroll persistence check' },
+    });
+    await act(async () => {
+      fireEvent.click(within(card0).getByRole('button', { name: /confirm audited unmask/i }));
+      await Promise.resolve();
+    });
+    for (let i = 0; i < 10 && !within(card0).queryByText('SYNTH-UNMASKED-0000'); i += 1) {
+      await act(async () => {
+        await Promise.resolve();
+        vi.advanceTimersByTime(10);
+      });
+    }
+    expect(within(card0).getByText('SYNTH-UNMASKED-0000')).toBeInTheDocument();
+
+    // Scroll far down so card 0 unmounts from the virtualizer.
+    const scrollRegion = screen.getByTestId('classification-suggestion-list');
+    act(() => {
+      scrollRegion.scrollTop = 240 * 50;
+      fireEvent.scroll(scrollRegion);
+    });
+    expect(
+      screen.queryByRole('article', {
+        name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+      }),
+    ).not.toBeInTheDocument();
+
+    // Scroll back up before timeout -> unmasked sample is still preserved.
+    act(() => {
+      scrollRegion.scrollTop = 0;
+      fireEvent.scroll(scrollRegion);
+    });
+    const remountedCard0 = screen.getByRole('article', {
+      name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+    });
+    expect(within(remountedCard0).getByText('SYNTH-UNMASKED-0000')).toBeInTheDocument();
+
+    // Scroll away again and let UNMASK_VISIBLE_MS elapse while unmounted.
+    act(() => {
+      scrollRegion.scrollTop = 240 * 50;
+      fireEvent.scroll(scrollRegion);
+    });
+    act(() => {
+      vi.advanceTimersByTime(UNMASK_VISIBLE_MS + 100);
+    });
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /samples for dbo\.Table_00\.col_0000 were automatically re-masked/i,
+    );
+
+    // Scroll back to top -> samples are re-masked.
+    act(() => {
+      scrollRegion.scrollTop = 0;
+      fireEvent.scroll(scrollRegion);
+    });
+    const remaskedCard0 = screen.getByRole('article', {
+      name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+    });
+    expect(within(remaskedCard0).queryByText('SYNTH-UNMASKED-0000')).not.toBeInTheDocument();
+  });
+
+  it('dynamically measures expanded InlineDisclosure height and repositions subsequent cards without overlap', async () => {
+    const user = userEvent.setup();
+    const resizeCallbacks = new Map<Element, ResizeObserverCallback>();
+    const OriginalResizeObserver = globalThis.ResizeObserver;
+
+    class MockResizeObserver implements ResizeObserver {
+      private readonly cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = cb;
+      }
+      observe(target: Element) {
+        resizeCallbacks.set(target, this.cb);
+      }
+      unobserve(target: Element) {
+        resizeCallbacks.delete(target);
+      }
+      disconnect() {
+        for (const [el, cb] of resizeCallbacks.entries()) {
+          if (cb === this.cb) resizeCallbacks.delete(el);
+        }
+      }
+    }
+    globalThis.ResizeObserver = MockResizeObserver;
+
+    try {
+      renderAppAs('morgan.approver', 'classifications');
+
+      const card0 = await screen.findByRole('article', {
+        name: /classification suggestion for dbo\.Patients\.ssn/i,
+      });
+      const wrapper0 = card0.parentElement;
+      const card1 = screen.getByRole('article', {
+        name: /classification suggestion for dbo\.Patients\.first_name/i,
+      });
+      const wrapper1 = card1.parentElement;
+      if (!wrapper0 || !wrapper1) throw new Error('Expected virtualizer wrappers');
+
+      await user.click(within(card0).getByRole('button', { name: /unmask \(audited\)/i }));
+      expect(within(card0).getByLabelText(/audit justification/i)).toBeInTheDocument();
+
+      // Simulate browser layout growing card 0 from 240px to 380px after disclosure opens.
+      const expandedHeight = 380;
+      const observerCb = resizeCallbacks.get(wrapper0);
+      expect(observerCb).toBeDefined();
+      act(() => {
+        observerCb?.(
+          [
+            {
+              target: wrapper0,
+              borderBoxSize: [{ blockSize: expandedHeight, inlineSize: 800 }],
+              contentBoxSize: [{ blockSize: expandedHeight, inlineSize: 800 }],
+              devicePixelContentBoxSize: [{ blockSize: expandedHeight, inlineSize: 800 }],
+              contentRect: new DOMRectReadOnly(0, 0, 800, expandedHeight),
+            },
+          ],
+          new MockResizeObserver(() => {}),
+        );
+      });
+
+      await waitFor(() => {
+        const match = /translateY\((\d+)px\)/.exec(wrapper1.style.transform);
+        const card1Top = match ? Number(match[1]) : 0;
+        expect(card1Top).toBeGreaterThanOrEqual(expandedHeight + 12);
+      });
+    } finally {
+      globalThis.ResizeObserver = OriginalResizeObserver;
+    }
+  });
+
+  it('scrolls off-screen focus targets into view before focusing on partial bulk failure and status dismissal', async () => {
+    const items = makeSyntheticSuggestions(80);
+    const failedTarget = items[60]!;
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/classifications`, () => HttpResponse.json(items)),
+      http.post(`${API_BASE}/classifications/:id/review`, ({ params }) => {
+        const id = String(params.id);
+        if (id === failedTarget.id) {
+          return HttpResponse.json(
+            { error: { code: 'conflict', message: 'locked off-screen suggestion' } },
+            { status: 409 },
+          );
+        }
+        return HttpResponse.json({
+          id: '00000000-0000-4000-8011-000000000099',
+          column_id: '00000000-0000-4000-8006-000000000001',
+          suggestion_id: id,
+          label: 'phi.direct',
+          rationale: null,
+          reviewed_by: '00000000-0000-4000-8001-000000000002',
+          version: 1,
+          created_at: '2026-12-06T00:00:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+    });
+    // Confirm index 60 starts outside the virtualized viewport.
+    expect(
+      screen.queryByRole('article', {
+        name: new RegExp(
+          `classification suggestion for ${failedTarget.table_ref}\\.${failedTarget.column_name}`,
+          'i',
+        ),
+      }),
+    ).not.toBeInTheDocument();
+
+    // Select all 80 and trigger bulk accept -> index 60 fails and must scroll into view & receive focus.
+    fireEvent.click(screen.getByRole('button', { name: /toggle select all/i }));
+    fireEvent.click(screen.getByRole('button', { name: /accept selected \(80\)/i }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /79 reviewed, 1 failed: locked off-screen suggestion/i,
+    );
+
+    const failedHeadingName = `${failedTarget.table_ref}.${failedTarget.column_name}`;
+    await waitFor(() => {
+      const heading = screen.getByRole('heading', { level: 2, name: failedHeadingName });
+      expect(document.activeElement).toBe(heading);
+    });
+
+    // While scrolled down (index 0 unmounted), dismiss the status banner -> scrolls back to index 0 and focuses it.
+    expect(
+      screen.queryByRole('article', {
+        name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+      }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /^dismiss$/i }));
+
+    await waitFor(() => {
+      const firstHeading = screen.getByRole('heading', {
+        level: 2,
+        name: 'dbo.Table_00.col_0000',
+      });
+      expect(document.activeElement).toBe(firstHeading);
+    });
+  });
+
+  it('keeps both results when two cards are unmasked before the first response arrives', async () => {
+    const items = makeSyntheticSuggestions(3);
+    const firstId = items[0]!.id;
+    let releaseFirst: (() => void) | undefined;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/classifications`, () => HttpResponse.json(items)),
+      http.post(`${API_BASE}/samples/:id/unmask`, async ({ params }) => {
+        const id = String(params.id);
+        if (id === firstId) await firstGate;
+        return HttpResponse.json({
+          unmasked_samples: [`SYNTH-UNMASKED-${id.slice(-4)}`],
+          audit_entry_id: `audit-${id.slice(-4)}`,
+        });
+      }),
+    );
+    const user = userEvent.setup();
+    renderAppAs('morgan.approver', 'classifications');
+
+    const card0 = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+    });
+    const card1 = screen.getByRole('article', {
+      name: /classification suggestion for dbo\.Table_01\.col_0001/i,
+    });
+
+    for (const [card, reason] of [
+      [card0, 'First quick unmask'],
+      [card1, 'Second quick unmask'],
+    ] as const) {
+      await user.click(within(card).getByRole('button', { name: /unmask \(audited\)/i }));
+      await user.type(within(card).getByLabelText(/audit justification/i), reason);
+      await user.click(within(card).getByRole('button', { name: /confirm audited unmask/i }));
+    }
+
+    expect(
+      await within(card1).findByText(`SYNTH-UNMASKED-${items[1]!.id.slice(-4)}`),
+    ).toBeInTheDocument();
+    releaseFirst?.();
+    expect(
+      await within(card0).findByText(`SYNTH-UNMASKED-${firstId.slice(-4)}`),
+    ).toBeInTheDocument();
+    expect(within(card1).getByText(`SYNTH-UNMASKED-${items[1]!.id.slice(-4)}`)).toBeInTheDocument();
   });
 });
