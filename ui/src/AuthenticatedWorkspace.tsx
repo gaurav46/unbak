@@ -468,6 +468,7 @@ function AuthenticatedWorkspaceContent({
             <ConnectionsSnapshotsScreen
               onInspectSnapshot={handleInspectSnapshot}
               onSelectScreen={handleSelectScreen}
+              onNavigate={navigate}
             />
           )}
           {activeScreen === 'catalog' && (
@@ -479,6 +480,7 @@ function AuthenticatedWorkspaceContent({
               view={route.params.view ?? 'tree'}
               onChangeView={handleSelectCatalogView}
               onOpenPolicy={handleOpenPolicyFromDrift}
+              onNavigate={navigate}
             />
           )}
           {activeScreen === 'classifications' && (
@@ -489,6 +491,7 @@ function AuthenticatedWorkspaceContent({
               onChangeSelection={handleChangeSnapshot}
               onClearDeepLinkFilter={handleClearClassificationDeepLink}
               onSelectScreen={handleSelectScreen}
+              onNavigate={navigate}
               selectedTab={
                 route.params.tab === 'rules' || route.params.tab === 'queue'
                   ? route.params.tab
@@ -507,6 +510,7 @@ function AuthenticatedWorkspaceContent({
               onRequestNavigation={requestNavigation}
               onOpenKeys={() => handleSelectScreen('keys')}
               onSelectScreen={handleSelectScreen}
+              onNavigate={navigate}
             />
           )}
           {activeScreen === 'approvals' && (
@@ -514,13 +518,16 @@ function AuthenticatedWorkspaceContent({
               selectedPolicyId={route.params.policyId ?? null}
               selectedVersionId={route.params.versionId ?? null}
               onOpenPolicy={handleOpenPolicy}
+              onNavigate={navigate}
             />
           )}
           {activeScreen === 'pipelines' && (
             <PipelinesRunsScreen
               selectedRunId={route.params.runId ?? null}
+              selectedPolicyId={route.params.policyId ?? null}
               onSelectRun={handleSelectRun}
               onSelectScreen={handleSelectScreen}
+              onNavigate={navigate}
             />
           )}
           {activeScreen === 'keys' && <KeysSecretsScreen />}

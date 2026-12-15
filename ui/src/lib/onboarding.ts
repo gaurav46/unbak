@@ -5,7 +5,12 @@ export const ONBOARDING_DISMISSED_STORAGE_PREFIX = 'unbak.onboardingDismissed.v1
 export type OnboardingStepId = 'source' | 'sink' | 'snapshots' | 'policy';
 
 export type OnboardingActionKind =
-  'add-source' | 'add-sink' | 'jump-to-snapshots' | 'open-policy-editor' | 'open-pipelines';
+  | 'add-source'
+  | 'add-sink'
+  | 'jump-to-snapshots'
+  | 'open-catalog'
+  | 'open-policy-editor'
+  | 'open-pipelines';
 
 export interface OnboardingStepAction {
   kind: OnboardingActionKind;
@@ -18,6 +23,8 @@ export interface OnboardingStep {
   description: string;
   done: boolean;
   action?: OnboardingStepAction;
+  /** Optional contextual action shown after a step is complete (e.g. Open Catalog). */
+  doneAction?: OnboardingStepAction;
   /** Static RBAC explanation shown when this step is active and the user lacks the required permission. */
   roleNote?: string;
 }
@@ -87,7 +94,7 @@ export function computeOnboardingState(input: OnboardingStateInput): OnboardingS
     description: 'Scan a registered source to populate the catalog',
     done: hasSnapshots,
     ...(hasSnapshots
-      ? {}
+      ? { doneAction: { kind: 'open-catalog', label: 'Open Catalog' } }
       : !canManageConnections
         ? { roleNote: formatRbacRequirement('connections:manage', 'run discovery scans') }
         : hasConnections

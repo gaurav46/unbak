@@ -60,7 +60,7 @@ const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]>
   classifications: ['tab', 'connectionId', 'snapshotId', 'table', 'column'],
   policies: ['policyId', 'table'],
   approvals: ['policyId', 'versionId'],
-  pipelines: ['runId', 'pipelineId'],
+  pipelines: ['runId', 'pipelineId', 'policyId'],
   keys: [],
   users: ['tab', 'userId', 'roleId'],
   security: [],

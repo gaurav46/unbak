@@ -68,6 +68,7 @@ import { PermissionNotice } from '../components/PermissionNotice';
 import { ActionButton, OutlinedButton } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
+import { StageHandoffBar } from '../components/StageHandoffBar';
 import { useSession } from '../context/SessionContext';
 import { formatShortHash } from '../lib/format';
 import {
@@ -77,10 +78,12 @@ import {
   type OnboardingStepAction,
 } from '../lib/onboarding';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
+import type { AppRoute } from '../lib/router';
 
 interface ConnectionsSnapshotsScreenProps {
   onInspectSnapshot: (selection: SnapshotSelection) => void;
   onSelectScreen?: (screen: ScreenId) => void;
+  onNavigate?: (route: AppRoute) => boolean;
 }
 
 function configSummary(config: unknown): string {
@@ -100,6 +103,7 @@ function formatSecretLabel(secretId: string, keysById: Map<string, SecretRef>): 
 export function ConnectionsSnapshotsScreen({
   onInspectSnapshot,
   onSelectScreen,
+  onNavigate,
 }: ConnectionsSnapshotsScreenProps) {
   const { user, hasPermission } = useSession();
   // Mirrors the server's granular RBAC for /connections, /sinks, and /keys.
@@ -203,6 +207,53 @@ export function ConnectionsSnapshotsScreen({
     pipelinesQuery.isSuccess &&
     snapshotsSettled &&
     !onboarding.isSetupComplete;
+
+  let firstDiscoveredSnapshot: SnapshotSelection | null = null;
+  for (let i = 0; i < connections.length; i += 1) {
+    const conn = connections[i];
+    const snaps = snapshotQueries[i]?.data;
+    if (conn && snaps && snaps.length > 0) {
+      const newest = [...snaps].sort((a, b) => b.discovered_at.localeCompare(a.discovered_at))[0];
+      if (newest) {
+        firstDiscoveredSnapshot = { connectionId: conn.id, snapshotId: newest.id };
+        break;
+      }
+    }
+  }
+
+  const openCatalog = () => {
+    if (onNavigate) {
+      onNavigate({
+        screen: 'catalog',
+        params: {
+          ...(firstDiscoveredSnapshot?.connectionId
+            ? { connectionId: firstDiscoveredSnapshot.connectionId }
+            : {}),
+          ...(firstDiscoveredSnapshot?.snapshotId
+            ? { snapshotId: firstDiscoveredSnapshot.snapshotId }
+            : {}),
+        },
+      });
+    } else if (firstDiscoveredSnapshot) {
+      onInspectSnapshot(firstDiscoveredSnapshot);
+    } else {
+      onSelectScreen?.('catalog');
+    }
+  };
+
+  const handleReviewSnapshotClassifications = (selection: SnapshotSelection) => {
+    if (onNavigate) {
+      onNavigate({
+        screen: 'classifications',
+        params: {
+          ...(selection.connectionId ? { connectionId: selection.connectionId } : {}),
+          ...(selection.snapshotId ? { snapshotId: selection.snapshotId } : {}),
+        },
+      });
+    } else {
+      onSelectScreen?.('classifications');
+    }
+  };
 
   const keysById = useMemo(() => {
     const map = new Map<string, SecretRef>();
@@ -602,17 +653,34 @@ export function ConnectionsSnapshotsScreen({
       case 'jump-to-snapshots':
         handleJumpToSnapshotDiscovery();
         break;
+      case 'open-catalog':
+        openCatalog();
+        break;
       case 'open-policy-editor':
-        onSelectScreen?.('policies');
+        if (onNavigate) {
+          onNavigate({ screen: 'policies', params: {} });
+        } else {
+          onSelectScreen?.('policies');
+        }
         break;
       case 'open-pipelines':
-        onSelectScreen?.('pipelines');
+        if (onNavigate) {
+          onNavigate({ screen: 'pipelines', params: {} });
+        } else {
+          onSelectScreen?.('pipelines');
+        }
         break;
     }
   };
 
   return (
     <div className="space-y-6">
+      <StageHandoffBar
+        activeStage="connections"
+        action={
+          onNavigate || onSelectScreen ? { label: 'Open Catalog', onClick: openCatalog } : undefined
+        }
+      />
       {!canRegister && (
         <PermissionNotice title="Read-only connections view" badge="View only">
           Registering, editing, testing, deleting, and scanning sources or sinks requires the
@@ -694,6 +762,17 @@ export function ConnectionsSnapshotsScreen({
                       {step.description}
                     </p>
                   </div>
+                  {step.done && step.doneAction && (onNavigate || onSelectScreen) && (
+                    <div className="mt-2.5">
+                      <button
+                        type="button"
+                        onClick={() => handleOnboardingAction(step.doneAction!)}
+                        className="inline-flex items-center text-xs font-semibold text-emerald-900 underline underline-offset-2 hover:text-emerald-950"
+                      >
+                        {step.doneAction.label}
+                      </button>
+                    </div>
+                  )}
                   {isActive && step.action && canRunAction && (
                     <div className="mt-2.5">
                       <button
@@ -1387,6 +1466,9 @@ export function ConnectionsSnapshotsScreen({
                 connection={conn}
                 canScan={canRegister}
                 onInspect={onInspectSnapshot}
+                onReviewClassifications={
+                  onNavigate || onSelectScreen ? handleReviewSnapshotClassifications : undefined
+                }
               />
             ))}
           </AsyncSection>
@@ -1571,10 +1653,12 @@ function ConnectionSnapshots({
   connection,
   canScan,
   onInspect,
+  onReviewClassifications,
 }: {
   connection: Connection;
   canScan: boolean;
   onInspect: (selection: SnapshotSelection) => void;
+  onReviewClassifications?: (selection: SnapshotSelection) => void;
 }) {
   const queryClient = useQueryClient();
   const snapshotsQuery = useSnapshots(connection.id);
@@ -1732,14 +1816,29 @@ function ConnectionSnapshots({
                   <span>Discovered {new Date(snap.discovered_at).toLocaleString()}</span>
                 </div>
               </div>
-              <OutlinedButton
-                onClick={() => onInspect({ connectionId: connection.id, snapshotId: snap.id })}
-                aria-label={`Inspect catalog of ${snap.snapshot_key}`}
-                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
-              >
-                Inspect Catalog
-                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-              </OutlinedButton>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <OutlinedButton
+                  onClick={() => onInspect({ connectionId: connection.id, snapshotId: snap.id })}
+                  aria-label={`Inspect catalog of ${snap.snapshot_key}`}
+                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                >
+                  Inspect Catalog
+                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </OutlinedButton>
+                {onReviewClassifications && (
+                  <OutlinedButton
+                    tone="primary"
+                    onClick={() =>
+                      onReviewClassifications({ connectionId: connection.id, snapshotId: snap.id })
+                    }
+                    aria-label={`Review classifications of ${snap.snapshot_key}`}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                  >
+                    Review Classifications
+                    <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </OutlinedButton>
+                )}
+              </div>
             </li>
           ))}
         </ul>

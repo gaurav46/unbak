@@ -58,6 +58,7 @@ import { PermissionNotice } from '../components/PermissionNotice';
 import { ProgressBar, type ProgressBarTone } from '../components/ProgressBar';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { StageHandoffBar } from '../components/StageHandoffBar';
 import { RunStatusBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
@@ -77,7 +78,7 @@ import {
   formatTimestamp,
 } from '../lib/format';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
-import { buildAbsoluteRouteUrl } from '../lib/router';
+import { buildAbsoluteRouteUrl, type AppRoute } from '../lib/router';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 
 const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
@@ -110,8 +111,10 @@ function progressToneForRun(status: RunStatus): ProgressBarTone {
 
 export interface PipelinesRunsScreenProps {
   selectedRunId?: string | null;
+  selectedPolicyId?: string | null;
   onSelectRun?: (runId: string | null) => void;
   onSelectScreen?: (screen: ScreenId) => void;
+  onNavigate?: (route: AppRoute) => boolean;
 }
 
 const OPERATOR_ROLES = 'Operator or Admin';
@@ -170,8 +173,10 @@ function pipelineAccessNotice({
 
 export function PipelinesRunsScreen({
   selectedRunId: routeRunId = null,
+  selectedPolicyId = null,
   onSelectRun,
   onSelectScreen,
+  onNavigate,
 }: PipelinesRunsScreenProps = {}) {
   const { hasPermission } = useSession();
   // UI hints mirroring the server's granular RBAC.
@@ -198,7 +203,14 @@ export function PipelinesRunsScreen({
     announce(`Copied run ID ${value} to clipboard.`);
   };
 
-  const [showCreate, setShowCreate] = useState(false);
+  const [showCreate, setShowCreate] = useState(() => Boolean(selectedPolicyId && canCreate));
+  const [trackedPolicyId, setTrackedPolicyId] = useState<string | null>(selectedPolicyId);
+  if (trackedPolicyId !== selectedPolicyId) {
+    setTrackedPolicyId(selectedPolicyId);
+    if (selectedPolicyId && canCreate) {
+      setShowCreate(true);
+    }
+  }
   const [editingPipelineId, setEditingPipelineId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -340,8 +352,20 @@ export function PipelinesRunsScreen({
     );
   };
 
+  const stageAction =
+    onNavigate || onSelectScreen
+      ? {
+          label: 'Review Approvals',
+          onClick: () =>
+            onNavigate
+              ? onNavigate({ screen: 'approvals', params: {} })
+              : onSelectScreen?.('approvals'),
+        }
+      : undefined;
+
   return (
     <div className="space-y-6">
+      <StageHandoffBar activeStage="pipelines" action={stageAction} />
       {accessNotice && (
         <PermissionNotice
           title={accessNotice.title}
@@ -374,8 +398,10 @@ export function PipelinesRunsScreen({
               {open && (
                 <div {...panelProps}>
                   <CreatePipelineForm
-                    onDone={() => setShowCreate(false)}
+                    initialPolicyId={selectedPolicyId}
+                    onNavigate={onNavigate}
                     onSelectScreen={onSelectScreen}
+                    onDone={() => setShowCreate(false)}
                   />
                 </div>
               )}
@@ -1216,11 +1242,15 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
 }
 
 function CreatePipelineForm({
-  onDone,
+  initialPolicyId = null,
+  onNavigate,
   onSelectScreen,
+  onDone,
 }: {
-  onDone: () => void;
+  initialPolicyId?: string | null;
+  onNavigate?: (route: AppRoute) => boolean;
   onSelectScreen?: (screen: ScreenId) => void;
+  onDone: () => void;
 }) {
   const { hasPermission } = useSession();
   const canAuthorPolicies = hasPermission('policies:author');
@@ -1228,8 +1258,18 @@ function CreatePipelineForm({
   const policies = policiesQuery.data ?? [];
   const create = useCreatePipeline();
   const [name, setName] = useState('');
-  const [policyId, setPolicyId] = useState('');
+  const [policyId, setPolicyId] = useState(() => initialPolicyId ?? '');
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
+  // Adopt a newly handed-off policy in place instead of remounting, so other route changes (such
+  // as opening a run, which drops `policyId` from the URL) never wipe a half-filled form.
+  const [handedOffPolicyId, setHandedOffPolicyId] = useState(initialPolicyId);
+  if (initialPolicyId !== handedOffPolicyId) {
+    setHandedOffPolicyId(initialPolicyId);
+    if (initialPolicyId && initialPolicyId !== policyId) {
+      setPolicyId(initialPolicyId);
+      setSelectedVersion(null);
+    }
+  }
   const [cron, setCron] = useState('');
   const [targetMode, setTargetMode] = useState<TargetMode | ''>('');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
@@ -1409,11 +1449,31 @@ function CreatePipelineForm({
             <span className="mt-1 block text-rose-700 font-medium">{cronValidation.error}</span>
           ))}
       </label>
-      {hasNoApprovedVersions && (
-        <p role="note" className="sm:col-span-2 text-amber-900 font-medium">
-          An approved policy version is required before creating a pipeline. Submit and approve a
-          version for this policy first.
-        </p>
+      {hasNoApprovedVersions && policy && (
+        <div className="sm:col-span-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-amber-900 space-y-2">
+          <p role="status" className="font-medium">
+            An approved policy version is required before creating a pipeline. Submit and approve a
+            version for this policy first.
+          </p>
+          {onNavigate && (
+            <div className="flex flex-wrap items-center gap-2">
+              <OutlinedButton
+                tone="primary"
+                onClick={() => onNavigate({ screen: 'policies', params: { policyId: policy.id } })}
+                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
+              >
+                Open Policy Editor
+              </OutlinedButton>
+              <OutlinedButton
+                tone="neutral"
+                onClick={() => onNavigate({ screen: 'approvals', params: { policyId: policy.id } })}
+                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
+              >
+                Open Approvals
+              </OutlinedButton>
+            </div>
+          )}
+        </div>
       )}
       {approvedVersionsQuery.error && (
         <div role="alert" className="sm:col-span-2 text-rose-700">

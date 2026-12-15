@@ -45,6 +45,31 @@ describe('LiveStatusRegion', () => {
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
+  it('renders an optional inline action button beside Dismiss and outside role="status"', async () => {
+    const user = userEvent.setup();
+    const onAction = vi.fn();
+    const onDismiss = vi.fn();
+    render(
+      <LiveStatusRegion
+        message="v3 submitted for approval."
+        tone="success"
+        action={{ label: 'Open in Approvals', onClick: onAction }}
+        onDismiss={onDismiss}
+        testId="status-region"
+      />,
+    );
+
+    const status = screen.getByTestId('status-region');
+    expect(status).toHaveTextContent('v3 submitted for approval.');
+    expect(
+      within(status).queryByRole('button', { name: /open in approvals/i }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /open in approvals/i }));
+    expect(onAction).toHaveBeenCalledTimes(1);
+    expect(onDismiss).not.toHaveBeenCalled();
+  });
+
   it('uses role="alert" for error tone while keeping the polite status container mounted and empty', () => {
     render(
       <LiveStatusRegion
