@@ -4373,6 +4373,191 @@ async fn pipeline_active_run_guards_and_delete_preserves_history() {
 }
 
 #[tokio::test]
+async fn keys_metadata_rbac_and_optional_kek_id_defaulting() {
+    // 1. RBAC matrix on GET /api/keys/metadata using default harness (EphemeralKekProvider -> "default").
+    let h = setup_harness().await;
+
+    // Unauthenticated -> 401.
+    let (st, _) = send_json(&h.app, Method::GET, "/api/keys/metadata", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Viewer / DataSteward / Operator lack keys:read and keys:manage -> 403.
+    for tok in [&h.viewer_tok, &h.steward_tok, &h.operator_tok] {
+        let (st, _) = send_json(&h.app, Method::GET, "/api/keys/metadata", Some(tok), None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    // Approver (keys:read) and Admin (keys:read + keys:manage) -> 200 with only active_kek_id.
+    for tok in [&h.approver_tok, &h.admin_tok] {
+        let (st, meta) =
+            send_json(&h.app, Method::GET, "/api/keys/metadata", Some(tok), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let obj = meta.as_object().expect("KeyMetadataResponse object");
+        assert_eq!(obj.len(), 1, "metadata must expose only active_kek_id");
+        assert_eq!(
+            obj.get("active_kek_id").and_then(Value::as_str),
+            Some("default")
+        );
+    }
+
+    // Custom role with ONLY keys:manage (without keys:read) -> 200.
+    let (st, _role) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/roles",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "keys_manager_only",
+            "display_name": "Keys Manager Only",
+            "description": "Can manage keys without keys:read",
+            "permissions": ["keys:manage"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let km_pw = secret_string("KeysManager#2026!");
+    let km_hash = hash_password_async(km_pw).await.expect("hash password");
+    let km_user = h
+        .store
+        .create_user(NewUser {
+            username: "keys.manager".to_owned(),
+            display_name: "Keys Manager".to_owned(),
+            password_hash: km_hash,
+            roles: vec![],
+        })
+        .await
+        .expect("create user");
+    let (st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/users/{}", km_user.id),
+        Some(&h.admin_tok),
+        Some(json!({ "roles": ["keys_manager_only"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, login_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "keys.manager", "password": "KeysManager#2026!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let km_tok = serde_json::from_value::<LoginResponse>(login_val)
+        .expect("login response")
+        .access_token;
+
+    let (st, meta) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/keys/metadata",
+        Some(&km_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(meta["active_kek_id"], "default");
+
+    // 2. FileKekProvider (UNBAK_KEK_FILE format) with active_kek_id = "dev-kek-01".
+    let synthetic_key_hex = "11".repeat(32);
+    let tmp_path = std::env::temp_dir().join(format!("unbak-test-kek-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &tmp_path,
+        format!(
+            "{{\"active_kek_id\":\"dev-kek-01\",\"keys\":{{\"dev-kek-01\":\"{synthetic_key_hex}\"}}}}"
+        ),
+    )
+    .expect("write temp kek file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+    }
+
+    let provider =
+        Arc::new(unbak_keys::FileKekProvider::from_path(&tmp_path, true).expect("load kek file"));
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let file_store = Arc::new(InMemoryStore::new().with_kek_provider(provider));
+    let file_app = build_router(AppState::new(file_store.clone()));
+    let file_admin_tok = create_and_login(
+        &file_app,
+        &file_store,
+        "kek.admin",
+        "KekAdmin#2026!",
+        vec![Role::Admin],
+    )
+    .await;
+
+    let (st, meta) = send_json(
+        &file_app,
+        Method::GET,
+        "/api/keys/metadata",
+        Some(&file_admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(meta, json!({ "active_kek_id": "dev-kek-01" }));
+    assert!(
+        !meta.to_string().contains(&synthetic_key_hex),
+        "KEK material must never appear in metadata response"
+    );
+
+    // 3. POST /api/keys with omitted, null, and whitespace kek_id resolves to "dev-kek-01".
+    for (name, payload) in [
+        (
+            "omitted-kek-key",
+            json!({ "name": "omitted-kek-key", "purpose": "tokenization" }),
+        ),
+        (
+            "null-kek-key",
+            json!({ "name": "null-kek-key", "purpose": "tokenization", "kek_id": null }),
+        ),
+        (
+            "blank-kek-key",
+            json!({ "name": "blank-kek-key", "purpose": "tokenization", "kek_id": "   " }),
+        ),
+    ] {
+        let (st, created) = send_json(
+            &file_app,
+            Method::POST,
+            "/api/keys",
+            Some(&file_admin_tok),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "failed for {name}: {created}");
+        assert_eq!(created["kek_id"], "dev-kek-01");
+    }
+
+    // Explicit unknown kek_id still returns 422 Validation.
+    let (st, err) = send_json(
+        &file_app,
+        Method::POST,
+        "/api/keys",
+        Some(&file_admin_tok),
+        Some(json!({
+            "name": "unknown-kek-key",
+            "purpose": "tokenization",
+            "kek_id": "kek-does-not-exist"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("kek-does-not-exist"))
+    );
+}
+
+#[tokio::test]
 async fn approvals_queue_enforces_rbac_and_filters_by_query_params() {
     let h = setup_harness().await;
 

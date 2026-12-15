@@ -2,7 +2,7 @@
 <div class="head"><p class="eyebrow">De-identification</p><h2>Four techniques, all in the first release</h2></div>
 <table class="rise" style="--i:1">
 <tr class="hd"><th style="width:22%">Technique</th><th style="width:48%">How</th><th>What it keeps</th></tr>
-<tr><td>Deterministic tokenize</td><td>HMAC-SHA256, or FF3-1 format-preserving encryption, with a managed key</td><td>Joins and foreign keys across tables and runs</td></tr>
+<tr><td>Deterministic tokenize</td><td>HMAC-SHA256, or 8-round mixed-radix Feistel FPE, with a managed key</td><td>Joins and foreign keys across tables and runs</td></tr>
 <tr><td>Realistic fakes</td><td>Seeded per entity and column; names, addresses and phones pass validators</td><td>The same patient gets the same fake everywhere</td></tr>
 <tr><td>Date shift</td><td>Offset per entity, default ±180 days; DOB to year; ages over 89 bucketed</td><td>Intervals within each entity</td></tr>
 <tr><td>Null, redact, generalize</td><td>Null, partial mask, ZIP to 3 digits, numeric buckets, coarser timestamps</td><td>Schema shape and value ranges</td></tr>

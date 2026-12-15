@@ -689,11 +689,29 @@ impl AllocationIndex {
         container: &BakContainer,
         range: ExtentRange,
     ) -> Vec<usize> {
+        self.chunks_for_extent_range_cancellable(container, range, None)
+            .unwrap_or_default()
+    }
+
+    /// Cancellable variant of [`Self::chunks_for_extent_range`] for cooperative cancellation
+    /// inside blocking planning tasks.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Cancelled`] if `cancel` is triggered while scanning pages.
+    pub(crate) fn chunks_for_extent_range_cancellable(
+        &self,
+        container: &BakContainer,
+        range: ExtentRange,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<usize>, CoreError> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(CoreError::Cancelled);
+        }
         let Ok(fid_i16) = i16::try_from(range.file_id) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let Ok(start_pid) = i32::try_from(range.start_extent.saturating_mul(8)) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let end_pid = i32::try_from(range.end_extent.saturating_mul(8)).unwrap_or(i32::MAX);
 
@@ -702,6 +720,9 @@ impl AllocationIndex {
         let upper = PageId::new(fid_i16, end_pid);
 
         for (&pid, &mtf_off) in self.page_mtf_offsets.range(lower..upper) {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(CoreError::Cancelled);
+            }
             if pid.file_id != fid_i16 {
                 break;
             }
@@ -710,7 +731,7 @@ impl AllocationIndex {
             }
         }
 
-        chunk_set.into_iter().collect()
+        Ok(chunk_set.into_iter().collect())
     }
 }
 
@@ -751,8 +772,8 @@ impl SelectiveReadStats {
     }
 }
 
-/// Locate the compressed chunk index containing `target_mtf_offset`, using the container's `0x2c`
-/// seek index when available to bound the search before binary-searching `container.chunks`.
+/// Locate the compressed chunk index containing `target_mtf_offset` via direct binary search
+/// over `container.chunks` (`O(log C)` independent of `container.seek_index` size or ordering).
 #[must_use]
 pub fn locate_chunk_via_seek_index(
     container: &BakContainer,
@@ -762,37 +783,12 @@ pub fn locate_chunk_via_seek_index(
         return None;
     }
 
-    // Use `0x2c` seek-index entries as a lower-bound hint when they map cleanly onto chunks.
-    let mut lo = 0usize;
-    if !container.seek_index.is_empty() {
-        let mut best_seek_uncomp: Option<u64> = None;
-        for entry in &container.seek_index {
-            if entry.uncompressed_offset <= target_mtf_offset
-                && best_seek_uncomp.is_none_or(|b| entry.uncompressed_offset > b)
-            {
-                best_seek_uncomp = Some(entry.uncompressed_offset);
-            }
-        }
-        if let Some(hint_uncomp) = best_seek_uncomp {
-            // Find the first chunk whose exclusive end exceeds `hint_uncomp` so non-chunk-aligned
-            // `0x2c` seek-index offsets never skip the containing chunk.
-            let hint_idx = container.chunks.partition_point(|c| {
-                c.uncompressed_offset
-                    .saturating_add(u64::try_from(c.uncompressed_len).unwrap_or(0))
-                    <= hint_uncomp
-            });
-            lo = hint_idx.min(container.chunks.len().saturating_sub(1));
-        }
-    }
-
-    let slice = &container.chunks[lo..];
-    let rel = slice.partition_point(|c| {
+    let idx = container.chunks.partition_point(|c| {
         let end = c
             .uncompressed_offset
             .saturating_add(u64::try_from(c.uncompressed_len).unwrap_or(0));
         end <= target_mtf_offset
     });
-    let idx = lo + rel;
     let chunk = container.chunks.get(idx)?;
     let end = chunk
         .uncompressed_offset
@@ -1359,6 +1355,89 @@ mod tests {
         assert_eq!(locate_chunk_via_seek_index(&container, 65_536), Some(1));
         assert_eq!(locate_chunk_via_seek_index(&container, 131_071), Some(1));
         assert_eq!(locate_chunk_via_seek_index(&container, 131_072), Some(2));
+    }
+
+    #[test]
+    fn locate_chunk_via_seek_index_independent_of_seek_index_shape_and_size() {
+        use crate::container::{
+            CompressedChunkDesc, CompressionAlgorithm, ContainerFormat, SeekIndexEntry,
+        };
+
+        let num_chunks = 64usize;
+        let chunk_len = 65_536usize;
+        let chunks: Vec<CompressedChunkDesc> = (0..num_chunks)
+            .map(|i| CompressedChunkDesc {
+                index: i,
+                kind: ChunkKind::Compressed,
+                payload_offset: 0x1e0 + i * 2048,
+                payload_len: 2048,
+                uncompressed_offset: (i as u64) * (chunk_len as u64),
+                uncompressed_len: chunk_len,
+            })
+            .collect();
+        let total_uncomp = (num_chunks as u64) * (chunk_len as u64);
+
+        let make_container = |seek_index: Vec<SeekIndexEntry>| BakContainer {
+            format: ContainerFormat::MssqlBakV2 {
+                version: 2,
+                algorithm: CompressionAlgorithm::Xpress,
+            },
+            chunks: chunks.clone(),
+            seek_index,
+            total_uncompressed_bytes: total_uncomp,
+        };
+
+        let empty_seek = make_container(Vec::new());
+        let sorted_seek = make_container(
+            (0..num_chunks)
+                .map(|i| SeekIndexEntry {
+                    compressed_offset: (0x1e0 + i * 2048) as u64,
+                    uncompressed_offset: (i as u64) * (chunk_len as u64),
+                })
+                .collect(),
+        );
+        let unsorted_seek = make_container(
+            (0..num_chunks)
+                .rev()
+                .map(|i| SeekIndexEntry {
+                    compressed_offset: (0x1e0 + i * 2048) as u64,
+                    uncompressed_offset: (i as u64) * (chunk_len as u64) + 1234,
+                })
+                .collect(),
+        );
+        let large_seek = make_container(
+            (0..50_000usize)
+                .map(|i| SeekIndexEntry {
+                    compressed_offset: (0x1e0 + (i % num_chunks) * 2048) as u64,
+                    uncompressed_offset: ((i * 997) as u64) % total_uncomp,
+                })
+                .collect(),
+        );
+
+        let probes: [u64; 10] = [
+            0,
+            1,
+            65_535,
+            65_536,
+            65_537,
+            (31 * chunk_len + 12_345) as u64,
+            total_uncomp - 1,
+            total_uncomp,
+            total_uncomp + 4096,
+            u64::MAX,
+        ];
+
+        for &off in &probes {
+            let expected = if off < total_uncomp {
+                usize::try_from(off / (chunk_len as u64)).ok()
+            } else {
+                None
+            };
+            assert_eq!(locate_chunk_via_seek_index(&empty_seek, off), expected);
+            assert_eq!(locate_chunk_via_seek_index(&sorted_seek, off), expected);
+            assert_eq!(locate_chunk_via_seek_index(&unsorted_seek, off), expected);
+            assert_eq!(locate_chunk_via_seek_index(&large_seek, off), expected);
+        }
     }
 
     #[test]

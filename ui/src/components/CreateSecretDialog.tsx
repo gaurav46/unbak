@@ -1,7 +1,7 @@
 import { useRef, useState, type FormEvent } from 'react';
 import { KeyRound, Lock, X } from 'lucide-react';
 import { apiCall, errorMessage } from '../api/client';
-import { useCreateKey } from '../api/hooks';
+import { useCreateKey, useKeyMetadata } from '../api/hooks';
 import type { PqcEncryptedEnvelope, SecretRef } from '../api/types';
 import { sealSecretForUpload } from '../lib/secretEnvelope';
 import { OutlinedButton, Select, TextInput } from './FormControls';
@@ -47,8 +47,8 @@ export interface CreateSecretDialogProps {
 
 /**
  * Reusable modal dialog for creating server-generated 256-bit keys or envelope-encrypted secrets
- * via `POST /api/keys` (ADR 0008). Secret plaintext is sealed in the browser and cleared
- * immediately on submission; it is never logged, returned, or displayed.
+ * via `POST /api/keys` (ADR 0008). Secret plaintext is sealed in the browser and cleared on
+ * successful creation or when the dialog closes; it is never logged, returned, or displayed.
  */
 export function CreateSecretDialog({
   open,
@@ -58,10 +58,13 @@ export function CreateSecretDialog({
   onCreated,
 }: CreateSecretDialogProps) {
   const createKey = useCreateKey();
+  const keyMetadata = useKeyMetadata(open);
+  const activeKekId = keyMetadata.data?.active_kek_id ?? '';
   const [name, setName] = useState('');
   const [purpose, setPurpose] = useState<string>(defaultPurpose);
   const [prevSyncKey, setPrevSyncKey] = useState<string>(`${open}:${defaultPurpose}`);
-  const [kekId, setKekId] = useState('kek-primary-2026');
+  const [kekId, setKekId] = useState('');
+  const [kekIdTouched, setKekIdTouched] = useState(false);
   const [secretValue, setSecretValue] = useState('');
   const [sealing, setSealing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -72,20 +75,30 @@ export function CreateSecretDialog({
     setPrevSyncKey(syncKey);
     if (open) {
       setPurpose(defaultPurpose);
+      setKekId('');
+      setKekIdTouched(false);
       setError(null);
+    } else {
+      setSecretValue('');
     }
   }
 
+  const displayedKekId = kekIdTouched ? kekId : activeKekId;
   const isSubmitting = createKey.isPending || sealing;
   const selectedMeta = SECRET_PURPOSES.find((p) => p.value === purpose);
   const isServerGenerated = selectedMeta?.serverGenerated ?? false;
 
+  const handleClose = () => {
+    setSecretValue('');
+    onClose();
+  };
+
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const trimmedName = name.trim();
-    const trimmedKek = kekId.trim();
-    if (!trimmedName || !trimmedKek) {
-      setError('Secret name and KEK ID are required.');
+    const trimmedKek = displayedKekId.trim();
+    if (!trimmedName) {
+      setError('Secret name is required.');
       return;
     }
     if (!isServerGenerated && !secretValue.trim()) {
@@ -115,8 +128,6 @@ export function CreateSecretDialog({
         setError(errorMessage(err));
         return;
       } finally {
-        // Clear plaintext from React state immediately after sealing.
-        setSecretValue('');
         setSealing(false);
       }
     }
@@ -125,7 +136,7 @@ export function CreateSecretDialog({
       {
         name: trimmedName,
         purpose,
-        kek_id: trimmedKek,
+        kek_id: trimmedKek || null,
         ciphertext_hex: null,
         wrapped_dek_hex: null,
         pqc_encrypted_secret: pqcEncryptedSecret,
@@ -145,7 +156,7 @@ export function CreateSecretDialog({
   return (
     <ModalDialog
       open={open}
-      onClose={onClose}
+      onClose={handleClose}
       labelledBy="create-secret-dialog-title"
       initialFocusRef={nameInputRef}
       preventClose={isSubmitting}
@@ -161,7 +172,7 @@ export function CreateSecretDialog({
           type="button"
           aria-label="Close dialog"
           disabled={isSubmitting}
-          onClick={onClose}
+          onClick={handleClose}
           className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
         >
           <X className="h-4 w-4" aria-hidden="true" />
@@ -219,19 +230,33 @@ export function CreateSecretDialog({
           <TextInput
             id="secret-kek-id"
             type="text"
-            required
-            value={kekId}
-            onChange={(e) => setKekId(e.target.value)}
-            placeholder="kek-primary-2026"
+            value={displayedKekId}
+            onChange={(e) => {
+              setKekIdTouched(true);
+              setKekId(e.target.value);
+            }}
+            placeholder={activeKekId || 'Server active KEK'}
             className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
           />
+          <p className="mt-1 text-[11px] text-slate-500">
+            {activeKekId ? (
+              <>
+                Server active KEK: <span className="font-mono">{activeKekId}</span>. Leave blank to
+                use the active KEK.
+              </>
+            ) : (
+              'Leave blank to use the server active KEK.'
+            )}
+          </p>
         </div>
 
         {isServerGenerated ? (
           <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
             A 256-bit key is generated on the server using the OS CSPRNG and stored wrapped under{' '}
-            <span className="font-mono">{kekId || 'KEK'}</span> (AES-256-GCM). Plaintext is never
-            returned.
+            <span className="font-mono">
+              {displayedKekId || activeKekId || 'the server active KEK'}
+            </span>{' '}
+            (AES-256-GCM). Plaintext is never returned.
           </p>
         ) : (
           <div>
@@ -264,7 +289,7 @@ export function CreateSecretDialog({
         <div className="flex justify-end gap-2 pt-1">
           <OutlinedButton
             disabled={isSubmitting}
-            onClick={onClose}
+            onClick={handleClose}
             className="rounded-full px-3.5 py-1.5 text-xs font-medium hover:bg-slate-100"
           >
             Cancel

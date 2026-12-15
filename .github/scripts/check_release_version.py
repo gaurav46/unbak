@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify release version consistency across Cargo.toml, Helm Chart.yaml, and ui/package.json."""
+"""Verify release version consistency across Cargo.toml ([workspace.package] and [workspace.dependencies]), Helm Chart.yaml, ui/package.json, and ui/package-lock.json."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CARGO_TOML_REL = Path("Cargo.toml")
 CHART_YAML_REL = Path("deploy/helm/unbak/Chart.yaml")
 UI_PACKAGE_JSON_REL = Path("ui/package.json")
+UI_PACKAGE_LOCK_JSON_REL = Path("ui/package-lock.json")
 
 _YAML_KV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$")
 
@@ -93,24 +94,54 @@ def read_manifest_versions(root: Path) -> tuple[dict[str, str], list[str]]:
     versions: dict[str, str] = {}
     errors: list[str] = []
 
-    # 1. Cargo.toml -> [workspace.package].version
+    # 1. Cargo.toml -> [workspace.package].version & [workspace.dependencies] internal crates/ pins
     cargo_path = root / CARGO_TOML_REL
     try:
         cargo_doc = tomllib.loads(cargo_path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as exc:
         errors.append(f"{CARGO_TOML_REL}: failed to read/parse TOML: {exc}")
     else:
-        ws_pkg = cargo_doc.get("workspace", {}).get("package", {})
-        if not isinstance(ws_pkg, dict):
-            errors.append(f"{CARGO_TOML_REL}: missing [workspace.package] table")
+        workspace = cargo_doc.get("workspace")
+        if not isinstance(workspace, dict):
+            errors.append(f"{CARGO_TOML_REL}: missing [workspace] table")
         else:
-            ver, err = _validate_version_str(
-                ws_pkg.get("version"), f"{CARGO_TOML_REL} [workspace.package].version"
-            )
-            if err:
-                errors.append(err)
-            elif ver is not None:
-                versions[f"{CARGO_TOML_REL} ([workspace.package].version)"] = ver
+            ws_pkg = workspace.get("package")
+            if not isinstance(ws_pkg, dict):
+                errors.append(f"{CARGO_TOML_REL}: missing [workspace.package] table")
+            else:
+                ver, err = _validate_version_str(
+                    ws_pkg.get("version"), f"{CARGO_TOML_REL} [workspace.package].version"
+                )
+                if err:
+                    errors.append(err)
+                elif ver is not None:
+                    versions[f"{CARGO_TOML_REL} ([workspace.package].version)"] = ver
+
+            ws_deps = workspace.get("dependencies")
+            if ws_deps is not None:
+                if not isinstance(ws_deps, dict):
+                    errors.append(
+                        f"{CARGO_TOML_REL}: [workspace.dependencies] must be a table"
+                    )
+                else:
+                    for dep_name, dep_spec in ws_deps.items():
+                        if not isinstance(dep_spec, dict):
+                            continue
+                        dep_path = dep_spec.get("path")
+                        if not isinstance(dep_path, str) or not dep_path.startswith("crates/"):
+                            continue
+                        if "version" not in dep_spec:
+                            continue
+                        ver, err = _validate_version_str(
+                            dep_spec.get("version"),
+                            f"{CARGO_TOML_REL} [workspace.dependencies].{dep_name}.version",
+                        )
+                        if err:
+                            errors.append(err)
+                        elif ver is not None:
+                            versions[
+                                f"{CARGO_TOML_REL} ([workspace.dependencies].{dep_name}.version)"
+                            ] = ver
 
     # 2. deploy/helm/unbak/Chart.yaml -> version & appVersion
     chart_path = root / CHART_YAML_REL
@@ -144,6 +175,45 @@ def read_manifest_versions(root: Path) -> tuple[dict[str, str], list[str]]:
                 errors.append(err)
             elif ver is not None:
                 versions[f"{UI_PACKAGE_JSON_REL} (version)"] = ver
+
+    # 4. ui/package-lock.json -> version & packages[""].version
+    ui_lock_path = root / UI_PACKAGE_LOCK_JSON_REL
+    try:
+        ui_lock_doc = json.loads(ui_lock_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        errors.append(f"{UI_PACKAGE_LOCK_JSON_REL}: failed to read/parse JSON: {exc}")
+    else:
+        if not isinstance(ui_lock_doc, dict):
+            errors.append(f"{UI_PACKAGE_LOCK_JSON_REL}: JSON root must be an object")
+        else:
+            ver, err = _validate_version_str(
+                ui_lock_doc.get("version"), f"{UI_PACKAGE_LOCK_JSON_REL} version"
+            )
+            if err:
+                errors.append(err)
+            elif ver is not None:
+                versions[f"{UI_PACKAGE_LOCK_JSON_REL} (version)"] = ver
+
+            packages = ui_lock_doc.get("packages")
+            if not isinstance(packages, dict):
+                errors.append(
+                    f'{UI_PACKAGE_LOCK_JSON_REL}: missing or non-object "packages" field'
+                )
+            else:
+                root_pkg = packages.get("")
+                if not isinstance(root_pkg, dict):
+                    errors.append(
+                        f'{UI_PACKAGE_LOCK_JSON_REL}: missing or non-object packages[""] entry'
+                    )
+                else:
+                    ver, err = _validate_version_str(
+                        root_pkg.get("version"),
+                        f'{UI_PACKAGE_LOCK_JSON_REL} packages[""].version',
+                    )
+                    if err:
+                        errors.append(err)
+                    elif ver is not None:
+                        versions[f'{UI_PACKAGE_LOCK_JSON_REL} (packages[""].version)'] = ver
 
     return versions, errors
 
@@ -181,8 +251,10 @@ def check_release_versions(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Check that Cargo.toml, deploy/helm/unbak/Chart.yaml (version & appVersion), "
-            "and ui/package.json share a consistent version, optionally matching an expected release version."
+            "Check that Cargo.toml ([workspace.package].version and internal crates/ "
+            "[workspace.dependencies] pins), deploy/helm/unbak/Chart.yaml (version & appVersion), "
+            "ui/package.json, and ui/package-lock.json share a consistent version, "
+            "optionally matching an expected release version."
         )
     )
     parser.add_argument(

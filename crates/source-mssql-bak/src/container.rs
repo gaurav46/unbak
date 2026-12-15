@@ -528,21 +528,16 @@ impl BakContainer {
         })
     }
 
-    /// Decompress a contiguous slice of chunks `[start_chunk..end_chunk)` into `out`.
-    ///
-    /// # Errors
-    /// Returns [`BakError`] if the range is invalid, any chunk fails decompression, or
-    /// `max_output_bytes` is exceeded.
-    pub fn decompress_chunk_range(
+    /// Validate a chunk range `[start_chunk..end_chunk)`, enforce `max_output_bytes`, and
+    /// verify that this container uses `MSSQLBAK` v2 framing.
+    fn validate_chunk_range(
         &self,
-        data: &[u8],
         start_chunk: usize,
         end_chunk: usize,
         max_output_bytes: usize,
-        decoder: &mut XpressHuffmanDecoder,
-        out: &mut Vec<u8>,
-    ) -> BakResult<()> {
-        let slice = self
+        uncompressed_detail: &'static str,
+    ) -> BakResult<ValidatedChunkRange<'_>> {
+        let chunks = self
             .chunks
             .get(start_chunk..end_chunk)
             .ok_or(BakError::InvalidContainer {
@@ -551,7 +546,7 @@ impl BakContainer {
             })?;
 
         let mut expected_total = 0usize;
-        for chunk in slice {
+        for chunk in chunks {
             expected_total =
                 expected_total
                     .checked_add(chunk.uncompressed_len)
@@ -567,10 +562,49 @@ impl BakContainer {
             }
         }
 
-        out.clear();
-        out.reserve(expected_total);
+        let algorithm = match self.format {
+            ContainerFormat::MssqlBakV2 { algorithm, .. } => algorithm,
+            ContainerFormat::MtfUncompressed => {
+                return Err(BakError::InvalidContainer {
+                    offset: 0,
+                    detail: uncompressed_detail,
+                });
+            }
+        };
 
-        let max_chunk_uncomp = slice
+        Ok(ValidatedChunkRange {
+            chunks,
+            expected_total,
+            algorithm,
+        })
+    }
+
+    /// Decompress a contiguous slice of chunks `[start_chunk..end_chunk)` into `out`.
+    ///
+    /// # Errors
+    /// Returns [`BakError`] if the range is invalid, any chunk fails decompression, or
+    /// `max_output_bytes` is exceeded.
+    pub fn decompress_chunk_range(
+        &self,
+        data: &[u8],
+        start_chunk: usize,
+        end_chunk: usize,
+        max_output_bytes: usize,
+        decoder: &mut XpressHuffmanDecoder,
+        out: &mut Vec<u8>,
+    ) -> BakResult<()> {
+        let validated = self.validate_chunk_range(
+            start_chunk,
+            end_chunk,
+            max_output_bytes,
+            "decompress_chunk_range called on uncompressed MTF container",
+        )?;
+
+        out.clear();
+        out.reserve(validated.expected_total);
+
+        let max_chunk_uncomp = validated
+            .chunks
             .iter()
             .filter(|c| c.kind == ChunkKind::Compressed)
             .map(|c| c.uncompressed_len)
@@ -578,22 +612,15 @@ impl BakContainer {
             .unwrap_or(0);
         let mut chunk_scratch = Vec::with_capacity(max_chunk_uncomp);
 
-        let algorithm = match self.format {
-            ContainerFormat::MssqlBakV2 { algorithm, .. } => algorithm,
-            ContainerFormat::MtfUncompressed => {
-                return Err(BakError::InvalidContainer {
-                    offset: 0,
-                    detail: "decompress_chunk_range called on uncompressed MTF container",
-                });
-            }
-        };
-        let mut zstd_decoder = if algorithm == CompressionAlgorithm::Zstd {
-            Some(ZstdChunkDecoder::new())
-        } else {
-            None
+        let mut zstd_decoder =
+            (validated.algorithm == CompressionAlgorithm::Zstd).then(ZstdChunkDecoder::new);
+        let mut decoders = ChunkDecoders {
+            algorithm: validated.algorithm,
+            xpress: decoder,
+            zstd: &mut zstd_decoder,
         };
 
-        for chunk in slice {
+        for chunk in validated.chunks {
             let payload_end =
                 chunk
                     .payload_offset
@@ -609,32 +636,7 @@ impl BakContainer {
                         needed: chunk.payload_len,
                     })?;
 
-            match chunk.kind {
-                ChunkKind::Compressed => {
-                    match algorithm {
-                        CompressionAlgorithm::Xpress => {
-                            decoder.decompress_into(
-                                payload,
-                                chunk.uncompressed_len,
-                                &mut chunk_scratch,
-                            )?;
-                        }
-                        CompressionAlgorithm::Zstd => {
-                            if let Some(zstd) = zstd_decoder.as_mut() {
-                                zstd.decompress_into(
-                                    payload,
-                                    chunk.uncompressed_len,
-                                    &mut chunk_scratch,
-                                )?;
-                            }
-                        }
-                    }
-                    out.extend_from_slice(&chunk_scratch);
-                }
-                ChunkKind::Uncompressed | ChunkKind::Sfmb => {
-                    out.extend_from_slice(payload);
-                }
-            }
+            decode_chunk_payload(chunk, payload, &mut decoders, &mut chunk_scratch, out)?;
         }
 
         Ok(())
@@ -664,49 +666,26 @@ impl BakContainer {
         out: &mut Vec<u8>,
         cancel: Option<&CancellationToken>,
     ) -> BakResult<()> {
-        let slice = self
-            .chunks
-            .get(start_chunk..end_chunk)
-            .ok_or(BakError::InvalidContainer {
-                offset: 0,
-                detail: "chunk range out of bounds",
-            })?;
-
-        let mut expected_total = 0usize;
-        for chunk in slice {
-            expected_total =
-                expected_total
-                    .checked_add(chunk.uncompressed_len)
-                    .ok_or(BakError::Overflow {
-                        context: "chunk_range_total",
-                    })?;
-            if expected_total > max_output_bytes {
-                return Err(BakError::DecompressionBomb {
-                    context: "mssqlbak_chunk_range",
-                    actual: expected_total,
-                    limit: max_output_bytes,
-                });
-            }
-        }
-
-        let algorithm = match self.format {
-            ContainerFormat::MssqlBakV2 { algorithm, .. } => algorithm,
-            ContainerFormat::MtfUncompressed => {
-                return Err(BakError::InvalidContainer {
-                    offset: 0,
-                    detail: "decompress_chunk_range_from_reader called on uncompressed MTF container",
-                });
-            }
-        };
+        let validated = self.validate_chunk_range(
+            start_chunk,
+            end_chunk,
+            max_output_bytes,
+            "decompress_chunk_range_from_reader called on uncompressed MTF container",
+        )?;
 
         out.clear();
-        out.reserve(expected_total);
+        out.reserve(validated.expected_total);
 
-        if algorithm == CompressionAlgorithm::Zstd && zstd_decoder.is_none() {
+        if validated.algorithm == CompressionAlgorithm::Zstd && zstd_decoder.is_none() {
             *zstd_decoder = Some(ZstdChunkDecoder::new());
         }
+        let mut decoders = ChunkDecoders {
+            algorithm: validated.algorithm,
+            xpress: xpress_decoder,
+            zstd: zstd_decoder,
+        };
 
-        for chunk in slice {
+        for chunk in validated.chunks {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(BakError::Core(CoreError::Cancelled));
             }
@@ -722,36 +701,64 @@ impl BakContainer {
                 "mssqlbak_chunk_payload",
             )?;
 
-            match chunk.kind {
-                ChunkKind::Compressed => {
-                    match algorithm {
-                        CompressionAlgorithm::Xpress => {
-                            xpress_decoder.decompress_into(
-                                comp_scratch.as_slice(),
-                                chunk.uncompressed_len,
-                                uncomp_scratch,
-                            )?;
-                        }
-                        CompressionAlgorithm::Zstd => {
-                            if let Some(zstd) = zstd_decoder.as_mut() {
-                                zstd.decompress_into(
-                                    comp_scratch.as_slice(),
-                                    chunk.uncompressed_len,
-                                    uncomp_scratch,
-                                )?;
-                            }
-                        }
-                    }
-                    out.extend_from_slice(uncomp_scratch.as_slice());
-                }
-                ChunkKind::Uncompressed | ChunkKind::Sfmb => {
-                    out.extend_from_slice(comp_scratch.as_slice());
-                }
-            }
+            decode_chunk_payload(
+                chunk,
+                comp_scratch.as_slice(),
+                &mut decoders,
+                uncomp_scratch,
+                out,
+            )?;
         }
 
         Ok(())
     }
+}
+
+/// Validated `MSSQLBAK` v2 chunk slice, total uncompressed byte count, and codec.
+struct ValidatedChunkRange<'a> {
+    chunks: &'a [CompressedChunkDesc],
+    expected_total: usize,
+    algorithm: CompressionAlgorithm,
+}
+
+/// Mutable codec state passed to [`decode_chunk_payload`].
+struct ChunkDecoders<'a> {
+    algorithm: CompressionAlgorithm,
+    xpress: &'a mut XpressHuffmanDecoder,
+    zstd: &'a mut Option<ZstdChunkDecoder>,
+}
+
+/// Decode one chunk's payload bytes into `out`, using `chunk_scratch` for compressed chunks.
+fn decode_chunk_payload(
+    chunk: &CompressedChunkDesc,
+    payload: &[u8],
+    decoders: &mut ChunkDecoders<'_>,
+    chunk_scratch: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) -> BakResult<()> {
+    match chunk.kind {
+        ChunkKind::Compressed => {
+            match decoders.algorithm {
+                CompressionAlgorithm::Xpress => {
+                    decoders.xpress.decompress_into(
+                        payload,
+                        chunk.uncompressed_len,
+                        chunk_scratch,
+                    )?;
+                }
+                CompressionAlgorithm::Zstd => {
+                    if let Some(zstd) = decoders.zstd.as_mut() {
+                        zstd.decompress_into(payload, chunk.uncompressed_len, chunk_scratch)?;
+                    }
+                }
+            }
+            out.extend_from_slice(chunk_scratch.as_slice());
+        }
+        ChunkKind::Uncompressed | ChunkKind::Sfmb => {
+            out.extend_from_slice(payload);
+        }
+    }
+    Ok(())
 }
 
 fn parse_seek_index_trailer_from_reader<R: BakReadAt + ?Sized>(
@@ -1016,9 +1023,7 @@ impl BakContainer {
 fn decompress_v2_chunk(
     data: &[u8],
     chunk: &CompressedChunkDesc,
-    algorithm: CompressionAlgorithm,
-    xpress_decoder: &mut XpressHuffmanDecoder,
-    zstd_decoder: &mut Option<ZstdChunkDecoder>,
+    decoders: &mut ChunkDecoders<'_>,
     chunk_scratch: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) -> BakResult<()> {
@@ -1036,29 +1041,70 @@ fn decompress_v2_chunk(
             offset: chunk.payload_offset,
             needed: chunk.payload_len,
         })?;
-    match chunk.kind {
-        ChunkKind::Compressed => {
-            match algorithm {
-                CompressionAlgorithm::Xpress => {
-                    xpress_decoder.decompress_into(
-                        payload,
-                        chunk.uncompressed_len,
-                        chunk_scratch,
-                    )?;
-                }
-                CompressionAlgorithm::Zstd => {
-                    if let Some(zstd) = zstd_decoder.as_mut() {
-                        zstd.decompress_into(payload, chunk.uncompressed_len, chunk_scratch)?;
-                    }
-                }
-            }
-            out.extend_from_slice(chunk_scratch);
-        }
-        ChunkKind::Uncompressed | ChunkKind::Sfmb => {
-            out.extend_from_slice(payload);
+    decode_chunk_payload(chunk, payload, decoders, chunk_scratch, out)
+}
+
+/// Reusable budgeted decompression state for full-container `MSSQLBAK` v2 decoding.
+struct V2DecompressionSession {
+    algorithm: CompressionAlgorithm,
+    xpress_decoder: XpressHuffmanDecoder,
+    zstd_decoder: Option<ZstdChunkDecoder>,
+    out: Vec<u8>,
+    chunk_scratch: Vec<u8>,
+    max_chunk_uncomp: usize,
+}
+
+impl V2DecompressionSession {
+    fn new(plan: &V2DecompressionPlan) -> Self {
+        let zstd_decoder =
+            (plan.algorithm == CompressionAlgorithm::Zstd).then(ZstdChunkDecoder::new);
+        Self {
+            algorithm: plan.algorithm,
+            xpress_decoder: XpressHuffmanDecoder::new(),
+            zstd_decoder,
+            out: Vec::with_capacity(plan.total_uncompressed),
+            chunk_scratch: Vec::with_capacity(plan.max_chunk_uncomp),
+            max_chunk_uncomp: plan.max_chunk_uncomp,
         }
     }
-    Ok(())
+
+    fn decompress_chunk(
+        &mut self,
+        data: &[u8],
+        chunk: &CompressedChunkDesc,
+        cancel: &CancellationToken,
+    ) -> BakResult<()> {
+        if cancel.is_cancelled() {
+            return Err(BakError::Core(CoreError::Cancelled));
+        }
+        let mut decoders = ChunkDecoders {
+            algorithm: self.algorithm,
+            xpress: &mut self.xpress_decoder,
+            zstd: &mut self.zstd_decoder,
+        };
+        decompress_v2_chunk(
+            data,
+            chunk,
+            &mut decoders,
+            &mut self.chunk_scratch,
+            &mut self.out,
+        )
+    }
+
+    fn finish(self, mut permit: BudgetPermit) -> BakResult<(Vec<u8>, BudgetPermit)> {
+        let Self {
+            out,
+            chunk_scratch,
+            max_chunk_uncomp,
+            ..
+        } = self;
+        // Release the temporary chunk-scratch reservation now that `chunk_scratch` is no longer needed.
+        drop(chunk_scratch);
+        if max_chunk_uncomp > 0 {
+            permit.release(max_chunk_uncomp)?;
+        }
+        Ok((out, permit))
+    }
 }
 
 /// Decompress an already-parsed `MSSQLBAK` v2 container using a pre-acquired [`BudgetPermit`]
@@ -1070,44 +1116,19 @@ pub(crate) fn decompress_mssqlbak_v2_with_permit(
     container: &BakContainer,
     plan: &V2DecompressionPlan,
     data: &[u8],
-    mut permit: BudgetPermit,
+    permit: BudgetPermit,
     cancel: &CancellationToken,
 ) -> BakResult<(Vec<u8>, BudgetPermit)> {
     if cancel.is_cancelled() {
         return Err(BakError::Core(CoreError::Cancelled));
     }
 
-    let mut xpress_decoder = XpressHuffmanDecoder::new();
-    let mut zstd_decoder = if plan.algorithm == CompressionAlgorithm::Zstd {
-        Some(ZstdChunkDecoder::new())
-    } else {
-        None
-    };
-    let mut out = Vec::with_capacity(plan.total_uncompressed);
-    let mut chunk_scratch = Vec::with_capacity(plan.max_chunk_uncomp);
-
+    let mut session = V2DecompressionSession::new(plan);
     for chunk in &container.chunks {
-        if cancel.is_cancelled() {
-            return Err(BakError::Core(CoreError::Cancelled));
-        }
-        decompress_v2_chunk(
-            data,
-            chunk,
-            plan.algorithm,
-            &mut xpress_decoder,
-            &mut zstd_decoder,
-            &mut chunk_scratch,
-            &mut out,
-        )?;
+        session.decompress_chunk(data, chunk, cancel)?;
     }
 
-    // Release the temporary chunk-scratch reservation now that `chunk_scratch` is no longer needed.
-    drop(chunk_scratch);
-    if plan.max_chunk_uncomp > 0 {
-        permit.release(plan.max_chunk_uncomp)?;
-    }
-
-    Ok((out, permit))
+    session.finish(permit)
 }
 
 /// Decompress an already-parsed `MSSQLBAK` v2 container backed by `Arc<[u8]>` into a
@@ -1175,42 +1196,17 @@ pub async fn decompress_mssqlbak_v2_budgeted(
 
     let container = BakContainer::parse(data)?;
     let plan = container.plan_v2_decompression(max_output_bytes)?;
-    let mut permit = budget
+    let permit = budget
         .acquire_cancellable(plan.total_with_scratch, cancel)
         .await?;
 
-    let mut xpress_decoder = XpressHuffmanDecoder::new();
-    let mut zstd_decoder = if plan.algorithm == CompressionAlgorithm::Zstd {
-        Some(ZstdChunkDecoder::new())
-    } else {
-        None
-    };
-    let mut out = Vec::with_capacity(plan.total_uncompressed);
-    let mut chunk_scratch = Vec::with_capacity(plan.max_chunk_uncomp);
-
+    let mut session = V2DecompressionSession::new(&plan);
     for chunk in &container.chunks {
-        if cancel.is_cancelled() {
-            return Err(BakError::Core(CoreError::Cancelled));
-        }
-        decompress_v2_chunk(
-            data,
-            chunk,
-            plan.algorithm,
-            &mut xpress_decoder,
-            &mut zstd_decoder,
-            &mut chunk_scratch,
-            &mut out,
-        )?;
+        session.decompress_chunk(data, chunk, cancel)?;
         tokio::task::yield_now().await;
     }
 
-    // Release the temporary chunk-scratch reservation now that `chunk_scratch` is no longer needed.
-    drop(chunk_scratch);
-    if plan.max_chunk_uncomp > 0 {
-        permit.release(plan.max_chunk_uncomp)?;
-    }
-
-    Ok((out, permit))
+    session.finish(permit)
 }
 
 #[cfg(test)]
