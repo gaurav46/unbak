@@ -16,12 +16,13 @@ import { PipelinesRunsScreen } from '../screens/PipelinesRunsScreen';
 import { renderAppAs } from '../test/renderApp';
 import {
   applyRealtimeEventToCache,
-  RealtimeContext,
+  RealtimeActionsContext,
+  RealtimeConnectionContext,
+  RealtimeFeedContext,
   RealtimeProvider,
   useRealtimeConnectionState,
   useRealtimeFeed,
   useRealtimeToasts,
-  type RealtimeContextValue,
 } from './RealtimeContext';
 import { SessionProvider } from './SessionContext';
 
@@ -460,24 +461,27 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     expect(visibleBadgeOne).toHaveAttribute('aria-hidden', 'true');
 
     // Verify 99+ formatting in both the accessible sr-only label and the hidden visual badge.
-    const mockCtx: RealtimeContextValue = {
-      connectionState: 'connected',
-      transportKind: 'mock-bus',
-      feed: [],
-      toasts: [],
-      unreadCount: 105,
-      persistToasts: false,
-      markAllRead: vi.fn(),
-      dismissToast: vi.fn(),
-      pauseToast: vi.fn(),
-      resumeToast: vi.fn(),
-      setPersistToasts: vi.fn(),
-      clearFeed: vi.fn(),
-    };
     const { unmount } = render(
-      <RealtimeContext.Provider value={mockCtx}>
-        <RealtimeHeaderControls onNavigate={vi.fn()} />
-      </RealtimeContext.Provider>,
+      <RealtimeActionsContext.Provider
+        value={{
+          markAllRead: vi.fn(),
+          dismissToast: vi.fn(),
+          pauseToast: vi.fn(),
+          resumeToast: vi.fn(),
+          setPersistToasts: vi.fn(),
+          clearFeed: vi.fn(),
+        }}
+      >
+        <RealtimeConnectionContext.Provider
+          value={{ connectionState: 'connected', transportKind: 'mock-bus' }}
+        >
+          <RealtimeFeedContext.Provider
+            value={{ feed: [], unreadCount: 105, persistToasts: false }}
+          >
+            <RealtimeHeaderControls onNavigate={vi.fn()} />
+          </RealtimeFeedContext.Provider>
+        </RealtimeConnectionContext.Provider>
+      </RealtimeActionsContext.Provider>,
     );
     const bellOverflow = screen.getByRole('button', {
       name: /live notifications \(99\+ unread\)/i,
