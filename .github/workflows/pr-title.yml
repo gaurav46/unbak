@@ -3,13 +3,14 @@ name: PR title
 on:
   pull_request:
     types: [opened, edited, reopened, synchronize]
+  merge_group:
 
 permissions:
   contents: read
 
 concurrency:
-  group: pr-title-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: pr-title-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.merge_group.head_sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # This repository uses SHA-256 object IDs. actions/checkout runs `git init` with Git's default
@@ -23,8 +24,13 @@ jobs:
     timeout-minutes: 5
     steps:
       - env:
+          EVENT_NAME: ${{ github.event_name }}
           TITLE: ${{ github.event.pull_request.title }}
         run: |
+          if [ "$EVENT_NAME" = "merge_group" ]; then
+            echo "Merge queue event: PR title was already validated before queue entry."
+            exit 0
+          fi
           re='^(feat|fix|docs|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: .+'
           if ! printf '%s' "$TITLE" | grep -qE "$re"; then
             echo "::error::PR title must follow Conventional Commits, for example 'feat(sink-iceberg): snapshot commit'"

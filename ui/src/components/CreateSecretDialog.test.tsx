@@ -131,3 +131,162 @@ describe('CreateSecretDialog focus management', () => {
     expect(trigger).toHaveFocus();
   });
 });
+
+describe('CreateSecretDialog active KEK discovery and secret preservation', () => {
+  it('prefills KEK ID from GET /keys/metadata and displays server active KEK helper text', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/keys/metadata`, () =>
+        HttpResponse.json({ active_kek_id: 'dev-kek-01' }),
+      ),
+    );
+
+    render(<CreateSecretHarness defaultPurpose="connection_credential" />);
+    await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+
+    const dialog = screen.getByRole('dialog');
+    const kekInput = within(dialog).getByLabelText(/kek id/i);
+    await waitFor(() => {
+      expect(kekInput).toHaveValue('dev-kek-01');
+    });
+    expect(
+      within(dialog).getByText(/server active kek:.*leave blank to use the active kek/i),
+    ).toBeInTheDocument();
+  });
+
+  it('sends kek_id: null when KEK ID is cleared or metadata is unavailable', async () => {
+    const user = userEvent.setup();
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    server.use(
+      http.get(`${API_BASE}/keys/metadata`, () =>
+        HttpResponse.json({ active_kek_id: 'dev-kek-01' }),
+      ),
+      http.post(`${API_BASE}/keys`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: 'sec-blank-kek',
+            name: String(body.name),
+            purpose: String(body.purpose),
+            kek_id: 'dev-kek-01',
+            algorithm: 'AES-256-GCM',
+            version: 1,
+            created_by: 'u-admin',
+            created_at: new Date().toISOString(),
+            rotated_at: null,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    render(<CreateSecretHarness defaultPurpose="tokenization" />);
+    await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+
+    const dialog = screen.getByRole('dialog');
+    const kekInput = within(dialog).getByLabelText(/kek id/i);
+    await waitFor(() => {
+      expect(kekInput).toHaveValue('dev-kek-01');
+    });
+
+    await user.clear(kekInput);
+    await user.type(within(dialog).getByLabelText(/secret name/i), 'blank-kek-token');
+    await user.click(within(dialog).getByRole('button', { name: /generate key/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(capturedBodies).toHaveLength(1);
+    expect(capturedBodies[0]?.kek_id).toBeNull();
+  });
+
+  it('preserves secretValue on POST /keys 422 error, allows clean retry with fresh challenge, and clears on close', async () => {
+    const user = userEvent.setup();
+    let attempt = 0;
+    const seenChallenges: string[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/keys/metadata`, () =>
+        HttpResponse.json({ active_kek_id: 'dev-kek-01' }),
+      ),
+      http.post(`${API_BASE}/keys`, async ({ request }) => {
+        attempt += 1;
+        const body = (await request.json()) as {
+          name: string;
+          purpose: string;
+          kek_id: string | null;
+          pqc_encrypted_secret?: { challenge?: string } | null;
+        };
+        if (body.pqc_encrypted_secret?.challenge) {
+          seenChallenges.push(body.pqc_encrypted_secret.challenge);
+        }
+        if (attempt === 1) {
+          return HttpResponse.json(
+            { error: { code: 'validation_error', message: 'unknown kek_id `wrong-kek`' } },
+            { status: 422 },
+          );
+        }
+        return HttpResponse.json(
+          {
+            id: 'sec-retried-1',
+            name: body.name,
+            purpose: body.purpose,
+            kek_id: body.kek_id ?? 'dev-kek-01',
+            algorithm: 'AES-256-GCM',
+            version: 1,
+            created_by: 'u-admin',
+            created_at: new Date().toISOString(),
+            rotated_at: null,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    render(<CreateSecretHarness defaultPurpose="connection_credential" />);
+    await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+
+    const dialog = screen.getByRole('dialog');
+    const kekInput = within(dialog).getByLabelText(/kek id/i);
+    await waitFor(() => {
+      expect(kekInput).toHaveValue('dev-kek-01');
+    });
+
+    await user.type(within(dialog).getByLabelText(/secret name/i), 's3-backup-cred');
+    await user.clear(kekInput);
+    await user.type(kekInput, 'wrong-kek');
+    const secretInput = within(dialog).getByLabelText(/secret value/i);
+    await user.type(secretInput, 'super-secret-value');
+    await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+
+    // First attempt fails with 422; secretValue must remain intact.
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(/unknown kek_id/i);
+    expect(secretInput).toHaveValue('super-secret-value');
+
+    // Fix KEK ID and retry without re-typing secretValue -> fetches fresh challenge and succeeds.
+    await user.clear(kekInput);
+    await user.type(kekInput, 'dev-kek-01');
+    await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(attempt).toBe(2);
+    expect(seenChallenges).toHaveLength(2);
+    expect(seenChallenges[0]).not.toBe(seenChallenges[1]);
+
+    // Reopen dialog, enter a secret, close via Cancel, and verify secretValue is cleared on reopen.
+    await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+    const reopened = screen.getByRole('dialog');
+    const secretInput2 = within(reopened).getByLabelText(/secret value/i);
+    expect(secretInput2).toHaveValue('');
+    await user.type(secretInput2, 'transient-secret');
+    expect(secretInput2).toHaveValue('transient-secret');
+    await user.click(within(reopened).getByRole('button', { name: /cancel/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+    expect(within(screen.getByRole('dialog')).getByLabelText(/secret value/i)).toHaveValue('');
+  });
+});

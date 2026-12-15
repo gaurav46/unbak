@@ -44,7 +44,7 @@ export function formatChangeKindLabel(kind: SchemaChangeKind): string {
   }
 }
 
-export function formatShortDriftBadgeLabel(kind: SchemaChangeKind): string {
+function formatShortDriftBadgeLabel(kind: SchemaChangeKind): string {
   switch (kind) {
     case 'table_added':
       return 'Table added';
