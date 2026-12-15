@@ -6,8 +6,10 @@ import type { ApiTokenStatus, ApiTokenSummary, CreateApiTokenResponse } from '..
 import { EmptyState } from '../components/EmptyState';
 import { ActionButton, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
+import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { ScrollableRegion } from '../components/ScrollableRegion';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatRoleLabel, useCurrentUser } from '../context/SessionContext';
 
@@ -318,12 +320,18 @@ export function AccountScreen() {
                 </button>
               </div>
               <div className="flex flex-wrap items-center gap-2.5">
-                <code
-                  data-testid="revealed-token-value"
-                  className="flex-1 min-w-[240px] overflow-x-auto rounded-lg border border-emerald-200 bg-white px-3 py-2 text-xs font-mono text-slate-900 select-all"
+                <ScrollableRegion
+                  axis="x"
+                  ariaLabel="New personal API token value"
+                  className="flex-1 min-w-[min(240px,100%)] max-w-full rounded-lg border border-emerald-200 bg-white px-3 py-2"
                 >
-                  {revealedToken.access_token}
-                </code>
+                  <code
+                    data-testid="revealed-token-value"
+                    className="block whitespace-nowrap text-xs font-mono text-slate-900 select-all"
+                  >
+                    {revealedToken.access_token}
+                  </code>
+                </ScrollableRegion>
                 <OutlinedButton
                   ref={copyButtonRef}
                   onClick={() => handleCopy('token')}
@@ -369,9 +377,9 @@ export function AccountScreen() {
               isRetrying={tokensQuery.isFetching}
             />
           ) : tokensQuery.isLoading ? (
-            <div className="py-10 text-center text-sm text-on-surface-variant">
+            <LoadingStatus className="py-10 text-center text-sm text-on-surface-variant">
               Loading personal API tokens…
-            </div>
+            </LoadingStatus>
           ) : tokens.length === 0 ? (
             <EmptyState
               icon={KeyRound}
@@ -389,7 +397,7 @@ export function AccountScreen() {
               }
             />
           ) : (
-            <div className="overflow-x-auto">
+            <ScrollableRegion axis="x" ariaLabel="Personal API tokens table">
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-outline-variant text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant">
@@ -463,7 +471,7 @@ export function AccountScreen() {
                   })}
                 </tbody>
               </table>
-            </div>
+            </ScrollableRegion>
           )}
         </div>
       </section>
