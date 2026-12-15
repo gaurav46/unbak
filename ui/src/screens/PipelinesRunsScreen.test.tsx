@@ -187,11 +187,12 @@ describe('PipelinesRunsScreen', () => {
     await user.type(abortInput, 'Maintenance window');
     expect(abortButton).toBeEnabled();
     await user.click(abortButton);
+    await user.click(screen.getByRole('button', { name: /^confirm abort$/i }));
     expect(await screen.findByRole('alert')).toHaveTextContent(/abort temporarily denied/i);
 
     // Now allow the real mock abort handler to run.
     server.resetHandlers();
-    await user.click(abortButton);
+    await user.click(screen.getByRole('button', { name: /^confirm abort$/i }));
     await waitFor(() =>
       expect(
         within(screen.getByRole('article', { name: /^Run / })).getByText('Aborted'),
@@ -629,6 +630,7 @@ describe('PipelinesRunsScreen', () => {
     // Type an abort reason and trigger abortError on the first running run.
     await user.type(within(runningDetail).getByLabelText(/abort reason/i), 'Planned cutover');
     await user.click(within(runningDetail).getByRole('button', { name: /^abort run$/i }));
+    await user.click(within(runningDetail).getByRole('button', { name: /^confirm abort$/i }));
     expect(await within(runningDetail).findByRole('alert')).toHaveTextContent(
       /abort denied for test/i,
     );
@@ -1243,5 +1245,195 @@ describe('PipelinesRunsScreen', () => {
     expect(
       screen.queryByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
     ).not.toBeInTheDocument();
+  });
+
+  it('shows completed/active partition counts and written rows in inline Abort Run confirmation, focuses Cancel, and cancels on Escape', async () => {
+    const user = userEvent.setup();
+    const runId = '00000000-0000-4000-8011-000000009001';
+    let abortCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json([
+          {
+            id: runId,
+            pipeline_id: '00000000-0000-4000-8010-000000000001',
+            policy_version_id: '00000000-0000-4000-8009-000000000002',
+            snapshot_id: '00000000-0000-4000-8004-000000000001',
+            status: 'running',
+            read_mode: 'snapshot',
+            partitions: [
+              {
+                id: 'p-1',
+                run_id: runId,
+                partition_id: 'dbo.Patients#0',
+                table_schema: 'dbo',
+                table_name: 'Patients',
+                spec: {},
+                status: 'completed',
+                attempts: 1,
+                max_attempts: 3,
+                lease_owner: null,
+                lease_expires_at: null,
+                checkpoint: null,
+                error_kind: null,
+                error_detail: null,
+                write_manifest: {
+                  partition_id: 'dbo.Patients#0',
+                  rows_in: 12_400,
+                  rows_out: 12_400,
+                  bytes_written: 1_048_576,
+                  artifact_ids: ['p-1'],
+                },
+              },
+              {
+                id: 'p-2',
+                run_id: runId,
+                partition_id: 'dbo.Patients#1',
+                table_schema: 'dbo',
+                table_name: 'Patients',
+                spec: {},
+                status: 'leased',
+                attempts: 1,
+                max_attempts: 3,
+                lease_owner: 'worker-01',
+                lease_expires_at: null,
+                checkpoint: null,
+                error_kind: null,
+                error_detail: null,
+                write_manifest: null,
+              },
+              {
+                id: 'p-3',
+                run_id: runId,
+                partition_id: 'dbo.Encounters#0',
+                table_schema: 'dbo',
+                table_name: 'Encounters',
+                spec: {},
+                status: 'pending',
+                attempts: 0,
+                max_attempts: 3,
+                lease_owner: null,
+                lease_expires_at: null,
+                checkpoint: null,
+                error_kind: null,
+                error_detail: null,
+                write_manifest: null,
+              },
+            ],
+            rows_in: 12_400,
+            rows_out: 12_400,
+            bytes_written: 1_048_576,
+            commit_id: null,
+            started_at: '2026-12-08T10:00:00Z',
+            finished_at: null,
+            created_at: '2026-12-08T10:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/runs/${runId}`, () =>
+        HttpResponse.json({
+          id: runId,
+          pipeline_id: '00000000-0000-4000-8010-000000000001',
+          policy_version_id: '00000000-0000-4000-8009-000000000002',
+          snapshot_id: '00000000-0000-4000-8004-000000000001',
+          status: abortCalls > 0 ? 'aborted' : 'running',
+          read_mode: 'snapshot',
+          partitions: [
+            {
+              id: 'p-1',
+              run_id: runId,
+              partition_id: 'dbo.Patients#0',
+              table_schema: 'dbo',
+              table_name: 'Patients',
+              spec: {},
+              status: 'completed',
+              attempts: 1,
+              max_attempts: 3,
+              lease_owner: null,
+              lease_expires_at: null,
+              checkpoint: null,
+              error_kind: null,
+              error_detail: null,
+              write_manifest: {
+                partition_id: 'dbo.Patients#0',
+                rows_in: 12_400,
+                rows_out: 12_400,
+                bytes_written: 1_048_576,
+                artifact_ids: ['p-1'],
+              },
+            },
+            {
+              id: 'p-2',
+              run_id: runId,
+              partition_id: 'dbo.Patients#1',
+              table_schema: 'dbo',
+              table_name: 'Patients',
+              spec: {},
+              status: 'leased',
+              attempts: 1,
+              max_attempts: 3,
+              lease_owner: 'worker-01',
+              lease_expires_at: null,
+              checkpoint: null,
+              error_kind: null,
+              error_detail: null,
+              write_manifest: null,
+            },
+            {
+              id: 'p-3',
+              run_id: runId,
+              partition_id: 'dbo.Encounters#0',
+              table_schema: 'dbo',
+              table_name: 'Encounters',
+              spec: {},
+              status: 'pending',
+              attempts: 0,
+              max_attempts: 3,
+              lease_owner: null,
+              lease_expires_at: null,
+              checkpoint: null,
+              error_kind: null,
+              error_detail: null,
+              write_manifest: null,
+            },
+          ],
+          rows_in: 12_400,
+          rows_out: 12_400,
+          bytes_written: 1_048_576,
+          commit_id: null,
+          started_at: '2026-12-08T10:00:00Z',
+          finished_at: null,
+          created_at: '2026-12-08T10:00:00Z',
+        }),
+      ),
+      http.post(`${API_BASE}/runs/${runId}/abort`, () => {
+        abortCalls += 1;
+        return HttpResponse.json({ status: 'aborted' });
+      }),
+    );
+
+    setRunPollIntervalMs(60_000);
+    renderAppAs('riley.operator', 'pipelines');
+
+    const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+    await user.type(within(detail).getByLabelText(/abort reason/i), 'Emergency maintenance');
+    await user.click(within(detail).getByRole('button', { name: /^abort run$/i }));
+
+    expect(abortCalls).toBe(0);
+    expect(
+      within(detail).getByText(/1 of 3 partitions completed · 2 active · 12,400 rows written/i),
+    ).toBeInTheDocument();
+    expect(within(detail).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
+
+    // Escape cancels without calling abort and restores focus to Abort Run.
+    await user.keyboard('{Escape}');
+    expect(abortCalls).toBe(0);
+    expect(within(detail).getByRole('button', { name: /^abort run$/i })).toHaveFocus();
+
+    // Reopen and confirm.
+    await user.click(within(detail).getByRole('button', { name: /^abort run$/i }));
+    await user.click(within(detail).getByRole('button', { name: /^confirm abort$/i }));
+    await waitFor(() => expect(abortCalls).toBe(1));
   });
 });

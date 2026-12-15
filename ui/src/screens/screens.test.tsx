@@ -131,6 +131,7 @@ describe('Approvals', () => {
 
     await user.type(within(peer).getByLabelText(/review comment/i), 'Verified tokenization.');
     await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
+    await user.click(within(peer).getByRole('button', { name: /confirm approve v3/i }));
 
     expect(await within(peer).findByText('Approved')).toBeInTheDocument();
     expect(within(peer).getByText(/verified tokenization/i)).toBeInTheDocument();

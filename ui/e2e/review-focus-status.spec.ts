@@ -27,6 +27,9 @@ test.describe('review workflows: keyboard focus handoff & live status announceme
     const approveBtn = peer.getByRole('button', { name: /approve policy v3/i });
     await approveBtn.focus();
     await page.keyboard.press('Enter');
+    const confirmApproveBtn = peer.getByRole('button', { name: /confirm approve v3/i });
+    await confirmApproveBtn.focus();
+    await page.keyboard.press('Enter');
 
     await expect(peer.getByText('Approved', { exact: true })).toBeVisible();
     await expect(statusRegion).toContainText(
@@ -59,8 +62,12 @@ test.describe('review workflows: keyboard focus handoff & live status announceme
     const peer = page.getByRole('article', {
       name: /approval review for Lower-Env Clinical De-ID version 3/i,
     });
+    await peer.getByLabel(/review comment/i).fill('Requires privacy review before approval.');
     const rejectBtn = peer.getByRole('button', { name: /reject policy v3/i });
     await rejectBtn.focus();
+    await page.keyboard.press('Enter');
+    const confirmRejectBtn = peer.getByRole('button', { name: /confirm reject v3/i });
+    await confirmRejectBtn.focus();
     await page.keyboard.press('Enter');
 
     await expect(peer.getByText('Rejected', { exact: true })).toBeVisible();

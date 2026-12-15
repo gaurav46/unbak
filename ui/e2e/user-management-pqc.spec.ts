@@ -101,6 +101,11 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
     const rotateForm = page.getByRole('form', { name: /rotate post-quantum keys/i });
     await rotateForm.getByLabel(/rotation justification/i).fill('E2E post-quantum rotation test');
     await rotateForm.getByRole('button', { name: /rotate pqc keys/i }).click();
+    const confirmDialog = page.getByRole('dialog', {
+      name: /confirm global post-quantum key rotation/i,
+    });
+    await expect(confirmDialog).toBeVisible();
+    await confirmDialog.getByRole('button', { name: /confirm pqc rotation/i }).click();
     await expect(page.getByText(/rotated pqc keys cleanly/i)).toBeVisible();
     await expect(activeKeys.getByText('pqc-kem-v2', { exact: true })).toBeVisible();
     await expect(activeKeys.getByText('pqc-audit-v2', { exact: true })).toBeVisible();

@@ -61,6 +61,7 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
 
     // Approver approves v4 in Tab 2 -> Tab 1 receives live approval notification toast!
     await v4Card.getByRole('button', { name: /approve policy v4/i }).click();
+    await v4Card.getByRole('button', { name: /confirm approve v4/i }).click();
     await expect(v4Card.getByText('Approved', { exact: true })).toBeVisible();
     await expect(
       stewardPage.getByRole('region', {
