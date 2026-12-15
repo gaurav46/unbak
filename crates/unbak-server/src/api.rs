@@ -46,14 +46,14 @@ use crate::models::{
     LeasePartitionResponse, LineageEdge, LoginRequest, LoginResponse, LogoutResponse, Permission,
     PermissionInfo, Pipeline, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
     PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
-    ResetPasswordRequest, ResolveSchemaChangeRequest, ReviewClassificationRequest,
-    RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    ResetPasswordRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SchemaChange,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
 use crate::probes::{ProbePolicy, probe_connection_with_policy, probe_sink_with_policy};
@@ -472,6 +472,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/runs/{id}", get(get_run))
         .route("/api/runs/{id}/commit", post(commit_run))
         .route("/api/runs/{id}/abort", post(abort_run))
+        .route("/api/runs/{id}/retry-failed", post(retry_failed_partitions))
         .route(
             "/api/runs/{id}/compliance-report",
             get(get_compliance_report),
@@ -2079,6 +2080,35 @@ async fn abort_run(
         ),
         None,
         EventSeverity::Warning,
+    );
+    Ok(Json(run))
+}
+
+async fn retry_failed_partitions(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(run_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<RetryFailedPartitionsRequest>,
+) -> Result<Json<Run>> {
+    user.require_permission(Permission::RunsExecute)?;
+    let run = state
+        .store
+        .retry_failed_partitions(&user, run_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::RunUpdated,
+        "run",
+        run.id.to_string(),
+        run.pipeline_id.map(|id| id.to_string()),
+        format!(
+            "{} retried failed partitions on run {}",
+            user.profile.username,
+            &run.id.to_string()[..8]
+        ),
+        None,
+        EventSeverity::Info,
     );
     Ok(Json(run))
 }

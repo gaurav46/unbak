@@ -27,6 +27,7 @@ import type {
   PolicyVersionState,
   ResetPasswordRequest,
   ResolveSchemaChangeRequest,
+  RetryFailedPartitionsRequest,
   ReviewClassificationRequest,
   RotatePqcKeysRequest,
   RotateSecretRequest,
@@ -750,6 +751,18 @@ export function useAbortRun() {
   return useMutation({
     mutationFn: ({ runId, body }: { runId: string; body: AbortRunRequest }) =>
       apiCall('post', '/runs/{id}/abort', { path: { id: runId }, body }),
+    onSuccess: (run) => {
+      queryClient.setQueryData(['runs', run.id], run);
+      void queryClient.invalidateQueries({ queryKey: ['runs'] });
+    },
+  });
+}
+
+export function useRetryFailedPartitions() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ runId, body }: { runId: string; body?: RetryFailedPartitionsRequest }) =>
+      apiCall('post', '/runs/{id}/retry-failed', { path: { id: runId }, body: body ?? {} }),
     onSuccess: (run) => {
       queryClient.setQueryData(['runs', run.id], run);
       void queryClient.invalidateQueries({ queryKey: ['runs'] });

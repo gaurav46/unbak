@@ -77,6 +77,7 @@ export type UpdatePipelineScheduleRequest = Schemas['UpdatePipelineScheduleReque
 export type DryRunResponse = Schemas['DryRunResponse'];
 export type StartRunRequest = Schemas['StartRunRequest'];
 export type AbortRunRequest = Schemas['AbortRunRequest'];
+export type RetryFailedPartitionsRequest = Schemas['RetryFailedPartitionsRequest'];
 export type Run = Schemas['Run'];
 export type RunStatus = Schemas['RunStatus'];
 export type RunPartition = Schemas['RunPartition'];

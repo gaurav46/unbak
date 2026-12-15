@@ -860,6 +860,10 @@ fn build_paths() -> Value {
         json!({ "post": op("abortRun", "runs", "Abort an uncommitted run (runs:execute)", true, json!([id_param.clone()]), Some(req_body("AbortRunRequest")), "200", ref_schema("Run")) }),
     );
     add(
+        "/api/runs/{id}/retry-failed",
+        json!({ "post": op("retryFailedPartitions", "runs", "Retry failed partitions in place on a failed run (runs:execute)", true, json!([id_param.clone()]), Some(req_body("RetryFailedPartitionsRequest")), "200", ref_schema("Run")) }),
+    );
+    add(
         "/api/runs/{id}/compliance-report",
         json!({ "get": op("getComplianceReport", "runs", "Get the immutable compliance report for a committed run", true, json!([id_param.clone()]), None, "200", ref_schema("ComplianceReport")) }),
     );
@@ -2627,6 +2631,23 @@ fn build_schemas() -> Value {
             "type": "object",
             "required": ["reason"],
             "properties": { "reason": { "type": "string" } }
+        }),
+    );
+    add(
+        "RetryFailedPartitionsRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "partition_ids": {
+                    "type": ["array", "null"],
+                    "items": { "type": "string" }
+                },
+                "additional_attempts": {
+                    "type": ["integer", "null"],
+                    "minimum": 1,
+                    "maximum": 100
+                }
+            }
         }),
     );
     add(
