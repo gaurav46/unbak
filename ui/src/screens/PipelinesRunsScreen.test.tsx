@@ -717,17 +717,63 @@ describe('PipelinesRunsScreen', () => {
     );
   });
 
-  it('renders EmptyState directing to Policy Editor when zero policies and zero pipelines exist', async () => {
+  it('gates Open Policy Editor on policies:author and shows role-appropriate guidance when zero policies exist', async () => {
     const user = userEvent.setup();
     server.use(
       http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
     );
 
-    renderAppAs('riley.operator', 'pipelines');
+    // Operator lacks policies:author -> no dead Open Policy Editor CTA; sees role note and can open CreatePipelineForm with disabled Policy select.
+    const opView = renderAppAs('riley.operator', 'pipelines');
+    expect(await screen.findByRole('heading', { name: /no pipelines yet/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /open policy editor/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('note')).toHaveTextContent(
+      /requires data steward or admin role to author policies/i,
+    );
 
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const opForm = screen.getByRole('form', { name: /create pipeline/i });
+    const policySelect = within(opForm).getByLabelText(/^policy$/i);
+    expect(policySelect).toBeDisabled();
+    expect(
+      within(policySelect).getByRole('option', { name: /no policies available/i }),
+    ).toBeInTheDocument();
+    expect(within(opForm).getByRole('note')).toHaveTextContent(
+      /requires data steward or admin role to author policies/i,
+    );
+    expect(within(opForm).getByRole('button', { name: /^create pipeline$/i })).toBeDisabled();
+    opView.unmount();
+
+    // Viewer lacks both policies:author and pipelines:manage -> disabled New Pipeline has accessible guidance.
+    const viewerView = renderAppAs('pat.viewer', 'pipelines');
+    expect(await screen.findByRole('heading', { name: /no pipelines yet/i })).toBeInTheDocument();
+    const disabledNewPipeline = screen.getByRole('button', { name: /new pipeline/i });
+    expect(disabledNewPipeline).toBeDisabled();
+    expect(disabledNewPipeline).toHaveAttribute(
+      'title',
+      'Requires Operator or Admin role to create or manage pipelines.',
+    );
+    expect(disabledNewPipeline).toHaveAttribute('aria-describedby', 'pipeline-manage-role-note');
+    viewerView.unmount();
+
+    // Data Steward holds policies:author -> gets Open Policy Editor CTA and a note that Operator/Admin creates pipelines.
+    const stewardView = renderAppAs('alex.steward', 'pipelines');
     expect(await screen.findByRole('heading', { name: /no pipelines yet/i })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /open policy editor/i }));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /policy editor/i }),
+    ).toBeInTheDocument();
+    stewardView.unmount();
+    window.history.replaceState(null, '', '/');
+
+    // Admin holds both policies:author and pipelines:manage -> CreatePipelineForm prerequisite banner offers Open Policy Editor.
+    renderAppAs('casey.admin', 'pipelines');
+    expect(await screen.findByRole('heading', { name: /no pipelines yet/i })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const adminForm = screen.getByRole('form', { name: /create pipeline/i });
+    const adminNote = within(adminForm).getByRole('note');
+    await user.click(within(adminNote).getByRole('button', { name: /open policy editor/i }));
     expect(
       await screen.findByRole('heading', { level: 1, name: /policy editor/i }),
     ).toBeInTheDocument();

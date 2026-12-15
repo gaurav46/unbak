@@ -729,7 +729,7 @@ describe('ClassificationQueueScreen', () => {
     );
   });
 
-  it('renders EmptyState with navigation to Connections & Snapshots when no snapshot is selected', async () => {
+  it('renders role-aware no-snapshot EmptyState without dead CTAs for restricted roles', async () => {
     const user = userEvent.setup();
     server.use(
       http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
@@ -737,8 +737,29 @@ describe('ClassificationQueueScreen', () => {
       http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
     );
 
-    renderAppAs('alex.steward', 'classifications');
+    // Viewer and Data Steward lack connections:manage -> see static role="note" and no dead Connections CTA.
+    for (const username of ['pat.viewer', 'alex.steward'] as const) {
+      const { unmount } = renderAppAs(username, 'classifications');
+      expect(
+        await screen.findByRole('heading', { level: 2, name: /no snapshot selected/i }),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole('button', { name: /go to connections & snapshots/i }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen
+          .getAllByRole('note')
+          .some((n) =>
+            /requires operator or admin role to register sources and run discovery scans/i.test(
+              n.textContent ?? '',
+            ),
+          ),
+      ).toBe(true);
+      unmount();
+    }
 
+    // Operator and Admin hold connections:manage -> get working Go to Connections & Snapshots CTA.
+    renderAppAs('riley.operator', 'classifications');
     expect(
       await screen.findByRole('heading', { level: 2, name: /no snapshot selected/i }),
     ).toBeInTheDocument();

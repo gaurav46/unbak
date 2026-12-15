@@ -545,6 +545,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
               onRegisterDirtyGuard={registerDirtyGuard}
               onRequestNavigation={requestNavigation}
               onOpenKeys={() => handleSelectScreen('keys')}
+              onSelectScreen={handleSelectScreen}
             />
           )}
           {activeScreen === 'approvals' && (

@@ -56,6 +56,7 @@ import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { formatPercent } from '../lib/format';
 import { formatClassificationLabel } from '../lib/presentation';
+import { formatRbacRequirement } from '../lib/rbacGuidance';
 import type { ClassificationTab } from '../lib/router';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 
@@ -751,9 +752,21 @@ export function ClassificationQueueScreen({
                     icon={CheckSquare}
                     headingLevel="h2"
                     title="No snapshot selected"
-                    description="Register a source connection and discover a snapshot to review classification suggestions."
+                    description={
+                      hasPermission('connections:manage')
+                        ? 'Register a source connection and discover a snapshot to review classification suggestions.'
+                        : 'Classification suggestions appear once a source connection is registered and a snapshot is discovered.'
+                    }
+                    note={
+                      !hasPermission('connections:manage')
+                        ? formatRbacRequirement(
+                            'connections:manage',
+                            'register sources and run discovery scans',
+                          )
+                        : undefined
+                    }
                     action={
-                      onSelectScreen
+                      hasPermission('connections:manage') && onSelectScreen
                         ? {
                             label: 'Go to Connections & Snapshots',
                             onClick: () => onSelectScreen('connections'),
@@ -782,7 +795,15 @@ export function ClassificationQueueScreen({
                         description={
                           hasActiveFilters || statusFilter !== 'all'
                             ? 'Try adjusting or clearing the active filters above.'
-                            : 'Scan a source snapshot to generate automated classification suggestions.'
+                            : hasPermission('connections:manage')
+                              ? 'Scan a source snapshot to generate automated classification suggestions.'
+                              : 'Automated classification suggestions appear after a source snapshot is scanned.'
+                        }
+                        note={
+                          !(hasActiveFilters || statusFilter !== 'all') &&
+                          !hasPermission('connections:manage')
+                            ? formatRbacRequirement('connections:manage', 'run discovery scans')
+                            : undefined
                         }
                       />
                     }

@@ -18,6 +18,7 @@ afterEach(() => {
   server.resetHandlers();
   resetMockRealtimeBus();
   resetMockState();
+  window.localStorage.clear();
   window.sessionStorage.clear();
   window.history.replaceState(null, '', '/');
 });
