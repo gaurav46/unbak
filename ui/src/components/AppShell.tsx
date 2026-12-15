@@ -54,7 +54,7 @@ export interface ScreenMeta {
 const ACCOUNT_SCREEN_META: ScreenMeta = {
   id: 'account',
   label: 'Account Settings',
-  description: 'Personal profile and ML-DSA-65 API tokens for workers and automation',
+  description: 'Personal profile and ML-DSA-65 API tokens for workers and REST API clients',
 };
 
 export function getScreenMeta(screen: ScreenId): ScreenMeta {
