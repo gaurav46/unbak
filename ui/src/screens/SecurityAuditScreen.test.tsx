@@ -546,4 +546,47 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     expect(auditLoading).toHaveAttribute('aria-live', 'polite');
     expect(auditLoading).toHaveAttribute('aria-atomic', 'true');
   });
+
+  it('renders EmptyState with working Reset filters when audit filters match zero entries and dismisses PQC rotation banner', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    const auditSection = await screen.findByRole('region', {
+      name: /post-quantum signed audit log/i,
+    });
+    await within(auditSection).findByText('system.pqc.bootstrap');
+
+    // Persistent polite status container exists empty before key rotation.
+    const rotateStatus = screen.getByTestId('pqc-rotate-status');
+    expect(rotateStatus).toHaveAttribute('role', 'status');
+    expect(rotateStatus).toBeEmptyDOMElement();
+
+    // Rotate PQC keys -> dismissible LiveStatusRegion announces success and clears on Dismiss.
+    const rotateForm = screen.getByRole('form', { name: /rotate post-quantum keys/i });
+    await user.type(
+      within(rotateForm).getByLabelText(/rotation justification/i),
+      'Scheduled PQC rotation',
+    );
+    await user.click(within(rotateForm).getByRole('button', { name: /rotate pqc keys/i }));
+    await waitFor(() => {
+      expect(rotateStatus).toHaveTextContent(/rotated pqc keys cleanly/i);
+    });
+    await user.click(within(rotateForm).getByRole('button', { name: /^dismiss$/i }));
+    expect(rotateStatus).toBeEmptyDOMElement();
+
+    // Filter to zero matching audit entries -> structured EmptyState with working Reset filters CTA.
+    await user.selectOptions(within(auditSection).getByLabelText(/^action$/i), 'key.rotate');
+    expect(
+      await within(auditSection).findByRole('heading', {
+        name: /no audit entries match the current filters/i,
+      }),
+    ).toBeInTheDocument();
+
+    const resetButtons = within(auditSection).getAllByRole('button', { name: /reset filters/i });
+    expect(resetButtons.length).toBeGreaterThanOrEqual(2);
+    await user.click(resetButtons[resetButtons.length - 1]!);
+
+    expect(within(auditSection).getByLabelText(/^action$/i)).toHaveValue('');
+    expect(await within(auditSection).findByText('system.pqc.bootstrap')).toBeInTheDocument();
+  });
 });

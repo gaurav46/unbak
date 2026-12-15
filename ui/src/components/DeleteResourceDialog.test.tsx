@@ -1,69 +1,110 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { useState } from 'react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { DeleteResourceDialog } from './DeleteResourceDialog';
 
-describe('DeleteResourceDialog', () => {
-  it('uses semantic scrim backdrop classes in light and dark mode instead of bg-slate-900/50', () => {
-    render(
+function DeleteDialogHarness({
+  deleting = false,
+  error = null,
+  onConfirm = vi.fn(),
+}: {
+  deleting?: boolean;
+  error?: string | null;
+  onConfirm?: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <div>
+      <button type="button" onClick={() => setOpen(true)}>
+        Open delete dialog
+      </button>
       <DeleteResourceDialog
-        open
+        open={open}
         resourceLabel="connection"
-        resourceName="prod-primary"
-        deleting={false}
-        error={null}
-        onCancel={() => {}}
-        onConfirm={() => {}}
-      />,
-    );
+        resourceName="prod-sql-01"
+        deleting={deleting}
+        error={error}
+        onCancel={() => setOpen(false)}
+        onConfirm={onConfirm}
+      />
+    </div>
+  );
+}
+
+describe('DeleteResourceDialog', () => {
+  it('uses semantic scrim backdrop classes in light and dark mode instead of bg-slate-900/50', async () => {
+    const user = userEvent.setup();
+    render(<DeleteDialogHarness />);
+    await user.click(screen.getByRole('button', { name: /open delete dialog/i }));
 
     const backdrop = screen.getByRole('presentation');
     expect(backdrop).toHaveClass('bg-scrim/50', 'dark:bg-scrim/70');
     expect(backdrop).not.toHaveClass('bg-slate-900/50');
   });
 
-  it('requires typing the exact resource name to confirm and blocks dismissal while deleting', async () => {
+  it('composes ModalDialog with focus trap, Escape/backdrop close, focus restoration, and exact-name confirmation', async () => {
     const user = userEvent.setup();
-    const onCancel = vi.fn();
     const onConfirm = vi.fn();
+    render(<DeleteDialogHarness onConfirm={onConfirm} />);
 
-    const { rerender } = render(
-      <DeleteResourceDialog
-        open
-        resourceLabel="connection"
-        resourceName="prod-primary"
-        deleting={false}
-        error={null}
-        onCancel={onCancel}
-        onConfirm={onConfirm}
-      />,
-    );
+    const trigger = screen.getByRole('button', { name: /open delete dialog/i });
+    await user.click(trigger);
 
-    const confirmBtn = screen.getByRole('button', { name: /delete connection/i });
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    expect(dialog).toHaveClass('rounded-xl');
+    expect(dialog).not.toHaveClass('rounded-2xl');
+
+    const input = within(dialog).getByLabelText(/type prod-sql-01 to confirm/i);
+    const cancelBtn = within(dialog).getByRole('button', { name: /^cancel$/i });
+    const confirmBtn = within(dialog).getByRole('button', { name: /delete connection/i });
+
+    expect(input).toHaveFocus();
     expect(confirmBtn).toBeDisabled();
 
-    const input = screen.getByPlaceholderText('prod-primary');
-    await user.type(input, 'prod-primary');
-    expect(confirmBtn).toBeEnabled();
+    // Tab wraps between input and Cancel while Delete is disabled.
+    await user.keyboard('{Tab}');
+    expect(cancelBtn).toHaveFocus();
+    await user.keyboard('{Tab}');
+    expect(input).toHaveFocus();
+    await user.keyboard('{Shift>}{Tab}{/Shift}');
+    expect(cancelBtn).toHaveFocus();
 
-    await user.click(confirmBtn);
+    // Escape closes when idle and restores focus to trigger.
+    await user.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(trigger).toHaveFocus();
+
+    // Reopen: typed name resets and exact match enables confirm button.
+    await user.click(trigger);
+    const reopened = screen.getByRole('dialog');
+    const reopenedInput = within(reopened).getByLabelText(/type prod-sql-01 to confirm/i);
+    const reopenedConfirm = within(reopened).getByRole('button', { name: /delete connection/i });
+    expect(reopenedInput).toHaveValue('');
+    expect(reopenedConfirm).toBeDisabled();
+
+    await user.type(reopenedInput, 'prod-sql-01');
+    expect(reopenedConfirm).toBeEnabled();
+    await user.click(reopenedConfirm);
     expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
 
-    rerender(
-      <DeleteResourceDialog
-        open
-        resourceLabel="connection"
-        resourceName="prod-primary"
-        deleting
-        error="Referenced by active policy"
-        onCancel={onCancel}
-        onConfirm={onConfirm}
-      />,
-    );
+  it('blocks Escape and backdrop dismissal and shows aria-busy spinner while deleting', async () => {
+    const user = userEvent.setup();
+    render(<DeleteDialogHarness deleting={true} />);
 
-    expect(screen.getByRole('alert')).toHaveTextContent('Referenced by active policy');
+    await user.click(screen.getByRole('button', { name: /open delete dialog/i }));
+    const dialog = screen.getByRole('dialog');
+    const deletingBtn = within(dialog).getByRole('button', { name: /deleting…/i });
+    expect(deletingBtn).toBeDisabled();
+    expect(deletingBtn).toHaveAttribute('aria-busy', 'true');
+
     await user.keyboard('{Escape}');
     fireEvent.mouseDown(screen.getByRole('presentation'));
-    expect(onCancel).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
 });

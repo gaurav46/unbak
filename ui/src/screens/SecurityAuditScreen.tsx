@@ -1,5 +1,12 @@
 import { memo, startTransition, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { AlertTriangle, CheckCircle2, Download, RefreshCw, ShieldCheck } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+} from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
   useAuditLog,
@@ -10,10 +17,17 @@ import {
   useVerifyAuditLog,
 } from '../api/hooks';
 import type { AuditEntry, PqcKeySummary } from '../api/types';
-import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
-import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
+import { AsyncSection } from '../components/AsyncSection';
+import { EmptyState } from '../components/EmptyState';
+import {
+  ActionButton,
+  Checkbox,
+  OutlinedButton,
+  Select,
+  TextInput,
+} from '../components/FormControls';
+import { LiveStatusRegion } from '../components/LiveStatusRegion';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
-import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
 import { formatTimestamp } from '../lib/format';
@@ -327,7 +341,7 @@ export function SecurityAuditScreen() {
       {/* Post-Quantum Security Posture Banner */}
       <section
         aria-label="Post-quantum security posture"
-        className="rounded-2xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+        className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
       >
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-100 text-emerald-800">
@@ -380,7 +394,7 @@ export function SecurityAuditScreen() {
           )}
 
           {pqcKeys && pqcKeys.retired_signing_keys.length > 0 && (
-            <section className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2">
+            <section className="rounded-xl border border-slate-200 bg-white p-4 space-y-2">
               <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
                 Retired ML-DSA-65 Verifying Keys ({pqcKeys.retired_signing_keys.length})
               </h2>
@@ -406,7 +420,7 @@ export function SecurityAuditScreen() {
             <form
               onSubmit={(e) => void handleRotate(e)}
               aria-label="Rotate post-quantum keys"
-              className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3"
+              className="rounded-xl border border-slate-200 bg-white p-5 space-y-3"
             >
               <div className="flex items-center gap-2">
                 <RefreshCw className="h-4 w-4 text-indigo-600" aria-hidden="true" />
@@ -431,46 +445,47 @@ export function SecurityAuditScreen() {
                 </label>
               </div>
 
-              <div className="flex flex-wrap items-end gap-3">
-                <div className="flex-1 min-w-[220px]">
-                  <label
-                    htmlFor="pqc-rotate-reason"
-                    className="block text-xs font-medium text-slate-700"
+              <div>
+                <div className="flex flex-wrap items-end gap-3">
+                  <div className="flex-1 min-w-[220px]">
+                    <label
+                      htmlFor="pqc-rotate-reason"
+                      className="block text-xs font-medium text-slate-700"
+                    >
+                      Rotation justification (recorded in audit log)
+                    </label>
+                    <TextInput
+                      id="pqc-rotate-reason"
+                      type="text"
+                      required
+                      placeholder="Quarterly scheduled PQC key rotation"
+                      value={rotateReason}
+                      onChange={(e) => setRotateReason(e.target.value)}
+                      className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <ActionButton
+                    type="submit"
+                    tone="primary"
+                    pending={rotateKeys.isPending}
+                    pendingLabel="Rotating…"
+                    disabled={!rotateKem && !rotateSigning}
+                    icon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
+                    className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
                   >
-                    Rotation justification (recorded in audit log)
-                  </label>
-                  <TextInput
-                    id="pqc-rotate-reason"
-                    type="text"
-                    required
-                    placeholder="Quarterly scheduled PQC key rotation"
-                    value={rotateReason}
-                    onChange={(e) => setRotateReason(e.target.value)}
-                    className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
-                  />
+                    Rotate PQC keys
+                  </ActionButton>
                 </div>
-                <button
-                  type="submit"
-                  disabled={rotateKeys.isPending || (!rotateKem && !rotateSigning)}
-                  className="inline-flex min-h-10 items-center gap-2 rounded-full bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
-                >
-                  <RefreshCw className="h-4 w-4" aria-hidden="true" />
-                  {rotateKeys.isPending ? 'Rotating…' : 'Rotate PQC keys'}
-                </button>
-              </div>
 
-              {rotateFeedback && (
-                <div
-                  role={rotateFeedback.kind === 'err' ? 'alert' : 'status'}
-                  className={`rounded-xl border px-3 py-2 text-xs ${
-                    rotateFeedback.kind === 'err'
-                      ? 'border-rose-200 bg-rose-50 text-rose-900'
-                      : 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                  }`}
-                >
-                  {rotateFeedback.text}
-                </div>
-              )}
+                <LiveStatusRegion
+                  message={rotateFeedback?.text ?? null}
+                  tone={rotateFeedback?.kind === 'err' ? 'error' : 'success'}
+                  onDismiss={() => setRotateFeedback(null)}
+                  testId="pqc-rotate-status"
+                  alertTestId="pqc-rotate-alert"
+                  className="mt-3"
+                />
+              </div>
             </form>
           )}
 
@@ -478,7 +493,7 @@ export function SecurityAuditScreen() {
           {canReadAudit && (
             <section
               aria-label="Post-quantum signed audit log"
-              className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4"
+              className="rounded-xl border border-slate-200 bg-white p-5 space-y-4"
             >
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -503,16 +518,17 @@ export function SecurityAuditScreen() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={!pqcKeys || entries.length === 0 || isVerifying}
-                    aria-busy={isVerifying || undefined}
+                  <ActionButton
+                    tone="success"
+                    pending={isVerifying}
+                    pendingLabel="Verifying…"
+                    disabled={!pqcKeys || entries.length === 0}
+                    icon={<CheckCircle2 className="h-4 w-4" aria-hidden="true" />}
                     onClick={() => void handleClientVerify()}
-                    className="inline-flex min-h-10 items-center gap-1.5 rounded-full bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                    className="min-h-10 rounded-full px-4 py-2 text-xs font-semibold"
                   >
-                    <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                     Verify ML-DSA-65 Signatures (Client-Side)
-                  </button>
+                  </ActionButton>
                   <OutlinedButton
                     disabled={serverVerify.isPending}
                     onClick={() => serverVerify.mutate()}
@@ -767,68 +783,94 @@ export function SecurityAuditScreen() {
                 />
               </div>
 
-              {auditQuery.isLoading ? (
-                <LoadingStatus as="p" className="text-sm text-slate-600">
-                  Loading audit log…
-                </LoadingStatus>
-              ) : auditQuery.error ? (
-                <QueryErrorBanner
-                  error={auditQuery.error}
-                  title="Unable to load audit log."
-                  fallback="Could not load audit log."
-                  onRetry={() => void auditQuery.refetch()}
-                  isRetrying={auditQuery.isFetching}
-                />
-              ) : (
-                <>
-                  <AuditEntriesList
-                    entries={reversedEntries}
-                    verifiedBySeq={clientVerifyResult?.bySeq}
-                  />
+              <AsyncSection
+                isLoading={auditQuery.isLoading}
+                error={auditQuery.error}
+                isEmpty={!dateRangeInvalid && reversedEntries.length === 0}
+                onRetry={() => void auditQuery.refetch()}
+                isRetrying={auditQuery.isFetching}
+                loadingLabel="Loading audit log…"
+                errorTitle="Unable to load audit log."
+                errorFallback="Could not load audit log."
+                empty={
+                  hasActiveFilters ? (
+                    <EmptyState
+                      icon={Search}
+                      title="No audit entries match the current filters"
+                      description="Adjust the date range, action, resource, or actor role filters, or reset filters to view all signed audit events."
+                      action={{
+                        label: 'Reset filters',
+                        onClick: resetAuditFilters,
+                      }}
+                    />
+                  ) : (
+                    <EmptyState
+                      icon={ShieldCheck}
+                      title="No audit entries recorded yet"
+                      description="Signed governance, authentication, and key rotation events will appear here."
+                      action={
+                        auditOffset > 0
+                          ? {
+                              label: 'Return to first page',
+                              onClick: () => goToAuditOffset(0),
+                            }
+                          : undefined
+                      }
+                    />
+                  )
+                }
+              >
+                {!dateRangeInvalid && (
+                  <>
+                    <AuditEntriesList
+                      entries={reversedEntries}
+                      verifiedBySeq={clientVerifyResult?.bySeq}
+                    />
 
-                  {isPartialPage && (
-                    <nav
-                      aria-label="Audit log pagination"
-                      className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 text-xs text-slate-600"
-                    >
-                      <span>
-                        Page <strong>{currentPage}</strong> of <strong>{totalPages}</strong> ·
-                        Showing {rangeStart}–{rangeEnd} of {totalEntries} entries
-                      </span>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <OutlinedButton
-                          disabled={effectiveOffset === 0}
-                          onClick={() => goToAuditOffset(0)}
-                          className="min-h-9 rounded-full px-3 py-1 font-semibold"
-                        >
-                          First
-                        </OutlinedButton>
-                        <OutlinedButton
-                          disabled={effectiveOffset === 0}
-                          onClick={() => goToAuditOffset(effectiveOffset - effectiveLimit)}
-                          className="min-h-9 rounded-full px-3 py-1 font-semibold"
-                        >
-                          Previous
-                        </OutlinedButton>
-                        <OutlinedButton
-                          disabled={!hasMore}
-                          onClick={() => goToAuditOffset(effectiveOffset + effectiveLimit)}
-                          className="min-h-9 rounded-full px-3 py-1 font-semibold"
-                        >
-                          Next
-                        </OutlinedButton>
-                        <OutlinedButton
-                          disabled={!hasMore}
-                          onClick={() => goToAuditOffset(lastPageOffset)}
-                          className="min-h-9 rounded-full px-3 py-1 font-semibold"
-                        >
-                          Latest
-                        </OutlinedButton>
-                      </div>
-                    </nav>
-                  )}
-                </>
-              )}
+                    {isPartialPage && (
+                      <nav
+                        aria-label="Audit log pagination"
+                        className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 text-xs text-slate-600"
+                      >
+                        <span>
+                          Page <strong>{currentPage}</strong> of <strong>{totalPages}</strong> ·
+                          Showing {rangeStart}–{rangeEnd} of {totalEntries} entries
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <OutlinedButton
+                            disabled={effectiveOffset === 0}
+                            onClick={() => goToAuditOffset(0)}
+                            className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                          >
+                            First
+                          </OutlinedButton>
+                          <OutlinedButton
+                            disabled={effectiveOffset === 0}
+                            onClick={() => goToAuditOffset(effectiveOffset - effectiveLimit)}
+                            className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                          >
+                            Previous
+                          </OutlinedButton>
+                          <OutlinedButton
+                            disabled={!hasMore}
+                            onClick={() => goToAuditOffset(effectiveOffset + effectiveLimit)}
+                            className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                          >
+                            Next
+                          </OutlinedButton>
+                          <OutlinedButton
+                            disabled={!hasMore}
+                            onClick={() => goToAuditOffset(lastPageOffset)}
+                            className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                          >
+                            Latest
+                          </OutlinedButton>
+                        </div>
+                      </nav>
+                    )}
+                  </>
+                )}
+              </AsyncSection>
             </section>
           )}
         </>
@@ -909,7 +951,7 @@ const AuditEntryRow = memo(function AuditEntryRow({
 
 function PqcKeyCard({ title, summary }: { title: string; summary: PqcKeySummary }) {
   return (
-    <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2">
+    <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-2">
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
           {title}

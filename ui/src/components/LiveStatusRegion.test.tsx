@@ -1,3 +1,4 @@
+import { createRef } from 'react';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
@@ -61,6 +62,23 @@ describe('LiveStatusRegion', () => {
     const alert = screen.getByTestId('alert-region');
     expect(alert).toHaveAttribute('role', 'alert');
     expect(alert).toHaveTextContent('4 reviewed, 1 failed: conflict');
+  });
+
+  it('forwards statusRef to the role="status" container with tabIndex=-1 for focus handoff', () => {
+    const statusRef = createRef<HTMLDivElement>();
+    render(
+      <LiveStatusRegion
+        message="Deleted custom role."
+        statusRef={statusRef}
+        testId="focusable-status"
+      />,
+    );
+
+    const status = screen.getByTestId('focusable-status');
+    expect(statusRef.current).toBe(status);
+    expect(status).toHaveAttribute('tabindex', '-1');
+    statusRef.current?.focus();
+    expect(status).toHaveFocus();
   });
 });
 
