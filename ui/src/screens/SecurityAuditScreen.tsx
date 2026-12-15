@@ -8,6 +8,7 @@ import {
   useState,
   type FormEvent,
 } from 'react';
+import { useWindowVirtualizer } from '@tanstack/react-virtual';
 import {
   AlertTriangle,
   Bell,
@@ -508,7 +509,9 @@ export function SecurityAuditScreen({
     } finally {
       if (verifyAbortRef.current === controller) {
         verifyAbortRef.current = null;
-        setIsVerifying(false);
+        startTransition(() => {
+          setIsVerifying(false);
+        });
       }
     }
   };
@@ -1400,6 +1403,8 @@ export function SecurityAuditScreen({
   );
 }
 
+const AUDIT_VIRTUALIZE_THRESHOLD = 40;
+
 const AuditEntriesList = memo(function AuditEntriesList({
   entries,
   verifiedBySeq,
@@ -1411,6 +1416,17 @@ const AuditEntriesList = memo(function AuditEntriesList({
   selectedEntryId: string | null;
   onSelectEntry: (entry: AuditEntry, trigger: HTMLButtonElement) => void;
 }) {
+  if (entries.length > AUDIT_VIRTUALIZE_THRESHOLD) {
+    return (
+      <VirtualizedAuditEntriesList
+        entries={entries}
+        verifiedBySeq={verifiedBySeq}
+        selectedEntryId={selectedEntryId}
+        onSelectEntry={onSelectEntry}
+      />
+    );
+  }
+
   return (
     <div className="space-y-2">
       {entries.map((entry) => (
@@ -1422,6 +1438,66 @@ const AuditEntriesList = memo(function AuditEntriesList({
           onSelect={onSelectEntry}
         />
       ))}
+    </div>
+  );
+});
+
+const VirtualizedAuditEntriesList = memo(function VirtualizedAuditEntriesList({
+  entries,
+  verifiedBySeq,
+  selectedEntryId,
+  onSelectEntry,
+}: {
+  entries: readonly AuditEntry[];
+  verifiedBySeq: ReadonlyMap<number, boolean> | undefined;
+  selectedEntryId: string | null;
+  onSelectEntry: (entry: AuditEntry, trigger: HTMLButtonElement) => void;
+}) {
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const [scrollMargin, setScrollMargin] = useState(0);
+
+  useEffect(() => {
+    const node = listRef.current;
+    if (!node) return;
+    setScrollMargin(node.offsetTop);
+  }, []);
+
+  const virtualizer = useWindowVirtualizer({
+    count: entries.length,
+    estimateSize: () => 56,
+    overscan: 6,
+    gap: 8,
+    scrollMargin,
+  });
+
+  const virtualItems = virtualizer.getVirtualItems();
+
+  return (
+    <div ref={listRef} style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative' }}>
+      {virtualItems.map((virtualRow) => {
+        const entry = entries[virtualRow.index]!;
+        return (
+          <div
+            key={entry.id}
+            data-index={virtualRow.index}
+            ref={virtualizer.measureElement}
+            style={{
+              position: 'absolute',
+              top: 0,
+              left: 0,
+              width: '100%',
+              transform: `translateY(${virtualRow.start - virtualizer.options.scrollMargin}px)`,
+            }}
+          >
+            <AuditEntryRow
+              entry={entry}
+              verifiedLocally={verifiedBySeq?.get(entry.seq)}
+              selected={selectedEntryId === entry.id}
+              onSelect={onSelectEntry}
+            />
+          </div>
+        );
+      })}
     </div>
   );
 });
@@ -1440,7 +1516,10 @@ const AuditEntryRow = memo(function AuditEntryRow({
   const [expanded, setExpanded] = useState(false);
   const detailsId = `audit-entry-details-${entry.id}`;
   const justification = useMemo(() => extractJustification(entry.metadata), [entry.metadata]);
-  const metadataEntries = useMemo(() => formatMetadataEntries(entry.metadata), [entry.metadata]);
+  const metadataEntries = useMemo(
+    () => (expanded ? formatMetadataEntries(entry.metadata) : []),
+    [expanded, entry.metadata],
+  );
 
   return (
     <article

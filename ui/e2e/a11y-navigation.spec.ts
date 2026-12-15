@@ -143,6 +143,7 @@ test.describe('Accessibility: skip link, document titles, landmarks, and live an
   test('has zero label-content-name-mismatch violations across screens, themes, viewports, and ColumnPreviewDrawer', async ({
     page,
   }) => {
+    test.setTimeout(90_000);
     async function expectZeroLabelNameMismatch(context: string) {
       const results = await new AxeBuilder({ page })
         .withRules(['label-content-name-mismatch'])

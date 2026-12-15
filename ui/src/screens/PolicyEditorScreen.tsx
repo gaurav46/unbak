@@ -1359,7 +1359,7 @@ function PolicyVersionEditor({
                   className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
                     activePanel === 'edit'
                       ? 'border-indigo-600 bg-indigo-50 text-indigo-700 font-semibold'
-                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
                   }`}
                 >
                   <Pencil className="h-3 w-3" aria-hidden="true" />
@@ -1372,7 +1372,7 @@ function PolicyVersionEditor({
                   className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
                     activePanel === 'clone'
                       ? 'border-indigo-600 bg-indigo-50 text-indigo-700 font-semibold'
-                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
                   }`}
                 >
                   <Copy className="h-3 w-3" aria-hidden="true" />
@@ -1385,7 +1385,7 @@ function PolicyVersionEditor({
                   className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
                     activePanel === 'archive'
                       ? 'border-amber-600 bg-amber-50 text-amber-900 font-semibold'
-                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
                   }`}
                 >
                   <Archive className="h-3 w-3" aria-hidden="true" />
@@ -1402,7 +1402,7 @@ function PolicyVersionEditor({
                   className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
                     activePanel === 'clone'
                       ? 'border-indigo-600 bg-indigo-50 text-indigo-700 font-semibold'
-                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
                   }`}
                 >
                   <Copy className="h-3 w-3" aria-hidden="true" />
