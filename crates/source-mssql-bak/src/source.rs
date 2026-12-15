@@ -695,13 +695,28 @@ fn run_dispatched_decode(
         }
         DecodeDispatch::SampleIndexedV2 {
             target_pages,
+            allowed_lob_offsets,
             max_uncomp,
         } => {
-            let mut source = SampleIndexedV2Source::new(reader, meta, target_pages, max_uncomp);
+            let mut source = SampleIndexedV2Source::new(
+                reader,
+                meta,
+                target_pages,
+                allowed_lob_offsets,
+                max_uncomp,
+            );
             run_decode_loop(&mut source, decode_ctx)
         }
-        DecodeDispatch::SampleIndexedUncompressed { target_pages } => {
-            let mut source = SampleIndexedUncompressedSource::new(reader, meta, target_pages);
+        DecodeDispatch::SampleIndexedUncompressed {
+            target_pages,
+            allowed_lob_offsets,
+        } => {
+            let mut source = SampleIndexedUncompressedSource::new(
+                reader,
+                meta,
+                target_pages,
+                allowed_lob_offsets,
+            );
             run_decode_loop(&mut source, decode_ctx)
         }
     }
@@ -743,10 +758,12 @@ enum DecodeDispatch {
     },
     SampleIndexedV2 {
         target_pages: Vec<u64>,
+        allowed_lob_offsets: Vec<u64>,
         max_uncomp: usize,
     },
     SampleIndexedUncompressed {
         target_pages: Vec<u64>,
+        allowed_lob_offsets: Vec<u64>,
     },
 }
 
@@ -792,14 +809,24 @@ async fn prepare_decode_dispatch(
                 if target_pages.is_empty() {
                     return Ok((projected_cols, None));
                 }
+                // Lazy LOB resolution may only follow pointers into this table's own LOB
+                // allocation units, exactly like the eager path: a crafted row pointer must never
+                // pull another table's LOB page into the sample (ADR 0006).
+                let allowed_lob_offsets = if has_projected_var_column(&projected_cols) {
+                    collect_table_lob_page_offsets(&meta, layout, Some(&cancel))?
+                } else {
+                    Vec::new()
+                };
                 match meta.container.format {
                     ContainerFormat::MssqlBakV2 { .. } => DecodeDispatch::SampleIndexedV2 {
                         target_pages,
+                        allowed_lob_offsets,
                         max_uncomp,
                     },
-                    ContainerFormat::MtfUncompressed => {
-                        DecodeDispatch::SampleIndexedUncompressed { target_pages }
-                    }
+                    ContainerFormat::MtfUncompressed => DecodeDispatch::SampleIndexedUncompressed {
+                        target_pages,
+                        allowed_lob_offsets,
+                    },
                 }
             } else {
                 // Resolve targeted LOB page offsets (and v2 chunk indices) ONLY if at least one
@@ -920,24 +947,19 @@ fn resolve_projected_lob_targets(
     )
 }
 
-/// Cancellable LOB target resolution for blocking dispatch setup.
-fn resolve_projected_lob_targets_cancellable(
+/// Whether any projected column is variable-length and may therefore hold a LOB pointer.
+fn has_projected_var_column(projected_cols: &[PhysicalColumn]) -> bool {
+    projected_cols.iter().any(|c| c.leaf_offset < 0)
+}
+
+/// Sorted, deduplicated MTF offsets of every LOB page owned by `layout`'s own LOB allocation
+/// units. LOB resolution must never follow a row pointer outside this set, so a crafted pointer
+/// cannot read another table's LOB data.
+fn collect_table_lob_page_offsets(
     meta: &CachedBackupMetadata,
     layout: &TablePhysicalLayout,
-    projected_cols: &[PhysicalColumn],
     cancel: Option<&CancellationToken>,
-) -> CoreResult<LobTargets> {
-    if cancel.is_some_and(CancellationToken::is_cancelled) {
-        return Err(CoreError::Cancelled);
-    }
-    let has_projected_var = projected_cols.iter().any(|c| c.leaf_offset < 0);
-    if !has_projected_var || layout.lob_allocation_unit_ids.is_empty() {
-        return Ok(LobTargets {
-            chunks: Vec::new(),
-            page_offsets: Vec::new(),
-        });
-    }
-
+) -> CoreResult<Vec<u64>> {
     let mut offsets: Vec<u64> = Vec::new();
     for &au in &layout.lob_allocation_unit_ids {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
@@ -962,6 +984,28 @@ fn resolve_projected_lob_targets_cancellable(
 
     offsets.sort_unstable();
     offsets.dedup();
+
+    Ok(offsets)
+}
+
+/// Cancellable LOB target resolution for blocking dispatch setup.
+fn resolve_projected_lob_targets_cancellable(
+    meta: &CachedBackupMetadata,
+    layout: &TablePhysicalLayout,
+    projected_cols: &[PhysicalColumn],
+    cancel: Option<&CancellationToken>,
+) -> CoreResult<LobTargets> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(CoreError::Cancelled);
+    }
+    if !has_projected_var_column(projected_cols) || layout.lob_allocation_unit_ids.is_empty() {
+        return Ok(LobTargets {
+            chunks: Vec::new(),
+            page_offsets: Vec::new(),
+        });
+    }
+
+    let offsets = collect_table_lob_page_offsets(meta, layout, cancel)?;
 
     let lob_chunks = if matches!(meta.container.format, ContainerFormat::MssqlBakV2 { .. }) {
         let mut cset = BTreeSet::new();
@@ -2140,6 +2184,9 @@ struct SampleIndexedV2Source<'a> {
     reader: &'a BakReader,
     meta: &'a CachedBackupMetadata,
     target_pages: Vec<u64>,
+    /// Sorted MTF offsets of the sampled table's own LOB pages; see
+    /// [`collect_table_lob_page_offsets`].
+    allowed_lob_offsets: Vec<u64>,
     max_uncomp: usize,
     page_idx: usize,
     resume_slot: Option<u16>,
@@ -2153,12 +2200,14 @@ impl<'a> SampleIndexedV2Source<'a> {
         reader: &'a BakReader,
         meta: &'a CachedBackupMetadata,
         target_pages: Vec<u64>,
+        allowed_lob_offsets: Vec<u64>,
         max_uncomp: usize,
     ) -> Self {
         Self {
             reader,
             meta,
             target_pages,
+            allowed_lob_offsets,
             max_uncomp,
             page_idx: 0,
             resume_slot: None,
@@ -2264,9 +2313,14 @@ impl<'a> SampleIndexedV2Source<'a> {
             &self.meta.alloc_index.page_mtf_offsets,
             &mut missing,
         )?;
+        // Drop pointers into pages outside this table's LOB allocation units; assembly then fails
+        // with "page not found in store", matching the eager selective/streaming paths.
         Ok(missing
             .into_iter()
-            .filter(|off| !self.required_lob_offsets.contains(off))
+            .filter(|off| {
+                !self.required_lob_offsets.contains(off)
+                    && self.allowed_lob_offsets.binary_search(off).is_ok()
+            })
             .collect())
     }
 
@@ -2433,6 +2487,9 @@ struct SampleIndexedUncompressedSource<'a> {
     reader: &'a BakReader,
     meta: &'a CachedBackupMetadata,
     target_pages: Vec<u64>,
+    /// Sorted MTF offsets of the sampled table's own LOB pages; see
+    /// [`collect_table_lob_page_offsets`].
+    allowed_lob_offsets: Vec<u64>,
     page_idx: usize,
     resume_slot: Option<u16>,
     required_lob_offsets: BTreeSet<u64>,
@@ -2441,11 +2498,17 @@ struct SampleIndexedUncompressedSource<'a> {
 }
 
 impl<'a> SampleIndexedUncompressedSource<'a> {
-    fn new(reader: &'a BakReader, meta: &'a CachedBackupMetadata, target_pages: Vec<u64>) -> Self {
+    fn new(
+        reader: &'a BakReader,
+        meta: &'a CachedBackupMetadata,
+        target_pages: Vec<u64>,
+        allowed_lob_offsets: Vec<u64>,
+    ) -> Self {
         Self {
             reader,
             meta,
             target_pages,
+            allowed_lob_offsets,
             page_idx: 0,
             resume_slot: None,
             required_lob_offsets: BTreeSet::new(),
@@ -2527,9 +2590,14 @@ impl<'a> SampleIndexedUncompressedSource<'a> {
             &self.meta.alloc_index.page_mtf_offsets,
             &mut missing,
         )?;
+        // Drop pointers into pages outside this table's LOB allocation units; assembly then fails
+        // with "page not found in store", matching the eager selective/streaming paths.
         Ok(missing
             .into_iter()
-            .filter(|off| !self.required_lob_offsets.contains(off))
+            .filter(|off| {
+                !self.required_lob_offsets.contains(off)
+                    && self.allowed_lob_offsets.binary_search(off).is_ok()
+            })
             .collect())
     }
 

@@ -936,3 +936,113 @@ async fn sample_without_iam_pages_supports_cd_row_compression_and_detects_lob_cy
         "expected LobCycle error, got: {err}"
     );
 }
+
+/// Two tables: `victim` owns LOB page 810 (holding `secret`), and `crafted` has
+/// its own LOB allocation unit but a row whose overflow pointer targets page 810.
+fn build_cross_table_lob_pointer_mtf(secret: &str) -> Vec<u8> {
+    let cols_two = [(1, 56, 4, "id", 4), (2, 167, 8000, "body", -1)];
+    let tables = [
+        TableDef {
+            name: "victim",
+            obj_id: 7501,
+            hobt_id: 72_057_594_060_000_001,
+            inrow_au_obj: 750,
+            lob_au_obj: Some(751),
+            cols: &cols_two,
+        },
+        TableDef {
+            name: "crafted",
+            obj_id: 7502,
+            hobt_id: 72_057_594_060_000_002,
+            inrow_au_obj: 752,
+            lob_au_obj: Some(753),
+            cols: &cols_two,
+        },
+    ];
+
+    let mut pages = build_catalog_pages(&tables);
+    pages.push(build_data_page(
+        750,
+        0,
+        1,
+        800,
+        0,
+        TEST_LSN,
+        &[make_inline_row(1, "victim-inline")],
+    ));
+    let foreign_ptr = make_row_overflow_ptr(810, 0, secret.len());
+    pages.push(build_data_page(
+        752,
+        0,
+        1,
+        801,
+        0,
+        TEST_LSN,
+        &[make_row_one_var_complex(30, &foreign_ptr)],
+    ));
+    for i in 0..8i32 {
+        pages.push(filler_page(8000 + i));
+    }
+    pages.push(build_lob_page(1, 810, 751, secret.as_bytes()));
+    pages.push(build_lob_page(1, 811, 753, b"crafted-own-lob"));
+    wrap_pages_in_mtf(&pages, 65_536)
+}
+
+async fn assert_sample_does_not_follow_foreign_lob_pointer(
+    bytes: &[u8],
+    prefix: &str,
+    secret: &str,
+) {
+    let tmp = TempBakFile::write(prefix, bytes);
+    let source = MssqlBakSource::from_reader(Arc::new(CountingFileReader::open(tmp.path())));
+    let ctx = make_ctx(4 * 1024 * 1024);
+    source.discover(&ctx).await.expect("discover");
+
+    let outcome = match source
+        .sample(&ctx, sample_req("crafted", &["id", "body"], 1))
+        .await
+    {
+        Ok(stream) => stream.try_collect::<Vec<RecordBatch>>().await,
+        Err(e) => Err(e),
+    };
+    match outcome {
+        Ok(batches) => {
+            let rows = collect_id_str_rows(&batches);
+            assert!(
+                rows.iter().all(|(_, body)| !body.contains(secret)),
+                "sample of `crafted` returned another table's LOB bytes: {rows:?}"
+            );
+        }
+        Err(e) => assert!(
+            !e.to_string().contains(secret),
+            "error must not echo foreign LOB bytes: {e}"
+        ),
+    }
+    // The victim table itself still samples normally.
+    let victim: Vec<RecordBatch> = source
+        .sample(&ctx, sample_req("victim", &["id", "body"], 1))
+        .await
+        .expect("sample victim")
+        .try_collect()
+        .await
+        .expect("collect victim");
+    assert_eq!(
+        collect_id_str_rows(&victim),
+        vec![(1, "victim-inline".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn v2_sample_does_not_follow_lob_pointer_into_another_tables_lob_pages() {
+    let secret = "victim-table-secret-lob";
+    let mtf = build_cross_table_lob_pointer_mtf(secret);
+    assert_sample_does_not_follow_foreign_lob_pointer(&wrap_v2(&mtf), "xtable-lob-v2", secret)
+        .await;
+}
+
+#[tokio::test]
+async fn uncompressed_sample_does_not_follow_lob_pointer_into_another_tables_lob_pages() {
+    let secret = "victim-table-secret-lob";
+    let mtf = build_cross_table_lob_pointer_mtf(secret);
+    assert_sample_does_not_follow_foreign_lob_pointer(&mtf, "xtable-lob-tape", secret).await;
+}
