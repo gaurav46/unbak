@@ -298,7 +298,7 @@ function pad2(n: number): string {
 }
 
 /** Produce a concise human-readable UTC summary for common 5-field cron expressions. */
-export function describeCronExpression(normalized: string): string {
+function describeCronExpression(normalized: string): string {
   const parts = normalized.split(' ');
   const [min, hr, dom, mon, dow] = parts;
   if (!min || !hr || !dom || !mon || !dow) return 'UTC cron schedule';

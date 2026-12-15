@@ -332,22 +332,22 @@ export function CatalogExplorerScreen({
   return (
     <div className="space-y-4">
       <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-4 shadow-xs">
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3">
           <SnapshotPicker idPrefix="catalog" value={selection} onChange={onChangeSelection} />
           {activeView === 'changes' && baselineSnapshot && (
             <span
               data-testid="baseline-snapshot-label"
-              className="inline-flex items-center gap-1.5 rounded-md bg-slate-100 px-2.5 py-1 text-xs text-slate-600"
+              className="inline-flex max-w-full min-w-0 flex-wrap items-center gap-1.5 rounded-md bg-slate-100 px-2.5 py-1 text-xs text-slate-600"
             >
               Compared to{' '}
-              <span className="font-mono font-semibold text-slate-800">
+              <span className="min-w-0 break-all font-mono font-semibold text-slate-800">
                 {baselineSnapshot.snapshot_key}
               </span>
             </span>
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3">
           <div
             role="tablist"
             aria-label="Catalog view"
