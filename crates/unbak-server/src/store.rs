@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use async_trait::async_trait;
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
-use unbak_core::{Sensitive, Zeroizing};
+use unbak_core::{SecretBytes, Sensitive, Zeroizing};
 use uuid::Uuid;
 
 use crate::audit::AuditEvent;
@@ -21,13 +21,14 @@ use crate::models::{
     CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
     CompletePartitionRequest, ComplianceReport, Connection, ConnectionOverview,
     CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
-    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
-    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    CreateUserRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
-    DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
-    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, LogoutResponse, Permission,
+    CreateConnectionRequest, CreateNotificationChannelRequest, CreatePipelineRequest,
+    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
+    CreateSinkRequest, CreateUserRequest, DeleteClassificationRulePackResponse,
+    DeleteConnectionResponse, DeleteNotificationChannelResponse, DeletePipelineResponse,
+    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
+    DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatDiscoveryJobRequest,
+    HeartbeatRequest, LeaseDiscoveryJobRequest, LeasePartitionRequest, LeasedDiscoveryJob,
+    LineageEdge, LogoutResponse, NotificationChannel, NotificationDelivery, Permission,
     PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
     PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
     PqcEncryptedEnvelope, PqcPublicKeysResponse, ResolveSchemaChangeRequest,
@@ -36,9 +37,9 @@ use crate::models::{
     Run, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
     SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
     StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest,
-    UpdateUserRequest, UpsertDocRequest, UserProfile,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
@@ -103,6 +104,112 @@ pub struct PasswordChangeRevocations {
     pub revoked_sessions: u32,
     /// Number of previously active personal API tokens revoked.
     pub revoked_api_tokens: u32,
+}
+
+/// Maximum number of outbound notification channels persisted per control-plane instance.
+pub const MAX_NOTIFICATION_CHANNELS: usize = 128;
+
+/// Maximum number of recent outbound notification deliveries retained in memory.
+pub const MAX_NOTIFICATION_DELIVERIES: usize = 500;
+
+/// Default number of recent notification deliveries returned by `GET /api/notifications/deliveries`.
+pub const DEFAULT_NOTIFICATION_DELIVERIES_LIMIT: usize = 50;
+
+/// Maximum character length of a notification channel display name.
+pub const MAX_NOTIFICATION_CHANNEL_NAME_LEN: usize = 80;
+
+/// Maximum character length of a notification webhook URL.
+pub const MAX_NOTIFICATION_URL_LEN: usize = 2048;
+
+/// Validate and normalize a notification channel name.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if empty, longer than [`MAX_NOTIFICATION_CHANNEL_NAME_LEN`],
+/// or containing control characters.
+pub fn validate_notification_channel_name(name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::Validation(
+            "notification channel name must be non-empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_NOTIFICATION_CHANNEL_NAME_LEN {
+        return Err(ServerError::Validation(format!(
+            "notification channel name must be at most {MAX_NOTIFICATION_CHANNEL_NAME_LEN} characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ServerError::Validation(
+            "notification channel name must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validate a production outbound webhook URL (must use `https://`, have a valid host, and never
+/// embed credentials in the URL authority).
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if the URL is empty, exceeds [`MAX_NOTIFICATION_URL_LEN`],
+/// does not use `https://`, embeds credentials, or cannot be parsed.
+pub fn validate_notification_webhook_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::Validation(
+            "notification webhook URL must be non-empty".to_owned(),
+        ));
+    }
+    if trimmed.len() > MAX_NOTIFICATION_URL_LEN {
+        return Err(ServerError::Validation(format!(
+            "notification webhook URL must be at most {MAX_NOTIFICATION_URL_LEN} bytes"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ServerError::Validation(
+            "notification webhook URL must not contain control characters".to_owned(),
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
+        ServerError::Validation("notification webhook URL must be a valid https:// URL".to_owned())
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(ServerError::Validation(
+            "notification webhook URL must use the https:// scheme".to_owned(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ServerError::Validation(
+            "notification webhook URL must not embed credentials; bind a signing secret instead"
+                .to_owned(),
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(ServerError::Validation(
+            "notification webhook URL must include a valid host".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validate and deduplicate a notification channel's subscribed [`crate::events::RealtimeEventKind`] list.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if the list is empty.
+pub fn validate_notification_events(
+    events: &[crate::events::RealtimeEventKind],
+) -> Result<Vec<crate::events::RealtimeEventKind>> {
+    if events.is_empty() {
+        return Err(ServerError::Validation(
+            "notification channel must subscribe to at least one event kind".to_owned(),
+        ));
+    }
+    let mut deduped = Vec::with_capacity(events.len());
+    for &kind in events {
+        if !deduped.contains(&kind) {
+            deduped.push(kind);
+        }
+    }
+    Ok(deduped)
 }
 
 /// Validate and normalize a [`CreateApiTokenRequest`] name and expiration duration.
@@ -1016,6 +1123,51 @@ pub trait MetadataStore: Send + Sync {
     /// enforce role target-dominance (`prev_perms ⊆ actor.permissions`), returning
     /// [`ServerError::Forbidden`] if the role holds any permission `actor` lacks.
     async fn delete_role(&self, actor: &AuthUser, role_id: Uuid) -> Result<DeleteRoleResponse>;
+
+    /// List all configured outbound notification channels ordered by creation timestamp.
+    async fn list_notification_channels(&self) -> Result<Vec<NotificationChannel>>;
+
+    /// Fetch a single outbound notification channel by ID.
+    async fn get_notification_channel(&self, channel_id: Uuid) -> Result<NotificationChannel>;
+
+    /// Create a new outbound notification channel and append an `ML-DSA-65`-signed audit entry.
+    async fn create_notification_channel(
+        &self,
+        actor: &AuthUser,
+        req: CreateNotificationChannelRequest,
+    ) -> Result<NotificationChannel>;
+
+    /// Update an existing outbound notification channel and append an `ML-DSA-65`-signed audit entry.
+    async fn update_notification_channel(
+        &self,
+        actor: &AuthUser,
+        channel_id: Uuid,
+        req: UpdateNotificationChannelRequest,
+    ) -> Result<NotificationChannel>;
+
+    /// Delete an outbound notification channel and append an `ML-DSA-65`-signed audit entry.
+    async fn delete_notification_channel(
+        &self,
+        actor: &AuthUser,
+        channel_id: Uuid,
+    ) -> Result<DeleteNotificationChannelResponse>;
+
+    /// Record a completed outbound notification delivery attempt in the bounded recent delivery log.
+    async fn record_notification_delivery(&self, delivery: NotificationDelivery) -> Result<()>;
+
+    /// List recent outbound notification deliveries ordered newest-first, optionally filtered by
+    /// `channel_id` and bounded by `limit`.
+    async fn list_notification_deliveries(
+        &self,
+        channel_id: Option<Uuid>,
+        limit: Option<usize>,
+    ) -> Result<Vec<NotificationDelivery>>;
+
+    /// Server-internal helper to unwrap a stored ADR 0008 envelope-encrypted secret into a
+    /// zeroizing [`SecretBytes`] buffer (for example, to compute HMAC-SHA256 webhook signatures).
+    ///
+    /// Callers must never log, serialize, or return the unwrapped bytes over HTTP.
+    async fn unwrap_secret_bytes(&self, secret_id: Uuid) -> Result<SecretBytes>;
 }
 
 /// Validate a local login username (`^[A-Za-z0-9._-]{2,64}$`).

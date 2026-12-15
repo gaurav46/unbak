@@ -29,7 +29,7 @@ use axum::response::{IntoResponse, Response};
 use futures::{SinkExt as _, StreamExt as _};
 use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -83,7 +83,13 @@ pub const DEFAULT_WS_AUTH_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// Broadcast channel capacity per control-plane instance.
 const EVENT_CHANNEL_CAPACITY: usize = 512;
 
-/// Categorized domain event kinds (38 variants) for the 10-screen Governance Console.
+/// Bounded in-process notification dispatch queue capacity.
+///
+/// Decouples synchronous API handlers from outbound webhook/Slack HTTP deliveries so slow or
+/// unreachable external endpoints never block control-plane requests.
+pub const NOTIFICATION_QUEUE_CAPACITY: usize = 512;
+
+/// Categorized domain event kinds for the 10-screen Governance Console.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RealtimeEventKind {
@@ -145,6 +151,8 @@ pub enum RealtimeEventKind {
     RunUpdated,
     /// A pipeline run committed atomically.
     RunCommitted,
+    /// A pipeline run failed terminally after a non-retryable or exhausted partition failure.
+    RunFailed,
     /// A pipeline run was aborted.
     RunAborted,
     /// An administrator created a new user account.
@@ -203,6 +211,7 @@ impl RealtimeEventKind {
             | Self::RunStarted
             | Self::RunUpdated
             | Self::RunCommitted
+            | Self::RunFailed
             | Self::RunAborted => "pipelines",
             Self::KeyCreated | Self::KeyRotated => "keys",
             Self::UserCreated
@@ -522,6 +531,8 @@ impl Drop for AuthenticatedConnectionGuard {
 #[derive(Clone)]
 pub struct EventHub {
     sender: broadcast::Sender<Arc<BroadcastEvent>>,
+    notification_tx: mpsc::Sender<RealtimeEvent>,
+    notification_rx: Arc<Mutex<Option<mpsc::Receiver<RealtimeEvent>>>>,
     next_seq: Arc<AtomicU64>,
     connections: Arc<Semaphore>,
     max_connections: usize,
@@ -561,8 +572,11 @@ impl EventHub {
     /// authenticated connection caps, per-user cap, and graceful-shutdown [`CancellationToken`].
     pub fn new() -> Self {
         let (sender, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (notification_tx, notification_rx) = mpsc::channel(NOTIFICATION_QUEUE_CAPACITY);
         Self {
             sender,
+            notification_tx,
+            notification_rx: Arc::new(Mutex::new(Some(notification_rx))),
             next_seq: Arc::new(AtomicU64::new(1)),
             connections: Arc::new(Semaphore::new(DEFAULT_MAX_WS_CONNECTIONS)),
             max_connections: DEFAULT_MAX_WS_CONNECTIONS,
@@ -675,7 +689,29 @@ impl EventHub {
             });
             let _ = self.sender.send(shared);
         }
+        // Always forward every published event into the bounded notification dispatch queue even
+        // when zero WebSocket browser clients are connected.
+        if let Err(mpsc::error::TrySendError::Full(_)) =
+            self.notification_tx.try_send(event.clone())
+        {
+            tracing::warn!(
+                event_id = %event.id,
+                seq = event.seq,
+                kind = ?event.kind,
+                "notification dispatch queue is full; dropping outbound alert event"
+            );
+        }
         event
+    }
+
+    /// Take the single receiver half of the bounded in-process notification dispatch queue.
+    ///
+    /// Returns `None` if a background notification dispatcher has already claimed the receiver.
+    pub fn take_notification_receiver(&self) -> Option<mpsc::Receiver<RealtimeEvent>> {
+        self.notification_rx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     /// Subscribe to the live broadcast stream.
@@ -809,6 +845,7 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         | RealtimeEventKind::RunStarted
         | RealtimeEventKind::RunUpdated
         | RealtimeEventKind::RunCommitted
+        | RealtimeEventKind::RunFailed
         | RealtimeEventKind::RunAborted => user.has_permission(Permission::CatalogRead),
     }
 }

@@ -17,6 +17,7 @@ use tower::ServiceExt as _;
 use tracing_subscriber::EnvFilter;
 use unbak_core::Zeroizing;
 use unbak_server::models::Role;
+use unbak_server::notifications::{NotificationDispatcherConfig, spawn_notification_dispatcher};
 use unbak_server::{
     AppState, DEFAULT_SCHEDULER_TICK_INTERVAL, EventHub, InMemoryStore, MetadataStore, NewUser,
     ProbePolicy, build_router, dummy_password_hash_async, secret_string, spawn_scheduler,
@@ -122,6 +123,7 @@ struct BuiltApp {
     router: axum::Router,
     store: Arc<dyn MetadataStore>,
     events: EventHub,
+    probe_policy: ProbePolicy,
 }
 
 async fn build_app_components(
@@ -232,21 +234,23 @@ where
 
     let events = EventHub::new().with_shutdown_token(shutdown);
     let store_dyn: Arc<dyn MetadataStore> = store;
+    let probe_policy = ProbePolicy {
+        allow_private_networks: args.probe_allow_private_networks,
+        allow_loopback: false,
+    };
     let router = build_router(
         AppState::new(Arc::clone(&store_dyn))
             .with_argon2_limiter(argon2_limiter)
             .with_events(events.clone())
             .with_allowed_origins(args.cors_origins.clone())
-            .with_probe_policy(ProbePolicy {
-                allow_private_networks: args.probe_allow_private_networks,
-                allow_loopback: false,
-            }),
+            .with_probe_policy(probe_policy),
     );
 
     Ok(BuiltApp {
         router,
         store: store_dyn,
         events,
+        probe_policy,
     })
 }
 
@@ -380,6 +384,15 @@ async fn main() -> anyhow::Result<()> {
     let args = ServerArgs::parse();
     let shutdown_token = CancellationToken::new();
     let built = build_app_components(&args, shutdown_token.clone()).await?;
+    let notification_rx = built.events.take_notification_receiver();
+    let notification_handle = notification_rx.map(|rx| {
+        spawn_notification_dispatcher(
+            Arc::clone(&built.store),
+            rx,
+            shutdown_token.clone(),
+            NotificationDispatcherConfig::production(built.probe_policy),
+        )
+    });
     let scheduler_handle = spawn_scheduler(
         built.store,
         built.events,
@@ -396,6 +409,11 @@ async fn main() -> anyhow::Result<()> {
     shutdown_token.cancel();
     if let Err(err) = scheduler_handle.await {
         tracing::warn!(error = %err, "pipeline cron scheduler task join failed");
+    }
+    if let Some(handle) = notification_handle
+        && let Err(err) = handle.await
+    {
+        tracing::warn!(error = %err, "notification dispatcher task join failed");
     }
     serve_result
 }
@@ -843,6 +861,7 @@ mod tests {
             [
                 "catalog:read",
                 "connections:manage",
+                "notifications:manage",
                 "pipelines:dry_run",
                 "pipelines:manage",
                 "runs:execute",

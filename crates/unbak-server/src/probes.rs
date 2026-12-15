@@ -1066,7 +1066,19 @@ fn validate_ipv6(v6: Ipv6Addr, policy: ProbePolicy) -> std::result::Result<(), S
     Ok(())
 }
 
-fn validate_probe_hostname(
+/// Validate a probe target hostname or literal IP string against [`ProbePolicy`].
+///
+/// Rejects scoped IPv6 zone identifiers, empty hostnames, cloud metadata hostnames
+/// (`metadata.google.internal`, `metadata.goog`), `localhost` (unless `policy.allow_loopback`),
+/// and literal IPs disallowed by [`validate_probe_ip`].
+pub fn validate_probe_hostname(
+    host: &str,
+    policy: ProbePolicy,
+) -> std::result::Result<(), &'static str> {
+    validate_probe_hostname_classified(host, policy).map_err(|r| r.reason)
+}
+
+fn validate_probe_hostname_classified(
     host: &str,
     policy: ProbePolicy,
 ) -> std::result::Result<(), SsrfRejection> {
@@ -1120,7 +1132,7 @@ async fn probe_target(
 
     match target {
         ProbeTarget::Tcp { host, port, label } => {
-            if let Err(rejection) = validate_probe_hostname(&host, policy) {
+            if let Err(rejection) = validate_probe_hostname_classified(&host, policy) {
                 return ProbeStepResult {
                     name: "Network reachable".to_owned(),
                     status: ProbeStepStatus::Fatal,
