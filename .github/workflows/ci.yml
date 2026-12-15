@@ -382,14 +382,5 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: |
-          if [ -z "$TERMS" ]; then echo "::notice::INTERNAL_TERMS_REGEX is not set; skipping"; exit 0; fi
-          fail=0
-          files=$(git grep -lIiE -e "$TERMS" -- . || true)
-          if [ -n "$files" ]; then
-            echo "::error::Internal names found in these files (matches not printed):"; echo "$files"; fail=1
-          fi
-          if [ -n "$BASE" ] && git log --format=%B "$BASE..HEAD" | grep -qiE -e "$TERMS"; then
-            echo "::error::Internal names found in a commit message of this PR"; fail=1
-          fi
-          exit "$fail"
+      - name: Check for internal terms
+        run: python3 .github/scripts/check_internal_terms.py
