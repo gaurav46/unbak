@@ -147,8 +147,6 @@ interface AppShellProps {
   onSelectScreen: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute, options?: NavigateOptions) => boolean | void;
   hrefForScreen?: (screen: ScreenId) => string;
-  changePasswordOpen?: boolean;
-  onChangePasswordOpenChange?: (open: boolean) => void;
   children: ReactNode;
 }
 
@@ -157,8 +155,6 @@ export function AppShell({
   onSelectScreen,
   onNavigate,
   hrefForScreen,
-  changePasswordOpen: controlledChangePasswordOpen,
-  onChangePasswordOpenChange,
   children,
 }: AppShellProps) {
   const handleRouteNavigate = (route: AppRoute, options?: NavigateOptions): boolean | void => {
@@ -208,18 +204,7 @@ export function AppShell({
   const mobileMenuButtonRef = useRef<HTMLButtonElement | null>(null);
   const mobileMenuPanelRef = useRef<HTMLDivElement | null>(null);
 
-  const [internalChangePasswordOpen, setInternalChangePasswordOpen] = useState(false);
-  const changePasswordOpen = controlledChangePasswordOpen ?? internalChangePasswordOpen;
-  const setChangePasswordOpen = useCallback(
-    (open: boolean) => {
-      if (onChangePasswordOpenChange) {
-        onChangePasswordOpenChange(open);
-      } else {
-        setInternalChangePasswordOpen(open);
-      }
-    },
-    [onChangePasswordOpenChange],
-  );
+  const [changePasswordOpen, setChangePasswordOpen] = useState(false);
   const [passwordNotice, setPasswordNotice] = useState<string | null>(null);
 
   useEffect(() => {

@@ -35,10 +35,6 @@ const MAX_ACTIVE_TOKENS = 25;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const EXPIRING_SOON_DAYS = 14;
 
-export interface AccountScreenProps {
-  onOpenChangePassword?: () => void;
-}
-
 function initials(name: string): string {
   return name
     .split(/[.\s_-]+/)
@@ -114,7 +110,7 @@ function buildTokenFileSnippet(accessToken: string): string {
   return `printf '%s\\n' '${accessToken}' > ~/.unbak-token && chmod 600 ~/.unbak-token && unbak-worker --token-file ~/.unbak-token`;
 }
 
-export function AccountScreen({ onOpenChangePassword }: AccountScreenProps = {}) {
+export function AccountScreen() {
   const user = useCurrentUser();
   const announce = useLiveAnnounce();
   const tokensQuery = useApiTokens();
@@ -390,15 +386,6 @@ export function AccountScreen({ onOpenChangePassword }: AccountScreenProps = {})
               </ul>
             </div>
           </div>
-          {onOpenChangePassword && (
-            <OutlinedButton
-              onClick={onOpenChangePassword}
-              className="inline-flex h-9 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium whitespace-nowrap"
-            >
-              <KeyRound className="h-3.5 w-3.5 text-on-surface-variant" aria-hidden="true" />
-              Change password
-            </OutlinedButton>
-          )}
         </div>
 
         <div className="border-t border-outline-variant pt-4">

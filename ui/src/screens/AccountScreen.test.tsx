@@ -172,6 +172,10 @@ describe('AccountScreen', () => {
     await user.click(within(dialog1).getByRole('button', { name: /^create token$/i }));
 
     const banner1 = await screen.findByTestId('one-time-token-banner');
+    // Creating a token moves focus to Copy token on the next frame; let that settle first.
+    await waitFor(() =>
+      expect(within(banner1).getByRole('button', { name: /^copy token$/i })).toHaveFocus(),
+    );
     await user.click(within(banner1).getByRole('button', { name: /dismiss new token banner/i }));
 
     const confirmGroup = within(banner1).getByRole('group', {
@@ -199,6 +203,10 @@ describe('AccountScreen', () => {
     await user.click(within(dialog2).getByRole('button', { name: /^create token$/i }));
 
     const banner2 = await screen.findByTestId('one-time-token-banner');
+    // Creating a token moves focus to Copy token on the next frame; let that settle first.
+    await waitFor(() =>
+      expect(within(banner2).getByRole('button', { name: /^copy token$/i })).toHaveFocus(),
+    );
     await user.click(within(banner2).getByRole('button', { name: /^copy token$/i }));
     await within(banner2).findByRole('button', { name: /^copied$/i });
 
@@ -281,32 +289,22 @@ describe('AccountScreen', () => {
     }
   });
 
-  it('opens ChangePasswordDialog from the profile card and displays the password update notice on completion', async () => {
+  it('leaves Change password to the account menu instead of duplicating it on the profile card', async () => {
     const user = userEvent.setup();
     renderAppAs('riley.operator', 'account');
 
     const profileCard = await screen.findByRole('region', { name: /account profile/i });
-    await user.click(within(profileCard).getByRole('button', { name: /^change password$/i }));
-
-    const modal = await screen.findByRole('dialog', { name: /^change password$/i });
-    expect(modal).toBeVisible();
     expect(
-      await within(modal).findByText(/ml-kem-768 post-quantum encryption active/i),
-    ).toBeVisible();
+      within(profileCard).queryByRole('button', { name: /change password/i }),
+    ).not.toBeInTheDocument();
 
-    await user.type(within(modal).getByLabelText(/^current password$/i), 'demo-password');
-    await user.type(within(modal).getByLabelText(/^new password$/i), 'rotated-operator-pass-1');
-    await user.type(
-      within(modal).getByLabelText(/^confirm new password$/i),
-      'rotated-operator-pass-1',
+    const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+    await user.click(
+      within(signedInRegion).getByRole('button', { name: /^account menu for riley\.operator$/i }),
     );
-    await user.click(within(modal).getByRole('button', { name: /update password/i }));
-
-    await waitFor(() => {
-      expect(screen.queryByRole('dialog', { name: /^change password$/i })).not.toBeInTheDocument();
-    });
-    const main = screen.getByRole('main');
-    expect(await within(main).findByRole('status')).toHaveTextContent(/password updated\./i);
+    const menu = screen.getByRole('menu', { name: /^account menu$/i });
+    await user.click(within(menu).getByRole('menuitem', { name: /change password/i }));
+    expect(await screen.findByRole('dialog', { name: /^change password$/i })).toBeVisible();
   });
 
   it('exposes LoadingStatus with role="status" while personal API tokens are loading', async () => {

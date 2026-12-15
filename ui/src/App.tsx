@@ -125,7 +125,6 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
   const [pendingNav, setPendingNav] = useState<PendingNavigation | null>(null);
   const [guardSaving, setGuardSaving] = useState(false);
   const [guardError, setGuardError] = useState<string | null>(null);
-  const [changePasswordOpen, setChangePasswordOpen] = useState(false);
 
   const nextUserId = user?.id ?? null;
   const [trackedUserId, setTrackedUserId] = useState<string | null>(nextUserId);
@@ -139,7 +138,6 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
       setPendingNav(null);
       setGuardSaving(false);
       setGuardError(null);
-      setChangePasswordOpen(false);
     }
   }
 
@@ -486,10 +484,6 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
     [commitRoute, savedSnapshot.connectionId, savedSnapshot.snapshotId],
   );
 
-  const handleOpenChangePassword = useCallback(() => {
-    setChangePasswordOpen(true);
-  }, []);
-
   if (!user) {
     return <LoginScreen />;
   }
@@ -502,8 +496,6 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
       onSelectScreen={handleSelectScreen}
       onNavigate={navigate}
       hrefForScreen={hrefForScreen}
-      changePasswordOpen={changePasswordOpen}
-      onChangePasswordOpenChange={setChangePasswordOpen}
     >
       <ErrorBoundary
         key={activeScreen}
@@ -581,9 +573,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
             />
           )}
           {activeScreen === 'security' && <SecurityAuditScreen />}
-          {activeScreen === 'account' && (
-            <AccountScreen onOpenChangePassword={handleOpenChangePassword} />
-          )}
+          {activeScreen === 'account' && <AccountScreen />}
         </Suspense>
       </ErrorBoundary>
 
