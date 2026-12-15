@@ -150,6 +150,11 @@ Do these in **Settings** on GitHub; they can't be committed.
    Security), and `ENFORCE_DCO=true` when external contributions open.
 5. **Actions**: allow only GitHub-authored and verified-creator actions plus the ones used here, and
    set the default `GITHUB_TOKEN` to read-only. Require approval to run workflows for first-time contributors.
+6. **Visibility**: keep the repository public. On a private repository Actions uses the owner's
+   metered minutes; once they run out every job fails within seconds with zero steps and the
+   annotation "The job was not started because recent account payments have failed or your
+   spending limit needs to be increased". That is a billing state, not a workflow bug: check
+   **Billing & plans** before debugging the workflows.
 
 ## Release workflow and local container builds
 
