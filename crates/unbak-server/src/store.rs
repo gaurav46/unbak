@@ -94,6 +94,15 @@ pub const ALLOWED_API_TOKEN_TTL_DAYS: &[u16] = &[7, 30, 90, 180, 365];
 /// Server maximum TTL (in days) for personal API tokens.
 pub const MAX_API_TOKEN_TTL_DAYS: u16 = 365;
 
+/// Separate revocation counts returned by [`MetadataStore::change_own_password`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasswordChangeRevocations {
+    /// Number of previously active interactive bearer sessions revoked.
+    pub revoked_sessions: u32,
+    /// Number of previously active personal API tokens revoked.
+    pub revoked_api_tokens: u32,
+}
+
 /// Validate and normalize a [`CreateApiTokenRequest`] name and expiration duration.
 ///
 /// # Errors
@@ -855,18 +864,21 @@ pub trait MetadataStore: Send + Sync {
     /// bounded `Argon2Limiter` (returning [`ServerError::TooManyRequests`] under saturation and
     /// [`ServerError::Unauthorized`] if incorrect), validate `new_password` strength, reject reuse
     /// of the identical password, hash `new_password` under `Argon2Limiter`, atomically replace the
-    /// stored hash and revoke all existing bearer tokens for `actor.id()`, and append an
-    /// `auth.password_changed` audit entry without leaking plaintext secrets.
+    /// stored hash and revoke existing interactive sessions for `actor.id()` (and personal API
+    /// tokens only when `revoke_api_tokens` is `true`), and append an `auth.password_changed`
+    /// audit entry without leaking plaintext secrets.
     ///
-    /// Returns the number of previously active bearer sessions revoked.
+    /// Returns the separate counts of previously active interactive sessions and personal API
+    /// tokens revoked.
     async fn change_own_password(
         &self,
         actor: &AuthUser,
         current_password: ZeroizingSecret,
         new_password: ZeroizingSecret,
         pqc_transport: &str,
+        revoke_api_tokens: bool,
         argon2_limiter: &Argon2Limiter,
-    ) -> Result<u32>;
+    ) -> Result<PasswordChangeRevocations>;
 
     /// Revoke the caller's current bearer token hash and append an `auth.logout` audit entry.
     async fn logout_session(

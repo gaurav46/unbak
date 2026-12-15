@@ -180,8 +180,14 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'user_updated':
     case 'user_deleted':
     case 'user_password_reset':
-    case 'user_sessions_revoked':
       return [opTarget(['users']), opTarget(['roles']), auditTarget()];
+    case 'user_sessions_revoked':
+      return [
+        opTarget(['users']),
+        opTarget(['roles']),
+        opTarget(['auth', 'tokens']),
+        auditTarget(),
+      ];
     case 'role_created':
     case 'role_updated':
     case 'role_deleted':

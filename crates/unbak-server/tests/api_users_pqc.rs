@@ -2896,6 +2896,7 @@ async fn self_service_password_change_rotates_tokens_for_all_non_admin_roles_and
         pqc_encrypted_current_password: None,
         new_password: Some("super-secret-new-pw".to_owned()),
         pqc_encrypted_new_password: None,
+        revoke_api_tokens: false,
     };
     let req_debug = format!("{req_dto:?}");
     assert!(!req_debug.contains("super-secret-current-pw"));
@@ -2924,6 +2925,235 @@ async fn self_service_password_change_rotates_tokens_for_all_non_admin_roles_and
     assert_eq!(audit_list.total, 4);
     assert!(audit_list.chain_valid);
     assert!(audit_list.pqc_verified);
+}
+
+#[tokio::test]
+async fn self_service_password_change_preserves_api_tokens_by_default_and_revokes_on_opt_in() {
+    use unbak_server::models::{
+        ApiTokenStatus, ApiTokenSummary, ChangePasswordResponse, CreateApiTokenResponse,
+    };
+    use uuid::Uuid;
+
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+    let admin_pw = Uuid::new_v4().to_string();
+    bootstrap_admin(&store, "casey.admin", &admin_pw).await;
+    let keys = fetch_pqc_keys(&app).await;
+
+    let (admin_st, admin_val) = pqc_login(&app, &keys, "casey.admin", &admin_pw).await;
+    assert_eq!(admin_st, StatusCode::OK);
+    let admin_login: LoginResponse = serde_json::from_value(admin_val).expect("admin login");
+
+    // Create a non-admin operator user with ephemeral per-run passwords.
+    let initial_pw = Uuid::new_v4().to_string();
+    let rotated_pw_1 = Uuid::new_v4().to_string();
+    let rotated_pw_2 = Uuid::new_v4().to_string();
+    let hash = hash_password_async(secret_string(&initial_pw))
+        .await
+        .expect("hash");
+    let operator = store
+        .create_user(NewUser {
+            username: "riley.operator".to_owned(),
+            display_name: "Riley Operator".to_owned(),
+            password_hash: hash,
+            roles: vec![Role::Operator],
+        })
+        .await
+        .expect("create operator");
+
+    // Sign in from two browser sessions and create two personal API tokens.
+    let (st_a, login_a_val) = pqc_login(&app, &keys, "riley.operator", &initial_pw).await;
+    assert_eq!(st_a, StatusCode::OK);
+    let login_a: LoginResponse = serde_json::from_value(login_a_val).expect("login A");
+
+    let (st_b, login_b_val) = pqc_login(&app, &keys, "riley.operator", &initial_pw).await;
+    assert_eq!(st_b, StatusCode::OK);
+    let login_b: LoginResponse = serde_json::from_value(login_b_val).expect("login B");
+
+    let (tok1_st, tok1_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&login_a.access_token),
+        Some(json!({ "name": "worker-1", "expires_in_days": 90 })),
+    )
+    .await;
+    assert_eq!(tok1_st, StatusCode::CREATED, "{tok1_val}");
+    let tok1: CreateApiTokenResponse = serde_json::from_value(tok1_val).expect("tok1");
+
+    let (tok2_st, tok2_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&login_a.access_token),
+        Some(json!({ "name": "worker-2", "expires_in_days": 90 })),
+    )
+    .await;
+    assert_eq!(tok2_st, StatusCode::CREATED, "{tok2_val}");
+    let tok2: CreateApiTokenResponse = serde_json::from_value(tok2_val).expect("tok2");
+
+    // 1. Default password change (revoke_api_tokens omitted) revokes both interactive sessions,
+    //    leaves personal API tokens valid, and reports separate counts.
+    let (chg1_st, chg1_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/change-password",
+        Some(&login_a.access_token),
+        Some(json!({
+            "current_password": initial_pw,
+            "new_password": rotated_pw_1,
+        })),
+    )
+    .await;
+    assert_eq!(chg1_st, StatusCode::OK, "{chg1_val}");
+    let chg1: ChangePasswordResponse = serde_json::from_value(chg1_val).expect("chg1");
+    assert_eq!(chg1.revoked_sessions, 2);
+    assert_eq!(chg1.revoked_api_tokens, 0);
+
+    // Sibling browser session is revoked; both personal API tokens remain valid (200 OK).
+    let (me_b, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&login_b.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(me_b, StatusCode::UNAUTHORIZED);
+    let (me_tok1, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&tok1.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(me_tok1, StatusCode::OK);
+    let (me_tok2, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&tok2.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(me_tok2, StatusCode::OK);
+
+    // 2. Opt-in password change (revoke_api_tokens: true) revokes both interactive sessions and
+    //    both active personal API tokens with accurate separate counts.
+    let (chg2_st, chg2_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/change-password",
+        Some(&chg1.access_token),
+        Some(json!({
+            "current_password": rotated_pw_1,
+            "new_password": rotated_pw_2,
+            "revoke_api_tokens": true,
+        })),
+    )
+    .await;
+    assert_eq!(chg2_st, StatusCode::OK, "{chg2_val}");
+    let chg2: ChangePasswordResponse = serde_json::from_value(chg2_val).expect("chg2");
+    assert_eq!(chg2.revoked_sessions, 1);
+    assert_eq!(chg2.revoked_api_tokens, 2);
+
+    // Both personal API tokens now return 401 and appear as revoked in GET /api/auth/tokens.
+    let (me_tok1_after, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&tok1.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(me_tok1_after, StatusCode::UNAUTHORIZED);
+    let (me_tok2_after, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&tok2.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(me_tok2_after, StatusCode::UNAUTHORIZED);
+
+    let (list_st, list_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/tokens",
+        Some(&chg2.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(list_st, StatusCode::OK);
+    let summaries: Vec<ApiTokenSummary> = serde_json::from_value(list_val).expect("token list");
+    assert_eq!(summaries.len(), 2);
+    assert!(
+        summaries
+            .iter()
+            .all(|t| t.status == ApiTokenStatus::Revoked)
+    );
+
+    // Verify audit log records both revoked_sessions and revoked_api_tokens.
+    let (audit_st, audit_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?action=auth.password_changed",
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(audit_st, StatusCode::OK);
+    let audit_list: AuditListResponse = serde_json::from_value(audit_val).expect("audit list");
+    assert_eq!(audit_list.entries.len(), 2);
+    let meta_values: Vec<(u64, u64)> = audit_list
+        .entries
+        .iter()
+        .map(|e| {
+            (
+                e.metadata["revoked_sessions"]
+                    .as_u64()
+                    .expect("revoked_sessions"),
+                e.metadata["revoked_api_tokens"]
+                    .as_u64()
+                    .expect("revoked_api_tokens"),
+            )
+        })
+        .collect();
+    assert!(meta_values.contains(&(2, 0)));
+    assert!(meta_values.contains(&(1, 2)));
+
+    // 3. Admin session revocation still revokes personal API tokens unconditionally.
+    let (tok3_st, tok3_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&chg2.access_token),
+        Some(json!({ "name": "worker-3", "expires_in_days": 30 })),
+    )
+    .await;
+    assert_eq!(tok3_st, StatusCode::CREATED);
+    let tok3: CreateApiTokenResponse = serde_json::from_value(tok3_val).expect("tok3");
+
+    let (revoke_st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/revoke-sessions", operator.id),
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(revoke_st, StatusCode::OK);
+    let (me_tok3_after, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&tok3.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(me_tok3_after, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

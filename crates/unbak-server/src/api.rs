@@ -743,13 +743,14 @@ async fn change_password(
         PLAINTEXT_TRANSPORT_LABEL
     };
 
-    let revoked_sessions = state
+    let revoked = state
         .store
         .change_own_password(
             &user,
             current_password,
             new_password,
             pqc_transport,
+            req.revoke_api_tokens,
             &state.argon2_limiter,
         )
         .await?;
@@ -769,8 +770,8 @@ async fn change_password(
         user.id().to_string(),
         None,
         format!(
-            "{} changed their password and revoked {} active session(s)",
-            user.profile.username, revoked_sessions
+            "{} changed their password and revoked {} active session(s) and {} personal API token(s)",
+            user.profile.username, revoked.revoked_sessions, revoked.revoked_api_tokens
         ),
         Some(vec![user.id()]),
         EventSeverity::Warning,
@@ -782,7 +783,8 @@ async fn change_password(
         expires_at,
         pqc_transport: pqc_transport.to_owned(),
         token_signature_algorithm: PQC_SIG_ALGORITHM.to_owned(),
-        revoked_sessions,
+        revoked_sessions: revoked.revoked_sessions,
+        revoked_api_tokens: revoked.revoked_api_tokens,
         user: refreshed_user,
     }))
 }
