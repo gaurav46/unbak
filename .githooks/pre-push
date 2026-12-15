@@ -178,11 +178,16 @@ fi
 
 if [ "$check_ui_api_schema" -eq 1 ]; then
     echo "pre-push: checking UI OpenAPI generated schema..."
-    schema_tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/unbak-openapi-schema.XXXXXX")"
+    schema_tmp_base="${TMPDIR:-/tmp}"
+    while [[ "$schema_tmp_base" == */ ]]; do
+        schema_tmp_base="${schema_tmp_base%/}"
+    done
+    schema_tmp_dir="$(mktemp -d "${schema_tmp_base}/unbak-openapi-schema.XXXXXX")"
     cleanup_schema_tmp() {
         rm -rf "${schema_tmp_dir:-}"
     }
     trap cleanup_schema_tmp EXIT
+    schema_tmp_dir="$(cd "$schema_tmp_dir" && pwd -P)"
     schema_tmp="${schema_tmp_dir}/schema.ts"
     if ! (cd ui && npm exec --no -- openapi-typescript src/api/openapi.json -o "$schema_tmp"); then
         echo "pre-push: failed to generate UI OpenAPI schema." >&2
