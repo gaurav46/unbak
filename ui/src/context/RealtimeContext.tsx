@@ -81,13 +81,6 @@ export interface RealtimeActionsContextValue {
   clearFeed: () => void;
 }
 
-export interface RealtimeContextValue
-  extends
-    RealtimeConnectionContextValue,
-    RealtimeFeedContextValue,
-    RealtimeToastsContextValue,
-    RealtimeActionsContextValue {}
-
 export type RealtimeFeedHookValue = RealtimeFeedContextValue &
   Pick<RealtimeActionsContextValue, 'markAllRead' | 'clearFeed' | 'setPersistToasts'>;
 
@@ -98,9 +91,6 @@ export const RealtimeConnectionContext = createContext<RealtimeConnectionContext
 export const RealtimeFeedContext = createContext<RealtimeFeedContextValue | null>(null);
 export const RealtimeToastsContext = createContext<RealtimeToastsContextValue | null>(null);
 export const RealtimeActionsContext = createContext<RealtimeActionsContextValue | null>(null);
-
-/** Legacy monolithic context retained for direct-provider tests and backwards compatibility. */
-export const RealtimeContext = createContext<RealtimeContextValue | null>(null);
 
 /** Invalidate the exact React Query caches affected by a server-pushed {@link RealtimeEvent}. */
 export function applyRealtimeEventToCache(queryClient: QueryClient, event: RealtimeEvent): void {
@@ -488,37 +478,27 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
   );
 
   return (
-    <RealtimeActionsContext.Provider value={actionsValue}>
-      <RealtimeConnectionContext.Provider value={connectionValue}>
-        <RealtimeFeedContext.Provider value={feedValue}>
-          <RealtimeToastsContext.Provider value={toastsValue}>
-            {children}
-          </RealtimeToastsContext.Provider>
-        </RealtimeFeedContext.Provider>
-      </RealtimeConnectionContext.Provider>
-    </RealtimeActionsContext.Provider>
+    <RealtimeActionsContext value={actionsValue}>
+      <RealtimeConnectionContext value={connectionValue}>
+        <RealtimeFeedContext value={feedValue}>
+          <RealtimeToastsContext value={toastsValue}>{children}</RealtimeToastsContext>
+        </RealtimeFeedContext>
+      </RealtimeConnectionContext>
+    </RealtimeActionsContext>
   );
 }
 
 export function useRealtimeConnection(): RealtimeConnectionContextValue {
   const connection = useContext(RealtimeConnectionContext);
-  const legacy = useContext(RealtimeContext);
-  return useMemo(() => {
-    if (connection) return connection;
-    if (legacy) {
-      return {
-        connectionState: legacy.connectionState,
-        transportKind: legacy.transportKind,
-      };
-    }
+  if (!connection) {
     throw new Error('useRealtimeConnection must be used inside RealtimeProvider');
-  }, [connection, legacy]);
+  }
+  return connection;
 }
 
 export function useRealtimeFeed(): RealtimeFeedHookValue {
   const feed = useContext(RealtimeFeedContext);
   const actions = useContext(RealtimeActionsContext);
-  const legacy = useContext(RealtimeContext);
   return useMemo(() => {
     if (feed && actions) {
       return {
@@ -530,24 +510,13 @@ export function useRealtimeFeed(): RealtimeFeedHookValue {
         setPersistToasts: actions.setPersistToasts,
       };
     }
-    if (legacy) {
-      return {
-        feed: legacy.feed,
-        unreadCount: legacy.unreadCount,
-        persistToasts: legacy.persistToasts,
-        markAllRead: legacy.markAllRead,
-        clearFeed: legacy.clearFeed,
-        setPersistToasts: legacy.setPersistToasts,
-      };
-    }
     throw new Error('useRealtimeFeed must be used inside RealtimeProvider');
-  }, [feed, actions, legacy]);
+  }, [feed, actions]);
 }
 
 export function useRealtimeToasts(): RealtimeToastsHookValue {
   const toasts = useContext(RealtimeToastsContext);
   const actions = useContext(RealtimeActionsContext);
-  const legacy = useContext(RealtimeContext);
   return useMemo(() => {
     if (toasts && actions) {
       return {
@@ -557,51 +526,12 @@ export function useRealtimeToasts(): RealtimeToastsHookValue {
         resumeToast: actions.resumeToast,
       };
     }
-    if (legacy) {
-      return {
-        toasts: legacy.toasts,
-        dismissToast: legacy.dismissToast,
-        pauseToast: legacy.pauseToast,
-        resumeToast: legacy.resumeToast,
-      };
-    }
     throw new Error('useRealtimeToasts must be used inside RealtimeProvider');
-  }, [toasts, actions, legacy]);
-}
-
-export function useRealtime(): RealtimeContextValue {
-  const connection = useContext(RealtimeConnectionContext);
-  const feed = useContext(RealtimeFeedContext);
-  const toasts = useContext(RealtimeToastsContext);
-  const actions = useContext(RealtimeActionsContext);
-  const legacy = useContext(RealtimeContext);
-  return useMemo(() => {
-    if (connection && feed && toasts && actions) {
-      return {
-        connectionState: connection.connectionState,
-        transportKind: connection.transportKind,
-        feed: feed.feed,
-        toasts: toasts.toasts,
-        unreadCount: feed.unreadCount,
-        persistToasts: feed.persistToasts,
-        markAllRead: actions.markAllRead,
-        dismissToast: actions.dismissToast,
-        pauseToast: actions.pauseToast,
-        resumeToast: actions.resumeToast,
-        setPersistToasts: actions.setPersistToasts,
-        clearFeed: actions.clearFeed,
-      };
-    }
-    if (legacy) {
-      return legacy;
-    }
-    throw new Error('useRealtime must be used inside RealtimeProvider');
-  }, [connection, feed, toasts, actions, legacy]);
+  }, [toasts, actions]);
 }
 
 /** Safe connection-state reader that defaults to `'disconnected'` outside `RealtimeProvider`. */
 export function useRealtimeConnectionState(): RealtimeConnectionState {
   const connection = useContext(RealtimeConnectionContext);
-  const legacy = useContext(RealtimeContext);
-  return connection?.connectionState ?? legacy?.connectionState ?? 'disconnected';
+  return connection?.connectionState ?? 'disconnected';
 }

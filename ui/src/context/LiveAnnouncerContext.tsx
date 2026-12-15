@@ -26,7 +26,7 @@ export function LiveAnnouncerProvider({ children }: { children: ReactNode }) {
   }, []);
 
   return (
-    <LiveAnnouncerContext.Provider value={announce}>
+    <LiveAnnouncerContext value={announce}>
       {children}
       <div
         role="status"
@@ -37,7 +37,7 @@ export function LiveAnnouncerProvider({ children }: { children: ReactNode }) {
       >
         {announcement}
       </div>
-    </LiveAnnouncerContext.Provider>
+    </LiveAnnouncerContext>
   );
 }
 

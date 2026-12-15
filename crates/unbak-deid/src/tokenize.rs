@@ -5,12 +5,12 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use arrow_array::builder::{
-    BinaryBuilder, FixedSizeBinaryBuilder, Int8Builder, Int16Builder, Int32Builder, Int64Builder,
-    LargeBinaryBuilder, LargeStringBuilder, StringBuilder, UInt8Builder,
+    BinaryBuilder, FixedSizeBinaryBuilder, GenericStringBuilder, Int8Builder, Int16Builder,
+    Int32Builder, Int64Builder, LargeBinaryBuilder, UInt8Builder,
 };
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, FixedSizeBinaryArray, Int8Array, Int16Array, Int32Array,
-    Int64Array, LargeBinaryArray, LargeStringArray, StringArray, UInt8Array,
+    Array, ArrayRef, BinaryArray, FixedSizeBinaryArray, GenericStringArray, Int8Array, Int16Array,
+    Int32Array, Int64Array, LargeBinaryArray, OffsetSizeTrait, UInt8Array,
 };
 use arrow_schema::DataType;
 use unbak_core::{SecretBytes, Sensitive};
@@ -65,74 +65,22 @@ pub fn tokenize_array(
     let tok_prefix = FramedHmacPrefix::new(key, DOMAIN_TOKENIZE).with_part(entity_tag);
 
     match array.data_type() {
-        DataType::Utf8 => {
-            let typed = downcast::<StringArray>(array, column)?;
-            let mut builder = StringBuilder::with_capacity(n, n.saturating_mul(28));
-            if format_preserving {
-                let fpe_prefix = FramedHmacPrefix::new(key, DOMAIN_FPE).with_part(entity_tag);
-                let mut scratch = FpeScratch::default();
-                for i in 0..n {
-                    if typed.is_null(i) {
-                        builder.append_null();
-                    } else {
-                        let val = Sensitive::new(typed.value(i));
-                        fpe_tokenize_str_into(
-                            val.expose_secret(),
-                            &tok_prefix,
-                            &fpe_prefix,
-                            &mut scratch,
-                        );
-                        builder.append_value(&scratch.out);
-                    }
-                }
-            } else {
-                let mut out_buf = String::with_capacity(28);
-                for i in 0..n {
-                    if typed.is_null(i) {
-                        builder.append_null();
-                    } else {
-                        let val = Sensitive::new(typed.value(i));
-                        tokenize_str_into(val.expose_secret(), &tok_prefix, &mut out_buf);
-                        builder.append_value(&out_buf);
-                    }
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
-        DataType::LargeUtf8 => {
-            let typed = downcast::<LargeStringArray>(array, column)?;
-            let mut builder = LargeStringBuilder::with_capacity(n, n.saturating_mul(28));
-            if format_preserving {
-                let fpe_prefix = FramedHmacPrefix::new(key, DOMAIN_FPE).with_part(entity_tag);
-                let mut scratch = FpeScratch::default();
-                for i in 0..n {
-                    if typed.is_null(i) {
-                        builder.append_null();
-                    } else {
-                        let val = Sensitive::new(typed.value(i));
-                        fpe_tokenize_str_into(
-                            val.expose_secret(),
-                            &tok_prefix,
-                            &fpe_prefix,
-                            &mut scratch,
-                        );
-                        builder.append_value(&scratch.out);
-                    }
-                }
-            } else {
-                let mut out_buf = String::with_capacity(28);
-                for i in 0..n {
-                    if typed.is_null(i) {
-                        builder.append_null();
-                    } else {
-                        let val = Sensitive::new(typed.value(i));
-                        tokenize_str_into(val.expose_secret(), &tok_prefix, &mut out_buf);
-                        builder.append_value(&out_buf);
-                    }
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
+        DataType::Utf8 => tokenize_utf8_array::<i32>(
+            column,
+            array,
+            entity_tag,
+            key,
+            &tok_prefix,
+            format_preserving,
+        ),
+        DataType::LargeUtf8 => tokenize_utf8_array::<i64>(
+            column,
+            array,
+            entity_tag,
+            key,
+            &tok_prefix,
+            format_preserving,
+        ),
         DataType::Int32 => {
             let typed = downcast::<Int32Array>(array, column)?;
             let mut builder = Int32Builder::with_capacity(n);
@@ -277,6 +225,44 @@ pub fn tokenize_array(
             data_type: format!("{other:?}"),
         }),
     }
+}
+
+fn tokenize_utf8_array<O: OffsetSizeTrait>(
+    column: &str,
+    array: &dyn Array,
+    entity_tag: &[u8],
+    key: &SecretBytes,
+    tok_prefix: &FramedHmacPrefix,
+    format_preserving: bool,
+) -> Result<ArrayRef> {
+    let n = array.len();
+    let typed = downcast::<GenericStringArray<O>>(array, column)?;
+    let mut builder = GenericStringBuilder::<O>::with_capacity(n, n.saturating_mul(28));
+    if format_preserving {
+        let fpe_prefix = FramedHmacPrefix::new(key, DOMAIN_FPE).with_part(entity_tag);
+        let mut scratch = FpeScratch::default();
+        for i in 0..n {
+            if typed.is_null(i) {
+                builder.append_null();
+            } else {
+                let val = Sensitive::new(typed.value(i));
+                fpe_tokenize_str_into(val.expose_secret(), tok_prefix, &fpe_prefix, &mut scratch);
+                builder.append_value(&scratch.out);
+            }
+        }
+    } else {
+        let mut out_buf = String::with_capacity(28);
+        for i in 0..n {
+            if typed.is_null(i) {
+                builder.append_null();
+            } else {
+                let val = Sensitive::new(typed.value(i));
+                tokenize_str_into(val.expose_secret(), tok_prefix, &mut out_buf);
+                builder.append_value(&out_buf);
+            }
+        }
+    }
+    Ok(Arc::new(builder.finish()))
 }
 
 /// Deterministically tokenize a single string value.

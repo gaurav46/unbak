@@ -20,8 +20,9 @@ discover ─▶ classify (suggest) ─▶ steward review ─▶ document ─▶ 
 | Steward review | The UI shows each suggestion with its evidence: the rule hit and the match rate, never raw values unless an approver unmasks them | Approval writes a `classification` row. Every unmask is audited. |
 
 Labels: `phi.direct` (the 18 Safe Harbor identifiers), `phi.quasi` (ZIP, dates, age), `pii`,
-`secret`, `confidential`, `public`. Every column needs a label before any policy that includes it can
-be approved.
+`secret`, `confidential`, `public`, `free_text_possible_phi` (long free-text columns with possible
+embedded PHI; v1 default policy action: `drop`). Every column needs a label before any policy that
+includes it can be approved.
 
 ## 3.3 Policies
 
@@ -95,7 +96,7 @@ as an opt-in.
 
 ## 3.6 UI surfaces (React)
 
-The authenticated React application (`ui/src/App.tsx`, `ui/src/components/AppShell.tsx`) wires eight screens:
+The authenticated React application (`ui/src/App.tsx`, `ui/src/components/AppShell.tsx`) wires 10 authenticated screens:
 
 1. **Connections & Snapshots** (`ConnectionsSnapshotsScreen`): create, edit, delete, and probe backup locations (blob or file share) and sinks, and list backup sets (full + diff chains).
 2. **Catalog Explorer** (`CatalogExplorerScreen`): a tree of schemas and tables, and a virtualized column grid (TanStack Table + TanStack Virtual) with types, size, classification, docs, and "unsupported" flags.
@@ -104,4 +105,6 @@ The authenticated React application (`ui/src/App.tsx`, `ui/src/components/AppShe
 5. **Approvals (Four-Eyes)** (`ApprovalsScreen`): a diff between policy versions, an approve/reject decision with a comment, and four-eyes enforcement.
 6. **Pipelines & Runs** (`PipelinesRunsScreen`): dry-run plan (read mode, bytes to read, estimated time, warnings), run progress (byte budget, queue depth, rows/s), history, lineage, and the compliance report.
 7. **Keys & Secrets** (`KeysSecretsScreen`): envelope-encrypted tokenization keys (refs only) and connector credentials.
-8. **Users & Access** (`UserManagementScreen`): users, custom roles, granular permissions (including scoped approver delegation), and post-quantum security, audit filtering, report exports, & signature verification.
+8. **Users & Access** (`UserManagementScreen`): users, custom roles, and granular permissions (including per-user overrides and scoped approver delegation).
+9. **Security & Audit** (`SecurityAuditScreen`): active and retired FIPS 203 `ML-KEM-768` and FIPS 204 `ML-DSA-65` keys, key rotation, audit log filtering and export, and independent client-side and server-side signature verification.
+10. **Account Settings** (`AccountScreen`): personal profile, effective permissions, and self-service `ML-DSA-65` personal API tokens for workers and automation.

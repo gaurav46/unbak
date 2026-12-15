@@ -358,7 +358,7 @@ export function ConnectionsSnapshotsScreen({
     );
   };
 
-  const handleTestAndSaveConnection = async (event: FormEvent<HTMLFormElement>, connId: string) => {
+  const handleSaveConnection = (event: FormEvent<HTMLFormElement>, connId: string) => {
     event.preventDefault();
     const built = validateAndBuildConnectionPayload(editConnForm, {
       requireName: true,
@@ -369,17 +369,8 @@ export function ConnectionsSnapshotsScreen({
       return;
     }
     setEditConnError(null);
-    try {
-      const probe = await testConnection.mutateAsync({
-        kind: built.kind,
-        config: built.config,
-        secret_id: built.secret_id,
-      });
-      setEditConnProbe(probe);
-      if (!probe.ok) {
-        return;
-      }
-      await updateConnection.mutateAsync({
+    updateConnection.mutate(
+      {
         id: connId,
         body: {
           name: built.name,
@@ -387,12 +378,15 @@ export function ConnectionsSnapshotsScreen({
           config: built.config,
           secret_id: built.secret_id,
         },
-      });
-      setEditingConnId(null);
-      setEditConnProbe(null);
-    } catch (err) {
-      setEditConnError(errorMessage(err));
-    }
+      },
+      {
+        onSuccess: () => {
+          setEditingConnId(null);
+          setEditConnProbe(null);
+        },
+        onError: (err) => setEditConnError(errorMessage(err)),
+      },
+    );
   };
 
   const handleTestConnectionRow = (connId: string) => {
@@ -506,7 +500,7 @@ export function ConnectionsSnapshotsScreen({
     );
   };
 
-  const handleTestAndSaveSink = async (event: FormEvent<HTMLFormElement>, sinkId: string) => {
+  const handleSaveSink = (event: FormEvent<HTMLFormElement>, sinkId: string) => {
     event.preventDefault();
     const built = validateAndBuildSinkPayload(editSinkForm, {
       requireName: true,
@@ -517,18 +511,8 @@ export function ConnectionsSnapshotsScreen({
       return;
     }
     setEditSinkError(null);
-    try {
-      const probe = await testSink.mutateAsync({
-        kind: built.kind,
-        config: built.config,
-        object_store_url: built.object_store_url,
-        secret_id: built.secret_id,
-      });
-      setEditSinkProbe(probe);
-      if (!probe.ok) {
-        return;
-      }
-      await updateSink.mutateAsync({
+    updateSink.mutate(
+      {
         id: sinkId,
         body: {
           name: built.name,
@@ -537,12 +521,15 @@ export function ConnectionsSnapshotsScreen({
           object_store_url: built.object_store_url,
           secret_id: built.secret_id,
         },
-      });
-      setEditingSinkId(null);
-      setEditSinkProbe(null);
-    } catch (err) {
-      setEditSinkError(errorMessage(err));
-    }
+      },
+      {
+        onSuccess: () => {
+          setEditingSinkId(null);
+          setEditSinkProbe(null);
+        },
+        onError: (err) => setEditSinkError(errorMessage(err)),
+      },
+    );
   };
 
   const handleTestSinkRow = (sinkId: string) => {
@@ -993,7 +980,7 @@ export function ConnectionsSnapshotsScreen({
 
                     {isEditing && (
                       <form
-                        onSubmit={(e) => void handleTestAndSaveConnection(e, conn.id)}
+                        onSubmit={(e) => handleSaveConnection(e, conn.id)}
                         noValidate
                         aria-label={`Edit source connection ${conn.name}`}
                         className="mt-3.5 rounded-lg border border-slate-200 bg-slate-50/80 p-4 space-y-3.5"
@@ -1042,9 +1029,10 @@ export function ConnectionsSnapshotsScreen({
                             type="submit"
                             disabled={testConnection.isPending}
                             pending={updateConnection.isPending}
+                            pendingLabel="Saving…"
                             className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                           >
-                            Test and Save
+                            Save Changes
                           </ActionButton>
                         </div>
                       </form>
@@ -1281,7 +1269,7 @@ export function ConnectionsSnapshotsScreen({
 
                     {isEditing && (
                       <form
-                        onSubmit={(e) => void handleTestAndSaveSink(e, sink.id)}
+                        onSubmit={(e) => handleSaveSink(e, sink.id)}
                         noValidate
                         aria-label={`Edit target sink ${sink.name}`}
                         className="mt-3.5 rounded-lg border border-slate-200 bg-slate-50/80 p-4 space-y-3.5"
@@ -1330,9 +1318,10 @@ export function ConnectionsSnapshotsScreen({
                             type="submit"
                             disabled={testSink.isPending}
                             pending={updateSink.isPending}
+                            pendingLabel="Saving…"
                             className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                           >
-                            Test and Save
+                            Save Changes
                           </ActionButton>
                         </div>
                       </form>
