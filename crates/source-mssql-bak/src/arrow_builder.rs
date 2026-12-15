@@ -19,15 +19,21 @@ use unbak_types::LogicalType;
 
 use crate::catalog::PhysicalColumn;
 use crate::error::{BakError, BakResult};
-use crate::lob::{DEFAULT_MAX_LOB_BYTES, LobPageStore, LobStoreRef};
-use crate::page_compression::{PageCompressionInfo, ResolvedPageColumn, resolve_page_cd_column};
-use crate::record::ParsedRecord;
+use crate::lob::{
+    DEFAULT_MAX_LOB_BYTES, LobPageStore, LobStoreRef, ParsedComplexPointer, parse_complex_pointer,
+};
+use crate::page::Page;
+use crate::page_compression::{
+    PageCompressionInfo, ResolvedPageColumn, is_page_compressed, resolve_page_cd_column,
+};
+use crate::record::{ParsedRecord, parse_record};
 use crate::record_cd::{
     CdColumnValue, ParsedCdRecord, decode_cd_bigint, decode_cd_char_into, decode_cd_date,
     decode_cd_datetime_us, decode_cd_datetime2_ns, decode_cd_datetime2_us, decode_cd_decimal,
     decode_cd_fixed_binary, decode_cd_float, decode_cd_int, decode_cd_money, decode_cd_nchar_into,
     decode_cd_real, decode_cd_smalldatetime_us, decode_cd_smallint, decode_cd_smallmoney,
-    decode_cd_time_ns, decode_cd_tinyint, decode_cd_uniqueidentifier,
+    decode_cd_time_ns, decode_cd_tinyint, decode_cd_uniqueidentifier, is_cd_record,
+    parse_cd_record, parse_cd_record_page,
 };
 use crate::values::{
     decode_bigint, decode_bit, decode_cp1252_into, decode_date, decode_datetime_us,
@@ -267,6 +273,100 @@ impl ProjectedBatchBuilder {
         self.row_count += 1;
         self.estimated_bytes = self.estimated_bytes.saturating_add(row_bytes);
         Ok(())
+    }
+
+    /// Returns `true` if at least one projected column is variable-length (`leaf_offset < 0`).
+    #[must_use]
+    pub(crate) fn has_projected_var_columns(&self) -> bool {
+        self.slots.iter().any(|s| s.meta.leaf_offset < 0)
+    }
+
+    /// Inspect live records on `page` (starting at `resume_slot`, up to `max_live_rows`) and
+    /// collect parsed complex variable-column pointers for ONLY the projected columns (ADR 0006).
+    ///
+    /// Does not mutate Arrow column builders or row counts. Returns the number of live rows
+    /// inspected on `page`.
+    pub(crate) fn collect_complex_pointers_in_page(
+        &mut self,
+        page: &Page<'_>,
+        cd_bit_mask: &[bool],
+        resume_slot: Option<u16>,
+        max_live_rows: Option<usize>,
+        out: &mut Vec<ParsedComplexPointer>,
+    ) -> BakResult<usize> {
+        let hdr = page.header();
+        let page_ci = if is_page_compressed(page) {
+            Some(PageCompressionInfo::parse(page, cd_bit_mask)?)
+        } else {
+            None
+        };
+        let min_slot: u16 = u16::from(page_ci.is_some());
+        let start_slot = resume_slot.unwrap_or(min_slot).max(min_slot);
+        let mut live_seen = 0usize;
+
+        for slot in start_slot..hdr.slot_count {
+            if max_live_rows.is_some_and(|limit| live_seen >= limit) {
+                break;
+            }
+            let Some(rec_slice) = page.record_slice(slot)? else {
+                continue;
+            };
+            if let Some(ci) = page_ci.as_ref() {
+                let cd =
+                    parse_cd_record_page(rec_slice, cd_bit_mask, hdr.file_id, hdr.page_id, slot)?;
+                if !cd.is_live_data() {
+                    continue;
+                }
+                for col_slot in &self.slots {
+                    if let ResolvedPageColumn::Complex(var_slice) = resolve_page_cd_column(
+                        &cd,
+                        ci,
+                        col_slot.meta.cd_ordinal,
+                        &mut self.page_symbol_scratch,
+                    )? {
+                        out.push(parse_complex_pointer(var_slice.bytes)?);
+                    }
+                }
+            } else if is_cd_record(rec_slice) {
+                let cd = parse_cd_record(rec_slice, cd_bit_mask, hdr.file_id, hdr.page_id, slot)?;
+                if !cd.is_live_data() {
+                    continue;
+                }
+                for col_slot in &self.slots {
+                    if let CdColumnValue::Long(var_slice) =
+                        cd.column_value(col_slot.meta.cd_ordinal)?
+                        && var_slice.is_complex
+                    {
+                        out.push(parse_complex_pointer(var_slice.bytes)?);
+                    }
+                }
+            } else {
+                let rec = parse_record(rec_slice, hdr.file_id, hdr.page_id, slot)?;
+                if !rec.record_type().is_live_data() {
+                    continue;
+                }
+                for col_slot in &self.slots {
+                    if col_slot.meta.leaf_offset >= 0 || rec.is_null(col_slot.meta.leaf_null_bit) {
+                        continue;
+                    }
+                    let neg = i32::from(col_slot.meta.leaf_offset)
+                        .checked_neg()
+                        .and_then(|v| v.checked_sub(1))
+                        .ok_or(BakError::Overflow {
+                            context: "var_column_index",
+                        })?;
+                    let var_idx = usize::try_from(neg).map_err(|_| BakError::Overflow {
+                        context: "var_column_index_usize",
+                    })?;
+                    let var_slice = rec.var_slice(var_idx)?;
+                    if var_slice.is_complex {
+                        out.push(parse_complex_pointer(var_slice.bytes)?);
+                    }
+                }
+            }
+            live_seen += 1;
+        }
+        Ok(live_seen)
     }
 
     /// Decode ONLY the projected columns of a SQL Server `ROW`-compressed (`CD`) record without a
