@@ -37,6 +37,21 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
 
     expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
     expect(observe).toHaveBeenCalled();
+    expect(
+      screen.getByText('Browse schemas, tables, and column classifications'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Showing 9 of 9 columns')).toBeInTheDocument();
+    expect(screen.queryByText(/DOM rendered/i)).not.toBeInTheDocument();
+    expect(screen.getAllByText('Direct PHI').length).toBeGreaterThan(0);
+
+    // Column filter matches both human-readable classification label and raw classification key.
+    const patientsFilterInput = screen.getByLabelText(/filter columns by name, type, or label/i);
+    await user.type(patientsFilterInput, 'Direct PHI');
+    expect(screen.getByText(/showing 2 of 9 columns/i)).toBeInTheDocument();
+    await user.clear(patientsFilterInput);
+    await user.type(patientsFilterInput, 'phi.direct');
+    expect(screen.getByText(/showing 2 of 9 columns/i)).toBeInTheDocument();
+    await user.clear(patientsFilterInput);
 
     // Select dbo.Encounters to render foreign keys.
     await user.click(screen.getByRole('button', { name: /Encounters/ }));
@@ -367,6 +382,35 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
       'bg-white',
       'group-hover:bg-slate-50',
     );
+  });
+
+  it('links ClassificationBadge to Classification Queue filtered to the selected column', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+    const table = screen.getByRole('table', { name: 'dbo.Patients' });
+    const ssnLink = within(table).getByRole('link', {
+      name: /unclassified: review ssn classification/i,
+    });
+    expect(ssnLink).toHaveAttribute('href', expect.stringContaining('/classifications?'));
+    expect(ssnLink.getAttribute('href')).toContain('table=dbo.Patients');
+    expect(ssnLink.getAttribute('href')).toContain('column=ssn');
+
+    await user.click(ssnLink);
+
+    expect(
+      await screen.findByRole('heading', { name: 'Classification Queue', level: 1 }),
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/classifications');
+    expect(new URLSearchParams(window.location.search).get('table')).toBe('dbo.Patients');
+    expect(new URLSearchParams(window.location.search).get('column')).toBe('ssn');
+    expect(
+      await screen.findByRole('article', {
+        name: /classification suggestion for dbo\.Patients\.ssn/i,
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole('article')).toHaveLength(1);
   });
 
   it('exposes LoadingStatus with role="status" for catalog tree and nested inside role="cell" for columns', async () => {

@@ -10,6 +10,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
 pub use unbak_keys::PqcEncryptedEnvelope;
 
 /// Granular control-plane permissions evaluated deny-by-default (ADR 0006 & ADR 0012).
@@ -27,6 +28,9 @@ pub enum Permission {
     /// Accept, reject, or override column sensitivity classifications.
     #[serde(rename = "classifications:review")]
     ClassificationsReview,
+    /// Create, edit, enable/disable, and delete custom sensitivity classification rule packs.
+    #[serde(rename = "classifications:rules_manage")]
+    ClassificationsRulesManage,
     /// Inspect masked sample previews during classification review.
     #[serde(rename = "samples:view_masked")]
     SamplesViewMasked,
@@ -66,12 +70,13 @@ pub enum Permission {
 }
 
 impl Permission {
-    /// All 16 control-plane permissions in canonical display order.
-    pub const ALL: [Self; 16] = [
+    /// All 17 control-plane permissions in canonical display order.
+    pub const ALL: [Self; 17] = [
         Self::CatalogRead,
         Self::ConnectionsManage,
         Self::DocsWrite,
         Self::ClassificationsReview,
+        Self::ClassificationsRulesManage,
         Self::SamplesViewMasked,
         Self::SamplesUnmask,
         Self::PoliciesAuthor,
@@ -93,6 +98,7 @@ impl Permission {
             Self::ConnectionsManage => "connections:manage",
             Self::DocsWrite => "docs:write",
             Self::ClassificationsReview => "classifications:review",
+            Self::ClassificationsRulesManage => "classifications:rules_manage",
             Self::SamplesViewMasked => "samples:view_masked",
             Self::SamplesUnmask => "samples:unmask",
             Self::PoliciesAuthor => "policies:author",
@@ -112,9 +118,10 @@ impl Permission {
     pub const fn category(self) -> &'static str {
         match self {
             Self::CatalogRead | Self::ConnectionsManage | Self::DocsWrite => "Catalog & Sources",
-            Self::ClassificationsReview | Self::SamplesViewMasked | Self::SamplesUnmask => {
-                "Classification & Samples"
-            }
+            Self::ClassificationsReview
+            | Self::ClassificationsRulesManage
+            | Self::SamplesViewMasked
+            | Self::SamplesUnmask => "Classification & Samples",
             Self::PoliciesAuthor | Self::PoliciesApprove => "Governance & Policies",
             Self::PipelinesManage | Self::PipelinesDryRun | Self::RunsExecute => {
                 "Pipelines & Execution"
@@ -131,6 +138,7 @@ impl Permission {
             Self::ConnectionsManage => "Manage Connections & Sinks",
             Self::DocsWrite => "Edit Documentation",
             Self::ClassificationsReview => "Review Classifications",
+            Self::ClassificationsRulesManage => "Manage Custom Classification Rules",
             Self::SamplesViewMasked => "View Masked Samples",
             Self::SamplesUnmask => "Unmask Sensitive Samples",
             Self::PoliciesAuthor => "Author Policies",
@@ -158,6 +166,9 @@ impl Permission {
             Self::DocsWrite => "Create and edit table, column, and glossary documentation.",
             Self::ClassificationsReview => {
                 "Accept, reject, or override automated PHI/PII classification suggestions."
+            }
+            Self::ClassificationsRulesManage => {
+                "Create, edit, toggle, and delete custom sensitivity classification rule packs."
             }
             Self::SamplesViewMasked => {
                 "Inspect masked value previews while reviewing column classifications."
@@ -351,6 +362,7 @@ impl Role {
                 Permission::CatalogRead,
                 Permission::DocsWrite,
                 Permission::ClassificationsReview,
+                Permission::ClassificationsRulesManage,
                 Permission::SamplesViewMasked,
                 Permission::PoliciesAuthor,
                 Permission::PipelinesDryRun,
@@ -376,6 +388,7 @@ impl Role {
                 Permission::ConnectionsManage,
                 Permission::DocsWrite,
                 Permission::ClassificationsReview,
+                Permission::ClassificationsRulesManage,
                 Permission::SamplesViewMasked,
                 Permission::PoliciesAuthor,
                 Permission::PipelinesManage,
@@ -744,6 +757,169 @@ impl fmt::Debug for LoginResponse {
     }
 }
 
+/// Lifecycle status of a personal API token returned by `GET /api/auth/tokens`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiTokenStatus {
+    /// Unrevoked and unexpired token accepted for authentication.
+    Active,
+    /// Explicitly revoked token (never accepted again).
+    Revoked,
+    /// Unrevoked token whose `expires_at` timestamp has passed.
+    Expired,
+}
+
+/// Request body for `POST /api/auth/tokens`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateApiTokenRequest {
+    /// Human-readable token name (1..=80 characters, e.g. `"worker-local-1"`).
+    pub name: String,
+    /// Expiration duration in days from the allowed preset list (`7`, `30`, `90`, `180`, `365`).
+    pub expires_in_days: u16,
+}
+
+/// Metadata summary for a personal API token (never contains the cleartext secret or SHA-256 hash).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApiTokenSummary {
+    /// Unique token identifier.
+    pub id: Uuid,
+    /// Human-readable token name.
+    pub name: String,
+    /// Active `ML-DSA-65` signing key identifier used when minting this token.
+    pub pqc_key_id: Option<String>,
+    /// Creation timestamp in UTC.
+    pub created_at: Timestamp,
+    /// Expiration timestamp in UTC.
+    pub expires_at: Timestamp,
+    /// Revocation timestamp in UTC, if revoked.
+    pub revoked_at: Option<Timestamp>,
+    /// Derived lifecycle status (`active`, `revoked`, or `expired`).
+    pub status: ApiTokenStatus,
+}
+
+/// One-time response returned by `POST /api/auth/tokens`.
+///
+/// Custom [`fmt::Debug`] redacts `access_token` so cleartext secrets cannot reach logs.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateApiTokenResponse {
+    /// Persisted token metadata record.
+    pub token: ApiTokenSummary,
+    /// Cleartext `ML-DSA-65` signed bearer token (`unbak_pqt_...`), returned once on creation.
+    pub access_token: String,
+    /// Token type (`"Bearer"`).
+    pub token_type: String,
+    /// Signature algorithm protecting the issued bearer token (`"ML-DSA-65"`).
+    pub token_signature_algorithm: String,
+}
+
+impl fmt::Debug for CreateApiTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateApiTokenResponse")
+            .field("token", &self.token)
+            .field("access_token", &"<redacted>")
+            .field("token_type", &self.token_type)
+            .field("token_signature_algorithm", &self.token_signature_algorithm)
+            .finish()
+    }
+}
+
+/// Response returned by `DELETE /api/auth/tokens/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevokeApiTokenResponse {
+    /// Revoked token ID.
+    pub id: Uuid,
+    /// Token name.
+    pub name: String,
+    /// UTC timestamp when the token was revoked.
+    pub revoked_at: Timestamp,
+    /// Updated lifecycle status (`revoked`).
+    pub status: ApiTokenStatus,
+}
+
+/// Request body for `POST /api/auth/change-password` (self-service for any authenticated active user).
+///
+/// Accepts both current and new passwords as FIPS 203 `ML-KEM-768 + AES-256-GCM` envelopes
+/// (preferred for browser UI) or plaintext over TLS (CLI/automation compatibility).
+/// Custom [`fmt::Debug`] redacts all credential fields.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChangePasswordRequest {
+    /// Optional plaintext current password over TLS (redacted in logs).
+    #[serde(default)]
+    pub current_password: Option<String>,
+    /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated current password envelope.
+    #[serde(default)]
+    pub pqc_encrypted_current_password: Option<PqcEncryptedEnvelope>,
+    /// Optional plaintext new password over TLS (redacted in logs).
+    #[serde(default)]
+    pub new_password: Option<String>,
+    /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated new password envelope.
+    #[serde(default)]
+    pub pqc_encrypted_new_password: Option<PqcEncryptedEnvelope>,
+}
+
+impl fmt::Debug for ChangePasswordRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChangePasswordRequest")
+            .field("current_password", &"<redacted>")
+            .field(
+                "pqc_encrypted_current_password",
+                &self
+                    .pqc_encrypted_current_password
+                    .as_ref()
+                    .map(|e| &e.key_id),
+            )
+            .field("new_password", &"<redacted>")
+            .field(
+                "pqc_encrypted_new_password",
+                &self.pqc_encrypted_new_password.as_ref().map(|e| &e.key_id),
+            )
+            .finish()
+    }
+}
+
+/// Response returned by `POST /api/auth/change-password` containing a freshly rotated
+/// `ML-DSA-65` bearer token for the active caller after revoking all prior sessions.
+///
+/// Custom [`fmt::Debug`] redacts `access_token`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChangePasswordResponse {
+    /// Freshly minted post-quantum (`ML-DSA-65`) signed bearer token for the active caller.
+    pub access_token: String,
+    /// Token type (`"Bearer"`).
+    pub token_type: String,
+    /// Expiration timestamp in UTC.
+    pub expires_at: Timestamp,
+    /// Credential transport protection used (`"ML-KEM-768+AES-256-GCM"` or `"plaintext-over-tls"`).
+    pub pqc_transport: String,
+    /// Signature algorithm protecting the issued bearer token (`"ML-DSA-65"`).
+    pub token_signature_algorithm: String,
+    /// Number of previously active bearer sessions revoked.
+    pub revoked_sessions: u32,
+    /// Refreshed authenticated user profile.
+    pub user: UserProfile,
+}
+
+impl fmt::Debug for ChangePasswordResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChangePasswordResponse")
+            .field("access_token", &"<redacted>")
+            .field("token_type", &self.token_type)
+            .field("expires_at", &self.expires_at)
+            .field("pqc_transport", &self.pqc_transport)
+            .field("token_signature_algorithm", &self.token_signature_algorithm)
+            .field("revoked_sessions", &self.revoked_sessions)
+            .field("user", &self.user)
+            .finish()
+    }
+}
+
+/// Response returned by `POST /api/auth/logout`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LogoutResponse {
+    /// Always `true` once the caller's bearer token hash has been revoked.
+    pub logged_out: bool,
+}
+
 /// Envelope-encrypted secret reference returned by APIs (ADR 0008 — NEVER contains plaintext).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SecretRef {
@@ -785,9 +961,10 @@ pub struct CreateSecretRequest {
     #[serde(default)]
     pub wrapped_dek_hex: Option<String>,
     /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated secret envelope sealed in the
-    /// browser against `GET /api/crypto/pqc-keys` (`credential_kem`) with AAD
-    /// `keys.create:<name>:<purpose>`. The server unwraps into zeroizing memory and re-encrypts
-    /// under a fresh 256-bit DEK wrapped by the KEK (ADR 0008).
+    /// browser against `GET /api/crypto/pqc-keys` (`credential_kem`) using a single-use challenge
+    /// from `POST /api/crypto/pqc-challenge` with AAD `keys.create:<name>:<purpose>:<challenge>`.
+    /// The server unwraps into zeroizing memory and re-encrypts under a fresh 256-bit DEK wrapped
+    /// by the KEK (ADR 0008).
     #[serde(default)]
     pub pqc_encrypted_secret: Option<PqcEncryptedEnvelope>,
 }
@@ -834,6 +1011,17 @@ pub struct Connection {
     pub created_by: Option<Uuid>,
     /// Creation timestamp.
     pub created_at: Timestamp,
+}
+
+/// Source connection paired with its discovered snapshots and discovery jobs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConnectionOverview {
+    /// Registered source connection descriptor.
+    pub connection: Connection,
+    /// Snapshots discovered for this connection.
+    pub snapshots: Vec<SourceSnapshot>,
+    /// Asynchronous discovery jobs for this connection, newest first.
+    pub discovery_jobs: Vec<DiscoveryJob>,
 }
 
 /// Helper deserializer distinguishing omitted JSON fields (`None`), explicit `null`
@@ -1131,6 +1319,163 @@ pub struct CatalogResponse {
     pub tables: Vec<CatalogTableDto>,
 }
 
+/// Kind of structural schema change detected between consecutive snapshots of a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaChangeKind {
+    /// A new table appeared in the newer snapshot.
+    TableAdded,
+    /// A previously discovered table is absent in the newer snapshot.
+    TableRemoved,
+    /// A new column appeared in an existing table.
+    ColumnAdded,
+    /// A previously discovered column was dropped from an existing table.
+    ColumnRemoved,
+    /// A column's logical or native SQL type changed.
+    TypeChanged,
+    /// A column's nullability changed (`NULL` <-> `NOT NULL`).
+    NullabilityChanged,
+    /// A table or column primary-key membership changed.
+    PrimaryKeyChanged,
+}
+
+impl SchemaChangeKind {
+    /// Canonical snake_case string representation matching SQL `CHECK` constraints.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TableAdded => "table_added",
+            Self::TableRemoved => "table_removed",
+            Self::ColumnAdded => "column_added",
+            Self::ColumnRemoved => "column_removed",
+            Self::TypeChanged => "type_changed",
+            Self::NullabilityChanged => "nullability_changed",
+            Self::PrimaryKeyChanged => "primary_key_changed",
+        }
+    }
+}
+
+/// Governance impact classification of a detected schema change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaChangeSeverity {
+    /// Potentially breaks existing policies or pipelines (removed table/column, type change,
+    /// primary-key change, or nullability tightening on an allow-listed column).
+    Breaking,
+    /// Additive or non-breaking structural change (added table/column, or non-breaking nullability change).
+    NonBreaking,
+}
+
+impl SchemaChangeSeverity {
+    /// Canonical snake_case string representation matching SQL `CHECK` constraints.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Breaking => "breaking",
+            Self::NonBreaking => "non_breaking",
+        }
+    }
+}
+
+/// Triage lifecycle status of a persisted schema change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaChangeStatus {
+    /// Newly detected and not yet triaged by a steward.
+    Unresolved,
+    /// Reviewed and explicitly acknowledged by a steward (clears pipeline drift gates).
+    Acknowledged,
+    /// Resolved by a steward or automatically when an approved policy version addresses the drift.
+    Resolved,
+}
+
+impl SchemaChangeStatus {
+    /// Canonical snake_case string representation matching SQL `CHECK` constraints.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unresolved => "unresolved",
+            Self::Acknowledged => "acknowledged",
+            Self::Resolved => "resolved",
+        }
+    }
+}
+
+/// Metadata-only reference to an active policy affected by a schema change.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AffectedPolicyRef {
+    /// Policy UUID.
+    pub policy_id: Uuid,
+    /// Policy display name.
+    pub policy_name: String,
+    /// Approved policy version number affected by the change.
+    pub policy_version: u32,
+}
+
+/// Persisted schema drift ledger record comparing two consecutive snapshots of a connection.
+///
+/// Contains schema metadata only — never raw data samples or PHI.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SchemaChange {
+    /// Unique schema change UUID.
+    pub id: Uuid,
+    /// Source connection UUID.
+    pub connection_id: Uuid,
+    /// Immediately preceding baseline snapshot UUID.
+    pub previous_snapshot_id: Uuid,
+    /// Newer snapshot UUID where drift was detected.
+    pub snapshot_id: Uuid,
+    /// Schema name (for example `"dbo"`).
+    pub schema_name: String,
+    /// Table name.
+    pub table_name: String,
+    /// Column name (`None` for table-level changes such as `table_added` / `table_removed`).
+    pub column_name: Option<String>,
+    /// Structural change kind.
+    pub change_kind: SchemaChangeKind,
+    /// Breaking vs non-breaking severity classification.
+    pub severity: SchemaChangeSeverity,
+    /// Current triage status (`unresolved`, `acknowledged`, or `resolved`).
+    pub status: SchemaChangeStatus,
+    /// Native type in the previous snapshot, if applicable.
+    pub previous_native_type: Option<String>,
+    /// Native type in the new snapshot, if applicable.
+    pub new_native_type: Option<String>,
+    /// Canonical logical type in the previous snapshot, if applicable.
+    pub previous_logical_type: Option<String>,
+    /// Canonical logical type in the new snapshot, if applicable.
+    pub new_logical_type: Option<String>,
+    /// Nullability in the previous snapshot, if applicable.
+    pub previous_nullable: Option<bool>,
+    /// Nullability in the new snapshot, if applicable.
+    pub new_nullable: Option<bool>,
+    /// Primary-key flag in the previous snapshot, if applicable.
+    pub previous_is_primary_key: Option<bool>,
+    /// Primary-key flag in the new snapshot, if applicable.
+    pub new_is_primary_key: Option<bool>,
+    /// Human-readable, metadata-only summary of the structural change.
+    pub details: String,
+    /// IDs of active policies impacted by this change.
+    pub affected_policy_ids: Vec<Uuid>,
+    /// Display references for active policies impacted by this change.
+    pub affected_policies: Vec<AffectedPolicyRef>,
+    /// UTC timestamp when the change was detected.
+    pub detected_at: Timestamp,
+    /// User UUID who acknowledged or resolved this change, if any.
+    pub resolved_by: Option<Uuid>,
+    /// UTC timestamp when this change was acknowledged or resolved, if any.
+    pub resolved_at: Option<Timestamp>,
+    /// Optional steward resolution note (metadata only; never PHI).
+    pub resolution_note: Option<String>,
+}
+
+/// Request body for `POST /api/schema-changes/{id}/resolve`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolveSchemaChangeRequest {
+    /// Target triage status (`acknowledged` or `resolved`).
+    pub status: SchemaChangeStatus,
+    /// Optional steward note recorded in the hash-chained audit log.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
 /// Kind of object documented in `doc_entries`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1275,6 +1620,86 @@ pub struct ReviewClassificationRequest {
     pub label: Option<ClassificationLabel>,
     /// Optional human rationale.
     pub rationale: Option<String>,
+}
+
+/// Persisted custom or read-only built-in sensitivity classification rule pack.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClassificationRulePackRecord {
+    /// Unique rule pack identifier (deterministic UUID for built-in packs).
+    pub id: Uuid,
+    /// Pack identifier (for example `"hipaa-18"`, `"secrets"`, or `"clinical-custom-ids"`).
+    pub name: String,
+    /// Semantic version of the rule pack.
+    pub version: String,
+    /// Human-readable pack description.
+    pub description: String,
+    /// Ordered list of column classification rules in this pack.
+    pub rules: Vec<ColumnRule>,
+    /// Whether this rule pack is applied during worker discovery scans.
+    pub enabled: bool,
+    /// `true` for read-only built-in packs (`hipaa-18`, `secrets`); `false` for custom packs.
+    pub built_in: bool,
+    /// User ID that originally created this custom pack (`None` for built-in packs).
+    pub created_by: Option<Uuid>,
+    /// User ID that last updated this custom pack (`None` for built-in packs).
+    pub updated_by: Option<Uuid>,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Last modification timestamp.
+    pub updated_at: Timestamp,
+}
+
+impl ClassificationRulePackRecord {
+    /// Convert this record into a portable [`RulePack`] suitable for `unbak-classify`.
+    #[must_use]
+    pub fn to_rule_pack(&self) -> RulePack {
+        RulePack {
+            name: self.name.clone(),
+            version: self.version.clone(),
+            description: self.description.clone(),
+            rules: self.rules.clone(),
+        }
+    }
+}
+
+/// Request body for `POST /api/classification-rules`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateClassificationRulePackRequest {
+    /// Unique pack identifier (cannot collide with built-in packs `hipaa-18` or `secrets`).
+    pub name: String,
+    /// Semantic version string (for example `"1.0.0"`).
+    pub version: String,
+    /// Human-readable pack description.
+    #[serde(default)]
+    pub description: String,
+    /// Ordered list of column classification rules (validated with `RulePack::compile`).
+    pub rules: Vec<ColumnRule>,
+    /// Whether the pack is immediately enabled for discovery scans (defaults to `true`).
+    pub enabled: Option<bool>,
+}
+
+/// Request body for `PATCH /api/classification-rules/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateClassificationRulePackRequest {
+    /// Updated pack identifier.
+    pub name: Option<String>,
+    /// Updated semantic version string.
+    pub version: Option<String>,
+    /// Updated pack description.
+    pub description: Option<String>,
+    /// Updated ordered list of column classification rules.
+    pub rules: Option<Vec<ColumnRule>>,
+    /// Updated enabled flag.
+    pub enabled: Option<bool>,
+}
+
+/// Response returned by `DELETE /api/classification-rules/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteClassificationRulePackResponse {
+    /// Deleted custom rule pack identifier.
+    pub id: Uuid,
+    /// Always `true` when deletion succeeds.
+    pub deleted: bool,
 }
 
 /// Request body for `POST /api/samples/{id}/unmask` (Approver-only, audited).
@@ -1499,6 +1924,12 @@ pub struct PolicyVersion {
     pub state: PolicyVersionState,
     /// Author user ID (enforced `author_id != approver_id` during approval).
     pub author_id: Uuid,
+    /// Server-resolved author display name (`None` if the user account was deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_display_name: Option<String>,
+    /// Server-resolved author username (`None` if the user account was deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_username: Option<String>,
     /// Policy table/column/row definition.
     pub definition: PolicyDefinition,
     /// SHA-256 hex digest of canonical serialized `definition`.
@@ -1545,6 +1976,12 @@ pub struct ApprovalRecord {
     pub policy_version_id: Uuid,
     /// Approver user ID.
     pub approver_id: Uuid,
+    /// Server-resolved approver display name (`None` if the user account was deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver_display_name: Option<String>,
+    /// Server-resolved approver username (`None` if the user account was deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver_username: Option<String>,
     /// Decision (`approved` or `rejected`).
     pub decision: ApprovalDecision,
     /// Review comment.
@@ -1695,6 +2132,29 @@ pub struct PolicyPreviewResponse {
     pub audit_entry_id: Option<Uuid>,
 }
 
+/// Pipeline schema-drift execution gate policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriftPolicy {
+    /// Emit drift warnings in dry-run output without blocking `start_run`.
+    Warn,
+    /// Block `start_run` with HTTP 409 when unresolved breaking drift impacts the bound policy.
+    BlockBreaking,
+    /// Block `start_run` with HTTP 409 when any unresolved drift (breaking or non-breaking) exists.
+    BlockAll,
+}
+
+impl DriftPolicy {
+    /// Canonical snake_case string representation matching SQL `CHECK` constraints.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Warn => "warn",
+            Self::BlockBreaking => "block_breaking",
+            Self::BlockAll => "block_all",
+        }
+    }
+}
+
 /// Pipeline binding a connection, sink, and approved policy version.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Pipeline {
@@ -1712,8 +2172,19 @@ pub struct Pipeline {
     pub policy_version: u32,
     /// Target write mode.
     pub target_mode: TargetMode,
-    /// Optional cron schedule.
+    /// Schema-drift gate enforced before starting runs (`warn`, `block_breaking`, or `block_all`).
+    pub drift_policy: DriftPolicy,
+    /// Optional 5-field UTC cron schedule.
     pub schedule_cron: Option<String>,
+    /// Whether automated recurring runs are currently active for this pipeline.
+    #[serde(default)]
+    pub schedule_enabled: bool,
+    /// Next scheduled UTC run timestamp when `schedule_enabled` is `true`.
+    #[serde(default)]
+    pub next_run_at: Option<Timestamp>,
+    /// UTC timestamp of the most recent run triggered by the scheduler.
+    #[serde(default)]
+    pub last_scheduled_at: Option<Timestamp>,
     /// Creator user ID.
     pub created_by: Uuid,
     /// Creation timestamp.
@@ -1735,8 +2206,91 @@ pub struct CreatePipelineRequest {
     pub policy_version: u32,
     /// Target write mode.
     pub target_mode: TargetMode,
-    /// Optional cron schedule.
+    /// Optional schema-drift gate (`warn`, `block_breaking`, or `block_all`).
+    /// Defaults to `block_breaking` for `lower-env` policies and `warn` otherwise.
+    #[serde(default)]
+    pub drift_policy: Option<DriftPolicy>,
+    /// Optional 5-field UTC cron schedule.
     pub schedule_cron: Option<String>,
+}
+
+/// Request body for `PATCH /api/pipelines/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdatePipelineRequest {
+    /// Optional updated pipeline name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional updated source connection ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<Uuid>,
+    /// Optional updated target sink ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink_id: Option<Uuid>,
+    /// Optional updated policy ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<Uuid>,
+    /// Optional updated approved policy version number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u32>,
+    /// Optional updated target write mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_mode: Option<TargetMode>,
+    /// Optional updated 5-field UTC cron schedule (`null` clears; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub schedule_cron: Option<Option<String>>,
+}
+
+/// Response returned by `DELETE /api/pipelines/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeletePipelineResponse {
+    /// Deleted pipeline ID.
+    pub pipeline_id: Uuid,
+    /// Always `true`.
+    pub deleted: bool,
+}
+
+/// Request body for `PATCH /api/pipelines/{id}/schedule`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdatePipelineScheduleRequest {
+    /// Optional 5-field UTC cron expression.
+    ///
+    /// - Omitted: preserve the pipeline's existing `schedule_cron`.
+    /// - `null` or empty string: clear the schedule to manual-only (`schedule_enabled = false`, `next_run_at = null`).
+    /// - Non-empty string: validate 5-field UTC cron syntax and update `schedule_cron`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub schedule_cron: Option<Option<String>>,
+    /// Whether automated recurring runs are active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_enabled: Option<bool>,
+}
+
+/// Outcome recorded by the in-process cron scheduler for a single due pipeline.
+#[derive(Debug, Clone)]
+pub enum ScheduledTickOutcome {
+    /// The scheduler started a new run in `Planned` status and advanced `next_run_at`.
+    Started {
+        /// Updated pipeline with refreshed `last_scheduled_at` and `next_run_at`.
+        pipeline: Pipeline,
+        /// Newly started run with emitted partitions.
+        run: Box<Run>,
+    },
+    /// The scheduler skipped the due slot and advanced `next_run_at`.
+    Skipped {
+        /// Updated pipeline with refreshed `next_run_at`.
+        pipeline: Pipeline,
+        /// Stable machine-readable skip reason (e.g. `"active_run_overlap"`, `"policy_not_approved"`, or `"schema_drift_blocked"`).
+        reason: &'static str,
+        /// Active run ID that caused an overlap skip, if applicable.
+        active_run_id: Option<Uuid>,
+    },
 }
 
 /// Planned read mode (mirrors `unbak_core::ReadMode`).
@@ -1857,8 +2411,11 @@ pub struct RunPartition {
 pub struct Run {
     /// Unique run identifier.
     pub id: Uuid,
-    /// Owning pipeline ID.
-    pub pipeline_id: Uuid,
+    /// Owning pipeline ID (`None` if the parent pipeline was subsequently deleted).
+    pub pipeline_id: Option<Uuid>,
+    /// Snapshotted pipeline name captured at run start so history stays readable after deletion.
+    #[serde(default)]
+    pub pipeline_name: Option<String>,
     /// Optional source snapshot ID.
     pub snapshot_id: Option<Uuid>,
     /// Approved policy version ID used for this run.
@@ -2053,17 +2610,21 @@ pub struct HeartbeatDiscoveryJobRequest {
     pub lease_ttl_secs: Option<i64>,
 }
 
-/// A leased discovery job paired with its non-secret source connection descriptor.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// A leased discovery job paired with its non-secret source connection descriptor and enabled
+/// custom classification rule packs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LeasedDiscoveryJob {
     /// Leased discovery job metadata.
     pub job: DiscoveryJob,
     /// Non-secret source connection descriptor (`secret_id` reference only, never plaintext).
     pub connection: Connection,
+    /// Enabled organization-defined classification rule packs to apply alongside built-in packs.
+    #[serde(default)]
+    pub custom_rule_packs: Vec<RulePack>,
 }
 
 /// Response returned by `POST /api/worker/discovery/lease`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LeaseDiscoveryJobResponse {
     /// Leased discovery job and connection metadata, or `null` if the queue is empty.
     pub lease: Option<LeasedDiscoveryJob>,
@@ -2116,6 +2677,15 @@ pub struct CompleteDiscoveryJobResponse {
     pub job: DiscoveryJob,
     /// Newly registered source snapshot.
     pub snapshot: SourceSnapshot,
+    /// Number of schema drift records persisted against the prior snapshot (0 for first snapshot).
+    #[serde(default)]
+    pub schema_changes_detected: u32,
+    /// Number of breaking schema drift records detected in this snapshot.
+    #[serde(default)]
+    pub breaking_changes_detected: u32,
+    /// Internal flag set when returning an idempotent retry response (not serialized on the wire).
+    #[serde(skip)]
+    pub idempotent_retry: bool,
 }
 
 /// Request body for `POST /api/worker/discovery/{job_id}/fail`.
@@ -2288,8 +2858,8 @@ mod tests {
             assert!(!role.default_permissions().is_empty());
         }
 
-        // All 16 permissions serialize with colon namespace and expose rich metadata.
-        assert_eq!(Permission::ALL.len(), 16);
+        // All 17 permissions serialize with colon namespace and expose rich metadata.
+        assert_eq!(Permission::ALL.len(), 17);
         for perm in Permission::ALL {
             let info = perm.info();
             assert_eq!(info.permission, perm);

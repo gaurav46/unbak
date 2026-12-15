@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -13,15 +14,16 @@ use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::Schema;
 use futures::{Stream, stream};
 use sink_clickhouse::{
-    ClickHouseConfig, ClickHouseSink, DEFAULT_TARGET_INSERT_BYTES, PreparedNativeBlock,
+    ClickHouseConfig, ClickHouseSink, DEFAULT_MAX_IN_FLIGHT_FLUSHES, DEFAULT_TARGET_INSERT_BYTES,
+    PreparedNativeBlock,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{Barrier, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
-    BudgetPermit, ByteBudget, Ctx, Error, Partition, PartitionSpec, Projection, RunId, Selection,
-    SendableBatchStream, Sink, StageHandle, TableId, WriteMode,
+    BudgetPermit, ByteBudget, Ctx, Error, ErrorKind, Partition, PartitionSpec, Projection, RunId,
+    Selection, SendableBatchStream, Sink, StageHandle, TableId, WriteMode,
 };
 use unbak_types::LogicalType;
 
@@ -312,22 +314,27 @@ async fn coalesces_sixteen_4mib_batches_into_four_http_posts_by_default_with_val
         u64::try_from(num_batches * single_block_bytes).unwrap()
     );
 
-    // Verify ByteBudget accounting.
+    // Verify ByteBudget accounting: with `DEFAULT_MAX_IN_FLIGHT_FLUSHES` concurrent flushes plus
+    // 1 pending payload buffer, peak memory stays within `(max_in_flight + 1) * target_insert_bytes`
+    // and within `budget.capacity()`.
     assert_eq!(budget.stats().in_use, 0);
     assert!(budget.stats().peak_in_use <= budget.capacity());
-    assert!(budget.stats().peak_in_use <= 16 * 1024 * 1024);
+    assert!(
+        budget.stats().peak_in_use
+            <= (DEFAULT_MAX_IN_FLIGHT_FLUSHES + 1) * DEFAULT_TARGET_INSERT_BYTES
+    );
 
-    // Decode every concatenated FORMAT Native block across all HTTP POST bodies and verify
-    // every single row value is intact.
+    // Decode every concatenated FORMAT Native block across all HTTP POST bodies (keyed by
+    // deterministic `insert_deduplication_token` since concurrent flushes may arrive in any order)
+    // and verify every single row value is intact.
     let mut total_blocks = 0usize;
     let mut expected_next_val = 0i64;
-    for (idx, req) in reqs.iter().enumerate() {
+    for idx in 0..4usize {
         let expected_token = format!("insert_deduplication_token={part_hex}-{idx}");
-        assert!(
-            req.target.contains(&expected_token),
-            "request target `{}` missing `{expected_token}`",
-            req.target
-        );
+        let req = reqs
+            .iter()
+            .find(|r| r.target.contains(&expected_token))
+            .unwrap_or_else(|| panic!("missing recorded request with `{expected_token}`"));
         let (blocks, values) = decode_concatenated_int64_native_blocks(&req.body);
         assert_eq!(blocks, 4);
         total_blocks += blocks;
@@ -377,7 +384,7 @@ async fn rerun_produces_byte_identical_payloads_and_deduplication_tokens_across_
         )
         .await
         .unwrap();
-    let reqs1 = server.recorded();
+    let mut reqs1 = server.recorded();
     server.clear();
 
     // Attempt 2: larger 1 MiB worker budget — must emit byte-identical payloads and dedup tokens.
@@ -396,7 +403,9 @@ async fn rerun_produces_byte_identical_payloads_and_deduplication_tokens_across_
         )
         .await
         .unwrap();
-    let reqs2 = server.recorded();
+    let mut reqs2 = server.recorded();
+    reqs1.sort_by(|a, b| a.target.cmp(&b.target));
+    reqs2.sort_by(|a, b| a.target.cmp(&b.target));
 
     assert_eq!(pw1.rows_written, pw2.rows_written);
     assert_eq!(pw1.bytes_written, pw2.bytes_written);
@@ -843,4 +852,477 @@ async fn bench_coalesced_vs_uncoalesced_with_simulated_rtt() {
     assert_eq!(before_posts, 16);
     assert_eq!(after_posts, 4);
     assert!(after_elapsed < before_elapsed);
+}
+
+#[tokio::test]
+async fn pipelined_flushes_overlap_up_to_max_in_flight_and_serialize_when_one() {
+    let schema = int64_schema();
+    let batches: Vec<RecordBatch> = (0..6)
+        .map(|i| make_int64_batch(&schema, i64::from(i * 100), 100))
+        .collect();
+    let (part, handle) = test_partition_and_handle();
+    let budget = Arc::new(ByteBudget::new(4 * 1024 * 1024).unwrap());
+    let ctx = Ctx::new(
+        RunId::new("run-pipeline-barrier"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+
+    // 1. max_in_flight_flushes = 3: first 3 HTTP POSTs must arrive concurrently at the barrier,
+    //    and in-flight concurrency must never exceed 3.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let barrier = Arc::new(Barrier::new(3));
+    let current_in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(AtomicUsize::new(0));
+    let shutdown = CancellationToken::new();
+
+    let s_barrier = Arc::clone(&barrier);
+    let s_cur = Arc::clone(&current_in_flight);
+    let s_max = Arc::clone(&max_in_flight);
+    let s_seen = Arc::clone(&seen);
+    let s_cancel = shutdown.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = s_cancel.cancelled() => break,
+                accept = listener.accept() => {
+                    let Ok((mut stream, _)) = accept else { break };
+                    let b = Arc::clone(&s_barrier);
+                    let cur = Arc::clone(&s_cur);
+                    let max = Arc::clone(&s_max);
+                    let seen = Arc::clone(&s_seen);
+                    tokio::spawn(async move {
+                        if read_http_request(&mut stream).await.is_some() {
+                            let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                            max.fetch_max(active, Ordering::SeqCst);
+                            let idx = seen.fetch_add(1, Ordering::SeqCst);
+                            if idx < 3 {
+                                b.wait().await;
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            cur.fetch_sub(1, Ordering::SeqCst);
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            let _ = stream.shutdown().await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let pipelined_sink = ClickHouseSink::new(
+        ClickHouseConfig::new(format!("http://{addr}"), "analytics")
+            .with_target_insert_bytes(1)
+            .with_max_in_flight_flushes(3),
+    )
+    .unwrap();
+    let pw = tokio::time::timeout(
+        Duration::from_secs(5),
+        pipelined_sink.write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(batches.clone().into_iter().map(Ok))),
+        ),
+    )
+    .await
+    .expect("3 flushes must overlap at the server barrier when max_in_flight_flushes == 3")
+    .unwrap();
+    shutdown.cancel();
+
+    assert_eq!(pw.artifact_ids.len(), 6);
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 3);
+    assert_eq!(budget.stats().in_use, 0);
+
+    // 2. max_in_flight_flushes = 1: HTTP POSTs must strictly serialize (max_in_flight == 1).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let serial_cur = Arc::new(AtomicUsize::new(0));
+    let serial_max = Arc::new(AtomicUsize::new(0));
+    let serial_shutdown = CancellationToken::new();
+
+    let s_cur = Arc::clone(&serial_cur);
+    let s_max = Arc::clone(&serial_max);
+    let s_cancel = serial_shutdown.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = s_cancel.cancelled() => break,
+                accept = listener.accept() => {
+                    let Ok((mut stream, _)) = accept else { break };
+                    let cur = Arc::clone(&s_cur);
+                    let max = Arc::clone(&s_max);
+                    tokio::spawn(async move {
+                        if read_http_request(&mut stream).await.is_some() {
+                            let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                            max.fetch_max(active, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            cur.fetch_sub(1, Ordering::SeqCst);
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            let _ = stream.shutdown().await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let serial_sink = ClickHouseSink::new(
+        ClickHouseConfig::new(format!("http://{addr}"), "analytics")
+            .with_target_insert_bytes(1)
+            .with_max_in_flight_flushes(1),
+    )
+    .unwrap();
+    let pw_serial = serial_sink
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(batches.into_iter().take(4).map(Ok))),
+        )
+        .await
+        .unwrap();
+    serial_shutdown.cancel();
+
+    assert_eq!(pw_serial.artifact_ids.len(), 4);
+    assert_eq!(serial_max.load(Ordering::SeqCst), 1);
+    assert_eq!(budget.stats().in_use, 0);
+}
+
+#[tokio::test]
+async fn pipelined_and_sequential_flushes_produce_identical_outputs_and_payloads() {
+    // Inverted per-flush delays force out-of-order HTTP completion when max_in_flight_flushes = 4,
+    // verifying deterministic `flush_idx` ordering of `artifact_ids` and byte-identical payloads.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let recorded = Arc::new(Mutex::new(Vec::<RecordedRequest>::new()));
+    let shutdown = CancellationToken::new();
+
+    let s_rec = Arc::clone(&recorded);
+    let s_cancel = shutdown.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = s_cancel.cancelled() => break,
+                accept = listener.accept() => {
+                    let Ok((mut stream, _)) = accept else { break };
+                    let rec = Arc::clone(&s_rec);
+                    tokio::spawn(async move {
+                        if let Some(req) = read_http_request(&mut stream).await {
+                            let delay_ms = if req.target.ends_with("-0") {
+                                40
+                            } else if req.target.ends_with("-1") {
+                                5
+                            } else if req.target.ends_with("-2") {
+                                25
+                            } else {
+                                1
+                            };
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            rec.lock().expect("lock").push(req);
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            let _ = stream.shutdown().await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let schema = int64_schema();
+    let batches: Vec<RecordBatch> = (0..8)
+        .map(|i| make_int64_batch(&schema, i64::from(i * 100), 100))
+        .collect();
+    let (part, handle) = test_partition_and_handle();
+    let budget = Arc::new(ByteBudget::new(4 * 1024 * 1024).unwrap());
+    let ctx = Ctx::new(
+        RunId::new("run-det-pipeline"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+
+    let seq_sink = ClickHouseSink::new(
+        ClickHouseConfig::new(format!("http://{addr}"), "analytics")
+            .with_target_insert_bytes(2048)
+            .with_max_in_flight_flushes(1),
+    )
+    .unwrap();
+    let pw1 = seq_sink
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(batches.clone().into_iter().map(Ok))),
+        )
+        .await
+        .unwrap();
+    let mut reqs1: HashMap<String, Vec<u8>> = recorded
+        .lock()
+        .expect("lock")
+        .drain(..)
+        .map(|r| (r.target, r.body))
+        .collect();
+    assert_eq!(budget.stats().in_use, 0);
+
+    let pipe_sink = ClickHouseSink::new(
+        ClickHouseConfig::new(format!("http://{addr}"), "analytics")
+            .with_target_insert_bytes(2048)
+            .with_max_in_flight_flushes(4),
+    )
+    .unwrap();
+    let pw4 = pipe_sink
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(batches.into_iter().map(Ok))),
+        )
+        .await
+        .unwrap();
+    let mut reqs4: HashMap<String, Vec<u8>> = recorded
+        .lock()
+        .expect("lock")
+        .drain(..)
+        .map(|r| (r.target, r.body))
+        .collect();
+    shutdown.cancel();
+
+    assert_eq!(pw1.artifact_ids, pw4.artifact_ids);
+    assert_eq!(pw1.rows_written, pw4.rows_written);
+    assert_eq!(pw1.bytes_written, pw4.bytes_written);
+    assert_eq!(reqs1.len(), 4);
+    assert_eq!(reqs1.len(), reqs4.len());
+    for (target, body1) in reqs1.drain() {
+        let body4 = reqs4
+            .remove(&target)
+            .expect("matching target in pipelined run");
+        assert_eq!(body1, body4);
+    }
+    assert_eq!(budget.stats().in_use, 0);
+}
+
+#[tokio::test]
+async fn pipelined_http_error_and_mid_flight_cancellation_fail_fast_and_release_all_budget() {
+    let schema = int64_schema();
+    let batches: Vec<RecordBatch> = (0..4)
+        .map(|i| make_int64_batch(&schema, i64::from(i * 100), 100))
+        .collect();
+    let (part, handle) = test_partition_and_handle();
+    let budget = Arc::new(ByteBudget::new(4 * 1024 * 1024).unwrap());
+
+    // 1. Transient HTTP 500 on one flush while siblings hang -> fails fast with Transient and
+    //    releases all ByteBudget permits.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let req_idx = Arc::new(AtomicUsize::new(0));
+    let shutdown = CancellationToken::new();
+    let s_idx = Arc::clone(&req_idx);
+    let s_cancel = shutdown.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = s_cancel.cancelled() => break,
+                accept = listener.accept() => {
+                    let Ok((mut stream, _)) = accept else { break };
+                    let idx = s_idx.fetch_add(1, Ordering::SeqCst);
+                    let cancel = s_cancel.clone();
+                    tokio::spawn(async move {
+                        if read_http_request(&mut stream).await.is_some() {
+                            if idx == 0 {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 500 Internal Server Error\r\nX-ClickHouse-Exception-Code: 241\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                                let _ = stream.shutdown().await;
+                            } else {
+                                cancel.cancelled().await;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let sink = ClickHouseSink::new(
+        ClickHouseConfig::new(format!("http://{addr}"), "analytics")
+            .with_target_insert_bytes(1)
+            .with_max_in_flight_flushes(4),
+    )
+    .unwrap();
+    let ctx = Ctx::new(
+        RunId::new("run-err-500"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        sink.write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(batches.clone().into_iter().map(Ok))),
+        ),
+    )
+    .await
+    .expect("500 error must fail fast without waiting for hung sibling flushes")
+    .unwrap_err();
+    shutdown.cancel();
+    assert_eq!(err.kind(), ErrorKind::Transient);
+    assert_eq!(budget.stats().in_use, 0);
+
+    // 2. Mid-flight cancellation while flushes are blocked at server -> returns Error::Cancelled
+    //    promptly and releases all ByteBudget permits.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let two_in_flight = Arc::new(Notify::new());
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let shutdown2 = CancellationToken::new();
+
+    let s_notify = Arc::clone(&two_in_flight);
+    let s_arrived = Arc::clone(&arrived);
+    let s_cancel2 = shutdown2.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = s_cancel2.cancelled() => break,
+                accept = listener.accept() => {
+                    let Ok((mut stream, _)) = accept else { break };
+                    let notify = Arc::clone(&s_notify);
+                    let count = Arc::clone(&s_arrived);
+                    let cancel = s_cancel2.clone();
+                    tokio::spawn(async move {
+                        if read_http_request(&mut stream).await.is_some() {
+                            if count.fetch_add(1, Ordering::SeqCst) + 1 >= 2 {
+                                notify.notify_one();
+                            }
+                            cancel.cancelled().await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let cancel = CancellationToken::new();
+    let cancel_ctx = Ctx::new(
+        RunId::new("run-cancel-mid"),
+        Arc::clone(&budget),
+        cancel.clone(),
+    );
+    let cancel_sink = ClickHouseSink::new(
+        ClickHouseConfig::new(format!("http://{addr}"), "analytics")
+            .with_target_insert_bytes(1)
+            .with_max_in_flight_flushes(3),
+    )
+    .unwrap();
+    let cancel_trigger = cancel.clone();
+    let canceller = tokio::spawn(async move {
+        two_in_flight.notified().await;
+        cancel_trigger.cancel();
+    });
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        cancel_sink.write(
+            &cancel_ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(batches.into_iter().map(Ok))),
+        ),
+    )
+    .await
+    .expect("mid-flight cancellation must return promptly")
+    .unwrap_err();
+    canceller.await.unwrap();
+    shutdown2.cancel();
+
+    assert!(matches!(err, Error::Cancelled));
+    assert_eq!(budget.stats().in_use, 0);
+}
+
+#[tokio::test]
+#[ignore = "before-and-after benchmark comparing sequential vs pipelined flushes with simulated RTT; run with --ignored --nocapture"]
+async fn bench_pipelined_vs_sequential_with_simulated_rtt() {
+    let rtt = Duration::from_millis(25);
+    let server = MockClickHouseServer::start(rtt).await;
+    let schema = int64_schema();
+    let rows_per_batch = 524_280usize;
+    let num_batches = 16usize;
+    let batches: Vec<RecordBatch> = (0..num_batches)
+        .map(|i| {
+            let start = i64::try_from(i * rows_per_batch).expect("start");
+            make_int64_batch(&schema, start, rows_per_batch)
+        })
+        .collect();
+    let (part, handle) = test_partition_and_handle();
+    let budget = Arc::new(ByteBudget::new(128 * 1024 * 1024).unwrap());
+    let ctx = Ctx::new(
+        RunId::new("run-bench-pipeline"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+
+    // Sequential baseline (max_in_flight_flushes = 1).
+    let sequential = ClickHouseSink::new(
+        ClickHouseConfig::new(&server.endpoint, "analytics").with_max_in_flight_flushes(1),
+    )
+    .unwrap();
+    let t0 = Instant::now();
+    let pw_seq = sequential
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(batches.clone().into_iter().map(Ok))),
+        )
+        .await
+        .unwrap();
+    let seq_elapsed = t0.elapsed();
+    server.clear();
+
+    // Pipelined (max_in_flight_flushes = 4).
+    let pipelined = ClickHouseSink::new(
+        ClickHouseConfig::new(&server.endpoint, "analytics").with_max_in_flight_flushes(4),
+    )
+    .unwrap();
+    let t1 = Instant::now();
+    let pw_pipe = pipelined
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(batches.into_iter().map(Ok))),
+        )
+        .await
+        .unwrap();
+    let pipe_elapsed = t1.elapsed();
+
+    let mb = pw_pipe.bytes_written as f64 / (1024.0 * 1024.0);
+    let seq_mb_s = mb / seq_elapsed.as_secs_f64();
+    let pipe_mb_s = mb / pipe_elapsed.as_secs_f64();
+    let speedup = seq_elapsed.as_secs_f64() / pipe_elapsed.as_secs_f64();
+    println!(
+        "Pipeline benchmark (16 x 4 MiB batches -> 4 x 16 MiB flushes, simulated RTT = {rtt:?}):\n  Sequential (max_in_flight=1): {seq_elapsed:?} ({seq_mb_s:.1} MiB/s)\n  Pipelined  (max_in_flight=4): {pipe_elapsed:?} ({pipe_mb_s:.1} MiB/s, {speedup:.2}x speedup)"
+    );
+    assert_eq!(pw_seq.artifact_ids, pw_pipe.artifact_ids);
+    assert_eq!(pw_seq.bytes_written, pw_pipe.bytes_written);
+    assert!(pipe_elapsed < seq_elapsed);
+    assert_eq!(budget.stats().in_use, 0);
 }

@@ -40,8 +40,9 @@ kek:
   # directory (without subPath) so kubelet propagates secret updates atomically.
   # Must live in a sibling directory separate from server.bootstrap.*.mountPath
   # and worker.auth.mountPath (render fails closed if parent directories match or nest).
-  # Note: unbak-server currently uses InMemoryStore and ignores UNBAK_KEK_FILE
-  # until the Postgres persistence milestone ships.
+  # Note: unbak-server loads UNBAK_KEK_FILE via FileKekProvider::from_env()
+  # (falls back to EphemeralKekProvider only when unset; fails closed at startup
+  # if configured and unreadable or invalid); unbak-worker still ignores UNBAK_KEK_FILE.
   mountPath: "/run/secrets/unbak/kek/kek.json"
   # 288 decimal (0440 octal, -r--r-----): readable by non-root UID 65532 via
   # fsGroup: 65532 when Kubernetes mounts Secret files owned by root:<fsGroup>.

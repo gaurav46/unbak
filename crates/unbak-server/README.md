@@ -12,14 +12,17 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **Never streams raw row data.** Sample values are stored masked; unmasking requires the
   `samples:unmask` permission, a non-empty business justification, and writes both `sample_access`
   and `audit_log`.
-- **Granular 16-permission RBAC, custom roles & overrides (ADR 0012):** every endpoint enforces a
+- **Granular 17-permission RBAC, custom roles & overrides (ADR 0012):** every endpoint enforces a
   specific colon-namespaced `Permission` (`catalog:read`, `connections:manage`, `docs:write`,
-  `classifications:review`, `samples:view_masked`, `samples:unmask`, `policies:author`,
-  `policies:approve`, `pipelines:manage`, `pipelines:dry_run`, `runs:execute`, `keys:read`,
-  `keys:manage`, `audit:read`, `users:manage`, `roles:manage`). Five built-in roles (`viewer`,
-  `data_steward`, `approver`, `operator`, `admin`) preserve separation-of-duties defaults, while
-  `/api/users`, `/api/roles`, and `/api/permissions` support custom roles and per-user `grant`/`deny`
-  overrides (`deny` always wins).
+  `classifications:review`, `classifications:rules_manage`, `samples:view_masked`, `samples:unmask`,
+  `policies:author`, `policies:approve`, `pipelines:manage`, `pipelines:dry_run`, `runs:execute`,
+  `keys:read`, `keys:manage`, `audit:read`, `users:manage`, `roles:manage`). Five built-in roles
+  (`viewer`, `data_steward`, `approver`, `operator`, `admin`) preserve separation-of-duties defaults,
+  while `/api/users`, `/api/roles`, and `/api/permissions` support custom roles and per-user
+  `grant`/`deny` overrides (`deny` always wins). Custom classification rule packs are managed via
+  `/api/classification-rules` (`GET`, `POST`, `PATCH /{id}`, `DELETE /{id}`), validated with
+  `unbak-classify`'s bounded regex compiler (`RulePack::compile`), audited, and dispatched to
+  workers on `POST /api/worker/discovery/lease`.
 - **Admin safety guardrails:**
   - **Privilege-subset, non-self-escalation, target-dominance & scoped approver delegation:** user
     and role mutations re-verify the caller's live permissions under the store write lock (failing
@@ -64,9 +67,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     exceeding the authenticated or per-user cap receive a `too_many_requests` error frame and close
     with RFC 6455 code `1013` (`WS_CLOSE_TRY_AGAIN_LATER`).
   - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
-    (`tokio::sync::broadcast`) filters all 27 event kinds per subscriber's effective permissions
-    (routing `key_created` and `key_rotated` to the `"keys"` console screen and `pqc_keys_rotated`
-    to `"users"`), never emits sample values or secrets, performs full `ML-DSA-65` verification on
+    (`tokio::sync::broadcast`) filters all 38 event kinds per subscriber's effective permissions
+    (including `discovery_job_updated`, `schema_drift_detected`, `pipeline_updated`,
+    `pipeline_deleted`, and `classification_rule_pack_{created,updated,deleted}`, routing
+    `key_created` and `key_rotated` to the `"keys"` console screen and `pqc_keys_rotated` to
+    `"users"`), never emits sample values or secrets, performs full `ML-DSA-65` verification on
     initial auth and in-band `Auth` rotations, and re-validates steady-state sessions in O(1) via
     the stored SHA-256 `token_hash` on targeted auth mutations (with `RoleUpdated`/`RoleDeleted`
     scoped to assigned users), `RecvError::Lagged` (before `Resync`), `Ping`, and periodic
@@ -75,6 +80,18 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     pushes immediate `session_revoked` + close `4401` on revocation/expiry/downgrade (or `1011` on
     transient store errors), and observes a `CancellationToken` to close active sockets with
     `1001 Going Away` during graceful shutdown.
+- **In-process UTC cron scheduler (`cron`, `scheduler`, `PATCH /api/pipelines/{id}/schedule`):**
+  - `POST /api/pipelines`, `PATCH /api/pipelines/{id}`, and `PATCH /api/pipelines/{id}/schedule`
+    (`pipelines:manage`) validate standard 5-field UTC cron expressions
+    (`minute hour day-of-month month day-of-week`), rejecting malformed or unreachable schedules
+    with HTTP `400 Bad Request` and computing `next_run_at`.
+  - `unbak-server` spawns a background Tokio scheduler loop (`DEFAULT_SCHEDULER_TICK_INTERVAL = 15 s`)
+    that evaluates due pipelines via `MetadataStore::evaluate_scheduled_pipelines`, enforces
+    approved-policy governance, schema drift gates (`drift_policy`), and single-active-run overlap
+    protection (`planned`, `running`, `committing`), writes `ML-DSA-65`-signed audit entries for
+    both scheduled starts and skipped ticks (`active_run_overlap`, `policy_not_approved`,
+    `schema_drift_blocked`), broadcasts `run_started` and `pipeline_updated` events, and stops
+    cleanly when `shutdown_token` cancels.
 - **End-to-end NIST Post-Quantum Cryptography:**
   - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
     retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly
@@ -88,19 +105,29 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     unexpired nonces can never be replayed). Rotating `ML-KEM-768` rotates the ephemeral challenge
     MAC key, clears consumed nonces, and resets the eviction watermark so all pre-rotation
     challenges are immediately invalidated.
-  - `POST /api/auth/login`, `POST /api/users`, `POST /api/users/{id}/reset-password`, and
-    `POST /api/keys` (`pqc_encrypted_secret`) require `PqcEncryptedEnvelope.challenge` and bind it
-    into AAD as `<op>:<principal>:<challenge>` (`auth.login:<username>:<challenge>`,
-    `users.create:<username>:<challenge>`, `users.reset-password:<user_id>:<challenge>`,
-    `keys.create:<name>:<purpose>:<challenge>`). Each challenge is atomically consumed on first
-    use and validated against a bounded envelope replay cache (`SHA-256` length-prefixed digest of
-    `(key_id, kem_ciphertext, nonce)`, 600-second TTL, max 8,192 entries) managed behind a dedicated
-    mutex decoupled from the global store `RwLock`, with `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM`
-    decapsulation offloaded to `spawn_blocking` after locks are released.
+  - `POST /api/auth/login`, `POST /api/auth/change-password`, `POST /api/users`,
+    `POST /api/users/{id}/reset-password`, and `POST /api/keys` (`pqc_encrypted_secret`) require
+    `PqcEncryptedEnvelope.challenge` and bind it into AAD as `<op>:<principal>:<challenge>`
+    (`auth.login:<username>:<challenge>`, `auth.change-password.current:<user_id>:<challenge>`,
+    `auth.change-password.new:<user_id>:<challenge>`, `users.create:<username>:<challenge>`,
+    `users.reset-password:<user_id>:<challenge>`, `keys.create:<name>:<purpose>:<challenge>`). Each
+    challenge is atomically consumed on first use and validated against a bounded envelope replay
+    cache (`SHA-256` length-prefixed digest of `(key_id, kem_ciphertext, nonce)`, 600-second TTL,
+    max 8,192 entries) managed behind a dedicated mutex decoupled from the global store `RwLock`,
+    with `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM` decapsulation offloaded to `spawn_blocking` after
+    locks are released.
   - Bearer tokens (`unbak_pqt_...`) are signed with FIPS 204 `ML-DSA-65` and use hash-before-PQC
     verification: the O(1) SHA-256 lookup in `api_tokens` and `profile.active` check run before
     offloaded (`spawn_blocking`) `ML-DSA-65` signature verification and subject-UID binding,
     preventing unauthenticated CPU amplification and store read-lock contention.
+  - **Self-service personal API tokens (`GET /api/auth/tokens`, `POST /api/auth/tokens`, `DELETE /api/auth/tokens/{id}`):**
+    any authenticated user may mint up to 25 active named `ML-DSA-65` tokens with bounded preset
+    lifetimes (`7`, `30`, `90`, `180`, or `365` days), returned in cleartext once on creation.
+    Personal tokens inherit live effective RBAC permissions on every request, record signed
+    `auth.token.create` and `auth.token.revoke` audit entries (never logging secrets), support
+    isolated single-token revocation (closing matching WebSocket sessions with `4401` while
+    preserving browser sessions), and are immediately revoked alongside browser sessions on admin
+    `revoke-sessions`, password reset, deactivation, or permission reduction.
 - **Bounded Argon2id concurrency, login load shedding & HTTP timeouts:**
   - Simultaneous Argon2id hashing and verification tasks are bounded per server instance via
     `Argon2Limiter` (default cap `min(available_parallelism, 4).max(1)`), keeping `OwnedSemaphorePermit`

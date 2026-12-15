@@ -10,6 +10,8 @@ import { apiCall, apiDownload } from './client';
 import type {
   AbortRunRequest,
   ApprovalDecisionRequest,
+  CreateApiTokenRequest,
+  CreateClassificationRulePackRequest,
   CreateConnectionRequest,
   CreatePipelineRequest,
   CreatePolicyRequest,
@@ -24,17 +26,23 @@ import type {
   PolicyPreviewResponse,
   PolicyVersionState,
   ResetPasswordRequest,
+  ResolveSchemaChangeRequest,
   ReviewClassificationRequest,
   RotatePqcKeysRequest,
   RotateSecretRequest,
   Run,
   RunStatus,
+  SchemaChangeSeverity,
+  SchemaChangeStatus,
   SourceSnapshot,
   StartRunRequest,
   TestConnectionRequest,
   TestSinkRequest,
   UnmaskSampleRequest,
+  UpdateClassificationRulePackRequest,
   UpdateConnectionRequest,
+  UpdatePipelineRequest,
+  UpdatePipelineScheduleRequest,
   UpdateRoleRequest,
   UpdateSinkRequest,
   UpdateUserRequest,
@@ -44,10 +52,39 @@ import type {
 // Connections, sinks and snapshots
 // ---------------------------------------------------------------------------------------------
 
-export function useConnections() {
+export const CONNECTIONS_HYDRATION_STALE_TIME_MS = 30_000;
+
+export function useConnections(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: ['connections'],
+    enabled: options?.enabled ?? true,
+    staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
     queryFn: ({ signal }) => apiCall('get', '/connections', { signal }),
+  });
+}
+
+export function useConnectionsOverview() {
+  const queryClient = useQueryClient();
+  return useQuery({
+    queryKey: ['connections', 'overview'],
+    queryFn: async ({ signal }) => {
+      const overview = await apiCall('get', '/connections/overview', { signal });
+      queryClient.setQueryData(
+        ['connections'],
+        overview.map((entry) => entry.connection),
+      );
+      for (const entry of overview) {
+        queryClient.setQueryData(
+          ['connections', entry.connection.id, 'snapshots'],
+          entry.snapshots,
+        );
+        queryClient.setQueryData(
+          ['connections', entry.connection.id, 'discovery-jobs'],
+          entry.discovery_jobs,
+        );
+      }
+      return overview;
+    },
   });
 }
 
@@ -55,7 +92,7 @@ export function useCreateConnection() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreateConnectionRequest) => apiCall('post', '/connections', { body }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['connections'] }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['connections'], exact: true }),
   });
 }
 
@@ -137,6 +174,7 @@ export function useSnapshots(connectionId: string | null) {
   return useQuery({
     queryKey: ['connections', connectionId, 'snapshots'],
     enabled: Boolean(connectionId),
+    staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
     queryFn: ({ signal }) =>
       apiCall('get', '/connections/{id}/snapshots', {
         path: { id: connectionId ?? '' },
@@ -145,21 +183,29 @@ export function useSnapshots(connectionId: string | null) {
   });
 }
 
-/** Discovery jobs for a source connection; polls while any job is pending or leased by a worker. */
+/**
+ * Discovery jobs for a source connection; pauses polling while the realtime WebSocket is connected
+ * and polls every 1,500 ms as a fallback while any job is pending or leased during outages.
+ */
 export function useDiscoveryJobs(connectionId: string | null) {
+  const connectionState = useRealtimeConnectionState();
   return useQuery({
     queryKey: ['connections', connectionId, 'discovery-jobs'],
     enabled: Boolean(connectionId),
+    staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
     queryFn: ({ signal }) =>
       apiCall('get', '/connections/{id}/discovery-jobs', {
         path: { id: connectionId ?? '' },
         signal,
       }),
-    refetchInterval: (query) => {
-      const jobs = query.state.data;
-      const hasActive = jobs?.some((j) => j.status === 'pending' || j.status === 'leased');
-      return hasActive ? 1500 : false;
-    },
+    refetchInterval:
+      connectionState === 'connected'
+        ? false
+        : (query) => {
+            const jobs = query.state.data;
+            const hasActive = jobs?.some((j) => j.status === 'pending' || j.status === 'leased');
+            return hasActive ? 1500 : false;
+          },
   });
 }
 
@@ -190,6 +236,59 @@ export function useCatalog(snapshotId: string | null) {
     enabled: Boolean(snapshotId),
     queryFn: ({ signal }) =>
       apiCall('get', '/snapshots/{id}/catalog', { path: { id: snapshotId ?? '' }, signal }),
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Schema drift ledger
+// ---------------------------------------------------------------------------------------------
+
+export interface SchemaChangesFilterParams {
+  connection_id?: string | null;
+  snapshot_id?: string | null;
+  status?: SchemaChangeStatus;
+  severity?: SchemaChangeSeverity;
+  enabled?: boolean;
+}
+
+export function useSchemaChanges(params: SchemaChangesFilterParams = {}) {
+  const { connection_id, snapshot_id, status, severity, enabled = true } = params;
+  return useQuery({
+    queryKey: [
+      'schema-changes',
+      {
+        connection_id: connection_id ?? null,
+        snapshot_id: snapshot_id ?? null,
+        status: status ?? null,
+        severity: severity ?? null,
+      },
+    ],
+    enabled,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/schema-changes', {
+        query: {
+          ...(connection_id ? { connection_id } : {}),
+          ...(snapshot_id ? { snapshot_id } : {}),
+          ...(status ? { status } : {}),
+          ...(severity ? { severity } : {}),
+        },
+        signal,
+      }),
+  });
+}
+
+export function useResolveSchemaChange() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: ResolveSchemaChangeRequest }) =>
+      apiCall('post', '/schema-changes/{id}/resolve', {
+        path: { id },
+        body,
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['schema-changes'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
   });
 }
 
@@ -268,6 +367,44 @@ export function useUnmaskSample() {
   return useMutation({
     mutationFn: ({ suggestionId, body }: { suggestionId: string; body: UnmaskSampleRequest }) =>
       apiCall('post', '/samples/{id}/unmask', { path: { id: suggestionId }, body }),
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Classification rule packs
+// ---------------------------------------------------------------------------------------------
+
+export function useClassificationRulePacks(enabled = true) {
+  return useQuery({
+    queryKey: ['classification-rules'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/classification-rules', { signal }),
+  });
+}
+
+export function useCreateClassificationRulePack() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateClassificationRulePackRequest) =>
+      apiCall('post', '/classification-rules', { body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['classification-rules'] }),
+  });
+}
+
+export function useUpdateClassificationRulePack() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: UpdateClassificationRulePackRequest }) =>
+      apiCall('patch', '/classification-rules/{id}', { path: { id }, body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['classification-rules'] }),
+  });
+}
+
+export function useDeleteClassificationRulePack() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => apiCall('delete', '/classification-rules/{id}', { path: { id } }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['classification-rules'] }),
   });
 }
 
@@ -483,6 +620,47 @@ export function useCreatePipeline() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreatePipelineRequest) => apiCall('post', '/pipelines', { body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
+  });
+}
+
+export function useUpdatePipeline() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ pipelineId, body }: { pipelineId: string; body: UpdatePipelineRequest }) =>
+      apiCall('patch', '/pipelines/{id}', { path: { id: pipelineId }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+      void queryClient.invalidateQueries({ queryKey: ['connections'] });
+      void queryClient.invalidateQueries({ queryKey: ['sinks'] });
+    },
+  });
+}
+
+export function useDeletePipeline() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (pipelineId: string) =>
+      apiCall('delete', '/pipelines/{id}', { path: { id: pipelineId } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+      void queryClient.invalidateQueries({ queryKey: ['connections'] });
+      void queryClient.invalidateQueries({ queryKey: ['sinks'] });
+      void queryClient.invalidateQueries({ queryKey: ['runs'] });
+    },
+  });
+}
+
+export function useUpdatePipelineSchedule() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      pipelineId,
+      body,
+    }: {
+      pipelineId: string;
+      body: UpdatePipelineScheduleRequest;
+    }) => apiCall('patch', '/pipelines/{id}/schedule', { path: { id: pipelineId }, body }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
   });
 }
@@ -860,5 +1038,39 @@ export function useExportAuditLog() {
 export function useVerifyAuditLog() {
   return useMutation({
     mutationFn: () => apiCall('get', '/audit/verify'),
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Personal API tokens (Account Settings)
+// ---------------------------------------------------------------------------------------------
+
+export function useApiTokens() {
+  return useQuery({
+    queryKey: ['auth', 'tokens'],
+    queryFn: ({ signal }) => apiCall('get', '/auth/tokens', { signal }),
+  });
+}
+
+export function useCreateApiToken() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateApiTokenRequest) => apiCall('post', '/auth/tokens', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['auth', 'tokens'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useRevokeApiToken() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (tokenId: string) =>
+      apiCall('delete', '/auth/tokens/{id}', { path: { id: tokenId } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['auth', 'tokens'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
   });
 }

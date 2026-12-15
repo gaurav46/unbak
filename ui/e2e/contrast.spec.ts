@@ -636,3 +636,57 @@ test.describe('Mobile shell contrast in Light and Dark themes (390x844)', () => 
     });
   }
 });
+
+test.describe('Schema drift UI contrast in Light and Dark themes', () => {
+  for (const theme of ['Light', 'Dark'] as const) {
+    test(`Catalog nav drift badge and Schema Changes view meet WCAG 2.2 AA contrast in ${theme} theme`, async ({
+      page,
+    }) => {
+      await signInAsAdmin(page);
+      await setTheme(page, theme);
+
+      // 1. Verify AppShell catalog drift badge meets WCAG 2.2 AA (>= 4.5:1) even though aria-hidden="true".
+      const driftBadge = page.getByTestId('catalog-drift-badge');
+      await expect(driftBadge).toBeVisible();
+      const badgeContrast = await driftBadge.evaluate((el) => {
+        const parse = (css: string): [number, number, number] => {
+          const m = css.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/);
+          return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+        };
+        const lum = ([r, g, b]: [number, number, number]) => {
+          const lin = (c: number) => {
+            const s = c / 255;
+            return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+          };
+          return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+        };
+        const style = getComputedStyle(el);
+        const l1 = lum(parse(style.color));
+        const l2 = lum(parse(style.backgroundColor));
+        return {
+          color: style.color,
+          backgroundColor: style.backgroundColor,
+          ratio: Number(((Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)).toFixed(2)),
+        };
+      });
+      expect(
+        badgeContrast.ratio,
+        `catalog-drift-badge contrast in ${theme} theme (${badgeContrast.color} on ${badgeContrast.backgroundColor})`,
+      ).toBeGreaterThanOrEqual(4.5);
+
+      // 2. Navigate to Catalog Explorer -> Schema Changes and audit both text and non-text contrast.
+      await page.getByRole('link', { name: /catalog explorer/i }).click();
+      await expect(page.getByRole('heading', { name: 'Catalog Explorer', level: 1 })).toBeVisible();
+      await page.getByRole('tab', { name: /schema changes/i }).click();
+      await expect(page.getByRole('heading', { name: 'Schema Changes', level: 2 })).toBeVisible();
+
+      await expectZeroContrastViolations(page, `Catalog Explorer — Schema Changes (${theme})`);
+      const driftAudit = await auditScreenContrast(
+        page,
+        `${theme} / Catalog Explorer — Schema Changes`,
+      );
+      expect(driftAudit.checkedControls).toBeGreaterThanOrEqual(4);
+      expect(driftAudit.checkedButtons).toBeGreaterThanOrEqual(1);
+    });
+  }
+});

@@ -1,8 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+} from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   AlertCircle,
   AlertTriangle,
+  Download,
   GitCompare,
   KeyRound,
   Plus,
@@ -13,6 +22,7 @@ import {
   Send,
   ShieldCheck,
   Trash2,
+  Upload,
   Users,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
@@ -25,6 +35,7 @@ import {
   useKeys,
   usePolicies,
   usePolicyVersion,
+  useSchemaChanges,
   useSinks,
   useSnapshots,
   useSubmitPolicyVersion,
@@ -39,6 +50,7 @@ import type {
   PolicyEnvironment,
   PolicyRowRule,
   PolicyTableRule,
+  SchemaChange,
   TargetMode,
 } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
@@ -54,10 +66,12 @@ import {
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { formatChangeKindLabel, SchemaDriftInlineBadge } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
+import { triggerBlobDownload } from '../lib/export';
 import { formatNumber } from '../lib/format';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
 import {
@@ -66,30 +80,20 @@ import {
   savePolicyDraft,
   type PolicyDraftState,
 } from '../lib/policyDraftStorage';
+import {
+  formatPolicyExportJson,
+  MAX_POLICY_IMPORT_BYTES,
+  parsePolicyImportJson,
+  POLICY_CLASSIFICATION_LABELS,
+  POLICY_COLUMN_ACTIONS,
+  POLICY_ROW_OVERRIDE_ACTIONS,
+  policyExportFilename,
+} from '../lib/policyJson';
+import { formatClassificationLabel } from '../lib/presentation';
 
-const COLUMN_ACTIONS: readonly ColumnAction[] = [
-  'keep',
-  'drop',
-  'null',
-  'redact',
-  'tokenize',
-  'fake',
-  'date_shift',
-  'generalize',
-  'cast',
-];
-
-const ROW_OVERRIDE_ACTIONS: readonly ColumnAction[] = COLUMN_ACTIONS.filter((a) => a !== 'drop');
-
-const LABELS: readonly ClassificationLabel[] = [
-  'phi.direct',
-  'phi.quasi',
-  'pii',
-  'secret',
-  'confidential',
-  'public',
-  'free_text_possible_phi',
-];
+const COLUMN_ACTIONS = POLICY_COLUMN_ACTIONS;
+const ROW_OVERRIDE_ACTIONS = POLICY_ROW_OVERRIDE_ACTIONS;
+const LABELS = POLICY_CLASSIFICATION_LABELS;
 
 type AllowStateFilter = 'all' | 'allowed' | 'denied';
 type ClassificationFilterValue = '' | '__unclassified__' | ClassificationLabel;
@@ -446,6 +450,20 @@ function PolicyVersionEditor({
   const snapshot = latestSnapshot(snapshotsQuery.data);
   const catalogQuery = useCatalog(snapshot?.id ?? null);
   const catalogTables = useMemo(() => catalogQuery.data?.tables ?? [], [catalogQuery.data]);
+  const unresolvedDriftQuery = useSchemaChanges({
+    connection_id: policy.connection_id,
+    status: 'unresolved',
+  });
+  const unresolvedDriftByTable = useMemo(() => {
+    const map = new Map<string, SchemaChange[]>();
+    for (const change of unresolvedDriftQuery.data ?? []) {
+      const key = `${change.schema_name}.${change.table_name}`;
+      const list = map.get(key) ?? [];
+      list.push(change);
+      map.set(key, list);
+    }
+    return map;
+  }, [unresolvedDriftQuery.data]);
 
   const [editState, setEditState] = useState<PolicyDraftState | null>(() =>
     loadPolicyDraft(user.id, policy.id),
@@ -602,6 +620,78 @@ function PolicyVersionEditor({
     });
   };
 
+  const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const exportPolicyJson = () => {
+    const exported = versionQuery.data;
+    if (!exported) return;
+    const filename = policyExportFilename(policy.name, exported.version.version, dirty);
+    const content = formatPolicyExportJson(exported, dirty ? draft : undefined);
+    triggerBlobDownload(content, filename, 'application/json; charset=utf-8');
+    setMessage({
+      tone: 'ok',
+      text: dirty
+        ? `Exported ${filename} (including unsaved draft changes).`
+        : `Exported ${filename}.`,
+    });
+  };
+
+  const handleImportFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const input = event.target;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file || !editable) return;
+
+    if (file.size > MAX_POLICY_IMPORT_BYTES) {
+      setMessage({
+        tone: 'error',
+        text: 'Policy JSON file exceeds the 1 MiB maximum size limit.',
+      });
+      return;
+    }
+
+    let raw: string;
+    try {
+      raw = await file.text();
+    } catch (err) {
+      setMessage({
+        tone: 'error',
+        text: `Unable to read policy JSON file: ${errorMessage(err)}`,
+      });
+      return;
+    }
+
+    const parsed = parsePolicyImportJson(raw);
+    if (!parsed.ok) {
+      setMessage({ tone: 'error', text: parsed.error });
+      return;
+    }
+
+    setEditState((prev) => {
+      const hasActiveDraft = prev !== null && prev.policyId === policy.id;
+      return {
+        policyId: policy.id,
+        baseVersionId: hasActiveDraft ? prev.baseVersionId : (latest?.id ?? null),
+        baseVersionNumber: hasActiveDraft
+          ? prev.baseVersionNumber
+          : (latest?.version ?? policy.latest_version),
+        draft: parsed.definition,
+        updatedAt: new Date().toISOString(),
+      };
+    });
+
+    const firstImportedTable = parsed.definition.tables[0];
+    if (firstImportedTable) {
+      handleSelectTable(tableKey(firstImportedTable));
+    }
+
+    const tableCount = parsed.definition.tables.length;
+    setMessage({
+      tone: 'ok',
+      text: `Imported ${tableCount} ${tableCount === 1 ? 'table' : 'tables'} from ${file.name} as an unsaved draft.`,
+    });
+  };
+
   const activeRule = draft.tables.find((t) => tableKey(t) === activeKey);
   const activeCatalog = catalogTables.find((t) => tableKey(t) === activeKey);
   const activePreviewColumn =
@@ -675,45 +765,78 @@ function PolicyVersionEditor({
           read. The server validates every version when it is saved.
         </p>
         <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <ActionButton
-              disabled={!editable || !dirty}
-              pending={createVersion.isPending}
-              pendingLabel="Saving…"
-              onClick={saveVersion}
-              icon={<Save className="h-3.5 w-3.5" aria-hidden="true" />}
-              className="rounded-full px-3 py-1.5 text-xs font-semibold"
-            >
-              Save as v{policy.latest_version + 1} (draft)
-            </ActionButton>
-            {dirty && (
-              <OutlinedButton
-                disabled={!editable || createVersion.isPending}
-                onClick={discardDraft}
-                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
-              >
-                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                Discard draft
-              </OutlinedButton>
-            )}
-            {latest && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <ActionButton
-                tone="outlined"
-                disabled={!editable || dirty || latest?.state !== 'draft'}
-                pending={submitVersion.isPending}
-                pendingLabel="Submitting…"
-                onClick={submitForApproval}
-                icon={<Send className="h-3.5 w-3.5" aria-hidden="true" />}
+                disabled={!editable || !dirty}
+                pending={createVersion.isPending}
+                pendingLabel="Saving…"
+                onClick={saveVersion}
+                icon={<Save className="h-3.5 w-3.5" aria-hidden="true" />}
                 className="rounded-full px-3 py-1.5 text-xs font-semibold"
               >
-                Submit v{policy.latest_version} for Approval
+                Save as v{policy.latest_version + 1} (draft)
               </ActionButton>
-            )}
-            {!canAuthor && (
-              <span className="text-xs text-slate-500">
-                Editing requires the Data Steward or Admin role.
-              </span>
-            )}
+              {dirty && (
+                <OutlinedButton
+                  disabled={!editable || createVersion.isPending}
+                  onClick={discardDraft}
+                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                  Discard draft
+                </OutlinedButton>
+              )}
+              {latest && (
+                <ActionButton
+                  tone="outlined"
+                  disabled={!editable || dirty || latest?.state !== 'draft'}
+                  pending={submitVersion.isPending}
+                  pendingLabel="Submitting…"
+                  onClick={submitForApproval}
+                  icon={<Send className="h-3.5 w-3.5" aria-hidden="true" />}
+                  className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                >
+                  Submit v{policy.latest_version} for Approval
+                </ActionButton>
+              )}
+              {!canAuthor && (
+                <span className="text-xs text-slate-500">
+                  Editing requires the Data Steward or Admin role.
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <OutlinedButton
+                disabled={!versionQuery.data}
+                onClick={exportPolicyJson}
+                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                Export JSON
+              </OutlinedButton>
+              <OutlinedButton
+                disabled={!canAuthor || createVersion.isPending}
+                onClick={() => importInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+              >
+                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                Import JSON
+              </OutlinedButton>
+              <input
+                ref={importInputRef}
+                type="file"
+                accept=".json,application/json"
+                tabIndex={-1}
+                aria-hidden="true"
+                aria-label="Import policy JSON file"
+                data-testid="policy-import-input"
+                className="hidden"
+                onChange={(e) => {
+                  void handleImportFile(e);
+                }}
+              />
+            </div>
           </div>
           <LiveStatusRegion
             message={message?.text ?? null}
@@ -891,6 +1014,8 @@ function PolicyVersionEditor({
             <ul className="p-2 space-y-1">
               {allTableKeys.map((key) => {
                 const included = draft.tables.some((t) => tableKey(t) === key);
+                const tableDrift = unresolvedDriftByTable.get(key) ?? [];
+                const hasBreakingDrift = tableDrift.some((d) => d.severity === 'breaking');
                 return (
                   <li
                     key={key}
@@ -912,6 +1037,18 @@ function PolicyVersionEditor({
                     >
                       {key}
                     </button>
+                    {tableDrift.length > 0 && (
+                      <span
+                        title={`${tableDrift.length} unresolved schema change(s)`}
+                        className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+                          hasBreakingDrift
+                            ? 'bg-rose-100 text-rose-800'
+                            : 'bg-amber-100 text-amber-900'
+                        }`}
+                      >
+                        {tableDrift.length}
+                      </span>
+                    )}
                   </li>
                 );
               })}
@@ -925,6 +1062,7 @@ function PolicyVersionEditor({
               key={activeKey}
               rule={activeRule}
               catalog={activeCatalog}
+              unresolvedChanges={unresolvedDriftByTable.get(activeKey) ?? []}
               environment={policy.environment}
               editable={editable}
               canPreview={canPreview}
@@ -962,6 +1100,7 @@ function PolicyVersionEditor({
 interface TableRuleEditorProps {
   rule: PolicyTableRule;
   catalog: CatalogTable | undefined;
+  unresolvedChanges: readonly SchemaChange[];
   environment: PolicyEnvironment;
   editable: boolean;
   canPreview: boolean;
@@ -1033,6 +1172,7 @@ function filterColumnRows(
 function TableRuleEditor({
   rule,
   catalog,
+  unresolvedChanges,
   environment,
   editable,
   canPreview,
@@ -1327,6 +1467,20 @@ function TableRuleEditor({
     setRuleExpr('');
   };
 
+  const driftByColumn = useMemo(() => {
+    const map = new Map<string, SchemaChange>();
+    for (const change of unresolvedChanges) {
+      if (change.column_name) {
+        const key = change.column_name.toLowerCase();
+        const existing = map.get(key);
+        if (!existing || (existing.severity !== 'breaking' && change.severity === 'breaking')) {
+          map.set(key, change);
+        }
+      }
+    }
+    return map;
+  }, [unresolvedChanges]);
+
   // Keep visibleNameSet referenced for clarity when checking active selection membership.
   const isRowSelected = (name: string) => visibleNameSet.has(name) && selectedColumns.has(name);
 
@@ -1372,6 +1526,27 @@ function TableRuleEditor({
         aria-labelledby="column-rules-heading"
         className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden"
       >
+        {unresolvedChanges.length > 0 && (
+          <div
+            data-testid="policy-table-drift-banner"
+            className="border-b border-rose-200 bg-rose-50/70 px-4 py-2.5 text-xs text-rose-900 flex flex-wrap items-center gap-2"
+          >
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-700" aria-hidden="true" />
+            <span className="font-semibold">
+              {unresolvedChanges.length} unresolved schema change
+              {unresolvedChanges.length === 1 ? '' : 's'} on {tableKey(rule)}:
+            </span>
+            <span className="text-rose-800">
+              {unresolvedChanges
+                .map((c) =>
+                  c.column_name
+                    ? `${c.column_name} (${formatChangeKindLabel(c.change_kind)})`
+                    : formatChangeKindLabel(c.change_kind),
+                )
+                .join(', ')}
+            </span>
+          </div>
+        )}
         <div className="border-b border-slate-200 px-4 py-3 space-y-3">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h3 id="column-rules-heading" className="text-sm font-semibold text-slate-900">
@@ -1414,10 +1589,10 @@ function TableRuleEditor({
               className="rounded-md px-2 py-1 text-xs"
             >
               <option value="">All classifications</option>
-              <option value={UNCLASSIFIED_FILTER}>unclassified</option>
+              <option value={UNCLASSIFIED_FILTER}>Unclassified</option>
               {LABELS.map((l) => (
                 <option key={l} value={l}>
-                  {l}
+                  {formatClassificationLabel(l)}
                 </option>
               ))}
             </Select>
@@ -1506,10 +1681,10 @@ function TableRuleEditor({
               className="rounded-md px-2 py-1 text-xs"
             >
               <option value={UNCHANGED}>Keep classification</option>
-              <option value="">unclassified</option>
+              <option value="">Unclassified</option>
               {LABELS.map((l) => (
                 <option key={l} value={l}>
-                  {l}
+                  {formatClassificationLabel(l)}
                 </option>
               ))}
             </Select>
@@ -1680,11 +1855,17 @@ function TableRuleEditor({
                       <div
                         role="cell"
                         aria-colindex={3}
-                        className={`pr-2 min-w-0 font-mono truncate ${
+                        className={`pr-2 min-w-0 flex items-center gap-1.5 ${
                           isPreviewing ? 'font-semibold text-indigo-900' : ''
                         }`}
                       >
-                        {name}
+                        <span className="font-mono truncate" title={name}>
+                          {name}
+                        </span>
+                        {(() => {
+                          const drift = driftByColumn.get(name.toLowerCase());
+                          return drift ? <SchemaDriftInlineBadge change={drift} /> : null;
+                        })()}
                       </div>
                       <div role="cell" aria-colindex={4} className="pr-2 min-w-0">
                         {col ? (
@@ -1697,10 +1878,10 @@ function TableRuleEditor({
                             }
                             className="w-full rounded-md px-2 py-1 text-xs"
                           >
-                            <option value="">unclassified</option>
+                            <option value="">Unclassified</option>
                             {LABELS.map((l) => (
                               <option key={l} value={l}>
-                                {l}
+                                {formatClassificationLabel(l)}
                               </option>
                             ))}
                           </Select>

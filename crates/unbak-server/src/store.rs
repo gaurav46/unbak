@@ -11,26 +11,32 @@ use unbak_core::{Sensitive, Zeroizing};
 use uuid::Uuid;
 
 use crate::audit::AuditEvent;
-use crate::auth::{AuthUser, ZeroizingSecret};
+use crate::auth::{Argon2Limiter, AuthUser, ZeroizingSecret};
 use crate::error::{Result, ServerError};
 use crate::models::{
-    AbortRunRequest, ApprovalDecisionRequest, AuditEntry, AuditListResponse, AuditVerifyResponse,
-    CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
+    AbortRunRequest, AffectedPolicyRef, ApiTokenSummary, ApprovalDecisionRequest, AuditEntry,
+    AuditListResponse, AuditVerifyResponse, CatalogColumnDto, CatalogResponse, CatalogTableDto,
+    ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
     ClassificationSuggestion, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
     CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceReport, Connection,
-    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
-    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    DeleteConnectionResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
+    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
+    CreateClassificationRulePackRequest, CreateConnectionRequest, CreatePipelineRequest,
+    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
+    CreateSinkRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
     DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, Permission, PermissionOverride,
-    Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
-    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ReviewClassificationRequest, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
-    SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, LogoutResponse, Permission,
+    PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ResolveSchemaChangeRequest,
+    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition, RunStatus,
+    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
@@ -71,6 +77,55 @@ pub const MAX_AUDIT_EXPORT_LIMIT: usize = 10_000;
 /// serialized response body prevents excessive per-request memory allocation alongside the
 /// per-server export concurrency semaphore.
 pub const MAX_AUDIT_EXPORT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum character length of a personal API token name.
+pub const MAX_API_TOKEN_NAME_LEN: usize = 80;
+
+/// Maximum number of simultaneous active personal API tokens permitted per user.
+pub const MAX_ACTIVE_API_TOKENS_PER_USER: usize = 25;
+
+/// Maximum number of historical revoked or expired personal API token records retained in memory
+/// per user (full immutable token creation and revocation history remains in the signed audit log).
+pub const MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER: usize = 100;
+
+/// Allowed expiration presets (in days) for personal API tokens.
+pub const ALLOWED_API_TOKEN_TTL_DAYS: &[u16] = &[7, 30, 90, 180, 365];
+
+/// Server maximum TTL (in days) for personal API tokens.
+pub const MAX_API_TOKEN_TTL_DAYS: u16 = 365;
+
+/// Validate and normalize a [`CreateApiTokenRequest`] name and expiration duration.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if the trimmed name is empty, exceeds
+/// [`MAX_API_TOKEN_NAME_LEN`], contains control characters, or if `expires_in_days` is not one of
+/// [`ALLOWED_API_TOKEN_TTL_DAYS`] or exceeds [`MAX_API_TOKEN_TTL_DAYS`].
+pub fn validate_api_token_request(name: &str, expires_in_days: u16) -> Result<(String, i64)> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::Validation(
+            "token name must be non-empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_API_TOKEN_NAME_LEN {
+        return Err(ServerError::Validation(format!(
+            "token name must be at most {MAX_API_TOKEN_NAME_LEN} characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ServerError::Validation(
+            "token name must not contain control characters".to_owned(),
+        ));
+    }
+    if expires_in_days > MAX_API_TOKEN_TTL_DAYS
+        || !ALLOWED_API_TOKEN_TTL_DAYS.contains(&expires_in_days)
+    {
+        return Err(ServerError::Validation(
+            "expires_in_days must be one of 7, 30, 90, 180, or 365 days".to_owned(),
+        ));
+    }
+    Ok((trimmed.to_owned(), i64::from(expires_in_days) * 24))
+}
 
 /// Filter and pagination parameters for [`MetadataStore::list_audit`] and
 /// [`MetadataStore::list_audit_export`].
@@ -154,6 +209,19 @@ pub struct RunListParams {
     pub offset: Option<usize>,
 }
 
+/// Filter parameters for [`MetadataStore::list_schema_changes`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SchemaChangeListParams {
+    /// Optional source connection UUID filter.
+    pub connection_id: Option<Uuid>,
+    /// Optional snapshot UUID filter.
+    pub snapshot_id: Option<Uuid>,
+    /// Optional resolution status filter (`unresolved`, `acknowledged`, or `resolved`).
+    pub status: Option<SchemaChangeStatus>,
+    /// Optional severity filter (`breaking` or `non_breaking`).
+    pub severity: Option<SchemaChangeSeverity>,
+}
+
 /// Parameters for creating a local user account in [`MetadataStore`].
 #[derive(Debug, Clone)]
 pub struct NewUser {
@@ -223,6 +291,9 @@ pub trait MetadataStore: Send + Sync {
 
     /// List all registered source connections.
     async fn list_connections(&self) -> Result<Vec<Connection>>;
+
+    /// List all registered source connections paired with their snapshots and discovery jobs.
+    async fn list_connections_overview(&self) -> Result<Vec<ConnectionOverview>>;
 
     /// Fetch a single source connection by ID.
     async fn get_connection(&self, connection_id: Uuid) -> Result<Connection>;
@@ -345,6 +416,21 @@ pub trait MetadataStore: Send + Sync {
     /// Fetch the catalog (tables, columns, FKs, classifications, docs) for a snapshot.
     async fn get_catalog(&self, snapshot_id: Uuid) -> Result<CatalogResponse>;
 
+    /// List persisted schema drift records matching the optional filters.
+    async fn list_schema_changes(
+        &self,
+        params: SchemaChangeListParams,
+    ) -> Result<Vec<SchemaChange>>;
+
+    /// Update the resolution status (`acknowledged` or `resolved`) of a persisted schema change
+    /// and record an ML-DSA-65 signed audit entry.
+    async fn resolve_schema_change(
+        &self,
+        actor: &AuthUser,
+        change_id: Uuid,
+        req: ResolveSchemaChangeRequest,
+    ) -> Result<SchemaChange>;
+
     /// Upsert a data-dictionary entry and append an audit entry.
     async fn upsert_doc(&self, actor: &AuthUser, req: UpsertDocRequest) -> Result<DocEntry>;
 
@@ -379,6 +465,32 @@ pub trait MetadataStore: Send + Sync {
         suggestion_id: Uuid,
         req: UnmaskSampleRequest,
     ) -> Result<UnmaskSampleResponse>;
+
+    /// List read-only built-in classification rule packs (`hipaa-18`, `secrets`) alongside
+    /// persisted custom rule packs.
+    async fn list_classification_rule_packs(&self) -> Result<Vec<ClassificationRulePackRecord>>;
+
+    /// Validate and persist a new custom classification rule pack and append an audit entry.
+    async fn create_classification_rule_pack(
+        &self,
+        actor: &AuthUser,
+        req: CreateClassificationRulePackRequest,
+    ) -> Result<ClassificationRulePackRecord>;
+
+    /// Validate and update an existing custom classification rule pack and append an audit entry.
+    async fn update_classification_rule_pack(
+        &self,
+        actor: &AuthUser,
+        pack_id: Uuid,
+        req: UpdateClassificationRulePackRequest,
+    ) -> Result<ClassificationRulePackRecord>;
+
+    /// Delete an existing custom classification rule pack and append an audit entry.
+    async fn delete_classification_rule_pack(
+        &self,
+        actor: &AuthUser,
+        pack_id: Uuid,
+    ) -> Result<DeleteClassificationRulePackResponse>;
 
     /// List all policies.
     async fn list_policies(&self) -> Result<Vec<Policy>>;
@@ -456,6 +568,37 @@ pub trait MetadataStore: Send + Sync {
         actor: &AuthUser,
         req: CreatePipelineRequest,
     ) -> Result<Pipeline>;
+
+    /// Update an existing pipeline when no active run exists and append an audit entry.
+    async fn update_pipeline(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+        req: UpdatePipelineRequest,
+    ) -> Result<Pipeline>;
+
+    /// Delete an idle pipeline while preserving historical runs, compliance reports, and lineage.
+    async fn delete_pipeline(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+    ) -> Result<DeletePipelineResponse>;
+
+    /// Update a pipeline's UTC cron schedule and active/paused state and append an audit entry.
+    async fn update_pipeline_schedule(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+        req: UpdatePipelineScheduleRequest,
+    ) -> Result<Pipeline>;
+
+    /// Evaluate all due scheduled pipelines at `now`, enforcing approved-policy governance,
+    /// schema-drift gates, and single-active-run overlap protection, and return the recorded
+    /// outcomes.
+    async fn evaluate_scheduled_pipelines(
+        &self,
+        now: Timestamp,
+    ) -> Result<Vec<ScheduledTickOutcome>>;
 
     /// Compute a deterministic dry-run plan for a pipeline without mutating state.
     async fn dry_run_pipeline(&self, pipeline_id: Uuid) -> Result<DryRunResponse>;
@@ -569,6 +712,29 @@ pub trait MetadataStore: Send + Sync {
         expires_at: Timestamp,
     ) -> Result<ZeroizingSecret>;
 
+    /// Mint and persist a named personal `ML-DSA-65` API token (`unbak_pqt_...`) for `actor`,
+    /// enforcing the per-user active token cap ([`MAX_ACTIVE_API_TOKENS_PER_USER`]) and recording
+    /// a signed `auth.token.create` audit entry (never logging the cleartext secret).
+    async fn create_personal_api_token(
+        &self,
+        actor: &AuthUser,
+        req: CreateApiTokenRequest,
+    ) -> Result<CreateApiTokenResponse>;
+
+    /// List personal API token metadata owned by `user_id` ordered newest first (never returning
+    /// cleartext secrets or SHA-256 hashes).
+    async fn list_personal_api_tokens(&self, user_id: Uuid) -> Result<Vec<ApiTokenSummary>>;
+
+    /// Revoke a single personal API token owned by `actor`, leaving other tokens and interactive
+    /// sessions active, and recording a signed `auth.token.revoke` audit entry.
+    ///
+    /// Returns [`ServerError::NotFound`] when `token_id` does not exist or belongs to another user.
+    async fn revoke_personal_api_token(
+        &self,
+        actor: &AuthUser,
+        token_id: Uuid,
+    ) -> Result<RevokeApiTokenResponse>;
+
     /// Cryptographically verify the `ML-DSA-65` signature and expiry of a `unbak_pqt_...` bearer token.
     async fn verify_pqc_token(&self, token: &ZeroizingSecret) -> Result<Uuid>;
 
@@ -679,6 +845,32 @@ pub trait MetadataStore: Send + Sync {
         actor: &AuthUser,
         user_id: Uuid,
     ) -> Result<RevokeSessionsResponse>;
+
+    /// Rotate the authenticated caller's own local password after verifying `current_password`.
+    ///
+    /// Does not require `users:manage`. Implementations must verify `current_password` under the
+    /// bounded `Argon2Limiter` (returning [`ServerError::TooManyRequests`] under saturation and
+    /// [`ServerError::Unauthorized`] if incorrect), validate `new_password` strength, reject reuse
+    /// of the identical password, hash `new_password` under `Argon2Limiter`, atomically replace the
+    /// stored hash and revoke all existing bearer tokens for `actor.id()`, and append an
+    /// `auth.password_changed` audit entry without leaking plaintext secrets.
+    ///
+    /// Returns the number of previously active bearer sessions revoked.
+    async fn change_own_password(
+        &self,
+        actor: &AuthUser,
+        current_password: ZeroizingSecret,
+        new_password: ZeroizingSecret,
+        pqc_transport: &str,
+        argon2_limiter: &Argon2Limiter,
+    ) -> Result<u32>;
+
+    /// Revoke the caller's current bearer token hash and append an `auth.logout` audit entry.
+    async fn logout_session(
+        &self,
+        actor: &AuthUser,
+        token_hash: &[u8; 32],
+    ) -> Result<LogoutResponse>;
 
     /// Permanently delete a local user account (rejects self-deletion and last-active-admin deletion).
     ///
@@ -1806,6 +1998,642 @@ pub fn hash_policy_definition(definition: &PolicyDefinition) -> Result<String> {
     hasher.update(b"unbak:policy:v1\0");
     hasher.update(&bytes);
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Active policy reference passed into [`compute_schema_drift`] to link impacted policies.
+#[derive(Debug, Clone)]
+pub struct ActivePolicyContext<'a> {
+    /// Policy metadata.
+    pub policy: &'a Policy,
+    /// Currently approved policy version.
+    pub version: &'a PolicyVersion,
+}
+
+fn find_affected_policies(
+    active_policies: &[ActivePolicyContext<'_>],
+    schema_name: &str,
+    table_name: &str,
+    column_name: Option<&str>,
+) -> (Vec<Uuid>, Vec<AffectedPolicyRef>) {
+    let mut ids = Vec::new();
+    let mut refs = Vec::new();
+    for ctx in active_policies {
+        let matches = ctx.version.definition.tables.iter().any(|t| {
+            t.schema_name == schema_name
+                && t.table_name == table_name
+                && match column_name {
+                    Some(col) => t.columns.iter().any(|c| c.column == col),
+                    None => true,
+                }
+        });
+        if matches {
+            ids.push(ctx.policy.id);
+            refs.push(AffectedPolicyRef {
+                policy_id: ctx.policy.id,
+                policy_name: ctx.policy.name.clone(),
+                policy_version: ctx.version.version,
+            });
+        }
+    }
+    (ids, refs)
+}
+
+fn nullable_label(nullable: bool) -> &'static str {
+    if nullable { "NULL" } else { "NOT NULL" }
+}
+
+/// Returns `true` when `definition` allow-lists the table or `(table, column)` targeted by `change`.
+pub fn policy_definition_references_change(
+    definition: &PolicyDefinition,
+    change: &SchemaChange,
+) -> bool {
+    definition.tables.iter().any(|t| {
+        t.schema_name == change.schema_name
+            && t.table_name == change.table_name
+            && match change.column_name.as_deref() {
+                Some(col) => t.columns.iter().any(|c| c.column == col),
+                None => true,
+            }
+    })
+}
+
+/// Format a human-readable, zero-PHI dry-run warning string for an unresolved [`SchemaChange`].
+pub fn format_schema_drift_warning(change: &SchemaChange) -> String {
+    let target = match change.column_name.as_deref() {
+        Some(col) => format!("{}.{}.{}", change.schema_name, change.table_name, col),
+        None => format!("{}.{}", change.schema_name, change.table_name),
+    };
+    let severity_label = match change.severity {
+        SchemaChangeSeverity::Breaking => "Breaking",
+        SchemaChangeSeverity::NonBreaking => "Non-breaking",
+    };
+    format!(
+        "{severity_label} schema drift ({}) on {target}: {}",
+        change.change_kind.as_str(),
+        change.details
+    )
+}
+
+/// Compare `previous_tables` against `new_tables` and return all detected [`SchemaChange`] records.
+///
+/// Pure, deterministic, metadata-only diff (zero raw data samples or PHI).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn compute_schema_drift(
+    connection_id: Uuid,
+    previous_snapshot_id: Uuid,
+    snapshot_id: Uuid,
+    previous_tables: &[CatalogTableDto],
+    new_tables: &[CatalogTableDto],
+    active_policies: &[ActivePolicyContext<'_>],
+    detected_at: Timestamp,
+) -> Vec<SchemaChange> {
+    let prev_map: BTreeMap<(&str, &str), &CatalogTableDto> = previous_tables
+        .iter()
+        .map(|t| ((t.schema_name.as_str(), t.table_name.as_str()), t))
+        .collect();
+    let new_map: BTreeMap<(&str, &str), &CatalogTableDto> = new_tables
+        .iter()
+        .map(|t| ((t.schema_name.as_str(), t.table_name.as_str()), t))
+        .collect();
+
+    let mut changes = Vec::new();
+
+    // 1. Removed tables.
+    for (&(schema, table), prev_tbl) in &prev_map {
+        if !new_map.contains_key(&(schema, table)) {
+            let (affected_policy_ids, affected_policies) =
+                find_affected_policies(active_policies, schema, table, None);
+            changes.push(SchemaChange {
+                id: Uuid::new_v4(),
+                connection_id,
+                previous_snapshot_id,
+                snapshot_id,
+                schema_name: schema.to_owned(),
+                table_name: table.to_owned(),
+                column_name: None,
+                change_kind: SchemaChangeKind::TableRemoved,
+                severity: SchemaChangeSeverity::Breaking,
+                status: SchemaChangeStatus::Unresolved,
+                previous_native_type: None,
+                new_native_type: None,
+                previous_logical_type: None,
+                new_logical_type: None,
+                previous_nullable: None,
+                new_nullable: None,
+                previous_is_primary_key: None,
+                new_is_primary_key: None,
+                details: format!(
+                    "Table dropped from source (had {} column{})",
+                    prev_tbl.columns.len(),
+                    if prev_tbl.columns.len() == 1 { "" } else { "s" }
+                ),
+                affected_policy_ids,
+                affected_policies,
+                detected_at,
+                resolved_by: None,
+                resolved_at: None,
+                resolution_note: None,
+            });
+        }
+    }
+
+    // 2. Added tables.
+    for (&(schema, table), new_tbl) in &new_map {
+        if !prev_map.contains_key(&(schema, table)) {
+            changes.push(SchemaChange {
+                id: Uuid::new_v4(),
+                connection_id,
+                previous_snapshot_id,
+                snapshot_id,
+                schema_name: schema.to_owned(),
+                table_name: table.to_owned(),
+                column_name: None,
+                change_kind: SchemaChangeKind::TableAdded,
+                severity: SchemaChangeSeverity::NonBreaking,
+                status: SchemaChangeStatus::Unresolved,
+                previous_native_type: None,
+                new_native_type: None,
+                previous_logical_type: None,
+                new_logical_type: None,
+                previous_nullable: None,
+                new_nullable: None,
+                previous_is_primary_key: None,
+                new_is_primary_key: None,
+                details: format!(
+                    "New table discovered ({} column{})",
+                    new_tbl.columns.len(),
+                    if new_tbl.columns.len() == 1 { "" } else { "s" }
+                ),
+                affected_policy_ids: Vec::new(),
+                affected_policies: Vec::new(),
+                detected_at,
+                resolved_by: None,
+                resolved_at: None,
+                resolution_note: None,
+            });
+        }
+    }
+
+    // 3. Matching tables: compare columns and primary keys.
+    for (&(schema, table), new_tbl) in &new_map {
+        let Some(prev_tbl) = prev_map.get(&(schema, table)) else {
+            continue;
+        };
+        let prev_cols: BTreeMap<&str, &CatalogColumnDto> = prev_tbl
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c))
+            .collect();
+        let new_cols: BTreeMap<&str, &CatalogColumnDto> = new_tbl
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c))
+            .collect();
+
+        // 3a. Removed columns.
+        for (&col_name, prev_col) in &prev_cols {
+            if !new_cols.contains_key(col_name) {
+                let (affected_policy_ids, affected_policies) =
+                    find_affected_policies(active_policies, schema, table, Some(col_name));
+                changes.push(SchemaChange {
+                    id: Uuid::new_v4(),
+                    connection_id,
+                    previous_snapshot_id,
+                    snapshot_id,
+                    schema_name: schema.to_owned(),
+                    table_name: table.to_owned(),
+                    column_name: Some(col_name.to_owned()),
+                    change_kind: SchemaChangeKind::ColumnRemoved,
+                    severity: SchemaChangeSeverity::Breaking,
+                    status: SchemaChangeStatus::Unresolved,
+                    previous_native_type: Some(prev_col.native_type.clone()),
+                    new_native_type: None,
+                    previous_logical_type: Some(prev_col.logical_type.clone()),
+                    new_logical_type: None,
+                    previous_nullable: Some(prev_col.nullable),
+                    new_nullable: None,
+                    previous_is_primary_key: Some(prev_col.is_primary_key),
+                    new_is_primary_key: None,
+                    details: format!("Dropped from source (was {})", prev_col.native_type),
+                    affected_policy_ids,
+                    affected_policies,
+                    detected_at,
+                    resolved_by: None,
+                    resolved_at: None,
+                    resolution_note: None,
+                });
+            }
+        }
+
+        // 3b. Added columns.
+        for (&col_name, new_col) in &new_cols {
+            if !prev_cols.contains_key(col_name) {
+                let label_hint = new_col
+                    .classification_label
+                    .as_deref()
+                    .map(|l| format!(" · {l}"))
+                    .unwrap_or_else(|| " · unclassified".to_owned());
+                changes.push(SchemaChange {
+                    id: Uuid::new_v4(),
+                    connection_id,
+                    previous_snapshot_id,
+                    snapshot_id,
+                    schema_name: schema.to_owned(),
+                    table_name: table.to_owned(),
+                    column_name: Some(col_name.to_owned()),
+                    change_kind: SchemaChangeKind::ColumnAdded,
+                    severity: SchemaChangeSeverity::NonBreaking,
+                    status: SchemaChangeStatus::Unresolved,
+                    previous_native_type: None,
+                    new_native_type: Some(new_col.native_type.clone()),
+                    previous_logical_type: None,
+                    new_logical_type: Some(new_col.logical_type.clone()),
+                    previous_nullable: None,
+                    new_nullable: Some(new_col.nullable),
+                    previous_is_primary_key: None,
+                    new_is_primary_key: Some(new_col.is_primary_key),
+                    details: format!(
+                        "{}, {}{label_hint}",
+                        new_col.native_type,
+                        nullable_label(new_col.nullable)
+                    ),
+                    affected_policy_ids: Vec::new(),
+                    affected_policies: Vec::new(),
+                    detected_at,
+                    resolved_by: None,
+                    resolved_at: None,
+                    resolution_note: None,
+                });
+            }
+        }
+
+        // 3c. Modified columns (type, nullability, primary key).
+        let mut emitted_column_pk_change = false;
+        for (&col_name, new_col) in &new_cols {
+            let Some(prev_col) = prev_cols.get(col_name) else {
+                continue;
+            };
+            let (affected_policy_ids, affected_policies) =
+                find_affected_policies(active_policies, schema, table, Some(col_name));
+
+            if prev_col.native_type != new_col.native_type
+                || prev_col.logical_type != new_col.logical_type
+            {
+                let details = if prev_col.native_type != new_col.native_type {
+                    format!(
+                        "{} -> {}, {}",
+                        prev_col.native_type,
+                        new_col.native_type,
+                        nullable_label(new_col.nullable)
+                    )
+                } else {
+                    format!(
+                        "{} -> {} (logical), {}",
+                        prev_col.logical_type,
+                        new_col.logical_type,
+                        nullable_label(new_col.nullable)
+                    )
+                };
+                changes.push(SchemaChange {
+                    id: Uuid::new_v4(),
+                    connection_id,
+                    previous_snapshot_id,
+                    snapshot_id,
+                    schema_name: schema.to_owned(),
+                    table_name: table.to_owned(),
+                    column_name: Some(col_name.to_owned()),
+                    change_kind: SchemaChangeKind::TypeChanged,
+                    severity: SchemaChangeSeverity::Breaking,
+                    status: SchemaChangeStatus::Unresolved,
+                    previous_native_type: Some(prev_col.native_type.clone()),
+                    new_native_type: Some(new_col.native_type.clone()),
+                    previous_logical_type: Some(prev_col.logical_type.clone()),
+                    new_logical_type: Some(new_col.logical_type.clone()),
+                    previous_nullable: Some(prev_col.nullable),
+                    new_nullable: Some(new_col.nullable),
+                    previous_is_primary_key: Some(prev_col.is_primary_key),
+                    new_is_primary_key: Some(new_col.is_primary_key),
+                    details,
+                    affected_policy_ids: affected_policy_ids.clone(),
+                    affected_policies: affected_policies.clone(),
+                    detected_at,
+                    resolved_by: None,
+                    resolved_at: None,
+                    resolution_note: None,
+                });
+            }
+
+            if prev_col.nullable != new_col.nullable {
+                // Tightening NULL -> NOT NULL on an allow-listed column is breaking.
+                let tightening = prev_col.nullable && !new_col.nullable;
+                let severity = if tightening && !affected_policy_ids.is_empty() {
+                    SchemaChangeSeverity::Breaking
+                } else {
+                    SchemaChangeSeverity::NonBreaking
+                };
+                changes.push(SchemaChange {
+                    id: Uuid::new_v4(),
+                    connection_id,
+                    previous_snapshot_id,
+                    snapshot_id,
+                    schema_name: schema.to_owned(),
+                    table_name: table.to_owned(),
+                    column_name: Some(col_name.to_owned()),
+                    change_kind: SchemaChangeKind::NullabilityChanged,
+                    severity,
+                    status: SchemaChangeStatus::Unresolved,
+                    previous_native_type: Some(prev_col.native_type.clone()),
+                    new_native_type: Some(new_col.native_type.clone()),
+                    previous_logical_type: Some(prev_col.logical_type.clone()),
+                    new_logical_type: Some(new_col.logical_type.clone()),
+                    previous_nullable: Some(prev_col.nullable),
+                    new_nullable: Some(new_col.nullable),
+                    previous_is_primary_key: Some(prev_col.is_primary_key),
+                    new_is_primary_key: Some(new_col.is_primary_key),
+                    details: format!(
+                        "{} -> {} ({})",
+                        nullable_label(prev_col.nullable),
+                        nullable_label(new_col.nullable),
+                        new_col.native_type
+                    ),
+                    affected_policy_ids: affected_policy_ids.clone(),
+                    affected_policies: affected_policies.clone(),
+                    detected_at,
+                    resolved_by: None,
+                    resolved_at: None,
+                    resolution_note: None,
+                });
+            }
+
+            if prev_col.is_primary_key != new_col.is_primary_key {
+                emitted_column_pk_change = true;
+                changes.push(SchemaChange {
+                    id: Uuid::new_v4(),
+                    connection_id,
+                    previous_snapshot_id,
+                    snapshot_id,
+                    schema_name: schema.to_owned(),
+                    table_name: table.to_owned(),
+                    column_name: Some(col_name.to_owned()),
+                    change_kind: SchemaChangeKind::PrimaryKeyChanged,
+                    severity: SchemaChangeSeverity::Breaking,
+                    status: SchemaChangeStatus::Unresolved,
+                    previous_native_type: Some(prev_col.native_type.clone()),
+                    new_native_type: Some(new_col.native_type.clone()),
+                    previous_logical_type: Some(prev_col.logical_type.clone()),
+                    new_logical_type: Some(new_col.logical_type.clone()),
+                    previous_nullable: Some(prev_col.nullable),
+                    new_nullable: Some(new_col.nullable),
+                    previous_is_primary_key: Some(prev_col.is_primary_key),
+                    new_is_primary_key: Some(new_col.is_primary_key),
+                    details: if new_col.is_primary_key {
+                        "Added to primary key".to_owned()
+                    } else {
+                        "Removed from primary key".to_owned()
+                    },
+                    affected_policy_ids,
+                    affected_policies,
+                    detected_at,
+                    resolved_by: None,
+                    resolved_at: None,
+                    resolution_note: None,
+                });
+            }
+        }
+
+        // 3d. Table-level primary key list change if not already captured at column level.
+        if !emitted_column_pk_change && prev_tbl.primary_key != new_tbl.primary_key {
+            let (affected_policy_ids, affected_policies) =
+                find_affected_policies(active_policies, schema, table, None);
+            let prev_pk = if prev_tbl.primary_key.is_empty() {
+                "none".to_owned()
+            } else {
+                prev_tbl.primary_key.join(", ")
+            };
+            let new_pk = if new_tbl.primary_key.is_empty() {
+                "none".to_owned()
+            } else {
+                new_tbl.primary_key.join(", ")
+            };
+            changes.push(SchemaChange {
+                id: Uuid::new_v4(),
+                connection_id,
+                previous_snapshot_id,
+                snapshot_id,
+                schema_name: schema.to_owned(),
+                table_name: table.to_owned(),
+                column_name: None,
+                change_kind: SchemaChangeKind::PrimaryKeyChanged,
+                severity: SchemaChangeSeverity::Breaking,
+                status: SchemaChangeStatus::Unresolved,
+                previous_native_type: None,
+                new_native_type: None,
+                previous_logical_type: None,
+                new_logical_type: None,
+                previous_nullable: None,
+                new_nullable: None,
+                previous_is_primary_key: None,
+                new_is_primary_key: None,
+                details: format!("Primary key changed: ({prev_pk}) -> ({new_pk})"),
+                affected_policy_ids,
+                affected_policies,
+                detected_at,
+                resolved_by: None,
+                resolved_at: None,
+                resolution_note: None,
+            });
+        }
+    }
+
+    changes
+}
+
+/// Deterministic UUID for the read-only built-in `hipaa-18` rule pack.
+pub const BUILTIN_RULE_PACK_HIPAA18_ID: Uuid = Uuid::from_u128(0x201);
+
+/// Deterministic UUID for the read-only built-in `secrets` rule pack.
+pub const BUILTIN_RULE_PACK_SECRETS_ID: Uuid = Uuid::from_u128(0x202);
+
+/// Maximum number of persisted custom classification rule packs allowed per server instance.
+pub const MAX_CUSTOM_RULE_PACKS: usize = 64;
+
+/// Maximum allowed byte length for a custom classification rule pack name.
+const MAX_RULE_PACK_NAME_LEN: usize = 128;
+
+/// Maximum allowed byte length for a custom classification rule pack version.
+const MAX_RULE_PACK_VERSION_LEN: usize = 64;
+
+/// Maximum allowed byte length for a custom classification rule pack description.
+const MAX_RULE_PACK_DESCRIPTION_LEN: usize = 2048;
+
+/// Maximum allowed rules per custom classification rule pack.
+const MAX_RULES_PER_PACK: usize = 256;
+
+/// Maximum allowed byte length for a rule identifier within a custom rule pack.
+const MAX_RULE_ID_LEN: usize = 128;
+
+/// Maximum allowed byte length for a rule description within a custom rule pack.
+const MAX_RULE_DESCRIPTION_LEN: usize = 1024;
+
+/// Maximum allowed byte length for a user-supplied regex pattern before bounded compilation.
+const MAX_RULE_PATTERN_LEN: usize = 2048;
+
+/// Maximum allowed type class entries in `preferred_types` or `required_types` per rule.
+const MAX_RULE_TYPE_CLASSES: usize = 16;
+
+/// Returns `true` if `name` collides with a reserved read-only built-in rule pack (`hipaa-18` or
+/// `secrets`, compared case-insensitively).
+#[must_use]
+pub fn is_builtin_rule_pack_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("hipaa-18") || trimmed.eq_ignore_ascii_case("secrets")
+}
+
+/// Returns `true` if `pack_id` refers to one of the read-only built-in rule packs.
+#[must_use]
+pub const fn is_builtin_rule_pack_id(pack_id: Uuid) -> bool {
+    pack_id.as_u128() == BUILTIN_RULE_PACK_HIPAA18_ID.as_u128()
+        || pack_id.as_u128() == BUILTIN_RULE_PACK_SECRETS_ID.as_u128()
+}
+
+/// Build the read-only built-in [`ClassificationRulePackRecord`] entries (`hipaa-18` and
+/// `secrets`) returned alongside custom packs by `GET /api/classification-rules`.
+#[must_use]
+pub fn builtin_classification_rule_packs() -> Vec<ClassificationRulePackRecord> {
+    let epoch = Timestamp::UNIX_EPOCH;
+    let hipaa = RulePack::hipaa_18();
+    let secrets = RulePack::secrets();
+    vec![
+        ClassificationRulePackRecord {
+            id: BUILTIN_RULE_PACK_HIPAA18_ID,
+            name: hipaa.name,
+            version: hipaa.version,
+            description: hipaa.description,
+            rules: hipaa.rules,
+            enabled: true,
+            built_in: true,
+            created_by: None,
+            updated_by: None,
+            created_at: epoch,
+            updated_at: epoch,
+        },
+        ClassificationRulePackRecord {
+            id: BUILTIN_RULE_PACK_SECRETS_ID,
+            name: secrets.name,
+            version: secrets.version,
+            description: secrets.description,
+            rules: secrets.rules,
+            enabled: true,
+            built_in: true,
+            created_by: None,
+            updated_by: None,
+            created_at: epoch,
+            updated_at: epoch,
+        },
+    ]
+}
+
+/// Validate a custom [`RulePack`] using `unbak-classify`'s bounded regex compiler
+/// ([`RulePack::compile`]) and score/length/naming invariants.
+///
+/// Returns `ServerError::Conflict` if `pack.name` collides with a built-in pack (`hipaa-18` or
+/// `secrets`), or `ServerError::BadRequest` with the failing rule ID when any field length, rule
+/// count, regex pattern, regex size bound (64 KiB NFA/DFA), or score bound (`base_score` in
+/// `0.0..=1.0`, `type_match_bonus` in `0.0..=0.5`) is violated.
+pub fn validate_custom_rule_pack(pack: &RulePack) -> Result<()> {
+    let name = pack.name.trim();
+    if name.is_empty() || pack.name.len() > MAX_RULE_PACK_NAME_LEN {
+        return Err(ServerError::BadRequest(format!(
+            "rule pack name must be between 1 and {MAX_RULE_PACK_NAME_LEN} bytes"
+        )));
+    }
+    if is_builtin_rule_pack_name(name) {
+        return Err(ServerError::Conflict(format!(
+            "rule pack name `{name}` is reserved for a read-only built-in pack"
+        )));
+    }
+    let version = pack.version.trim();
+    if version.is_empty() || pack.version.len() > MAX_RULE_PACK_VERSION_LEN {
+        return Err(ServerError::BadRequest(format!(
+            "rule pack version must be between 1 and {MAX_RULE_PACK_VERSION_LEN} bytes"
+        )));
+    }
+    if pack.description.len() > MAX_RULE_PACK_DESCRIPTION_LEN {
+        return Err(ServerError::BadRequest(format!(
+            "rule pack description exceeds maximum of {MAX_RULE_PACK_DESCRIPTION_LEN} bytes"
+        )));
+    }
+    if pack.rules.is_empty() {
+        return Err(ServerError::BadRequest(
+            "rule pack must contain at least one rule".to_owned(),
+        ));
+    }
+    if pack.rules.len() > MAX_RULES_PER_PACK {
+        return Err(ServerError::BadRequest(format!(
+            "rule pack exceeds maximum of {MAX_RULES_PER_PACK} rules"
+        )));
+    }
+
+    let mut seen_ids = BTreeSet::new();
+    for (idx, rule) in pack.rules.iter().enumerate() {
+        let rule_id = rule.id.trim();
+        if rule_id.is_empty() || rule.id.len() > MAX_RULE_ID_LEN {
+            return Err(ServerError::BadRequest(format!(
+                "rule at index {idx} must have a rule id between 1 and {MAX_RULE_ID_LEN} bytes"
+            )));
+        }
+        if !seen_ids.insert(rule_id.to_ascii_lowercase()) {
+            return Err(ServerError::BadRequest(format!(
+                "duplicate rule id `{rule_id}` in rule pack"
+            )));
+        }
+        if rule.description.len() > MAX_RULE_DESCRIPTION_LEN {
+            return Err(ServerError::BadRequest(format!(
+                "rule `{rule_id}` description exceeds maximum of {MAX_RULE_DESCRIPTION_LEN} bytes"
+            )));
+        }
+        let pattern = rule.name_pattern.trim();
+        if pattern.is_empty() {
+            return Err(ServerError::BadRequest(format!(
+                "rule `{rule_id}` must specify a non-empty name_pattern"
+            )));
+        }
+        if rule.name_pattern.len() > MAX_RULE_PATTERN_LEN {
+            return Err(ServerError::BadRequest(format!(
+                "rule `{rule_id}` name_pattern exceeds maximum of {MAX_RULE_PATTERN_LEN} bytes"
+            )));
+        }
+        if rule.preferred_types.len() > MAX_RULE_TYPE_CLASSES
+            || rule.required_types.len() > MAX_RULE_TYPE_CLASSES
+        {
+            return Err(ServerError::BadRequest(format!(
+                "rule `{rule_id}` exceeds maximum of {MAX_RULE_TYPE_CLASSES} type class entries"
+            )));
+        }
+        if !rule.base_score.is_finite() || !(0.0..=1.0).contains(&rule.base_score) {
+            return Err(ServerError::BadRequest(format!(
+                "rule `{rule_id}` has invalid base_score: must be finite and within 0.0..=1.0"
+            )));
+        }
+        if !rule.type_match_bonus.is_finite() || !(0.0..=0.5).contains(&rule.type_match_bonus) {
+            return Err(ServerError::BadRequest(format!(
+                "rule `{rule_id}` has invalid type_match_bonus: must be finite and within 0.0..=0.5"
+            )));
+        }
+    }
+
+    pack.compile().map_err(|err| match err {
+        unbak_classify::ClassifyError::InvalidRulePattern { rule_id, reason } => {
+            ServerError::BadRequest(format!(
+                "invalid regex pattern for rule `{rule_id}`: {reason}"
+            ))
+        }
+        unbak_classify::ClassifyError::InvalidConfig { reason } => {
+            ServerError::BadRequest(format!("invalid rule pack configuration: {reason}"))
+        }
+    })?;
+
+    Ok(())
 }
 
 #[cfg(test)]

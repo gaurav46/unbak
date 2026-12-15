@@ -39,9 +39,14 @@ Start here for repository-wide rules and CI-enforced checks.
 
 Enable the versioned native Git hooks once per clone with `git config core.hooksPath .githooks`
 (configured automatically by `bash .agents/install.sh`). They run staged checks on `pre-commit`
-(`cargo fmt --all --check`, `cd ui && npm run format:check && npm run lint`, `docs/deck/build.py`
-freshness, and offline `lychee`), enforce DCO `Signed-off-by` on `commit-msg`, and run
-`cargo clippy`, `cargo deny --all-features --locked check`, and `cd ui && npm run typecheck` on `pre-push`.
+(`cargo fmt --all --check` for workspace and `fuzz/`, `cd ui && npm run format:check && npm run lint`,
+`docs/deck/build.py` freshness, `deploy/dev` Python unit tests, `check_doc_sync.py`, and required offline
+`lychee` for Markdown commits), enforce DCO `Signed-off-by` on `commit-msg`, and run path-scoped static
+checks on `pre-push` (`cargo clippy`, `cargo deny --all-features --locked check`, and
+`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`; `fuzz/` `clippy`
+and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes; `cd ui && npm run typecheck`;
+`.github/scripts/` workflow/container/release policy checks and unit tests; and
+`python3 deploy/helm/verify_render.py`).
 
 Before pushing or opening a PR, run the active checks enforced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
 (also listed in [docs/ci.md#pre-pr-verification-commands](docs/ci.md#pre-pr-verification-commands)):
@@ -64,6 +69,7 @@ cargo deny --manifest-path fuzz/Cargo.toml --all-features --config deny.toml che
 ```bash
 cd ui
 npm ci
+npm run gen:api:check
 npm run format:check   # auto-format locally with: npm run format
 npm run lint
 npm run typecheck
@@ -78,6 +84,7 @@ npm run test:e2e
 ```bash
 python3 docs/deck/build.py
 git diff --exit-code -- docs/deck/unbak-plan.html
+python3 .github/scripts/check_doc_sync.py
 lychee --offline --no-progress './**/*.md'
 ```
 
@@ -92,7 +99,17 @@ python3 deploy/helm/verify_render.py
 ```bash
 python3 .github/scripts/check_workflow_timeouts.py
 python3 .github/scripts/check_workflow_pins.py
+python3 .github/scripts/check_container_pins.py
+python3 .github/scripts/check_release_version.py
 python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+```
+
+Before tagging a `v*` release, verify all manifests match the target version (`python3 .github/scripts/check_release_version.py <version>`). See [docs/ci.md#release-workflow-and-local-container-builds](docs/ci.md#release-workflow-and-local-container-builds) for the staged OCI promotion flow and `sha256sum -c SHA256SUMS` / `cosign verify-blob` / `gh attestation verify` commands covering binary archives and all five SBOMs.
+
+### Deploy scripts (`deploy-scripts` job)
+
+```bash
+python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v
 ```
 
 ### Integration smoke, commits & PR titles

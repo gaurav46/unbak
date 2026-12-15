@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 
 # Multi-stage distroless container image for unbak-server and unbak-worker.
 #
@@ -9,15 +9,14 @@
 # Both targets run as non-root UID/GID 65532:65532 on gcr.io/distroless/cc-debian12:nonroot
 # and are compatible with readOnlyRootFilesystem: true and dropped ALL capabilities.
 
-ARG RUST_VERSION=1.100.0
-ARG RUST_IMAGE=rust:${RUST_VERSION}-bookworm
+ARG RUST_IMAGE=rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
 
 FROM ${RUST_IMAGE} AS builder
 
 WORKDIR /src
 
 # Copy workspace manifests, crates, and SQL migrations (embedded by unbak-server).
-# Omit rust-toolchain.toml because the base image pins Rust ${RUST_VERSION} and does not need rustfmt/clippy.
+# Omit rust-toolchain.toml because the base image pins Rust 1.100.0 and does not need rustfmt/clippy.
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY migrations ./migrations
@@ -42,7 +41,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && cp /src/target/release/unbak-worker /out/unbak-worker \
     && strip /out/unbak-worker
 
-FROM gcr.io/distroless/cc-debian12:nonroot AS unbak-server
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS unbak-server
 
 LABEL org.opencontainers.image.source="https://github.com/gaurav46/unbak" \
       org.opencontainers.image.licenses="Apache-2.0" \
@@ -56,7 +55,7 @@ EXPOSE 8080
 
 ENTRYPOINT ["/usr/local/bin/unbak-server"]
 
-FROM gcr.io/distroless/cc-debian12:nonroot AS unbak-worker
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS unbak-worker
 
 LABEL org.opencontainers.image.source="https://github.com/gaurav46/unbak" \
       org.opencontainers.image.licenses="Apache-2.0" \

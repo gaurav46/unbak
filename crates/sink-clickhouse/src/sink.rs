@@ -2,8 +2,8 @@
 //! insert/commit credentials, [`unbak_core::ByteBudget`]-bounded Native encoding, and
 //! deterministic deduplication tokens.
 
-use std::collections::HashMap;
-use std::sync::RwLock;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,13 +11,15 @@ use futures::StreamExt;
 use reqwest::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode, Url};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 use unbak_core::{
     BudgetPermit, CommitInfo, Ctx, Error, MAX_BUDGET_CAPACITY, Partition, PartitionWrite, Result,
     RunId, SendableBatchStream, Sensitive, Sink, StageHandle, TableId, TargetSchema, TypeMapper,
     WriteMode, Zeroizing, validate_commit_writes,
 };
 
-use crate::native::PreparedNativeBlock;
+use crate::native::{CachedNativeSchema, PreparedNativeBlock};
 use crate::type_mapper::{
     ClickHouseTypeMapper, build_create_table_ddl, build_stage_table_ddl, quote_ident,
     sanitize_run_id_segment, validate_ident,
@@ -40,6 +42,9 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default `non_replicated_deduplication_window` attached to standalone `MergeTree` stage tables
 /// so retried batches with the same `insert_deduplication_token` are ignored idempotently.
 pub const DEFAULT_DEDUP_WINDOW: u64 = 1000;
+
+/// Default maximum number of concurrent in-flight HTTP `INSERT` flushes per partition write.
+pub const DEFAULT_MAX_IN_FLIGHT_FLUSHES: usize = 2;
 
 /// Maximum bytes drained from a 2xx response body to preserve HTTP/1.1 keep-alive reuse without
 /// unbounded allocation.
@@ -108,11 +113,14 @@ pub struct ClickHouseConfig {
     /// MergeTree `non_replicated_deduplication_window` configured on staging tables (`0` disables
     /// the setting).
     pub non_replicated_deduplication_window: u64,
+    /// Maximum number of concurrent HTTP `INSERT` flush requests kept in flight per partition
+    /// write (minimum `1`, default [`DEFAULT_MAX_IN_FLIGHT_FLUSHES`]).
+    pub max_in_flight_flushes: usize,
 }
 
 impl ClickHouseConfig {
     /// Construct a [`ClickHouseConfig`] with default batch budget, target insert size, timeout,
-    /// and dedup window.
+    /// dedup window, and in-flight flush concurrency.
     pub fn new(endpoint: impl Into<String>, database: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
@@ -123,6 +131,7 @@ impl ClickHouseConfig {
             target_insert_bytes: DEFAULT_TARGET_INSERT_BYTES,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             non_replicated_deduplication_window: DEFAULT_DEDUP_WINDOW,
+            max_in_flight_flushes: DEFAULT_MAX_IN_FLIGHT_FLUSHES,
         }
     }
 
@@ -167,6 +176,13 @@ impl ClickHouseConfig {
     #[must_use]
     pub fn with_deduplication_window(mut self, window: u64) -> Self {
         self.non_replicated_deduplication_window = window;
+        self
+    }
+
+    /// Override the maximum number of concurrent in-flight HTTP `INSERT` flushes per partition.
+    #[must_use]
+    pub fn with_max_in_flight_flushes(mut self, max_in_flight: usize) -> Self {
+        self.max_in_flight_flushes = max_in_flight;
         self
     }
 }
@@ -220,11 +236,32 @@ impl PendingPayload {
         }
     }
 
+    #[cfg(test)]
     async fn reserve_for_block(
         &mut self,
         ctx: &Ctx,
         block_bytes: usize,
         flush_threshold: usize,
+    ) -> Result<()> {
+        let mut in_flight = JoinSet::new();
+        let mut totals = WriteTotals::default();
+        self.reserve_for_block_with_in_flight(
+            ctx,
+            block_bytes,
+            flush_threshold,
+            &mut in_flight,
+            &mut totals,
+        )
+        .await
+    }
+
+    async fn reserve_for_block_with_in_flight(
+        &mut self,
+        ctx: &Ctx,
+        block_bytes: usize,
+        flush_threshold: usize,
+        in_flight: &mut JoinSet<Result<CompletedFlush>>,
+        totals: &mut WriteTotals,
     ) -> Result<()> {
         let budget_capacity = ctx.budget().capacity();
         let required_len = self.payload.len().checked_add(block_bytes).ok_or_else(|| {
@@ -249,10 +286,8 @@ impl PendingPayload {
             } else {
                 flush_threshold
             };
-            let permit = ctx
-                .budget()
-                .acquire_cancellable(upfront, ctx.cancel())
-                .await?;
+            let permit =
+                acquire_cancellable_with_in_flight(ctx, upfront, in_flight, totals).await?;
             self.push_permit(permit)?;
         } else {
             // When `flush_threshold > budget_capacity` (tight worker budget), acquire only the
@@ -274,10 +309,9 @@ impl PendingPayload {
 
             let required_extra = required_len.saturating_sub(self.permit_bytes());
             if required_extra > 0 {
-                let permit = ctx
-                    .budget()
-                    .acquire_cancellable(required_extra, ctx.cancel())
-                    .await?;
+                let permit =
+                    acquire_cancellable_with_in_flight(ctx, required_extra, in_flight, totals)
+                        .await?;
                 self.push_permit(permit)?;
             }
 
@@ -311,12 +345,96 @@ impl PendingPayload {
     }
 }
 
+struct CompletedFlush {
+    flush_idx: u64,
+    rows: u64,
+    bytes: u64,
+    dedup_token: String,
+}
+
 #[derive(Default)]
 struct WriteTotals {
-    flush_idx: u64,
+    next_flush_idx: u64,
     rows_written: u64,
     bytes_written: u64,
-    artifact_ids: Vec<String>,
+    completed_artifacts: BTreeMap<u64, String>,
+}
+
+impl WriteTotals {
+    fn record_flush(
+        &mut self,
+        joined: std::result::Result<Result<CompletedFlush>, tokio::task::JoinError>,
+    ) -> Result<()> {
+        let completed = joined.map_err(|_| {
+            Error::transient("sink-clickhouse::write", "in-flight insert task aborted")
+        })??;
+        self.rows_written = self
+            .rows_written
+            .checked_add(completed.rows)
+            .ok_or_else(|| {
+                Error::data("sink-clickhouse::write", "partition rows_written overflow")
+            })?;
+        self.bytes_written = self
+            .bytes_written
+            .checked_add(completed.bytes)
+            .ok_or_else(|| {
+                Error::data("sink-clickhouse::write", "partition bytes_written overflow")
+            })?;
+        self.completed_artifacts
+            .insert(completed.flush_idx, completed.dedup_token);
+        Ok(())
+    }
+
+    fn into_artifact_ids(self) -> Vec<String> {
+        self.completed_artifacts.into_values().collect()
+    }
+}
+
+async fn acquire_cancellable_with_in_flight(
+    ctx: &Ctx,
+    bytes: usize,
+    in_flight: &mut JoinSet<Result<CompletedFlush>>,
+    totals: &mut WriteTotals,
+) -> Result<BudgetPermit> {
+    let acquire_fut = ctx.budget().acquire_cancellable(bytes, ctx.cancel());
+    tokio::pin!(acquire_fut);
+
+    loop {
+        tokio::select! {
+            biased;
+            () = ctx.cancel().cancelled() => return Err(Error::Cancelled),
+            Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
+                totals.record_flush(joined)?;
+            }
+            res = &mut acquire_fut => return res,
+        }
+    }
+}
+
+async fn drain_in_flight(
+    ctx: &Ctx,
+    in_flight: &mut JoinSet<Result<CompletedFlush>>,
+    totals: &mut WriteTotals,
+) -> Result<()> {
+    while !in_flight.is_empty() {
+        let joined = tokio::select! {
+            biased;
+            () = ctx.cancel().cancelled() => return Err(Error::Cancelled),
+            Some(res) = in_flight.join_next() => res,
+        };
+        totals.record_flush(joined)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+struct EncodingHook(Arc<dyn Fn() + Send + Sync>);
+
+#[cfg(test)]
+impl std::fmt::Debug for EncodingHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EncodingHook(..)")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -334,6 +452,8 @@ pub struct ClickHouseSink {
     client: Client,
     type_mapper: ClickHouseTypeMapper,
     stages: RwLock<HashMap<String, StageMeta>>,
+    #[cfg(test)]
+    encoding_hook: Option<EncodingHook>,
 }
 
 impl ClickHouseSink {
@@ -342,8 +462,8 @@ impl ClickHouseSink {
     /// # Errors
     /// Returns [`Error::InvalidInput`] if `endpoint` is not a valid `http://` or `https://` URL
     /// without embedded userinfo, `database` fails identifier validation, `batch_budget_bytes` or
-    /// `target_insert_bytes` is zero or exceeds [`MAX_BUDGET_CAPACITY`], or any configured
-    /// credential contains invalid HTTP header bytes.
+    /// `target_insert_bytes` is zero or exceeds [`MAX_BUDGET_CAPACITY`], `max_in_flight_flushes`
+    /// is zero, or any configured credential contains invalid HTTP header bytes.
     pub fn new(mut config: ClickHouseConfig) -> Result<Self> {
         let base_url = Url::parse(&config.endpoint).map_err(|_| {
             Error::data(
@@ -403,6 +523,13 @@ impl ClickHouseSink {
         }
         config.target_insert_bytes = config.target_insert_bytes.min(config.batch_budget_bytes);
 
+        if config.max_in_flight_flushes == 0 {
+            return Err(Error::data(
+                "ClickHouseSink::new",
+                "max_in_flight_flushes must be at least 1",
+            ));
+        }
+
         if let Some(creds) = &config.insert_credentials {
             validate_credentials_headers(creds)?;
         }
@@ -423,7 +550,15 @@ impl ClickHouseSink {
             client,
             type_mapper: ClickHouseTypeMapper,
             stages: RwLock::new(HashMap::new()),
+            #[cfg(test)]
+            encoding_hook: None,
         })
+    }
+
+    #[cfg(test)]
+    fn with_encoding_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.encoding_hook = Some(EncodingHook(hook));
+        self
     }
 
     /// Borrow the sink's configuration.
@@ -543,18 +678,13 @@ impl ClickHouseSink {
         check_http_response(context, response).await
     }
 
-    async fn post_native_block(
+    fn build_insert_request(
         &self,
-        ctx: &Ctx,
         insert_base_url: &Url,
         dedup_token: &str,
         payload: Vec<u8>,
-    ) -> Result<()> {
+    ) -> Result<reqwest::Request> {
         let context = "sink-clickhouse::write";
-        if ctx.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-
         let mut url = insert_base_url.clone();
         url.query_pairs_mut()
             .append_pair("insert_deduplication_token", dedup_token);
@@ -571,24 +701,47 @@ impl ClickHouseSink {
             context,
         )?;
 
-        let response = tokio::select! {
-            biased;
-            () = ctx.cancel().cancelled() => return Err(Error::Cancelled),
-            res = req.send() => res,
-        }
-        .map_err(|err| classify_transport_error(context, &err))?;
-
-        check_http_response(context, response).await
+        req.build()
+            .map_err(|err| classify_transport_error(context, &err))
     }
 
-    async fn flush_pending_payload(
+    #[cfg(test)]
+    async fn post_native_block(
+        &self,
+        ctx: &Ctx,
+        insert_base_url: &Url,
+        dedup_token: &str,
+        payload: Vec<u8>,
+    ) -> Result<()> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let request = self.build_insert_request(insert_base_url, dedup_token, payload)?;
+        execute_insert_request(&self.client, ctx.cancel(), request).await
+    }
+
+    async fn dispatch_pending_payload(
         &self,
         ctx: &Ctx,
         insert_base_url: &Url,
         part_hex: &str,
         pending: &mut PendingPayload,
+        in_flight: &mut JoinSet<Result<CompletedFlush>>,
         totals: &mut WriteTotals,
     ) -> Result<()> {
+        while in_flight.len() >= self.config.max_in_flight_flushes {
+            let joined = tokio::select! {
+                biased;
+                () = ctx.cancel().cancelled() => return Err(Error::Cancelled),
+                Some(res) = in_flight.join_next() => res,
+            };
+            totals.record_flush(joined)?;
+        }
+
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
         let body = std::mem::take(&mut pending.payload);
         let mut permit = pending.permit.take();
         if let Some(p) = permit.as_mut() {
@@ -599,32 +752,252 @@ impl ClickHouseSink {
         }
         let flushed_rows = std::mem::take(&mut pending.rows);
         let flushed_bytes = std::mem::take(&mut pending.bytes);
-        let dedup_token = format!("{part_hex}-{}", totals.flush_idx);
-
-        let post_res = self
-            .post_native_block(ctx, insert_base_url, &dedup_token, body)
-            .await;
-        drop(permit);
-        post_res?;
-
-        totals.rows_written = totals
-            .rows_written
-            .checked_add(flushed_rows)
-            .ok_or_else(|| {
-                Error::data("sink-clickhouse::write", "partition rows_written overflow")
-            })?;
-        totals.bytes_written =
-            totals
-                .bytes_written
-                .checked_add(flushed_bytes)
-                .ok_or_else(|| {
-                    Error::data("sink-clickhouse::write", "partition bytes_written overflow")
-                })?;
-        totals.flush_idx = totals.flush_idx.checked_add(1).ok_or_else(|| {
+        let flush_idx = totals.next_flush_idx;
+        totals.next_flush_idx = totals.next_flush_idx.checked_add(1).ok_or_else(|| {
             Error::data("sink-clickhouse::write", "partition flush index overflow")
         })?;
-        totals.artifact_ids.push(dedup_token);
+        let dedup_token = format!("{part_hex}-{flush_idx}");
+
+        // Build the authenticated `reqwest::Request` per flush before spawning so plaintext
+        // credentials are never cached in unzeroized `HeaderValue` fields.
+        let request = self.build_insert_request(insert_base_url, &dedup_token, body)?;
+        let client = self.client.clone();
+        let cancel = ctx.cancel().clone();
+
+        in_flight.spawn(async move {
+            let post_res = execute_insert_request(&client, &cancel, request).await;
+            drop(permit);
+            post_res?;
+            Ok(CompletedFlush {
+                flush_idx,
+                rows: flushed_rows,
+                bytes: flushed_bytes,
+                dedup_token,
+            })
+        });
+
         Ok(())
+    }
+
+    async fn write_inner(
+        &self,
+        ctx: &Ctx,
+        handle: &StageHandle,
+        part: &Partition,
+        mut batches: SendableBatchStream,
+        in_flight: &mut JoinSet<Result<CompletedFlush>>,
+    ) -> Result<PartitionWrite> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        validate_ident(&handle.stage_id, "stage_table")?;
+
+        let insert_base_url = self.build_insert_base_url(&handle.stage_id)?;
+        let primary_key: Arc<[String]> = Arc::from(self.lookup_stage_pk(&handle.stage_id));
+        let part_hex = part.id.to_hex();
+        let budget_capacity = ctx.budget().capacity();
+        // Flush boundaries depend solely on fixed sink configuration and input blocks (never on
+        // worker budget capacity or runtime contention) so retries emit identical payloads and
+        // `insert_deduplication_token`s (ADR 0010).
+        let flush_threshold = self
+            .config
+            .target_insert_bytes
+            .min(self.config.batch_budget_bytes);
+
+        let mut totals = WriteTotals::default();
+        let mut pending = PendingPayload::default();
+        let mut schema_cache: Option<Arc<CachedNativeSchema>> = None;
+
+        loop {
+            let next_item = loop {
+                tokio::select! {
+                    biased;
+                    () = ctx.cancel().cancelled() => return Err(Error::Cancelled),
+                    Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
+                        totals.record_flush(joined)?;
+                    }
+                    item = batches.next() => break item,
+                }
+            };
+
+            let Some(batch_result) = next_item else {
+                break;
+            };
+            let batch = batch_result?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+
+            let mode = handle.mode;
+            let pk_for_prepare = Arc::clone(&primary_key);
+            let cached_for_prepare = schema_cache.take();
+            let (batch, cached_schema, block_bytes, rows) =
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    let cached_schema = match cached_for_prepare {
+                        Some(cached) if cached.matches(batch.schema_ref()) => cached,
+                        _ => Arc::new(CachedNativeSchema::prepare(
+                            batch.schema_ref(),
+                            mode,
+                            &pk_for_prepare,
+                        )?),
+                    };
+                    let prepared =
+                        PreparedNativeBlock::prepare_with_schema(&batch, &cached_schema)?;
+                    let block_bytes = prepared.encoded_bytes();
+                    let rows = prepared.rows();
+                    Ok((batch, cached_schema, block_bytes, rows))
+                })
+                .await
+                .map_err(|_| {
+                    Error::transient("sink-clickhouse::write", "native encoder task aborted")
+                })??;
+            schema_cache = Some(Arc::clone(&cached_schema));
+
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+
+            if block_bytes > self.config.batch_budget_bytes {
+                return Err(Error::BudgetExceeded {
+                    requested: block_bytes,
+                    capacity: self.config.batch_budget_bytes,
+                });
+            }
+            if block_bytes > budget_capacity {
+                return Err(Error::BudgetExceeded {
+                    requested: block_bytes,
+                    capacity: budget_capacity,
+                });
+            }
+
+            let block_bytes_u64 = u64::try_from(block_bytes).map_err(|_| {
+                Error::data("sink-clickhouse::write", "encoded block length exceeds u64")
+            })?;
+
+            let combined = pending.payload.len().checked_add(block_bytes);
+            let would_exceed = combined.is_none_or(|total| total > flush_threshold);
+            if !pending.is_empty() && would_exceed {
+                self.dispatch_pending_payload(
+                    ctx,
+                    &insert_base_url,
+                    &part_hex,
+                    &mut pending,
+                    in_flight,
+                    &mut totals,
+                )
+                .await?;
+            } else if let Some(total) = combined
+                && total > budget_capacity
+            {
+                // Fail fast rather than self-deadlocking when a deterministic coalesced flush
+                // exceeds the worker's ByteBudget capacity.
+                return Err(Error::BudgetExceeded {
+                    requested: total,
+                    capacity: budget_capacity,
+                });
+            }
+
+            if flush_threshold > budget_capacity {
+                // Drain in-flight flushes before entering the tight-budget incremental reservation
+                // path so held in-flight permits cannot contend with incremental growth.
+                drain_in_flight(ctx, in_flight, &mut totals).await?;
+            }
+
+            pending
+                .reserve_for_block_with_in_flight(
+                    ctx,
+                    block_bytes,
+                    flush_threshold,
+                    in_flight,
+                    &mut totals,
+                )
+                .await?;
+
+            // Move `batch`, `pending.payload`, and `pending.permit` into the blocking task so
+            // cancelling or dropping this future never releases permits while the blocking thread
+            // holds memory.
+            #[cfg(test)]
+            let hook = self.encoding_hook.as_ref().map(|h| Arc::clone(&h.0));
+            pending = tokio::task::spawn_blocking(move || -> Result<PendingPayload> {
+                #[cfg(test)]
+                if let Some(hook) = hook {
+                    hook();
+                }
+                let prepared = PreparedNativeBlock::from_prepared_parts(
+                    &batch,
+                    &cached_schema,
+                    block_bytes,
+                    rows,
+                )?;
+                prepared.append_to(&mut pending.payload)?;
+                pending.rows = pending.rows.checked_add(rows).ok_or_else(|| {
+                    Error::data("sink-clickhouse::write", "partition rows_written overflow")
+                })?;
+                pending.bytes = pending.bytes.checked_add(block_bytes_u64).ok_or_else(|| {
+                    Error::data("sink-clickhouse::write", "partition bytes_written overflow")
+                })?;
+                Ok(pending)
+            })
+            .await
+            .map_err(|_| {
+                Error::transient("sink-clickhouse::write", "native encoder task aborted")
+            })??;
+
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+
+            if pending.payload.len() >= flush_threshold {
+                self.dispatch_pending_payload(
+                    ctx,
+                    &insert_base_url,
+                    &part_hex,
+                    &mut pending,
+                    in_flight,
+                    &mut totals,
+                )
+                .await?;
+            }
+        }
+
+        if !pending.is_empty() {
+            self.dispatch_pending_payload(
+                ctx,
+                &insert_base_url,
+                &part_hex,
+                &mut pending,
+                in_flight,
+                &mut totals,
+            )
+            .await?;
+        }
+
+        drain_in_flight(ctx, in_flight, &mut totals).await?;
+
+        let rows_written = totals.rows_written;
+        let bytes_written = totals.bytes_written;
+        let artifact_ids = totals.into_artifact_ids();
+
+        tracing::debug!(
+            run_id = %ctx.run_id(),
+            stage_table = %handle.stage_id,
+            partition_id = %part_hex,
+            rows_written,
+            bytes_written,
+            flushes = artifact_ids.len(),
+            "completed ClickHouse partition write"
+        );
+
+        Ok(PartitionWrite {
+            partition_id: part.id,
+            rows_written,
+            bytes_written,
+            artifact_ids,
+        })
     }
 
     fn record_stage_meta(&self, stage_id: String, meta: StageMeta) {
@@ -736,134 +1109,16 @@ impl Sink for ClickHouseSink {
         ctx: &Ctx,
         handle: &StageHandle,
         part: &Partition,
-        mut batches: SendableBatchStream,
+        batches: SendableBatchStream,
     ) -> Result<PartitionWrite> {
-        if ctx.is_cancelled() {
-            return Err(Error::Cancelled);
+        let mut in_flight = JoinSet::new();
+        let result = self
+            .write_inner(ctx, handle, part, batches, &mut in_flight)
+            .await;
+        if result.is_err() {
+            in_flight.shutdown().await;
         }
-        validate_ident(&handle.stage_id, "stage_table")?;
-
-        let insert_base_url = self.build_insert_base_url(&handle.stage_id)?;
-        let primary_key = self.lookup_stage_pk(&handle.stage_id);
-        let part_hex = part.id.to_hex();
-        let budget_capacity = ctx.budget().capacity();
-        // Flush boundaries depend solely on fixed sink configuration and input blocks (never on
-        // worker budget capacity or runtime contention) so retries emit identical payloads and
-        // `insert_deduplication_token`s (ADR 0010).
-        let flush_threshold = self
-            .config
-            .target_insert_bytes
-            .min(self.config.batch_budget_bytes);
-
-        let mut totals = WriteTotals::default();
-        let mut pending = PendingPayload::default();
-
-        loop {
-            let next_item = tokio::select! {
-                biased;
-                () = ctx.cancel().cancelled() => return Err(Error::Cancelled),
-                item = batches.next() => item,
-            };
-
-            let Some(batch_result) = next_item else {
-                break;
-            };
-            let batch = batch_result?;
-            if batch.num_rows() == 0 {
-                continue;
-            }
-
-            if ctx.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-
-            let prepared = PreparedNativeBlock::prepare(&batch, handle.mode, &primary_key)?;
-            let block_bytes = prepared.encoded_bytes();
-            if block_bytes > self.config.batch_budget_bytes {
-                return Err(Error::BudgetExceeded {
-                    requested: block_bytes,
-                    capacity: self.config.batch_budget_bytes,
-                });
-            }
-            if block_bytes > budget_capacity {
-                return Err(Error::BudgetExceeded {
-                    requested: block_bytes,
-                    capacity: budget_capacity,
-                });
-            }
-
-            let block_bytes_u64 = u64::try_from(block_bytes).map_err(|_| {
-                Error::data("sink-clickhouse::write", "encoded block length exceeds u64")
-            })?;
-
-            let combined = pending.payload.len().checked_add(block_bytes);
-            let would_exceed = combined.is_none_or(|total| total > flush_threshold);
-            if !pending.is_empty() && would_exceed {
-                self.flush_pending_payload(
-                    ctx,
-                    &insert_base_url,
-                    &part_hex,
-                    &mut pending,
-                    &mut totals,
-                )
-                .await?;
-            } else if let Some(total) = combined
-                && total > budget_capacity
-            {
-                // Fail fast rather than self-deadlocking when a deterministic coalesced flush
-                // exceeds the worker's ByteBudget capacity.
-                return Err(Error::BudgetExceeded {
-                    requested: total,
-                    capacity: budget_capacity,
-                });
-            }
-
-            pending
-                .reserve_for_block(ctx, block_bytes, flush_threshold)
-                .await?;
-
-            prepared.append_to(&mut pending.payload)?;
-
-            pending.rows = pending.rows.checked_add(prepared.rows()).ok_or_else(|| {
-                Error::data("sink-clickhouse::write", "partition rows_written overflow")
-            })?;
-            pending.bytes = pending.bytes.checked_add(block_bytes_u64).ok_or_else(|| {
-                Error::data("sink-clickhouse::write", "partition bytes_written overflow")
-            })?;
-
-            if pending.payload.len() >= flush_threshold {
-                self.flush_pending_payload(
-                    ctx,
-                    &insert_base_url,
-                    &part_hex,
-                    &mut pending,
-                    &mut totals,
-                )
-                .await?;
-            }
-        }
-
-        if !pending.is_empty() {
-            self.flush_pending_payload(ctx, &insert_base_url, &part_hex, &mut pending, &mut totals)
-                .await?;
-        }
-
-        tracing::debug!(
-            run_id = %ctx.run_id(),
-            stage_table = %handle.stage_id,
-            partition_id = %part_hex,
-            rows_written = totals.rows_written,
-            bytes_written = totals.bytes_written,
-            flushes = totals.artifact_ids.len(),
-            "completed ClickHouse partition write"
-        );
-
-        Ok(PartitionWrite {
-            partition_id: part.id,
-            rows_written: totals.rows_written,
-            bytes_written: totals.bytes_written,
-            artifact_ids: totals.artifact_ids,
-        })
+        result
     }
 
     async fn commit(
@@ -954,6 +1209,26 @@ impl Sink for ClickHouseSink {
     fn type_mapper(&self) -> &dyn TypeMapper {
         &self.type_mapper
     }
+}
+
+async fn execute_insert_request(
+    client: &Client,
+    cancel: &CancellationToken,
+    request: reqwest::Request,
+) -> Result<()> {
+    let context = "sink-clickhouse::write";
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+
+    let response = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(Error::Cancelled),
+        res = client.execute(request) => res,
+    }
+    .map_err(|err| classify_transport_error(context, &err))?;
+
+    check_http_response(context, response).await
 }
 
 fn classify_transport_error(context: &'static str, err: &reqwest::Error) -> Error {
@@ -1107,8 +1382,23 @@ mod tests {
         .unwrap();
         assert_eq!(custom_target.config().target_insert_bytes, 8 * 1024 * 1024);
         assert_eq!(DEFAULT_TARGET_INSERT_BYTES, 16 * 1024 * 1024);
+        assert_eq!(DEFAULT_MAX_IN_FLIGHT_FLUSHES, 2);
+        assert_eq!(custom_target.config().max_in_flight_flushes, 2);
 
-        // Invalid URL syntax and oversized/zero budgets rejected.
+        let custom_in_flight = ClickHouseSink::new(
+            ClickHouseConfig::new("http://127.0.0.1:8123", "default").with_max_in_flight_flushes(4),
+        )
+        .unwrap();
+        assert_eq!(custom_in_flight.config().max_in_flight_flushes, 4);
+
+        // Invalid URL syntax, zero in-flight concurrency, and oversized/zero budgets rejected.
+        assert!(
+            ClickHouseSink::new(
+                ClickHouseConfig::new("http://127.0.0.1:8123", "default")
+                    .with_max_in_flight_flushes(0)
+            )
+            .is_err()
+        );
         assert!(ClickHouseSink::new(ClickHouseConfig::new(":::not-a-url", "default")).is_err());
         assert!(
             ClickHouseSink::new(
@@ -1483,5 +1773,112 @@ mod tests {
         }
         drop(upfront_pending);
         assert_eq!(large_budget.stats().in_use, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn write_offloads_native_encoding_and_polls_concurrent_task_on_single_threaded_runtime() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+
+        use arrow_array::{Int64Array, RecordBatch};
+        use arrow_schema::Schema;
+        use futures::stream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+        use unbak_core::{ByteBudget, PartitionSpec, Projection, Selection};
+        use unbak_types::LogicalType;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let encoding_started = Arc::new(Notify::new());
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let hook_started = Arc::clone(&encoding_started);
+        let hook_rx = Arc::clone(&release_rx);
+        let sink = ClickHouseSink::new(ClickHouseConfig::new(format!("http://{addr}"), "default"))
+            .unwrap()
+            .with_encoding_hook(Arc::new(move || {
+                hook_started.notify_one();
+                // Block this OS thread until the concurrent async task on the single-threaded
+                // Tokio runtime has been polled and sends the release signal.
+                let _ = hook_rx.lock().unwrap().recv();
+            }));
+
+        let schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).unwrap(),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3, 4]))],
+        )
+        .unwrap();
+
+        let table = TableId::new("default", "events");
+        let sel = Selection::new(
+            table.clone(),
+            Projection::new(vec!["id".to_owned()]).unwrap(),
+        );
+        let part = Partition::new(
+            "test",
+            sel,
+            PartitionSpec::Range {
+                ordinal: 0,
+                start_offset: 0,
+                end_offset: 4,
+            },
+            None,
+        );
+        let handle = StageHandle {
+            stage_id: "__unbak_stage_run_blocking_events".to_owned(),
+            target_table: table,
+            mode: WriteMode::Raw,
+        };
+        let budget = Arc::new(ByteBudget::new(64 * 1024).unwrap());
+        let ctx = Ctx::new(
+            RunId::new("run-blocking"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+
+        let polled_during_encoding = Arc::new(AtomicBool::new(false));
+        let polled_flag = Arc::clone(&polled_during_encoding);
+        let concurrent_task = tokio::spawn(async move {
+            encoding_started.notified().await;
+            polled_flag.store(true, Ordering::SeqCst);
+            release_tx.send(()).unwrap();
+        });
+
+        let write_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            sink.write(
+                &ctx,
+                &handle,
+                &part,
+                Box::pin(stream::iter(vec![Ok(batch)])),
+            ),
+        )
+        .await
+        .expect("single-threaded runtime must poll concurrent task while Native encoding runs on blocking thread")
+        .unwrap();
+
+        concurrent_task.await.unwrap();
+        let _ = server_task.await;
+
+        assert!(polled_during_encoding.load(Ordering::SeqCst));
+        assert_eq!(write_res.rows_written, 4);
+        assert_eq!(budget.stats().in_use, 0);
     }
 }

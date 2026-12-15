@@ -1,0 +1,730 @@
+//! Integration tests for the persisted schema drift ledger, pipeline drift gates,
+//! `SchemaDriftDetected` realtime broadcast, RBAC/audit enforcement, and policy auto-resolution.
+
+#![forbid(unsafe_code)]
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use unbak_server::events::RealtimeEventKind;
+use unbak_server::models::{
+    AuditVerifyResponse, CatalogColumnDto, CatalogTableDto, CompleteDiscoveryJobRequest,
+    CompleteDiscoveryJobResponse, DiscoveryJob, DriftPolicy, DryRunResponse,
+    LeaseDiscoveryJobResponse, LoginResponse, Pipeline, Policy, PolicyVersion, Role, Run,
+    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+};
+use unbak_server::{
+    AppState, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
+    run_scheduler_tick, secret_string,
+};
+use uuid::Uuid;
+
+async fn send_json(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let req = match body {
+        Some(val) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(val.to_string()))
+            .expect("request"),
+        None => builder.body(Body::empty()).expect("request"),
+    };
+
+    let resp = app.clone().oneshot(req).await.expect("oneshot");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("read body");
+    let json_val = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    (status, json_val)
+}
+
+async fn create_and_login(
+    app: &Router,
+    store: &InMemoryStore,
+    username: &str,
+    password: &str,
+    roles: Vec<Role>,
+) -> String {
+    let hash = hash_password_async(secret_string(password))
+        .await
+        .expect("hash password");
+    store
+        .create_user(NewUser {
+            username: username.to_owned(),
+            display_name: format!("Synthetic {username}"),
+            password_hash: hash,
+            roles,
+        })
+        .await
+        .expect("create user");
+
+    let (status, body) = send_json(
+        app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": username, "password": password })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let login: LoginResponse = serde_json::from_value(body).expect("login response");
+    login.access_token
+}
+
+fn col(
+    ordinal: u32,
+    name: &str,
+    native_type: &str,
+    logical_type: &str,
+    nullable: bool,
+    is_primary_key: bool,
+) -> CatalogColumnDto {
+    CatalogColumnDto {
+        id: Uuid::new_v4(),
+        ordinal,
+        name: name.to_owned(),
+        native_type: native_type.to_owned(),
+        logical_type: logical_type.to_owned(),
+        nullable,
+        is_primary_key,
+        unsupported_reason: None,
+        classification_label: None,
+        description: None,
+    }
+}
+
+async fn run_discovery(
+    app: &Router,
+    admin_tok: &str,
+    operator_tok: &str,
+    conn_id: Uuid,
+    worker_id: &str,
+    snapshot_key: &str,
+    tables: Vec<CatalogTableDto>,
+) -> (
+    DiscoveryJob,
+    CompleteDiscoveryJobRequest,
+    CompleteDiscoveryJobResponse,
+) {
+    let (status, job_val) = send_json(
+        app,
+        Method::POST,
+        &format!("/api/connections/{conn_id}/discover"),
+        Some(admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let job: DiscoveryJob = serde_json::from_value(job_val).expect("job");
+
+    let (status, lease_val) = send_json(
+        app,
+        Method::POST,
+        "/api/worker/discovery/lease",
+        Some(operator_tok),
+        Some(json!({ "worker_id": worker_id, "lease_ttl_secs": 120 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let leased: LeaseDiscoveryJobResponse = serde_json::from_value(lease_val).expect("lease");
+    assert_eq!(leased.lease.expect("leased job").job.id, job.id);
+
+    let complete_req = CompleteDiscoveryJobRequest {
+        worker_id: worker_id.to_owned(),
+        snapshot_key: snapshot_key.to_owned(),
+        database_name: Some("SyntheticClinic".to_owned()),
+        backup_lsn: Some("lsn-1".to_owned()),
+        tables,
+        suggestions: Vec::new(),
+    };
+    let (status, complete_val) = send_json(
+        app,
+        Method::POST,
+        &format!("/api/worker/discovery/{}/complete", job.id),
+        Some(operator_tok),
+        Some(serde_json::to_value(&complete_req).expect("serialize")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let completed: CompleteDiscoveryJobResponse =
+        serde_json::from_value(complete_val).expect("completed");
+    (job, complete_req, completed)
+}
+
+#[tokio::test]
+async fn schema_drift_ledger_pipeline_gates_idempotent_retry_and_auto_resolve() {
+    let store = Arc::new(InMemoryStore::new());
+    let state = AppState::new(store.clone());
+    let events = state.events.clone();
+    let mut events_rx = state.events.subscribe();
+    let app = build_router(state);
+
+    let viewer_tok = create_and_login(
+        &app,
+        &store,
+        "viewer.drift",
+        "SyntheticPass!1234",
+        vec![Role::Viewer],
+    )
+    .await;
+    let steward_tok = create_and_login(
+        &app,
+        &store,
+        "steward.drift",
+        "SyntheticPass!1234",
+        vec![Role::DataSteward],
+    )
+    .await;
+    let approver_tok = create_and_login(
+        &app,
+        &store,
+        "approver.drift",
+        "SyntheticPass!1234",
+        vec![Role::Approver],
+    )
+    .await;
+    let operator_tok = create_and_login(
+        &app,
+        &store,
+        "operator.drift",
+        "SyntheticPass!1234",
+        vec![Role::Operator],
+    )
+    .await;
+    let admin_tok = create_and_login(
+        &app,
+        &store,
+        "admin.drift",
+        "SyntheticPass!1234",
+        vec![Role::Admin],
+    )
+    .await;
+
+    // 1. Create connection and sink.
+    let (status, conn_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "drift-conn",
+            "kind": "mssql_bak",
+            "config": { "path": "/backups/clinic.bak" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn_val["id"].clone()).expect("conn_id");
+
+    let (status, sink_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "drift-sink",
+            "kind": "clickhouse",
+            "config": { "endpoint": "http://127.0.0.1:8123", "database": "clinic_deid" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sink_id: Uuid = serde_json::from_value(sink_val["id"].clone()).expect("sink_id");
+
+    // 2. Discover first snapshot -> zero drift records, zero SchemaDriftDetected events.
+    let snap1_tables = vec![CatalogTableDto {
+        id: Uuid::new_v4(),
+        schema_name: "dbo".to_owned(),
+        table_name: "Patients".to_owned(),
+        primary_key: vec!["patient_id".to_owned()],
+        estimated_rows: Some(100),
+        estimated_bytes: Some(16_384),
+        description: None,
+        columns: vec![
+            col(0, "patient_id", "bigint", "int64", false, true),
+            col(1, "legacy_mrn", "varchar(20)", "utf8", true, false),
+            col(2, "zip_code", "char(5)", "utf8", true, false),
+        ],
+        foreign_keys: Vec::new(),
+    }];
+    let (_job1, _req1, snap1) = run_discovery(
+        &app,
+        &admin_tok,
+        &operator_tok,
+        conn_id,
+        "worker-drift-1",
+        "clinic_20261127.bak",
+        snap1_tables,
+    )
+    .await;
+    assert_eq!(snap1.schema_changes_detected, 0);
+    assert_eq!(snap1.breaking_changes_detected, 0);
+
+    // Drain broadcast events and ensure no SchemaDriftDetected was emitted for snapshot 1.
+    while let Ok(ev) = events_rx.try_recv() {
+        assert_ne!(ev.event.kind, RealtimeEventKind::SchemaDriftDetected);
+    }
+
+    // 3. Author & approve lower-env policy v1 allow-listing patient_id, legacy_mrn, zip_code.
+    let (status, pol_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "Lower-Env Clinical De-ID",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "target_mode": "raw",
+            "environment": "lower-env"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let policy: Policy = serde_json::from_value(pol_val).expect("policy");
+
+    let (status, pv1_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{}/versions", policy.id),
+        Some(&steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "Patients",
+                    "columns": [
+                        { "column": "patient_id", "action": "tokenize", "classification": "phi.direct", "key_name": "patient-key" },
+                        { "column": "legacy_mrn", "action": "tokenize", "classification": "phi.direct", "key_name": "patient-key" },
+                        { "column": "zip_code", "action": "generalize", "classification": "phi.quasi" }
+                    ],
+                    "row_rules": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pv1: PolicyVersion = serde_json::from_value(pv1_val).expect("pv1");
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/policies/{}/versions/{}/submit",
+            policy.id, pv1.version
+        ),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/policies/{}/versions/{}/approve",
+            policy.id, pv1.version
+        ),
+        Some(&approver_tok),
+        Some(json!({ "comment": "Approved v1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 4. Create pipeline without explicit drift_policy -> defaults to block_breaking for lower_env.
+    let (status, pipe_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "clinic-deid-pipe",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "policy_id": policy.id,
+            "policy_version": pv1.version,
+            "target_mode": "raw",
+            "schedule_cron": null
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pipeline: Pipeline = serde_json::from_value(pipe_val).expect("pipeline");
+    assert_eq!(pipeline.drift_policy, DriftPolicy::BlockBreaking);
+
+    // Drain prior events before second snapshot discovery.
+    while events_rx.try_recv().is_ok() {}
+
+    // 5. Discover second snapshot with:
+    //    - dropped column: legacy_mrn (breaking, impacts policy)
+    //    - changed column type: zip_code char(5) -> varchar(10) (breaking, impacts policy)
+    //    - added column: preferred_pronouns (non_breaking, not in allow-list)
+    let snap2_tables = vec![CatalogTableDto {
+        id: Uuid::new_v4(),
+        schema_name: "dbo".to_owned(),
+        table_name: "Patients".to_owned(),
+        primary_key: vec!["patient_id".to_owned()],
+        estimated_rows: Some(120),
+        estimated_bytes: Some(20_480),
+        description: None,
+        columns: vec![
+            col(0, "patient_id", "bigint", "int64", false, true),
+            col(1, "zip_code", "varchar(10)", "utf8", true, false),
+            col(2, "preferred_pronouns", "nvarchar(40)", "utf8", true, false),
+        ],
+        foreign_keys: Vec::new(),
+    }];
+    let (job2, req2, snap2) = run_discovery(
+        &app,
+        &admin_tok,
+        &operator_tok,
+        conn_id,
+        "worker-drift-1",
+        "clinic_20261204.bak",
+        snap2_tables,
+    )
+    .await;
+    assert_eq!(snap2.schema_changes_detected, 3);
+    assert_eq!(snap2.breaking_changes_detected, 2);
+
+    // Verify SchemaDriftDetected event was broadcast.
+    let mut drift_events = Vec::new();
+    while let Ok(ev) = events_rx.try_recv() {
+        if ev.event.kind == RealtimeEventKind::SchemaDriftDetected {
+            drift_events.push(ev.event.clone());
+        }
+    }
+    assert_eq!(drift_events.len(), 1);
+    assert_eq!(drift_events[0].screen, "catalog");
+    assert_eq!(drift_events[0].resource_id, snap2.snapshot.id.to_string());
+    assert!(drift_events[0].summary.contains("3 schema change(s)"));
+    assert!(drift_events[0].summary.contains("2 breaking"));
+
+    // 6. Retry the exact same complete_discovery_job -> no duplicate drift records, no duplicate event.
+    let (status, retry_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/worker/discovery/{}/complete", job2.id),
+        Some(&operator_tok),
+        Some(serde_json::to_value(&req2).expect("serialize")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let retried: CompleteDiscoveryJobResponse = serde_json::from_value(retry_val).expect("retried");
+    assert_eq!(retried.snapshot.id, snap2.snapshot.id);
+    assert!(
+        events_rx.try_recv().is_err(),
+        "idempotent retry must not re-broadcast events"
+    );
+
+    // 7. List schema changes via GET /api/schema-changes with filters.
+    let (status, changes_val) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/schema-changes?connection_id={conn_id}&status=unresolved"),
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let changes: Vec<SchemaChange> = serde_json::from_value(changes_val).expect("changes");
+    assert_eq!(changes.len(), 3);
+
+    let removed = changes
+        .iter()
+        .find(|c| c.change_kind == SchemaChangeKind::ColumnRemoved)
+        .expect("removed");
+    assert_eq!(removed.column_name.as_deref(), Some("legacy_mrn"));
+    assert_eq!(removed.severity, SchemaChangeSeverity::Breaking);
+    assert_eq!(removed.affected_policy_ids, vec![policy.id]);
+
+    let retyped = changes
+        .iter()
+        .find(|c| c.change_kind == SchemaChangeKind::TypeChanged)
+        .expect("retyped");
+    assert_eq!(retyped.column_name.as_deref(), Some("zip_code"));
+    assert_eq!(retyped.severity, SchemaChangeSeverity::Breaking);
+    assert_eq!(retyped.previous_native_type.as_deref(), Some("char(5)"));
+    assert_eq!(retyped.new_native_type.as_deref(), Some("varchar(10)"));
+    assert_eq!(retyped.affected_policy_ids, vec![policy.id]);
+
+    let added = changes
+        .iter()
+        .find(|c| c.change_kind == SchemaChangeKind::ColumnAdded)
+        .expect("added");
+    assert_eq!(added.column_name.as_deref(), Some("preferred_pronouns"));
+    assert_eq!(added.severity, SchemaChangeSeverity::NonBreaking);
+    assert!(added.affected_policy_ids.is_empty());
+
+    // Filter by severity=breaking returns only the 2 breaking changes.
+    let (status, breaking_val) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/schema-changes?snapshot_id={}&severity=breaking",
+            snap2.snapshot.id
+        ),
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let breaking: Vec<SchemaChange> = serde_json::from_value(breaking_val).expect("breaking");
+    assert_eq!(breaking.len(), 2);
+
+    // 8. Dry-run returns human-readable drift warnings.
+    let (status, dry_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/pipelines/{}/dry-run", pipeline.id),
+        Some(&operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let dry_run: DryRunResponse = serde_json::from_value(dry_val).expect("dry_run");
+    assert_eq!(dry_run.warnings.len(), 2);
+    assert!(dry_run.warnings.iter().any(|w| w.contains("legacy_mrn")));
+    assert!(dry_run.warnings.iter().any(|w| w.contains("zip_code")));
+
+    // 9. start_run is blocked with HTTP 409 naming the unresolved breaking change IDs.
+    let (status, err_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipeline.id),
+        Some(&operator_tok),
+        Some(json!({ "partition_count": 2 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let err_msg = err_val["error"]["message"].as_str().expect("error message");
+    assert!(err_msg.contains(&removed.id.to_string()));
+    assert!(err_msg.contains(&retyped.id.to_string()));
+
+    // 9b. Cron scheduler due-pipeline ticks also enforce drift_policy gates (skip with
+    //     `schema_drift_blocked`, never bypassing unresolved breaking drift).
+    let (status, sched_val) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", pipeline.id),
+        Some(&admin_tok),
+        Some(json!({ "schedule_cron": "*/5 * * * *", "schedule_enabled": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "enable schedule: {sched_val}");
+    let scheduled_pipe: Pipeline = serde_json::from_value(sched_val).expect("scheduled pipeline");
+    let due_at = scheduled_pipe
+        .next_run_at
+        .expect("enabled schedule must have next_run_at");
+
+    let outcomes = run_scheduler_tick(store.as_ref(), &events, due_at)
+        .await
+        .expect("scheduler tick");
+    assert_eq!(outcomes.len(), 1);
+    match &outcomes[0] {
+        ScheduledTickOutcome::Skipped {
+            pipeline: skipped_pipe,
+            reason,
+            active_run_id,
+        } => {
+            assert_eq!(skipped_pipe.id, pipeline.id);
+            assert_eq!(*reason, "schema_drift_blocked");
+            assert_eq!(*active_run_id, None);
+            assert!(
+                skipped_pipe.next_run_at.is_some_and(|next| next > due_at),
+                "scheduler must advance next_run_at after drift skip"
+            );
+        }
+        other => panic!("expected schema_drift_blocked skip, got {other:?}"),
+    }
+
+    // Clear schedule so subsequent steps remain isolated.
+    let (status, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", pipeline.id),
+        Some(&admin_tok),
+        Some(json!({ "schedule_cron": null, "schedule_enabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 10. RBAC on resolve: Viewer is rejected with 403; invalid status=unresolved is 422.
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/schema-changes/{}/resolve", removed.id),
+        Some(&viewer_tok),
+        Some(json!({ "status": "acknowledged", "note": "viewer attempt" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/schema-changes/{}/resolve", removed.id),
+        Some(&steward_tok),
+        Some(json!({ "status": "unresolved" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 11. Steward acknowledges `removed`, and approves a new policy v2 addressing `retyped` -> auto-resolves!
+    let (status, ack_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/schema-changes/{}/resolve", removed.id),
+        Some(&steward_tok),
+        Some(json!({ "status": "acknowledged", "note": "Verified column deprecation" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let acked: SchemaChange = serde_json::from_value(ack_val).expect("acked");
+    assert_eq!(acked.status, SchemaChangeStatus::Acknowledged);
+    assert_eq!(
+        acked.resolution_note.as_deref(),
+        Some("Verified column deprecation")
+    );
+
+    // Approve policy v2 (removes legacy_mrn, keeps zip_code) -> auto-resolves `retyped`!
+    let (status, pv2_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{}/versions", policy.id),
+        Some(&steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "Patients",
+                    "columns": [
+                        { "column": "patient_id", "action": "tokenize", "classification": "phi.direct", "key_name": "patient-key" },
+                        { "column": "zip_code", "action": "generalize", "classification": "phi.quasi" }
+                    ],
+                    "row_rules": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pv2: PolicyVersion = serde_json::from_value(pv2_val).expect("pv2");
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/policies/{}/versions/{}/submit",
+            policy.id, pv2.version
+        ),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/policies/{}/versions/{}/approve",
+            policy.id, pv2.version
+        ),
+        Some(&approver_tok),
+        Some(json!({ "comment": "Updated policy for schema v2" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Verify `retyped` is now Resolved, while `added` remains Unresolved (non-breaking).
+    let (status, post_val) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/schema-changes?snapshot_id={}", snap2.snapshot.id),
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let post_changes: Vec<SchemaChange> = serde_json::from_value(post_val).expect("post_changes");
+    let retyped_after = post_changes
+        .iter()
+        .find(|c| c.id == retyped.id)
+        .expect("retyped_after");
+    assert_eq!(retyped_after.status, SchemaChangeStatus::Resolved);
+    let added_after = post_changes
+        .iter()
+        .find(|c| c.id == added.id)
+        .expect("added_after");
+    assert_eq!(added_after.status, SchemaChangeStatus::Unresolved);
+
+    // 12. Create a pipeline bound to the newly approved policy v2 (auto-defaults to block_breaking)
+    //     and verify start_run succeeds because both breaking changes are cleared (even though the
+    //     non-breaking column_added change remains unresolved).
+    let (status, pipe2_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "drift-gated-pipeline-v2",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "policy_id": policy.id,
+            "policy_version": 2,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pipeline_v2: Pipeline = serde_json::from_value(pipe2_val).expect("pipeline_v2");
+    assert_eq!(pipeline_v2.drift_policy, DriftPolicy::BlockBreaking);
+
+    let (status, run_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipeline_v2.id),
+        Some(&operator_tok),
+        Some(json!({ "partition_count": 2 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let run: Run = serde_json::from_value(run_val).expect("run");
+    assert_eq!(run.pipeline_id, Some(pipeline_v2.id));
+
+    // 13. Verify hash-chained & ML-DSA-65 signed audit log integrity.
+    let (status, verify_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit/verify",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let verified: AuditVerifyResponse = serde_json::from_value(verify_val).expect("verify");
+    assert!(verified.chain_valid);
+    assert!(verified.pqc_signatures_valid);
+}

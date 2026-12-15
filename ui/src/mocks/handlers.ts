@@ -16,12 +16,18 @@ import {
 import { getRunPollIntervalMs } from '../api/hooks';
 import type {
   AbortRunRequest,
+  ApiTokenStatus,
+  ApiTokenSummary,
   ApprovalDecisionRequest,
+  ChangePasswordRequest,
   ClassificationLabel,
+  ClassificationRulePackRecord,
   ColumnAction,
   ColumnPreviewResult,
   ComplianceReport,
   ConnectionTestResponse,
+  CreateApiTokenRequest,
+  CreateClassificationRulePackRequest,
   CreateConnectionRequest,
   CreatePipelineRequest,
   CreatePolicyRequest,
@@ -47,6 +53,7 @@ import type {
   RealtimeEvent,
   RealtimeEventKind,
   ResetPasswordRequest,
+  ResolveSchemaChangeRequest,
   ReviewClassificationRequest,
   RoleRecord,
   RotatePqcKeysRequest,
@@ -58,12 +65,16 @@ import type {
   TestConnectionRequest,
   TestSinkRequest,
   UnmaskSampleRequest,
+  UpdateClassificationRulePackRequest,
   UpdateConnectionRequest,
+  UpdatePipelineRequest,
+  UpdatePipelineScheduleRequest,
   UpdateRoleRequest,
   UpdateSinkRequest,
   UpdateUserRequest,
   UserProfile,
 } from '../api/types';
+import { validateCronExpression } from '../lib/cron';
 import { toCsv } from '../lib/export';
 import {
   base64ToBytes,
@@ -114,7 +125,9 @@ interface MockStateSyncSnapshot {
   snapshots: MockState['snapshots'];
   discoveryJobs: MockState['discoveryJobs'];
   catalogs: [string, NonNullable<ReturnType<MockState['catalogs']['get']>>][];
+  schemaChanges: MockState['schemaChanges'];
   suggestions: MockState['suggestions'];
+  rulePacks: MockState['rulePacks'];
   policies: MockState['policies'];
   policyVersions: MockState['policyVersions'];
   approvals: MockState['approvals'];
@@ -162,6 +175,18 @@ function serializeStateSync(): MockStateSyncSnapshot {
       },
     ]),
     suggestions: state.suggestions.map((s) => ({ ...s })),
+    schemaChanges: state.schemaChanges.map((sc) => ({
+      ...sc,
+      affected_policies: sc.affected_policies.map((p) => ({ ...p })),
+    })),
+    rulePacks: state.rulePacks.map((p) => ({
+      ...p,
+      rules: p.rules.map((r) => ({
+        ...r,
+        preferred_types: [...(r.preferred_types ?? [])],
+        required_types: [...(r.required_types ?? [])],
+      })),
+    })),
     policies: state.policies.map((p) => ({ ...p })),
     policyVersions: state.policyVersions.map((pv) => ({ ...pv })),
     approvals: state.approvals.map((a) => ({ ...a })),
@@ -194,6 +219,12 @@ function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
     state.catalogs = new Map(snap.catalogs);
   }
   state.suggestions = snap.suggestions;
+  if (Array.isArray(snap.schemaChanges)) {
+    state.schemaChanges = snap.schemaChanges;
+  }
+  if (Array.isArray(snap.rulePacks)) {
+    state.rulePacks = snap.rulePacks;
+  }
   state.policies = snap.policies;
   state.policyVersions = snap.policyVersions;
   state.approvals = snap.approvals;
@@ -216,8 +247,13 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   sink_updated: 'connections',
   sink_deleted: 'connections',
   snapshot_discovered: 'connections',
+  discovery_job_updated: 'connections',
+  schema_drift_detected: 'catalog',
   catalog_doc_updated: 'catalog',
   classification_reviewed: 'classifications',
+  classification_rule_pack_created: 'classifications',
+  classification_rule_pack_updated: 'classifications',
+  classification_rule_pack_deleted: 'classifications',
   sample_unmasked: 'classifications',
   policy_created: 'policies',
   policy_version_created: 'policies',
@@ -225,6 +261,8 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   policy_version_approved: 'approvals',
   policy_version_rejected: 'approvals',
   pipeline_created: 'pipelines',
+  pipeline_updated: 'pipelines',
+  pipeline_deleted: 'pipelines',
   run_started: 'pipelines',
   run_updated: 'pipelines',
   run_committed: 'pipelines',
@@ -253,6 +291,8 @@ function emitMockEvent(
     severity: EventSeverity;
     affectedUserIds?: readonly string[];
     revokedUserIds?: readonly string[];
+    excludeOriginTabFromRevocation?: boolean;
+    revocationReason?: string;
     updatedProfiles?: readonly UserProfile[];
   },
 ): void {
@@ -277,6 +317,8 @@ function emitMockEvent(
     event,
     stateSync: serializeStateSync(),
     revokedUserIds: opts.revokedUserIds,
+    excludeOriginTabFromRevocation: opts.excludeOriginTabFromRevocation,
+    revocationReason: opts.revocationReason,
     updatedProfiles: opts.updatedProfiles,
   });
 }
@@ -323,7 +365,7 @@ function scheduleMockRunProgress(runId: string, caller: UserProfile): void {
         kind: 'run_committed',
         resourceKind: 'run',
         resourceId: run.id,
-        parentId: run.pipeline_id,
+        parentId: run.pipeline_id ?? null,
         summary: `Run ${run.id.slice(-8)} committed (${run.rows_out.toLocaleString()} rows)`,
         severity: 'success',
       });
@@ -332,7 +374,7 @@ function scheduleMockRunProgress(runId: string, caller: UserProfile): void {
         kind: 'run_updated',
         resourceKind: 'run',
         resourceId: run.id,
-        parentId: run.pipeline_id,
+        parentId: run.pipeline_id ?? null,
         summary: `Run ${run.id.slice(-8)} progressed (${run.rows_out.toLocaleString()} rows)`,
         severity: 'info',
       });
@@ -382,6 +424,58 @@ const badRequest = (detail: string) =>
   new MockHttpError(400, 'bad_request', `bad request: ${detail}`);
 const validation = (detail: string) =>
   new MockHttpError(422, 'validation_error', `validation error: ${detail}`);
+
+function validateMockRulePack(
+  name: string,
+  rules:
+    | readonly {
+        id: string;
+        name_pattern: string;
+        base_score: number;
+        type_match_bonus?: number;
+      }[]
+    | undefined,
+): void {
+  if (!name) {
+    throw badRequest('rule pack name must be non-empty');
+  }
+  if (!rules || rules.length === 0) {
+    throw badRequest('rule pack must contain at least one rule');
+  }
+  const seenIds = new Set<string>();
+  for (const rule of rules) {
+    const id = rule.id?.trim() ?? '';
+    if (!id) {
+      throw badRequest('every rule must have a non-empty rule id');
+    }
+    const normalizedId = id.toLowerCase();
+    if (seenIds.has(normalizedId)) {
+      throw badRequest(`rule \`${id}\`: duplicate rule id within pack`);
+    }
+    seenIds.add(normalizedId);
+    if (!rule.name_pattern?.trim()) {
+      throw badRequest(`rule \`${id}\`: name_pattern must be non-empty`);
+    }
+    if (
+      typeof rule.base_score !== 'number' ||
+      !Number.isFinite(rule.base_score) ||
+      rule.base_score < 0 ||
+      rule.base_score > 1
+    ) {
+      throw badRequest(`rule \`${id}\`: base_score must be between 0.0 and 1.0`);
+    }
+    const bonus = rule.type_match_bonus ?? 0;
+    if (typeof bonus !== 'number' || !Number.isFinite(bonus) || bonus < 0 || bonus > 0.5) {
+      throw badRequest(`rule \`${id}\`: type_match_bonus must be between 0.0 and 0.5`);
+    }
+    try {
+      new RegExp(rule.name_pattern);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'invalid regex';
+      throw badRequest(`rule \`${id}\`: invalid regex pattern: ${msg}`);
+    }
+  }
+}
 
 function filterMockAuditEntries(url: URL) {
   const actorId = url.searchParams.get('actor_id')?.trim() || null;
@@ -486,7 +580,41 @@ function revokeUserTokens(userId: string): number {
       count += 1;
     }
   }
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  for (const tok of state.personalTokens) {
+    if (tok.user_id === userId && !tok.revoked_at && Date.parse(tok.expires_at) > nowMs) {
+      tok.revoked_at = nowIso;
+    }
+  }
   return count;
+}
+
+const ALLOWED_API_TOKEN_TTL_DAYS = new Set([7, 30, 90, 180, 365]);
+const MAX_ACTIVE_API_TOKENS_PER_USER = 25;
+
+function personalTokenStatus(
+  tok: { revoked_at: string | null; expires_at: string },
+  nowMs = Date.now(),
+): ApiTokenStatus {
+  if (tok.revoked_at) return 'revoked';
+  if (Date.parse(tok.expires_at) <= nowMs) return 'expired';
+  return 'active';
+}
+
+function toApiTokenSummary(
+  tok: MockState['personalTokens'][number],
+  nowMs = Date.now(),
+): ApiTokenSummary {
+  return {
+    id: tok.id,
+    name: tok.name,
+    pqc_key_id: tok.pqc_key_id,
+    created_at: tok.created_at,
+    expires_at: tok.expires_at,
+    revoked_at: tok.revoked_at,
+    status: personalTokenStatus(tok, nowMs),
+  };
 }
 
 function roleRecordWithCounts(role: RoleRecord): RoleRecord {
@@ -1069,6 +1197,34 @@ function findRun(id: string): Run {
   return run;
 }
 
+function resolveMockActor(userId: string): {
+  displayName: string | null;
+  username: string | null;
+} {
+  const found = state.users.find((u) => u.id === userId);
+  return found
+    ? { displayName: found.display_name, username: found.username }
+    : { displayName: null, username: null };
+}
+
+function enrichMockPolicyVersion<T extends { author_id: string }>(pv: T) {
+  const actor = resolveMockActor(pv.author_id);
+  return {
+    ...pv,
+    ...(actor.displayName !== null ? { author_display_name: actor.displayName } : {}),
+    ...(actor.username !== null ? { author_username: actor.username } : {}),
+  };
+}
+
+function enrichMockApprovalRecord<T extends { approver_id: string }>(approval: T) {
+  const actor = resolveMockActor(approval.approver_id);
+  return {
+    ...approval,
+    ...(actor.displayName !== null ? { approver_display_name: actor.displayName } : {}),
+    ...(actor.username !== null ? { approver_username: actor.username } : {}),
+  };
+}
+
 async function decide(
   ctx: ResolverContext,
   decision: 'approved' | 'rejected',
@@ -1109,6 +1265,26 @@ async function decide(
     created_at: now,
   };
   state.approvals.push(approval);
+  if (decision === 'approved') {
+    for (const sc of state.schemaChanges) {
+      if (sc.connection_id !== policy.connection_id || sc.status !== 'unresolved') continue;
+      const impacted =
+        sc.affected_policies.some((p) => p.policy_id === policy.id) ||
+        pv.definition.tables.some(
+          (t) =>
+            t.schema_name.toLowerCase() === sc.schema_name.toLowerCase() &&
+            t.table_name.toLowerCase() === sc.table_name.toLowerCase() &&
+            (sc.column_name === null ||
+              t.columns.some((c) => c.column.toLowerCase() === sc.column_name?.toLowerCase())),
+        );
+      if (impacted) {
+        sc.status = 'resolved';
+        sc.resolved_by = ctx.caller.id;
+        sc.resolved_at = now;
+        sc.resolution_note = `Auto-resolved by approval of policy "${policy.name}" v${pv.version}`;
+      }
+    }
+  }
   await appendMockAuditEntry(state, {
     actor_id: ctx.caller.id,
     actor_role: primaryRoleOf(ctx.caller),
@@ -1125,7 +1301,10 @@ async function decide(
     summary: `${ctx.caller.username} ${decision} policy v${pv.version}`,
     severity: decision === 'approved' ? 'success' : 'warning',
   });
-  return { approval, policy_version: pv };
+  return {
+    approval: enrichMockApprovalRecord(approval),
+    policy_version: enrichMockPolicyVersion(pv),
+  };
 }
 
 /** Advance a mock run one step per poll, standing in for workers and the commit step. */
@@ -1443,6 +1622,212 @@ export const handlers: HttpHandler[] = [
     { public: true },
   ),
   route('get', '/auth/me', ({ caller }) => caller),
+  route('get', '/auth/tokens', ({ caller }) => {
+    const nowMs = Date.now();
+    return state.personalTokens
+      .filter((tok) => tok.user_id === caller.id)
+      .sort(
+        (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id.localeCompare(a.id),
+      )
+      .map((tok) => toApiTokenSummary(tok, nowMs));
+  }),
+  route(
+    'post',
+    '/auth/tokens',
+    async ({ request, caller }) => {
+      const body = await jsonBody<CreateApiTokenRequest>(request);
+      const name = body.name?.trim() ?? '';
+      if (!name) {
+        throw validation('token name must be non-empty');
+      }
+      if (name.length > 80) {
+        throw validation('token name must be at most 80 characters');
+      }
+      if (!ALLOWED_API_TOKEN_TTL_DAYS.has(body.expires_in_days)) {
+        throw validation('expires_in_days must be one of 7, 30, 90, 180, or 365 days');
+      }
+      const nowMs = Date.now();
+      const activeCount = state.personalTokens.filter(
+        (tok) => tok.user_id === caller.id && personalTokenStatus(tok, nowMs) === 'active',
+      ).length;
+      if (activeCount >= MAX_ACTIVE_API_TOKENS_PER_USER) {
+        throw conflict(
+          `maximum of ${MAX_ACTIVE_API_TOKENS_PER_USER} active personal API tokens per user reached`,
+        );
+      }
+      const pqc = await ensureMockPqc(state);
+      const id = nextMockId(MOCK_ID_KIND.apiToken);
+      const createdAt = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + body.expires_in_days * 24 * 3600 * 1000).toISOString();
+      const rawToken = `unbak_pqt_${btoa(
+        JSON.stringify({
+          v: 1,
+          uid: caller.id,
+          exp: Math.floor(Date.parse(expiresAt) / 1000),
+          kid: pqc.tokenKeyId,
+        }),
+      )
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_')
+        .replace(/=+$/, '')}.${id.replace(/-/g, '')}`;
+      const stored = {
+        id,
+        user_id: caller.id,
+        name,
+        raw_token: rawToken,
+        pqc_key_id: pqc.tokenKeyId,
+        created_at: createdAt,
+        expires_at: expiresAt,
+        revoked_at: null,
+      };
+      state.personalTokens.push(stored);
+      state.tokens.set(rawToken, caller.id);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'auth.token.create',
+        resource_kind: 'api_token',
+        resource_id: id,
+        metadata: {
+          token_id: id,
+          name,
+          expires_at: expiresAt,
+          pqc_key_id: stored.pqc_key_id,
+          token_signature_algorithm: PQC_SIG_ALGORITHM,
+        },
+      });
+      return {
+        token: toApiTokenSummary(stored, nowMs),
+        access_token: rawToken,
+        token_type: 'Bearer',
+        token_signature_algorithm: PQC_SIG_ALGORITHM,
+      };
+    },
+    { status: 201 },
+  ),
+  route('delete', '/auth/tokens/{id}', async ({ params, caller }) => {
+    const tokenId = params.id ?? '';
+    const existing = state.personalTokens.find(
+      (tok) => tok.id === tokenId && tok.user_id === caller.id,
+    );
+    if (!existing) {
+      throw notFound('api_token', tokenId);
+    }
+    if (!existing.revoked_at) {
+      existing.revoked_at = new Date().toISOString();
+      state.tokens.delete(existing.raw_token);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'auth.token.revoke',
+        resource_kind: 'api_token',
+        resource_id: existing.id,
+        metadata: {
+          token_id: existing.id,
+          name: existing.name,
+          expires_at: existing.expires_at,
+        },
+      });
+    }
+    return {
+      id: existing.id,
+      name: existing.name,
+      revoked_at: existing.revoked_at,
+      status: 'revoked' as const,
+    };
+  }),
+  route('post', '/auth/change-password', async ({ request, caller }) => {
+    const body = await jsonBody<ChangePasswordRequest>(request);
+    const { password: currentPassword, transport: currentTransport } = await resolvePasswordInput(
+      `auth.change-password.current:${caller.id}`,
+      body.pqc_encrypted_current_password,
+      body.current_password,
+    );
+    const { password: newPassword, transport: newTransport } = await resolvePasswordInput(
+      `auth.change-password.new:${caller.id}`,
+      body.pqc_encrypted_new_password,
+      body.new_password,
+    );
+
+    if (newPassword.length < 8 || newPassword.length > 256) {
+      throw validation('password must be between 8 and 256 characters');
+    }
+
+    const u = state.users.find((candidate) => candidate.id === caller.id);
+    if (!u || !u.active) {
+      throw unauthorized('invalid or expired bearer token');
+    }
+    if (u.password !== currentPassword) {
+      throw unauthorized('current password is incorrect');
+    }
+    if (newPassword === currentPassword) {
+      throw validation('new password must be different from current password');
+    }
+
+    const transport =
+      currentTransport === PQC_CREDENTIAL_ENVELOPE_ALGORITHM &&
+      newTransport === PQC_CREDENTIAL_ENVELOPE_ALGORITHM
+        ? PQC_CREDENTIAL_ENVELOPE_ALGORITHM
+        : 'plaintext-over-tls';
+
+    u.password = newPassword;
+    const revokedSessions = revokeUserTokens(u.id);
+    const token = `unbak_pqt_mock_${u.username}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    state.tokens.set(token, u.id);
+    const profile = toProfile(u, state);
+
+    await appendMockAuditEntry(state, {
+      actor_id: profile.id,
+      actor_role: primaryRoleOf(profile),
+      action: 'auth.password_changed',
+      resource_kind: 'user',
+      resource_id: profile.id,
+      metadata: {
+        username: profile.username,
+        revoked_sessions: revokedSessions,
+        transport_crypto: transport,
+        token_signature_algorithm: PQC_SIG_ALGORITHM,
+      },
+    });
+    emitMockEvent(profile, {
+      kind: 'user_sessions_revoked',
+      resourceKind: 'user',
+      resourceId: profile.id,
+      summary: `${profile.username} changed their password and revoked ${revokedSessions} active session(s)`,
+      severity: 'warning',
+      affectedUserIds: [profile.id],
+      revokedUserIds: [profile.id],
+      excludeOriginTabFromRevocation: true,
+      revocationReason: 'Your password was changed in another session. Sign in again.',
+    });
+
+    return {
+      access_token: token,
+      token_type: 'Bearer',
+      expires_at: new Date(Date.now() + 12 * 3600 * 1000).toISOString(),
+      pqc_transport: transport,
+      token_signature_algorithm: PQC_SIG_ALGORITHM,
+      revoked_sessions: revokedSessions,
+      user: profile,
+    };
+  }),
+  route('post', '/auth/logout', async ({ request, caller }) => {
+    const header = request.headers.get('Authorization');
+    if (header?.startsWith('Bearer ')) {
+      state.tokens.delete(header.slice('Bearer '.length));
+    }
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'auth.logout',
+      resource_kind: 'user',
+      resource_id: caller.id,
+      metadata: {
+        username: caller.username,
+      },
+    });
+    return { logged_out: true };
+  }),
 
   // --- permissions, users & roles (Admin RBAC) ------------------------------------------------
   route('get', '/permissions', () => [...PERMISSION_CATALOG]),
@@ -2063,6 +2448,16 @@ export const handlers: HttpHandler[] = [
     requirePermission(caller, 'catalog:read');
     return state.connections;
   }),
+  route('get', '/connections/overview', ({ caller }) => {
+    requirePermission(caller, 'catalog:read');
+    return state.connections.map((connection) => ({
+      connection,
+      snapshots: state.snapshots.filter((s) => s.connection_id === connection.id),
+      discovery_jobs: state.discoveryJobs
+        .filter((j) => j.connection_id === connection.id)
+        .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id)),
+    }));
+  }),
   route(
     'post',
     '/connections',
@@ -2572,6 +2967,14 @@ export const handlers: HttpHandler[] = [
         resource_id: job.id,
         metadata: { connection_id: id },
       });
+      emitMockEvent(caller, {
+        kind: 'discovery_job_updated',
+        resourceKind: 'discovery_job',
+        resourceId: job.id,
+        parentId: id,
+        summary: `${caller.username} queued a snapshot discovery scan for "${conn.name}"`,
+        severity: 'info',
+      });
 
       // Simulate asynchronous worker lease -> complete progression without mutating inside GET.
       const enqueuedState = state;
@@ -2581,6 +2984,14 @@ export const handlers: HttpHandler[] = [
         job.lease_owner = 'worker-local-1';
         job.lease_expires_at = new Date(Date.now() + 60_000).toISOString();
         job.started_at = new Date().toISOString();
+        emitMockEvent(caller, {
+          kind: 'discovery_job_updated',
+          resourceKind: 'discovery_job',
+          resourceId: job.id,
+          parentId: id,
+          summary: `Worker "worker-local-1" started snapshot discovery for "${conn.name}"`,
+          severity: 'info',
+        });
 
         scheduleMockTask(() => {
           void (async () => {
@@ -2802,6 +3213,145 @@ export const handlers: HttpHandler[] = [
     };
   }),
 
+  // --- classification rule packs --------------------------------------------------------------
+  route('get', '/classification-rules', ({ caller }) => {
+    requirePermission(caller, 'catalog:read');
+    return state.rulePacks;
+  }),
+  route(
+    'post',
+    '/classification-rules',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'classifications:rules_manage');
+      const body = await jsonBody<CreateClassificationRulePackRequest>(request);
+      const name = body.name?.trim() ?? '';
+      const version = body.version?.trim() || '1.0.0';
+      const description = body.description?.trim() ?? '';
+      validateMockRulePack(name, body.rules);
+      if (state.rulePacks.some((p) => p.name.toLowerCase() === name.toLowerCase())) {
+        throw conflict(`classification rule pack \`${name}\` already exists`);
+      }
+      const now = new Date().toISOString();
+      const created: ClassificationRulePackRecord = {
+        id: nextMockId(MOCK_ID_KIND.rulePack),
+        name,
+        version,
+        description,
+        built_in: false,
+        enabled: body.enabled ?? true,
+        rules: body.rules.map((r) => ({
+          ...r,
+          id: r.id.trim(),
+          description: r.description.trim(),
+          preferred_types: [...(r.preferred_types ?? [])],
+          required_types: [...(r.required_types ?? [])],
+        })),
+        created_by: caller.id,
+        created_at: now,
+        updated_at: now,
+      };
+      state.rulePacks.push(created);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: caller.roles[0] ?? 'data_steward',
+        action: 'classification_rule_pack.create',
+        resource_kind: 'classification_rule_pack',
+        resource_id: created.id,
+        metadata: { name: created.name, version: created.version, enabled: created.enabled },
+      });
+      emitMockEvent(caller, {
+        kind: 'classification_rule_pack_created',
+        resourceKind: 'classification_rule_pack',
+        resourceId: created.id,
+        summary: `${caller.username} created rule pack ${created.name}`,
+        severity: 'info',
+      });
+      return created;
+    },
+    { status: 201 },
+  ),
+  route('patch', '/classification-rules/{id}', async ({ request, params, caller }) => {
+    requirePermission(caller, 'classifications:rules_manage');
+    const pack = state.rulePacks.find((p) => p.id === params.id);
+    if (!pack) throw notFound('classification_rule_pack', params.id ?? '');
+    if (pack.built_in) {
+      throw forbidden(`built-in rule pack \`${pack.name}\` is read-only`);
+    }
+    const body = await jsonBody<UpdateClassificationRulePackRequest>(request);
+    const nextName = body.name !== undefined && body.name !== null ? body.name.trim() : pack.name;
+    const nextVersion =
+      body.version !== undefined && body.version !== null ? body.version.trim() : pack.version;
+    const nextDescription =
+      body.description !== undefined && body.description !== null
+        ? body.description.trim()
+        : pack.description;
+    const nextEnabled =
+      body.enabled !== undefined && body.enabled !== null ? body.enabled : pack.enabled;
+    const nextRules = body.rules !== undefined && body.rules !== null ? body.rules : pack.rules;
+    validateMockRulePack(nextName, nextRules);
+    if (
+      state.rulePacks.some(
+        (p) => p.id !== pack.id && p.name.toLowerCase() === nextName.toLowerCase(),
+      )
+    ) {
+      throw conflict(`classification rule pack \`${nextName}\` already exists`);
+    }
+    pack.name = nextName;
+    pack.version = nextVersion || '1.0.0';
+    pack.description = nextDescription;
+    pack.enabled = nextEnabled;
+    pack.rules = nextRules.map((r) => ({
+      ...r,
+      id: r.id.trim(),
+      description: r.description.trim(),
+      preferred_types: [...(r.preferred_types ?? [])],
+      required_types: [...(r.required_types ?? [])],
+    }));
+    pack.updated_at = new Date().toISOString();
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: caller.roles[0] ?? 'data_steward',
+      action: 'classification_rule_pack.update',
+      resource_kind: 'classification_rule_pack',
+      resource_id: pack.id,
+      metadata: { name: pack.name, version: pack.version, enabled: pack.enabled },
+    });
+    emitMockEvent(caller, {
+      kind: 'classification_rule_pack_updated',
+      resourceKind: 'classification_rule_pack',
+      resourceId: pack.id,
+      summary: `${caller.username} updated rule pack ${pack.name}`,
+      severity: 'info',
+    });
+    return { ...pack };
+  }),
+  route('delete', '/classification-rules/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'classifications:rules_manage');
+    const idx = state.rulePacks.findIndex((p) => p.id === params.id);
+    if (idx === -1) throw notFound('classification_rule_pack', params.id ?? '');
+    const pack = state.rulePacks[idx]!;
+    if (pack.built_in) {
+      throw forbidden(`built-in rule pack \`${pack.name}\` cannot be deleted`);
+    }
+    state.rulePacks.splice(idx, 1);
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: caller.roles[0] ?? 'data_steward',
+      action: 'classification_rule_pack.delete',
+      resource_kind: 'classification_rule_pack',
+      resource_id: pack.id,
+      metadata: { name: pack.name },
+    });
+    emitMockEvent(caller, {
+      kind: 'classification_rule_pack_deleted',
+      resourceKind: 'classification_rule_pack',
+      resourceId: pack.id,
+      summary: `${caller.username} deleted rule pack ${pack.name}`,
+      severity: 'warning',
+    });
+    return { id: pack.id, deleted: true };
+  }),
+
   // --- policies -------------------------------------------------------------------------------
   route('get', '/policies', ({ caller }) => {
     requirePermission(caller, 'catalog:read');
@@ -2863,7 +3413,8 @@ export const handlers: HttpHandler[] = [
     const filterState = rawState as PolicyVersionState | null;
     return state.policyVersions
       .filter((pv) => pv.policy_id === policy.id && (!filterState || pv.state === filterState))
-      .sort((a, b) => b.version - a.version);
+      .sort((a, b) => b.version - a.version)
+      .map(enrichMockPolicyVersion);
   }),
   route(
     'post',
@@ -2897,7 +3448,7 @@ export const handlers: HttpHandler[] = [
         summary: `${caller.username} saved draft ${policy.name} v${created.version}`,
         severity: 'info',
       });
-      return created;
+      return enrichMockPolicyVersion(created);
     },
     { status: 201 },
   ),
@@ -2922,7 +3473,7 @@ export const handlers: HttpHandler[] = [
       summary: `${caller.username} submitted ${policy.name} v${pv.version} for four-eyes approval`,
       severity: 'info',
     });
-    return pv;
+    return enrichMockPolicyVersion(pv);
   }),
   route('post', '/policies/{id}/versions/{v}/approve', async (ctx) =>
     decide(ctx, 'approved', await jsonBody<ApprovalDecisionRequest>(ctx.request)),
@@ -2947,8 +3498,10 @@ export const handlers: HttpHandler[] = [
     return {
       export_version: '1',
       policy,
-      version: pv,
-      approvals: state.approvals.filter((a) => a.policy_version_id === pv.id),
+      version: enrichMockPolicyVersion(pv),
+      approvals: state.approvals
+        .filter((a) => a.policy_version_id === pv.id)
+        .map(enrichMockApprovalRecord),
     };
   }),
   route('post', '/policies/{id}/preview', async ({ params, request, caller }) => {
@@ -3158,6 +3711,58 @@ export const handlers: HttpHandler[] = [
     return response;
   }),
 
+  // --- schema drift ledger --------------------------------------------------------------------
+  route('get', '/schema-changes', ({ url, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const connectionId = url.searchParams.get('connection_id');
+    const snapshotId = url.searchParams.get('snapshot_id');
+    const status = url.searchParams.get('status');
+    const severity = url.searchParams.get('severity');
+    return state.schemaChanges
+      .filter((c) => !connectionId || c.connection_id === connectionId)
+      .filter((c) => !snapshotId || c.snapshot_id === snapshotId)
+      .filter((c) => !status || c.status === status)
+      .filter((c) => !severity || c.severity === severity)
+      .slice()
+      .sort(
+        (a, b) =>
+          b.detected_at.localeCompare(a.detected_at) ||
+          a.schema_name.localeCompare(b.schema_name) ||
+          a.table_name.localeCompare(b.table_name) ||
+          (a.column_name ?? '').localeCompare(b.column_name ?? ''),
+      );
+  }),
+  route('post', '/schema-changes/{id}/resolve', async ({ request, params, caller }) => {
+    requirePermission(caller, 'policies:author');
+    const body = await jsonBody<ResolveSchemaChangeRequest>(request);
+    if (body.status !== 'acknowledged' && body.status !== 'resolved') {
+      throw validation('resolution status must be acknowledged or resolved');
+    }
+    const change = state.schemaChanges.find((c) => c.id === params.id);
+    if (!change) throw notFound('schema_change', params.id ?? '');
+    const now = new Date().toISOString();
+    change.status = body.status;
+    change.resolved_by = caller.id;
+    change.resolved_at = now;
+    change.resolution_note = body.note?.trim() ? body.note.trim() : null;
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'schema_change.resolve',
+      resource_kind: 'schema_change',
+      resource_id: change.id,
+      metadata: {
+        connection_id: change.connection_id,
+        snapshot_id: change.snapshot_id,
+        schema_name: change.schema_name,
+        table_name: change.table_name,
+        column_name: change.column_name,
+        status: change.status,
+      },
+    });
+    return { ...change };
+  }),
+
   // --- pipelines and runs ---------------------------------------------------------------------
   route('get', '/pipelines', ({ caller }) => {
     requirePermission(caller, 'catalog:read');
@@ -3170,13 +3775,28 @@ export const handlers: HttpHandler[] = [
       requirePermission(caller, 'pipelines:manage');
       const body = await jsonBody<CreatePipelineRequest>(request);
       if (!body.name?.trim()) throw validation('pipeline name must be non-empty');
-      findPolicy(body.policy_id);
+      const policy = findPolicy(body.policy_id);
       const pv = findVersion(body.policy_id, body.policy_version);
       if (pv.state !== 'approved') {
         throw validation(
           `pipeline must reference an approved policy version (v${pv.version} is ${pv.state})`,
         );
       }
+      const trimmedCron = body.schedule_cron?.trim() ?? '';
+      let normalizedCron: string | null = null;
+      let scheduleEnabled = false;
+      let nextRunAt: string | null = null;
+      if (trimmedCron) {
+        const validated = validateCronExpression(trimmedCron);
+        if (!validated.valid) {
+          throw badRequest(validated.error);
+        }
+        normalizedCron = validated.normalized;
+        scheduleEnabled = true;
+        nextRunAt = validated.nextRunIso;
+      }
+      const driftPolicy =
+        body.drift_policy ?? (policy.environment === 'lower-env' ? 'block_breaking' : 'warn');
       const created = {
         id: nextMockId(MOCK_ID_KIND.pipeline),
         name: body.name,
@@ -3185,7 +3805,11 @@ export const handlers: HttpHandler[] = [
         policy_version: body.policy_version,
         sink_id: body.sink_id,
         target_mode: body.target_mode,
-        schedule_cron: body.schedule_cron ?? null,
+        drift_policy: driftPolicy,
+        schedule_cron: normalizedCron,
+        schedule_enabled: scheduleEnabled,
+        next_run_at: nextRunAt,
+        last_scheduled_at: null,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -3201,11 +3825,239 @@ export const handlers: HttpHandler[] = [
     },
     { status: 201 },
   ),
+  route('patch', '/pipelines/{id}', async ({ request, params, caller }) => {
+    requirePermission(caller, 'pipelines:manage');
+    const pipelineId = params.id ?? '';
+    const existing = state.pipelines.find((p) => p.id === pipelineId);
+    if (!existing) throw notFound('pipeline', pipelineId);
+
+    const activeRun = state.runs.find(
+      (r) =>
+        r.pipeline_id === pipelineId &&
+        (r.status === 'planned' || r.status === 'running' || r.status === 'committing'),
+    );
+    if (activeRun) {
+      throw conflict(
+        `pipeline \`${existing.name}\` cannot be updated while run \`${activeRun.id}\` is ${activeRun.status}`,
+      );
+    }
+
+    const body = await jsonBody<UpdatePipelineRequest>(request);
+    let nextName = existing.name;
+    if (body.name !== undefined) {
+      const trimmed = body.name.trim();
+      if (!trimmed) throw validation('pipeline name must be non-empty');
+      if (state.pipelines.some((p) => p.id !== pipelineId && p.name === trimmed)) {
+        throw conflict(`pipeline \`${trimmed}\` already exists`);
+      }
+      nextName = trimmed;
+    }
+
+    const nextConnectionId = body.connection_id ?? existing.connection_id;
+    const nextSinkId = body.sink_id ?? existing.sink_id;
+    const nextPolicyId = body.policy_id ?? existing.policy_id;
+    const nextPolicyVersion = body.policy_version ?? existing.policy_version;
+    const nextTargetMode = body.target_mode ?? existing.target_mode;
+    let nextScheduleCron = existing.schedule_cron;
+    let nextScheduleEnabled = existing.schedule_enabled;
+    let nextRunAt = existing.next_run_at;
+    if (body.schedule_cron !== undefined) {
+      const trimmedCron = body.schedule_cron?.trim() ?? '';
+      if (!trimmedCron) {
+        nextScheduleCron = null;
+        nextScheduleEnabled = false;
+        nextRunAt = null;
+      } else {
+        const validated = validateCronExpression(trimmedCron);
+        if (!validated.valid) {
+          throw badRequest(validated.error);
+        }
+        nextScheduleCron = validated.normalized;
+        nextScheduleEnabled = existing.schedule_cron === null ? true : existing.schedule_enabled;
+        nextRunAt = nextScheduleEnabled ? validated.nextRunIso : null;
+      }
+    }
+
+    if (!state.connections.some((c) => c.id === nextConnectionId)) {
+      throw notFound('connection', nextConnectionId);
+    }
+    if (!state.sinks.some((s) => s.id === nextSinkId)) {
+      throw notFound('sink', nextSinkId);
+    }
+    const policy = findPolicy(nextPolicyId);
+    const pv = findVersion(nextPolicyId, nextPolicyVersion);
+    if (pv.state !== 'approved') {
+      throw validation(
+        `pipeline requires an approved policy version (v${pv.version} is ${pv.state})`,
+      );
+    }
+    if (nextConnectionId !== policy.connection_id) {
+      throw validation(
+        `pipeline connection_id \`${nextConnectionId}\` does not match policy \`${policy.id}\` connection_id \`${policy.connection_id}\``,
+      );
+    }
+    if (nextSinkId !== policy.sink_id) {
+      throw validation(
+        `pipeline sink_id \`${nextSinkId}\` does not match policy \`${policy.id}\` sink_id \`${policy.sink_id}\``,
+      );
+    }
+    if (nextTargetMode !== policy.target_mode) {
+      throw validation(
+        `pipeline target_mode \`${nextTargetMode}\` does not match policy \`${policy.id}\` target_mode \`${policy.target_mode}\``,
+      );
+    }
+
+    existing.name = nextName;
+    existing.connection_id = nextConnectionId;
+    existing.sink_id = nextSinkId;
+    existing.policy_id = nextPolicyId;
+    existing.policy_version = nextPolicyVersion;
+    existing.target_mode = nextTargetMode;
+    existing.schedule_cron = nextScheduleCron;
+    existing.schedule_enabled = nextScheduleEnabled;
+    existing.next_run_at = nextRunAt;
+
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'pipeline.update',
+      resource_kind: 'pipeline',
+      resource_id: existing.id,
+      metadata: {
+        name: existing.name,
+        policy_id: existing.policy_id,
+        policy_version: existing.policy_version,
+        target_mode: existing.target_mode,
+        schedule_cron: existing.schedule_cron,
+      },
+    });
+    emitMockEvent(caller, {
+      kind: 'pipeline_updated',
+      resourceKind: 'pipeline',
+      resourceId: existing.id,
+      summary: `${caller.username} updated pipeline "${existing.name}"`,
+      severity: 'info',
+    });
+    return { ...existing };
+  }),
+  route('delete', '/pipelines/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'pipelines:manage');
+    const pipelineId = params.id ?? '';
+    const idx = state.pipelines.findIndex((p) => p.id === pipelineId);
+    if (idx === -1) throw notFound('pipeline', pipelineId);
+    const existing = state.pipelines[idx]!;
+
+    const activeRun = state.runs.find(
+      (r) =>
+        r.pipeline_id === pipelineId &&
+        (r.status === 'planned' || r.status === 'running' || r.status === 'committing'),
+    );
+    if (activeRun) {
+      throw conflict(
+        `pipeline \`${existing.name}\` cannot be deleted while run \`${activeRun.id}\` is ${activeRun.status}`,
+      );
+    }
+
+    state.pipelines.splice(idx, 1);
+    for (const run of state.runs) {
+      if (run.pipeline_id === pipelineId) {
+        if (!run.pipeline_name) {
+          run.pipeline_name = existing.name;
+        }
+        run.pipeline_id = null;
+      }
+    }
+
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'pipeline.delete',
+      resource_kind: 'pipeline',
+      resource_id: pipelineId,
+      metadata: { name: existing.name },
+    });
+    emitMockEvent(caller, {
+      kind: 'pipeline_deleted',
+      resourceKind: 'pipeline',
+      resourceId: pipelineId,
+      summary: `${caller.username} deleted a pipeline`,
+      severity: 'warning',
+    });
+    return { pipeline_id: pipelineId, deleted: true };
+  }),
+  route('patch', '/pipelines/{id}/schedule', async ({ request, params, caller }) => {
+    requirePermission(caller, 'pipelines:manage');
+    const id = params.id ?? '';
+    const pipe = state.pipelines.find((p) => p.id === id);
+    if (!pipe) throw notFound('pipeline', id);
+    const body = await jsonBody<UpdatePipelineScheduleRequest>(request);
+
+    let nextCron = pipe.schedule_cron;
+    let cronProvided = false;
+    if (Object.prototype.hasOwnProperty.call(body, 'schedule_cron')) {
+      cronProvided = true;
+      const raw = body.schedule_cron;
+      if (raw === null || raw === undefined || raw.trim() === '') {
+        nextCron = null;
+      } else {
+        const validated = validateCronExpression(raw);
+        if (!validated.valid) {
+          throw badRequest(validated.error);
+        }
+        nextCron = validated.normalized;
+      }
+    }
+
+    let nextEnabled: boolean;
+    if (nextCron === null) {
+      if (body.schedule_enabled === true) {
+        throw badRequest('cannot enable schedule without a valid cron expression');
+      }
+      nextEnabled = false;
+    } else if (typeof body.schedule_enabled === 'boolean') {
+      nextEnabled = body.schedule_enabled;
+    } else if (cronProvided) {
+      nextEnabled = pipe.schedule_cron === null ? true : pipe.schedule_enabled;
+    } else {
+      nextEnabled = pipe.schedule_enabled;
+    }
+
+    let nextRunAt: string | null = null;
+    if (nextCron && nextEnabled) {
+      const validated = validateCronExpression(nextCron);
+      if (!validated.valid) {
+        throw badRequest(validated.error);
+      }
+      nextRunAt = validated.nextRunIso;
+    }
+
+    pipe.schedule_cron = nextCron;
+    pipe.schedule_enabled = nextEnabled;
+    pipe.next_run_at = nextRunAt;
+
+    emitMockEvent(caller, {
+      kind: 'pipeline_updated',
+      resourceKind: 'pipeline',
+      resourceId: pipe.id,
+      summary: `${caller.username} updated schedule for pipeline "${pipe.name}"`,
+      severity: 'info',
+    });
+    return { ...pipe };
+  }),
   route('post', '/pipelines/{id}/dry-run', ({ params, caller }) => {
     requirePermission(caller, 'pipelines:dry_run');
     const { pipeline, pv, specs } = partitionsFor(params.id ?? '', 4);
     const warnings =
       pv.state === 'approved' ? [] : [`policy version v${pv.version} is ${pv.state}, not approved`];
+    const unresolvedDrift = state.schemaChanges.filter(
+      (c) => c.connection_id === pipeline.connection_id && c.status === 'unresolved',
+    );
+    for (const c of unresolvedDrift) {
+      const target = c.column_name
+        ? `${c.schema_name}.${c.table_name}.${c.column_name}`
+        : `${c.schema_name}.${c.table_name}`;
+      warnings.push(`${c.severity} schema drift (${c.change_kind}): ${target} [${c.id}]`);
+    }
     return {
       pipeline_id: pipeline.id,
       read_mode: 'selective' as const,
@@ -3225,6 +4077,18 @@ export const handlers: HttpHandler[] = [
       const { pipeline, pv, specs } = partitionsFor(params.id ?? '', body.partition_count ?? 4);
       if (pv.state !== 'approved') {
         throw validation(`run requires an approved policy version (v${pv.version} is ${pv.state})`);
+      }
+      if (pipeline.drift_policy !== 'warn') {
+        const blocking = state.schemaChanges.filter((c) => {
+          if (c.connection_id !== pipeline.connection_id || c.status !== 'unresolved') return false;
+          if (pipeline.drift_policy === 'block_all') return true;
+          return c.severity === 'breaking';
+        });
+        if (blocking.length > 0) {
+          throw conflict(
+            `pipeline run blocked by drift_policy=${pipeline.drift_policy} due to ${blocking.length} unresolved schema change(s): ${blocking.map((c) => c.id).join(', ')}`,
+          );
+        }
       }
       const runId = nextMockId(MOCK_ID_KIND.run);
       const partitions: RunPartition[] = specs.map((s) => ({
@@ -3250,6 +4114,7 @@ export const handlers: HttpHandler[] = [
       const run: Run = {
         id: runId,
         pipeline_id: pipeline.id,
+        pipeline_name: pipeline.name,
         policy_version_id: pv.id,
         snapshot_id: body.snapshot_id ?? null,
         status: 'planned',
@@ -3333,7 +4198,7 @@ export const handlers: HttpHandler[] = [
       kind: 'run_aborted',
       resourceKind: 'run',
       resourceId: run.id,
-      parentId: run.pipeline_id,
+      parentId: run.pipeline_id ?? null,
       summary: `${caller.username} aborted run ${run.id.slice(-8)}`,
       severity: 'warning',
     });

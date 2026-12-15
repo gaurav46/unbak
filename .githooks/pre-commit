@@ -20,6 +20,8 @@ check_rust=0
 check_fuzz=0
 check_ui=0
 check_deck=0
+check_deploy_dev=0
+check_doc_sync=0
 staged_md=()
 
 while IFS= read -r -d '' path; do
@@ -39,11 +41,24 @@ while IFS= read -r -d '' path; do
         docs/deck/source/*|docs/deck/build.py)
             check_deck=1
             ;;
+        deploy/dev/*.py)
+            check_deploy_dev=1
+            ;;
         *.md)
             staged_md+=("$path")
             ;;
     esac
+
+    case "$path" in
+        .github/CODEOWNERS|.github/scripts/check_doc_sync.py|ui/src/screens/*|crates/unbak-server/src/main.rs|crates/unbak-worker/src/main.rs|*.md)
+            check_doc_sync=1
+            ;;
+    esac
 done < <(git diff --cached --name-only -z --diff-filter=ACMR)
+
+if [ "$check_doc_sync" -eq 0 ] && ! git diff --cached --quiet --diff-filter=D; then
+    check_doc_sync=1
+fi
 
 if [ "$check_rust" -eq 1 ] || [ "$check_fuzz" -eq 1 ]; then
     require_cmd cargo "Install the Rust toolchain (see docs/DEVELOPMENT.md) and ensure cargo is on PATH."
@@ -98,16 +113,32 @@ if [ "$check_deck" -eq 1 ]; then
     fi
 fi
 
+if [ "$check_deploy_dev" -eq 1 ]; then
+    require_cmd python3 "Install Python 3.10+ to run deploy/dev Python unit tests (see docs/DEVELOPMENT.md)."
+    echo "pre-commit: running deploy/dev Python unit tests..."
+    if ! python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v; then
+        echo "pre-commit: deploy/dev Python unit tests failed." >&2
+        echo "Re-run with: python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v" >&2
+        exit 1
+    fi
+fi
+
+if [ "$check_doc_sync" -eq 1 ]; then
+    require_cmd python3 "Install Python 3.10+ to run doc-sync contract checks (see docs/DEVELOPMENT.md)."
+    echo "pre-commit: verifying doc-sync contracts..."
+    if ! python3 .github/scripts/check_doc_sync.py; then
+        echo "pre-commit: doc-sync contract check failed." >&2
+        echo "Re-run with: python3 .github/scripts/check_doc_sync.py" >&2
+        exit 1
+    fi
+fi
+
 if [ "${#staged_md[@]}" -gt 0 ]; then
-    if command -v lychee >/dev/null 2>&1; then
-        echo "pre-commit: checking offline Markdown links..."
-        if ! lychee --offline --no-progress "${staged_md[@]}"; then
-            echo "pre-commit: broken offline Markdown link(s) detected." >&2
-            echo "Re-run with: lychee --offline --no-progress ${staged_md[*]}" >&2
-            exit 1
-        fi
-    else
-        echo "pre-commit: warning: lychee is not installed; skipping offline Markdown link check." >&2
-        echo "Install lychee (and cargo-deny) by running: bash .agents/install.sh" >&2
+    require_cmd lychee "Install lychee (and cargo-deny) by running: bash .agents/install.sh"
+    echo "pre-commit: checking offline Markdown links..."
+    if ! lychee --offline --no-progress "${staged_md[@]}"; then
+        echo "pre-commit: broken offline Markdown link(s) detected." >&2
+        echo "Re-run with: lychee --offline --no-progress ${staged_md[*]}" >&2
+        exit 1
     fi
 fi

@@ -1,5 +1,13 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { AlertTriangle, KeyRound, Loader2, LogIn, RefreshCw, Shield } from 'lucide-react';
+import {
+  AlertTriangle,
+  ChevronRight,
+  KeyRound,
+  Loader2,
+  LogIn,
+  RefreshCw,
+  Shield,
+} from 'lucide-react';
 import { ApiClientError, errorMessage } from '../api/client';
 import { usePqcKeys } from '../api/hooks';
 import { OutlinedButton } from '../components/FormControls';
@@ -30,6 +38,7 @@ export function LoginScreen() {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [retryingError, setRetryingError] = useState<unknown>(null);
+  const [securityDetailsOpen, setSecurityDetailsOpen] = useState(false);
 
   const kemKey = pqcKeysQuery.data?.credential_kem;
   const isOffline = pqcKeysQuery.isError || retryingError !== null;
@@ -88,13 +97,13 @@ export function LoginScreen() {
           </div>
           <div>
             <h1 className="text-[22px] leading-7 font-medium text-slate-900">Sign in to unbak</h1>
-            <p className="text-xs text-slate-500">Governance console · Post-Quantum protected</p>
+            <p className="text-xs text-slate-500">Governance console</p>
           </div>
         </div>
 
         {isOffline ? (
           <section
-            aria-label="Post-quantum transport status"
+            aria-label="Sign-in security status"
             className="flex items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900"
           >
             <div role="alert" className="flex items-start gap-2.5 min-w-0">
@@ -121,20 +130,45 @@ export function LoginScreen() {
           </section>
         ) : kemKey ? (
           <section
-            aria-label="Post-quantum transport status"
-            className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900"
+            aria-label="Sign-in security status"
+            className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900 space-y-2"
           >
-            <KeyRound className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <div className="min-w-0">
-              <div className="font-semibold">ML-KEM-768 + ML-DSA-65 active</div>
-              <div className="truncate font-mono text-[11px] opacity-85">
-                {`${kemKey.key_id} · ${shortFingerprint(kemKey.fingerprint_sha256)}`}
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <KeyRound className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <div className="font-semibold">Encrypted sign-in active</div>
               </div>
+              <button
+                type="button"
+                aria-expanded={securityDetailsOpen}
+                aria-controls="login-security-details"
+                onClick={() => setSecurityDetailsOpen((prev) => !prev)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-emerald-900 hover:bg-emerald-100"
+              >
+                <ChevronRight
+                  className={`h-3 w-3 transition-transform ${securityDetailsOpen ? 'rotate-90' : ''}`}
+                  aria-hidden="true"
+                />
+                Security details
+              </button>
             </div>
+            {securityDetailsOpen && (
+              <div
+                id="login-security-details"
+                className="rounded-lg border border-emerald-200/80 bg-white/75 px-2.5 py-1.5 text-[11px] text-emerald-950 space-y-0.5"
+              >
+                <div className="font-medium">
+                  Post-quantum key encapsulation (ML-KEM-768 + ML-DSA-65)
+                </div>
+                <div className="truncate font-mono opacity-85">
+                  {`${kemKey.key_id} · ${shortFingerprint(kemKey.fingerprint_sha256)}`}
+                </div>
+              </div>
+            )}
           </section>
         ) : (
           <section
-            aria-label="Post-quantum transport status"
+            aria-label="Sign-in security status"
             className="flex items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700"
           >
             <div role="status" className="flex items-center gap-2.5 min-w-0">
@@ -144,8 +178,8 @@ export function LoginScreen() {
               />
               <div className="min-w-0">
                 <div className="font-semibold text-slate-800">Connecting to unbak-server…</div>
-                <div className="truncate font-mono text-[11px] text-slate-500">
-                  Fetching NIST FIPS 203 public key…
+                <div className="truncate text-[11px] text-slate-500">
+                  Preparing encrypted sign-in…
                 </div>
               </div>
             </div>
@@ -210,7 +244,7 @@ export function LoginScreen() {
             className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-indigo-600 px-3 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <LogIn className="h-4 w-4" aria-hidden="true" />
-            {pending ? 'Encapsulating & signing in…' : 'Sign in'}
+            {pending ? 'Signing in…' : 'Sign in'}
           </button>
         </form>
 

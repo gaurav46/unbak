@@ -56,6 +56,7 @@ function auditTarget(immediate = false): InvalidationTarget {
 export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly InvalidationTarget[] {
   switch (event.kind) {
     case 'connection_created':
+      return [opTarget(['connections'], { exact: true }), auditTarget()];
     case 'connection_updated':
     case 'connection_deleted':
       return [opTarget(['connections']), auditTarget()];
@@ -63,8 +64,35 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'sink_updated':
     case 'sink_deleted':
       return [opTarget(['sinks']), auditTarget()];
-    case 'snapshot_discovered':
-      return [opTarget(['connections']), opTarget(['snapshots']), auditTarget()];
+    case 'discovery_job_updated': {
+      const targets: InvalidationTarget[] = [];
+      if (event.parent_id) {
+        targets.push(opTarget(['connections', event.parent_id, 'discovery-jobs'], { exact: true }));
+      }
+      targets.push(auditTarget());
+      return targets;
+    }
+    case 'snapshot_discovered': {
+      const targets: InvalidationTarget[] = [];
+      if (event.parent_id) {
+        targets.push(
+          opTarget(['connections', event.parent_id, 'snapshots'], { exact: true }),
+          opTarget(['connections', event.parent_id, 'discovery-jobs'], { exact: true }),
+        );
+      }
+      if (event.resource_id) {
+        targets.push(opTarget(['snapshots', event.resource_id]));
+      }
+      targets.push(opTarget(['schema-changes']), auditTarget());
+      return targets;
+    }
+    case 'schema_drift_detected':
+      return [
+        opTarget(['schema-changes']),
+        opTarget(['snapshots']),
+        opTarget(['connections']),
+        auditTarget(),
+      ];
     case 'catalog_doc_updated':
       return [
         {
@@ -82,6 +110,10 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       ];
     case 'classification_reviewed':
       return [opTarget(['snapshots']), auditTarget()];
+    case 'classification_rule_pack_created':
+    case 'classification_rule_pack_updated':
+    case 'classification_rule_pack_deleted':
+      return [opTarget(['classification-rules']), auditTarget()];
     case 'sample_unmasked':
       return [auditTarget()];
     case 'policy_created':
@@ -108,11 +140,28 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         });
         targets.push(opTarget(['policies', event.parent_id, 'versions-list']));
       }
+      if (event.kind === 'policy_version_approved') {
+        targets.push(opTarget(['schema-changes']));
+      }
       targets.push(auditTarget());
       return targets;
     }
     case 'pipeline_created':
-      return [opTarget(['pipelines']), auditTarget()];
+    case 'pipeline_updated':
+      return [
+        opTarget(['pipelines']),
+        opTarget(['connections']),
+        opTarget(['sinks']),
+        auditTarget(),
+      ];
+    case 'pipeline_deleted':
+      return [
+        opTarget(['pipelines']),
+        opTarget(['connections']),
+        opTarget(['sinks']),
+        opTarget(['runs', 'list']),
+        auditTarget(),
+      ];
     case 'run_started':
     case 'run_updated':
       return [

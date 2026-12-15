@@ -53,7 +53,7 @@ All four layers you selected are in scope.
 
 - Benchmarks with criterion for the decoders and encoders. Nightly end-to-end runs on 10/100 GB
   synthetic backups, tracking throughput, bytes read in selective mode, and peak RSS against
-  `--memory-limit`.
+  `--memory-limit-bytes`.
 - **Scale tests** for the 10 TB / 2 h target (G4): a nightly 1 TB run on N workers checks linear
   scaling, and a monthly 10 TB run on a sized cluster (cloud, torn down afterwards) checks the window.
   Chaos cases kill workers mid-partition and must finish with no duplicates and no lost rows.

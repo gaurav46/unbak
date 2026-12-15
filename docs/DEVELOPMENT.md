@@ -20,7 +20,7 @@ propose* a change read [CONTRIBUTING.md](../CONTRIBUTING.md).
 | Docker | recent, with Compose v2 | Local Postgres/ClickHouse/object store, the backup factory and `smoke_*` integration tests |
 | Python | 3.10 or newer (standard library for factory/deck; PyYAML / `python3-yaml` for Helm & workflow checks) | The backup factory (`testdata/factory/generate.py`), deck build, `deploy/helm/verify_render.py`, and `.github/scripts/` |
 | Helm | 3.x (`v3.17.2` in CI) | Chart lint and render contract checks (`python3 deploy/helm/verify_render.py`) |
-| `lychee` | 0.24.x (installed by `.agents/install.sh`) | Offline Markdown link checks (`lychee --offline --no-progress './**/*.md'`, enforced by CI) |
+| `lychee` | 0.24.x (installed by `.agents/install.sh`) | Required for offline Markdown link checks (`lychee --offline --no-progress`, enforced by `.githooks/pre-commit` on staged `.md` files and by CI) |
 | `curl`, `jq`, `openssl` | any | The local run examples below (health checks, login, generating dev secrets) |
 | Rust nightly + `cargo-fuzz` | optional | Running fuzz targets locally |
 
@@ -75,7 +75,7 @@ rustc --version   # rustc 1.100.0
 | `crates/unbak-cli` | The `unbak` CLI |
 | `crates/unbak-testkit` | Factory cache, oracle diffing, canary scanner |
 | `ui/` | React + TypeScript + Vite console ([ui/README.md](../ui/README.md)) |
-| `migrations/` | Reversible Postgres schema (`0001_initial_schema` core governance, `0002_rbac_permissions_pqc` granular RBAC & PQC keys/audit, `0003_pipeline_policy_bindings` policy-pipeline bindings, `0004_lineage_edges_unique_index` lineage uniqueness, `0005_discovery_jobs` async snapshot discovery queue) |
+| `migrations/` | Reversible Postgres schema (`0001_initial_schema` core governance, `0002_rbac_permissions_pqc` granular RBAC & PQC keys/audit, `0003_pipeline_policy_bindings` policy-pipeline bindings, `0004_lineage_edges_unique_index` lineage uniqueness, `0005_discovery_jobs` async snapshot discovery queue, `0006_audit_log_filter_indexes` B-tree filter indexes on `audit_log`, `0007_runs_list_indexes` runs list indexes, `0008_pipeline_delete_run_history` nullable `runs.pipeline_id` for preserved history, `0009_pipeline_schedule_state` UTC cron schedule state, `0010_schema_changes` schema drift change records, `0011_custom_rule_packs` custom classification rule packs) |
 | `deploy/` | Docker Compose dev stack and Helm chart ([deploy/README.md](../deploy/README.md)) |
 | `testdata/factory/` | Synthetic SQL Server backup factory and committed oracles ([testdata/README.md](../testdata/README.md)) |
 | `fuzz/` | `cargo-fuzz` targets (a separate workspace) |
@@ -170,11 +170,17 @@ jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$
 
 Server flags: `--bind`, `--cors-origin` (repeatable), `--bootstrap-admin-user` +
 `--bootstrap-admin-password-file` (paired; provisions an `admin` + `operator` + `data_steward`
-account), and `--bootstrap-approver-user` + `--bootstrap-approver-password-file` (paired;
+account), `--bootstrap-approver-user` + `--bootstrap-approver-password-file` (paired;
 provisions an initial `approver` account with `policies:approve` and `samples:unmask` under strict
-separation of duties). Passing only one flag from either pair returns a CLI argument error.
-Omitting all bootstrap flags starts `InMemoryStore` with zero users and logs a startup warning.
-Logging is controlled by `RUST_LOG`.
+separation of duties), `--allowed-backup-dir` (explicit allowed directory prefix for absolute local
+`mssql-bak` connection paths), and `--probe-allow-private-networks` (allows synchronous
+connection/sink test probes to reach RFC 1918, CGNAT, and IPv6 ULA private networks while keeping
+loopback, link-local, and cloud metadata addresses blocked). Passing only one flag from either
+bootstrap pair returns a CLI argument error. Omitting all bootstrap flags starts `InMemoryStore`
+with zero users and logs a startup warning. `unbak-server` loads `UNBAK_KEK_FILE` via
+`InMemoryStore::try_from_env()` / `FileKekProvider::from_env()`, falling back to
+`EphemeralKekProvider` only when `UNBAK_KEK_FILE` is unset and failing closed at startup if
+configured and unreadable or invalid (permissions/format). Logging is controlled by `RUST_LOG`.
 
 ### 5.3 A worker
 
@@ -189,11 +195,16 @@ jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$
 RUST_LOG=unbak_worker=info cargo run -p unbak-worker -- --server-url http://127.0.0.1:8080 --worker-id worker-local-1 --token-file .dev-secrets/worker-token --memory-limit-bytes 67108864
 ```
 
-It logs `starting lease loop` and polls until you press Ctrl-C. `--memory-limit-bytes` is the
-worker's `ByteBudget`, and `--poll-interval-ms` (default 500) sets how often an idle worker polls.
-Workers never open an inbound port. The standalone binary's partition handler is still a no-op
-(it acknowledges leased partitions without writing data); the real decode → de-id → sink path is
-exercised by the end-to-end tests in `crates/unbak-worker/tests/`.
+It logs `starting lease loop` and polls until you press Ctrl-C. Worker flags: `--server-url`,
+`--worker-id`, authentication via either `--token-file` or paired `--username` + `--password-file`
+(exchanges credentials via `POST /api/auth/login` and re-authenticates automatically on HTTP 401;
+mutually exclusive with `--token-file`), `--memory-limit-bytes` (the worker's `ByteBudget`),
+`--poll-interval-ms` (default 500; how often an idle worker polls), and `--allowed-backup-dir`
+(allowed root directory for local `mssql-bak` backup files; fails closed if omitted). `unbak-worker`
+reads `RUST_LOG` and still ignores `UNBAK_KEK_FILE`. Workers never open an inbound port. The
+standalone binary's partition handler is still a no-op (it acknowledges leased partitions without
+writing data); the real decode → de-id → sink path is exercised by the end-to-end tests in
+`crates/unbak-worker/tests/`.
 
 ### 5.4 The UI
 
@@ -249,8 +260,9 @@ Instead of running the server, worker and UI natively (§5.2 to §5.4), you can 
 as well. The `app` profile builds and runs the server and a sandboxed worker, and the `ui` profile
 adds the Vite dev server with the mocks off, proxying `/api` to that server. `ui` needs `app`.
 
-They need two **dev-only** files in `.dev-secrets/`: the KEK keyring `kek.json` (§5.6) and the
-bootstrap admin password `admin-password` (the same file as in §5.2). Create both as shown in
+They need three **dev-only** files in `.dev-secrets/`: the KEK keyring `kek.json` (§5.6), the
+bootstrap admin password `admin-password`, and the bootstrap approver password `approver-password`
+(both password files as in §5.2). Create all three as shown in
 [deploy/README.md §1](../deploy/README.md#1-local-development-stack-docker-compose), then:
 
 ```bash
@@ -262,8 +274,8 @@ curl -fsS http://127.0.0.1:8080/healthz
 ```
 
 The first start compiles the server and worker (a few minutes) in a one-shot `unbak-build`
-container, into a Docker volume rather than your `target/`. The server bootstraps the `admin` user
-from `admin-password`. A one-shot `worker-secrets` container then logs in as `admin` and hands the
+container, into a Docker volume rather than your `target/`. The server bootstraps the `admin` and
+`approver` users from `admin-password` and `approver-password`. A one-shot `worker-secrets` container then logs in as `admin` and hands the
 worker its bearer token and a copy of the KEK, so there is no token to create by hand. The worker
 runs the built binary as a non-root user with a read-only filesystem and no capabilities. The UI
 is on <http://localhost:5173>.
@@ -385,6 +397,12 @@ If you edited `docs/deck/source/`, rebuild the deck and commit the result (CI ch
 python3 docs/deck/build.py
 ```
 
+Check doc-sync contracts (`.github/CODEOWNERS` paths, `ui/README.md` screen inventory, and documented `unbak-server` / `unbak-worker` CLI flags) the way CI does:
+
+```bash
+python3 .github/scripts/check_doc_sync.py
+```
+
 Check relative Markdown links the way CI does:
 
 ```bash
@@ -410,14 +428,16 @@ git config core.hooksPath .githooks
 ```
 
 The hooks run automatically during normal Git workflows:
-- `pre-commit`: checks staged Rust formatting (`cargo fmt --all --check`), `ui/` formatting and lint (`npm run format:check && npm run lint`), `docs/deck/unbak-plan.html` freshness when `docs/deck/source/` is staged, and offline Markdown links (`lychee --offline --no-progress`) when `.md` files are staged.
+- `pre-commit`: checks staged Rust formatting (`cargo fmt --all --check` for workspace and `fuzz/`), `ui/` formatting and lint (`npm run format:check && npm run lint`), `docs/deck/unbak-plan.html` freshness when `docs/deck/source/` is staged, `deploy/dev` Python unit tests (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) when `deploy/dev/*.py` files are staged, doc-sync contracts (`python3 .github/scripts/check_doc_sync.py`) when watched code, docs, or `.github/CODEOWNERS` are staged, and offline Markdown links (`lychee --offline --no-progress`, required) when `.md` files are staged.
 - `commit-msg`: verifies non-merge commits include a DCO `Signed-off-by:` trailer (`git commit -s`).
-- `pre-push`: runs `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo deny --all-features --locked check`, and `(cd ui && npm run typecheck)` when relevant paths changed.
+- `pre-push`: runs path-scoped static checks before pushing — workspace `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo deny --all-features --locked check`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`; `fuzz/` `cargo clippy` and `cargo deny` (including when root `Cargo.toml`/`Cargo.lock`, `rust-toolchain.toml`, `clippy.toml`, `crates/*/Cargo.toml`, or fuzz path-dependent crates change); `(cd ui && npm run typecheck)`; `.github/scripts/` workflow, container-pin, and release-version policy checks and unit tests (requires `python3` and PyYAML); and `python3 deploy/helm/verify_render.py` when `deploy/helm/*`, `crates/unbak-server/src/main.rs`, or `crates/unbak-worker/src/main.rs` change (requires `python3`, PyYAML, and `helm`/`HELM_BIN`).
 
 Run the canonical CI-enforced checks in [AGENTS.md](../AGENTS.md#checks-before-every-pr) and
 [ci.md#pre-pr-verification-commands](ci.md#pre-pr-verification-commands) (Rust fmt/clippy/test/doc,
-`cargo deny`, UI `format:check`/`lint`/`typecheck`/`test`/`build`/`test:e2e`, `docs/deck/build.py`,
-`lychee --offline --no-progress './**/*.md'`, and `python3 deploy/helm/verify_render.py`), sign off
+`cargo deny`, UI `gen:api:check`/`format:check`/`lint`/`typecheck`/`test`/`build`/`test:e2e`,
+`docs/deck/build.py`, `python3 .github/scripts/check_doc_sync.py`,
+`lychee --offline --no-progress './**/*.md'`, `python3 deploy/helm/verify_render.py`, and
+`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`), sign off
 every commit with `git commit -s`, and use a Conventional Commits PR title. The full process, review
 rules and the DCO are in [CONTRIBUTING.md](../CONTRIBUTING.md).
 

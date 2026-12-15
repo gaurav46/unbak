@@ -662,6 +662,28 @@ describe('ClassificationQueueScreen', () => {
     );
   });
 
+  it('hydrates table and column query parameters from the URL and clears them on Clear filters', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', '/classifications?table=dbo.Patients&column=ssn');
+    renderAppAs('alex.steward', 'connections');
+
+    expect(
+      await screen.findByRole('article', {
+        name: /classification suggestion for dbo\.Patients\.ssn/i,
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole('article')).toHaveLength(1);
+    expect(screen.getByLabelText(/filter by table/i)).toHaveValue('dbo.Patients');
+    expect(screen.getByLabelText(/filter suggestions by table or column/i)).toHaveValue('ssn');
+
+    await user.click(screen.getByRole('button', { name: /clear filters/i }));
+    await waitFor(() => {
+      expect(screen.getAllByRole('article')).toHaveLength(5);
+    });
+    expect(new URLSearchParams(window.location.search).get('table')).toBeNull();
+    expect(new URLSearchParams(window.location.search).get('column')).toBeNull();
+  });
+
   it('scopes per-card Accepting… pending feedback to the clicked suggestion while keeping sibling cards interactive', async () => {
     const user = userEvent.setup();
     let resolveReview!: () => void;
@@ -726,5 +748,119 @@ describe('ClassificationQueueScreen', () => {
     expect(
       await screen.findByRole('heading', { level: 1, name: /connections & snapshots/i }),
     ).toBeInTheDocument();
+  });
+
+  it('manages custom rule packs on the Custom Rules tab with create, validation, toggle, edit, and delete', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'classifications');
+
+    const rulesTab = await screen.findByRole('tab', { name: /custom rules/i });
+    await user.click(rulesTab);
+
+    expect(
+      await screen.findByRole('heading', { name: /custom sensitivity rule packs/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByText('hipaa-18')).toBeInTheDocument();
+    expect(screen.getByText('secrets')).toBeInTheDocument();
+    expect(screen.getByText('clinical-custom-ids')).toBeInTheDocument();
+    expect(screen.getByText('regional-billing-codes')).toBeInTheDocument();
+
+    // Toggle regional-billing-codes from disabled to enabled.
+    const toggleSwitch = screen.getByRole('switch', { name: /enable regional-billing-codes/i });
+    expect(toggleSwitch).toHaveAttribute('aria-checked', 'false');
+    await user.click(toggleSwitch);
+    await waitFor(() => {
+      expect(toggleSwitch).toHaveAttribute('aria-checked', 'true');
+    });
+
+    // Open Add Rule Pack drawer and trigger server-side 400 regex error while preserving input.
+    await user.click(screen.getByRole('button', { name: /add rule pack/i }));
+    const drawer = await screen.findByRole('dialog', { name: /add rule pack/i });
+
+    await user.type(within(drawer).getByLabelText(/pack name/i), 'payer-codes');
+    await user.type(within(drawer).getByLabelText(/rule id/i), 'custom.bad_regex');
+    await user.type(within(drawer).getByLabelText(/regex pattern/i), '[[unclosed');
+    await user.click(within(drawer).getByRole('button', { name: /create rule pack/i }));
+
+    expect(await within(drawer).findByRole('alert')).toHaveTextContent(/custom\.bad_regex/i);
+    // Form values are preserved so the user can fix the pattern in place.
+    expect(within(drawer).getByLabelText(/pack name/i)).toHaveValue('payer-codes');
+
+    // Fix regex and submit successfully.
+    const patternInput = within(drawer).getByLabelText(/regex pattern/i);
+    await user.clear(patternInput);
+    await user.type(patternInput, '(?:^|_)payer_acct(?:$|_)');
+    await user.click(within(drawer).getByRole('button', { name: /create rule pack/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /add rule pack/i })).not.toBeInTheDocument();
+    });
+    expect(await screen.findByText('payer-codes')).toBeInTheDocument();
+
+    // Delete the newly created rule pack via DeleteResourceDialog.
+    await user.click(screen.getByRole('button', { name: /delete payer-codes/i }));
+    const deleteDialog = await screen.findByRole('dialog');
+    await user.type(within(deleteDialog).getByRole('textbox'), 'payer-codes');
+    await user.click(within(deleteDialog).getByRole('button', { name: /delete/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByText('payer-codes')).not.toBeInTheDocument();
+    });
+  });
+
+  it('renders Custom Rules tab read-only for users without classifications:rules_manage', async () => {
+    const user = userEvent.setup();
+    renderAppAs('pat.viewer', 'classifications');
+
+    const rulesTab = await screen.findByRole('tab', { name: /custom rules/i });
+    await user.click(rulesTab);
+
+    expect(
+      await screen.findByRole('heading', { name: /custom sensitivity rule packs/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByText('clinical-custom-ids')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /add rule pack/i })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /edit clinical-custom-ids/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /delete clinical-custom-ids/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('switch', { name: /enable clinical-custom-ids/i })).toBeDisabled();
+  });
+
+  it('validates duplicate rule IDs client-side and restores focus on Escape in RulePackEditorDrawer', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'classifications');
+
+    await user.click(await screen.findByRole('tab', { name: /custom rules/i }));
+    const addButton = await screen.findByRole('button', { name: /add rule pack/i });
+    await user.click(addButton);
+
+    const drawer = await screen.findByRole('dialog', { name: /add rule pack/i });
+    await user.type(within(drawer).getByLabelText(/pack name/i), 'dup-check-pack');
+    await user.click(within(drawer).getByRole('button', { name: /add rule/i }));
+
+    const ruleIdInputs = within(drawer).getAllByLabelText(/rule id/i);
+    const patternInputs = within(drawer).getAllByLabelText(/regex pattern/i);
+    expect(ruleIdInputs).toHaveLength(2);
+
+    await user.type(ruleIdInputs[0]!, 'custom.dup_id');
+    await user.type(patternInputs[0]!, 'dup_a');
+    await user.type(ruleIdInputs[1]!, 'CUSTOM.DUP_ID');
+    await user.type(patternInputs[1]!, 'dup_b');
+
+    await user.click(within(drawer).getByRole('button', { name: /create rule pack/i }));
+
+    expect(await within(drawer).findByRole('alert')).toHaveTextContent(
+      /duplicate rule id `CUSTOM\.DUP_ID`/i,
+    );
+    expect(within(drawer).getByLabelText(/pack name/i)).toHaveValue('dup-check-pack');
+
+    await user.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /add rule pack/i })).not.toBeInTheDocument();
+    });
+    expect(addButton).toHaveFocus();
   });
 });

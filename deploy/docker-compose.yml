@@ -11,7 +11,7 @@
 #   - unbak-worker  : Sandboxed stateless partition worker (profile: app, non-root, read-only rootfs, no inbound ports)
 #   - ui            : React + Vite dev server against the real API (profile: ui, needs the app profile)
 #
-# The app profile needs .dev-secrets/kek.json and .dev-secrets/admin-password (deploy/README.md §1).
+# The app profile needs .dev-secrets/kek.json, .dev-secrets/admin-password, and .dev-secrets/approver-password (deploy/README.md §1).
 #
 # Usage:
 #   docker compose -f deploy/docker-compose.yml up -d                                # infrastructure only
@@ -20,7 +20,7 @@
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     restart: unless-stopped
     environment:
       # DEV-ONLY defaults — override via .env; never use in production.
@@ -37,6 +37,11 @@ services:
       - ../migrations/0004_lineage_edges_unique_index.up.sql:/docker-entrypoint-initdb.d/0004_lineage_edges_unique_index.up.sql:ro
       - ../migrations/0005_discovery_jobs.up.sql:/docker-entrypoint-initdb.d/0005_discovery_jobs.up.sql:ro
       - ../migrations/0006_audit_log_filter_indexes.up.sql:/docker-entrypoint-initdb.d/0006_audit_log_filter_indexes.up.sql:ro
+      - ../migrations/0007_runs_list_indexes.up.sql:/docker-entrypoint-initdb.d/0007_runs_list_indexes.up.sql:ro
+      - ../migrations/0008_pipeline_delete_run_history.up.sql:/docker-entrypoint-initdb.d/0008_pipeline_delete_run_history.up.sql:ro
+      - ../migrations/0009_pipeline_schedule_state.up.sql:/docker-entrypoint-initdb.d/0009_pipeline_schedule_state.up.sql:ro
+      - ../migrations/0010_schema_changes.up.sql:/docker-entrypoint-initdb.d/0010_schema_changes.up.sql:ro
+      - ../migrations/0011_custom_rule_packs.up.sql:/docker-entrypoint-initdb.d/0011_custom_rule_packs.up.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${UNBAK_PG_USER:-unbak_dev} -d ${UNBAK_PG_DB:-unbak}"]
       interval: 5s
@@ -44,7 +49,7 @@ services:
       retries: 15
 
   clickhouse:
-    image: clickhouse/clickhouse-server:24.8-alpine
+    image: clickhouse/clickhouse-server:24.8-alpine@sha256:b002e56ed5c16e224c312527f6fcba7e77216fec5d7a88a7828f59efc614feb5
     restart: unless-stopped
     environment:
       # DEV-ONLY defaults — override via .env; never use in production.
@@ -97,7 +102,7 @@ services:
   # `docker compose up` re-runs it, and cargo rebuilds only what changed.
   unbak-build:
     profiles: ["app"]
-    image: rust:1.100.0-bookworm
+    image: rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
     working_dir: /workspace
     command: ["cargo", "build", "--locked", "-p", "unbak-server", "-p", "unbak-worker"]
     environment:
@@ -112,7 +117,7 @@ services:
   # yet), so users and sessions are lost on restart; the bootstrap admin and approver are recreated each start.
   unbak-server:
     profiles: ["app"]
-    image: rust:1.100.0-bookworm
+    image: rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
     command:
       - /cargo-target/debug/unbak-server
       - --bind
@@ -160,7 +165,7 @@ services:
   # and expire, so the token is minted on every `up` rather than kept in .dev-secrets/.
   worker-secrets:
     profiles: ["app"]
-    image: rust:1.100.0-bookworm
+    image: rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
     command:
       - python3
       - -I
@@ -192,7 +197,7 @@ services:
   # unbak-build produced, so the build never has to fit in the sandbox.
   unbak-worker:
     profiles: ["app"]
-    image: rust:1.100.0-bookworm
+    image: rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
     user: "65532:65532"
     read_only: true
     cap_drop:
@@ -228,7 +233,7 @@ services:
   # container's Linux build never overwrites a native ui/node_modules on the host.
   ui:
     profiles: ["ui"]
-    image: node:22-alpine
+    image: node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498
     working_dir: /workspace/ui
     command: sh -c "npm ci && npm run dev -- --host 0.0.0.0"
     environment:

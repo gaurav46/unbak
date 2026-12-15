@@ -1,4 +1,5 @@
 import {
+  CheckCircle2,
   CheckSquare,
   ChevronDown,
   ChevronLeft,
@@ -14,20 +15,15 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   UserCog,
+  X,
 } from 'lucide-react';
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type MouseEvent,
-  type ReactNode,
-} from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useSchemaChanges } from '../api/hooks';
+import { ChangePasswordDialog } from './ChangePasswordDialog';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
-import { serializeRoute, type AppRoute } from '../lib/router';
+import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 
 export type ScreenId =
   | 'connections'
@@ -38,7 +34,25 @@ export type ScreenId =
   | 'pipelines'
   | 'keys'
   | 'users'
-  | 'security';
+  | 'security'
+  | 'account';
+
+export interface ScreenMeta {
+  id: ScreenId;
+  label: string;
+  description: string;
+}
+
+export const ACCOUNT_SCREEN_META: ScreenMeta = {
+  id: 'account',
+  label: 'Account Settings',
+  description: 'Personal profile and ML-DSA-65 API tokens for workers and automation',
+};
+
+export function getScreenMeta(screen: ScreenId): ScreenMeta {
+  if (screen === 'account') return ACCOUNT_SCREEN_META;
+  return NAV_ITEMS.find((item) => item.id === screen) ?? NAV_ITEMS[0]!;
+}
 
 export interface NavItem {
   id: ScreenId;
@@ -61,7 +75,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
     id: 'catalog',
     label: 'Catalog Explorer',
     shortLabel: 'Catalog',
-    description: 'Schema/table tree and virtualized wide column grid',
+    description: 'Browse schemas, tables, and column classifications',
     icon: FolderTree,
   },
   {
@@ -128,10 +142,6 @@ interface AppShellProps {
   children: ReactNode;
 }
 
-function isModifiedClick(event: MouseEvent<HTMLAnchorElement>): boolean {
-  return event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
-}
-
 export function AppShell({
   activeScreen,
   onSelectScreen,
@@ -146,9 +156,18 @@ export function AppShell({
     return true;
   };
   const user = useCurrentUser();
-  const { logout } = useSession();
+  const { logout, hasPermission } = useSession();
+  const canReadCatalog = hasPermission('catalog:read');
+  const unresolvedDriftQuery = useSchemaChanges({
+    status: 'unresolved',
+    enabled: canReadCatalog,
+  });
+  const unresolvedDriftCount = unresolvedDriftQuery.data?.length ?? 0;
   const mainRef = useRef<HTMLElement | null>(null);
-  const activeNav = NAV_ITEMS.find((item) => item.id === activeScreen) ?? NAV_ITEMS[0]!;
+  const activeNav = getScreenMeta(activeScreen);
+  const accountHref = hrefForScreen
+    ? hrefForScreen('account')
+    : serializeRoute({ screen: 'account', params: {} });
   const headerRef = useRef<HTMLElement | null>(null);
   const navRef = useRef<HTMLElement | null>(null);
   const [navScrollState, setNavScrollState] = useState({
@@ -156,10 +175,50 @@ export function AppShell({
     canScrollRight: false,
   });
 
+  const [desktopMenuOpen, setDesktopMenuOpen] = useState(false);
+  const desktopMenuContainerRef = useRef<HTMLDivElement | null>(null);
+  const desktopMenuButtonRef = useRef<HTMLButtonElement | null>(null);
+  const desktopMenuPanelRef = useRef<HTMLDivElement | null>(null);
+
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const mobileMenuContainerRef = useRef<HTMLDivElement | null>(null);
   const mobileMenuButtonRef = useRef<HTMLButtonElement | null>(null);
   const mobileMenuPanelRef = useRef<HTMLDivElement | null>(null);
+
+  const [changePasswordOpen, setChangePasswordOpen] = useState(false);
+  const [passwordNotice, setPasswordNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!passwordNotice) return;
+    const timer = setTimeout(() => setPasswordNotice(null), 6000);
+    return () => clearTimeout(timer);
+  }, [passwordNotice]);
+
+  useEffect(() => {
+    if (!desktopMenuOpen) return;
+    desktopMenuPanelRef.current?.focus();
+
+    const handlePointerDown = (ev: globalThis.MouseEvent) => {
+      if (
+        desktopMenuContainerRef.current &&
+        !desktopMenuContainerRef.current.contains(ev.target as Node)
+      ) {
+        setDesktopMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setDesktopMenuOpen(false);
+        desktopMenuButtonRef.current?.focus();
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [desktopMenuOpen]);
 
   const updateNavScrollCue = useCallback(() => {
     const nav = navRef.current;
@@ -317,12 +376,18 @@ export function AppShell({
                 const href = hrefForScreen
                   ? hrefForScreen(item.id)
                   : serializeRoute({ screen: item.id, params: {} });
+                const showDriftBadge = item.id === 'catalog' && unresolvedDriftCount > 0;
+                const badgeCount = unresolvedDriftCount > 99 ? '99+' : String(unresolvedDriftCount);
                 return (
                   <a
                     key={item.id}
                     href={href}
                     aria-current={isActive ? 'page' : undefined}
-                    aria-label={item.label}
+                    aria-label={
+                      showDriftBadge
+                        ? `${item.label} (${unresolvedDriftCount} unresolved schema changes)`
+                        : item.label
+                    }
                     title={item.label}
                     onClick={(event) => {
                       if (isModifiedClick(event)) return;
@@ -336,13 +401,22 @@ export function AppShell({
                     }`}
                   >
                     <span
-                      className={`flex h-8 w-14 items-center justify-center rounded-full transition-colors ${
+                      className={`relative flex h-8 w-14 items-center justify-center rounded-full transition-colors ${
                         isActive
                           ? 'bg-secondary-container text-on-secondary-container'
                           : 'group-hover:bg-surface-container-high'
                       }`}
                     >
                       <Icon className="h-5 w-5" aria-hidden="true" />
+                      {showDriftBadge && (
+                        <span
+                          data-testid="catalog-drift-badge"
+                          aria-hidden="true"
+                          className="absolute -top-1 right-1.5 inline-flex min-w-[18px] h-[18px] items-center justify-center rounded-full bg-rose-700 px-1 text-[10px] font-bold leading-none text-white ring-2 ring-surface-container-low"
+                        >
+                          {badgeCount}
+                        </span>
+                      )}
                     </span>
                     {item.shortLabel}
                   </a>
@@ -401,14 +475,94 @@ export function AppShell({
                 className="relative flex items-center gap-2"
               >
                 <div className="hidden sm:flex flex-wrap items-center gap-2">
-                  <div className="flex items-center gap-2 text-sm text-on-surface">
-                    <span
-                      aria-hidden="true"
-                      className="flex h-8 w-8 items-center justify-center rounded-full bg-sky-50 text-sky-800 text-xs font-bold uppercase"
+                  <div ref={desktopMenuContainerRef} className="relative">
+                    <button
+                      ref={desktopMenuButtonRef}
+                      type="button"
+                      aria-expanded={desktopMenuOpen}
+                      aria-haspopup="menu"
+                      aria-controls="desktop-user-menu"
+                      aria-label={`Account menu for ${user.username}`}
+                      onClick={() => setDesktopMenuOpen((open) => !open)}
+                      className={`inline-flex items-center gap-2 rounded-full border pl-1 pr-2 py-1 text-sm text-on-surface transition-colors ${
+                        activeScreen === 'account'
+                          ? 'border-primary bg-indigo-50 ring-2 ring-indigo-100'
+                          : 'border-transparent hover:bg-surface-container'
+                      }`}
                     >
-                      {initials(user.username)}
-                    </span>
-                    <span className="font-medium">{user.username}</span>
+                      <span
+                        aria-hidden="true"
+                        className="flex h-8 w-8 items-center justify-center rounded-full bg-sky-50 text-sky-800 text-xs font-bold uppercase"
+                      >
+                        {initials(user.username)}
+                      </span>
+                      <span className="font-medium">{user.username}</span>
+                      <ChevronDown
+                        className={`h-3.5 w-3.5 text-on-surface-variant transition-transform ${desktopMenuOpen ? 'rotate-180' : ''}`}
+                        aria-hidden="true"
+                      />
+                    </button>
+
+                    {desktopMenuOpen && (
+                      <div
+                        ref={desktopMenuPanelRef}
+                        id="desktop-user-menu"
+                        role="menu"
+                        aria-label="Account menu"
+                        tabIndex={-1}
+                        className="absolute right-0 top-full mt-2 z-40 w-56 rounded-xl border border-outline bg-white shadow-lg p-1.5 space-y-0.5 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                      >
+                        <a
+                          href={accountHref}
+                          role="menuitem"
+                          aria-current={activeScreen === 'account' ? 'page' : undefined}
+                          onClick={(event) => {
+                            if (isModifiedClick(event)) return;
+                            event.preventDefault();
+                            setDesktopMenuOpen(false);
+                            onSelectScreen('account');
+                          }}
+                          className={`w-full inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                            activeScreen === 'account'
+                              ? 'bg-indigo-50 text-primary font-semibold'
+                              : 'text-on-surface hover:bg-surface-container'
+                          }`}
+                        >
+                          <UserCog
+                            className="h-3.5 w-3.5 text-on-surface-variant"
+                            aria-hidden="true"
+                          />
+                          Account &amp; API Tokens
+                        </a>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setDesktopMenuOpen(false);
+                            setChangePasswordOpen(true);
+                          }}
+                          className="w-full inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-medium text-on-surface hover:bg-surface-container whitespace-nowrap"
+                        >
+                          <KeyRound
+                            className="h-3.5 w-3.5 text-on-surface-variant"
+                            aria-hidden="true"
+                          />
+                          Change password
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setDesktopMenuOpen(false);
+                            logout();
+                          }}
+                          className="w-full inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-semibold text-primary hover:bg-indigo-50 whitespace-nowrap"
+                        >
+                          <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                          Sign out
+                        </button>
+                      </div>
+                    )}
                   </div>
                   <ul aria-label="Roles" className="flex flex-wrap items-center gap-1">
                     {user.roles.map((role) => (
@@ -480,22 +634,56 @@ export function AppShell({
                       </ul>
                     </div>
 
+                    <div className="border-b border-slate-200 pb-2.5">
+                      <a
+                        href={accountHref}
+                        aria-current={activeScreen === 'account' ? 'page' : undefined}
+                        onClick={(event) => {
+                          if (isModifiedClick(event)) return;
+                          event.preventDefault();
+                          setMobileMenuOpen(false);
+                          onSelectScreen('account');
+                        }}
+                        className={`w-full inline-flex h-10 items-center gap-2 rounded-lg px-2.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                          activeScreen === 'account'
+                            ? 'bg-indigo-50 text-primary'
+                            : 'text-on-surface hover:bg-surface-container-low'
+                        }`}
+                      >
+                        <KeyRound className="h-4 w-4 text-primary" aria-hidden="true" />
+                        Account &amp; API Tokens
+                      </a>
+                    </div>
+
                     <div className="space-y-1.5 border-b border-slate-200 pb-2.5">
                       <p className="text-[11px] font-medium text-on-surface-variant">Theme</p>
                       <ThemeSwitcher />
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMobileMenuOpen(false);
-                        logout();
-                      }}
-                      className="w-full inline-flex h-10 items-center gap-2 rounded-lg px-2.5 text-xs font-semibold text-primary hover:bg-indigo-50 whitespace-nowrap"
-                    >
-                      <LogOut className="h-4 w-4" aria-hidden="true" />
-                      Sign out
-                    </button>
+                    <div className="space-y-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMobileMenuOpen(false);
+                          setChangePasswordOpen(true);
+                        }}
+                        className="w-full inline-flex h-10 items-center gap-2 rounded-lg px-2.5 text-xs font-medium text-on-surface hover:bg-surface-container whitespace-nowrap"
+                      >
+                        <KeyRound className="h-4 w-4 text-on-surface-variant" aria-hidden="true" />
+                        Change password
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMobileMenuOpen(false);
+                          logout();
+                        }}
+                        className="w-full inline-flex h-10 items-center gap-2 rounded-lg px-2.5 text-xs font-semibold text-primary hover:bg-indigo-50 whitespace-nowrap"
+                      >
+                        <LogOut className="h-4 w-4" aria-hidden="true" />
+                        Sign out
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -509,9 +697,41 @@ export function AppShell({
           tabIndex={-1}
           className="flex-1 p-4 sm:p-6 2xl:px-8 max-w-7xl 2xl:max-w-[1600px] min-[2400px]:max-w-[2000px] w-full mx-auto focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
         >
+          {passwordNotice && (
+            <div
+              role="status"
+              className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+                <span>{passwordNotice}</span>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss notification"
+                onClick={() => setPasswordNotice(null)}
+                className="p-1 rounded-md text-emerald-700 hover:bg-emerald-100"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
           {children}
         </main>
       </div>
+
+      <ChangePasswordDialog
+        open={changePasswordOpen}
+        onClose={() => setChangePasswordOpen(false)}
+        onSuccess={(revokedSessions) => {
+          const otherCount = Math.max(0, revokedSessions - 1);
+          setPasswordNotice(
+            otherCount > 0
+              ? `Password updated. ${otherCount} other active session${otherCount === 1 ? '' : 's'} signed out.`
+              : 'Password updated. Your current session remains active.',
+          );
+        }}
+      />
 
       <RealtimeToastStack onNavigate={handleRouteNavigate} />
     </div>
