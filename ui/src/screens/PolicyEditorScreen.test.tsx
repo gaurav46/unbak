@@ -1120,6 +1120,67 @@ describe('PolicyEditorScreen', () => {
     await screen.findByText('v3');
 
     expect(screen.getByRole('button', { name: /export json/i })).toBeEnabled();
-    expect(screen.getByRole('button', { name: /import json/i })).toBeDisabled();
+    const importBtn = screen.getByRole('button', { name: /import json/i });
+    expect(importBtn).toBeDisabled();
+    expect(importBtn).toHaveAccessibleDescription(
+      'Importing policy JSON requires the Data Steward or Admin role.',
+    );
+
+    const sidebar = screen.getByRole('complementary', { name: /^policies$/i });
+    expect(within(sidebar).getByRole('note')).toHaveTextContent(/read-only policy view/i);
+
+    const newPolicyBtn = within(sidebar).getByRole('button', { name: /new policy/i });
+    expect(newPolicyBtn).toBeDisabled();
+    expect(newPolicyBtn).toHaveAttribute(
+      'title',
+      'Creating policies requires the Data Steward or Admin role.',
+    );
+    expect(newPolicyBtn).toHaveAccessibleDescription(
+      'Creating policies requires the Data Steward or Admin role.',
+    );
+
+    const submitBtn = screen.getByRole('button', { name: /submit v3 for approval/i });
+    expect(submitBtn).toBeDisabled();
+    expect(submitBtn).toHaveAccessibleDescription(
+      'Submitting policy versions for approval requires the Data Steward or Admin role.',
+    );
+    expect(screen.getByTestId('policy-workflow-helper')).toHaveTextContent(
+      /editing requires the data steward or admin role\./i,
+    );
+  });
+
+  it('shows prioritized inline helper text for non-draft and dirty states and clears it once a draft is saved', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    // Initial latest version v3 is in_review -> non-draft helper text shown.
+    await screen.findByText('v3');
+    expect(screen.getByTestId('policy-workflow-helper')).toHaveTextContent(
+      /only draft versions can be submitted for approval\./i,
+    );
+    const submitV3 = screen.getByRole('button', { name: /submit v3 for approval/i });
+    expect(submitV3).toBeDisabled();
+    expect(submitV3).toHaveAccessibleDescription(
+      'Only draft versions can be submitted for approval.',
+    );
+
+    // Edit entity type -> unsaved edits take priority over non-draft state.
+    const entityInput = await screen.findByLabelText(/entity type/i);
+    await user.clear(entityInput);
+    await user.type(entityInput, 'patient_v4');
+
+    expect(screen.getByTestId('policy-workflow-helper')).toHaveTextContent(
+      /save or discard draft changes before submitting for approval\./i,
+    );
+    expect(submitV3).toBeDisabled();
+    expect(submitV3).toHaveAccessibleDescription(
+      'Save or discard draft changes before submitting for approval.',
+    );
+
+    // Save draft v4 -> Submit v4 enables and inline helper text clears.
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+    const submitV4 = await screen.findByRole('button', { name: /submit v4 for approval/i });
+    await waitFor(() => expect(submitV4).toBeEnabled());
+    expect(screen.queryByTestId('policy-workflow-helper')).not.toBeInTheDocument();
   });
 });

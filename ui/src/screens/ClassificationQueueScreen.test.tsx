@@ -592,19 +592,24 @@ describe('ClassificationQueueScreen', () => {
     expect(reviewedIds).toHaveLength(5);
   });
 
-  it('disables bulk override controls when canReview is false', async () => {
-    const user = userEvent.setup();
+  it('shows combined review and unmask PermissionNotice and hides selection controls when canReview is false', async () => {
     renderAppAs('pat.viewer', 'classifications');
 
     await screen.findByRole('article', {
       name: /classification suggestion for dbo\.Patients\.ssn/i,
     });
-    await user.click(screen.getByRole('button', { name: /toggle select all/i }));
 
-    expect(screen.getByRole('button', { name: /accept selected/i })).toBeDisabled();
-    expect(screen.getByRole('button', { name: /reject selected/i })).toBeDisabled();
-    expect(screen.getByLabelText(/bulk override label/i)).toBeDisabled();
-    expect(screen.getByRole('button', { name: /override selected/i })).toBeDisabled();
+    const notice = screen.getByRole('note');
+    expect(notice).toHaveTextContent(/read-only classification view/i);
+    expect(notice).toHaveTextContent(/data steward/i);
+    expect(notice).toHaveTextContent(/approver/i);
+
+    expect(screen.queryByRole('button', { name: /toggle select all/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /accept selected/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /reject selected/i })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/bulk override label/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /override selected/i })).not.toBeInTheDocument();
+    expect(screen.queryAllByRole('checkbox')).toHaveLength(0);
   });
 
   it('resets and clamps tableFilter when switching to a snapshot with different tables', async () => {

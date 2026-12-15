@@ -63,6 +63,7 @@ import { CreateSecretDialog } from '../components/CreateSecretDialog';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import { EmptyState } from '../components/EmptyState';
+import { PermissionNotice } from '../components/PermissionNotice';
 import { ActionButton, OutlinedButton } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
@@ -564,9 +565,10 @@ export function ConnectionsSnapshotsScreen({
   return (
     <div className="space-y-6">
       {!canRegister && (
-        <p role="note" className="text-xs text-slate-500">
-          Managing sources and sinks requires the Operator or Admin role.
-        </p>
+        <PermissionNotice title="Read-only connections view" badge="View only">
+          Registering, editing, testing, deleting, and scanning sources or sinks requires the
+          Operator or Admin role.
+        </PermissionNotice>
       )}
       {showOnboarding && (
         <section
@@ -683,16 +685,16 @@ export function ConnectionsSnapshotsScreen({
                       </p>
                     </div>
                   </div>
-                  <button
+                  <ActionButton
                     {...triggerProps}
-                    type="button"
                     disabled={!canRegister}
+                    disabledReason="Registering source connections requires the Operator or Admin role."
                     onClick={toggle}
-                    className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
+                    icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                    className="rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
                   >
-                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                     Add Source
-                  </button>
+                  </ActionButton>
                 </div>
 
                 {open && (
@@ -819,6 +821,11 @@ export function ConnectionsSnapshotsScreen({
                       <div className="flex items-center gap-1.5 shrink-0">
                         <OutlinedButton
                           disabled={!canRegister || isProbingRow}
+                          disabledReason={
+                            !canRegister
+                              ? 'Testing source connections requires the Operator or Admin role.'
+                              : undefined
+                          }
                           onClick={() => handleTestConnectionRow(conn.id)}
                           aria-label={`Test ${conn.name}`}
                           className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium"
@@ -830,6 +837,7 @@ export function ConnectionsSnapshotsScreen({
                         </OutlinedButton>
                         <OutlinedButton
                           disabled={!canRegister}
+                          disabledReason="Editing source connections requires the Operator or Admin role."
                           onClick={() => handleOpenEditConnection(conn)}
                           aria-label={`Edit ${conn.name}`}
                           aria-expanded={isEditing}
@@ -842,6 +850,7 @@ export function ConnectionsSnapshotsScreen({
                         <OutlinedButton
                           tone="danger"
                           disabled={!canRegister}
+                          disabledReason="Deleting source connections requires the Operator or Admin role."
                           onClick={() => {
                             setDeleteError(null);
                             setDeleteTarget({ kind: 'connection', id: conn.id, name: conn.name });
@@ -970,16 +979,16 @@ export function ConnectionsSnapshotsScreen({
                       </p>
                     </div>
                   </div>
-                  <button
+                  <ActionButton
                     {...triggerProps}
-                    type="button"
                     disabled={!canRegister}
+                    disabledReason="Registering target sinks requires the Operator or Admin role."
                     onClick={toggle}
-                    className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
+                    icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                    className="rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
                   >
-                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                     Add Sink
-                  </button>
+                  </ActionButton>
                 </div>
 
                 {open && (
@@ -1108,6 +1117,11 @@ export function ConnectionsSnapshotsScreen({
                       <div className="flex items-center gap-1.5 shrink-0">
                         <OutlinedButton
                           disabled={!canRegister || isProbingRow}
+                          disabledReason={
+                            !canRegister
+                              ? 'Testing target sinks requires the Operator or Admin role.'
+                              : undefined
+                          }
                           onClick={() => handleTestSinkRow(sink.id)}
                           aria-label={`Test ${sink.name}`}
                           className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium"
@@ -1119,6 +1133,7 @@ export function ConnectionsSnapshotsScreen({
                         </OutlinedButton>
                         <OutlinedButton
                           disabled={!canRegister}
+                          disabledReason="Editing target sinks requires the Operator or Admin role."
                           onClick={() => handleOpenEditSink(sink)}
                           aria-label={`Edit ${sink.name}`}
                           aria-expanded={isEditing}
@@ -1131,6 +1146,7 @@ export function ConnectionsSnapshotsScreen({
                         <OutlinedButton
                           tone="danger"
                           disabled={!canRegister}
+                          disabledReason="Deleting target sinks requires the Operator or Admin role."
                           onClick={() => {
                             setDeleteError(null);
                             setDeleteTarget({ kind: 'sink', id: sink.id, name: sink.name });
@@ -1533,10 +1549,10 @@ function ConnectionSnapshots({
         </div>
         <ActionButton
           disabled={!canScan}
+          disabledReason="Scanning sources requires the Operator or Admin role."
           pending={isActiveJob || triggerDiscovery.isPending}
           pendingLabel="Scanning…"
           onClick={() => triggerDiscovery.mutate()}
-          title={!canScan ? 'Scanning sources requires the Operator or Admin role.' : undefined}
           aria-label={`Scan for snapshots on ${connection.name}`}
           className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
         >

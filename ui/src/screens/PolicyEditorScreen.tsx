@@ -65,6 +65,7 @@ import {
 } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
+import { PermissionNotice } from '../components/PermissionNotice';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { formatChangeKindLabel, SchemaDriftInlineBadge } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
@@ -189,16 +190,16 @@ export function PolicyEditorScreen({
             <>
               <div className="border-b border-slate-200 px-4 py-3 flex items-center justify-between gap-2">
                 <h2 className="text-sm font-semibold text-slate-900">Policies</h2>
-                <button
+                <ActionButton
                   {...triggerProps}
-                  type="button"
                   disabled={!canAuthor}
+                  disabledReason="Creating policies requires the Data Steward or Admin role."
                   onClick={toggle}
-                  className="inline-flex items-center gap-1 rounded-full bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white whitespace-nowrap shrink-0 disabled:opacity-50"
+                  icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                  className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
                 >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                   New Policy
-                </button>
+                </ActionButton>
               </div>
               {open && (
                 <div {...panelProps}>
@@ -213,6 +214,13 @@ export function PolicyEditorScreen({
             </>
           )}
         </InlineDisclosure>
+        {!canAuthor && (
+          <div className="border-b border-slate-200 p-3">
+            <PermissionNotice compact title="Read-only policy view">
+              Creating, editing, and submitting policies requires the Data Steward or Admin role.
+            </PermissionNotice>
+          </div>
+        )}
         <AsyncSection
           isLoading={policiesQuery.isLoading}
           error={policiesQuery.error}
@@ -229,7 +237,11 @@ export function PolicyEditorScreen({
                 compact
                 icon={<ShieldCheck className="h-4 w-4" />}
                 title="No policies"
-                description="Use New Policy above to create one."
+                description={
+                  canAuthor
+                    ? 'Use New Policy above to create one.'
+                    : 'No policies have been created yet. Creating policies requires the Data Steward or Admin role.'
+                }
               />
             </div>
           }
@@ -274,7 +286,11 @@ export function PolicyEditorScreen({
             <EmptyState
               icon={<ShieldCheck className="h-5 w-5" />}
               title="No policies yet"
-              description="Create your first deny-by-default policy to configure table allow-lists and column de-identification rules."
+              description={
+                canAuthor
+                  ? 'Create your first deny-by-default policy to configure table allow-lists and column de-identification rules.'
+                  : 'No policies have been configured yet. Authoring policies requires the Data Steward or Admin role.'
+              }
               action={
                 canAuthor ? (
                   <ActionButton
@@ -722,6 +738,28 @@ function PolicyVersionEditor({
     }
   }, []);
 
+  const saveDisabledReason = !editable
+    ? 'Saving policy versions requires the Data Steward or Admin role.'
+    : !dirty
+      ? 'Make edits to the policy before saving a new draft version.'
+      : undefined;
+
+  const submitDisabledReason = !editable
+    ? 'Submitting policy versions for approval requires the Data Steward or Admin role.'
+    : dirty
+      ? 'Save or discard draft changes before submitting for approval.'
+      : latest && latest.state !== 'draft'
+        ? 'Only draft versions can be submitted for approval.'
+        : undefined;
+
+  const workflowHelperText = !canAuthor
+    ? 'Editing requires the Data Steward or Admin role.'
+    : dirty
+      ? 'Save or discard draft changes before submitting for approval.'
+      : latest && latest.state !== 'draft'
+        ? 'Only draft versions can be submitted for approval.'
+        : null;
+
   return (
     <div className="space-y-4">
       <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 shadow-xs space-y-3">
@@ -769,6 +807,7 @@ function PolicyVersionEditor({
             <div className="flex flex-wrap items-center gap-2">
               <ActionButton
                 disabled={!editable || !dirty}
+                disabledReason={saveDisabledReason}
                 pending={createVersion.isPending}
                 pendingLabel="Saving…"
                 onClick={saveVersion}
@@ -791,6 +830,7 @@ function PolicyVersionEditor({
                 <ActionButton
                   tone="outlined"
                   disabled={!editable || dirty || latest?.state !== 'draft'}
+                  disabledReason={submitDisabledReason}
                   pending={submitVersion.isPending}
                   pendingLabel="Submitting…"
                   onClick={submitForApproval}
@@ -800,9 +840,9 @@ function PolicyVersionEditor({
                   Submit v{policy.latest_version} for Approval
                 </ActionButton>
               )}
-              {!canAuthor && (
-                <span className="text-xs text-slate-500">
-                  Editing requires the Data Steward or Admin role.
+              {workflowHelperText && (
+                <span data-testid="policy-workflow-helper" className="text-xs text-slate-600">
+                  {workflowHelperText}
                 </span>
               )}
             </div>
@@ -817,6 +857,11 @@ function PolicyVersionEditor({
               </OutlinedButton>
               <OutlinedButton
                 disabled={!canAuthor || createVersion.isPending}
+                disabledReason={
+                  !canAuthor
+                    ? 'Importing policy JSON requires the Data Steward or Admin role.'
+                    : undefined
+                }
                 onClick={() => importInputRef.current?.click()}
                 className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
               >
