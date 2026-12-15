@@ -48,9 +48,10 @@ and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes; no
 schema verification against `ui/src/api/generated/schema.ts` when `ui/src/api/openapi.json`,
 `ui/src/api/generated/schema.ts`, `ui/package.json`, or `ui/package-lock.json` change — fix with
 `(cd ui && npm run gen:api)` — and `cd ui && npm run typecheck`; `python3 .github/scripts/check_release_version.py`
-on `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `.github/scripts/check_release_version.py`,
-or workflow changes without requiring `PyYAML` for manifest-only edits; `.github/scripts/` workflow/container
-policy checks and unit tests; and `python3 deploy/helm/verify_render.py`).
+on `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`,
+`.github/scripts/check_release_version.py`, or workflow changes without requiring `PyYAML` for
+manifest-only edits; `.github/scripts/` workflow/container policy checks and unit tests; and
+`python3 deploy/helm/verify_render.py`).
 
 Before pushing or opening a PR, run the active checks enforced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
 (also listed in [docs/ci.md#pre-pr-verification-commands](docs/ci.md#pre-pr-verification-commands)):

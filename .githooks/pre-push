@@ -63,7 +63,7 @@ record_path() {
             ;;
     esac
     case "$path" in
-        Cargo.toml|deploy/helm/unbak/Chart.yaml|ui/package.json|.github/scripts/check_release_version.py)
+        Cargo.toml|deploy/helm/unbak/Chart.yaml|ui/package.json|ui/package-lock.json|.github/scripts/check_release_version.py)
             check_release_version=1
             ;;
     esac
