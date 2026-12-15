@@ -4,7 +4,7 @@ const PASSWORD = 'demo-password';
 
 async function signIn(page: Page, username: string, password = PASSWORD) {
   await page.goto('/');
-  await expect(page.getByText(/ml-kem-768 \+ ml-dsa-65 active/i)).toBeVisible();
+  await expect(page.getByText(/encrypted sign-in active/i)).toBeVisible();
   await page.getByLabel('Username').fill(username);
   await page.getByLabel('Password').fill(password);
   await page.getByRole('button', { name: /^sign in$/i }).click();
@@ -78,10 +78,8 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
     // Uncheck Viewer, assign custom Compliance Auditor role.
     await userForm.getByLabel(/^viewer$/i).uncheck();
     await userForm.getByLabel(/compliance auditor/i).check();
-    await userForm.getByRole('button', { name: /create user \(ml-kem-768\)/i }).click();
-    await expect(
-      page.getByText(/created user taylor\.auditor with ml-kem-768 protected credentials/i),
-    ).toBeVisible();
+    await userForm.getByRole('button', { name: /^create user$/i }).click();
+    await expect(page.getByText(/created user taylor\.auditor\./i)).toBeVisible();
 
     // Verify zero plaintext password and single-use challenge in POST /api/users payload!
     const createCall = interceptedBodies.find((c) => c.url.endsWith('/api/users'));
@@ -114,6 +112,7 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
 
     // 4. Sign out and sign in as the newly provisioned custom-role user `taylor.auditor` (using rotated ML-KEM-768 v2!).
     await page.getByRole('button', { name: /sign out/i }).click();
+    await page.getByRole('button', { name: /security details/i }).click();
     await expect(page.getByText('pqc-kem-v2')).toBeVisible();
     await page.getByLabel('Username').fill('taylor.auditor');
     await page.getByLabel('Password').fill('synthetic-e2e-pqc-99');

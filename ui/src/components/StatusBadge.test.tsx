@@ -14,23 +14,23 @@ import {
 } from './StatusBadge';
 
 describe('StatusBadge components', () => {
-  it.each<ClassificationLabel>([
-    'phi.direct',
-    'phi.quasi',
-    'secret',
-    'pii',
-    'confidential',
-    'public',
-    'free_text_possible_phi',
-  ])('renders ClassificationBadge for %s with text label and decorative icon', (label) => {
+  it.each<[ClassificationLabel, string]>([
+    ['phi.direct', 'Direct PHI'],
+    ['phi.quasi', 'Quasi-Identifier'],
+    ['secret', 'Secret'],
+    ['pii', 'PII'],
+    ['confidential', 'Confidential'],
+    ['public', 'Public'],
+    ['free_text_possible_phi', 'Possible PHI (Free Text)'],
+  ])('renders ClassificationBadge for %s as %s with decorative icon', (label, expectedText) => {
     const { container } = render(<ClassificationBadge label={label} />);
-    expect(screen.getByText(label)).toBeInTheDocument();
+    expect(screen.getByText(expectedText)).toBeInTheDocument();
     expect(container.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
   });
 
   it('renders missing and free-text catalog labels', () => {
     const { rerender } = render(<ClassificationBadge label={null} />);
-    expect(screen.getByText('unclassified')).toBeInTheDocument();
+    expect(screen.getByText('Unclassified')).toBeInTheDocument();
     rerender(<ClassificationBadge label="custom.label" />);
     expect(screen.getByText('custom.label')).toBeInTheDocument();
   });

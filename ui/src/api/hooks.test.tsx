@@ -11,6 +11,8 @@ import { API_BASE } from './client';
 import {
   REVIEW_CONCURRENCY_LIMIT,
   setRunPollIntervalMs,
+  useCreateConnection,
+  useDiscoveryJobs,
   useReviewClassifications,
   useRun,
 } from './hooks';
@@ -35,6 +37,11 @@ function makeRealtimeContext(connectionState: RealtimeConnectionState): Realtime
 function ActiveRunProbe({ runId }: { runId: string }) {
   const { data } = useRun(runId);
   return <div data-testid="run-status">{data?.status ?? 'loading'}</div>;
+}
+
+function ActiveDiscoveryJobsProbe({ connectionId }: { connectionId: string }) {
+  const { data } = useDiscoveryJobs(connectionId);
+  return <div data-testid="discovery-status">{data?.[0]?.status ?? 'loading'}</div>;
 }
 
 describe('useRun polling behavior with WebSocket connection state', () => {
@@ -205,5 +212,161 @@ describe('useReviewClassifications', () => {
     expect(maxConcurrent).toBeLessThanOrEqual(REVIEW_CONCURRENCY_LIMIT);
     expect(outcome.reviewed).toBe(8);
     expect(outcome.failures.map((f) => f.suggestionId)).toEqual(['sug-2', 'sug-7']);
+  });
+});
+
+describe('useDiscoveryJobs polling behavior with WebSocket connection state', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('pauses active discovery polling while connected and resumes 1,500 ms polling on reconnecting/disconnected', async () => {
+    vi.useFakeTimers();
+    const connectionId = '00000000-0000-4000-8002-000000000777';
+    let getJobsCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/connections/${connectionId}/discovery-jobs`, () => {
+        getJobsCount += 1;
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8013-000000000777',
+            connection_id: connectionId,
+            status: 'leased',
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: 'worker-scan-1',
+            lease_expires_at: '2026-12-14T00:05:00Z',
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: null,
+            created_at: '2026-12-14T00:00:00Z',
+            started_at: '2026-12-14T00:00:05Z',
+            finished_at: null,
+          },
+        ]);
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { rerender, unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <RealtimeContext.Provider value={makeRealtimeContext('connected')}>
+          <ActiveDiscoveryJobsProbe connectionId={connectionId} />
+        </RealtimeContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(screen.getByTestId('discovery-status')).toHaveTextContent('leased');
+    expect(getJobsCount).toBe(1);
+
+    // While connected, advancing several 1,500 ms intervals must trigger ZERO polling requests.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(getJobsCount).toBe(1);
+
+    // Transition to 'reconnecting' -> polling resumes at 1,500 ms.
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <RealtimeContext.Provider value={makeRealtimeContext('reconnecting')}>
+          <ActiveDiscoveryJobsProbe connectionId={connectionId} />
+        </RealtimeContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_550);
+    });
+    expect(getJobsCount).toBeGreaterThanOrEqual(2);
+
+    // Transition to 'disconnected' -> polling continues at 1,500 ms.
+    const countBeforeDisconnect = getJobsCount;
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <RealtimeContext.Provider value={makeRealtimeContext('disconnected')}>
+          <ActiveDiscoveryJobsProbe connectionId={connectionId} />
+        </RealtimeContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_550);
+    });
+    expect(getJobsCount).toBeGreaterThan(countBeforeDisconnect);
+
+    // Reconnect -> polling pauses again immediately.
+    const countAtReconnect = getJobsCount;
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <RealtimeContext.Provider value={makeRealtimeContext('connected')}>
+          <ActiveDiscoveryJobsProbe connectionId={connectionId} />
+        </RealtimeContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(getJobsCount).toBe(countAtReconnect);
+
+    unmount();
+  });
+});
+
+describe('useCreateConnection scoped invalidation', () => {
+  it('invalidates only ["connections"] with exact: true without refetching existing connection snapshots or discovery jobs', async () => {
+    const existingConnId = '00000000-0000-4000-8002-000000000801';
+    server.use(
+      http.post(`${API_BASE}/connections`, () =>
+        HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8002-000000000802',
+            name: 'new-scoped-source',
+            kind: 'postgres',
+            config: { host: 'db.example.com', port: 5432, database: 'claims' },
+            secret_id: null,
+            created_by: null,
+            created_at: '2026-12-14T00:00:00Z',
+          },
+          { status: 201 },
+        ),
+      ),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData(['connections'], []);
+    queryClient.setQueryData(['connections', existingConnId, 'snapshots'], []);
+    queryClient.setQueryData(['connections', existingConnId, 'discovery-jobs'], []);
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result } = renderHook(() => useCreateConnection(), { wrapper });
+    await result.current.mutateAsync({
+      name: 'new-scoped-source',
+      kind: 'postgres',
+      config: { host: 'db.example.com', port: 5432, database: 'claims' },
+      secret_id: null,
+    });
+
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections'], exact: true });
+    expect(queryClient.getQueryState(['connections'])?.isInvalidated).toBe(true);
+    expect(
+      queryClient.getQueryState(['connections', existingConnId, 'snapshots'])?.isInvalidated,
+    ).toBe(false);
+    expect(
+      queryClient.getQueryState(['connections', existingConnId, 'discovery-jobs'])?.isInvalidated,
+    ).toBe(false);
   });
 });

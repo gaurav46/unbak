@@ -301,7 +301,7 @@ export function UsersTab({ currentUserId, callerPermissions, permissions }: User
                     setShowCreateForm(false);
                     setFeedback({
                       kind: 'ok',
-                      text: `Created user ${created.username} with ML-KEM-768 protected credentials.`,
+                      text: `Created user ${created.username}.`,
                     });
                   }}
                   onCancel={() => setShowCreateForm(false)}
@@ -522,7 +522,7 @@ export function UsersTab({ currentUserId, callerPermissions, permissions }: User
                           shouldFocusFeedbackRef.current = true;
                           setFeedback({
                             kind: 'ok',
-                            text: `Reset password for ${u.username} via ML-KEM-768 and revoked ${res.revoked_count} active session(s).`,
+                            text: `Reset password for ${u.username} and revoked ${res.revoked_count} active session(s).`,
                           });
                         }}
                         onCancel={() => closeResetPanel(u.id)}
@@ -908,7 +908,7 @@ function CreateUserForm({
     e.preventDefault();
     setError(null);
     if (!pqcKeys) {
-      setError('Waiting for server ML-KEM-768 public key.');
+      setError('Waiting for encryption key from server.');
       return;
     }
     if (selectedRoles.length === 0) {
@@ -961,7 +961,7 @@ function CreateUserForm({
         <h3 className="text-base font-semibold text-slate-900">Create local user account</h3>
         <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
           <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
-          ML-KEM-768 encrypted transport
+          Encrypted transport
         </span>
       </div>
 
@@ -1080,7 +1080,7 @@ function CreateUserForm({
       <HighRiskConfirmationBanner
         permissions={grantedHighRisk}
         headingPrefix="High-risk permissions selected"
-        confirmationLabel="I confirm granting these high-risk permissions (recorded in the ML-DSA-65 signed audit log)."
+        confirmationLabel="I confirm granting these high-risk permissions (recorded in the signed audit log)."
         note={
           includesDelegatedApprover
             ? 'Separation of duties enforced: you cannot assign Approver to yourself, and policy authors cannot approve their own versions.'
@@ -1099,7 +1099,7 @@ function CreateUserForm({
           className="inline-flex min-h-10 items-center gap-2 rounded-full bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
         >
           <UserPlus className="h-4 w-4" aria-hidden="true" />
-          {pending ? 'Encapsulating & creating…' : 'Create user (ML-KEM-768)'}
+          {pending ? 'Creating user…' : 'Create user'}
         </button>
         <OutlinedButton
           onClick={onCancel}
@@ -1432,7 +1432,7 @@ function ResetPasswordPanel({
     >
       <div className="flex-1 min-w-[200px]">
         <label htmlFor={`reset-pw-${user.id}`} className="block text-xs font-medium text-slate-700">
-          New password for {user.username} (encrypted via ML-KEM-768 · revokes sessions)
+          New password for {user.username} (encrypted · revokes sessions)
         </label>
         <TextInput
           ref={inputRef}
@@ -1452,7 +1452,7 @@ function ResetPasswordPanel({
           disabled={pending || !pqcKeys}
           className="min-h-9 rounded-full bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
         >
-          {pending ? 'Encapsulating…' : 'Set password (ML-KEM-768)'}
+          {pending ? 'Setting password…' : 'Set password'}
         </button>
         <OutlinedButton onClick={onCancel} className="min-h-9 rounded-full px-3 py-1.5 text-xs">
           Cancel

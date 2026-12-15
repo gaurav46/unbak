@@ -1,0 +1,572 @@
+import { Check, CheckCircle2, Copy, KeyRound, Plus, Terminal, X } from 'lucide-react';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { errorMessage } from '../api/client';
+import { useApiTokens, useCreateApiToken, useRevokeApiToken } from '../api/hooks';
+import type { ApiTokenStatus, ApiTokenSummary, CreateApiTokenResponse } from '../api/types';
+import { EmptyState } from '../components/EmptyState';
+import { ActionButton, OutlinedButton, Select, TextInput } from '../components/FormControls';
+import { InlineConfirmAction } from '../components/InlineConfirmAction';
+import { ModalDialog } from '../components/ModalDialog';
+import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
+import { formatRoleLabel, useCurrentUser } from '../context/SessionContext';
+
+const TTL_PRESETS = [
+  { days: 7, label: '7 days' },
+  { days: 30, label: '30 days' },
+  { days: 90, label: '90 days' },
+  { days: 180, label: '180 days' },
+  { days: 365, label: '365 days' },
+] as const;
+
+const MAX_ACTIVE_TOKENS = 25;
+
+function initials(name: string): string {
+  return name
+    .split(/[.\s_-]+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((p) => p[0]?.toUpperCase() ?? '')
+    .join('');
+}
+
+function formatDate(iso: string): string {
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  return parsed.toLocaleDateString('en-US', {
+    month: 'short',
+    day: '2-digit',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
+function formatExpiry(tok: ApiTokenSummary): string {
+  const formatted = formatDate(tok.expires_at);
+  if (tok.status !== 'active') return formatted;
+  const createdMs = Date.parse(tok.created_at);
+  const expiresMs = Date.parse(tok.expires_at);
+  if (Number.isNaN(createdMs) || Number.isNaN(expiresMs)) return formatted;
+  const days = Math.max(1, Math.round((expiresMs - createdMs) / (24 * 3600 * 1000)));
+  return `${formatted} (${days}d)`;
+}
+
+function TokenStatusBadge({ status }: { status: ApiTokenStatus }) {
+  if (status === 'active') {
+    return (
+      <span className="inline-flex items-center rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-900">
+        Active
+      </span>
+    );
+  }
+  if (status === 'expired') {
+    return (
+      <span className="inline-flex items-center rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-semibold text-amber-900">
+        Expired
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-slate-700">
+      Revoked
+    </span>
+  );
+}
+
+function buildTokenFileSnippet(accessToken: string): string {
+  return `printf '%s\\n' '${accessToken}' > ~/.unbak-token && chmod 600 ~/.unbak-token && unbak-worker --token-file ~/.unbak-token`;
+}
+
+export function AccountScreen() {
+  const user = useCurrentUser();
+  const announce = useLiveAnnounce();
+  const tokensQuery = useApiTokens();
+  const createToken = useCreateApiToken();
+  const revokeToken = useRevokeApiToken();
+
+  const [createOpen, setCreateOpen] = useState(false);
+  const [tokenName, setTokenName] = useState('');
+  const [expiresInDays, setExpiresInDays] = useState<(typeof TTL_PRESETS)[number]['days']>(90);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [revealedToken, setRevealedToken] = useState<CreateApiTokenResponse | null>(null);
+  const [copiedMode, setCopiedMode] = useState<'token' | 'snippet' | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+
+  const modalTitleId = useId();
+  const modalDescId = useId();
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const copyButtonRef = useRef<HTMLButtonElement | null>(null);
+  const tokensHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const restoreModalFocusRef = useRef(true);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const tokens = tokensQuery.data ?? [];
+  const activeCount = tokens.filter((t) => t.status === 'active').length;
+  const atLimit = activeCount >= MAX_ACTIVE_TOKENS;
+  const permCount = user.permissions.length;
+
+  function openCreateDialog() {
+    setFormError(null);
+    setTokenName('');
+    setExpiresInDays(90);
+    setCreateOpen(true);
+  }
+
+  function closeCreateDialog() {
+    if (createToken.isPending) return;
+    setCreateOpen(false);
+    setFormError(null);
+  }
+
+  function handleCreateSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmed = tokenName.trim();
+    if (!trimmed) {
+      setFormError('Enter a name for this API token.');
+      nameInputRef.current?.focus();
+      return;
+    }
+    if (trimmed.length > 80) {
+      setFormError('Token name must be 80 characters or fewer.');
+      nameInputRef.current?.focus();
+      return;
+    }
+    setFormError(null);
+    setActionError(null);
+    createToken.mutate(
+      { name: trimmed, expires_in_days: expiresInDays },
+      {
+        onSuccess: (created) => {
+          if (!mountedRef.current) return;
+          restoreModalFocusRef.current = false;
+          setCreateOpen(false);
+          setRevealedToken(created);
+          setCopiedMode(null);
+          announce(`Personal API token ${created.token.name} created. Copy it now.`);
+          window.requestAnimationFrame(() => {
+            if (mountedRef.current) {
+              copyButtonRef.current?.focus();
+            }
+          });
+        },
+        onError: (err) => {
+          if (!mountedRef.current) return;
+          setFormError(errorMessage(err));
+        },
+      },
+    );
+  }
+
+  function handleCopy(mode: 'token' | 'snippet') {
+    if (!revealedToken) return;
+    const text =
+      mode === 'snippet'
+        ? buildTokenFileSnippet(revealedToken.access_token)
+        : revealedToken.access_token;
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text).catch(() => {});
+    }
+    setCopiedMode(mode);
+    const label =
+      mode === 'snippet'
+        ? 'Worker --token-file snippet copied to clipboard.'
+        : 'API token copied to clipboard.';
+    announce(label);
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) {
+        setCopiedMode(null);
+      }
+    }, 1800);
+  }
+
+  async function handleRevoke(tok: ApiTokenSummary) {
+    setActionError(null);
+    setRevokingId(tok.id);
+    try {
+      await revokeToken.mutateAsync(tok.id);
+      if (!mountedRef.current) return;
+      if (revealedToken?.token.id === tok.id) {
+        setRevealedToken(null);
+      }
+      const msg = `Revoked API token "${tok.name}".`;
+      announce(msg);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setActionError(errorMessage(err));
+    } finally {
+      if (mountedRef.current) {
+        setRevokingId(null);
+      }
+    }
+  }
+
+  return (
+    <div className="max-w-5xl w-full mx-auto space-y-5">
+      {/* User identity card */}
+      <section
+        aria-label="Account profile"
+        className="rounded-2xl border border-outline-variant bg-surface px-6 py-4 shadow-sm flex flex-wrap items-center justify-between gap-4"
+      >
+        <div className="flex items-center gap-3.5 min-w-0">
+          <div
+            aria-hidden="true"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-sky-50 text-sky-800 font-semibold text-sm border border-sky-200"
+          >
+            {initials(user.username)}
+          </div>
+          <div className="flex items-center gap-2.5 flex-wrap min-w-0">
+            <span className="text-sm font-semibold text-on-surface truncate">{user.username}</span>
+            <ul aria-label="Assigned roles" className="flex flex-wrap items-center gap-1.5">
+              {user.roles.map((role) => (
+                <li
+                  key={role}
+                  className="rounded-full border border-outline-variant bg-surface-container-low px-2.5 py-0.5 text-xs font-medium text-on-surface-variant"
+                >
+                  {formatRoleLabel(role)}
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+        <p className="text-xs text-on-surface-variant">
+          Tokens inherit your {permCount} effective {permCount === 1 ? 'permission' : 'permissions'}{' '}
+          (ML-DSA-65 signed)
+        </p>
+      </section>
+
+      {/* Personal API Tokens card */}
+      <section
+        aria-labelledby="personal-api-tokens-heading"
+        className="rounded-2xl border border-outline-variant bg-surface shadow-sm overflow-hidden"
+      >
+        <div className="px-6 py-5 border-b border-outline-variant flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2
+              id="personal-api-tokens-heading"
+              ref={tokensHeadingRef}
+              tabIndex={-1}
+              className="text-base font-semibold text-on-surface focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+            >
+              Personal API Tokens
+            </h2>
+            <p className="text-xs text-on-surface-variant mt-0.5">
+              Create named bearer tokens for unbak-worker and CLI scripts ({activeCount}/
+              {MAX_ACTIVE_TOKENS} active)
+            </p>
+          </div>
+          <ActionButton
+            type="button"
+            icon={<Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
+            onClick={openCreateDialog}
+            disabled={atLimit}
+            title={
+              atLimit
+                ? `Maximum of ${MAX_ACTIVE_TOKENS} active personal API tokens reached. Revoke an unused token first.`
+                : undefined
+            }
+            className="h-9 rounded-full px-4 text-xs font-semibold whitespace-nowrap"
+          >
+            Create API Token
+          </ActionButton>
+        </div>
+
+        <div className="p-6 space-y-5">
+          {actionError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-900"
+            >
+              {actionError}
+            </div>
+          )}
+
+          {/* One-time token reveal banner */}
+          {revealedToken && (
+            <div
+              data-testid="one-time-token-banner"
+              className="rounded-xl border border-emerald-300 bg-emerald-50 p-4 space-y-3"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2 text-xs font-semibold text-emerald-900">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+                  <span>
+                    Token created: {revealedToken.token.name} · Copy now, it will not be shown again
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Dismiss new token banner"
+                  onClick={() => setRevealedToken(null)}
+                  className="rounded-md p-1 text-emerald-900 hover:bg-emerald-100"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <code
+                  data-testid="revealed-token-value"
+                  className="flex-1 min-w-[240px] overflow-x-auto rounded-lg border border-emerald-200 bg-white px-3 py-2 text-xs font-mono text-slate-900 select-all"
+                >
+                  {revealedToken.access_token}
+                </code>
+                <OutlinedButton
+                  ref={copyButtonRef}
+                  onClick={() => handleCopy('token')}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium"
+                >
+                  {copiedMode === 'token' ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                      Copy token
+                    </>
+                  )}
+                </OutlinedButton>
+                <OutlinedButton
+                  onClick={() => handleCopy('snippet')}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium"
+                >
+                  {copiedMode === 'snippet' ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
+                      Copy --token-file snippet
+                    </>
+                  )}
+                </OutlinedButton>
+              </div>
+            </div>
+          )}
+
+          {tokensQuery.isError ? (
+            <QueryErrorBanner
+              error={tokensQuery.error}
+              title="Failed to load personal API tokens"
+              onRetry={() => void tokensQuery.refetch()}
+              isRetrying={tokensQuery.isFetching}
+            />
+          ) : tokensQuery.isLoading ? (
+            <div className="py-10 text-center text-sm text-on-surface-variant">
+              Loading personal API tokens…
+            </div>
+          ) : tokens.length === 0 ? (
+            <EmptyState
+              icon={KeyRound}
+              title="No personal API tokens yet"
+              description="Create a named ML-DSA-65 token to authenticate unbak-worker or CLI automation without re-logging in every 12 hours."
+              action={
+                <ActionButton
+                  type="button"
+                  icon={<Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
+                  onClick={openCreateDialog}
+                  className="h-9 rounded-full px-4 text-xs font-semibold whitespace-nowrap"
+                >
+                  Create API Token
+                </ActionButton>
+              }
+            />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-outline-variant text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant">
+                    <th scope="col" className="py-3 pr-4">
+                      Name
+                    </th>
+                    <th scope="col" className="py-3 px-4">
+                      Key ID
+                    </th>
+                    <th scope="col" className="py-3 px-4">
+                      Created
+                    </th>
+                    <th scope="col" className="py-3 px-4">
+                      Expires
+                    </th>
+                    <th scope="col" className="py-3 px-4">
+                      Status
+                    </th>
+                    <th scope="col" className="py-3 pl-4 text-right">
+                      Actions
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-outline-variant text-sm">
+                  {tokens.map((tok) => {
+                    const isInactive = tok.status !== 'active';
+                    return (
+                      <tr
+                        key={tok.id}
+                        className="hover:bg-surface-container-low/60 transition-colors"
+                      >
+                        <td
+                          className={`py-4 pr-4 font-medium ${
+                            isInactive ? 'text-slate-500' : 'text-on-surface'
+                          }`}
+                        >
+                          {tok.name}
+                        </td>
+                        <td
+                          className={`py-4 px-4 font-mono text-xs ${
+                            isInactive ? 'text-slate-500' : 'text-on-surface-variant'
+                          }`}
+                        >
+                          {tok.pqc_key_id ?? '—'}
+                        </td>
+                        <td className="py-4 px-4 text-slate-500">{formatDate(tok.created_at)}</td>
+                        <td className="py-4 px-4 text-slate-500">{formatExpiry(tok)}</td>
+                        <td className="py-4 px-4">
+                          <TokenStatusBadge status={tok.status} />
+                        </td>
+                        <td className="py-4 pl-4 text-right">
+                          {tok.status === 'active' ? (
+                            <div className="inline-flex justify-end">
+                              <InlineConfirmAction
+                                triggerLabel="Revoke"
+                                confirmLabel="Confirm revoke"
+                                confirmGroupLabel={`Confirm revoking API token ${tok.name}`}
+                                pending={revokingId === tok.id}
+                                onConfirm={() => handleRevoke(tok)}
+                                fallbackFocusRef={tokensHeadingRef}
+                              />
+                            </div>
+                          ) : (
+                            <span className="text-xs font-medium text-slate-500">
+                              {tok.status === 'revoked' ? 'Revoked' : 'Expired'}
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Create API Token Modal */}
+      <ModalDialog
+        open={createOpen}
+        onClose={closeCreateDialog}
+        labelledBy={modalTitleId}
+        describedBy={modalDescId}
+        initialFocusRef={nameInputRef}
+        preventClose={createToken.isPending}
+        restoreFocusRef={restoreModalFocusRef}
+      >
+        <form onSubmit={handleCreateSubmit} className="p-6 space-y-5">
+          <div>
+            <h2 id={modalTitleId} className="text-lg font-semibold text-on-surface">
+              Create Personal API Token
+            </h2>
+            <p id={modalDescId} className="mt-1 text-xs text-on-surface-variant">
+              Mints a new ML-DSA-65 signed bearer token inheriting your live effective permissions.
+              The token secret is displayed once.
+            </p>
+          </div>
+
+          {formError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-900"
+            >
+              {formError}
+            </div>
+          )}
+
+          <div className="space-y-4">
+            <div className="space-y-1.5">
+              <label
+                htmlFor="api-token-name"
+                className="block text-xs font-semibold text-on-surface"
+              >
+                Token name
+              </label>
+              <TextInput
+                ref={nameInputRef}
+                id="api-token-name"
+                type="text"
+                required
+                maxLength={80}
+                placeholder="e.g. worker-local-1"
+                value={tokenName}
+                onChange={(e) => setTokenName(e.target.value)}
+                disabled={createToken.isPending}
+                className="w-full rounded-lg px-3 py-2 text-sm"
+              />
+              <p className="text-[11px] text-on-surface-variant">
+                Use a descriptive label to identify where this token is deployed (max 80 chars).
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="api-token-ttl"
+                className="block text-xs font-semibold text-on-surface"
+              >
+                Expiration
+              </label>
+              <Select
+                id="api-token-ttl"
+                value={expiresInDays}
+                onChange={(e) =>
+                  setExpiresInDays(Number(e.target.value) as (typeof TTL_PRESETS)[number]['days'])
+                }
+                disabled={createToken.isPending}
+                className="w-full rounded-lg px-3 py-2 text-sm"
+              >
+                {TTL_PRESETS.map((preset) => (
+                  <option key={preset.days} value={preset.days}>
+                    {preset.label}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-2">
+            <OutlinedButton
+              onClick={closeCreateDialog}
+              disabled={createToken.isPending}
+              className="h-9 rounded-full px-4 text-xs font-semibold"
+            >
+              Cancel
+            </OutlinedButton>
+            <ActionButton
+              type="submit"
+              pending={createToken.isPending}
+              pendingLabel="Creating…"
+              className="h-9 rounded-full px-4 text-xs font-semibold"
+            >
+              Create token
+            </ActionButton>
+          </div>
+        </form>
+      </ModalDialog>
+    </div>
+  );
+}

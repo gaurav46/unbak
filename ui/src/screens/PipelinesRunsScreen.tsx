@@ -1,11 +1,15 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import {
   Activity,
   Check,
+  Clock,
   Copy,
   Download,
   FileCheck,
   KeyRound,
+  Link2,
+  Pause,
+  Pencil,
   Play,
   PlayCircle,
   Plus,
@@ -13,6 +17,7 @@ import {
   RotateCcw,
   ScanSearch,
   ShieldCheck,
+  Trash2,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
@@ -21,6 +26,7 @@ import {
   useComplianceReport,
   useConnections,
   useCreatePipeline,
+  useDeletePipeline,
   useDryRunPipeline,
   usePipelines,
   usePolicies,
@@ -30,10 +36,20 @@ import {
   useRuns,
   useSinks,
   useStartRun,
+  useUpdatePipeline,
+  useUpdatePipelineSchedule,
 } from '../api/hooks';
-import type { DryRunResponse, Pipeline, Run, RunStatus, TargetMode } from '../api/types';
+import type {
+  DriftPolicy,
+  DryRunResponse,
+  Pipeline,
+  Run,
+  RunStatus,
+  TargetMode,
+} from '../api/types';
 import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
+import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import { EmptyState } from '../components/EmptyState';
 import { ActionButton, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
@@ -44,6 +60,7 @@ import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { RunStatusBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
+import { formatUtcScheduleTime, validateCronExpression } from '../lib/cron';
 import {
   formatComplianceReportCsv,
   formatComplianceReportJson,
@@ -58,6 +75,8 @@ import {
   formatShortHash,
   formatTimestamp,
 } from '../lib/format';
+import { buildAbsoluteRouteUrl } from '../lib/router';
+import { useCopyFeedback } from '../lib/useCopyFeedback';
 
 const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
   'planned',
@@ -87,32 +106,6 @@ function progressToneForRun(status: RunStatus): ProgressBarTone {
   return 'primary';
 }
 
-function useCopyFeedback() {
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const announce = useLiveAnnounce();
-
-  useEffect(() => {
-    return () => {
-      if (timerRef.current !== null) clearTimeout(timerRef.current);
-    };
-  }, []);
-
-  const copy = (value: string) => {
-    void navigator.clipboard?.writeText(value).catch(() => {
-      // Clipboard API may be unavailable in restricted contexts.
-    });
-    setCopiedId(value);
-    announce(`Copied run ID ${value} to clipboard.`);
-    if (timerRef.current !== null) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => {
-      setCopiedId((current) => (current === value ? null : current));
-    }, 1800);
-  };
-
-  return { copiedId, copy };
-}
-
 export interface PipelinesRunsScreenProps {
   selectedRunId?: string | null;
   onSelectRun?: (runId: string | null) => void;
@@ -138,13 +131,27 @@ export function PipelinesRunsScreen({
   const connections = useConnections().data ?? [];
   const dryRun = useDryRunPipeline();
   const startRun = useStartRun();
-  const { copiedId, copy } = useCopyFeedback();
+  const deletePipeline = useDeletePipeline();
+  const updateSchedule = useUpdatePipelineSchedule();
+  const announce = useLiveAnnounce();
+  const { copiedValue: copiedId, copy } = useCopyFeedback();
+  const copyRunId = (value: string) => {
+    copy(value);
+    announce(`Copied run ID ${value} to clipboard.`);
+  };
 
   const [showCreate, setShowCreate] = useState(false);
+  const [editingPipelineId, setEditingPipelineId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [plan, setPlan] = useState<DryRunResponse | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [pendingDryRunIds, setPendingDryRunIds] = useState<ReadonlySet<string>>(() => new Set());
   const [pendingStartIds, setPendingStartIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [pendingScheduleIds, setPendingScheduleIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
   const [pipelineFilter, setPipelineFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<RunStatus | ''>('');
   const [lookupId, setLookupId] = useState('');
@@ -177,6 +184,27 @@ export function PipelinesRunsScreen({
 
   const nameOf = (list: { id: string; name: string }[], id: string) =>
     list.find((x) => x.id === id)?.name ?? id.slice(-8);
+
+  const pipelineNameForRun = (run: Run) =>
+    (run.pipeline_id ? pipelines.find((p) => p.id === run.pipeline_id)?.name : undefined) ??
+    run.pipeline_name ??
+    (run.pipeline_id ? run.pipeline_id.slice(-8) : 'Deleted pipeline');
+
+  const handleConfirmDeletePipeline = () => {
+    if (!deleteTarget) return;
+    setDeleteError(null);
+    const targetId = deleteTarget.id;
+    deletePipeline.mutate(targetId, {
+      onSuccess: () => {
+        setDeleteTarget(null);
+        setDeleteError(null);
+        setEditingPipelineId((current) => (current === targetId ? null : current));
+        setPipelineFilter((current) => (current === targetId ? '' : current));
+        setPlan((current) => (current?.pipeline_id === targetId ? null : current));
+      },
+      onError: (err) => setDeleteError(errorMessage(err)),
+    });
+  };
 
   const selectRun = (runId: string | null) => {
     if (onSelectRun) {
@@ -224,6 +252,27 @@ export function PipelinesRunsScreen({
         onError: (err) => setActionError(errorMessage(err)),
         onSettled: () => {
           setPendingStartIds((prev) => {
+            const next = new Set(prev);
+            next.delete(pipeline.id);
+            return next;
+          });
+        },
+      },
+    );
+  };
+
+  const handleToggleSchedule = (pipeline: Pipeline) => {
+    setActionError(null);
+    setPendingScheduleIds((prev) => new Set(prev).add(pipeline.id));
+    updateSchedule.mutate(
+      {
+        pipelineId: pipeline.id,
+        body: { schedule_enabled: !pipeline.schedule_enabled },
+      },
+      {
+        onError: (err) => setActionError(errorMessage(err)),
+        onSettled: () => {
+          setPendingScheduleIds((prev) => {
             const next = new Set(prev);
             next.delete(pipeline.id);
             return next;
@@ -312,31 +361,128 @@ export function PipelinesRunsScreen({
             />
           }
         >
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
             {pipelines.map((pipe) => {
               const isPlanning = pendingDryRunIds.has(pipe.id);
               const isStarting = pendingStartIds.has(pipe.id);
+              const isEditing = editingPipelineId === pipe.id;
+              const isTogglingSchedule = pendingScheduleIds.has(pipe.id);
+              const isEditingSchedule = editingScheduleId === pipe.id;
               return (
                 <div
                   key={pipe.id}
                   className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-3"
                 >
-                  <div>
-                    <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
-                      {pipe.name}
-                    </h3>
-                    <p className="text-xs text-slate-600 mt-0.5">
-                      {nameOf(connections, pipe.connection_id)} → policy{' '}
-                      <strong>
-                        {nameOf(policies, pipe.policy_id)} v{pipe.policy_version}
-                      </strong>{' '}
-                      → {nameOf(sinks, pipe.sink_id)} ({pipe.target_mode})
-                    </p>
-                    {pipe.schedule_cron && (
-                      <p className="text-xs text-slate-500 font-mono">
-                        schedule {pipe.schedule_cron}
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-1.5">
+                      <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
+                        {pipe.name}
+                      </h3>
+                      <p className="text-xs text-slate-600">
+                        {nameOf(connections, pipe.connection_id)} → policy{' '}
+                        <strong>
+                          {nameOf(policies, pipe.policy_id)} v{pipe.policy_version}
+                        </strong>{' '}
+                        → {nameOf(sinks, pipe.sink_id)} ({pipe.target_mode})
                       </p>
-                    )}
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                        <span
+                          data-testid={`pipeline-drift-policy-${pipe.id}`}
+                          className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                            pipe.drift_policy === 'warn'
+                              ? 'border-slate-300 bg-slate-50 text-slate-700'
+                              : 'border-indigo-200 bg-indigo-50 text-indigo-800'
+                          }`}
+                        >
+                          Drift gate: {formatDriftPolicy(pipe.drift_policy)}
+                        </span>
+                        {pipe.schedule_cron ? (
+                          <>
+                            <span
+                              className={
+                                pipe.schedule_enabled
+                                  ? 'inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800'
+                                  : 'inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800'
+                              }
+                            >
+                              <span
+                                className={
+                                  pipe.schedule_enabled
+                                    ? 'h-1.5 w-1.5 rounded-full bg-emerald-600'
+                                    : 'h-1.5 w-1.5 rounded-full bg-amber-600'
+                                }
+                                aria-hidden="true"
+                              />
+                              {pipe.schedule_enabled ? 'Active' : 'Paused'}
+                            </span>
+                            <span className="inline-flex items-center gap-1 font-mono text-slate-700">
+                              <Clock className="h-3 w-3 text-slate-500" aria-hidden="true" />
+                              {pipe.schedule_cron} (UTC)
+                            </span>
+                            {pipe.schedule_enabled && pipe.next_run_at ? (
+                              <span className="text-slate-500">
+                                · Next run: {formatUtcScheduleTime(pipe.next_run_at)}
+                              </span>
+                            ) : (
+                              <span className="text-slate-500">· Schedule paused</span>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            <span className="text-slate-500">Manual only</span>
+                            {canCreate && (
+                              <>
+                                <span className="text-slate-500" aria-hidden="true">
+                                  ·
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-expanded={isEditingSchedule}
+                                  aria-label={`Add schedule for ${pipe.name}`}
+                                  onClick={() => {
+                                    setEditingPipelineId(null);
+                                    setEditingScheduleId(isEditingSchedule ? null : pipe.id);
+                                  }}
+                                  className="font-medium text-indigo-700 hover:underline focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 rounded"
+                                >
+                                  Add Schedule
+                                </button>
+                              </>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <OutlinedButton
+                        disabled={!canCreate}
+                        onClick={() => {
+                          setActionError(null);
+                          setEditingScheduleId(null);
+                          setEditingPipelineId(isEditing ? null : pipe.id);
+                        }}
+                        aria-label={`Edit ${pipe.name}`}
+                        aria-expanded={isEditing}
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium ${
+                          isEditing ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''
+                        }`}
+                      >
+                        <Pencil className="h-3 w-3" aria-hidden="true" />
+                        Edit
+                      </OutlinedButton>
+                      <OutlinedButton
+                        tone="danger"
+                        disabled={!canCreate}
+                        onClick={() => {
+                          setDeleteError(null);
+                          setDeleteTarget({ id: pipe.id, name: pipe.name });
+                        }}
+                        aria-label={`Delete ${pipe.name}`}
+                        className="inline-flex items-center justify-center rounded-full p-1.5"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </OutlinedButton>
+                    </div>
                   </div>
                   <div className="flex flex-wrap gap-2">
                     <ActionButton
@@ -366,7 +512,58 @@ export function PipelinesRunsScreen({
                     >
                       Start Run
                     </ActionButton>
+                    {canCreate && pipe.schedule_cron && (
+                      <>
+                        <ActionButton
+                          tone="outlined"
+                          pending={isTogglingSchedule}
+                          pendingLabel={pipe.schedule_enabled ? 'Pausing…' : 'Resuming…'}
+                          onClick={() => handleToggleSchedule(pipe)}
+                          aria-label={
+                            pipe.schedule_enabled
+                              ? `Pause schedule for ${pipe.name}`
+                              : `Resume schedule for ${pipe.name}`
+                          }
+                          icon={
+                            pipe.schedule_enabled ? (
+                              <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                            ) : (
+                              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                            )
+                          }
+                          className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                        >
+                          {pipe.schedule_enabled ? 'Pause' : 'Resume'}
+                        </ActionButton>
+                        <OutlinedButton
+                          aria-expanded={isEditingSchedule}
+                          aria-label={`Edit schedule for ${pipe.name}`}
+                          onClick={() => {
+                            setEditingPipelineId(null);
+                            setEditingScheduleId(isEditingSchedule ? null : pipe.id);
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+                        >
+                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                          Edit Schedule
+                        </OutlinedButton>
+                      </>
+                    )}
                   </div>
+                  {isEditing && (
+                    <EditPipelineForm
+                      key={pipe.id}
+                      pipeline={pipe}
+                      onDone={() => setEditingPipelineId(null)}
+                    />
+                  )}
+                  {canCreate && isEditingSchedule && (
+                    <InlineScheduleEditor
+                      key={pipe.id}
+                      pipeline={pipe}
+                      onClose={() => setEditingScheduleId(null)}
+                    />
+                  )}
                 </div>
               );
             })}
@@ -563,7 +760,7 @@ export function PipelinesRunsScreen({
                             {formatShortRunId(run.id)}
                           </button>
                           <OutlinedButton
-                            onClick={() => copy(run.id)}
+                            onClick={() => copyRunId(run.id)}
                             aria-label={`Copy run ID ${run.id}`}
                             title={isCopied ? 'Copied run ID' : `Copy ${run.id}`}
                             className="inline-flex items-center justify-center rounded-md p-1 text-slate-600"
@@ -577,7 +774,7 @@ export function PipelinesRunsScreen({
                         </div>
                       </td>
                       <td className="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">
-                        {nameOf(pipelines, run.pipeline_id)}
+                        {pipelineNameForRun(run)}
                       </td>
                       <td className="px-4 py-2.5 whitespace-nowrap">
                         <RunStatusBadge status={run.status} />
@@ -609,11 +806,319 @@ export function PipelinesRunsScreen({
             canExecute={canStart}
             onRunStarted={selectNewRun}
             copiedId={copiedId}
-            onCopyId={copy}
+            onCopyValue={copy}
+            onCopyId={copyRunId}
           />
         )}
       </section>
+
+      <DeleteResourceDialog
+        key={deleteTarget?.id ?? 'closed'}
+        open={deleteTarget !== null}
+        resourceLabel="pipeline"
+        resourceName={deleteTarget?.name ?? ''}
+        description={
+          deleteTarget ? (
+            <>
+              This will permanently remove pipeline{' '}
+              <strong className="font-mono text-slate-900">{deleteTarget.name}</strong>. Deletion is
+              blocked while any run is active. Historical runs, compliance reports, and column
+              lineage records remain preserved.
+            </>
+          ) : undefined
+        }
+        deleting={deletePipeline.isPending}
+        error={deleteError}
+        onCancel={() => {
+          setDeleteTarget(null);
+          setDeleteError(null);
+        }}
+        onConfirm={handleConfirmDeletePipeline}
+      />
     </div>
+  );
+}
+
+function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: () => void }) {
+  const update = useUpdatePipeline();
+  const approvedVersionsQuery = usePolicyVersions(pipeline.policy_id, 'approved');
+  const approvedVersions = approvedVersionsQuery.data ?? [];
+
+  const [name, setName] = useState(pipeline.name);
+  const [policyVersion, setPolicyVersion] = useState<number>(pipeline.policy_version);
+  const [targetMode, setTargetMode] = useState<TargetMode>(pipeline.target_mode);
+  const [scheduleCron, setScheduleCron] = useState(pipeline.schedule_cron ?? '');
+  const [error, setError] = useState<string | null>(null);
+
+  const versionOptions = approvedVersions.some((pv) => pv.version === pipeline.policy_version)
+    ? approvedVersions
+    : [
+        ...approvedVersions,
+        {
+          id: `${pipeline.policy_id}-v${pipeline.policy_version}`,
+          version: pipeline.policy_version,
+        },
+      ];
+
+  const trimmedCron = scheduleCron.trim();
+  const cronValidation = trimmedCron ? validateCronExpression(trimmedCron) : null;
+  const isCronInvalid = cronValidation !== null && !cronValidation.valid;
+
+  const submit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (isCronInvalid) return;
+    setError(null);
+    update.mutate(
+      {
+        pipelineId: pipeline.id,
+        body: {
+          name: name.trim(),
+          policy_version: policyVersion,
+          target_mode: targetMode,
+          schedule_cron: trimmedCron || null,
+        },
+      },
+      {
+        onSuccess: onDone,
+        onError: (err) => setError(errorMessage(err)),
+      },
+    );
+  };
+
+  return (
+    <form
+      onSubmit={submit}
+      aria-label={`Edit pipeline ${pipeline.name}`}
+      className="rounded-xl border border-slate-200 bg-slate-50/90 p-4 space-y-3 text-xs"
+    >
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <label className="block">
+          <span className="font-medium text-slate-700">Pipeline name</span>
+          <TextInput
+            required
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            className="mt-1 w-full rounded-md px-2 py-1"
+          />
+        </label>
+        <label className="block">
+          <span className="font-medium text-slate-700">Policy version (approved)</span>
+          <Select
+            value={String(policyVersion)}
+            disabled={approvedVersionsQuery.isLoading}
+            onChange={(e) => {
+              const parsed = Number.parseInt(e.target.value, 10);
+              if (Number.isFinite(parsed)) setPolicyVersion(parsed);
+            }}
+            className="mt-1 w-full rounded-md px-2 py-1"
+          >
+            {approvedVersionsQuery.isLoading ? (
+              <option value={String(pipeline.policy_version)}>Loading approved versions…</option>
+            ) : (
+              versionOptions.map((pv) => (
+                <option key={pv.id} value={String(pv.version)}>
+                  v{pv.version} (Approved)
+                </option>
+              ))
+            )}
+          </Select>
+        </label>
+        <label className="block">
+          <span className="font-medium text-slate-700">Target mode</span>
+          <Select
+            value={targetMode}
+            onChange={(e) => setTargetMode(e.target.value as TargetMode)}
+            className="mt-1 w-full rounded-md px-2 py-1"
+          >
+            <option value="raw">raw</option>
+            <option value="lake">lake</option>
+          </Select>
+        </label>
+        <label className="block">
+          <span className="font-medium text-slate-700">Schedule (cron, optional)</span>
+          <TextInput
+            value={scheduleCron}
+            onChange={(e) => {
+              setScheduleCron(e.target.value);
+              setError(null);
+            }}
+            placeholder="0 3 * * *"
+            aria-invalid={isCronInvalid}
+            className="mt-1 w-full rounded-md px-2 py-1 font-mono"
+          />
+          {cronValidation &&
+            (cronValidation.valid ? (
+              <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
+                <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  Valid cron · {cronValidation.description} · Next:{' '}
+                  {formatUtcScheduleTime(cronValidation.nextRunAt)}
+                </span>
+              </span>
+            ) : (
+              <span className="mt-1 block text-rose-700 font-medium">{cronValidation.error}</span>
+            ))}
+        </label>
+      </div>
+
+      <p className="text-[11px] text-slate-500">
+        Active runs block edits. Historical runs keep their original policy version.
+      </p>
+
+      {approvedVersionsQuery.error && (
+        <div role="alert" className="text-rose-700">
+          Unable to load approved versions: {errorMessage(approvedVersionsQuery.error)}
+        </div>
+      )}
+
+      {error && (
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-600 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+        >
+          {error}
+        </div>
+      )}
+
+      <div className="flex items-center justify-end gap-2">
+        <OutlinedButton
+          disabled={update.isPending}
+          onClick={onDone}
+          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+        >
+          Cancel
+        </OutlinedButton>
+        <ActionButton
+          type="submit"
+          disabled={approvedVersionsQuery.isLoading || !name.trim() || isCronInvalid}
+          pending={update.isPending}
+          pendingLabel="Saving…"
+          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+        >
+          Save Changes
+        </ActionButton>
+      </div>
+    </form>
+  );
+}
+
+function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClose: () => void }) {
+  const updateSchedule = useUpdatePipelineSchedule();
+  const [cronInput, setCronInput] = useState(pipeline.schedule_cron ?? '');
+  const [enabled, setEnabled] = useState(pipeline.schedule_cron ? pipeline.schedule_enabled : true);
+  const [error, setError] = useState<string | null>(null);
+
+  const trimmedCron = cronInput.trim();
+  const validation = trimmedCron ? validateCronExpression(trimmedCron) : null;
+  const canSave = trimmedCron === '' || Boolean(validation?.valid);
+  const effectiveEnabled = trimmedCron !== '' && enabled;
+
+  const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!canSave) return;
+    setError(null);
+    updateSchedule.mutate(
+      {
+        pipelineId: pipeline.id,
+        body: {
+          schedule_cron: trimmedCron ? trimmedCron : null,
+          schedule_enabled: effectiveEnabled,
+        },
+      },
+      {
+        onSuccess: onClose,
+        onError: (err) => setError(errorMessage(err)),
+      },
+    );
+  };
+
+  return (
+    <form
+      onSubmit={handleSubmit}
+      aria-label={`Edit schedule for ${pipeline.name}`}
+      className="rounded-lg border border-outline bg-slate-50 p-3.5 space-y-3 text-xs"
+    >
+      <label className="block space-y-1">
+        <span className="font-medium text-slate-700">Cron expression (5-field UTC)</span>
+        <TextInput
+          value={cronInput}
+          onChange={(e) => {
+            setCronInput(e.target.value);
+            setError(null);
+          }}
+          placeholder="0 2 * * *"
+          aria-invalid={validation !== null && !validation.valid}
+          className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+        />
+      </label>
+
+      {validation ? (
+        validation.valid ? (
+          <p className="flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
+            <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>
+              Valid cron · {validation.description} · Next:{' '}
+              {formatUtcScheduleTime(validation.nextRunAt)}
+            </span>
+          </p>
+        ) : (
+          <p className="text-rose-700 font-medium">{validation.error}</p>
+        )
+      ) : (
+        <p className="text-slate-500">
+          Leave blank to switch to manual-only execution (no scheduled runs).
+        </p>
+      )}
+
+      <div className="flex items-center justify-between gap-3 pt-1">
+        <span id={`schedule-active-label-${pipeline.id}`} className="font-medium text-slate-700">
+          Schedule active
+        </span>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={effectiveEnabled}
+          aria-labelledby={`schedule-active-label-${pipeline.id}`}
+          disabled={trimmedCron === ''}
+          onClick={() => setEnabled((prev) => !prev)}
+          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-40 ${
+            effectiveEnabled ? 'bg-indigo-600' : 'bg-slate-300'
+          }`}
+        >
+          <span
+            aria-hidden="true"
+            className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+              effectiveEnabled ? 'translate-x-4.5' : 'translate-x-1'
+            }`}
+          />
+        </button>
+      </div>
+
+      {error && (
+        <div role="alert" className="text-rose-700 font-medium">
+          {error}
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t border-slate-200">
+        <OutlinedButton
+          type="button"
+          onClick={onClose}
+          className="rounded-full px-3 py-1.5 text-xs font-semibold"
+        >
+          Cancel
+        </OutlinedButton>
+        <ActionButton
+          type="submit"
+          disabled={!canSave}
+          pending={updateSchedule.isPending}
+          pendingLabel="Saving…"
+          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+        >
+          Save Schedule
+        </ActionButton>
+      </div>
+    </form>
   );
 }
 
@@ -625,6 +1130,7 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
   const [cron, setCron] = useState('');
   const [targetMode, setTargetMode] = useState<TargetMode | ''>('');
+  const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
   const [error, setError] = useState<string | null>(null);
 
   const policy = policies.find((p) => p.id === policyId) ?? policies[0];
@@ -640,9 +1146,13 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
     !approvedVersionsQuery.error &&
     approvedVersions.length === 0;
 
+  const trimmedCron = cron.trim();
+  const cronValidation = trimmedCron ? validateCronExpression(trimmedCron) : null;
+  const isCronInvalid = cronValidation !== null && !cronValidation.valid;
+
   const submit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!policy || effectiveVersion === null) return;
+    if (!policy || effectiveVersion === null || isCronInvalid) return;
     setError(null);
     create.mutate(
       {
@@ -652,7 +1162,8 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
         connection_id: policy.connection_id,
         sink_id: policy.sink_id,
         target_mode: targetMode || policy.target_mode,
-        schedule_cron: cron.trim() || null,
+        ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
+        schedule_cron: trimmedCron || null,
       },
       { onSuccess: onDone, onError: (err) => setError(errorMessage(err)) },
     );
@@ -727,14 +1238,45 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
           <option value="lake">lake</option>
         </Select>
       </label>
-      <label className="block sm:col-span-2">
-        <span className="font-medium text-slate-700">Schedule (cron, optional)</span>
+      <label className="block">
+        <span className="font-medium text-slate-700">Schema drift policy</span>
+        <Select
+          value={driftPolicy}
+          onChange={(e) => setDriftPolicy(e.target.value as DriftPolicy | '')}
+          className="mt-1 w-full rounded-md px-2 py-1"
+        >
+          <option value="">
+            environment default ({policy?.environment === 'lower-env' ? 'block_breaking' : 'warn'})
+          </option>
+          <option value="warn">warn (allow run with warnings)</option>
+          <option value="block_breaking">block_breaking (block unresolved breaking drift)</option>
+          <option value="block_all">block_all (block any unresolved drift)</option>
+        </Select>
+      </label>
+      <label className="block">
+        <span className="font-medium text-slate-700">Schedule (5-field UTC cron, optional)</span>
         <TextInput
           value={cron}
-          onChange={(e) => setCron(e.target.value)}
+          onChange={(e) => {
+            setCron(e.target.value);
+            setError(null);
+          }}
           placeholder="0 2 * * *"
+          aria-invalid={isCronInvalid}
           className="mt-1 w-full rounded-md px-2 py-1 font-mono"
         />
+        {cronValidation &&
+          (cronValidation.valid ? (
+            <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
+              <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                Valid cron · {cronValidation.description} · Next run:{' '}
+                {formatUtcScheduleTime(cronValidation.nextRunAt)}
+              </span>
+            </span>
+          ) : (
+            <span className="mt-1 block text-rose-700 font-medium">{cronValidation.error}</span>
+          ))}
       </label>
       {hasNoApprovedVersions && (
         <p role="status" className="sm:col-span-2 text-amber-900 font-medium">
@@ -758,7 +1300,9 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
       <div className="sm:col-span-2">
         <ActionButton
           type="submit"
-          disabled={!policy || approvedVersionsQuery.isLoading || effectiveVersion === null}
+          disabled={
+            !policy || approvedVersionsQuery.isLoading || effectiveVersion === null || isCronInvalid
+          }
           pending={create.isPending}
           pendingLabel="Creating…"
           className="rounded-full px-3 py-1.5 text-xs font-semibold"
@@ -775,10 +1319,19 @@ interface RunDetailProps {
   canExecute: boolean;
   onRunStarted: (runId: string) => void;
   copiedId: string | null;
+  onCopyValue: (value: string) => void;
   onCopyId: (runId: string) => void;
 }
 
-function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunDetailProps) {
+function RunDetail({
+  runId,
+  canExecute,
+  onRunStarted,
+  copiedId,
+  onCopyValue,
+  onCopyId,
+}: RunDetailProps) {
+  const announce = useLiveAnnounce();
   const runQuery = useRun(runId);
   const run = runQuery.data;
   const committed = run?.status === 'committed';
@@ -815,8 +1368,14 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
   const report = reportQuery.data;
   const isCopied = copiedId === run.id;
+  const runLinkUrl = buildAbsoluteRouteUrl({
+    screen: 'pipelines',
+    params: { runId: run.id },
+  });
+  const isLinkCopied = copiedId === runLinkUrl;
 
   const handleRerun = () => {
+    if (!run.pipeline_id) return;
     setRerunError(null);
     rerun.mutate(
       {
@@ -861,6 +1420,28 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
                 </>
               )}
             </OutlinedButton>
+            <OutlinedButton
+              tone={isLinkCopied ? 'primary' : 'neutral'}
+              onClick={() => {
+                onCopyValue(runLinkUrl);
+                announce(`Copied link to run ${run.id}`);
+              }}
+              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold ${
+                isLinkCopied ? 'bg-indigo-50 text-indigo-800' : ''
+              }`}
+            >
+              {isLinkCopied ? (
+                <>
+                  <Check className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  Link copied
+                </>
+              ) : (
+                <>
+                  <Link2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  Copy link
+                </>
+              )}
+            </OutlinedButton>
           </div>
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-xs text-slate-600">
@@ -874,10 +1455,15 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
             </span>
             {canRerunStatus && (
               <ActionButton
-                disabled={!canExecute}
+                disabled={!canExecute || !run.pipeline_id}
                 pending={rerun.isPending}
                 pendingLabel="Starting…"
                 onClick={handleRerun}
+                title={
+                  !run.pipeline_id
+                    ? 'Cannot re-run because the parent pipeline was deleted.'
+                    : undefined
+                }
                 icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
                 className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
               >
@@ -1232,4 +1818,15 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
       )}
     </div>
   );
+}
+
+function formatDriftPolicy(policy: DriftPolicy): string {
+  switch (policy) {
+    case 'warn':
+      return 'Warn';
+    case 'block_breaking':
+      return 'Block breaking';
+    case 'block_all':
+      return 'Block all';
+  }
 }

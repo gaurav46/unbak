@@ -367,4 +367,56 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
       /overridden 2 suggestions to phi\.quasi\./i,
     );
   });
+
+  test('cross-screen deep links work across Catalog, Classification Queue, Approvals, and Policy Editor with reload and Back retention', async ({
+    page,
+  }) => {
+    await signIn(page, 'morgan.approver');
+
+    // Catalog Explorer -> click ClassificationBadge link for dbo.Patients.ssn -> filtered Classification Queue.
+    await page.getByRole('link', { name: /catalog explorer/i }).click();
+    await expect(page.getByRole('heading', { name: 'dbo.Patients' })).toBeVisible();
+    await page
+      .getByRole('link', {
+        name: /unclassified: review ssn classification/i,
+      })
+      .click();
+
+    await expect(page).toHaveURL(/\/classifications\?.*table=dbo\.Patients.*column=ssn/);
+    await expect(page.getByTestId('classification-match-count')).toContainText(
+      /showing 1 of 5 suggestions/i,
+    );
+    await expect(
+      page.getByRole('article', { name: /classification suggestion for dbo\.Patients\.ssn/i }),
+    ).toBeVisible();
+
+    // Reloading preserves the filtered Classification Queue URL and state.
+    await page.reload();
+    await page.getByLabel('Username').fill('morgan.approver');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: /^sign in$/i }).click();
+    await expect(page.getByTestId('classification-match-count')).toContainText(
+      /showing 1 of 5 suggestions/i,
+    );
+
+    // Approvals -> Copy link feedback + Open in Policy Editor deep link.
+    await page.getByRole('link', { name: /approvals/i }).click();
+    const card = page.getByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 3/i,
+    });
+    await expect(card).toBeVisible();
+    await card.getByRole('button', { name: /copy link/i }).click();
+    await expect(card.getByRole('button', { name: /link copied/i })).toBeVisible();
+
+    await card.getByRole('link', { name: /open in policy editor/i }).click();
+    await expect(page).toHaveURL(/\/policies\?policyId=/);
+    await expect(page.getByRole('heading', { name: 'Policy Editor', level: 1 })).toBeVisible();
+
+    // Browser Back returns to Approvals.
+    await page.goBack();
+    await expect(page).toHaveURL(/\/approvals/);
+    await expect(
+      page.getByRole('heading', { name: 'Approvals (Four-Eyes)', level: 1 }),
+    ).toBeVisible();
+  });
 });

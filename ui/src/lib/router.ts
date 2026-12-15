@@ -2,6 +2,10 @@ import type { RealtimeEvent } from '../api/types';
 import type { ScreenId } from '../components/AppShell';
 
 export type AccessTab = 'users' | 'roles';
+export type CatalogView = 'tree' | 'changes';
+export type ClassificationTab = 'queue' | 'rules';
+
+const MAX_ROUTE_PARAM_LENGTH = 256;
 
 interface RouteParams {
   connectionId?: string;
@@ -9,11 +13,13 @@ interface RouteParams {
   policyId?: string;
   versionId?: string;
   table?: string;
+  column?: string;
   runId?: string;
   pipelineId?: string;
   userId?: string;
   roleId?: string;
-  tab?: AccessTab;
+  tab?: AccessTab | ClassificationTab;
+  view?: CatalogView;
 }
 
 export interface AppRoute {
@@ -31,6 +37,7 @@ const SCREEN_PATHS: Record<ScreenId, string> = {
   keys: '/keys',
   users: '/users',
   security: '/security',
+  account: '/account',
 };
 
 const PATH_TO_SCREEN: Record<string, ScreenId> = {
@@ -44,18 +51,20 @@ const PATH_TO_SCREEN: Record<string, ScreenId> = {
   '/keys': 'keys',
   '/users': 'users',
   '/security': 'security',
+  '/account': 'account',
 };
 
 const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]> = {
   connections: ['connectionId'],
-  catalog: ['connectionId', 'snapshotId', 'table'],
-  classifications: ['connectionId', 'snapshotId'],
+  catalog: ['connectionId', 'snapshotId', 'table', 'view'],
+  classifications: ['tab', 'connectionId', 'snapshotId', 'table', 'column'],
   policies: ['policyId', 'table'],
   approvals: ['policyId', 'versionId'],
   pipelines: ['runId', 'pipelineId'],
   keys: [],
   users: ['tab', 'userId', 'roleId'],
   security: [],
+  account: [],
 };
 
 const VALID_SCREENS = new Set<ScreenId>([
@@ -68,9 +77,12 @@ const VALID_SCREENS = new Set<ScreenId>([
   'keys',
   'users',
   'security',
+  'account',
 ]);
 
-const VALID_TABS = new Set<AccessTab>(['users', 'roles']);
+const VALID_ACCESS_TABS = new Set<AccessTab>(['users', 'roles']);
+const VALID_CLASSIFICATION_TABS = new Set<ClassificationTab>(['queue', 'rules']);
+const VALID_CATALOG_VIEWS = new Set<CatalogView>(['tree', 'changes']);
 
 export function isScreenId(value: string): value is ScreenId {
   return VALID_SCREENS.has(value as ScreenId);
@@ -83,10 +95,20 @@ function normalizePathname(pathname: string): string {
   return withoutTrailing.startsWith('/') ? withoutTrailing : `/${withoutTrailing}`;
 }
 
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 function cleanParam(value: string | null | undefined): string | undefined {
   if (!value) return undefined;
+  if (hasControlChars(value)) return undefined;
   const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
+  if (trimmed.length === 0 || trimmed.length > MAX_ROUTE_PARAM_LENGTH) return undefined;
+  return trimmed;
 }
 
 /**
@@ -99,7 +121,9 @@ export function parseRoute(
   fallbackScreen: ScreenId = 'connections',
 ): AppRoute {
   const normalized = normalizePathname(pathname);
-  const screen = PATH_TO_SCREEN[normalized] ?? fallbackScreen;
+  const screen = Object.hasOwn(PATH_TO_SCREEN, normalized)
+    ? (PATH_TO_SCREEN[normalized] ?? fallbackScreen)
+    : fallbackScreen;
   const searchParams = new URLSearchParams(search);
   if (screen === 'users' && cleanParam(searchParams.get('tab')) === 'pqc') {
     return { screen: 'security', params: {} };
@@ -110,8 +134,17 @@ export function parseRoute(
     const raw = cleanParam(searchParams.get(key));
     if (!raw) continue;
     if (key === 'tab') {
-      if (VALID_TABS.has(raw as AccessTab)) {
+      if (screen === 'users' && VALID_ACCESS_TABS.has(raw as AccessTab)) {
         params.tab = raw as AccessTab;
+      } else if (
+        screen === 'classifications' &&
+        VALID_CLASSIFICATION_TABS.has(raw as ClassificationTab)
+      ) {
+        params.tab = raw as ClassificationTab;
+      }
+    } else if (key === 'view') {
+      if (VALID_CATALOG_VIEWS.has(raw as CatalogView)) {
+        params.view = raw as CatalogView;
       }
     } else {
       params[key] = raw;
@@ -162,6 +195,31 @@ export function routesEqual(a: AppRoute, b: AppRoute): boolean {
 }
 
 /**
+ * Build a shareable absolute URL for a typed {@link AppRoute}.
+ */
+export function buildAbsoluteRouteUrl(route: AppRoute): string {
+  const relative = serializeRoute(route);
+  if (typeof window === 'undefined' || !window.location?.origin) {
+    return relative;
+  }
+  return new URL(relative, window.location.origin).toString();
+}
+
+/**
+ * Returns true when an anchor click uses a non-primary button or modifier key so the browser
+ * handles new-tab/new-window navigation natively.
+ */
+export function isModifiedClick(event: {
+  button: number;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+}): boolean {
+  return event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
+}
+
+/**
  * Build a deep-link {@link AppRoute} from a server-pushed {@link RealtimeEvent}, preserving
  * `event.screen`, `event.resource_id`, and `event.parent_id`.
  */
@@ -173,7 +231,10 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
 
   switch (screen) {
     case 'connections':
-      if (event.kind === 'snapshot_discovered' && parentId) {
+      if (
+        (event.kind === 'snapshot_discovered' || event.kind === 'discovery_job_updated') &&
+        parentId
+      ) {
         return { screen: 'connections', params: { connectionId: parentId } };
       }
       if (event.kind === 'connection_created' && resourceId) {
@@ -187,10 +248,22 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
         params: {
           ...(parentId ? { connectionId: parentId } : {}),
           ...(resourceId ? { snapshotId: resourceId } : {}),
+          ...(event.kind === 'schema_drift_detected' ? { view: 'changes' as const } : {}),
         },
       };
 
     case 'classifications':
+      if (
+        event.kind === 'classification_rule_pack_created' ||
+        event.kind === 'classification_rule_pack_updated' ||
+        event.kind === 'classification_rule_pack_deleted' ||
+        event.resource_kind === 'classification_rule_pack'
+      ) {
+        return {
+          screen: 'classifications',
+          params: { tab: 'rules' },
+        };
+      }
       return {
         screen: 'classifications',
         params: {
@@ -221,7 +294,11 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
       };
 
     case 'pipelines':
-      if (event.kind === 'pipeline_created' || event.resource_kind === 'pipeline') {
+      if (
+        event.kind === 'pipeline_created' ||
+        event.kind === 'pipeline_updated' ||
+        event.resource_kind === 'pipeline'
+      ) {
         return {
           screen: 'pipelines',
           params: {
@@ -262,5 +339,8 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
 
     case 'security':
       return { screen: 'security', params: {} };
+
+    case 'account':
+      return { screen: 'account', params: {} };
   }
 }

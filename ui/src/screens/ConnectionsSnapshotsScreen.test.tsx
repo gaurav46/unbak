@@ -1,13 +1,18 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { API_BASE } from '../api/client';
+import { RealtimeContext, type RealtimeContextValue } from '../context/RealtimeContext';
+import { SessionProvider } from '../context/SessionContext';
+import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { SECRET_CLICKHOUSE_INGEST, SECRET_PG_CLAIMS } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
+import { ConnectionsSnapshotsScreen } from './ConnectionsSnapshotsScreen';
 
 describe('ConnectionsSnapshotsScreen', () => {
   it('validates structured source & sink forms, collapsed Advanced JSON, UUID fallback, and surfaces server errors', async () => {
@@ -301,7 +306,7 @@ describe('ConnectionsSnapshotsScreen', () => {
 
   it('shows alerts when connections, sinks, or snapshots queries fail', async () => {
     server.use(
-      http.get(`${API_BASE}/connections`, () =>
+      http.get(`${API_BASE}/connections/overview`, () =>
         HttpResponse.json(
           { error: { code: 'internal', message: 'connections query failed' } },
           { status: 500 },
@@ -328,6 +333,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     unmount();
     server.resetHandlers();
 
+    const failingConnId = '00000000-0000-4000-8002-000000000001';
     server.use(
       http.get(`${API_BASE}/connections/:id/snapshots`, () =>
         HttpResponse.json(
@@ -337,6 +343,28 @@ describe('ConnectionsSnapshotsScreen', () => {
       ),
     );
     renderAppAs('riley.operator', 'connections');
+    await screen.findByText('clickhouse-lower-env');
+    // Trigger a targeted snapshot refetch via realtime invalidation to surface per-connection error.
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000301',
+          seq: 9001,
+          occurred_at: new Date().toISOString(),
+          kind: 'snapshot_discovered',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000001',
+          actor_username: 'riley.operator',
+          actor_role: 'operator',
+          resource_kind: 'snapshot',
+          resource_id: '00000000-0000-4000-8004-000000000301',
+          parent_id: failingConnId,
+          summary: 'Snapshot discovered',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
     await waitFor(() => {
       const snapshotAlerts = screen.getAllByRole('alert');
       expect(snapshotAlerts.map((a) => a.textContent)).toEqual(
@@ -385,22 +413,36 @@ describe('ConnectionsSnapshotsScreen', () => {
     const staleCreatedAt = new Date(Date.now() - 30_000).toISOString();
 
     server.use(
-      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) =>
+      http.get(`${API_BASE}/connections/overview`, () =>
         HttpResponse.json([
           {
-            id: '00000000-0000-4000-8013-000000000099',
-            connection_id: String(params.id),
-            status: 'pending',
-            requested_by: '00000000-0000-4000-8001-000000000001',
-            lease_owner: null,
-            lease_expires_at: null,
-            snapshot_id: null,
-            tables_discovered: 0,
-            suggestions_registered: 0,
-            error_detail: null,
-            created_at: staleCreatedAt,
-            started_at: null,
-            finished_at: null,
+            connection: {
+              id: '00000000-0000-4000-8002-000000000099',
+              name: 'pending-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/pending.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: staleCreatedAt,
+            },
+            snapshots: [],
+            discovery_jobs: [
+              {
+                id: '00000000-0000-4000-8013-000000000099',
+                connection_id: '00000000-0000-4000-8002-000000000099',
+                status: 'pending',
+                requested_by: '00000000-0000-4000-8001-000000000001',
+                lease_owner: null,
+                lease_expires_at: null,
+                snapshot_id: null,
+                tables_discovered: 0,
+                suggestions_registered: 0,
+                error_detail: null,
+                created_at: staleCreatedAt,
+                started_at: null,
+                finished_at: null,
+              },
+            ],
           },
         ]),
       ),
@@ -414,22 +456,36 @@ describe('ConnectionsSnapshotsScreen', () => {
     // Failed discovery job shows sanitized error detail and a Retry Scan button.
     let retryCalled = 0;
     server.use(
-      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) =>
+      http.get(`${API_BASE}/connections/overview`, () =>
         HttpResponse.json([
           {
-            id: '00000000-0000-4000-8013-000000000100',
-            connection_id: String(params.id),
-            status: 'failed',
-            requested_by: '00000000-0000-4000-8001-000000000001',
-            lease_owner: 'worker-local-1',
-            lease_expires_at: null,
-            snapshot_id: null,
-            tables_discovered: 0,
-            suggestions_registered: 0,
-            error_detail: 'backup source path does not exist',
-            created_at: staleCreatedAt,
-            started_at: staleCreatedAt,
-            finished_at: staleCreatedAt,
+            connection: {
+              id: '00000000-0000-4000-8002-000000000100',
+              name: 'failed-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/failed.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: staleCreatedAt,
+            },
+            snapshots: [],
+            discovery_jobs: [
+              {
+                id: '00000000-0000-4000-8013-000000000100',
+                connection_id: '00000000-0000-4000-8002-000000000100',
+                status: 'failed',
+                requested_by: '00000000-0000-4000-8001-000000000001',
+                lease_owner: 'worker-local-1',
+                lease_expires_at: null,
+                snapshot_id: null,
+                tables_discovered: 0,
+                suggestions_registered: 0,
+                error_detail: 'backup source path does not exist',
+                created_at: staleCreatedAt,
+                started_at: staleCreatedAt,
+                finished_at: staleCreatedAt,
+              },
+            ],
           },
         ]),
       ),
@@ -471,31 +527,62 @@ describe('ConnectionsSnapshotsScreen', () => {
   });
 
   it('reuses a persistent role="status" container as a discovery job transitions from leased to completed', async () => {
-    let pollCount = 0;
+    const connId = '00000000-0000-4000-8002-000000000202';
     const startedAt = new Date().toISOString();
 
     server.use(
-      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) => {
-        pollCount += 1;
-        const isCompleted = pollCount > 2;
-        return HttpResponse.json([
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'scanning-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/scan.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: startedAt,
+            },
+            snapshots: [],
+            discovery_jobs: [
+              {
+                id: '00000000-0000-4000-8013-000000000202',
+                connection_id: connId,
+                status: 'leased',
+                requested_by: '00000000-0000-4000-8001-000000000001',
+                lease_owner: 'worker-scan-7',
+                lease_expires_at: null,
+                snapshot_id: null,
+                tables_discovered: 0,
+                suggestions_registered: 0,
+                error_detail: null,
+                created_at: startedAt,
+                started_at: startedAt,
+                finished_at: null,
+              },
+            ],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) =>
+        HttpResponse.json([
           {
             id: '00000000-0000-4000-8013-000000000202',
             connection_id: String(params.id),
-            status: isCompleted ? 'completed' : 'leased',
+            status: 'completed',
             requested_by: '00000000-0000-4000-8001-000000000001',
             lease_owner: 'worker-scan-7',
             lease_expires_at: null,
-            snapshot_id: isCompleted ? 'snap-202' : null,
-            tables_discovered: isCompleted ? 6 : 0,
-            suggestions_registered: isCompleted ? 9 : 0,
+            snapshot_id: 'snap-202',
+            tables_discovered: 6,
+            suggestions_registered: 9,
             error_detail: null,
             created_at: startedAt,
             started_at: startedAt,
-            finished_at: isCompleted ? new Date().toISOString() : null,
+            finished_at: new Date().toISOString(),
           },
-        ]);
-      }),
+        ]),
+      ),
     );
 
     renderAppAs('riley.operator', 'connections');
@@ -504,6 +591,28 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(statusContainer).not.toBeNull();
     expect(statusContainer).toHaveAttribute('aria-live', 'polite');
     expect(statusContainer).toHaveAttribute('aria-atomic', 'true');
+
+    // Server emits snapshot_discovered over WebSocket when the worker completes the job.
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000202',
+          seq: 9002,
+          occurred_at: new Date().toISOString(),
+          kind: 'snapshot_discovered',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000001',
+          actor_username: 'riley.operator',
+          actor_role: 'operator',
+          resource_kind: 'snapshot',
+          resource_id: 'snap-202',
+          parent_id: connId,
+          summary: 'worker-scan-7 discovered snapshot',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
 
     await waitFor(
       () => {
@@ -517,25 +626,25 @@ describe('ConnectionsSnapshotsScreen', () => {
 
   it('exposes LoadingStatus with role="status" while connections, sinks, and snapshots load', async () => {
     server.use(
-      http.get(`${API_BASE}/connections`, async () => {
-        await new Promise((resolve) => setTimeout(resolve, 60));
+      http.get(`${API_BASE}/connections/overview`, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 80));
         return HttpResponse.json([
           {
-            id: 'conn-loading-1',
-            name: 'clinical-backups-s3',
-            kind: 'mssql-bak',
-            config: { uri: 's3://bucket/a.bak' },
-            secret_id: null,
-            created_by: 'u-admin',
-            created_at: new Date().toISOString(),
+            connection: {
+              id: 'conn-loading-1',
+              name: 'clinical-backups-s3',
+              kind: 'mssql-bak',
+              config: { uri: 's3://bucket/a.bak' },
+              secret_id: null,
+              created_by: 'u-admin',
+              created_at: new Date().toISOString(),
+            },
+            snapshots: [],
+            discovery_jobs: [],
           },
         ]);
       }),
       http.get(`${API_BASE}/sinks`, async () => {
-        await new Promise((resolve) => setTimeout(resolve, 60));
-        return HttpResponse.json([]);
-      }),
-      http.get(`${API_BASE}/connections/:id/snapshots`, async () => {
         await new Promise((resolve) => setTimeout(resolve, 80));
         return HttpResponse.json([]);
       }),
@@ -552,7 +661,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(sinkLoading).toHaveAttribute('aria-live', 'polite');
     expect(sinkLoading).toHaveAttribute('aria-atomic', 'true');
 
-    const snapLoading = await screen.findByText(/^Loading…$/);
+    const snapLoading = screen.getByText(/loading discovered snapshots…/i);
     expect(snapLoading).toHaveAttribute('role', 'status');
     expect(snapLoading).toHaveAttribute('aria-live', 'polite');
     expect(snapLoading).toHaveAttribute('aria-atomic', 'true');
@@ -595,7 +704,7 @@ describe('ConnectionsSnapshotsScreen', () => {
   it('renders structured empty states with RBAC-gated registration CTAs and Saving… pending feedback', async () => {
     const user = userEvent.setup();
     server.use(
-      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
     );
@@ -619,7 +728,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     // Operator with connections:manage -> empty state CTA opens the form and shows Saving… while pending.
     let resolveSave!: () => void;
     server.use(
-      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
       http.post(`${API_BASE}/connections`, async () => {
@@ -673,7 +782,7 @@ describe('ConnectionsSnapshotsScreen', () => {
   it('renders Getting Started checklist and EmptyState panels on a fresh server and allows dismissing', async () => {
     const user = userEvent.setup();
     server.use(
-      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
     );
@@ -715,7 +824,7 @@ describe('ConnectionsSnapshotsScreen', () => {
 
   it('hides onboarding and empty-state registration actions for viewers without connections:manage', async () => {
     server.use(
-      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
     );
@@ -743,7 +852,7 @@ describe('ConnectionsSnapshotsScreen', () => {
   it('skips fetching /policies when the signed-in user lacks catalog:read permission', async () => {
     let policiesRequests = 0;
     server.use(
-      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/policies`, () => {
         policiesRequests += 1;
@@ -771,5 +880,181 @@ describe('ConnectionsSnapshotsScreen', () => {
     ).toBeInTheDocument();
     expect(screen.queryByRole('region', { name: /getting started/i })).not.toBeInTheDocument();
     expect(policiesRequests).toBe(0);
+  });
+
+  it('loads N >= 5 connections in a single GET /api/connections/overview request with zero per-connection fetches', async () => {
+    let overviewCount = 0;
+    let connectionsCount = 0;
+    let snapshotsCount = 0;
+    let discoveryJobsCount = 0;
+
+    const overviewPayload = Array.from({ length: 5 }, (_, idx) => {
+      const connId = `00000000-0000-4000-8002-00000000050${idx + 1}`;
+      const snapId = `00000000-0000-4000-8004-00000000050${idx + 1}`;
+      return {
+        connection: {
+          id: connId,
+          name: `overview-source-${idx + 1}`,
+          kind: 'mssql-bak',
+          config: { uri: `s3://synthetic-backups/src-${idx + 1}.bak` },
+          secret_id: null,
+          created_by: '00000000-0000-4000-8001-000000000001',
+          created_at: '2026-12-14T00:00:00Z',
+        },
+        snapshots: [
+          {
+            id: snapId,
+            connection_id: connId,
+            snapshot_key: `snap-overview-${idx + 1}`,
+            database_name: `ClinicDB${idx + 1}`,
+            backup_lsn: '00000010:00000001:0001',
+            content_hash: `sha256:overview-${idx + 1}`,
+            discovered_at: '2026-12-14T00:01:00Z',
+          },
+        ],
+        discovery_jobs: [],
+      };
+    });
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () => {
+        overviewCount += 1;
+        return HttpResponse.json(overviewPayload);
+      }),
+      http.get(`${API_BASE}/connections`, () => {
+        connectionsCount += 1;
+        return HttpResponse.json(overviewPayload.map((e) => e.connection));
+      }),
+      http.get(`${API_BASE}/connections/:id/snapshots`, () => {
+        snapshotsCount += 1;
+        return HttpResponse.json([]);
+      }),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, () => {
+        discoveryJobsCount += 1;
+        return HttpResponse.json([]);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+
+    for (let idx = 1; idx <= 5; idx += 1) {
+      expect((await screen.findAllByText(`overview-source-${idx}`)).length).toBeGreaterThanOrEqual(
+        1,
+      );
+      expect(await screen.findByText(`snap-overview-${idx}`)).toBeInTheDocument();
+    }
+
+    expect(overviewCount).toBe(1);
+    expect(connectionsCount).toBe(0);
+    expect(snapshotsCount).toBe(0);
+    expect(discoveryJobsCount).toBe(0);
+  });
+
+  it('never invalidates the broad ["snapshots"] prefix when a discovery job completes in ConnectionSnapshots', async () => {
+    const connId = '00000000-0000-4000-8002-000000000601';
+    const completedSnapId = '00000000-0000-4000-8004-000000000601';
+    const unrelatedSnapId = '00000000-0000-4000-8004-000000000999';
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'scoped-complete-src',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/scoped.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: '2026-12-14T00:00:00Z',
+            },
+            snapshots: [],
+            discovery_jobs: [
+              {
+                id: '00000000-0000-4000-8013-000000000601',
+                connection_id: connId,
+                status: 'completed',
+                requested_by: '00000000-0000-4000-8001-000000000001',
+                lease_owner: 'worker-local-1',
+                lease_expires_at: null,
+                snapshot_id: completedSnapId,
+                tables_discovered: 3,
+                suggestions_registered: 2,
+                error_detail: null,
+                created_at: '2026-12-14T00:00:00Z',
+                started_at: '2026-12-14T00:00:01Z',
+                finished_at: '2026-12-14T00:00:05Z',
+              },
+            ],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/${connId}/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: completedSnapId,
+            connection_id: connId,
+            snapshot_key: 'snap-scoped-601',
+            database_name: 'ScopedDB',
+            backup_lsn: null,
+            content_hash: null,
+            discovered_at: '2026-12-14T00:00:05Z',
+          },
+        ]),
+      ),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(['snapshots', unrelatedSnapId, 'catalog'], { tables: [] });
+    queryClient.setQueryData(['snapshots', unrelatedSnapId, 'classifications'], []);
+    queryClient.setQueryData(['snapshots', completedSnapId, 'catalog'], { tables: [] });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+
+    const realtimeValue: RealtimeContextValue = {
+      connectionState: 'connected',
+      transportKind: 'direct-ws',
+      feed: [],
+      toasts: [],
+      unreadCount: 0,
+      persistToasts: false,
+      markAllRead: vi.fn(),
+      dismissToast: vi.fn(),
+      pauseToast: vi.fn(),
+      resumeToast: vi.fn(),
+      setPersistToasts: vi.fn(),
+      clearFeed: vi.fn(),
+    };
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={issueMockSession('riley.operator')}>
+          <RealtimeContext.Provider value={realtimeValue}>
+            <ConnectionsSnapshotsScreen onInspectSnapshot={() => {}} />
+          </RealtimeContext.Provider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('snap-scoped-601')).toBeInTheDocument();
+
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['connections', connId, 'snapshots'],
+      exact: true,
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['snapshots', completedSnapId],
+    });
+    expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['snapshots'] });
+    expect(
+      queryClient.getQueryState(['snapshots', completedSnapId, 'catalog'])?.isInvalidated,
+    ).toBe(true);
+    expect(
+      queryClient.getQueryState(['snapshots', unrelatedSnapId, 'catalog'])?.isInvalidated,
+    ).toBe(false);
+    expect(
+      queryClient.getQueryState(['snapshots', unrelatedSnapId, 'classifications'])?.isInvalidated,
+    ).toBe(false);
   });
 });
