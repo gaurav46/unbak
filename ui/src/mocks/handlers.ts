@@ -22,6 +22,7 @@ import type {
   ChangePasswordRequest,
   ClassificationLabel,
   ClassificationRulePackRecord,
+  ClonePolicyRequest,
   ColumnAction,
   ColumnPreviewResult,
   ComplianceReport,
@@ -69,6 +70,7 @@ import type {
   UpdateConnectionRequest,
   UpdatePipelineRequest,
   UpdatePipelineScheduleRequest,
+  UpdatePolicyRequest,
   UpdateRoleRequest,
   UpdateSinkRequest,
   UpdateUserRequest,
@@ -256,6 +258,9 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   classification_rule_pack_deleted: 'classifications',
   sample_unmasked: 'classifications',
   policy_created: 'policies',
+  policy_updated: 'policies',
+  policy_archived: 'policies',
+  policy_restored: 'policies',
   policy_version_created: 'policies',
   policy_version_submitted: 'approvals',
   policy_version_approved: 'approvals',
@@ -3353,9 +3358,10 @@ export const handlers: HttpHandler[] = [
   }),
 
   // --- policies -------------------------------------------------------------------------------
-  route('get', '/policies', ({ caller }) => {
+  route('get', '/policies', ({ url, caller }) => {
     requirePermission(caller, 'catalog:read');
-    return state.policies;
+    const includeArchived = url.searchParams.get('include_archived') === 'true';
+    return includeArchived ? state.policies : state.policies.filter((p) => !p.archived_at);
   }),
   route(
     'post',
@@ -3364,7 +3370,7 @@ export const handlers: HttpHandler[] = [
       requirePermission(caller, 'policies:author');
       const body = await jsonBody<CreatePolicyRequest>(request);
       if (!body.name?.trim()) throw validation('policy name must be non-empty');
-      if (state.policies.some((p) => p.name === body.name)) {
+      if (state.policies.some((p) => !p.archived_at && p.name === body.name)) {
         throw conflict(`policy named \`${body.name}\` already exists`);
       }
       if (!state.connections.some((c) => c.id === body.connection_id)) {
@@ -3383,6 +3389,8 @@ export const handlers: HttpHandler[] = [
         latest_version_state: null,
         created_by: caller.id,
         created_at: new Date().toISOString(),
+        archived_at: null,
+        archived_by: null,
       };
       state.policies.push(created);
       emitMockEvent(caller, {
@@ -3396,6 +3404,235 @@ export const handlers: HttpHandler[] = [
     },
     { status: 201 },
   ),
+  route('patch', '/policies/{id}', async ({ request, params, caller }) => {
+    requirePermission(caller, 'policies:author');
+    const body = await jsonBody<UpdatePolicyRequest>(request);
+    const policy = findPolicy(params.id ?? '');
+    if (policy.archived_at) {
+      throw conflict(`archived policy \`${policy.name}\` cannot be modified`);
+    }
+    if (body.name !== undefined && body.name !== null) {
+      if (!body.name.trim()) throw validation('policy name must be non-empty');
+      if (
+        state.policies.some((p) => p.id !== policy.id && !p.archived_at && p.name === body.name)
+      ) {
+        throw conflict(`policy named \`${body.name}\` already exists`);
+      }
+    }
+    const nextConn = body.connection_id ?? policy.connection_id;
+    const nextSink = body.sink_id ?? policy.sink_id;
+    const nextEnv = body.environment ?? policy.environment;
+    const nextMode = body.target_mode ?? policy.target_mode;
+    const bindingsChanged =
+      nextConn !== policy.connection_id ||
+      nextSink !== policy.sink_id ||
+      nextEnv !== policy.environment ||
+      nextMode !== policy.target_mode;
+    if (bindingsChanged) {
+      if (policy.latest_version !== 0) {
+        throw conflict(
+          `policy \`${policy.name}\` cannot change connection, sink, environment, or target_mode after versions exist`,
+        );
+      }
+      const blockingPipeline = state.pipelines.find((pl) => pl.policy_id === policy.id);
+      if (blockingPipeline) {
+        throw conflict(
+          `policy \`${policy.name}\` cannot change bindings while referenced by pipeline \`${blockingPipeline.name}\``,
+        );
+      }
+      if (!state.connections.some((c) => c.id === nextConn)) throw notFound('connection', nextConn);
+      if (!state.sinks.some((s) => s.id === nextSink)) throw notFound('sink', nextSink);
+    }
+    if (body.name !== undefined && body.name !== null) policy.name = body.name;
+    if (body.description !== undefined && body.description !== null) {
+      policy.description = body.description;
+    }
+    policy.connection_id = nextConn;
+    policy.sink_id = nextSink;
+    policy.environment = nextEnv;
+    policy.target_mode = nextMode;
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'policy.update',
+      resource_kind: 'policy',
+      resource_id: policy.id,
+      metadata: { name: policy.name, environment: policy.environment },
+    });
+    emitMockEvent(caller, {
+      kind: 'policy_updated',
+      resourceKind: 'policy',
+      resourceId: policy.id,
+      summary: `${caller.username} updated policy "${policy.name}"`,
+      severity: 'info',
+    });
+    return { ...policy };
+  }),
+  route(
+    'post',
+    '/policies/{id}/clone',
+    async ({ request, params, caller }) => {
+      requirePermission(caller, 'policies:author');
+      const body = await jsonBody<ClonePolicyRequest>(request);
+      if (!body.name?.trim()) throw validation('policy name must be non-empty');
+      const source = findPolicy(params.id ?? '');
+      if (state.policies.some((p) => !p.archived_at && p.name === body.name)) {
+        throw conflict(`policy named \`${body.name}\` already exists`);
+      }
+      const targetSinkId = body.sink_id ?? source.sink_id;
+      if (!state.sinks.some((s) => s.id === targetSinkId)) throw notFound('sink', targetSinkId);
+      const targetEnv = body.environment ?? source.environment;
+      const targetMode = body.target_mode ?? source.target_mode;
+      const targetDesc = body.description ?? source.description;
+      const copyRules = body.copy_rules ?? true;
+
+      let copiedDef = null;
+      let copiedFromVersion: number | null = null;
+      if (copyRules) {
+        const verNum =
+          body.source_version ?? (source.latest_version > 0 ? source.latest_version : null);
+        if (verNum !== null) {
+          const pv = findVersion(source.id, verNum);
+          const problem = validatePolicyDefinition(targetEnv, pv.definition);
+          if (problem) throw validation(problem);
+          copiedDef = structuredClone(pv.definition);
+          copiedFromVersion = verNum;
+        }
+      }
+
+      const now = new Date().toISOString();
+      const newPolicyId = nextMockId(MOCK_ID_KIND.policy);
+      if (copiedDef) {
+        state.policyVersions.push({
+          id: nextMockId(MOCK_ID_KIND.policyVersion),
+          policy_id: newPolicyId,
+          version: 1,
+          definition: copiedDef,
+          definition_hash: definitionHash(copiedDef),
+          state: 'draft',
+          author_id: caller.id,
+          created_at: now,
+          submitted_at: null,
+          finalized_at: null,
+        });
+      }
+      const cloned = {
+        id: newPolicyId,
+        name: body.name,
+        description: targetDesc,
+        environment: targetEnv,
+        target_mode: targetMode,
+        connection_id: source.connection_id,
+        sink_id: targetSinkId,
+        latest_version: copiedDef ? 1 : 0,
+        latest_version_state: copiedDef ? ('draft' as const) : null,
+        created_by: caller.id,
+        created_at: now,
+        archived_at: null,
+        archived_by: null,
+      };
+      state.policies.push(cloned);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'policy.clone',
+        resource_kind: 'policy',
+        resource_id: cloned.id,
+        metadata: {
+          name: cloned.name,
+          source_policy_id: source.id,
+          source_version: copiedFromVersion,
+          copy_rules: copyRules,
+        },
+      });
+      emitMockEvent(caller, {
+        kind: 'policy_created',
+        resourceKind: 'policy',
+        resourceId: cloned.id,
+        parentId: source.id,
+        summary: `${caller.username} cloned policy "${cloned.name}"`,
+        severity: 'success',
+      });
+      return cloned;
+    },
+    { status: 201 },
+  ),
+  route('post', '/policies/{id}/archive', async ({ params, caller }) => {
+    requirePermission(caller, 'policies:author');
+    const policy = findPolicy(params.id ?? '');
+    if (policy.archived_at) {
+      throw conflict(`policy \`${policy.name}\` is already archived`);
+    }
+    const blockingPipeline = state.pipelines.find((pl) => pl.policy_id === policy.id);
+    if (blockingPipeline) {
+      throw conflict(
+        `policy \`${policy.name}\` cannot be archived while referenced by pipeline \`${blockingPipeline.name}\``,
+      );
+    }
+    const policyVersionIds = new Set(
+      state.policyVersions.filter((pv) => pv.policy_id === policy.id).map((pv) => pv.id),
+    );
+    const activeRun = state.runs.find(
+      (r) =>
+        policyVersionIds.has(r.policy_version_id) &&
+        (r.status === 'planned' || r.status === 'running' || r.status === 'committing'),
+    );
+    if (activeRun) {
+      throw conflict(
+        `policy \`${policy.name}\` cannot be archived while run \`${activeRun.id}\` is ${activeRun.status}`,
+      );
+    }
+    policy.archived_at = new Date().toISOString();
+    policy.archived_by = caller.id;
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'policy.archive',
+      resource_kind: 'policy',
+      resource_id: policy.id,
+      metadata: { name: policy.name },
+    });
+    emitMockEvent(caller, {
+      kind: 'policy_archived',
+      resourceKind: 'policy',
+      resourceId: policy.id,
+      summary: `${caller.username} archived policy "${policy.name}"`,
+      severity: 'warning',
+    });
+    return { ...policy };
+  }),
+  route('post', '/policies/{id}/restore', async ({ params, caller }) => {
+    requirePermission(caller, 'policies:author');
+    const policy = findPolicy(params.id ?? '');
+    if (!policy.archived_at) {
+      throw conflict(`policy \`${policy.name}\` is not archived`);
+    }
+    if (
+      state.policies.some((p) => p.id !== policy.id && !p.archived_at && p.name === policy.name)
+    ) {
+      throw conflict(
+        `cannot restore policy \`${policy.name}\` because an active policy with the same name already exists`,
+      );
+    }
+    policy.archived_at = null;
+    policy.archived_by = null;
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'policy.restore',
+      resource_kind: 'policy',
+      resource_id: policy.id,
+      metadata: { name: policy.name },
+    });
+    emitMockEvent(caller, {
+      kind: 'policy_restored',
+      resourceKind: 'policy',
+      resourceId: policy.id,
+      summary: `${caller.username} restored policy "${policy.name}"`,
+      severity: 'success',
+    });
+    return { ...policy };
+  }),
   route('get', '/policies/{id}/versions', ({ params, url, caller }) => {
     requirePermission(caller, 'catalog:read');
     const policy = findPolicy(params.id ?? '');

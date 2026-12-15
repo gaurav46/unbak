@@ -646,8 +646,49 @@ fn build_paths() -> Value {
     add(
         "/api/policies",
         json!({
-            "get": op("listPolicies", "policies", "List governance policies", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("Policy") })),
+            "get": op(
+                "listPolicies",
+                "policies",
+                "List governance policies (active only by default; pass include_archived=true to include soft-archived policies)",
+                true,
+                json!([
+                    {
+                        "name": "include_archived",
+                        "in": "query",
+                        "required": false,
+                        "description": "Include soft-archived policies when true (defaults to false)",
+                        "schema": { "type": "boolean" }
+                    }
+                ]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("Policy") })
+            ),
             "post": op("createPolicy", "policies", "Create a governance policy (policies:author)", true, json!([]), Some(req_body("CreatePolicyRequest")), "201", ref_schema("Policy"))
+        }),
+    );
+    add(
+        "/api/policies/{id}",
+        json!({
+            "patch": op("updatePolicy", "policies", "Update policy metadata or bindings on an active policy (policies:author)", true, json!([id_param.clone()]), Some(req_body("UpdatePolicyRequest")), "200", ref_schema("Policy"))
+        }),
+    );
+    add(
+        "/api/policies/{id}/clone",
+        json!({
+            "post": op("clonePolicy", "policies", "Atomically clone a policy and optionally copy rules as draft v1 (policies:author)", true, json!([id_param.clone()]), Some(req_body("ClonePolicyRequest")), "201", ref_schema("Policy"))
+        }),
+    );
+    add(
+        "/api/policies/{id}/archive",
+        json!({
+            "post": op("archivePolicy", "policies", "Soft-archive an unbound policy with no active runs (policies:author)", true, json!([id_param.clone()]), None, "200", ref_schema("Policy"))
+        }),
+    );
+    add(
+        "/api/policies/{id}/restore",
+        json!({
+            "post": op("restorePolicy", "policies", "Restore a soft-archived policy (policies:author)", true, json!([id_param.clone()]), None, "200", ref_schema("Policy"))
         }),
     );
     add(
@@ -2138,7 +2179,9 @@ fn build_schemas() -> Value {
                 "created_by": { "type": "string", "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
                 "latest_version": { "type": "integer", "minimum": 0 },
-                "latest_version_state": { "anyOf": [ref_schema("PolicyVersionState"), { "type": "null" }] }
+                "latest_version_state": { "anyOf": [ref_schema("PolicyVersionState"), { "type": "null" }] },
+                "archived_at": { "type": ["string", "null"], "format": "date-time" },
+                "archived_by": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -2154,6 +2197,36 @@ fn build_schemas() -> Value {
                 "sink_id": { "type": "string", "format": "uuid" },
                 "environment": ref_schema("PolicyEnvironment"),
                 "target_mode": ref_schema("TargetMode")
+            }
+        }),
+    );
+    add(
+        "UpdatePolicyRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": ["string", "null"] },
+                "description": { "type": ["string", "null"] },
+                "connection_id": { "type": ["string", "null"], "format": "uuid" },
+                "sink_id": { "type": ["string", "null"], "format": "uuid" },
+                "environment": { "anyOf": [ref_schema("PolicyEnvironment"), { "type": "null" }] },
+                "target_mode": { "anyOf": [ref_schema("TargetMode"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "ClonePolicyRequest",
+        json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string" },
+                "description": { "type": ["string", "null"] },
+                "environment": { "anyOf": [ref_schema("PolicyEnvironment"), { "type": "null" }] },
+                "sink_id": { "type": ["string", "null"], "format": "uuid" },
+                "target_mode": { "anyOf": [ref_schema("TargetMode"), { "type": "null" }] },
+                "copy_rules": { "type": "boolean" },
+                "source_version": { "type": ["integer", "null"], "minimum": 1 }
             }
         }),
     );
@@ -2798,6 +2871,9 @@ fn build_schemas() -> Value {
                 "classification_rule_pack_deleted",
                 "sample_unmasked",
                 "policy_created",
+                "policy_updated",
+                "policy_archived",
+                "policy_restored",
                 "policy_version_created",
                 "policy_version_submitted",
                 "policy_version_approved",

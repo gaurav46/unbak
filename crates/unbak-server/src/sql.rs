@@ -90,6 +90,13 @@ pub const MIGRATION_0011_UP: &str =
 pub const MIGRATION_0011_DOWN: &str =
     include_str!("../../../migrations/0011_custom_rule_packs.down.sql");
 
+/// Embedded SQL for `migrations/0012_policy_archive.up.sql`.
+pub const MIGRATION_0012_UP: &str = include_str!("../../../migrations/0012_policy_archive.up.sql");
+
+/// Embedded SQL for `migrations/0012_policy_archive.down.sql`.
+pub const MIGRATION_0012_DOWN: &str =
+    include_str!("../../../migrations/0012_policy_archive.down.sql");
+
 /// List all persisted custom sensitivity rule packs in deterministic creation order.
 pub const LIST_CUSTOM_RULE_PACKS_SQL: &str = r#"
 SELECT id, name, version, description, rules, enabled,

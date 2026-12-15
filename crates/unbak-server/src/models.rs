@@ -1891,6 +1891,12 @@ pub struct Policy {
     /// Lifecycle state of the latest policy version (`None` if `latest_version == 0`).
     #[serde(default)]
     pub latest_version_state: Option<PolicyVersionState>,
+    /// Timestamp when the policy was soft-archived (`None` if active).
+    #[serde(default)]
+    pub archived_at: Option<Timestamp>,
+    /// User ID that archived the policy (`None` if active).
+    #[serde(default)]
+    pub archived_by: Option<Uuid>,
 }
 
 /// Request body for `POST /api/policies`.
@@ -1909,6 +1915,58 @@ pub struct CreatePolicyRequest {
     pub environment: PolicyEnvironment,
     /// Target write mode.
     pub target_mode: TargetMode,
+}
+
+/// Request body for `PATCH /api/policies/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdatePolicyRequest {
+    /// Optional updated policy name (must be non-empty and unique among active policies).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional updated human-readable description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional updated source connection ID (allowed only when `latest_version == 0` and unbound).
+    #[serde(default)]
+    pub connection_id: Option<Uuid>,
+    /// Optional updated target sink ID (allowed only when `latest_version == 0` and unbound).
+    #[serde(default)]
+    pub sink_id: Option<Uuid>,
+    /// Optional updated environment tag (allowed only when `latest_version == 0` and unbound).
+    #[serde(default)]
+    pub environment: Option<PolicyEnvironment>,
+    /// Optional updated target mode (allowed only when `latest_version == 0` and unbound).
+    #[serde(default)]
+    pub target_mode: Option<TargetMode>,
+}
+
+const fn default_copy_rules() -> bool {
+    true
+}
+
+/// Request body for `POST /api/policies/{id}/clone`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClonePolicyRequest {
+    /// Unique policy name for the clone (among active policies).
+    pub name: String,
+    /// Optional description (defaults to source policy's description when omitted).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional target environment (defaults to source policy's environment when omitted).
+    #[serde(default)]
+    pub environment: Option<PolicyEnvironment>,
+    /// Optional target sink ID (defaults to source policy's sink when omitted).
+    #[serde(default)]
+    pub sink_id: Option<Uuid>,
+    /// Optional target mode (defaults to source policy's target mode when omitted).
+    #[serde(default)]
+    pub target_mode: Option<TargetMode>,
+    /// When `true` (default), copies rules from `source_version` (or latest version) into a new `v1` draft.
+    #[serde(default = "default_copy_rules")]
+    pub copy_rules: bool,
+    /// Optional explicit source version to copy when `copy_rules` is `true` (defaults to latest version).
+    #[serde(default)]
+    pub source_version: Option<u32>,
 }
 
 /// Immutable policy version row.

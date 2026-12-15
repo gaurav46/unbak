@@ -1528,6 +1528,8 @@ export function createInitialMockState(): MockState {
       latest_version_state: 'in_review',
       created_by: STEWARD,
       created_at: '2026-11-10T09:00:00Z',
+      archived_at: null,
+      archived_by: null,
     },
     {
       id: POLICY_CLAIMS,
@@ -1541,6 +1543,8 @@ export function createInitialMockState(): MockState {
       latest_version_state: 'in_review',
       created_by: MORGAN,
       created_at: '2026-11-12T09:00:00Z',
+      archived_at: null,
+      archived_by: null,
     },
     {
       id: POLICY_PROD,
@@ -1554,6 +1558,23 @@ export function createInitialMockState(): MockState {
       latest_version_state: 'draft',
       created_by: STEWARD,
       created_at: '2026-11-20T09:00:00Z',
+      archived_at: null,
+      archived_by: null,
+    },
+    {
+      id: '44444444-4444-4444-4444-444444444404',
+      name: 'Legacy Billing Masking',
+      description: 'Retired billing mask retained for historical compliance audit',
+      environment: 'lower-env',
+      target_mode: 'raw',
+      connection_id: CONN_CLINICAL,
+      sink_id: SINK_CLICKHOUSE,
+      latest_version: 1,
+      latest_version_state: 'approved',
+      created_by: STEWARD,
+      created_at: '2026-10-01T09:00:00Z',
+      archived_at: '2026-11-25T16:30:00Z',
+      archived_by: STEWARD,
     },
   ];
 
@@ -1572,6 +1593,15 @@ export function createInitialMockState(): MockState {
     version(4, POLICY_CLAIMS, 1, CLAIMS_V1, 'approved', STEWARD, '2026-11-12T10:00:00Z'),
     version(5, POLICY_CLAIMS, 2, CLAIMS_V2, 'in_review', MORGAN, '2026-12-04T10:00:00Z'),
     version(6, POLICY_PROD, 1, PROD_V1, 'draft', STEWARD, '2026-11-20T09:30:00Z'),
+    version(
+      7,
+      '44444444-4444-4444-4444-444444444404',
+      1,
+      CLINICAL_V2,
+      'approved',
+      STEWARD,
+      '2026-10-02T10:00:00Z',
+    ),
   ];
 
   const approvals: ApprovalRecord[] = [
