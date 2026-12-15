@@ -206,9 +206,15 @@ describe('Secondary query error recovery and retry controls', () => {
     expect(banner).toHaveTextContent('PQC key store temporarily unavailable');
 
     // Audit log remains readable while client-side verify is disabled with an accessible reason.
-    expect(
-      await screen.findByText(/Tamper-Evident Audit Log \(SHA-256 Chain \+ ML-DSA-65\)/i),
-    ).toBeInTheDocument();
+    const auditHeading = await screen.findByText(
+      /Tamper-Evident Audit Log \(SHA-256 Chain \+ ML-DSA-65\)/i,
+    );
+    // The banner is screen-level (before the audit log), not tucked inside the key-card section,
+    // so it stays visible on whichever view hosts the client-side verify button.
+    expect(banner.compareDocumentPosition(auditHeading) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+    expect(banner.closest('[aria-label="Active post-quantum keys"]')).toBeNull();
     const verifyBtn = screen.getByRole('button', {
       name: /Verify ML-DSA-65 Signatures \(Client-Side\)/i,
     });
@@ -224,10 +230,8 @@ describe('Secondary query error recovery and retry controls', () => {
     server.resetHandlers();
     await user.click(within(banner).getByRole('button', { name: 'Retry' }));
 
-    const keysSection = await screen.findByRole('region', { name: 'Active post-quantum keys' });
-    expect(within(keysSection).getByText('Credential Encapsulation')).toBeInTheDocument();
-    expect(within(keysSection).getByText('Audit Log Signing')).toBeInTheDocument();
-    expect(within(keysSection).getByText('Bearer Token Signing')).toBeInTheDocument();
+    const posture = screen.getByRole('region', { name: 'Post-quantum security posture' });
+    expect(await within(posture).findByText(/KEM:/)).toBeInTheDocument();
     expect(screen.queryByTestId('pqc-keys-error-banner')).not.toBeInTheDocument();
     expect(
       screen.queryByText('Client-side verification requires active post-quantum keys.'),

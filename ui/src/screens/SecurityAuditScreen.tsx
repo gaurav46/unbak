@@ -357,6 +357,26 @@ export function SecurityAuditScreen() {
         )}
       </section>
 
+      {/* Key-load status sits at screen level, not inside the key-card section, so it stays
+          visible wherever the key cards and the client-side verify button are laid out. */}
+      {(canReadAudit || canManageKeys) &&
+        (pqcKeysQuery.isLoading ? (
+          <LoadingStatus as="p" className="text-sm text-slate-600">
+            Loading post-quantum keys…
+          </LoadingStatus>
+        ) : (
+          pqcKeysQuery.error && (
+            <QueryErrorBanner
+              error={pqcKeysQuery.error}
+              title="Unable to load post-quantum keys."
+              fallback="The server did not respond. Active key details and client-side verification are unavailable."
+              onRetry={() => void pqcKeysQuery.refetch()}
+              isRetrying={pqcKeysQuery.isFetching}
+              testId="pqc-keys-error-banner"
+            />
+          )
+        ))}
+
       {!canManageKeys && !canReadAudit ? (
         <PermissionGateNotice
           title="Security & audit permissions required"
@@ -368,30 +388,15 @@ export function SecurityAuditScreen() {
       ) : (
         <>
           {/* Active PQC Key Cards */}
-          {pqcKeysQuery.isLoading ? (
-            <LoadingStatus as="p" className="text-sm text-slate-600">
-              Loading post-quantum keys…
-            </LoadingStatus>
-          ) : pqcKeysQuery.error ? (
-            <QueryErrorBanner
-              error={pqcKeysQuery.error}
-              title="Unable to load post-quantum keys."
-              fallback="The server did not respond. Active key details and client-side verification are unavailable."
-              onRetry={() => void pqcKeysQuery.refetch()}
-              isRetrying={pqcKeysQuery.isFetching}
-              testId="pqc-keys-error-banner"
-            />
-          ) : (
-            pqcKeys && (
-              <section
-                aria-label="Active post-quantum keys"
-                className="grid grid-cols-1 md:grid-cols-3 gap-3"
-              >
-                <PqcKeyCard title="Credential Encapsulation" summary={pqcKeys.credential_kem} />
-                <PqcKeyCard title="Audit Log Signing" summary={pqcKeys.audit_signing} />
-                <PqcKeyCard title="Bearer Token Signing" summary={pqcKeys.token_signing} />
-              </section>
-            )
+          {pqcKeys && (
+            <section
+              aria-label="Active post-quantum keys"
+              className="grid grid-cols-1 md:grid-cols-3 gap-3"
+            >
+              <PqcKeyCard title="Credential Encapsulation" summary={pqcKeys.credential_kem} />
+              <PqcKeyCard title="Audit Log Signing" summary={pqcKeys.audit_signing} />
+              <PqcKeyCard title="Bearer Token Signing" summary={pqcKeys.token_signing} />
+            </section>
           )}
 
           {pqcKeys && pqcKeys.retired_signing_keys.length > 0 && (
