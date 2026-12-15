@@ -72,6 +72,8 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       targets.push(auditTarget());
       return targets;
     }
+    case 'probe_job_updated':
+      return [opTarget(['probe-jobs', event.resource_id], { exact: true, immediate: true })];
     case 'snapshot_discovered': {
       const targets: InvalidationTarget[] = [];
       if (event.parent_id) {

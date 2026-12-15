@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -10,7 +11,9 @@ use clap::{ArgGroup, Parser};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 use unbak_core::{Sensitive, Zeroizing};
+use unbak_keys::FileKekProvider;
 use unbak_server::models::PartitionWriteManifest;
+use unbak_server::probes::ProbePolicy;
 use unbak_worker::{HttpLeaseClient, LoginRetryPolicy, WorkerConfig, WorkerRunner};
 
 #[derive(Debug, Parser)]
@@ -56,6 +59,14 @@ struct WorkerArgs {
     /// Allowed root directory for local `mssql-bak` backup files (fails closed if omitted).
     #[arg(long)]
     allowed_backup_dir: Option<PathBuf>,
+
+    /// Path to a KEK file used to unwrap KEK-protected credentials during worker-side probes (ADR 0008).
+    #[arg(long)]
+    kek_file: Option<PathBuf>,
+
+    /// Allow worker-side probes to connect to RFC 1918 / CGNAT / IPv6 ULA private networks.
+    #[arg(long, default_value_t = false)]
+    allow_private_probe_networks: bool,
 }
 
 async fn run_worker(
@@ -97,6 +108,15 @@ async fn run_worker(
     cfg.byte_budget_bytes = args.memory_limit_bytes;
     cfg.poll_interval = Duration::from_millis(args.poll_interval_ms);
     cfg.allowed_backup_dir = args.allowed_backup_dir;
+    if let Some(kek_path) = args.kek_file {
+        let provider = FileKekProvider::from_path(&kek_path, true)
+            .with_context(|| format!("failed to load KEK file `{}`", kek_path.display()))?;
+        cfg.kek_provider = Some(Arc::new(provider));
+    }
+    cfg.probe_policy = ProbePolicy {
+        allow_private_networks: args.allow_private_probe_networks,
+        allow_loopback: false,
+    };
     let runner = WorkerRunner::new(cfg)?;
 
     tracing::info!(
@@ -229,7 +249,9 @@ mod tests {
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let resp = if req.contains("POST /api/worker/discovery/lease ") {
+                let resp = if req.contains("POST /api/worker/discovery/lease ")
+                    || req.contains("POST /api/worker/probes/lease ")
+                {
                     discovery_empty.clone()
                 } else {
                     let Some(next) = responses.lock().expect("lock").pop_front() else {
@@ -389,7 +411,9 @@ mod tests {
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let resp = if req.contains("POST /api/worker/discovery/lease ") {
+                let resp = if req.contains("POST /api/worker/discovery/lease ")
+                    || req.contains("POST /api/worker/probes/lease ")
+                {
                     discovery_empty.clone()
                 } else {
                     let Some(next) = responses.lock().expect("lock").pop_front() else {

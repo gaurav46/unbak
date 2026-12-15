@@ -1186,24 +1186,26 @@ pub struct TestSinkRequest {
     pub secret_id: Option<Uuid>,
 }
 
-/// Outcome severity for a single synchronous connection/sink probe step.
+/// Outcome severity for a single connection/sink probe step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProbeStepStatus {
     /// Check succeeded with no issues.
     Pass,
-    /// Check completed with a non-blocking advisory warning.
+    /// Check completed with a non-blocking advisory warning or partial verification.
     Warning,
+    /// Check was skipped because an earlier prerequisite step failed or no worker ran it.
+    Skipped,
     /// Check failed and blocks a healthy connection.
     Fatal,
 }
 
-/// Result of a single step within a synchronous connection or sink test probe.
+/// Result of a single step within a connection or sink test probe.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProbeStepResult {
-    /// Short step label (for example `"Configuration valid"` or `"Network reachable"`).
+    /// Short step label (for example `"Configuration"` or `"TLS & Credentials"`).
     pub name: String,
-    /// Outcome status (`pass`, `warning`, or `fatal`).
+    /// Outcome status (`pass`, `warning`, `skipped`, or `fatal`).
     pub status: ProbeStepStatus,
     /// Human-readable, value-free summary of what was checked.
     pub message: String,
@@ -1215,17 +1217,23 @@ pub struct ProbeStepResult {
     pub latency_ms: Option<u64>,
 }
 
-/// Aggregated response returned by synchronous connection and sink test endpoints.
+/// Aggregated response returned by connection and sink test endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConnectionTestResponse {
-    /// `true` when no probe step reported `fatal` (all steps `pass` or `warning`).
+    /// `true` strictly when every probe step reported `pass` (never `true` on `warning`, `skipped`, or `fatal`).
     pub ok: bool,
-    /// Overall worst status across `steps` (`fatal` > `warning` > `pass`).
+    /// Overall worst status across `steps` (`fatal` > `warning`/`skipped` > `pass`).
     pub status: ProbeStepStatus,
     /// Total elapsed wall-clock latency in milliseconds.
     pub total_latency_ms: u64,
     /// Ordered step-by-step probe results.
     pub steps: Vec<ProbeStepResult>,
+    /// Optional asynchronous probe job ID when dispatched to a worker queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<Uuid>,
+    /// Executing worker identifier once a worker leases or completes the probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
 }
 
 /// Discovered source snapshot (backup set / LSN point-in-time).
@@ -2695,6 +2703,156 @@ pub struct FailDiscoveryJobRequest {
     pub worker_id: String,
     /// Sanitized, value-free failure diagnostic.
     pub error_detail: String,
+}
+
+/// Whether a worker-dispatched probe job targets a source connection or a target sink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeJobTargetKind {
+    /// Source connection probe (`mssql-bak` or `postgres`).
+    Connection,
+    /// Target sink probe (`clickhouse` or `iceberg`).
+    Sink,
+}
+
+/// Lifecycle state of a worker-dispatched connection or sink probe job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeJobStatus {
+    /// Queued and waiting for an active worker to claim the lease.
+    Pending,
+    /// Claimed by a worker actively running TLS, credential, and storage checks.
+    Leased,
+    /// Completed by a worker with per-stage verification results.
+    Completed,
+    /// Failed with a sanitized diagnostic or worker execution error.
+    Failed,
+}
+
+/// Non-secret target specification carried by a leased worker probe job.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProbeJobTargetSpec {
+    /// Whether this probe targets a source connection or a target sink.
+    pub target_kind: ProbeJobTargetKind,
+    /// Saved connection or sink ID, or `None` for an unsaved draft probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<Uuid>,
+    /// Connector kind (`"postgres"`, `"mssql-bak"`, `"clickhouse"`, or `"iceberg"`).
+    pub connector_kind: String,
+    /// Non-secret connector configuration JSON.
+    pub config: serde_json::Value,
+    /// Optional object-store warehouse URL (for Iceberg sinks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_store_url: Option<String>,
+    /// Optional envelope-encrypted secret reference ID (ADR 0008).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Uuid>,
+}
+
+/// Worker-dispatched connection or sink probe job record returned by `GET /api/probe-jobs/{job_id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProbeJob {
+    /// Unique probe job identifier.
+    pub id: Uuid,
+    /// Whether this probe targets a source connection or a target sink.
+    pub target_kind: ProbeJobTargetKind,
+    /// Saved connection or sink ID, or `None` for a draft probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<Uuid>,
+    /// Connector kind (`"postgres"`, `"mssql-bak"`, `"clickhouse"`, or `"iceberg"`).
+    pub connector_kind: String,
+    /// Current lifecycle status.
+    pub status: ProbeJobStatus,
+    /// User ID that requested the probe.
+    pub requested_by: Option<Uuid>,
+    /// Worker ID that currently holds or last held the lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_owner: Option<String>,
+    /// Lease expiration timestamp while `status == Leased`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<Timestamp>,
+    /// Latest ordered per-stage probe steps reported so far.
+    #[serde(default)]
+    pub steps: Vec<ProbeStepResult>,
+    /// Final aggregated test response once `status` is `Completed` or `Failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<ConnectionTestResponse>,
+    /// Sanitized, value-free error diagnostic when `status == Failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<String>,
+    /// Job enqueue timestamp.
+    pub created_at: Timestamp,
+    /// Timestamp when a worker leased the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
+    /// Completion or failure timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<Timestamp>,
+}
+
+/// Request body for `POST /api/worker/probes/lease`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseProbeJobRequest {
+    /// Unique worker instance identifier.
+    pub worker_id: String,
+    /// Lease duration in seconds (clamped to `[5, 120]`, default `30`).
+    pub lease_ttl_secs: Option<i64>,
+}
+
+/// A leased probe job paired with its non-secret target specification and optional KEK-wrapped
+/// secret envelope (never plaintext; ADR 0008).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeasedProbeJob {
+    /// Leased probe job metadata.
+    pub job: ProbeJob,
+    /// Non-secret connector configuration for the target under test.
+    pub target: ProbeJobTargetSpec,
+    /// Optional KEK-wrapped secret payload required for this probe job.
+    /// Workers unwrap this envelope into zeroizing `SecretBytes` and drop it immediately after use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_secret: Option<unbak_keys::WrappedSecret>,
+}
+
+/// Response returned by `POST /api/worker/probes/lease`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeaseProbeJobResponse {
+    /// Leased probe job and target metadata, or `null` if the probe queue is empty.
+    pub lease: Option<LeasedProbeJob>,
+}
+
+/// Request body for `POST /api/worker/probes/{job_id}/progress`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportProbeProgressRequest {
+    /// Worker ID that owns the active probe lease.
+    pub worker_id: String,
+    /// Ordered step-by-step probe progress snapshot.
+    pub steps: Vec<ProbeStepResult>,
+}
+
+/// Request body for `POST /api/worker/probes/{job_id}/complete`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompleteProbeJobRequest {
+    /// Worker ID that owns the active probe lease.
+    pub worker_id: String,
+    /// Ordered step-by-step verification results produced by the worker.
+    pub steps: Vec<ProbeStepResult>,
+    /// Total elapsed wall-clock latency in milliseconds measured by the worker.
+    pub total_latency_ms: u64,
+}
+
+/// Request body for `POST /api/worker/probes/{job_id}/fail`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailProbeJobRequest {
+    /// Worker ID that owns the active probe lease.
+    pub worker_id: String,
+    /// Sanitized, value-free failure diagnostic.
+    pub error_detail: String,
+    /// Optional partial step results recorded before the failure.
+    #[serde(default)]
+    pub steps: Vec<ProbeStepResult>,
+    /// Optional total elapsed latency in milliseconds.
+    #[serde(default)]
+    pub total_latency_ms: u64,
 }
 
 /// Column compliance summary inside a [`ComplianceReport`].

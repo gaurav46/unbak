@@ -968,6 +968,29 @@
         ],
         "type": "object"
       },
+      "CompleteProbeJobRequest": {
+        "properties": {
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/ProbeStepResult"
+            },
+            "type": "array"
+          },
+          "total_latency_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker_id",
+          "steps",
+          "total_latency_ms"
+        ],
+        "type": "object"
+      },
       "ComplianceColumnSummary": {
         "properties": {
           "classification": {
@@ -1142,6 +1165,13 @@
       },
       "ConnectionTestResponse": {
         "properties": {
+          "job_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "ok": {
             "type": "boolean"
           },
@@ -1157,6 +1187,12 @@
           "total_latency_ms": {
             "minimum": 0,
             "type": "integer"
+          },
+          "worker_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1865,6 +1901,31 @@
         ],
         "type": "object"
       },
+      "FailProbeJobRequest": {
+        "properties": {
+          "error_detail": {
+            "type": "string"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/ProbeStepResult"
+            },
+            "type": "array"
+          },
+          "total_latency_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker_id",
+          "error_detail"
+        ],
+        "type": "object"
+      },
       "HealthResponse": {
         "properties": {
           "status": {
@@ -2000,6 +2061,40 @@
         ],
         "type": "object"
       },
+      "LeaseProbeJobRequest": {
+        "properties": {
+          "lease_ttl_secs": {
+            "maximum": 120,
+            "minimum": 5,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker_id"
+        ],
+        "type": "object"
+      },
+      "LeaseProbeJobResponse": {
+        "properties": {
+          "lease": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LeasedProbeJob"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
       "LeasedDiscoveryJob": {
         "properties": {
           "connection": {
@@ -2019,6 +2114,28 @@
           "job",
           "connection",
           "custom_rule_packs"
+        ],
+        "type": "object"
+      },
+      "LeasedProbeJob": {
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/ProbeJob"
+          },
+          "target": {
+            "$ref": "#/components/schemas/ProbeJobTargetSpec"
+          },
+          "wrapped_secret": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "job",
+          "target"
         ],
         "type": "object"
       },
@@ -2883,6 +3000,155 @@
         ],
         "type": "string"
       },
+      "ProbeJob": {
+        "properties": {
+          "connector_kind": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "error_detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "lease_expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lease_owner": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requested_by": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ConnectionTestResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/ProbeJobStatus"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/ProbeStepResult"
+            },
+            "type": "array"
+          },
+          "target_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_kind": {
+            "$ref": "#/components/schemas/ProbeJobTargetKind"
+          }
+        },
+        "required": [
+          "id",
+          "target_kind",
+          "connector_kind",
+          "status",
+          "steps",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "ProbeJobStatus": {
+        "enum": [
+          "pending",
+          "leased",
+          "completed",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "ProbeJobTargetKind": {
+        "enum": [
+          "connection",
+          "sink"
+        ],
+        "type": "string"
+      },
+      "ProbeJobTargetSpec": {
+        "properties": {
+          "config": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "connector_kind": {
+            "type": "string"
+          },
+          "object_store_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_kind": {
+            "$ref": "#/components/schemas/ProbeJobTargetKind"
+          }
+        },
+        "required": [
+          "target_kind",
+          "connector_kind",
+          "config"
+        ],
+        "type": "object"
+      },
       "ProbeStepResult": {
         "properties": {
           "hint": {
@@ -2919,6 +3185,7 @@
         "enum": [
           "pass",
           "warning",
+          "skipped",
           "fatal"
         ],
         "type": "string"
@@ -3011,6 +3278,7 @@
           "sink_deleted",
           "snapshot_discovered",
           "discovery_job_updated",
+          "probe_job_updated",
           "schema_drift_detected",
           "catalog_doc_updated",
           "classification_reviewed",
@@ -3043,6 +3311,24 @@
           "pqc_keys_rotated"
         ],
         "type": "string"
+      },
+      "ReportProbeProgressRequest": {
+        "properties": {
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/ProbeStepResult"
+            },
+            "type": "array"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker_id",
+          "steps"
+        ],
+        "type": "object"
       },
       "ReportedClassificationSuggestion": {
         "properties": {
@@ -9226,6 +9512,96 @@
         ]
       }
     },
+    "/api/probe-jobs/{job_id}": {
+      "get": {
+        "operationId": "getProbeJob",
+        "parameters": [
+          {
+            "description": "Discovery job UUID",
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProbeJob"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Fetch the current state of a worker-dispatched connection or sink probe job (connections:manage)",
+        "tags": [
+          "connections"
+        ]
+      }
+    },
     "/api/roles": {
       "get": {
         "operationId": "listRoles",
@@ -11040,7 +11416,7 @@
                 }
               }
             },
-            "description": "Synchronous test probe concurrency limit reached; retry shortly"
+            "description": "Test probe concurrency limit reached; retry shortly"
           }
         },
         "security": [
@@ -11048,7 +11424,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Run a bounded synchronous test probe for a registered target sink (connections:manage)",
+        "summary": "Run a worker-dispatched test probe for a registered target sink (connections:manage)",
         "tags": [
           "sinks"
         ]
@@ -12557,6 +12933,395 @@
           }
         ],
         "summary": "Extend a partition lease and persist value-free checkpoint (runs:execute)",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/worker/probes/lease": {
+      "post": {
+        "operationId": "leaseProbeJob",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LeaseProbeJobRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LeaseProbeJobResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Lease the next pending or expired connection/sink probe job for a worker with only the KEK-wrapped secret payload (runs:execute)",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/worker/probes/{job_id}/complete": {
+      "post": {
+        "operationId": "completeProbeJob",
+        "parameters": [
+          {
+            "description": "Discovery job UUID",
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompleteProbeJobRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProbeJob"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Complete a leased probe job with per-stage verification results (runs:execute)",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/worker/probes/{job_id}/fail": {
+      "post": {
+        "operationId": "failProbeJob",
+        "parameters": [
+          {
+            "description": "Discovery job UUID",
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FailProbeJobRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProbeJob"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Mark a leased probe job failed with a sanitized error diagnostic (runs:execute)",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/worker/probes/{job_id}/progress": {
+      "post": {
+        "operationId": "reportProbeProgress",
+        "parameters": [
+          {
+            "description": "Discovery job UUID",
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReportProbeProgressRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProbeJob"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Report intermediate stage progress for a leased probe job (runs:execute)",
         "tags": [
           "worker"
         ]

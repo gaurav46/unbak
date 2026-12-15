@@ -728,6 +728,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/probe-jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fetch the current state of a worker-dispatched connection or sink probe job (connections:manage) */
+        get: operations["getProbeJob"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/roles": {
         parameters: {
             query?: never;
@@ -979,7 +996,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Run a bounded synchronous test probe for a registered target sink (connections:manage) */
+        /** Run a worker-dispatched test probe for a registered target sink (connections:manage) */
         post: operations["testSink"];
         delete?: never;
         options?: never;
@@ -1221,6 +1238,74 @@ export interface paths {
         put?: never;
         /** Extend a partition lease and persist value-free checkpoint (runs:execute) */
         post: operations["heartbeatPartition"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/worker/probes/lease": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Lease the next pending or expired connection/sink probe job for a worker with only the KEK-wrapped secret payload (runs:execute) */
+        post: operations["leaseProbeJob"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/worker/probes/{job_id}/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Complete a leased probe job with per-stage verification results (runs:execute) */
+        post: operations["completeProbeJob"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/worker/probes/{job_id}/fail": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Mark a leased probe job failed with a sanitized error diagnostic (runs:execute) */
+        post: operations["failProbeJob"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/worker/probes/{job_id}/progress": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Report intermediate stage progress for a leased probe job (runs:execute) */
+        post: operations["reportProbeProgress"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1483,6 +1568,11 @@ export interface components {
             worker_id: string;
             write_manifest: components["schemas"]["PartitionWriteManifest"];
         };
+        CompleteProbeJobRequest: {
+            steps: components["schemas"]["ProbeStepResult"][];
+            total_latency_ms: number;
+            worker_id: string;
+        };
         ComplianceColumnSummary: {
             classification: string;
             column: string;
@@ -1532,10 +1622,13 @@ export interface components {
             snapshots: components["schemas"]["SourceSnapshot"][];
         };
         ConnectionTestResponse: {
+            /** Format: uuid */
+            job_id?: string | null;
             ok: boolean;
             status: components["schemas"]["ProbeStepStatus"];
             steps: components["schemas"]["ProbeStepResult"][];
             total_latency_ms: number;
+            worker_id?: string | null;
         };
         CreateApiTokenRequest: {
             /** @enum {integer} */
@@ -1720,6 +1813,12 @@ export interface components {
             retryable: boolean;
             worker_id: string;
         };
+        FailProbeJobRequest: {
+            error_detail: string;
+            steps?: components["schemas"]["ProbeStepResult"][];
+            total_latency_ms?: number;
+            worker_id: string;
+        };
         HealthResponse: {
             status: string;
             version: string;
@@ -1749,10 +1848,24 @@ export interface components {
         LeasePartitionResponse: {
             partition: components["schemas"]["RunPartition"] | null;
         };
+        LeaseProbeJobRequest: {
+            lease_ttl_secs?: number | null;
+            worker_id: string;
+        };
+        LeaseProbeJobResponse: {
+            lease?: components["schemas"]["LeasedProbeJob"] | null;
+        };
         LeasedDiscoveryJob: {
             connection: components["schemas"]["Connection"];
             custom_rule_packs: components["schemas"]["RulePack"][];
             job: components["schemas"]["DiscoveryJob"];
+        };
+        LeasedProbeJob: {
+            job: components["schemas"]["ProbeJob"];
+            target: components["schemas"]["ProbeJobTargetSpec"];
+            wrapped_secret?: {
+                [key: string]: unknown;
+            } | null;
         };
         LineageEdge: {
             /** Format: date-time */
@@ -1975,6 +2088,45 @@ export interface components {
         };
         /** @enum {string} */
         PreviewSampleSource: "catalog_masked" | "catalog_unmasked" | "synthetic";
+        ProbeJob: {
+            connector_kind: string;
+            /** Format: date-time */
+            created_at: string;
+            error_detail?: string | null;
+            /** Format: date-time */
+            finished_at?: string | null;
+            /** Format: uuid */
+            id: string;
+            /** Format: date-time */
+            lease_expires_at?: string | null;
+            lease_owner?: string | null;
+            /** Format: uuid */
+            requested_by?: string | null;
+            result?: components["schemas"]["ConnectionTestResponse"] | null;
+            /** Format: date-time */
+            started_at?: string | null;
+            status: components["schemas"]["ProbeJobStatus"];
+            steps: components["schemas"]["ProbeStepResult"][];
+            /** Format: uuid */
+            target_id?: string | null;
+            target_kind: components["schemas"]["ProbeJobTargetKind"];
+        };
+        /** @enum {string} */
+        ProbeJobStatus: "pending" | "leased" | "completed" | "failed";
+        /** @enum {string} */
+        ProbeJobTargetKind: "connection" | "sink";
+        ProbeJobTargetSpec: {
+            config: {
+                [key: string]: unknown;
+            };
+            connector_kind: string;
+            object_store_url?: string | null;
+            /** Format: uuid */
+            secret_id?: string | null;
+            /** Format: uuid */
+            target_id?: string | null;
+            target_kind: components["schemas"]["ProbeJobTargetKind"];
+        };
         ProbeStepResult: {
             hint?: string | null;
             latency_ms?: number | null;
@@ -1983,7 +2135,7 @@ export interface components {
             status: components["schemas"]["ProbeStepStatus"];
         };
         /** @enum {string} */
-        ProbeStepStatus: "pass" | "warning" | "fatal";
+        ProbeStepStatus: "pass" | "warning" | "skipped" | "fatal";
         RealtimeEvent: {
             /** Format: uuid */
             actor_id: string | null;
@@ -2004,7 +2156,11 @@ export interface components {
             summary: string;
         };
         /** @enum {string} */
-        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "discovery_job_updated" | "schema_drift_detected" | "catalog_doc_updated" | "classification_reviewed" | "classification_rule_pack_created" | "classification_rule_pack_updated" | "classification_rule_pack_deleted" | "sample_unmasked" | "policy_created" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "pipeline_updated" | "pipeline_deleted" | "run_started" | "run_updated" | "run_committed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_rotated" | "pqc_keys_rotated";
+        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "discovery_job_updated" | "probe_job_updated" | "schema_drift_detected" | "catalog_doc_updated" | "classification_reviewed" | "classification_rule_pack_created" | "classification_rule_pack_updated" | "classification_rule_pack_deleted" | "sample_unmasked" | "policy_created" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "pipeline_updated" | "pipeline_deleted" | "run_started" | "run_updated" | "run_committed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_rotated" | "pqc_keys_rotated";
+        ReportProbeProgressRequest: {
+            steps: components["schemas"]["ProbeStepResult"][];
+            worker_id: string;
+        };
         ReportedClassificationSuggestion: {
             column_name: string;
             detector: string;
@@ -6371,6 +6527,81 @@ export interface operations {
             };
         };
     };
+    getProbeJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Discovery job UUID */
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeJob"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     listRoles: {
         parameters: {
             query?: never;
@@ -7832,7 +8063,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Synchronous test probe concurrency limit reached; retry shortly */
+            /** @description Test probe concurrency limit reached; retry shortly */
             429: {
                 headers: {
                     [name: string]: unknown;
@@ -9019,6 +9250,319 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RunPartition"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    leaseProbeJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LeaseProbeJobRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LeaseProbeJobResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    completeProbeJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Discovery job UUID */
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CompleteProbeJobRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeJob"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    failProbeJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Discovery job UUID */
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FailProbeJobRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeJob"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    reportProbeProgress: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Discovery job UUID */
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReportProbeProgressRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeJob"];
                 };
             };
             /** @description Unauthorized */

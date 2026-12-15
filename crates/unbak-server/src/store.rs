@@ -18,25 +18,27 @@ use crate::models::{
     AuditListResponse, AuditVerifyResponse, CatalogColumnDto, CatalogResponse, CatalogTableDto,
     ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
     ClassificationSuggestion, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
-    CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceReport, Connection,
-    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
-    CreateClassificationRulePackRequest, CreateConnectionRequest, CreatePipelineRequest,
-    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
-    CreateSinkRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
-    DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
-    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, LogoutResponse, Permission,
-    PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
-    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, ResolveSchemaChangeRequest,
-    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition, RunStatus,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest,
-    UpdateUserRequest, UpsertDocRequest, UserProfile,
+    CompleteDiscoveryJobResponse, CompletePartitionRequest, CompleteProbeJobRequest,
+    ComplianceReport, Connection, ConnectionOverview, CreateApiTokenRequest,
+    CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
+    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
+    CreateSecretRequest, CreateSinkRequest, DeleteClassificationRulePackResponse,
+    DeleteConnectionResponse, DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse,
+    DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest,
+    FailPartitionRequest, FailProbeJobRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob,
+    LeasedProbeJob, LineageEdge, LogoutResponse, Permission, PermissionOverride, Pipeline, Policy,
+    PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion,
+    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
+    ProbeJob, ProbeJobTargetSpec, ProbeStepResult, ReportProbeProgressRequest,
+    ResolveSchemaChangeRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
+    Run, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
+    UpsertDocRequest, UserProfile,
 };
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
@@ -412,6 +414,49 @@ pub trait MetadataStore: Send + Sync {
         job_id: Uuid,
         req: FailDiscoveryJobRequest,
     ) -> Result<DiscoveryJob>;
+
+    /// Enqueue a worker-dispatched connection or sink probe job.
+    async fn enqueue_probe_job(
+        &self,
+        actor: &AuthUser,
+        target: ProbeJobTargetSpec,
+        initial_steps: Vec<ProbeStepResult>,
+    ) -> Result<ProbeJob>;
+
+    /// Fetch the current state of a worker-dispatched probe job.
+    async fn get_probe_job(&self, job_id: Uuid) -> Result<ProbeJob>;
+
+    /// Atomically lease the next pending or expired-lease probe job for a worker, attaching only
+    /// the KEK-wrapped secret payload (never plaintext; ADR 0008).
+    async fn lease_next_probe_job(
+        &self,
+        req: LeaseProbeJobRequest,
+        now: Timestamp,
+    ) -> Result<Option<LeasedProbeJob>>;
+
+    /// Record intermediate step progress reported by the worker owning a leased probe job.
+    async fn report_probe_progress(
+        &self,
+        job_id: Uuid,
+        req: ReportProbeProgressRequest,
+        now: Timestamp,
+    ) -> Result<ProbeJob>;
+
+    /// Complete a leased probe job with the worker's verified step outcomes.
+    async fn complete_probe_job(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: CompleteProbeJobRequest,
+    ) -> Result<ProbeJob>;
+
+    /// Mark a leased probe job failed with a sanitized error diagnostic and optional steps.
+    async fn fail_probe_job(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: FailProbeJobRequest,
+    ) -> Result<ProbeJob>;
 
     /// Fetch the catalog (tables, columns, FKs, classifications, docs) for a snapshot.
     async fn get_catalog(&self, snapshot_id: Uuid) -> Result<CatalogResponse>;

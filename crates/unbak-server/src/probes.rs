@@ -17,8 +17,8 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::models::{
-    ConnectionTestResponse, ProbeStepResult, ProbeStepStatus, TestConnectionRequest,
-    TestSinkRequest,
+    ConnectionTestResponse, ProbeJobTargetKind, ProbeStepResult, ProbeStepStatus,
+    TestConnectionRequest, TestSinkRequest,
 };
 use crate::store::{MetadataStore, reject_credential_keys_in_config, validate_object_store_url};
 
@@ -70,6 +70,147 @@ impl ProbePolicy {
             allow_loopback: true,
         }
     }
+}
+
+/// Result of control-plane-only pre-flight checks before dispatching a probe job to a worker.
+#[derive(Debug, Clone)]
+pub struct PreflightOutcome {
+    /// Ordered control-plane pre-flight step results (`Configuration`, `Secret reference`, and
+    /// SSRF policy denial if blocked).
+    pub steps: Vec<ProbeStepResult>,
+    /// `true` when any pre-flight step is [`ProbeStepStatus::Fatal`] (no worker job should be enqueued).
+    pub has_fatal: bool,
+}
+
+/// Run control-plane-only pre-flight checks for a source connection (configuration syntax,
+/// ADR 0008 inline-credential rejection, secret reference existence without unwrapping, and
+/// SSRF hostname policy pre-check). Never opens data-plane sockets or reads local filesystems.
+pub async fn preflight_connection_probe(
+    store: &dyn MetadataStore,
+    req: &TestConnectionRequest,
+    policy: ProbePolicy,
+) -> PreflightOutcome {
+    let mut steps = Vec::with_capacity(3);
+    let (mut config_step, target) = validate_connection_config(&req.kind, &req.config);
+    config_step.name = "Configuration".to_owned();
+    let config_fatal = config_step.status == ProbeStepStatus::Fatal;
+    steps.push(config_step);
+
+    let secret_step = check_secret_reference(store, req.secret_id, req.kind.as_str()).await;
+    let secret_fatal = secret_step.status == ProbeStepStatus::Fatal;
+    steps.push(secret_step);
+
+    let mut ssrf_fatal = false;
+    if !config_fatal
+        && let Some(ProbeTarget::Tcp { host, label, .. }) = target
+        && let Err(reason) = validate_probe_hostname(&host, policy)
+    {
+        ssrf_fatal = true;
+        steps.push(ProbeStepResult {
+            name: "TLS & Credentials".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: format!("Target `{label}` is blocked by SSRF policy ({reason})"),
+            hint: Some(
+                "Probing loopback, link-local, cloud metadata, and disallowed internal addresses is blocked by security policy."
+                    .to_owned(),
+            ),
+            latency_ms: Some(0),
+        });
+    }
+
+    PreflightOutcome {
+        steps,
+        has_fatal: config_fatal || secret_fatal || ssrf_fatal,
+    }
+}
+
+/// Run control-plane-only pre-flight checks for a target sink (configuration syntax, ADR 0008
+/// inline-credential rejection, secret reference existence without unwrapping, and SSRF hostname
+/// policy pre-check). Never opens data-plane sockets or reads local filesystems.
+pub async fn preflight_sink_probe(
+    store: &dyn MetadataStore,
+    req: &TestSinkRequest,
+    policy: ProbePolicy,
+) -> PreflightOutcome {
+    let mut steps = Vec::with_capacity(3);
+    let (mut config_step, target) =
+        validate_sink_config(&req.kind, req.object_store_url.as_deref(), &req.config);
+    config_step.name = "Configuration".to_owned();
+    let config_fatal = config_step.status == ProbeStepStatus::Fatal;
+    steps.push(config_step);
+
+    let secret_step = check_secret_reference(store, req.secret_id, req.kind.as_str()).await;
+    let secret_fatal = secret_step.status == ProbeStepStatus::Fatal;
+    steps.push(secret_step);
+
+    let mut ssrf_fatal = false;
+    if !config_fatal
+        && let Some(ProbeTarget::Tcp { host, label, .. }) = target
+        && let Err(reason) = validate_probe_hostname(&host, policy)
+    {
+        ssrf_fatal = true;
+        steps.push(ProbeStepResult {
+            name: "TLS & Credentials".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: format!("Target `{label}` is blocked by SSRF policy ({reason})"),
+            hint: Some(
+                "Probing loopback, link-local, cloud metadata, and disallowed internal addresses is blocked by security policy."
+                    .to_owned(),
+            ),
+            latency_ms: Some(0),
+        });
+    }
+
+    PreflightOutcome {
+        steps,
+        has_fatal: config_fatal || secret_fatal || ssrf_fatal,
+    }
+}
+
+/// Build a `Partial check` response when control-plane pre-flight passed but no active worker
+/// leased and completed the probe job within the long-poll window.
+#[must_use]
+pub fn partial_timeout_response(
+    mut preflight_steps: Vec<ProbeStepResult>,
+    target_kind: ProbeJobTargetKind,
+    job_id: Uuid,
+    started: Instant,
+) -> ConnectionTestResponse {
+    preflight_steps.push(ProbeStepResult {
+        name: "Worker verification".to_owned(),
+        status: ProbeStepStatus::Warning,
+        message: "Live worker verification timed out; no active worker leased this probe job"
+            .to_owned(),
+        hint: Some(
+            "Start an unbak-worker instance to verify TLS certificates, credentials, and storage permissions, or save without live verification."
+                .to_owned(),
+        ),
+        latency_ms: Some(elapsed_ms(started)),
+    });
+    preflight_steps.push(ProbeStepResult {
+        name: "TLS & Credentials".to_owned(),
+        status: ProbeStepStatus::Skipped,
+        message: "Skipped until an active worker leases this probe".to_owned(),
+        hint: None,
+        latency_ms: None,
+    });
+    preflight_steps.push(ProbeStepResult {
+        name: "Read Access".to_owned(),
+        status: ProbeStepStatus::Skipped,
+        message: "Skipped until an active worker leases this probe".to_owned(),
+        hint: None,
+        latency_ms: None,
+    });
+    if target_kind == ProbeJobTargetKind::Sink {
+        preflight_steps.push(ProbeStepResult {
+            name: "Write Access".to_owned(),
+            status: ProbeStepStatus::Skipped,
+            message: "Skipped until an active worker leases this probe".to_owned(),
+            hint: None,
+            latency_ms: None,
+        });
+    }
+    finalize_response_with_meta(preflight_steps, elapsed_ms(started), Some(job_id), None)
 }
 
 /// Run a bounded synchronous multi-step test probe for a source connection configuration using the
@@ -891,7 +1032,12 @@ fn validate_ipv6(v6: Ipv6Addr, policy: ProbePolicy) -> std::result::Result<(), &
     Ok(())
 }
 
-fn validate_probe_hostname(
+/// Validate a probe target hostname or literal IP string against [`ProbePolicy`].
+///
+/// Rejects scoped IPv6 zone identifiers, empty hostnames, cloud metadata hostnames
+/// (`metadata.google.internal`, `metadata.goog`), `localhost` (unless `policy.allow_loopback`),
+/// and literal IPs disallowed by [`validate_probe_ip`].
+pub fn validate_probe_hostname(
     host: &str,
     policy: ProbePolicy,
 ) -> std::result::Result<(), &'static str> {
@@ -1142,7 +1288,9 @@ fn parse_optional_port(
     Err("Port must be an integer between 1 and 65535".to_owned())
 }
 
-fn parse_http_host_port(url: &str) -> Option<(String, u16)> {
+/// Parse an `http://` or `https://` URL into `(host, port)`, rejecting embedded credentials.
+#[must_use]
+pub fn parse_http_host_port(url: &str) -> Option<(String, u16)> {
     let trimmed = url.trim();
     let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
         (80u16, r)
@@ -1210,24 +1358,45 @@ fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn finalize_response(steps: Vec<ProbeStepResult>, started: Instant) -> ConnectionTestResponse {
-    let mut status = ProbeStepStatus::Pass;
+/// Aggregate ordered probe steps into a [`ConnectionTestResponse`].
+///
+/// `ok` is `true` strictly when `steps` is non-empty and every step has [`ProbeStepStatus::Pass`].
+/// Any [`ProbeStepStatus::Warning`] or [`ProbeStepStatus::Skipped`] step yields
+/// `status == ProbeStepStatus::Warning` (`Partial check`) and `ok == false`.
+#[must_use]
+pub fn finalize_response_with_meta(
+    steps: Vec<ProbeStepResult>,
+    total_latency_ms: u64,
+    job_id: Option<Uuid>,
+    worker_id: Option<String>,
+) -> ConnectionTestResponse {
+    let mut status = if steps.is_empty() {
+        ProbeStepStatus::Warning
+    } else {
+        ProbeStepStatus::Pass
+    };
     for step in &steps {
         match step.status {
             ProbeStepStatus::Fatal => {
                 status = ProbeStepStatus::Fatal;
                 break;
             }
-            ProbeStepStatus::Warning => {
+            ProbeStepStatus::Warning | ProbeStepStatus::Skipped => {
                 status = ProbeStepStatus::Warning;
             }
             ProbeStepStatus::Pass => {}
         }
     }
     ConnectionTestResponse {
-        ok: status != ProbeStepStatus::Fatal,
+        ok: status == ProbeStepStatus::Pass,
         status,
-        total_latency_ms: elapsed_ms(started),
+        total_latency_ms,
         steps,
+        job_id,
+        worker_id,
     }
+}
+
+fn finalize_response(steps: Vec<ProbeStepResult>, started: Instant) -> ConnectionTestResponse {
+    finalize_response_with_meta(steps, elapsed_ms(started), None, None)
 }

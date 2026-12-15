@@ -169,6 +169,27 @@ export function useTestSinkById() {
   });
 }
 
+/**
+ * Poll a worker-dispatched probe job (`GET /api/probe-jobs/{job_id}`) while it is pending or
+ * leased; stops polling once completed or failed.
+ */
+export function useProbeJob(jobId: string | null) {
+  return useQuery({
+    queryKey: ['probe-jobs', jobId],
+    enabled: Boolean(jobId),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/probe-jobs/{job_id}', {
+        path: { job_id: jobId ?? '' },
+        signal,
+      }),
+    refetchInterval: (query) => {
+      const status = query.state.data?.status;
+      if (status === 'completed' || status === 'failed') return false;
+      return 1000;
+    },
+  });
+}
+
 /** Snapshots are listed per connection: the server has no global snapshot list. */
 export function useSnapshots(connectionId: string | null) {
   return useQuery({
