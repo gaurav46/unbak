@@ -1,10 +1,12 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
+import { App } from '../App';
 import { API_BASE } from '../api/client';
 import { formatTimestamp } from '../lib/format';
 import * as pqcVerifyClient from '../lib/pqcVerifyClient';
+import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
@@ -78,6 +80,13 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       await screen.findByText(/end-to-end nist post-quantum cryptography active/i),
     ).toBeInTheDocument();
 
+    // Admin with audit:read defaults to the Audit Log tab.
+    expect(screen.getByRole('tab', { name: /^audit log$/i })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    await user.click(screen.getByRole('tab', { name: /^pqc key management$/i }));
+
     const activeKeysRegion = await screen.findByRole('region', {
       name: /active post-quantum keys/i,
     });
@@ -99,9 +108,12 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     expect(within(activeKeysRegion).getByText('pqc-audit-v2')).toBeInTheDocument();
     expect(screen.getByText(/retired ml-dsa-65 verifying keys/i)).toBeInTheDocument();
 
-    // Verify all entries (both v1-signed and v2-signed) client-side via @noble/post-quantum.
+    // Switch back to Audit Log and verify all entries (v1-signed and v2-signed) client-side.
+    await user.click(screen.getByRole('tab', { name: /^audit log$/i }));
     await user.click(
-      screen.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i }),
+      await screen.findByRole('button', {
+        name: /verify ml-dsa-65 signatures \(client-side\)/i,
+      }),
     );
     expect(
       await screen.findByText(/audit signatures verified locally in browser/i),
@@ -320,6 +332,7 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       expect(signals[0]?.aborted).toBe(false);
 
       // Rotate PQC keys while verification is in flight -> aborts first run and keeps banner absent.
+      await user.click(screen.getByRole('tab', { name: /^pqc key management$/i }));
       const rotateForm = screen.getByRole('form', { name: /rotate post-quantum keys/i });
       await user.type(
         within(rotateForm).getByLabelText(/rotation justification/i),
@@ -329,14 +342,19 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
 
       expect(await screen.findByText(/rotated pqc keys cleanly/i)).toBeInTheDocument();
       expect(signals[0]?.aborted).toBe(true);
-      expect(verifyBtn).toBeEnabled();
+
+      await user.click(screen.getByRole('tab', { name: /^audit log$/i }));
+      const verifyBtnAfterRotate = await screen.findByRole('button', {
+        name: /verify ml-dsa-65 signatures \(client-side\)/i,
+      });
+      expect(verifyBtnAfterRotate).toBeEnabled();
       expect(
         screen.queryByText(/audit signatures verified locally in browser/i),
       ).not.toBeInTheDocument();
 
       // Start a second verification and resolve it cleanly.
-      await user.click(verifyBtn);
-      expect(verifyBtn).toBeDisabled();
+      await user.click(verifyBtnAfterRotate);
+      expect(verifyBtnAfterRotate).toBeDisabled();
       expect(signals).toHaveLength(2);
       resolvePending!({
         checked: 2,
@@ -351,10 +369,10 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       expect(
         await screen.findByText(/audit signatures verified locally in browser/i),
       ).toBeInTheDocument();
-      expect(verifyBtn).toBeEnabled();
+      expect(verifyBtnAfterRotate).toBeEnabled();
 
       // Start a third verification and unmount -> aborts cleanly.
-      await user.click(verifyBtn);
+      await user.click(verifyBtnAfterRotate);
       expect(signals).toHaveLength(3);
       expect(signals[2]?.aborted).toBe(false);
       rendered.unmount();
@@ -556,24 +574,6 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     });
     await within(auditSection).findByText('system.pqc.bootstrap');
 
-    // Persistent polite status container exists empty before key rotation.
-    const rotateStatus = screen.getByTestId('pqc-rotate-status');
-    expect(rotateStatus).toHaveAttribute('role', 'status');
-    expect(rotateStatus).toBeEmptyDOMElement();
-
-    // Rotate PQC keys -> dismissible LiveStatusRegion announces success and clears on Dismiss.
-    const rotateForm = screen.getByRole('form', { name: /rotate post-quantum keys/i });
-    await user.type(
-      within(rotateForm).getByLabelText(/rotation justification/i),
-      'Scheduled PQC rotation',
-    );
-    await user.click(within(rotateForm).getByRole('button', { name: /rotate pqc keys/i }));
-    await waitFor(() => {
-      expect(rotateStatus).toHaveTextContent(/rotated pqc keys cleanly/i);
-    });
-    await user.click(within(rotateForm).getByRole('button', { name: /^dismiss$/i }));
-    expect(rotateStatus).toBeEmptyDOMElement();
-
     // Filter to zero matching audit entries -> structured EmptyState with working Reset filters CTA.
     await user.selectOptions(within(auditSection).getByLabelText(/^action$/i), 'key.rotate');
     expect(
@@ -588,5 +588,322 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
 
     expect(within(auditSection).getByLabelText(/^action$/i)).toHaveValue('');
     expect(await within(auditSection).findByText('system.pqc.bootstrap')).toBeInTheDocument();
+
+    // Switch to PQC Key Management tab -> rotate PQC keys and dismiss LiveStatusRegion banner.
+    await user.click(screen.getByRole('tab', { name: /pqc key management/i }));
+    const rotateStatus = await screen.findByTestId('pqc-rotate-status');
+    expect(rotateStatus).toHaveAttribute('role', 'status');
+    expect(rotateStatus).toBeEmptyDOMElement();
+
+    const rotateForm = screen.getByRole('form', { name: /rotate post-quantum keys/i });
+    await user.type(
+      within(rotateForm).getByLabelText(/rotation justification/i),
+      'Scheduled PQC rotation',
+    );
+    await user.click(within(rotateForm).getByRole('button', { name: /rotate pqc keys/i }));
+    await waitFor(() => {
+      expect(rotateStatus).toHaveTextContent(/rotated pqc keys cleanly/i);
+    });
+    await user.click(within(rotateForm).getByRole('button', { name: /^dismiss$/i }));
+    expect(rotateStatus).toBeEmptyDOMElement();
+  });
+
+  it('defaults to PQC Key Management tab when user has only keys:manage and preserves keyboard tab navigation', async () => {
+    const user = userEvent.setup();
+    const baseSession = issueMockSession('casey.admin');
+    const keysOnlySession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        username: 'kyle.keymgr',
+        display_name: 'Kyle Key Manager',
+        roles: ['key_manager'],
+        permissions: ['keys:manage' as const],
+      },
+    };
+
+    const rendered = render(<App initialScreen="security" initialSession={keysOnlySession} />);
+    const pqcTab = await screen.findByRole('tab', { name: /^pqc key management$/i });
+    expect(pqcTab).toHaveAttribute('aria-selected', 'true');
+    expect(screen.queryByRole('tab', { name: /^audit log$/i })).not.toBeInTheDocument();
+    expect(
+      await screen.findByRole('region', { name: /active post-quantum keys/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('form', { name: /rotate post-quantum keys/i })).toBeInTheDocument();
+    rendered.unmount();
+
+    // Verify keyboard navigation (ArrowRight / ArrowLeft / Home / End) for a user with audit:read.
+    renderAppAs('morgan.approver', 'security');
+    const auditTab = await screen.findByRole('tab', { name: /^audit log$/i });
+    const pqcReadOnlyTab = screen.getByRole('tab', { name: /^pqc key management$/i });
+    expect(auditTab).toHaveAttribute('aria-selected', 'true');
+
+    auditTab.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(pqcReadOnlyTab).toHaveAttribute('aria-selected', 'true');
+    expect(pqcReadOnlyTab).toHaveFocus();
+    expect(
+      await screen.findByRole('region', { name: /active post-quantum keys/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('form', { name: /rotate post-quantum keys/i }),
+    ).not.toBeInTheDocument();
+
+    await user.keyboard('{Home}');
+    expect(auditTab).toHaveAttribute('aria-selected', 'true');
+    expect(auditTab).toHaveFocus();
+  });
+
+  it('filters and exports audit records by actor_id and resets actor_id with Reset filters', async () => {
+    const user = userEvent.setup();
+    const seenAuditActorIds: Array<string | null> = [];
+    const seenExportRequests: Array<{ format: string | null; actor_id: string | null }> = [];
+    const createObjectUrlSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockReturnValue('blob:mock-actor-export');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    try {
+      server.use(
+        http.get(`${API_BASE}/audit`, ({ request }) => {
+          const url = new URL(request.url);
+          const actorId = url.searchParams.get('actor_id');
+          seenAuditActorIds.push(actorId);
+          const allEntries = [
+            {
+              id: 'audit-actor-1',
+              seq: 1,
+              actor_id: 'actor-alpha-111',
+              actor_role: 'approver',
+              action: 'sample.unmask',
+              resource_kind: 'sample',
+              resource_id: '550e8400-e29b-41d4-a716-446655440000',
+              metadata: { reason: 'Verify SSN masking for Q4 audit', table: 'patients' },
+              prev_hash: '0'.repeat(64),
+              entry_hash: '1'.repeat(64),
+              pqc_key_id: 'pqc-audit-v1',
+              pqc_algorithm: 'ML-DSA-65',
+              pqc_signature_b64: null,
+              occurred_at: '2026-12-07T09:00:00Z',
+            },
+            {
+              id: 'audit-actor-2',
+              seq: 2,
+              actor_id: 'actor-beta-222',
+              actor_role: 'admin',
+              action: 'pqc.keys.rotate',
+              resource_kind: 'pqc_key',
+              resource_id: 'pqc-audit-v2',
+              metadata: { justification: 'Quarterly key rotation' },
+              prev_hash: '1'.repeat(64),
+              entry_hash: '2'.repeat(64),
+              pqc_key_id: 'pqc-audit-v1',
+              pqc_algorithm: 'ML-DSA-65',
+              pqc_signature_b64: null,
+              occurred_at: '2026-12-07T10:00:00Z',
+            },
+          ];
+          const filtered = actorId ? allEntries.filter((e) => e.actor_id === actorId) : allEntries;
+          return HttpResponse.json({
+            chain_valid: true,
+            pqc_verified: true,
+            entries: filtered,
+            total: filtered.length,
+            limit: 100,
+            offset: 0,
+            has_more: false,
+          });
+        }),
+        http.get(`${API_BASE}/audit/export`, ({ request }) => {
+          const url = new URL(request.url);
+          const format = url.searchParams.get('format');
+          seenExportRequests.push({
+            format,
+            actor_id: url.searchParams.get('actor_id'),
+          });
+          return new HttpResponse(format === 'json' ? '[]' : 'seq,actor_id\r\n', {
+            status: 200,
+            headers: {
+              'Content-Type': format === 'json' ? 'application/json' : 'text/csv; charset=utf-8',
+              'Content-Disposition': `attachment; filename="audit.${format ?? 'csv'}"`,
+            },
+          });
+        }),
+      );
+
+      renderAppAs('casey.admin', 'security');
+      expect(await screen.findByText('sample.unmask', { selector: 'span' })).toBeInTheDocument();
+      expect(screen.getByText('pqc.keys.rotate', { selector: 'span' })).toBeInTheDocument();
+
+      const actorInput = screen.getByLabelText(/^actor id$/i);
+      await user.type(actorInput, 'actor-alpha-111');
+
+      await waitFor(() => {
+        expect(seenAuditActorIds).toContain('actor-alpha-111');
+      });
+      await waitFor(() => {
+        expect(screen.queryByText('pqc.keys.rotate', { selector: 'span' })).not.toBeInTheDocument();
+      });
+      expect(screen.getByText('sample.unmask', { selector: 'span' })).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: /export csv/i }));
+      await user.click(screen.getByRole('button', { name: /export json/i }));
+
+      await waitFor(() => {
+        expect(seenExportRequests).toContainEqual({ format: 'csv', actor_id: 'actor-alpha-111' });
+        expect(seenExportRequests).toContainEqual({ format: 'json', actor_id: 'actor-alpha-111' });
+      });
+
+      await user.click(screen.getByRole('button', { name: /reset filters/i }));
+      expect(actorInput).toHaveValue('');
+      expect(await screen.findByText('pqc.keys.rotate', { selector: 'span' })).toBeInTheDocument();
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+      anchorClickSpy.mockRestore();
+    }
+  });
+
+  it('displays actor_id and justification preview in collapsed rows and expands safely to show full metadata and hash details', async () => {
+    const user = userEvent.setup();
+    const xssPayload = '<img src=x onerror="alert(1)">';
+    const fullHash = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+    const fullResourceId = '550e8400-e29b-41d4-a716-446655440000';
+
+    server.use(
+      http.get(`${API_BASE}/audit`, () =>
+        HttpResponse.json({
+          chain_valid: true,
+          pqc_verified: true,
+          entries: [
+            {
+              id: 'audit-expand-1',
+              seq: 1,
+              actor_id: null,
+              actor_role: 'system',
+              action: 'system.noop',
+              resource_kind: 'system',
+              resource_id: 'sys-01',
+              metadata: null,
+              prev_hash: '0'.repeat(64),
+              entry_hash: 'c'.repeat(64),
+              pqc_key_id: null,
+              pqc_algorithm: null,
+              pqc_signature_b64: null,
+              occurred_at: '2026-12-07T08:00:00Z',
+            },
+            {
+              id: 'audit-expand-2',
+              seq: 2,
+              actor_id: 'morgan.approver-uuid-1234',
+              actor_role: 'approver',
+              action: 'sample.unmask',
+              resource_kind: 'sample',
+              resource_id: fullResourceId,
+              metadata: {
+                comment: 'Verify SSN masking accuracy for Q4 compliance',
+                nested: { column: 'ssn', count: 5 },
+                untrusted: xssPayload,
+              },
+              prev_hash: 'c'.repeat(64),
+              entry_hash: fullHash,
+              pqc_key_id: 'pqc-audit-v1',
+              pqc_algorithm: 'ML-DSA-65',
+              pqc_signature_b64: null,
+              occurred_at: '2026-12-07T09:00:00Z',
+            },
+          ],
+          total: 2,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+        }),
+      ),
+    );
+
+    renderAppAs('morgan.approver', 'security');
+    expect(await screen.findByText('sample.unmask', { selector: 'span' })).toBeInTheDocument();
+
+    // Collapsed row shows actor_id and one-line justification preview, hiding full hash until expanded.
+    expect(screen.getByText('morgan.approver-uuid-1234')).toBeInTheDocument();
+    expect(screen.getByText('Verify SSN masking accuracy for Q4 compliance')).toBeInTheDocument();
+    expect(screen.queryByText(fullHash)).not.toBeInTheDocument();
+
+    const detailButtons = screen.getAllByRole('button', { name: /^details$/i });
+    expect(detailButtons[0]).toHaveAttribute('aria-expanded', 'false');
+    const controlsId = detailButtons[0]!.getAttribute('aria-controls');
+    expect(controlsId).toBeTruthy();
+
+    await user.click(detailButtons[0]!);
+    const hideBtn = screen.getByRole('button', { name: /^hide details$/i });
+    expect(hideBtn).toHaveAttribute('aria-expanded', 'true');
+
+    const detailsPanel = document.getElementById(controlsId!);
+    expect(detailsPanel).not.toBeNull();
+    expect(within(detailsPanel!).getByText(fullResourceId)).toBeInTheDocument();
+    expect(within(detailsPanel!).getByText(fullHash)).toBeInTheDocument();
+    expect(within(detailsPanel!).getByText('{"column":"ssn","count":5}')).toBeInTheDocument();
+    expect(within(detailsPanel!).getByText(xssPayload)).toBeInTheDocument();
+    expect(detailsPanel!.querySelector('img')).toBeNull();
+
+    // Collapse back.
+    await user.click(hideBtn);
+    expect(screen.queryByText(fullHash)).not.toBeInTheDocument();
+
+    // Expand null-metadata entry safely without crashing.
+    const remainingDetailButtons = screen.getAllByRole('button', { name: /^details$/i });
+    await user.click(remainingDetailButtons[1]!);
+    expect(screen.getByText('sys-01')).toBeInTheDocument();
+    expect(screen.getAllByText('None').length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('dismisses client and server verification banners without clearing active filters or pagination', async () => {
+    const user = userEvent.setup();
+    const approverActorId = issueMockSession('morgan.approver').user.id;
+    renderAppAs('morgan.approver', 'security');
+    expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
+
+    // Apply an active filter before verifying.
+    const actorInput = screen.getByLabelText(/^actor id$/i);
+    const actionSelect = screen.getByLabelText(/^action$/i);
+    await user.selectOptions(actionSelect, 'policy.version.approve');
+    await user.type(actorInput, approverActorId);
+    expect(await screen.findByText(/1 matching entry/i)).toBeInTheDocument();
+
+    // Trigger both client and server verification.
+    await user.click(
+      screen.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i }),
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('client-verify-status')).toHaveTextContent(
+        /visible filtered audit signatures verified locally in browser/i,
+      );
+    });
+
+    await user.click(screen.getByRole('button', { name: /server verify/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-verify-status')).toHaveTextContent(
+        /server cryptographic audit verification/i,
+      );
+    });
+
+    // Dismiss both banners and confirm filters remain intact.
+    const dismissButtons = screen.getAllByRole('button', { name: /^dismiss$/i });
+    expect(dismissButtons).toHaveLength(2);
+
+    await user.click(dismissButtons[0]!);
+    expect(screen.getByTestId('client-verify-status')).toBeEmptyDOMElement();
+    expect(screen.getByTestId('server-verify-status')).toHaveTextContent(
+      /server cryptographic audit verification/i,
+    );
+
+    await user.click(screen.getByRole('button', { name: /^dismiss$/i }));
+    expect(screen.getByTestId('server-verify-status')).toBeEmptyDOMElement();
+
+    expect(actionSelect).toHaveValue('policy.version.approve');
+    expect(actorInput).toHaveValue(approverActorId);
   });
 });

@@ -2,6 +2,8 @@ import { memo, startTransition, useEffect, useMemo, useRef, useState, type FormE
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Download,
   RefreshCw,
   Search,
@@ -28,6 +30,7 @@ import {
 } from '../components/FormControls';
 import { LiveStatusRegion } from '../components/LiveStatusRegion';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
+import { Tabs, type TabItem } from '../components/Tabs';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
 import { formatTimestamp } from '../lib/format';
@@ -105,6 +108,49 @@ const DEFAULT_AUDIT_ACTOR_ROLE_OPTIONS: readonly string[] = [
   'anonymous',
 ];
 
+type SecurityAuditTab = 'audit' | 'pqc';
+
+const JUSTIFICATION_KEYS = ['reason', 'comment', 'justification'] as const;
+
+function extractJustification(metadata: unknown): string | null {
+  if (typeof metadata !== 'object' || metadata === null || Array.isArray(metadata)) {
+    return null;
+  }
+  const record = metadata as Record<string, unknown>;
+  for (const key of JUSTIFICATION_KEYS) {
+    const val = record[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
+function formatMetadataValue(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return '[unserializable]';
+  }
+}
+
+function formatMetadataEntries(metadata: unknown): Array<{ key: string; value: string }> {
+  if (metadata === null || metadata === undefined) {
+    return [];
+  }
+  if (typeof metadata === 'object' && !Array.isArray(metadata)) {
+    return Object.entries(metadata as Record<string, unknown>).map(([key, val]) => ({
+      key,
+      value: formatMetadataValue(val),
+    }));
+  }
+  return [{ key: 'value', value: formatMetadataValue(metadata) }];
+}
+
 export function SecurityAuditScreen() {
   const currentUser = useCurrentUser();
   const { hasPermission } = useSession();
@@ -112,6 +158,19 @@ export function SecurityAuditScreen() {
   const canManageKeys = hasPermission('keys:manage');
   const canReadAudit = hasPermission('audit:read');
   const canReadRoles = hasPermission('users:manage') || hasPermission('roles:manage');
+
+  const availableTabs = useMemo<TabItem<SecurityAuditTab>[]>(() => {
+    const tabs: TabItem<SecurityAuditTab>[] = [];
+    if (canReadAudit) tabs.push({ id: 'audit', label: 'Audit Log' });
+    if (canReadAudit || canManageKeys) tabs.push({ id: 'pqc', label: 'PQC Key Management' });
+    return tabs;
+  }, [canReadAudit, canManageKeys]);
+
+  const [selectedTab, setSelectedTab] = useState<SecurityAuditTab | null>(null);
+  const activeTab: SecurityAuditTab | null =
+    selectedTab && availableTabs.some((t) => t.id === selectedTab)
+      ? selectedTab
+      : (availableTabs[0]?.id ?? null);
 
   const pqcKeysQuery = usePqcKeys();
   const rotateKeys = useRotatePqcKeys();
@@ -122,6 +181,7 @@ export function SecurityAuditScreen() {
   const [actionFilter, setActionFilter] = useState('');
   const [resourceFilter, setResourceFilter] = useState('');
   const [actorRoleFilter, setActorRoleFilter] = useState('');
+  const [actorIdFilter, setActorIdFilter] = useState('');
   const [exportError, setExportError] = useState<string | null>(null);
   const [exportTruncatedNotice, setExportTruncatedNotice] = useState<string | null>(null);
   const [exportingFormat, setExportingFormat] = useState<'csv' | 'json' | null>(null);
@@ -129,16 +189,22 @@ export function SecurityAuditScreen() {
   const dateRangeInvalid = Boolean(startDate && endDate && startDate > endDate);
   const activeFilters = useMemo(
     () => ({
+      actor_id: actorIdFilter.trim() || undefined,
       action: actionFilter || undefined,
       resource_kind: resourceFilter || undefined,
       actor_role: actorRoleFilter || undefined,
       from: startDate ? `${startDate}T00:00:00Z` : undefined,
       to: endDate ? `${endDate}T23:59:59.999Z` : undefined,
     }),
-    [actionFilter, resourceFilter, actorRoleFilter, startDate, endDate],
+    [actorIdFilter, actionFilter, resourceFilter, actorRoleFilter, startDate, endDate],
   );
   const hasActiveFilters = Boolean(
-    startDate || endDate || actionFilter || resourceFilter || actorRoleFilter,
+    startDate ||
+    endDate ||
+    actionFilter ||
+    resourceFilter ||
+    actorRoleFilter ||
+    actorIdFilter.trim(),
   );
 
   const auditQuery = useAuditLog(canReadAudit && !dateRangeInvalid, {
@@ -193,6 +259,7 @@ export function SecurityAuditScreen() {
     setActionFilter('');
     setResourceFilter('');
     setActorRoleFilter('');
+    setActorIdFilter('');
     setAuditOffset(0);
     setClientVerifyResult(null);
     setClientVerifyError(null);
@@ -337,34 +404,26 @@ export function SecurityAuditScreen() {
     totalEntries > 0 ? Math.floor((totalEntries - 1) / effectiveLimit) * effectiveLimit : 0;
 
   return (
-    <div className="space-y-5">
-      {/* Post-Quantum Security Posture Banner */}
+    <div className="space-y-4">
+      {/* Compact Post-Quantum Security Posture Strip */}
       <section
         aria-label="Post-quantum security posture"
-        className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+        className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
       >
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-100 text-emerald-800">
-            <ShieldCheck className="h-5 w-5" aria-hidden="true" />
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-emerald-100 border border-emerald-200 text-emerald-800">
+            <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
           </div>
-          <div className="min-w-0">
-            <div className="text-sm font-semibold text-emerald-900">
-              End-to-End NIST Post-Quantum Cryptography Active
-            </div>
-            <div className="text-xs text-emerald-800 break-words">
-              FIPS 203 <span className="font-mono font-medium">ML-KEM-768</span> credential
-              encapsulation · FIPS 204 <span className="font-mono font-medium">ML-DSA-65</span>{' '}
-              signed bearer tokens &amp; tamper-evident audit log
-            </div>
-          </div>
+          <span className="text-xs font-semibold text-emerald-900">
+            End-to-End NIST Post-Quantum Cryptography Active
+          </span>
         </div>
         {pqcKeys && (
-          <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-emerald-900">
-            <span className="rounded-lg bg-white/80 border border-emerald-200 px-2 py-1">
-              KEM: {pqcKeys.credential_kem.key_id} (
-              {shortFingerprint(pqcKeys.credential_kem.fingerprint_sha256)})
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-emerald-900">
+            <span className="rounded-full bg-white border border-emerald-200 px-2.5 py-0.5 font-medium">
+              KEM: {pqcKeys.credential_kem.key_id}
             </span>
-            <span className="rounded-lg bg-white/80 border border-emerald-200 px-2 py-1">
+            <span className="rounded-full bg-white border border-emerald-200 px-2.5 py-0.5 font-medium">
               DSA: {pqcKeys.audit_signing.key_id}
             </span>
           </div>
@@ -380,500 +439,560 @@ export function SecurityAuditScreen() {
           effectivePermissions={currentUser.permissions}
         />
       ) : (
-        <>
-          {/* Active PQC Key Cards */}
-          {pqcKeys && (
-            <section
-              aria-label="Active post-quantum keys"
-              className="grid grid-cols-1 md:grid-cols-3 gap-3"
-            >
-              <PqcKeyCard title="Credential Encapsulation" summary={pqcKeys.credential_kem} />
-              <PqcKeyCard title="Audit Log Signing" summary={pqcKeys.audit_signing} />
-              <PqcKeyCard title="Bearer Token Signing" summary={pqcKeys.token_signing} />
-            </section>
-          )}
-
-          {pqcKeys && pqcKeys.retired_signing_keys.length > 0 && (
-            <section className="rounded-xl border border-slate-200 bg-white p-4 space-y-2">
-              <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                Retired ML-DSA-65 Verifying Keys ({pqcKeys.retired_signing_keys.length})
-              </h2>
-              <p className="text-xs text-slate-600">
-                Retained as public verifying keys so historical audit entries and unexpired sessions
-                signed before rotation verify cleanly.
-              </p>
-              <ul className="flex flex-wrap gap-2">
-                {pqcKeys.retired_signing_keys.map((key) => (
-                  <li
-                    key={key.key_id}
-                    className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs text-slate-700"
-                  >
-                    {key.key_id} · {shortFingerprint(key.fingerprint_sha256)}
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
-
-          {/* Key Rotation Panel */}
-          {canManageKeys && (
-            <form
-              onSubmit={(e) => void handleRotate(e)}
-              aria-label="Rotate post-quantum keys"
-              className="rounded-xl border border-slate-200 bg-white p-5 space-y-3"
-            >
-              <div className="flex items-center gap-2">
-                <RefreshCw className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-                <h2 className="text-base font-semibold text-slate-900">Rotate Post-Quantum Keys</h2>
-              </div>
-              <p className="text-xs text-slate-600">
-                Generates fresh NIST FIPS 203/204 keypairs immediately. Historical ML-DSA-65
-                verifying keys remain archived for continuous audit verification.
-              </p>
-
-              <div className="flex flex-wrap items-center gap-4 text-xs text-slate-700">
-                <label className="inline-flex items-center gap-2 cursor-pointer">
-                  <Checkbox checked={rotateKem} onChange={(e) => setRotateKem(e.target.checked)} />
-                  Rotate ML-KEM-768 (credential encapsulation)
-                </label>
-                <label className="inline-flex items-center gap-2 cursor-pointer">
-                  <Checkbox
-                    checked={rotateSigning}
-                    onChange={(e) => setRotateSigning(e.target.checked)}
-                  />
-                  Rotate ML-DSA-65 (audit &amp; bearer token signing)
-                </label>
-              </div>
-
-              <div>
-                <div className="flex flex-wrap items-end gap-3">
-                  <div className="flex-1 min-w-[220px]">
-                    <label
-                      htmlFor="pqc-rotate-reason"
-                      className="block text-xs font-medium text-slate-700"
-                    >
-                      Rotation justification (recorded in audit log)
-                    </label>
-                    <TextInput
-                      id="pqc-rotate-reason"
-                      type="text"
-                      required
-                      placeholder="Quarterly scheduled PQC key rotation"
-                      value={rotateReason}
-                      onChange={(e) => setRotateReason(e.target.value)}
-                      className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
-                    />
-                  </div>
-                  <ActionButton
-                    type="submit"
-                    tone="primary"
-                    pending={rotateKeys.isPending}
-                    pendingLabel="Rotating…"
-                    disabled={!rotateKem && !rotateSigning}
-                    icon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
-                    className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
-                  >
-                    Rotate PQC keys
-                  </ActionButton>
-                </div>
-
-                <LiveStatusRegion
-                  message={rotateFeedback?.text ?? null}
-                  tone={rotateFeedback?.kind === 'err' ? 'error' : 'success'}
-                  onDismiss={() => setRotateFeedback(null)}
-                  testId="pqc-rotate-status"
-                  alertTestId="pqc-rotate-alert"
-                  className="mt-3"
-                />
-              </div>
-            </form>
-          )}
-
-          {/* Tamper-Evident Audit Log & Client-Side Verifier */}
-          {canReadAudit && (
-            <section
-              aria-label="Post-quantum signed audit log"
-              className="rounded-xl border border-slate-200 bg-white p-5 space-y-4"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-base font-semibold text-slate-900">
-                    Tamper-Evident Audit Log (SHA-256 Chain + ML-DSA-65)
-                  </h2>
-                  <p className="text-xs text-slate-500">
-                    {isPartialPage
-                      ? `Showing ${rangeStart}–${rangeEnd} of ${totalEntries} ${hasActiveFilters ? 'matching ' : ''}entries`
-                      : hasActiveFilters
-                        ? `${totalEntries} matching ${totalEntries === 1 ? 'entry' : 'entries'}`
-                        : `${totalEntries} entries`}{' '}
-                    · Server chain status:{' '}
-                    <strong>
-                      {auditQuery.data?.chain_valid && auditQuery.data?.pqc_verified
-                        ? 'Intact & PQC-signed'
-                        : auditQuery.data
-                          ? 'Integrity check failed'
-                          : 'Checking…'}
-                    </strong>
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <ActionButton
-                    tone="success"
-                    pending={isVerifying}
-                    pendingLabel="Verifying…"
-                    disabled={!pqcKeys || entries.length === 0}
-                    icon={<CheckCircle2 className="h-4 w-4" aria-hidden="true" />}
-                    onClick={() => void handleClientVerify()}
-                    className="min-h-10 rounded-full px-4 py-2 text-xs font-semibold"
-                  >
-                    Verify ML-DSA-65 Signatures (Client-Side)
-                  </ActionButton>
-                  <OutlinedButton
-                    disabled={serverVerify.isPending}
-                    onClick={() => serverVerify.mutate()}
-                    className="min-h-10 rounded-full px-3.5 py-2 text-xs font-semibold"
-                  >
-                    {serverVerify.isPending ? 'Verifying…' : 'Server verify'}
-                  </OutlinedButton>
-                  <OutlinedButton
-                    disabled={exportingFormat !== null || dateRangeInvalid}
-                    onClick={() => void handleExportAudit('csv')}
-                    className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold"
-                  >
-                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                    {exportingFormat === 'csv' ? 'Exporting…' : 'Export CSV'}
-                  </OutlinedButton>
-                  <OutlinedButton
-                    disabled={exportingFormat !== null || dateRangeInvalid}
-                    onClick={() => void handleExportAudit('json')}
-                    className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold"
-                  >
-                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                    {exportingFormat === 'json' ? 'Exporting…' : 'Export JSON'}
-                  </OutlinedButton>
-                </div>
-              </div>
-
-              <div>
-                {/* Inline Audit Filter Bar */}
-                <div
-                  role="search"
-                  aria-label="Filter audit log"
-                  className="rounded-xl border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 flex flex-wrap items-end justify-between gap-3"
-                >
-                  <div className="flex flex-wrap items-end gap-3">
-                    <div>
-                      <label
-                        htmlFor="audit-filter-start-date"
-                        className="block text-[11px] font-medium text-slate-600 mb-1"
+        activeTab && (
+          <Tabs
+            tabs={availableTabs}
+            activeTab={activeTab}
+            onTabChange={setSelectedTab}
+            ariaLabel="Security and audit sections"
+            className="space-y-4"
+            renderPanel={(tabId) => {
+              if (tabId === 'pqc') {
+                return (
+                  <div className="space-y-4">
+                    {/* Active PQC Key Cards */}
+                    {pqcKeys && (
+                      <section
+                        aria-label="Active post-quantum keys"
+                        className="grid grid-cols-1 md:grid-cols-3 gap-3"
                       >
-                        Start date
-                      </label>
-                      <TextInput
-                        id="audit-filter-start-date"
-                        type="date"
-                        value={startDate}
-                        onChange={(e) => updateFilter(setStartDate)(e.target.value)}
-                        className="h-9 rounded-lg px-2.5 py-1 text-xs"
-                      />
-                    </div>
-                    <div>
-                      <label
-                        htmlFor="audit-filter-end-date"
-                        className="block text-[11px] font-medium text-slate-600 mb-1"
-                      >
-                        End date
-                      </label>
-                      <TextInput
-                        id="audit-filter-end-date"
-                        type="date"
-                        value={endDate}
-                        onChange={(e) => updateFilter(setEndDate)(e.target.value)}
-                        className="h-9 rounded-lg px-2.5 py-1 text-xs"
-                      />
-                    </div>
-                    <div>
-                      <label
-                        htmlFor="audit-filter-action"
-                        className="block text-[11px] font-medium text-slate-600 mb-1"
-                      >
-                        Action
-                      </label>
-                      <Select
-                        id="audit-filter-action"
-                        value={actionFilter}
-                        onChange={(e) => updateFilter(setActionFilter)(e.target.value)}
-                        className="h-9 rounded-lg px-2.5 py-1 text-xs"
-                      >
-                        <option value="">All actions</option>
-                        {AUDIT_ACTION_OPTIONS.map((act) => (
-                          <option key={act} value={act}>
-                            {act}
-                          </option>
-                        ))}
-                      </Select>
-                    </div>
-                    <div>
-                      <label
-                        htmlFor="audit-filter-resource"
-                        className="block text-[11px] font-medium text-slate-600 mb-1"
-                      >
-                        Resource
-                      </label>
-                      <Select
-                        id="audit-filter-resource"
-                        value={resourceFilter}
-                        onChange={(e) => updateFilter(setResourceFilter)(e.target.value)}
-                        className="h-9 rounded-lg px-2.5 py-1 text-xs"
-                      >
-                        <option value="">All resources</option>
-                        {AUDIT_RESOURCE_OPTIONS.map((res) => (
-                          <option key={res} value={res}>
-                            {res}
-                          </option>
-                        ))}
-                      </Select>
-                    </div>
-                    <div>
-                      <label
-                        htmlFor="audit-filter-actor-role"
-                        className="block text-[11px] font-medium text-slate-600 mb-1"
-                      >
-                        Actor role
-                      </label>
-                      <Select
-                        id="audit-filter-actor-role"
-                        value={actorRoleFilter}
-                        onChange={(e) => updateFilter(setActorRoleFilter)(e.target.value)}
-                        className="h-9 rounded-lg px-2.5 py-1 text-xs"
-                      >
-                        <option value="">All roles</option>
-                        {actorRoleOptions.map((role) => (
-                          <option key={role} value={role}>
-                            {formatRoleLabel(role)}
-                          </option>
-                        ))}
-                      </Select>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={resetAuditFilters}
-                    disabled={!hasActiveFilters && auditOffset === 0}
-                    className="text-xs font-medium text-slate-600 hover:text-indigo-700 hover:underline disabled:opacity-50 pb-2"
-                  >
-                    Reset filters
-                  </button>
-                </div>
-
-                {dateRangeInvalid && (
-                  <div
-                    role="alert"
-                    className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2"
-                  >
-                    <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
-                    <span>Start date must be on or before end date.</span>
-                  </div>
-                )}
-
-                {exportError && (
-                  <div
-                    role="alert"
-                    className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2"
-                  >
-                    <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
-                    <span>{exportError}</span>
-                  </div>
-                )}
-
-                {exportTruncatedNotice && (
-                  <div
-                    role="status"
-                    className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 flex items-start gap-2"
-                  >
-                    <AlertTriangle
-                      className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
-                      aria-hidden="true"
-                    />
-                    <span>{exportTruncatedNotice}</span>
-                  </div>
-                )}
-
-                {isScopedClientVerify && !dateRangeInvalid && (
-                  <div
-                    role="note"
-                    className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 flex items-start gap-2"
-                  >
-                    <AlertTriangle
-                      className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
-                      aria-hidden="true"
-                    />
-                    <span>
-                      {hasActiveFilters ? (
-                        <>
-                          Active filters narrow the view to{' '}
-                          <strong>
-                            {entries.length} visible filtered{' '}
-                            {entries.length === 1 ? 'entry' : 'entries'}
-                          </strong>
-                          {isPartialPage
-                            ? ` (page ${currentPage} of ${totalPages}, ${totalEntries} matching)`
-                            : ''}
-                          . Client-side ML-DSA-65 verification covers only the visible filtered
-                          entries; use <strong>Server verify</strong> to check the full audit chain.
-                        </>
-                      ) : (
-                        <>
-                          Viewing page <strong>{currentPage}</strong> of{' '}
-                          <strong>{totalPages}</strong> (entries {rangeStart}–{rangeEnd} of{' '}
-                          {totalEntries}). Client-side verification checks only the currently loaded
-                          page; use <strong>Server verify</strong> to verify the complete audit
-                          chain.
-                        </>
-                      )}
-                    </span>
-                  </div>
-                )}
-
-                <LiveStatusRegion
-                  message={
-                    clientVerifyError
-                      ? clientVerifyError
-                      : clientVerifyResult
-                        ? `Client-side NIST FIPS 204 ML-DSA-65 verification: ${clientVerifyResult.validCount}/${clientVerifyResult.checked} ${
-                            hasActiveFilters
-                              ? 'visible filtered audit signatures verified locally in browser (use Server verify to check the full chain).'
-                              : isPartialPage
-                                ? `audit signatures on this page verified locally in browser (${totalEntries} total entries — use Server verify for full-chain verification).`
-                                : 'audit signatures verified locally in browser.'
-                          }`
-                        : null
-                  }
-                  tone={
-                    clientVerifyError || (clientVerifyResult && !clientVerifyResult.allValid)
-                      ? 'error'
-                      : isScopedClientVerify
-                        ? 'info'
-                        : 'success'
-                  }
-                  testId="client-verify-status"
-                  alertTestId="client-verify-alert"
-                  className="mt-4"
-                />
-
-                <LiveStatusRegion
-                  message={
-                    serverVerify.error
-                      ? errorMessage(serverVerify.error, 'Server audit verification failed.')
-                      : serverVerify.data
-                        ? `Server cryptographic audit verification: ${serverVerify.data.signed_entries}/${serverVerify.data.entries_checked} ${serverVerify.data.algorithm} signatures valid · SHA-256 chain ${serverVerify.data.chain_valid ? 'valid' : 'BROKEN'}${serverVerify.data.error ? ` (${serverVerify.data.error})` : ''}.`
-                        : null
-                  }
-                  tone={
-                    serverVerify.error ||
-                    (serverVerify.data &&
-                      !(serverVerify.data.chain_valid && serverVerify.data.pqc_signatures_valid))
-                      ? 'error'
-                      : 'success'
-                  }
-                  testId="server-verify-status"
-                  alertTestId="server-verify-alert"
-                  className="mt-4"
-                />
-              </div>
-
-              <AsyncSection
-                isLoading={auditQuery.isLoading}
-                error={auditQuery.error}
-                isEmpty={!dateRangeInvalid && reversedEntries.length === 0}
-                onRetry={() => void auditQuery.refetch()}
-                isRetrying={auditQuery.isFetching}
-                loadingLabel="Loading audit log…"
-                errorTitle="Unable to load audit log."
-                errorFallback="Could not load audit log."
-                empty={
-                  hasActiveFilters ? (
-                    <EmptyState
-                      icon={Search}
-                      title="No audit entries match the current filters"
-                      description="Adjust the date range, action, resource, or actor role filters, or reset filters to view all signed audit events."
-                      action={{
-                        label: 'Reset filters',
-                        onClick: resetAuditFilters,
-                      }}
-                    />
-                  ) : (
-                    <EmptyState
-                      icon={ShieldCheck}
-                      title="No audit entries recorded yet"
-                      description="Signed governance, authentication, and key rotation events will appear here."
-                      action={
-                        auditOffset > 0
-                          ? {
-                              label: 'Return to first page',
-                              onClick: () => goToAuditOffset(0),
-                            }
-                          : undefined
-                      }
-                    />
-                  )
-                }
-              >
-                {!dateRangeInvalid && (
-                  <>
-                    <AuditEntriesList
-                      entries={reversedEntries}
-                      verifiedBySeq={clientVerifyResult?.bySeq}
-                    />
-
-                    {isPartialPage && (
-                      <nav
-                        aria-label="Audit log pagination"
-                        className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 text-xs text-slate-600"
-                      >
-                        <span>
-                          Page <strong>{currentPage}</strong> of <strong>{totalPages}</strong> ·
-                          Showing {rangeStart}–{rangeEnd} of {totalEntries} entries
-                        </span>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <OutlinedButton
-                            disabled={effectiveOffset === 0}
-                            onClick={() => goToAuditOffset(0)}
-                            className="min-h-9 rounded-full px-3 py-1 font-semibold"
-                          >
-                            First
-                          </OutlinedButton>
-                          <OutlinedButton
-                            disabled={effectiveOffset === 0}
-                            onClick={() => goToAuditOffset(effectiveOffset - effectiveLimit)}
-                            className="min-h-9 rounded-full px-3 py-1 font-semibold"
-                          >
-                            Previous
-                          </OutlinedButton>
-                          <OutlinedButton
-                            disabled={!hasMore}
-                            onClick={() => goToAuditOffset(effectiveOffset + effectiveLimit)}
-                            className="min-h-9 rounded-full px-3 py-1 font-semibold"
-                          >
-                            Next
-                          </OutlinedButton>
-                          <OutlinedButton
-                            disabled={!hasMore}
-                            onClick={() => goToAuditOffset(lastPageOffset)}
-                            className="min-h-9 rounded-full px-3 py-1 font-semibold"
-                          >
-                            Latest
-                          </OutlinedButton>
-                        </div>
-                      </nav>
+                        <PqcKeyCard
+                          title="Credential Encapsulation"
+                          summary={pqcKeys.credential_kem}
+                        />
+                        <PqcKeyCard title="Audit Log Signing" summary={pqcKeys.audit_signing} />
+                        <PqcKeyCard title="Bearer Token Signing" summary={pqcKeys.token_signing} />
+                      </section>
                     )}
-                  </>
-                )}
-              </AsyncSection>
-            </section>
-          )}
-        </>
+
+                    {pqcKeys && pqcKeys.retired_signing_keys.length > 0 && (
+                      <section className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2">
+                        <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                          Retired ML-DSA-65 Verifying Keys ({pqcKeys.retired_signing_keys.length})
+                        </h2>
+                        <p className="text-xs text-slate-600">
+                          Retained as public verifying keys so historical audit entries and
+                          unexpired sessions signed before rotation verify cleanly.
+                        </p>
+                        <ul className="flex flex-wrap gap-2">
+                          {pqcKeys.retired_signing_keys.map((key) => (
+                            <li
+                              key={key.key_id}
+                              className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs text-slate-700"
+                            >
+                              {key.key_id} · {shortFingerprint(key.fingerprint_sha256)}
+                            </li>
+                          ))}
+                        </ul>
+                      </section>
+                    )}
+
+                    {/* Key Rotation Panel */}
+                    {canManageKeys && (
+                      <form
+                        onSubmit={(e) => void handleRotate(e)}
+                        aria-label="Rotate post-quantum keys"
+                        className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3"
+                      >
+                        <div className="flex items-center gap-2">
+                          <RefreshCw className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+                          <h2 className="text-base font-semibold text-slate-900">
+                            Rotate Post-Quantum Keys
+                          </h2>
+                        </div>
+                        <p className="text-xs text-slate-600">
+                          Generates fresh NIST FIPS 203/204 keypairs immediately. Historical
+                          ML-DSA-65 verifying keys remain archived for continuous audit
+                          verification.
+                        </p>
+
+                        <div className="flex flex-wrap items-center gap-4 text-xs text-slate-700">
+                          <label className="inline-flex items-center gap-2 cursor-pointer">
+                            <Checkbox
+                              checked={rotateKem}
+                              onChange={(e) => setRotateKem(e.target.checked)}
+                            />
+                            Rotate ML-KEM-768 (credential encapsulation)
+                          </label>
+                          <label className="inline-flex items-center gap-2 cursor-pointer">
+                            <Checkbox
+                              checked={rotateSigning}
+                              onChange={(e) => setRotateSigning(e.target.checked)}
+                            />
+                            Rotate ML-DSA-65 (audit &amp; bearer token signing)
+                          </label>
+                        </div>
+
+                        <div>
+                          <div className="flex flex-wrap items-end gap-3">
+                            <div className="flex-1 min-w-[220px]">
+                              <label
+                                htmlFor="pqc-rotate-reason"
+                                className="block text-xs font-medium text-slate-700"
+                              >
+                                Rotation justification (recorded in audit log)
+                              </label>
+                              <TextInput
+                                id="pqc-rotate-reason"
+                                type="text"
+                                required
+                                placeholder="Quarterly scheduled PQC key rotation"
+                                value={rotateReason}
+                                onChange={(e) => setRotateReason(e.target.value)}
+                                className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+                              />
+                            </div>
+                            <ActionButton
+                              type="submit"
+                              tone="primary"
+                              pending={rotateKeys.isPending}
+                              pendingLabel="Rotating…"
+                              disabled={!rotateKem && !rotateSigning}
+                              icon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
+                              className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
+                            >
+                              Rotate PQC keys
+                            </ActionButton>
+                          </div>
+
+                          <LiveStatusRegion
+                            message={rotateFeedback?.text ?? null}
+                            tone={rotateFeedback?.kind === 'err' ? 'error' : 'success'}
+                            onDismiss={() => setRotateFeedback(null)}
+                            testId="pqc-rotate-status"
+                            alertTestId="pqc-rotate-alert"
+                            className="mt-3"
+                          />
+                        </div>
+                      </form>
+                    )}
+                  </div>
+                );
+              }
+
+              if (!canReadAudit) {
+                return null;
+              }
+
+              return (
+                <section
+                  aria-label="Post-quantum signed audit log"
+                  className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h2 className="text-base font-semibold text-slate-900">
+                        Tamper-Evident Audit Log (SHA-256 Chain + ML-DSA-65)
+                      </h2>
+                      <p className="text-xs text-slate-500">
+                        {isPartialPage
+                          ? `Showing ${rangeStart}–${rangeEnd} of ${totalEntries} ${hasActiveFilters ? 'matching ' : ''}entries`
+                          : hasActiveFilters
+                            ? `${totalEntries} matching ${totalEntries === 1 ? 'entry' : 'entries'}`
+                            : `${totalEntries} entries`}{' '}
+                        · Server chain status:{' '}
+                        <strong>
+                          {auditQuery.data?.chain_valid && auditQuery.data?.pqc_verified
+                            ? 'Intact & PQC-signed'
+                            : auditQuery.data
+                              ? 'Integrity check failed'
+                              : 'Checking…'}
+                        </strong>
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <ActionButton
+                        type="button"
+                        tone="primary"
+                        disabled={!pqcKeys || entries.length === 0}
+                        pending={isVerifying}
+                        pendingLabel="Verifying…"
+                        onClick={() => void handleClientVerify()}
+                        icon={<CheckCircle2 className="h-4 w-4" aria-hidden="true" />}
+                        className="min-h-10 rounded-full bg-emerald-600! hover:bg-emerald-700! px-4 py-2 text-xs font-semibold"
+                      >
+                        Verify ML-DSA-65 Signatures (Client-Side)
+                      </ActionButton>
+                      <OutlinedButton
+                        disabled={serverVerify.isPending}
+                        onClick={() => serverVerify.mutate()}
+                        className="min-h-10 rounded-full px-3.5 py-2 text-xs font-semibold"
+                      >
+                        {serverVerify.isPending ? 'Verifying…' : 'Server verify'}
+                      </OutlinedButton>
+                      <OutlinedButton
+                        disabled={exportingFormat !== null || dateRangeInvalid}
+                        onClick={() => void handleExportAudit('csv')}
+                        className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold"
+                      >
+                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                        {exportingFormat === 'csv' ? 'Exporting…' : 'Export CSV'}
+                      </OutlinedButton>
+                      <OutlinedButton
+                        disabled={exportingFormat !== null || dateRangeInvalid}
+                        onClick={() => void handleExportAudit('json')}
+                        className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold"
+                      >
+                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                        {exportingFormat === 'json' ? 'Exporting…' : 'Export JSON'}
+                      </OutlinedButton>
+                    </div>
+                  </div>
+
+                  <div>
+                    {/* Inline Audit Filter Bar */}
+                    <div
+                      role="search"
+                      aria-label="Filter audit log"
+                      className="rounded-xl border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 flex flex-wrap items-end justify-between gap-2.5"
+                    >
+                      <div className="flex flex-wrap items-end gap-2.5 flex-1 min-w-0">
+                        <div>
+                          <label
+                            htmlFor="audit-filter-start-date"
+                            className="block text-[11px] font-medium text-slate-600 mb-1"
+                          >
+                            Start date
+                          </label>
+                          <TextInput
+                            id="audit-filter-start-date"
+                            type="date"
+                            value={startDate}
+                            onChange={(e) => updateFilter(setStartDate)(e.target.value)}
+                            className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="audit-filter-end-date"
+                            className="block text-[11px] font-medium text-slate-600 mb-1"
+                          >
+                            End date
+                          </label>
+                          <TextInput
+                            id="audit-filter-end-date"
+                            type="date"
+                            value={endDate}
+                            onChange={(e) => updateFilter(setEndDate)(e.target.value)}
+                            className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="audit-filter-action"
+                            className="block text-[11px] font-medium text-slate-600 mb-1"
+                          >
+                            Action
+                          </label>
+                          <Select
+                            id="audit-filter-action"
+                            value={actionFilter}
+                            onChange={(e) => updateFilter(setActionFilter)(e.target.value)}
+                            className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                          >
+                            <option value="">All actions</option>
+                            {AUDIT_ACTION_OPTIONS.map((act) => (
+                              <option key={act} value={act}>
+                                {act}
+                              </option>
+                            ))}
+                          </Select>
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="audit-filter-resource"
+                            className="block text-[11px] font-medium text-slate-600 mb-1"
+                          >
+                            Resource
+                          </label>
+                          <Select
+                            id="audit-filter-resource"
+                            value={resourceFilter}
+                            onChange={(e) => updateFilter(setResourceFilter)(e.target.value)}
+                            className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                          >
+                            <option value="">All resources</option>
+                            {AUDIT_RESOURCE_OPTIONS.map((res) => (
+                              <option key={res} value={res}>
+                                {res}
+                              </option>
+                            ))}
+                          </Select>
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="audit-filter-actor-role"
+                            className="block text-[11px] font-medium text-slate-600 mb-1"
+                          >
+                            Actor role
+                          </label>
+                          <Select
+                            id="audit-filter-actor-role"
+                            value={actorRoleFilter}
+                            onChange={(e) => updateFilter(setActorRoleFilter)(e.target.value)}
+                            className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                          >
+                            <option value="">All roles</option>
+                            {actorRoleOptions.map((role) => (
+                              <option key={role} value={role}>
+                                {formatRoleLabel(role)}
+                              </option>
+                            ))}
+                          </Select>
+                        </div>
+                        <div className="min-w-[160px] flex-1 max-w-[220px]">
+                          <label
+                            htmlFor="audit-filter-actor-id"
+                            className="block text-[11px] font-medium text-slate-600 mb-1"
+                          >
+                            Actor ID
+                          </label>
+                          <TextInput
+                            id="audit-filter-actor-id"
+                            type="text"
+                            placeholder="Filter by actor ID"
+                            value={actorIdFilter}
+                            onChange={(e) => updateFilter(setActorIdFilter)(e.target.value)}
+                            className="h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+                          />
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={resetAuditFilters}
+                        disabled={!hasActiveFilters && auditOffset === 0}
+                        className="text-xs font-medium text-slate-600 hover:text-indigo-700 hover:underline disabled:opacity-50 pb-2 shrink-0"
+                      >
+                        Reset filters
+                      </button>
+                    </div>
+
+                    {dateRangeInvalid && (
+                      <div
+                        role="alert"
+                        className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2"
+                      >
+                        <AlertTriangle
+                          className="h-4 w-4 shrink-0 text-rose-700"
+                          aria-hidden="true"
+                        />
+                        <span>Start date must be on or before end date.</span>
+                      </div>
+                    )}
+
+                    {exportError && (
+                      <div
+                        role="alert"
+                        className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2"
+                      >
+                        <AlertTriangle
+                          className="h-4 w-4 shrink-0 text-rose-700"
+                          aria-hidden="true"
+                        />
+                        <span>{exportError}</span>
+                      </div>
+                    )}
+
+                    {exportTruncatedNotice && (
+                      <div
+                        role="status"
+                        className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 flex items-start gap-2"
+                      >
+                        <AlertTriangle
+                          className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
+                          aria-hidden="true"
+                        />
+                        <span>{exportTruncatedNotice}</span>
+                      </div>
+                    )}
+
+                    {isScopedClientVerify && !dateRangeInvalid && (
+                      <div
+                        role="note"
+                        className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 flex items-start gap-2"
+                      >
+                        <AlertTriangle
+                          className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          {hasActiveFilters ? (
+                            <>
+                              Active filters narrow the view to{' '}
+                              <strong>
+                                {entries.length} visible filtered{' '}
+                                {entries.length === 1 ? 'entry' : 'entries'}
+                              </strong>
+                              {isPartialPage
+                                ? ` (page ${currentPage} of ${totalPages}, ${totalEntries} matching)`
+                                : ''}
+                              . Client-side ML-DSA-65 verification covers only the visible filtered
+                              entries; use <strong>Server verify</strong> to check the full audit
+                              chain.
+                            </>
+                          ) : (
+                            <>
+                              Viewing page <strong>{currentPage}</strong> of{' '}
+                              <strong>{totalPages}</strong> (entries {rangeStart}–{rangeEnd} of{' '}
+                              {totalEntries}). Client-side verification checks only the currently
+                              loaded page; use <strong>Server verify</strong> to verify the complete
+                              audit chain.
+                            </>
+                          )}
+                        </span>
+                      </div>
+                    )}
+
+                    <LiveStatusRegion
+                      message={
+                        clientVerifyError
+                          ? clientVerifyError
+                          : clientVerifyResult
+                            ? `Client-side NIST FIPS 204 ML-DSA-65 verification: ${clientVerifyResult.validCount}/${clientVerifyResult.checked} ${
+                                hasActiveFilters
+                                  ? 'visible filtered audit signatures verified locally in browser (use Server verify to check the full chain).'
+                                  : isPartialPage
+                                    ? `audit signatures on this page verified locally in browser (${totalEntries} total entries — use Server verify for full-chain verification).`
+                                    : 'audit signatures verified locally in browser.'
+                              }`
+                            : null
+                      }
+                      tone={
+                        clientVerifyError || (clientVerifyResult && !clientVerifyResult.allValid)
+                          ? 'error'
+                          : isScopedClientVerify
+                            ? 'info'
+                            : 'success'
+                      }
+                      onDismiss={() => {
+                        setClientVerifyResult(null);
+                        setClientVerifyError(null);
+                      }}
+                      testId="client-verify-status"
+                      alertTestId="client-verify-alert"
+                      className="mt-4"
+                    />
+
+                    <LiveStatusRegion
+                      message={
+                        serverVerify.error
+                          ? errorMessage(serverVerify.error, 'Server audit verification failed.')
+                          : serverVerify.data
+                            ? `Server cryptographic audit verification: ${serverVerify.data.signed_entries}/${serverVerify.data.entries_checked} ${serverVerify.data.algorithm} signatures valid · SHA-256 chain ${serverVerify.data.chain_valid ? 'valid' : 'BROKEN'}${serverVerify.data.error ? ` (${serverVerify.data.error})` : ''}.`
+                            : null
+                      }
+                      tone={
+                        serverVerify.error ||
+                        (serverVerify.data &&
+                          !(
+                            serverVerify.data.chain_valid && serverVerify.data.pqc_signatures_valid
+                          ))
+                          ? 'error'
+                          : 'success'
+                      }
+                      onDismiss={() => {
+                        serverVerify.reset();
+                      }}
+                      testId="server-verify-status"
+                      alertTestId="server-verify-alert"
+                      className="mt-4"
+                    />
+                  </div>
+
+                  <AsyncSection
+                    isLoading={auditQuery.isLoading}
+                    error={auditQuery.error}
+                    isEmpty={!dateRangeInvalid && reversedEntries.length === 0}
+                    onRetry={() => void auditQuery.refetch()}
+                    isRetrying={auditQuery.isFetching}
+                    loadingLabel="Loading audit log…"
+                    errorTitle="Unable to load audit log."
+                    errorFallback="Could not load audit log."
+                    empty={
+                      hasActiveFilters ? (
+                        <EmptyState
+                          icon={Search}
+                          title="No audit entries match the current filters"
+                          description="Adjust the date range, action, resource, actor, or role filters, or reset filters to view all signed audit events."
+                          action={{
+                            label: 'Reset filters',
+                            onClick: resetAuditFilters,
+                          }}
+                        />
+                      ) : (
+                        <EmptyState
+                          icon={ShieldCheck}
+                          title="No audit entries recorded yet"
+                          description="Signed governance, authentication, and key rotation events will appear here."
+                          action={
+                            auditOffset > 0
+                              ? {
+                                  label: 'Return to first page',
+                                  onClick: () => goToAuditOffset(0),
+                                }
+                              : undefined
+                          }
+                        />
+                      )
+                    }
+                  >
+                    {!dateRangeInvalid && (
+                      <>
+                        <AuditEntriesList
+                          entries={reversedEntries}
+                          verifiedBySeq={clientVerifyResult?.bySeq}
+                        />
+
+                        {isPartialPage && (
+                          <nav
+                            aria-label="Audit log pagination"
+                            className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 text-xs text-slate-600"
+                          >
+                            <span>
+                              Page <strong>{currentPage}</strong> of <strong>{totalPages}</strong> ·
+                              Showing {rangeStart}–{rangeEnd} of {totalEntries} entries
+                            </span>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <OutlinedButton
+                                disabled={effectiveOffset === 0}
+                                onClick={() => goToAuditOffset(0)}
+                                className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                              >
+                                First
+                              </OutlinedButton>
+                              <OutlinedButton
+                                disabled={effectiveOffset === 0}
+                                onClick={() => goToAuditOffset(effectiveOffset - effectiveLimit)}
+                                className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                              >
+                                Previous
+                              </OutlinedButton>
+                              <OutlinedButton
+                                disabled={!hasMore}
+                                onClick={() => goToAuditOffset(effectiveOffset + effectiveLimit)}
+                                className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                              >
+                                Next
+                              </OutlinedButton>
+                              <OutlinedButton
+                                disabled={!hasMore}
+                                onClick={() => goToAuditOffset(lastPageOffset)}
+                                className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                              >
+                                Latest
+                              </OutlinedButton>
+                            </div>
+                          </nav>
+                        )}
+                      </>
+                    )}
+                  </AsyncSection>
+                </section>
+              );
+            }}
+          />
+        )
       )}
     </div>
   );
@@ -906,52 +1025,158 @@ const AuditEntryRow = memo(function AuditEntryRow({
   entry: AuditEntry;
   verifiedLocally: boolean | undefined;
 }) {
+  const [expanded, setExpanded] = useState(false);
+  const detailsId = `audit-entry-details-${entry.id}`;
+  const justification = useMemo(() => extractJustification(entry.metadata), [entry.metadata]);
+  const metadataEntries = useMemo(() => formatMetadataEntries(entry.metadata), [entry.metadata]);
+
   return (
-    <div
-      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 64px' }}
-      className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+    <article
+      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 52px' }}
+      className="rounded-xl border border-slate-200 bg-white overflow-hidden"
     >
-      <div className="min-w-0 space-y-0.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="font-mono font-semibold text-slate-500">#{entry.seq}</span>
+      <div
+        className={`px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${
+          expanded ? 'bg-slate-50/70 border-b border-slate-200' : 'hover:bg-slate-50/50'
+        }`}
+      >
+        <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+          <span className="font-mono text-[11px] font-semibold text-slate-500">#{entry.seq}</span>
           <span className="font-mono font-semibold text-slate-900">{entry.action}</span>
-          <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[11px] text-slate-700">
+          <span className="rounded-full bg-slate-100 border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-700">
             {formatRoleLabel(entry.actor_role)}
           </span>
-          <span className="text-slate-500">
-            {entry.resource_kind} ·{' '}
-            <span className="font-mono">{entry.resource_id.slice(0, 12)}</span>
-          </span>
+          {entry.actor_id && (
+            <span className="inline-flex items-center gap-1 text-slate-600 min-w-0">
+              <span aria-hidden="true" className="text-slate-500">
+                ·
+              </span>
+              <span>actor:</span>
+              <span
+                className="font-mono text-slate-800 truncate max-w-[180px]"
+                title={entry.actor_id}
+              >
+                {entry.actor_id}
+              </span>
+            </span>
+          )}
+          {!expanded && justification && (
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <span aria-hidden="true" className="text-slate-500">
+                ·
+              </span>
+              <span className="text-slate-600 truncate max-w-[360px]" title={justification}>
+                {justification}
+              </span>
+            </span>
+          )}
         </div>
-        <div className="font-mono text-[11px] text-slate-500 break-all">
-          SHA-256: {entry.entry_hash.slice(0, 24)}… · Key: {entry.pqc_key_id ?? 'unsigned'} ·{' '}
-          {formatTimestamp(entry.occurred_at)}
+
+        <div className="shrink-0 flex items-center gap-3">
+          {verifiedLocally === true ? (
+            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-900">
+              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+              ML-DSA-65 valid
+            </span>
+          ) : verifiedLocally === false ? (
+            <span className="rounded-full bg-rose-100 px-2.5 py-0.5 text-[11px] font-semibold text-rose-900">
+              Signature invalid
+            </span>
+          ) : (
+            <span className="rounded-full bg-slate-100 border border-slate-200 px-2.5 py-0.5 text-[11px] font-medium text-slate-700">
+              {entry.pqc_algorithm ?? 'SHA-256 only'}
+            </span>
+          )}
+
+          <button
+            type="button"
+            aria-expanded={expanded}
+            aria-controls={detailsId}
+            onClick={() => setExpanded((prev) => !prev)}
+            className="inline-flex items-center gap-1 text-xs font-medium text-indigo-700 hover:text-indigo-900 focus:outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 rounded"
+          >
+            {expanded ? 'Hide details' : 'Details'}
+            {expanded ? (
+              <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+          </button>
         </div>
       </div>
 
-      <div className="shrink-0">
-        {verifiedLocally === true ? (
-          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-900">
-            <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-            ML-DSA-65 valid
-          </span>
-        ) : verifiedLocally === false ? (
-          <span className="rounded-full bg-rose-100 px-2.5 py-0.5 text-[11px] font-semibold text-rose-900">
-            Signature invalid
-          </span>
-        ) : (
-          <span className="rounded-full bg-slate-200 px-2.5 py-0.5 text-[11px] font-medium text-slate-700">
-            {entry.pqc_algorithm ?? 'SHA-256 only'}
-          </span>
-        )}
-      </div>
-    </div>
+      {expanded && (
+        <div id={detailsId} className="px-4 py-3 pl-9 bg-white text-xs space-y-2">
+          {justification && (
+            <div className="flex flex-wrap gap-x-2">
+              <span className="font-semibold text-slate-600">Justification:</span>
+              <span className="text-slate-800 break-words">{justification}</span>
+            </div>
+          )}
+
+          <div className="flex flex-wrap gap-x-2">
+            <span className="font-semibold text-slate-600">Actor ID:</span>
+            <span className="font-mono text-[11px] text-slate-800 break-all">
+              {entry.actor_id ?? 'None'}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap gap-x-2">
+            <span className="font-semibold text-slate-600">Resource:</span>
+            <span className="text-slate-700">{entry.resource_kind}</span>
+            <span aria-hidden="true" className="text-slate-500">
+              ·
+            </span>
+            <span className="font-mono text-[11px] text-slate-800 break-all">
+              {entry.resource_id}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-start gap-2">
+            <span className="font-semibold text-slate-600 pt-0.5">Metadata:</span>
+            {metadataEntries.length > 0 ? (
+              <dl className="flex flex-wrap gap-1.5">
+                {metadataEntries.map(({ key, value }) => (
+                  <div
+                    key={key}
+                    className="inline-flex items-baseline gap-1 font-mono text-[11px] px-2 py-0.5 rounded bg-slate-100 text-slate-800 border border-slate-200 max-w-full"
+                  >
+                    <dt className="font-semibold text-slate-600">{key}:</dt>
+                    <dd className="break-all">{value}</dd>
+                  </div>
+                ))}
+              </dl>
+            ) : (
+              <span className="text-slate-500">None</span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap gap-x-2">
+            <span className="font-semibold text-slate-600">SHA-256:</span>
+            <span className="font-mono text-[11px] text-slate-700 break-all">
+              {entry.entry_hash}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-600">
+            <span>
+              <span className="font-semibold text-slate-600">Key:</span>{' '}
+              <span className="font-mono">{entry.pqc_key_id ?? 'unsigned'}</span>
+            </span>
+            <span>
+              <span className="font-semibold text-slate-600">Occurred:</span>{' '}
+              <span className="font-mono">{formatTimestamp(entry.occurred_at)}</span>
+            </span>
+          </div>
+        </div>
+      )}
+    </article>
   );
 });
 
 function PqcKeyCard({ title, summary }: { title: string; summary: PqcKeySummary }) {
   return (
-    <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-2">
+    <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2">
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
           {title}
