@@ -1196,6 +1196,9 @@ describe('PolicyEditorScreen', () => {
     expect(importBtn).toHaveAccessibleDescription(
       'Importing policy JSON requires the Data Steward or Admin role.',
     );
+    expect(screen.queryByRole('button', { name: /edit details/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^clone$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^archive$/i })).not.toBeInTheDocument();
 
     const sidebar = screen.getByRole('complementary', { name: /^policies$/i });
     expect(within(sidebar).getByRole('note')).toHaveTextContent(/read-only policy view/i);
@@ -1580,5 +1583,116 @@ describe('PolicyEditorScreen', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('clones a policy with rules as draft v1 and selects the new clone', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await user.click(screen.getByRole('button', { name: /^clone$/i }));
+
+    const form = screen.getByRole('form', { name: /clone policy/i });
+    const nameInput = within(form).getByLabelText(/^new policy name$/i);
+    expect(nameInput).toHaveValue('Lower-Env Clinical De-ID (Copy)');
+
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Clinical De-ID Analytics Clone');
+    await user.selectOptions(within(form).getByLabelText(/^environment$/i), 'prod-analytics');
+    await user.click(within(form).getByRole('button', { name: /^create clone$/i }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'Clinical De-ID Analytics Clone' }),
+    ).toBeInTheDocument();
+    // Clone starts as draft v1 (not approved) with copied rules.
+    expect(await screen.findByText('v1')).toBeInTheDocument();
+    expect(screen.getByText(/^draft$/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /submit v1 for approval/i })).toBeEnabled();
+  });
+
+  it('edits policy metadata inline and hides structural bindings when versions exist', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await user.click(screen.getByRole('button', { name: /edit details/i }));
+
+    const form = screen.getByRole('form', { name: /edit policy details/i });
+    // Structural bindings are hidden because v3 exists.
+    expect(within(form).queryByLabelText(/^source connection$/i)).not.toBeInTheDocument();
+    expect(within(form).queryByLabelText(/^sink$/i)).not.toBeInTheDocument();
+
+    const nameInput = within(form).getByLabelText(/^policy name$/i);
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Lower-Env Clinical De-ID (Renamed)');
+    const descInput = within(form).getByLabelText(/^description$/i);
+    await user.clear(descInput);
+    await user.type(descInput, 'Updated governance summary');
+
+    await user.click(within(form).getByRole('button', { name: /save details/i }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID (Renamed)' }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText(/updated policy "Lower-Env Clinical De-ID \(Renamed\)"/i),
+    ).toBeInTheDocument();
+    // Re-open Edit details to verify updated description persisted.
+    await user.click(screen.getByRole('button', { name: /edit details/i }));
+    const reopened = screen.getByRole('form', { name: /edit policy details/i });
+    expect(within(reopened).getByLabelText(/^description$/i)).toHaveValue(
+      'Updated governance summary',
+    );
+  });
+
+  it('blocks archiving a bound policy with 409 and allows archiving/restoring an unbound policy', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    // 1. Lower-Env Clinical De-ID is bound to clinical-lowerenv-to-clickhouse -> 409 error.
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await user.click(screen.getByRole('button', { name: /^archive$/i }));
+    const confirmRegion = screen.getByRole('region', { name: /archive policy confirmation/i });
+    await user.click(within(confirmRegion).getByRole('button', { name: /confirm archive/i }));
+
+    expect(await within(confirmRegion).findByRole('alert')).toHaveTextContent(
+      /clinical-lowerenv-to-clickhouse/i,
+    );
+
+    // 2. Switch to Analytics Prod Export (unbound) and archive it.
+    const sidebar = screen.getByRole('complementary', { name: /^policies$/i });
+    await user.click(within(sidebar).getByRole('button', { name: /analytics prod export/i }));
+    await screen.findByRole('heading', { name: 'Analytics Prod Export' });
+
+    await user.click(screen.getByRole('button', { name: /^archive$/i }));
+    const confirm2 = screen.getByRole('region', { name: /archive policy confirmation/i });
+    await user.click(within(confirm2).getByRole('button', { name: /confirm archive/i }));
+
+    await waitFor(() => {
+      expect(
+        within(sidebar).queryByRole('button', { name: /analytics prod export/i }),
+      ).not.toBeInTheDocument();
+    });
+
+    // 3. Toggle "Show archived" to reveal Legacy Billing Masking and Analytics Prod Export.
+    await user.click(within(sidebar).getByRole('switch', { name: /show archived/i }));
+    const legacyBtn = await within(sidebar).findByRole('button', {
+      name: /legacy billing masking/i,
+    });
+    await user.click(legacyBtn);
+
+    expect(
+      await screen.findByRole('heading', { name: 'Legacy Billing Masking' }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/this policy is archived and read-only/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /import json/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /save as v2 \(draft\)/i })).toBeDisabled();
+
+    // 4. Restore Legacy Billing Masking.
+    await user.click(screen.getByRole('button', { name: /^restore$/i }));
+    expect(
+      await screen.findByText(/restored policy "Legacy Billing Masking"/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/this policy is archived and read-only/i)).not.toBeInTheDocument();
   });
 });

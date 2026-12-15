@@ -11,6 +11,7 @@ import type {
   AbortRunRequest,
   ApprovalDecisionRequest,
   ApprovalQueueEntry,
+  ClonePolicyRequest,
   CreateApiTokenRequest,
   CreateClassificationRulePackRequest,
   CreateConnectionRequest,
@@ -44,6 +45,7 @@ import type {
   UpdateConnectionRequest,
   UpdatePipelineRequest,
   UpdatePipelineScheduleRequest,
+  UpdatePolicyRequest,
   UpdateRoleRequest,
   UpdateSinkRequest,
   UpdateUserRequest,
@@ -413,11 +415,16 @@ export function useDeleteClassificationRulePack() {
 // Policies and approvals
 // ---------------------------------------------------------------------------------------------
 
-export function usePolicies(enabled = true) {
+export function usePolicies(enabled = true, options?: { includeArchived?: boolean }) {
+  const includeArchived = Boolean(options?.includeArchived);
   return useQuery({
-    queryKey: ['policies'],
+    queryKey: includeArchived ? ['policies', 'include-archived'] : ['policies'],
     enabled,
-    queryFn: ({ signal }) => apiCall('get', '/policies', { signal }),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/policies', {
+        query: includeArchived ? { include_archived: true } : undefined,
+        signal,
+      }),
   });
 }
 
@@ -438,6 +445,50 @@ const IMMUTABLE_POLICY_VERSION_STATES: ReadonlySet<PolicyVersionState> = new Set
   'rejected',
   'retired',
 ]);
+
+function invalidatePolicyListsAndQueue(queryClient: ReturnType<typeof useQueryClient>) {
+  return Promise.all([
+    queryClient.invalidateQueries({ queryKey: ['policies'], exact: true }),
+    queryClient.invalidateQueries({ queryKey: ['policies', 'include-archived'], exact: true }),
+    queryClient.invalidateQueries({ queryKey: ['approvals', 'queue'] }),
+  ]);
+}
+
+export function useUpdatePolicy(policyId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: UpdatePolicyRequest) =>
+      apiCall('patch', '/policies/{id}', { path: { id: policyId }, body }),
+    onSuccess: () => invalidatePolicyListsAndQueue(queryClient),
+  });
+}
+
+export function useClonePolicy() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ sourcePolicyId, body }: { sourcePolicyId: string; body: ClonePolicyRequest }) =>
+      apiCall('post', '/policies/{id}/clone', { path: { id: sourcePolicyId }, body }),
+    onSuccess: () => invalidatePolicyListsAndQueue(queryClient),
+  });
+}
+
+export function useArchivePolicy() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (policyId: string) =>
+      apiCall('post', '/policies/{id}/archive', { path: { id: policyId } }),
+    onSuccess: () => invalidatePolicyListsAndQueue(queryClient),
+  });
+}
+
+export function useRestorePolicy() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (policyId: string) =>
+      apiCall('post', '/policies/{id}/restore', { path: { id: policyId } }),
+    onSuccess: () => invalidatePolicyListsAndQueue(queryClient),
+  });
+}
 
 function policyExportQuery(policyId: string, version: number) {
   return {

@@ -117,8 +117,12 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'sample_unmasked':
       return [auditTarget()];
     case 'policy_created':
+    case 'policy_updated':
+    case 'policy_archived':
+    case 'policy_restored':
       return [
         opTarget(['policies'], { exact: true }),
+        opTarget(['policies', 'include-archived'], { exact: true }),
         opTarget(['approvals', 'queue']),
         auditTarget(),
       ];
@@ -128,6 +132,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'policy_version_rejected': {
       const targets: InvalidationTarget[] = [
         opTarget(['policies'], { exact: true }),
+        opTarget(['policies', 'include-archived'], { exact: true }),
         opTarget(['approvals', 'queue']),
       ];
       if (event.parent_id) {
