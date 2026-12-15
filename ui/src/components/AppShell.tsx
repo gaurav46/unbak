@@ -570,7 +570,10 @@ export function AppShell({
             </div>
 
             <div className="flex shrink-0 sm:flex-wrap items-center gap-1.5 sm:gap-3">
-              <RealtimeHeaderControls onNavigate={handleRouteNavigate} />
+              <RealtimeHeaderControls
+                onNavigate={handleRouteNavigate}
+                canManageAlerts={hasPermission('notifications:manage')}
+              />
               <div className="hidden sm:inline-flex">
                 <ThemeSwitcher />
               </div>

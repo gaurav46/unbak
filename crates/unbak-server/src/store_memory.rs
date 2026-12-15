@@ -47,37 +47,41 @@ use crate::models::{
     CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceColumnSummary,
     ComplianceReport, Connection, ConnectionOverview, CreateApiTokenRequest,
     CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, DeleteClassificationRulePackResponse,
-    DeleteConnectionResponse, DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse,
-    DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry, DocObjectKind, DriftPolicy,
-    DryRunResponse, EntityType, FailDiscoveryJobRequest, FailPartitionRequest,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, LogoutResponse, PartitionStatus,
-    Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
-    PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
-    PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, ReportedLineageEdge, ResolveSchemaChangeRequest,
+    CreateNotificationChannelRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
+    DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry,
+    DocObjectKind, DriftPolicy, DryRunResponse, EntityType, FailDiscoveryJobRequest,
+    FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, LogoutResponse, NotificationChannel,
+    NotificationDelivery, PartitionStatus, Permission, PermissionEffect, PermissionOverride,
+    Pipeline, PlannedReadMode, Policy, PolicyDecisionResponse, PolicyEnvironment, PolicyExport,
+    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose,
+    PqcKeySummary, PqcPublicKeysResponse, ReportedLineageEdge, ResolveSchemaChangeRequest,
     ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse,
     Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition,
     RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity,
     SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus,
     TargetMode, UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
+    UpsertDocRequest, UserProfile,
 };
 use crate::store::{
     ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
-    DEFAULT_RUNS_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
-    MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
-    MAX_RUNS_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser, RunListParams,
-    SchemaChangeListParams, builtin_classification_rule_packs, compute_schema_drift,
-    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
-    is_builtin_rule_pack_id, policy_definition_references_change, reject_credential_keys_in_config,
-    render_duckdb_views_sql, sanitize_error_detail, validate_api_token_request,
-    validate_connection_config, validate_custom_rule_pack, validate_object_store_url,
-    validate_password_strength, validate_policy_definition, validate_policy_definition_with_lookup,
-    validate_role_slug, validate_username,
+    DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER,
+    MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_NOTIFICATION_CHANNELS,
+    MAX_NOTIFICATION_DELIVERIES, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUNS_PAGE_LIMIT,
+    MetadataStore, NewClassificationSuggestion, NewUser, RunListParams, SchemaChangeListParams,
+    builtin_classification_rule_packs, compute_schema_drift, format_schema_drift_warning,
+    has_full_admin_permissions, hash_policy_definition, is_builtin_rule_pack_id,
+    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
+    sanitize_error_detail, validate_api_token_request, validate_connection_config,
+    validate_custom_rule_pack, validate_notification_channel_name, validate_notification_events,
+    validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
+    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
+    validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -930,6 +934,7 @@ struct StoreInner {
     lease_expiries: BTreeSet<(Timestamp, Uuid)>,
     lineage: BTreeMap<Uuid, BTreeMap<LineageEdgeKey, LineageEdge>>,
     compliance_reports: BTreeMap<Uuid, ComplianceReport>,
+    notification_channels: BTreeMap<Uuid, NotificationChannel>,
 }
 
 struct PipelineExecutionContext<'a> {
@@ -1034,6 +1039,7 @@ impl StoreInner {
             lease_expiries: BTreeSet::new(),
             lineage: BTreeMap::new(),
             compliance_reports: BTreeMap::new(),
+            notification_channels: BTreeMap::new(),
         }
     }
 
@@ -1997,6 +2003,7 @@ pub struct InMemoryStore {
     pqc_verify_count: Arc<AtomicUsize>,
     token_auth_count: Arc<AtomicUsize>,
     allowed_backup_dir: Option<PathBuf>,
+    notification_deliveries: Arc<StdMutex<VecDeque<NotificationDelivery>>>,
     #[cfg(test)]
     audit_verify_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
 }
@@ -2072,6 +2079,7 @@ impl InMemoryStore {
             pqc_verify_count: Arc::new(AtomicUsize::new(0)),
             token_auth_count: Arc::new(AtomicUsize::new(0)),
             allowed_backup_dir: None,
+            notification_deliveries: Arc::new(StdMutex::new(VecDeque::new())),
             #[cfg(test)]
             audit_verify_blocking_gate: Arc::new(StdMutex::new(None)),
         };
@@ -8307,6 +8315,293 @@ impl MetadataStore for InMemoryStore {
         };
         await_audit_entry(audit_rx).await?;
         Ok(result)
+    }
+
+    async fn list_notification_channels(&self) -> Result<Vec<NotificationChannel>> {
+        let guard = self.read()?;
+        let mut channels: Vec<NotificationChannel> =
+            guard.notification_channels.values().cloned().collect();
+        channels.sort_by_key(|c| (c.created_at, c.id));
+        Ok(channels)
+    }
+
+    async fn get_notification_channel(&self, channel_id: Uuid) -> Result<NotificationChannel> {
+        let guard = self.read()?;
+        guard
+            .notification_channels
+            .get(&channel_id)
+            .cloned()
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "notification_channel",
+                id: channel_id.to_string(),
+            })
+    }
+
+    async fn create_notification_channel(
+        &self,
+        actor: &AuthUser,
+        req: CreateNotificationChannelRequest,
+    ) -> Result<NotificationChannel> {
+        let name = validate_notification_channel_name(&req.name)?;
+        let url = validate_notification_webhook_url(&req.url)?;
+        let events = validate_notification_events(&req.events)?;
+
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (channel, audit_rx) = {
+            let mut guard = self.write()?;
+            if guard.notification_channels.len() >= MAX_NOTIFICATION_CHANNELS {
+                return Err(ServerError::Validation(format!(
+                    "maximum of {MAX_NOTIFICATION_CHANNELS} notification channels reached"
+                )));
+            }
+            if let Some(secret_id) = req.secret_id
+                && !guard.secrets.contains_key(&secret_id)
+            {
+                return Err(ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                });
+            }
+            if guard
+                .notification_channels
+                .values()
+                .any(|c| c.name.eq_ignore_ascii_case(&name))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "notification channel named `{name}` already exists"
+                )));
+            }
+            let now = Timestamp::now();
+            let channel = NotificationChannel {
+                id: Uuid::new_v4(),
+                name,
+                kind: req.kind,
+                url,
+                events,
+                enabled: req.enabled,
+                secret_id: req.secret_id,
+                created_at: now,
+                updated_at: now,
+            };
+            guard
+                .notification_channels
+                .insert(channel.id, channel.clone());
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "notification.channel.create".to_owned(),
+                resource_kind: "notification_channel".to_owned(),
+                resource_id: channel.id.to_string(),
+                metadata: json!({
+                    "name": channel.name,
+                    "kind": channel.kind,
+                    "enabled": channel.enabled,
+                    "events_count": channel.events.len(),
+                    "signed": channel.secret_id.is_some(),
+                }),
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (channel, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(channel)
+    }
+
+    async fn update_notification_channel(
+        &self,
+        actor: &AuthUser,
+        channel_id: Uuid,
+        req: UpdateNotificationChannelRequest,
+    ) -> Result<NotificationChannel> {
+        let next_name = match req.name {
+            Some(ref raw) => Some(validate_notification_channel_name(raw)?),
+            None => None,
+        };
+        let next_url = match req.url {
+            Some(ref raw) => Some(validate_notification_webhook_url(raw)?),
+            None => None,
+        };
+        let next_events = match req.events {
+            Some(ref evs) => Some(validate_notification_events(evs)?),
+            None => None,
+        };
+
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (channel, audit_rx) = {
+            let mut guard = self.write()?;
+            if !guard.notification_channels.contains_key(&channel_id) {
+                return Err(ServerError::NotFound {
+                    resource: "notification_channel",
+                    id: channel_id.to_string(),
+                });
+            }
+            if let Some(Some(secret_id)) = req.secret_id
+                && !guard.secrets.contains_key(&secret_id)
+            {
+                return Err(ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                });
+            }
+            if let Some(ref name) = next_name
+                && guard
+                    .notification_channels
+                    .values()
+                    .any(|c| c.id != channel_id && c.name.eq_ignore_ascii_case(name))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "notification channel named `{name}` already exists"
+                )));
+            }
+            let updated = {
+                let entry = guard
+                    .notification_channels
+                    .get_mut(&channel_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "notification_channel",
+                        id: channel_id.to_string(),
+                    })?;
+                if let Some(name) = next_name {
+                    entry.name = name;
+                }
+                if let Some(kind) = req.kind {
+                    entry.kind = kind;
+                }
+                if let Some(url) = next_url {
+                    entry.url = url;
+                }
+                if let Some(events) = next_events {
+                    entry.events = events;
+                }
+                if let Some(enabled) = req.enabled {
+                    entry.enabled = enabled;
+                }
+                if let Some(secret_opt) = req.secret_id {
+                    entry.secret_id = secret_opt;
+                }
+                entry.updated_at = Timestamp::now();
+                entry.clone()
+            };
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "notification.channel.update".to_owned(),
+                resource_kind: "notification_channel".to_owned(),
+                resource_id: updated.id.to_string(),
+                metadata: json!({
+                    "name": updated.name,
+                    "kind": updated.kind,
+                    "enabled": updated.enabled,
+                    "events_count": updated.events.len(),
+                    "signed": updated.secret_id.is_some(),
+                }),
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (updated, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(channel)
+    }
+
+    async fn delete_notification_channel(
+        &self,
+        actor: &AuthUser,
+        channel_id: Uuid,
+    ) -> Result<DeleteNotificationChannelResponse> {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let removed = guard
+                .notification_channels
+                .remove(&channel_id)
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "notification_channel",
+                    id: channel_id.to_string(),
+                })?;
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "notification.channel.delete".to_owned(),
+                resource_kind: "notification_channel".to_owned(),
+                resource_id: removed.id.to_string(),
+                metadata: json!({
+                    "name": removed.name,
+                    "kind": removed.kind,
+                }),
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (
+                DeleteNotificationChannelResponse {
+                    id: removed.id,
+                    deleted: true,
+                },
+                audit_rx,
+            )
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn record_notification_delivery(&self, mut delivery: NotificationDelivery) -> Result<()> {
+        delivery.error_detail = delivery
+            .error_detail
+            .map(|raw| sanitize_error_detail(&raw))
+            .filter(|s| !s.is_empty());
+        let mut queue = self
+            .notification_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while queue.len() >= MAX_NOTIFICATION_DELIVERIES {
+            queue.pop_front();
+        }
+        queue.push_back(delivery);
+        Ok(())
+    }
+
+    async fn list_notification_deliveries(
+        &self,
+        channel_id: Option<Uuid>,
+        limit: Option<usize>,
+    ) -> Result<Vec<NotificationDelivery>> {
+        let cap = limit
+            .unwrap_or(DEFAULT_NOTIFICATION_DELIVERIES_LIMIT)
+            .clamp(1, MAX_NOTIFICATION_DELIVERIES);
+        let queue = self
+            .notification_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let items = queue
+            .iter()
+            .rev()
+            .filter(|d| channel_id.is_none_or(|cid| d.channel_id == cid))
+            .take(cap)
+            .cloned()
+            .collect();
+        Ok(items)
+    }
+
+    async fn unwrap_secret_bytes(&self, secret_id: Uuid) -> Result<SecretBytes> {
+        let wrapped = {
+            let guard = self.read()?;
+            let stored = guard
+                .secrets
+                .get(&secret_id)
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                })?;
+            match &stored.material {
+                StoredSecretMaterial::Envelope(w) => w.expose_secret().clone(),
+                StoredSecretMaterial::PreWrapped { .. } => {
+                    return Err(ServerError::Validation(
+                        "secret was uploaded pre-wrapped without server-managed envelope metadata"
+                            .to_owned(),
+                    ));
+                }
+            }
+        };
+        let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+        cipher.unwrap_secret(&wrapped).await.map_err(map_key_error)
     }
 }
 

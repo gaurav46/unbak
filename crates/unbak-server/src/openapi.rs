@@ -1106,6 +1106,89 @@ fn build_paths() -> Value {
             ))
         }),
     );
+    add(
+        "/api/notifications/channels",
+        json!({
+            "get": op(
+                "listNotificationChannels",
+                "notifications",
+                "List configured outbound Slack and HTTPS webhook alert channels (notifications:manage)",
+                true,
+                json!([]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("NotificationChannel") })
+            ),
+            "post": op(
+                "createNotificationChannel",
+                "notifications",
+                "Create an outbound Slack or signed HTTPS webhook alert channel (notifications:manage)",
+                true,
+                json!([]),
+                Some(json_content(ref_schema("CreateNotificationChannelRequest"))),
+                "201",
+                ref_schema("NotificationChannel")
+            )
+        }),
+    );
+    add(
+        "/api/notifications/channels/{id}",
+        json!({
+            "patch": op(
+                "updateNotificationChannel",
+                "notifications",
+                "Update or toggle an outbound alert channel (notifications:manage)",
+                true,
+                json!([{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }]),
+                Some(json_content(ref_schema("UpdateNotificationChannelRequest"))),
+                "200",
+                ref_schema("NotificationChannel")
+            ),
+            "delete": op(
+                "deleteNotificationChannel",
+                "notifications",
+                "Delete an outbound alert channel (notifications:manage)",
+                true,
+                json!([{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }]),
+                None,
+                "200",
+                ref_schema("DeleteNotificationChannelResponse")
+            )
+        }),
+    );
+    add(
+        "/api/notifications/channels/{id}/test",
+        json!({
+            "post": with_rate_limit_response(op(
+                "testNotificationChannel",
+                "notifications",
+                "Send a synchronous SSRF-checked test alert to an outbound channel and record the delivery outcome (notifications:manage)",
+                true,
+                json!([{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }]),
+                None,
+                "200",
+                ref_schema("NotificationDelivery")
+            ))
+        }),
+    );
+    add(
+        "/api/notifications/deliveries",
+        json!({
+            "get": op(
+                "listNotificationDeliveries",
+                "notifications",
+                "List recent outbound notification deliveries ordered newest-first (notifications:manage)",
+                true,
+                json!([
+                    { "name": "channel_id", "in": "query", "required": false, "schema": { "type": "string", "format": "uuid" } },
+                    { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 500 } }
+                ]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("NotificationDelivery") })
+            )
+        }),
+    );
 
     Value::Object(paths)
 }
@@ -1153,7 +1236,8 @@ fn build_schemas() -> Value {
                 "keys:manage",
                 "audit:read",
                 "users:manage",
-                "roles:manage"
+                "roles:manage",
+                "notifications:manage"
             ]
         }),
     );
@@ -2824,6 +2908,7 @@ fn build_schemas() -> Value {
                 "run_started",
                 "run_updated",
                 "run_committed",
+                "run_failed",
                 "run_aborted",
                 "user_created",
                 "user_updated",
@@ -2844,6 +2929,110 @@ fn build_schemas() -> Value {
         json!({
             "type": "string",
             "enum": ["info", "success", "warning"]
+        }),
+    );
+    add(
+        "NotificationChannelKind",
+        json!({
+            "type": "string",
+            "enum": ["generic_webhook", "slack_webhook"]
+        }),
+    );
+    add(
+        "NotificationChannel",
+        json!({
+            "type": "object",
+            "required": ["id", "name", "kind", "url", "events", "enabled", "created_at", "updated_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "kind": ref_schema("NotificationChannelKind"),
+                "url": { "type": "string", "format": "uri" },
+                "events": { "type": "array", "items": ref_schema("RealtimeEventKind") },
+                "enabled": { "type": "boolean" },
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CreateNotificationChannelRequest",
+        json!({
+            "type": "object",
+            "required": ["name", "kind", "url", "events"],
+            "properties": {
+                "name": { "type": "string" },
+                "kind": ref_schema("NotificationChannelKind"),
+                "url": { "type": "string", "format": "uri" },
+                "events": { "type": "array", "items": ref_schema("RealtimeEventKind"), "minItems": 1 },
+                "enabled": { "type": "boolean", "default": true },
+                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "UpdateNotificationChannelRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": ["string", "null"] },
+                "kind": { "oneOf": [ref_schema("NotificationChannelKind"), { "type": "null" }] },
+                "url": { "type": ["string", "null"], "format": "uri" },
+                "events": { "type": ["array", "null"], "items": ref_schema("RealtimeEventKind") },
+                "enabled": { "type": ["boolean", "null"] },
+                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "DeleteNotificationChannelResponse",
+        json!({
+            "type": "object",
+            "required": ["id", "deleted"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "deleted": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "NotificationDeliveryStatus",
+        json!({
+            "type": "string",
+            "enum": ["delivered", "failed", "blocked"]
+        }),
+    );
+    add(
+        "NotificationDelivery",
+        json!({
+            "type": "object",
+            "required": [
+                "id",
+                "channel_id",
+                "channel_name",
+                "channel_kind",
+                "event_id",
+                "event_kind",
+                "is_test",
+                "status",
+                "attempts",
+                "attempted_at"
+            ],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "channel_id": { "type": "string", "format": "uuid" },
+                "channel_name": { "type": "string" },
+                "channel_kind": ref_schema("NotificationChannelKind"),
+                "event_id": { "type": "string", "format": "uuid" },
+                "event_kind": ref_schema("RealtimeEventKind"),
+                "is_test": { "type": "boolean" },
+                "status": ref_schema("NotificationDeliveryStatus"),
+                "http_status": { "type": ["integer", "null"], "minimum": 100, "maximum": 599 },
+                "attempts": { "type": "integer", "minimum": 1 },
+                "error_detail": { "type": ["string", "null"] },
+                "attempted_at": { "type": "string", "format": "date-time" }
+            }
         }),
     );
     add(

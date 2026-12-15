@@ -975,7 +975,14 @@ fn validate_ipv6(v6: Ipv6Addr, policy: ProbePolicy) -> std::result::Result<(), S
     Ok(())
 }
 
-fn validate_probe_hostname(
+pub(crate) fn validate_probe_hostname(
+    host: &str,
+    policy: ProbePolicy,
+) -> std::result::Result<(), &'static str> {
+    validate_probe_hostname_classified(host, policy).map_err(|rej| rej.reason)
+}
+
+fn validate_probe_hostname_classified(
     host: &str,
     policy: ProbePolicy,
 ) -> std::result::Result<(), SsrfRejection> {
@@ -1029,7 +1036,7 @@ async fn probe_target(
 
     match target {
         ProbeTarget::Tcp { host, port, label } => {
-            if let Err(rejection) = validate_probe_hostname(&host, policy) {
+            if let Err(rejection) = validate_probe_hostname_classified(&host, policy) {
                 return ProbeStepResult {
                     name: "Network reachable".to_owned(),
                     status: ProbeStepStatus::Fatal,

@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Info,
   Radio,
+  Settings2,
   Trash2,
   WifiOff,
   X,
@@ -153,13 +154,17 @@ function severityStyles(severity: EventSeverity): {
 
 interface RealtimeHeaderControlsProps {
   onNavigate: (route: AppRoute, options?: NavigateOptions) => boolean | void;
+  canManageAlerts?: boolean;
 }
 
 /**
  * Compact header controls showing real-time WebSocket / SharedWorker sync posture and the
  * interactive Live Activity Feed bell & popover. Responsive from 375px iPhone SE to 4K Apple TV.
  */
-export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsProps) {
+export function RealtimeHeaderControls({
+  onNavigate,
+  canManageAlerts = false,
+}: RealtimeHeaderControlsProps) {
   const { connectionState, transportKind } = useRealtimeConnection();
   const { feed, unreadCount, persistToasts, markAllRead, clearFeed, setPersistToasts } =
     useRealtimeFeed();
@@ -228,6 +233,24 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
       if (navigated !== false) {
         finish();
       }
+    }
+  };
+
+  const handleOpenAlerts = () => {
+    setOpen(false);
+    bellButtonRef.current?.focus();
+    let completed = false;
+    const finish = () => {
+      if (completed) return;
+      completed = true;
+      focusMainContent();
+    };
+    const navigated = onNavigate(
+      { screen: 'security', params: { tab: 'notifications' } },
+      { onComplete: finish },
+    );
+    if (navigated !== false) {
+      finish();
     }
   };
 
@@ -397,6 +420,20 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
               })
             )}
           </ScrollableRegion>
+
+          {canManageAlerts && (
+            <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50/80 px-4 py-2.5 rounded-b-2xl">
+              <span className="text-[11px] text-slate-600">Webhooks &amp; Slack dispatch</span>
+              <button
+                type="button"
+                onClick={handleOpenAlerts}
+                className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-50"
+              >
+                <Settings2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Manage alerts
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>
