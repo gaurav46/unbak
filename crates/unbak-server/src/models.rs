@@ -1768,7 +1768,7 @@ pub enum ColumnAction {
     Null,
     /// Partial or full mask redaction.
     Redact,
-    /// Deterministic tokenization (HMAC-SHA256 / FF3-1 FPE).
+    /// Deterministic tokenization (HMAC-SHA256 / 8-round mixed-radix Feistel FPE).
     Tokenize,
     /// Seeded entity-consistent fake value.
     Fake,

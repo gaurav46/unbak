@@ -441,7 +441,7 @@ Goal G4 targets a full import of a **10 TB compressed SQL Server `.bak` backup i
 
 $$\text{raw decode cores} = \left\lceil \frac{1{,}400\ \text{MB/s}}{312.8\ \text{MB/s} \div \text{compression\_ratio}} \right\rceil$$
 
-Because real production runs also perform de-identification (HMAC/FF3-1 tokenization, date shifts, fakers), Arrow-to-Native/Parquet encoding, TLS I/O, and occasional partition retries, size the cluster at **~1.5–2.2× raw decode cores**:
+Because real production runs also perform de-identification (HMAC-SHA256 / 8-round mixed-radix Feistel FPE tokenization, date shifts, fakers), Arrow-to-Native/Parquet encoding, TLS I/O, and occasional partition retries, size the cluster at **~1.5–2.2× raw decode cores**:
 
 | Backup Compression Ratio | Decompressed Page Stream at 1.4 GB/s Input | Measured Compressed Throughput / Core (at 312.8 MB/s E2E) | Raw Decode Cores | Recommended Worker Pool (with De-id, Sink Encode & Headroom) |
 |---|---|---|---|---|
