@@ -117,6 +117,14 @@ export type RotateSecretRequest = Schemas['RotateSecretRequest'];
 
 export type AuditEntry = Schemas['AuditEntry'];
 
+export type NotificationChannelKind = Schemas['NotificationChannelKind'];
+export type NotificationChannel = Schemas['NotificationChannel'];
+export type CreateNotificationChannelRequest = Schemas['CreateNotificationChannelRequest'];
+export type UpdateNotificationChannelRequest = Schemas['UpdateNotificationChannelRequest'];
+export type DeleteNotificationChannelResponse = Schemas['DeleteNotificationChannelResponse'];
+export type NotificationDeliveryStatus = Schemas['NotificationDeliveryStatus'];
+export type NotificationDelivery = Schemas['NotificationDelivery'];
+
 export type RealtimeEventKind = Schemas['RealtimeEventKind'];
 export type EventSeverity = Schemas['EventSeverity'];
 export type RealtimeEvent = Schemas['RealtimeEvent'];

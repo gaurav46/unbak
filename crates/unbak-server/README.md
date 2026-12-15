@@ -12,11 +12,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **Never streams raw row data.** Sample values are stored masked; unmasking requires the
   `samples:unmask` permission, a non-empty business justification, and writes both `sample_access`
   and `audit_log`.
-- **Granular 17-permission RBAC, custom roles & overrides (ADR 0012):** every endpoint enforces a
+- **Granular 18-permission RBAC, custom roles & overrides (ADR 0012):** every endpoint enforces a
   specific colon-namespaced `Permission` (`catalog:read`, `connections:manage`, `docs:write`,
   `classifications:review`, `classifications:rules_manage`, `samples:view_masked`, `samples:unmask`,
   `policies:author`, `policies:approve`, `pipelines:manage`, `pipelines:dry_run`, `runs:execute`,
-  `keys:read`, `keys:manage`, `audit:read`, `users:manage`, `roles:manage`). Five built-in roles
+  `keys:read`, `keys:manage`, `audit:read`, `users:manage`, `roles:manage`, `notifications:manage`). Five built-in roles
   (`viewer`, `data_steward`, `approver`, `operator`, `admin`) preserve separation-of-duties defaults,
   while `/api/users`, `/api/roles`, and `/api/permissions` support custom roles and per-user
   `grant`/`deny` overrides (`deny` always wins). Custom classification rule packs are managed via

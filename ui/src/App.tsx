@@ -20,6 +20,7 @@ import {
   type AppRoute,
   type CatalogView,
   type ClassificationTab,
+  type SecurityTab,
 } from './lib/router';
 import { useDocumentTitle } from './lib/useDocumentTitle';
 import { LoginScreen } from './screens/LoginScreen';
@@ -464,6 +465,19 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
     [commitRoute],
   );
 
+  const handleSelectSecurityTab = useCallback(
+    (tab: SecurityTab) => {
+      commitRoute(
+        {
+          screen: 'security',
+          params: tab === 'notifications' ? { tab } : {},
+        },
+        { replace: true },
+      );
+    },
+    [commitRoute],
+  );
+
   const handleSelectClassificationTab = useCallback(
     (tab: ClassificationTab) => {
       const current = routeRef.current;
@@ -572,7 +586,16 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
               onSelectTab={handleSelectAccessTab}
             />
           )}
-          {activeScreen === 'security' && <SecurityAuditScreen />}
+          {activeScreen === 'security' && (
+            <SecurityAuditScreen
+              selectedTab={
+                route.params.tab === 'audit' || route.params.tab === 'notifications'
+                  ? route.params.tab
+                  : null
+              }
+              onSelectTab={handleSelectSecurityTab}
+            />
+          )}
           {activeScreen === 'account' && <AccountScreen />}
         </Suspense>
       </ErrorBoundary>

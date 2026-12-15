@@ -327,4 +327,33 @@ describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
     ).not.toBeInTheDocument();
     expect(bell).toHaveFocus();
   });
+
+  it('shows Manage alerts link only when canManageAlerts is true and navigates to /security?tab=notifications', async () => {
+    const user = userEvent.setup();
+    const onNavigate = vi.fn();
+
+    const { rerender } = render(
+      <RealtimeContext.Provider value={makeContextValue('connected', 'shared-worker')}>
+        <RealtimeHeaderControls onNavigate={onNavigate} canManageAlerts={false} />
+      </RealtimeContext.Provider>,
+    );
+
+    await user.click(screen.getByRole('button', { name: /^live notifications$/i }));
+    expect(screen.queryByRole('button', { name: /manage alerts/i })).not.toBeInTheDocument();
+
+    rerender(
+      <RealtimeContext.Provider value={makeContextValue('connected', 'shared-worker')}>
+        <RealtimeHeaderControls onNavigate={onNavigate} canManageAlerts />
+      </RealtimeContext.Provider>,
+    );
+
+    const manageButton = screen.getByRole('button', { name: /manage alerts/i });
+    expect(manageButton).toBeInTheDocument();
+    await user.click(manageButton);
+
+    expect(onNavigate).toHaveBeenCalledWith(
+      { screen: 'security', params: { tab: 'notifications' } },
+      expect.any(Object),
+    );
+  });
 });

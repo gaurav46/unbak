@@ -67,11 +67,14 @@ pub enum Permission {
     /// Create, update, and delete roles and edit granular role permission matrices (high-risk).
     #[serde(rename = "roles:manage")]
     RolesManage,
+    /// Create, edit, test, toggle, and delete outbound Slack and webhook alert channels and inspect deliveries.
+    #[serde(rename = "notifications:manage")]
+    NotificationsManage,
 }
 
 impl Permission {
-    /// All 17 control-plane permissions in canonical display order.
-    pub const ALL: [Self; 17] = [
+    /// All 18 control-plane permissions in canonical display order.
+    pub const ALL: [Self; 18] = [
         Self::CatalogRead,
         Self::ConnectionsManage,
         Self::DocsWrite,
@@ -89,6 +92,7 @@ impl Permission {
         Self::AuditRead,
         Self::UsersManage,
         Self::RolesManage,
+        Self::NotificationsManage,
     ];
 
     /// Canonical colon-namespaced permission identifier persisted in PostgreSQL and OpenAPI.
@@ -111,6 +115,7 @@ impl Permission {
             Self::AuditRead => "audit:read",
             Self::UsersManage => "users:manage",
             Self::RolesManage => "roles:manage",
+            Self::NotificationsManage => "notifications:manage",
         }
     }
 
@@ -126,7 +131,9 @@ impl Permission {
             Self::PipelinesManage | Self::PipelinesDryRun | Self::RunsExecute => {
                 "Pipelines & Execution"
             }
-            Self::KeysRead | Self::KeysManage | Self::AuditRead => "Keys & Audit",
+            Self::KeysRead | Self::KeysManage | Self::AuditRead | Self::NotificationsManage => {
+                "Keys & Audit"
+            }
             Self::UsersManage | Self::RolesManage => "Administration",
         }
     }
@@ -151,6 +158,7 @@ impl Permission {
             Self::AuditRead => "Read & Verify Audit Log",
             Self::UsersManage => "Manage Users & Sessions",
             Self::RolesManage => "Manage Roles & Permissions",
+            Self::NotificationsManage => "Manage Alert Channels",
         }
     }
 
@@ -203,6 +211,9 @@ impl Permission {
             }
             Self::RolesManage => {
                 "Create, edit, and delete custom roles and customize granular permission matrices."
+            }
+            Self::NotificationsManage => {
+                "Create, edit, test, toggle, and delete outbound Slack and HTTPS webhook alert channels and inspect delivery logs."
             }
         }
     }
@@ -382,6 +393,7 @@ impl Role {
                 Permission::PipelinesManage,
                 Permission::PipelinesDryRun,
                 Permission::RunsExecute,
+                Permission::NotificationsManage,
             ],
             Self::Admin => &[
                 Permission::CatalogRead,
@@ -399,6 +411,7 @@ impl Role {
                 Permission::AuditRead,
                 Permission::UsersManage,
                 Permission::RolesManage,
+                Permission::NotificationsManage,
             ],
         }
     }
@@ -2839,6 +2852,159 @@ pub struct EntityType {
     pub built_in: bool,
 }
 
+/// Outbound notification target transport format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationChannelKind {
+    /// Generic JSON HTTPS webhook with optional HMAC-SHA256 signing (`X-Unbak-Signature-256`).
+    GenericWebhook,
+    /// Native Slack Incoming Webhook formatted with Slack Block Kit payloads.
+    SlackWebhook,
+}
+
+impl NotificationChannelKind {
+    /// Canonical lowercase snake_case representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GenericWebhook => "generic_webhook",
+            Self::SlackWebhook => "slack_webhook",
+        }
+    }
+}
+
+impl fmt::Display for NotificationChannelKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+fn default_notification_enabled() -> bool {
+    true
+}
+
+/// Persisted outbound notification channel configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationChannel {
+    /// Unique channel UUID.
+    pub id: Uuid,
+    /// Operator-chosen display name (for example `"Prod Ops Slack"`).
+    pub name: String,
+    /// Outbound payload/transport format (`generic_webhook` or `slack_webhook`).
+    pub kind: NotificationChannelKind,
+    /// Target HTTPS webhook URL (never contains embedded credentials).
+    pub url: String,
+    /// Subscribed real-time event kinds that trigger outbound delivery on this channel.
+    pub events: Vec<crate::events::RealtimeEventKind>,
+    /// Whether outbound delivery is currently enabled for this channel.
+    pub enabled: bool,
+    /// Optional envelope-encrypted secret reference used for HMAC-SHA256 signing of generic webhooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Uuid>,
+    /// UTC creation timestamp.
+    pub created_at: Timestamp,
+    /// UTC last-modification timestamp.
+    pub updated_at: Timestamp,
+}
+
+/// Request body for `POST /api/notifications/channels`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateNotificationChannelRequest {
+    /// Operator-chosen display name.
+    pub name: String,
+    /// Target format (`generic_webhook` or `slack_webhook`).
+    pub kind: NotificationChannelKind,
+    /// Target HTTPS endpoint URL.
+    pub url: String,
+    /// Subscribed real-time event kinds (must be non-empty).
+    pub events: Vec<crate::events::RealtimeEventKind>,
+    /// Whether the channel starts enabled (defaults to `true`).
+    #[serde(default = "default_notification_enabled")]
+    pub enabled: bool,
+    /// Optional envelope-encrypted signing secret ID (`keys:read` / `unbak-keys`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Uuid>,
+}
+
+/// Request body for `PATCH /api/notifications/channels/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateNotificationChannelRequest {
+    /// Optional updated display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional updated target kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<NotificationChannelKind>,
+    /// Optional updated target HTTPS URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Optional replacement list of subscribed event kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<crate::events::RealtimeEventKind>>,
+    /// Optional updated enabled toggle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Optional updated signing secret reference (`null` clears; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub secret_id: Option<Option<Uuid>>,
+}
+
+/// Response body for `DELETE /api/notifications/channels/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteNotificationChannelResponse {
+    /// Deleted channel UUID.
+    pub id: Uuid,
+    /// Always `true` when deletion succeeded.
+    pub deleted: bool,
+}
+
+/// Outcome status of an outbound notification delivery attempt sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationDeliveryStatus {
+    /// Remote endpoint returned a 2xx HTTP status code.
+    Delivered,
+    /// Delivery failed after exhausting retries or receiving a non-2xx error response.
+    Failed,
+    /// Delivery was rejected prior to opening a socket (or on redirect) by SSRF/security policy.
+    Blocked,
+}
+
+/// Recent outbound notification delivery record returned by `GET /api/notifications/deliveries`
+/// and `POST /api/notifications/channels/{id}/test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationDelivery {
+    /// Unique delivery UUID (also sent in `X-Unbak-Delivery`).
+    pub id: Uuid,
+    /// Target notification channel UUID.
+    pub channel_id: Uuid,
+    /// Channel display name captured at delivery time.
+    pub channel_name: String,
+    /// Channel transport format captured at delivery time.
+    pub channel_kind: NotificationChannelKind,
+    /// Source [`crate::events::RealtimeEvent`] UUID (or synthetic test event UUID).
+    pub event_id: Uuid,
+    /// Domain event kind that triggered this delivery.
+    pub event_kind: crate::events::RealtimeEventKind,
+    /// Whether this delivery was triggered manually via `POST /api/notifications/channels/{id}/test`.
+    pub is_test: bool,
+    /// Final delivery outcome (`delivered`, `failed`, or `blocked`).
+    pub status: NotificationDeliveryStatus,
+    /// Last HTTP status code observed from the remote endpoint, if a response was received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// Total number of attempts performed (`1..=4`, or `1` when blocked before connect).
+    pub attempts: u32,
+    /// Sanitized error or policy message when `status != delivered` (never contains secrets/PHI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<String>,
+    /// UTC timestamp when the final delivery attempt completed.
+    pub attempted_at: Timestamp,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2858,8 +3024,8 @@ mod tests {
             assert!(!role.default_permissions().is_empty());
         }
 
-        // All 17 permissions serialize with colon namespace and expose rich metadata.
-        assert_eq!(Permission::ALL.len(), 17);
+        // All 18 permissions serialize with colon namespace and expose rich metadata.
+        assert_eq!(Permission::ALL.len(), 18);
         for perm in Permission::ALL {
             let info = perm.info();
             assert_eq!(info.permission, perm);

@@ -4,6 +4,7 @@ import type { ScreenId } from '../components/AppShell';
 export type AccessTab = 'users' | 'roles';
 export type CatalogView = 'tree' | 'changes';
 export type ClassificationTab = 'queue' | 'rules';
+export type SecurityTab = 'audit' | 'notifications';
 
 const MAX_ROUTE_PARAM_LENGTH = 256;
 
@@ -18,7 +19,7 @@ interface RouteParams {
   pipelineId?: string;
   userId?: string;
   roleId?: string;
-  tab?: AccessTab | ClassificationTab;
+  tab?: AccessTab | ClassificationTab | SecurityTab;
   view?: CatalogView;
 }
 
@@ -63,7 +64,7 @@ const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]>
   pipelines: ['runId', 'pipelineId'],
   keys: [],
   users: ['tab', 'userId', 'roleId'],
-  security: [],
+  security: ['tab'],
   account: [],
 };
 
@@ -82,6 +83,7 @@ const VALID_SCREENS = new Set<ScreenId>([
 
 const VALID_ACCESS_TABS = new Set<AccessTab>(['users', 'roles']);
 const VALID_CLASSIFICATION_TABS = new Set<ClassificationTab>(['queue', 'rules']);
+const VALID_SECURITY_TABS = new Set<SecurityTab>(['audit', 'notifications']);
 const VALID_CATALOG_VIEWS = new Set<CatalogView>(['tree', 'changes']);
 
 export function isScreenId(value: string): value is ScreenId {
@@ -141,6 +143,8 @@ export function parseRoute(
         VALID_CLASSIFICATION_TABS.has(raw as ClassificationTab)
       ) {
         params.tab = raw as ClassificationTab;
+      } else if (screen === 'security' && VALID_SECURITY_TABS.has(raw as SecurityTab)) {
+        params.tab = raw as SecurityTab;
       }
     } else if (key === 'view') {
       if (VALID_CATALOG_VIEWS.has(raw as CatalogView)) {

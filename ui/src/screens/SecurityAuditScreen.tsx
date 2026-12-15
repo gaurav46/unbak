@@ -1,5 +1,13 @@
 import { memo, startTransition, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { AlertTriangle, CheckCircle2, Download, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
+import {
+  AlertTriangle,
+  Bell,
+  CheckCircle2,
+  Download,
+  Lock,
+  RefreshCw,
+  ShieldCheck,
+} from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
   useAuditLog,
@@ -12,12 +20,14 @@ import {
 import type { AuditEntry, PqcKeySummary } from '../api/types';
 import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
+import { NotificationChannelsPanel } from '../components/NotificationChannelsPanel';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
 import { formatTimestamp } from '../lib/format';
 import { shortFingerprint } from '../lib/pqcCommon';
 import { verifyAuditEntriesInWorker, type ClientAuditVerifyResult } from '../lib/pqcVerifyClient';
+import type { SecurityTab } from '../lib/router';
 
 const AUDIT_PAGE_SIZE = 100;
 
@@ -34,6 +44,9 @@ const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'discovery.fail',
   'key.create',
   'key.rotate',
+  'notification.channel.create',
+  'notification.channel.delete',
+  'notification.channel.update',
   'pipeline.create',
   'policy.create',
   'policy.version.approve',
@@ -66,6 +79,7 @@ const AUDIT_RESOURCE_OPTIONS: readonly string[] = [
   'connection',
   'discovery_job',
   'glossary',
+  'notification_channel',
   'pipeline',
   'policy',
   'policy_version',
@@ -90,13 +104,33 @@ const DEFAULT_AUDIT_ACTOR_ROLE_OPTIONS: readonly string[] = [
   'anonymous',
 ];
 
-export function SecurityAuditScreen() {
+interface SecurityAuditScreenProps {
+  selectedTab?: SecurityTab | null;
+  onSelectTab?: (tab: SecurityTab) => void;
+}
+
+export function SecurityAuditScreen({
+  selectedTab = null,
+  onSelectTab,
+}: SecurityAuditScreenProps = {}) {
   const currentUser = useCurrentUser();
   const { hasPermission } = useSession();
 
   const canManageKeys = hasPermission('keys:manage');
   const canReadAudit = hasPermission('audit:read');
+  const canManageNotifications = hasPermission('notifications:manage');
+  const canViewAuditTab = canManageKeys || canReadAudit;
   const canReadRoles = hasPermission('users:manage') || hasPermission('roles:manage');
+
+  const defaultTab: SecurityTab =
+    !canViewAuditTab && canManageNotifications ? 'notifications' : 'audit';
+  const [localTab, setLocalTab] = useState<SecurityTab>(selectedTab ?? defaultTab);
+  const activeTab: SecurityTab = selectedTab ?? localTab;
+
+  const handleSelectTab = (nextTab: SecurityTab) => {
+    setLocalTab(nextTab);
+    onSelectTab?.(nextTab);
+  };
 
   const pqcKeysQuery = usePqcKeys();
   const rotateKeys = useRotatePqcKeys();
@@ -356,7 +390,67 @@ export function SecurityAuditScreen() {
         )}
       </section>
 
-      {!canManageKeys && !canReadAudit ? (
+      {/* Segmented Security Tabs */}
+      {(canViewAuditTab || canManageNotifications) && (
+        <div
+          role="tablist"
+          aria-label="Security & Audit sections"
+          className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-slate-200 bg-slate-100/80 p-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'audit'}
+            onClick={() => handleSelectTab('audit')}
+            className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors ${
+              activeTab === 'audit'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+            Cryptography &amp; Audit
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'notifications'}
+            onClick={() => handleSelectTab('notifications')}
+            className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors ${
+              activeTab === 'notifications'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Bell className="h-3.5 w-3.5" aria-hidden="true" />
+            Alert Channels &amp; Webhooks
+          </button>
+        </div>
+      )}
+
+      {activeTab === 'notifications' ? (
+        canManageNotifications ? (
+          <NotificationChannelsPanel />
+        ) : (
+          <section className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <Lock className="h-5 w-5 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">
+                  Notification management permission required
+                </h2>
+                <p className="mt-1 text-sm text-slate-600">
+                  Managing outbound webhook and Slack alert channels requires{' '}
+                  <code className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">
+                    notifications:manage
+                  </code>{' '}
+                  (enforced server-side).
+                </p>
+              </div>
+            </div>
+          </section>
+        )
+      ) : !canManageKeys && !canReadAudit ? (
         <section className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
           <div className="flex items-start gap-3">
             <Lock className="h-5 w-5 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />

@@ -36,24 +36,27 @@ use crate::models::{
     CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
     ComplianceReport, Connection, ConnectionOverview, ConnectionTestResponse,
     CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
-    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
-    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    CreateUserRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
-    DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
-    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
-    HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    CreateConnectionRequest, CreateNotificationChannelRequest, CreatePipelineRequest,
+    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
+    CreateSinkRequest, CreateUserRequest, DeleteClassificationRulePackResponse,
+    DeleteConnectionResponse, DeleteNotificationChannelResponse, DeletePipelineResponse,
+    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
+    DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, HealthResponse,
+    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LineageEdge,
-    LoginRequest, LoginResponse, LogoutResponse, Permission, PermissionInfo, Pipeline, Policy,
-    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, ResetPasswordRequest, ResolveSchemaChangeRequest,
+    LoginRequest, LoginResponse, LogoutResponse, NotificationChannel, NotificationDelivery,
+    PartitionStatus, Permission, PermissionInfo, Pipeline, Policy, PolicyDecisionResponse,
+    PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcPublicKeysResponse, ResetPasswordRequest, ResolveSchemaChangeRequest,
     ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord,
     RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SchemaChange,
     SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
     StartRunRequest, TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest,
     UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest,
-    UpdateUserRequest, UpsertDocRequest, UserProfile,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
+use crate::notifications::{NotificationDispatcherConfig, send_test_notification};
 use crate::openapi::build_openapi_spec;
 use crate::probes::{ProbePolicy, probe_connection_with_policy, probe_sink_with_policy};
 use crate::store::{
@@ -505,6 +508,22 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/audit", get(list_audit))
         .route("/api/audit/export", get(export_audit))
         .route("/api/audit/verify", get(verify_audit))
+        .route(
+            "/api/notifications/channels",
+            get(list_notification_channels).post(create_notification_channel),
+        )
+        .route(
+            "/api/notifications/channels/{id}",
+            patch(update_notification_channel).delete(delete_notification_channel),
+        )
+        .route(
+            "/api/notifications/channels/{id}/test",
+            post(test_notification_channel),
+        )
+        .route(
+            "/api/notifications/deliveries",
+            get(list_notification_deliveries),
+        )
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             state.request_timeout,
@@ -2181,18 +2200,33 @@ async fn fail_partition(
 ) -> Result<Json<RunPartition>> {
     user.require_permission(Permission::RunsExecute)?;
     let partition = state.store.fail_partition(partition_row_id, req).await?;
+    let (event_kind, summary) = if partition.status == PartitionStatus::Failed {
+        (
+            RealtimeEventKind::RunFailed,
+            format!(
+                "Run {} failed after terminal partition {} failure",
+                &partition.run_id.to_string()[..8],
+                partition.partition_id
+            ),
+        )
+    } else {
+        (
+            RealtimeEventKind::RunUpdated,
+            format!(
+                "Partition {} failed for run {} (requeued for retry)",
+                partition.partition_id,
+                &partition.run_id.to_string()[..8]
+            ),
+        )
+    };
     emit_event(
         &state,
         &user,
-        RealtimeEventKind::RunUpdated,
+        event_kind,
         "run",
         partition.run_id.to_string(),
         Some(partition.id.to_string()),
-        format!(
-            "Partition {} failed for run {}",
-            partition.partition_id,
-            &partition.run_id.to_string()[..8]
-        ),
+        summary,
         None,
         EventSeverity::Warning,
     );
@@ -2674,6 +2708,96 @@ async fn verify_audit(
 ) -> Result<Json<AuditVerifyResponse>> {
     user.require_permission(Permission::AuditRead)?;
     Ok(Json(state.store.verify_audit_log().await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct NotificationDeliveriesQuery {
+    channel_id: Option<Uuid>,
+    limit: Option<usize>,
+}
+
+async fn list_notification_channels(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<NotificationChannel>>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    Ok(Json(state.store.list_notification_channels().await?))
+}
+
+async fn create_notification_channel(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<CreateNotificationChannelRequest>,
+) -> Result<(StatusCode, Json<NotificationChannel>)> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let created = state.store.create_notification_channel(&user, req).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_notification_channel(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(channel_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateNotificationChannelRequest>,
+) -> Result<Json<NotificationChannel>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let updated = state
+        .store
+        .update_notification_channel(&user, channel_id, req)
+        .await?;
+    Ok(Json(updated))
+}
+
+async fn delete_notification_channel(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(channel_id): ApiPath<Uuid>,
+) -> Result<Json<DeleteNotificationChannelResponse>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let deleted = state
+        .store
+        .delete_notification_channel(&user, channel_id)
+        .await?;
+    Ok(Json(deleted))
+}
+
+async fn test_notification_channel(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(channel_id): ApiPath<Uuid>,
+) -> Result<Json<NotificationDelivery>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let _permit = Arc::clone(&state.probe_semaphore)
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "too many concurrent outbound test requests in flight; retry shortly".to_owned(),
+            )
+        })?;
+    let channel = state.store.get_notification_channel(channel_id).await?;
+    let delivery = send_test_notification(
+        state.store.as_ref(),
+        &channel,
+        Some(user.id()),
+        user.profile.username.clone(),
+        user.primary_role_label(),
+        NotificationDispatcherConfig::production(state.probe_policy),
+    )
+    .await;
+    Ok(Json(delivery))
+}
+
+async fn list_notification_deliveries(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<NotificationDeliveriesQuery>,
+) -> Result<Json<Vec<NotificationDelivery>>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let deliveries = state
+        .store
+        .list_notification_deliveries(query.channel_id, query.limit)
+        .await?;
+    Ok(Json(deliveries))
 }
 
 #[cfg(test)]

@@ -891,7 +891,7 @@ fn validate_ipv6(v6: Ipv6Addr, policy: ProbePolicy) -> std::result::Result<(), &
     Ok(())
 }
 
-fn validate_probe_hostname(
+pub(crate) fn validate_probe_hostname(
     host: &str,
     policy: ProbePolicy,
 ) -> std::result::Result<(), &'static str> {
