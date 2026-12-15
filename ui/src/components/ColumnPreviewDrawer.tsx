@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { AlertTriangle, Eye, Info, Lock, ShieldAlert, X } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { previewPolicyColumns } from '../api/hooks';
@@ -36,6 +36,7 @@ export function ColumnPreviewDrawer({
   onClose,
 }: ColumnPreviewDrawerProps) {
   const drawerRef = useRef<HTMLElement>(null);
+  const unmaskHelpId = useId();
   const { hasPermission } = useSession();
   const canUnmask = hasPermission('samples:unmask');
 
@@ -403,7 +404,7 @@ export function ColumnPreviewDrawer({
                 </button>
               )}
             </div>
-            <p className="text-[11px] text-slate-600">
+            <p id={unmaskHelpId} className="text-[11px] text-slate-600">
               Requires a business reason and records a tamper-evident{' '}
               <span className="font-mono">sample.preview_unmasked</span> audit entry.
             </p>
@@ -412,7 +413,7 @@ export function ColumnPreviewDrawer({
                 <label className="block">
                   <span className="font-medium text-slate-700">Business reason</span>
                   <TextInput
-                    aria-label="Unmasked preview reason"
+                    aria-describedby={unmaskHelpId}
                     value={reasonInput}
                     onChange={(e) => {
                       setReasonInput(e.target.value);
