@@ -103,7 +103,7 @@ export function DeleteResourceDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-scrim/50 dark:bg-scrim/70 p-4"
       role="presentation"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !deleting) {
