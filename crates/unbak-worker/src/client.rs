@@ -11,10 +11,11 @@ use tokio_util::sync::CancellationToken;
 use unbak_core::{Sensitive, Zeroizing};
 use unbak_server::models::{
     CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
-    DiscoveryJob, FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatDiscoveryJobRequest,
-    HeartbeatRequest, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
-    LeasePartitionResponse, LeasedDiscoveryJob, PartitionWriteManifest, ReportedLineageEdge,
-    RunPartition,
+    CompleteProbeJobRequest, DiscoveryJob, FailDiscoveryJobRequest, FailPartitionRequest,
+    FailProbeJobRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LeaseProbeJobRequest,
+    LeaseProbeJobResponse, LeasedDiscoveryJob, LeasedProbeJob, PartitionWriteManifest, ProbeJob,
+    ProbeStepResult, ReportProbeProgressRequest, ReportedLineageEdge, RunPartition,
 };
 use uuid::Uuid;
 
@@ -158,6 +159,31 @@ pub trait DiscoveryLeaseClient: Send + Sync {
         worker_id: &str,
         error_detail: &str,
     ) -> Result<DiscoveryJob>;
+}
+
+/// Control-plane worker-dispatched connection/sink probe lease API client contract.
+#[async_trait]
+pub trait ProbeLeaseClient: Send + Sync {
+    /// Lease the next pending or expired probe job for `worker_id`.
+    async fn lease_next_probe(
+        &self,
+        worker_id: &str,
+        lease_ttl_secs: i64,
+    ) -> Result<Option<LeasedProbeJob>>;
+
+    /// Report intermediate probe stage results for an active leased probe job.
+    async fn report_probe_progress(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        steps: Vec<ProbeStepResult>,
+    ) -> Result<ProbeJob>;
+
+    /// Complete a leased probe job with the worker's verified stage results.
+    async fn complete_probe(&self, job_id: Uuid, req: CompleteProbeJobRequest) -> Result<ProbeJob>;
+
+    /// Report a sanitized probe failure for `job_id`.
+    async fn fail_probe(&self, job_id: Uuid, req: FailProbeJobRequest) -> Result<ProbeJob>;
 }
 
 /// HTTP client implementing [`PartitionLeaseClient`] against `unbak-server` over `rustls`.
@@ -743,6 +769,60 @@ impl DiscoveryLeaseClient for HttpLeaseClient {
         self.post_json(
             "fail_discovery",
             &format!("/api/worker/discovery/{job_id}/fail"),
+            &req,
+        )
+        .await
+    }
+}
+
+#[async_trait]
+impl ProbeLeaseClient for HttpLeaseClient {
+    async fn lease_next_probe(
+        &self,
+        worker_id: &str,
+        lease_ttl_secs: i64,
+    ) -> Result<Option<LeasedProbeJob>> {
+        let req = LeaseProbeJobRequest {
+            worker_id: worker_id.to_owned(),
+            lease_ttl_secs: Some(lease_ttl_secs),
+        };
+        let resp: LeaseProbeJobResponse = self
+            .post_json("lease_next_probe", "/api/worker/probes/lease", &req)
+            .await?;
+        Ok(resp.lease)
+    }
+
+    async fn report_probe_progress(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        steps: Vec<ProbeStepResult>,
+    ) -> Result<ProbeJob> {
+        let req = ReportProbeProgressRequest {
+            worker_id: worker_id.to_owned(),
+            steps,
+        };
+        self.post_json(
+            "report_probe_progress",
+            &format!("/api/worker/probes/{job_id}/progress"),
+            &req,
+        )
+        .await
+    }
+
+    async fn complete_probe(&self, job_id: Uuid, req: CompleteProbeJobRequest) -> Result<ProbeJob> {
+        self.post_json(
+            "complete_probe",
+            &format!("/api/worker/probes/{job_id}/complete"),
+            &req,
+        )
+        .await
+    }
+
+    async fn fail_probe(&self, job_id: Uuid, req: FailProbeJobRequest) -> Result<ProbeJob> {
+        self.post_json(
+            "fail_probe",
+            &format!("/api/worker/probes/{job_id}/fail"),
             &req,
         )
         .await

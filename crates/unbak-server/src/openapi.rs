@@ -501,9 +501,15 @@ fn build_paths() -> Value {
         "/api/sinks/{id}/test",
         json!({
             "post": with_429_response(
-                op("testSink", "sinks", "Run a bounded synchronous test probe for a registered target sink (connections:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("ConnectionTestResponse")),
-                "Synchronous test probe concurrency limit reached; retry shortly"
+                op("testSink", "sinks", "Run a worker-dispatched test probe for a registered target sink (connections:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("ConnectionTestResponse")),
+                "Test probe concurrency limit reached; retry shortly"
             )
+        }),
+    );
+    add(
+        "/api/probe-jobs/{job_id}",
+        json!({
+            "get": op("getProbeJob", "connections", "Fetch the current state of a worker-dispatched connection or sink probe job (connections:manage)", true, json!([job_id_param.clone()]), None, "200", ref_schema("ProbeJob"))
         }),
     );
     add(
@@ -542,13 +548,27 @@ fn build_paths() -> Value {
             "get": op(
                 "listSchemaChanges",
                 "catalog",
-                "List persisted schema drift records with optional connection, snapshot, status, and severity filters (catalog:read)",
+                "List persisted schema drift records with optional connection, snapshot, status, severity, and pagination filters (catalog:read)",
                 true,
                 json!([
                     { "name": "connection_id", "in": "query", "required": false, "schema": { "type": "string", "format": "uuid" } },
                     { "name": "snapshot_id", "in": "query", "required": false, "schema": { "type": "string", "format": "uuid" } },
                     { "name": "status", "in": "query", "required": false, "schema": ref_schema("SchemaChangeStatus") },
-                    { "name": "severity", "in": "query", "required": false, "schema": ref_schema("SchemaChangeSeverity") }
+                    { "name": "severity", "in": "query", "required": false, "schema": ref_schema("SchemaChangeSeverity") },
+                    {
+                        "name": "limit",
+                        "in": "query",
+                        "required": false,
+                        "description": "Maximum number of schema changes to return (default 100, max 500)",
+                        "schema": { "type": "integer", "minimum": 1, "maximum": 500 }
+                    },
+                    {
+                        "name": "offset",
+                        "in": "query",
+                        "required": false,
+                        "description": "Zero-based starting offset into the canonical schema-change ordering (default 0)",
+                        "schema": { "type": "integer", "minimum": 0 }
+                    }
                 ]),
                 None,
                 "200",
@@ -644,10 +664,90 @@ fn build_paths() -> Value {
         json!({ "post": op("unmaskSample", "classification", "Unmask sample values (samples:unmask; mandatory reason, audited)", true, json!([id_param.clone()]), Some(req_body("UnmaskSampleRequest")), "200", ref_schema("UnmaskSampleResponse")) }),
     );
     add(
+        "/api/approvals/queue",
+        json!({
+            "get": op(
+                "listApprovalQueue",
+                "policies",
+                "List aggregated approval queue entries with current and previous policy version exports",
+                true,
+                json!([
+                    {
+                        "name": "show_all",
+                        "in": "query",
+                        "required": false,
+                        "description": "Include decided and draft policy versions in addition to in_review versions (defaults to false)",
+                        "schema": { "type": "boolean", "default": false }
+                    },
+                    {
+                        "name": "include_policy_id",
+                        "in": "query",
+                        "required": false,
+                        "style": "form",
+                        "explode": true,
+                        "description": "Optional policy IDs to include in addition to in_review policies (repeatable)",
+                        "schema": { "type": "array", "items": { "type": "string", "format": "uuid" } }
+                    },
+                    {
+                        "name": "version_id",
+                        "in": "query",
+                        "required": false,
+                        "description": "Optional policy version ID to resolve and include directly (for version-only deep links)",
+                        "schema": { "type": "string", "format": "uuid" }
+                    }
+                ]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("ApprovalQueueEntry") })
+            )
+        }),
+    );
+    add(
         "/api/policies",
         json!({
-            "get": op("listPolicies", "policies", "List governance policies", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("Policy") })),
+            "get": op(
+                "listPolicies",
+                "policies",
+                "List governance policies (active only by default; pass include_archived=true to include soft-archived policies)",
+                true,
+                json!([
+                    {
+                        "name": "include_archived",
+                        "in": "query",
+                        "required": false,
+                        "description": "Include soft-archived policies when true (defaults to false)",
+                        "schema": { "type": "boolean" }
+                    }
+                ]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("Policy") })
+            ),
             "post": op("createPolicy", "policies", "Create a governance policy (policies:author)", true, json!([]), Some(req_body("CreatePolicyRequest")), "201", ref_schema("Policy"))
+        }),
+    );
+    add(
+        "/api/policies/{id}",
+        json!({
+            "patch": op("updatePolicy", "policies", "Update policy metadata or bindings on an active policy (policies:author)", true, json!([id_param.clone()]), Some(req_body("UpdatePolicyRequest")), "200", ref_schema("Policy"))
+        }),
+    );
+    add(
+        "/api/policies/{id}/clone",
+        json!({
+            "post": op("clonePolicy", "policies", "Atomically clone a policy and optionally copy rules as draft v1 (policies:author)", true, json!([id_param.clone()]), Some(req_body("ClonePolicyRequest")), "201", ref_schema("Policy"))
+        }),
+    );
+    add(
+        "/api/policies/{id}/archive",
+        json!({
+            "post": op("archivePolicy", "policies", "Soft-archive an unbound policy with no active runs (policies:author)", true, json!([id_param.clone()]), None, "200", ref_schema("Policy"))
+        }),
+    );
+    add(
+        "/api/policies/{id}/restore",
+        json!({
+            "post": op("restorePolicy", "policies", "Restore a soft-archived policy (policies:author)", true, json!([id_param.clone()]), None, "200", ref_schema("Policy"))
         }),
     );
     add(
@@ -860,6 +960,10 @@ fn build_paths() -> Value {
         json!({ "post": op("abortRun", "runs", "Abort an uncommitted run (runs:execute)", true, json!([id_param.clone()]), Some(req_body("AbortRunRequest")), "200", ref_schema("Run")) }),
     );
     add(
+        "/api/runs/{id}/retry-failed",
+        json!({ "post": op("retryFailedPartitions", "runs", "Retry failed partitions in place on a failed run (runs:execute)", true, json!([id_param.clone()]), Some(req_body("RetryFailedPartitionsRequest")), "200", ref_schema("Run")) }),
+    );
+    add(
         "/api/runs/{id}/compliance-report",
         json!({ "get": op("getComplianceReport", "runs", "Get the immutable compliance report for a committed run", true, json!([id_param.clone()]), None, "200", ref_schema("ComplianceReport")) }),
     );
@@ -897,7 +1001,23 @@ fn build_paths() -> Value {
     );
     add(
         "/api/worker/discovery/{job_id}/fail",
-        json!({ "post": op("failDiscoveryJob", "worker", "Mark a leased discovery job failed with a sanitized error diagnostic (runs:execute)", true, json!([job_id_param]), Some(req_body("FailDiscoveryJobRequest")), "200", ref_schema("DiscoveryJob")) }),
+        json!({ "post": op("failDiscoveryJob", "worker", "Mark a leased discovery job failed with a sanitized error diagnostic (runs:execute)", true, json!([job_id_param.clone()]), Some(req_body("FailDiscoveryJobRequest")), "200", ref_schema("DiscoveryJob")) }),
+    );
+    add(
+        "/api/worker/probes/lease",
+        json!({ "post": op("leaseProbeJob", "worker", "Lease the next pending or expired connection/sink probe job for a worker with only the KEK-wrapped secret payload (runs:execute)", true, json!([]), Some(req_body("LeaseProbeJobRequest")), "200", ref_schema("LeaseProbeJobResponse")) }),
+    );
+    add(
+        "/api/worker/probes/{job_id}/progress",
+        json!({ "post": op("reportProbeProgress", "worker", "Report intermediate stage progress for a leased probe job (runs:execute)", true, json!([job_id_param.clone()]), Some(req_body("ReportProbeProgressRequest")), "200", ref_schema("ProbeJob")) }),
+    );
+    add(
+        "/api/worker/probes/{job_id}/complete",
+        json!({ "post": op("completeProbeJob", "worker", "Complete a leased probe job with per-stage verification results (runs:execute)", true, json!([job_id_param.clone()]), Some(req_body("CompleteProbeJobRequest")), "200", ref_schema("ProbeJob")) }),
+    );
+    add(
+        "/api/worker/probes/{job_id}/fail",
+        json!({ "post": op("failProbeJob", "worker", "Mark a leased probe job failed with a sanitized error diagnostic (runs:execute)", true, json!([job_id_param]), Some(req_body("FailProbeJobRequest")), "200", ref_schema("ProbeJob")) }),
     );
     add(
         "/api/keys",
@@ -964,6 +1084,13 @@ fn build_paths() -> Value {
             "in": "query",
             "required": false,
             "description": "Filter by target resource kind (case-insensitive, e.g. policy, run)",
+            "schema": { "type": "string" }
+        },
+        {
+            "name": "resource_id",
+            "in": "query",
+            "required": false,
+            "description": "Filter by exact target resource ID (case-insensitive, e.g. policy UUID or table name)",
             "schema": { "type": "string" }
         },
         {
@@ -1106,6 +1233,89 @@ fn build_paths() -> Value {
             ))
         }),
     );
+    add(
+        "/api/notifications/channels",
+        json!({
+            "get": op(
+                "listNotificationChannels",
+                "notifications",
+                "List configured outbound Slack and HTTPS webhook alert channels (notifications:manage)",
+                true,
+                json!([]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("NotificationChannel") })
+            ),
+            "post": op(
+                "createNotificationChannel",
+                "notifications",
+                "Create an outbound Slack or signed HTTPS webhook alert channel (notifications:manage)",
+                true,
+                json!([]),
+                Some(json_content(ref_schema("CreateNotificationChannelRequest"))),
+                "201",
+                ref_schema("NotificationChannel")
+            )
+        }),
+    );
+    add(
+        "/api/notifications/channels/{id}",
+        json!({
+            "patch": op(
+                "updateNotificationChannel",
+                "notifications",
+                "Update or toggle an outbound alert channel (notifications:manage)",
+                true,
+                json!([{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }]),
+                Some(json_content(ref_schema("UpdateNotificationChannelRequest"))),
+                "200",
+                ref_schema("NotificationChannel")
+            ),
+            "delete": op(
+                "deleteNotificationChannel",
+                "notifications",
+                "Delete an outbound alert channel (notifications:manage)",
+                true,
+                json!([{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }]),
+                None,
+                "200",
+                ref_schema("DeleteNotificationChannelResponse")
+            )
+        }),
+    );
+    add(
+        "/api/notifications/channels/{id}/test",
+        json!({
+            "post": with_rate_limit_response(op(
+                "testNotificationChannel",
+                "notifications",
+                "Send a synchronous SSRF-checked test alert to an outbound channel and record the delivery outcome (notifications:manage)",
+                true,
+                json!([{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }]),
+                None,
+                "200",
+                ref_schema("NotificationDelivery")
+            ))
+        }),
+    );
+    add(
+        "/api/notifications/deliveries",
+        json!({
+            "get": op(
+                "listNotificationDeliveries",
+                "notifications",
+                "List recent outbound notification deliveries ordered newest-first (notifications:manage)",
+                true,
+                json!([
+                    { "name": "channel_id", "in": "query", "required": false, "schema": { "type": "string", "format": "uuid" } },
+                    { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 500 } }
+                ]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("NotificationDelivery") })
+            )
+        }),
+    );
 
     Value::Object(paths)
 }
@@ -1153,7 +1363,8 @@ fn build_schemas() -> Value {
                 "keys:manage",
                 "audit:read",
                 "users:manage",
-                "roles:manage"
+                "roles:manage",
+                "notifications:manage"
             ]
         }),
     );
@@ -1501,7 +1712,8 @@ fn build_schemas() -> Value {
                 "current_password": { "type": ["string", "null"], "format": "password" },
                 "pqc_encrypted_current_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] },
                 "new_password": { "type": ["string", "null"], "format": "password" },
-                "pqc_encrypted_new_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }
+                "pqc_encrypted_new_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] },
+                "revoke_api_tokens": { "type": "boolean", "default": false }
             }
         }),
     );
@@ -1509,7 +1721,7 @@ fn build_schemas() -> Value {
         "ChangePasswordResponse",
         json!({
             "type": "object",
-            "required": ["access_token", "token_type", "expires_at", "pqc_transport", "token_signature_algorithm", "revoked_sessions", "user"],
+            "required": ["access_token", "token_type", "expires_at", "pqc_transport", "token_signature_algorithm", "revoked_sessions", "revoked_api_tokens", "user"],
             "properties": {
                 "access_token": { "type": "string" },
                 "token_type": { "type": "string" },
@@ -1517,6 +1729,7 @@ fn build_schemas() -> Value {
                 "pqc_transport": { "type": "string" },
                 "token_signature_algorithm": { "type": "string" },
                 "revoked_sessions": { "type": "integer", "minimum": 0 },
+                "revoked_api_tokens": { "type": "integer", "minimum": 0 },
                 "user": ref_schema("UserProfile")
             }
         }),
@@ -1735,7 +1948,7 @@ fn build_schemas() -> Value {
         "ProbeStepStatus",
         json!({
             "type": "string",
-            "enum": ["pass", "warning", "fatal"]
+            "enum": ["pass", "warning", "skipped", "fatal"]
         }),
     );
     add(
@@ -1761,7 +1974,129 @@ fn build_schemas() -> Value {
                 "ok": { "type": "boolean" },
                 "status": ref_schema("ProbeStepStatus"),
                 "total_latency_ms": { "type": "integer", "minimum": 0 },
+                "steps": { "type": "array", "items": ref_schema("ProbeStepResult") },
+                "job_id": { "type": ["string", "null"], "format": "uuid" },
+                "worker_id": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "ProbeJobTargetKind",
+        json!({
+            "type": "string",
+            "enum": ["connection", "sink"]
+        }),
+    );
+    add(
+        "ProbeJobStatus",
+        json!({
+            "type": "string",
+            "enum": ["pending", "leased", "completed", "failed"]
+        }),
+    );
+    add(
+        "ProbeJobTargetSpec",
+        json!({
+            "type": "object",
+            "required": ["target_kind", "connector_kind", "config"],
+            "properties": {
+                "target_kind": ref_schema("ProbeJobTargetKind"),
+                "target_id": { "type": ["string", "null"], "format": "uuid" },
+                "connector_kind": { "type": "string" },
+                "config": { "type": "object", "additionalProperties": true },
+                "object_store_url": { "type": ["string", "null"] },
+                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "ProbeJob",
+        json!({
+            "type": "object",
+            "required": ["id", "target_kind", "connector_kind", "status", "steps", "created_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "target_kind": ref_schema("ProbeJobTargetKind"),
+                "target_id": { "type": ["string", "null"], "format": "uuid" },
+                "connector_kind": { "type": "string" },
+                "status": ref_schema("ProbeJobStatus"),
+                "requested_by": { "type": ["string", "null"], "format": "uuid" },
+                "lease_owner": { "type": ["string", "null"] },
+                "lease_expires_at": { "type": ["string", "null"], "format": "date-time" },
+                "steps": { "type": "array", "items": ref_schema("ProbeStepResult") },
+                "result": { "oneOf": [ref_schema("ConnectionTestResponse"), { "type": "null" }] },
+                "error_detail": { "type": ["string", "null"] },
+                "created_at": { "type": "string", "format": "date-time" },
+                "started_at": { "type": ["string", "null"], "format": "date-time" },
+                "finished_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "LeaseProbeJobRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 120 }
+            }
+        }),
+    );
+    add(
+        "LeasedProbeJob",
+        json!({
+            "type": "object",
+            "required": ["job", "target"],
+            "properties": {
+                "job": ref_schema("ProbeJob"),
+                "target": ref_schema("ProbeJobTargetSpec"),
+                "wrapped_secret": { "type": ["object", "null"], "additionalProperties": true }
+            }
+        }),
+    );
+    add(
+        "LeaseProbeJobResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "lease": { "oneOf": [ref_schema("LeasedProbeJob"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "ReportProbeProgressRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id", "steps"],
+            "properties": {
+                "worker_id": { "type": "string" },
                 "steps": { "type": "array", "items": ref_schema("ProbeStepResult") }
+            }
+        }),
+    );
+    add(
+        "CompleteProbeJobRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id", "steps", "total_latency_ms"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "steps": { "type": "array", "items": ref_schema("ProbeStepResult") },
+                "total_latency_ms": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "FailProbeJobRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id", "error_detail"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "error_detail": { "type": "string" },
+                "steps": { "type": "array", "items": ref_schema("ProbeStepResult") },
+                "total_latency_ms": { "type": "integer", "minimum": 0 }
             }
         }),
     );
@@ -2154,7 +2489,10 @@ fn build_schemas() -> Value {
                 "created_by": { "type": "string", "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
                 "latest_version": { "type": "integer", "minimum": 0 },
-                "latest_version_state": { "anyOf": [ref_schema("PolicyVersionState"), { "type": "null" }] }
+                "latest_version_state": { "anyOf": [ref_schema("PolicyVersionState"), { "type": "null" }] },
+                "latest_approved_version": { "anyOf": [{ "type": "integer", "minimum": 1 }, { "type": "null" }] },
+                "archived_at": { "type": ["string", "null"], "format": "date-time" },
+                "archived_by": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -2170,6 +2508,36 @@ fn build_schemas() -> Value {
                 "sink_id": { "type": "string", "format": "uuid" },
                 "environment": ref_schema("PolicyEnvironment"),
                 "target_mode": ref_schema("TargetMode")
+            }
+        }),
+    );
+    add(
+        "UpdatePolicyRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": ["string", "null"] },
+                "description": { "type": ["string", "null"] },
+                "connection_id": { "type": ["string", "null"], "format": "uuid" },
+                "sink_id": { "type": ["string", "null"], "format": "uuid" },
+                "environment": { "anyOf": [ref_schema("PolicyEnvironment"), { "type": "null" }] },
+                "target_mode": { "anyOf": [ref_schema("TargetMode"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "ClonePolicyRequest",
+        json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string" },
+                "description": { "type": ["string", "null"] },
+                "environment": { "anyOf": [ref_schema("PolicyEnvironment"), { "type": "null" }] },
+                "sink_id": { "type": ["string", "null"], "format": "uuid" },
+                "target_mode": { "anyOf": [ref_schema("TargetMode"), { "type": "null" }] },
+                "copy_rules": { "type": "boolean" },
+                "source_version": { "type": ["integer", "null"], "minimum": 1 }
             }
         }),
     );
@@ -2248,6 +2616,18 @@ fn build_schemas() -> Value {
                 "policy": ref_schema("Policy"),
                 "version": ref_schema("PolicyVersion"),
                 "approvals": { "type": "array", "items": ref_schema("ApprovalRecord") }
+            }
+        }),
+    );
+    add(
+        "ApprovalQueueEntry",
+        json!({
+            "type": "object",
+            "required": ["policy", "current"],
+            "properties": {
+                "policy": ref_schema("Policy"),
+                "current": ref_schema("PolicyExport"),
+                "previous": { "anyOf": [ref_schema("PolicyExport"), { "type": "null" }] }
             }
         }),
     );
@@ -2630,6 +3010,23 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "RetryFailedPartitionsRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "partition_ids": {
+                    "type": ["array", "null"],
+                    "items": { "type": "string" }
+                },
+                "additional_attempts": {
+                    "type": ["integer", "null"],
+                    "minimum": 1,
+                    "maximum": 100
+                }
+            }
+        }),
+    );
+    add(
         "LeasePartitionRequest",
         json!({
             "type": "object",
@@ -2806,6 +3203,7 @@ fn build_schemas() -> Value {
                 "sink_deleted",
                 "snapshot_discovered",
                 "discovery_job_updated",
+                "probe_job_updated",
                 "schema_drift_detected",
                 "catalog_doc_updated",
                 "classification_reviewed",
@@ -2814,6 +3212,9 @@ fn build_schemas() -> Value {
                 "classification_rule_pack_deleted",
                 "sample_unmasked",
                 "policy_created",
+                "policy_updated",
+                "policy_archived",
+                "policy_restored",
                 "policy_version_created",
                 "policy_version_submitted",
                 "policy_version_approved",
@@ -2824,6 +3225,7 @@ fn build_schemas() -> Value {
                 "run_started",
                 "run_updated",
                 "run_committed",
+                "run_failed",
                 "run_aborted",
                 "user_created",
                 "user_updated",
@@ -2844,6 +3246,122 @@ fn build_schemas() -> Value {
         json!({
             "type": "string",
             "enum": ["info", "success", "warning"]
+        }),
+    );
+    add(
+        "RealtimeEventRouteContext",
+        json!({
+            "type": "object",
+            "properties": {
+                "connection_id": { "type": ["string", "null"], "format": "uuid" },
+                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "table": { "type": ["string", "null"] },
+                "column": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "NotificationChannelKind",
+        json!({
+            "type": "string",
+            "enum": ["generic_webhook", "slack_webhook"]
+        }),
+    );
+    add(
+        "NotificationChannel",
+        json!({
+            "type": "object",
+            "required": ["id", "name", "kind", "url", "events", "enabled", "created_at", "updated_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "kind": ref_schema("NotificationChannelKind"),
+                "url": { "type": "string", "format": "uri" },
+                "events": { "type": "array", "items": ref_schema("RealtimeEventKind") },
+                "enabled": { "type": "boolean" },
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CreateNotificationChannelRequest",
+        json!({
+            "type": "object",
+            "required": ["name", "kind", "url", "events"],
+            "properties": {
+                "name": { "type": "string" },
+                "kind": ref_schema("NotificationChannelKind"),
+                "url": { "type": "string", "format": "uri" },
+                "events": { "type": "array", "items": ref_schema("RealtimeEventKind"), "minItems": 1 },
+                "enabled": { "type": "boolean", "default": true },
+                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "UpdateNotificationChannelRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": ["string", "null"] },
+                "kind": { "oneOf": [ref_schema("NotificationChannelKind"), { "type": "null" }] },
+                "url": { "type": ["string", "null"], "format": "uri" },
+                "events": { "type": ["array", "null"], "items": ref_schema("RealtimeEventKind") },
+                "enabled": { "type": ["boolean", "null"] },
+                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "DeleteNotificationChannelResponse",
+        json!({
+            "type": "object",
+            "required": ["id", "deleted"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "deleted": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "NotificationDeliveryStatus",
+        json!({
+            "type": "string",
+            "enum": ["delivered", "failed", "blocked"]
+        }),
+    );
+    add(
+        "NotificationDelivery",
+        json!({
+            "type": "object",
+            "required": [
+                "id",
+                "channel_id",
+                "channel_name",
+                "channel_kind",
+                "event_id",
+                "event_kind",
+                "is_test",
+                "status",
+                "attempts",
+                "attempted_at"
+            ],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "channel_id": { "type": "string", "format": "uuid" },
+                "channel_name": { "type": "string" },
+                "channel_kind": ref_schema("NotificationChannelKind"),
+                "event_id": { "type": "string", "format": "uuid" },
+                "event_kind": ref_schema("RealtimeEventKind"),
+                "is_test": { "type": "boolean" },
+                "status": ref_schema("NotificationDeliveryStatus"),
+                "http_status": { "type": ["integer", "null"], "minimum": 100, "maximum": 599 },
+                "attempts": { "type": "integer", "minimum": 1 },
+                "error_detail": { "type": ["string", "null"] },
+                "attempted_at": { "type": "string", "format": "date-time" }
+            }
         }),
     );
     add(
@@ -2876,6 +3394,7 @@ fn build_schemas() -> Value {
                 "resource_kind": { "type": "string" },
                 "resource_id": { "type": "string" },
                 "parent_id": { "type": ["string", "null"] },
+                "route_context": { "anyOf": [ref_schema("RealtimeEventRouteContext"), { "type": "null" }] },
                 "summary": { "type": "string" },
                 "affected_user_ids": {
                     "type": ["array", "null"],

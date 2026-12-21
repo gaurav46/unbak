@@ -90,6 +90,13 @@ pub const MIGRATION_0011_UP: &str =
 pub const MIGRATION_0011_DOWN: &str =
     include_str!("../../../migrations/0011_custom_rule_packs.down.sql");
 
+/// Embedded SQL for `migrations/0012_policy_archive.up.sql`.
+pub const MIGRATION_0012_UP: &str = include_str!("../../../migrations/0012_policy_archive.up.sql");
+
+/// Embedded SQL for `migrations/0012_policy_archive.down.sql`.
+pub const MIGRATION_0012_DOWN: &str =
+    include_str!("../../../migrations/0012_policy_archive.down.sql");
+
 /// List all persisted custom sensitivity rule packs in deterministic creation order.
 pub const LIST_CUSTOM_RULE_PACKS_SQL: &str = r#"
 SELECT id, name, version, description, rules, enabled,
@@ -275,10 +282,11 @@ RETURNING seq, id, occurred_at, actor_id, actor_role, action,
 /// - `$2`: optional `actor_role` (`TEXT`, nullable, case-insensitive exact match)
 /// - `$3`: optional `action` prefix (`TEXT`, nullable, matched via `starts_with(action, $3)`)
 /// - `$4`: optional `resource_kind` (`TEXT`, nullable, case-insensitive exact match)
-/// - `$5`: optional `from` inclusive UTC timestamp (`TIMESTAMPTZ`, nullable)
-/// - `$6`: optional `to` inclusive UTC timestamp (`TIMESTAMPTZ`, nullable)
-/// - `$7`: `limit` (`BIGINT`)
-/// - `$8`: `offset` (`BIGINT`)
+/// - `$5`: optional `resource_id` (`TEXT`, nullable, case-insensitive exact match)
+/// - `$6`: optional `from` inclusive UTC timestamp (`TIMESTAMPTZ`, nullable)
+/// - `$7`: optional `to` inclusive UTC timestamp (`TIMESTAMPTZ`, nullable)
+/// - `$8`: `limit` (`BIGINT`)
+/// - `$9`: `offset` (`BIGINT`)
 pub const LIST_AUDIT_LOG_SQL: &str = r#"
 SELECT seq, id, occurred_at, actor_id, actor_role, action,
        resource_kind, resource_id, metadata, prev_hash, entry_hash,
@@ -288,11 +296,12 @@ WHERE ($1::uuid IS NULL OR actor_id = $1)
   AND ($2::text IS NULL OR lower(actor_role) = lower($2))
   AND ($3::text IS NULL OR starts_with(action, $3))
   AND ($4::text IS NULL OR lower(resource_kind) = lower($4))
-  AND ($5::timestamptz IS NULL OR occurred_at >= $5)
-  AND ($6::timestamptz IS NULL OR occurred_at <= $6)
+  AND ($5::text IS NULL OR lower(resource_id) = lower($5))
+  AND ($6::timestamptz IS NULL OR occurred_at >= $6)
+  AND ($7::timestamptz IS NULL OR occurred_at <= $7)
 ORDER BY seq ASC
-LIMIT $7
-OFFSET $8;
+LIMIT $8
+OFFSET $9;
 "#;
 
 /// Count audit log entries matching the same optional filter predicates as [`LIST_AUDIT_LOG_SQL`].
@@ -303,8 +312,9 @@ WHERE ($1::uuid IS NULL OR actor_id = $1)
   AND ($2::text IS NULL OR lower(actor_role) = lower($2))
   AND ($3::text IS NULL OR starts_with(action, $3))
   AND ($4::text IS NULL OR lower(resource_kind) = lower($4))
-  AND ($5::timestamptz IS NULL OR occurred_at >= $5)
-  AND ($6::timestamptz IS NULL OR occurred_at <= $6);
+  AND ($5::text IS NULL OR lower(resource_id) = lower($5))
+  AND ($6::timestamptz IS NULL OR occurred_at >= $6)
+  AND ($7::timestamptz IS NULL OR occurred_at <= $7);
 "#;
 
 /// Resolve effective permissions for a user in PostgreSQL (`(role_permissions U grants) \ denies`).
@@ -545,13 +555,15 @@ DO NOTHING
 RETURNING *;
 "#;
 
-/// List persisted schema changes with optional connection, snapshot, status, and severity filters.
+/// List persisted schema changes with optional connection, snapshot, status, severity, and pagination filters.
 ///
 /// Parameters:
 /// - `$1`: optional `connection_id` (`UUID`, nullable)
 /// - `$2`: optional `snapshot_id` (`UUID`, nullable)
 /// - `$3`: optional `status` (`TEXT`, nullable)
 /// - `$4`: optional `severity` (`TEXT`, nullable)
+/// - `$5`: `limit` (`BIGINT`)
+/// - `$6`: `offset` (`BIGINT`)
 pub const LIST_SCHEMA_CHANGES_SQL: &str = r#"
 SELECT id, connection_id, previous_snapshot_id, snapshot_id,
        schema_name, table_name, column_name, change_kind, severity, status,
@@ -567,7 +579,10 @@ ORDER BY detected_at DESC,
          CASE severity WHEN 'breaking' THEN 0 ELSE 1 END ASC,
          schema_name ASC,
          table_name ASC,
-         COALESCE(column_name, '') ASC;
+         COALESCE(column_name, '') ASC,
+         id ASC
+LIMIT $5
+OFFSET $6;
 "#;
 
 /// Update resolution status (`acknowledged` or `resolved`) for a schema change record.
@@ -737,12 +752,14 @@ mod tests {
         assert!(MIGRATION_0006_DOWN.contains("DROP INDEX IF EXISTS idx_audit_log_actor_id_seq;"));
         assert!(LIST_AUDIT_LOG_SQL.contains("FROM audit_log"));
         assert!(LIST_AUDIT_LOG_SQL.contains("starts_with(action, $3)"));
+        assert!(LIST_AUDIT_LOG_SQL.contains("lower(resource_id) = lower($5)"));
         assert!(!LIST_AUDIT_LOG_SQL.contains("LIKE"));
         assert!(LIST_AUDIT_LOG_SQL.contains("ORDER BY seq ASC"));
-        assert!(LIST_AUDIT_LOG_SQL.contains("LIMIT $7"));
-        assert!(LIST_AUDIT_LOG_SQL.contains("OFFSET $8"));
+        assert!(LIST_AUDIT_LOG_SQL.contains("LIMIT $8"));
+        assert!(LIST_AUDIT_LOG_SQL.contains("OFFSET $9"));
         assert!(COUNT_AUDIT_LOG_SQL.contains("SELECT COUNT(*) AS total"));
         assert!(COUNT_AUDIT_LOG_SQL.contains("starts_with(action, $3)"));
+        assert!(COUNT_AUDIT_LOG_SQL.contains("lower(resource_id) = lower($5)"));
         assert!(!COUNT_AUDIT_LOG_SQL.contains("LIKE"));
 
         // Migration 0007: composite runs listing indexes and clean rollback.
@@ -786,6 +803,9 @@ mod tests {
         assert!(INSERT_SCHEMA_CHANGE_SQL.contains("INSERT INTO schema_changes"));
         assert!(INSERT_SCHEMA_CHANGE_SQL.contains("DO NOTHING"));
         assert!(LIST_SCHEMA_CHANGES_SQL.contains("FROM schema_changes"));
+        assert!(LIST_SCHEMA_CHANGES_SQL.contains("id ASC"));
+        assert!(LIST_SCHEMA_CHANGES_SQL.contains("LIMIT $5"));
+        assert!(LIST_SCHEMA_CHANGES_SQL.contains("OFFSET $6"));
         assert!(RESOLVE_SCHEMA_CHANGE_SQL.contains("UPDATE schema_changes"));
 
         // Migration 0011: custom sensitivity rule packs and `classifications:rules_manage`.
@@ -799,6 +819,17 @@ mod tests {
         assert!(INSERT_CUSTOM_RULE_PACK_SQL.contains("INSERT INTO custom_rule_packs"));
         assert!(UPDATE_CUSTOM_RULE_PACK_SQL.contains("UPDATE custom_rule_packs"));
         assert!(DELETE_CUSTOM_RULE_PACK_SQL.contains("DELETE FROM custom_rule_packs"));
+
+        // Migration 0012: soft-archive metadata on policies and active-only name uniqueness.
+        assert!(MIGRATION_0012_UP.contains("ADD COLUMN archived_at TIMESTAMPTZ"));
+        assert!(
+            MIGRATION_0012_UP
+                .contains("ADD COLUMN archived_by UUID REFERENCES users (id) ON DELETE SET NULL")
+        );
+        assert!(MIGRATION_0012_UP.contains("CREATE UNIQUE INDEX uq_policies_active_name"));
+        assert!(MIGRATION_0012_UP.contains("WHERE archived_at IS NULL"));
+        assert!(MIGRATION_0012_DOWN.contains("DROP INDEX IF EXISTS uq_policies_active_name;"));
+        assert!(MIGRATION_0012_DOWN.contains("DROP COLUMN IF EXISTS archived_at;"));
     }
 
     #[test]

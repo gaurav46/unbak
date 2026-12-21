@@ -1,42 +1,47 @@
 //! Control-plane metadata store contract ([`MetadataStore`]), governance validation helpers,
 //! DuckDB SQL view rendering, and configuration credential-leak guards.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
-use unbak_core::{Sensitive, Zeroizing};
+use unbak_core::{SecretBytes, Sensitive, Zeroizing};
 use uuid::Uuid;
 
 use crate::audit::AuditEvent;
 use crate::auth::{Argon2Limiter, AuthUser, ZeroizingSecret};
 use crate::error::{Result, ServerError};
 use crate::models::{
-    AbortRunRequest, AffectedPolicyRef, ApiTokenSummary, ApprovalDecisionRequest, AuditEntry,
-    AuditListResponse, AuditVerifyResponse, CatalogColumnDto, CatalogResponse, CatalogTableDto,
-    ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
-    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
-    CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceReport, Connection,
+    AbortRunRequest, AffectedPolicyRef, ApiTokenSummary, ApprovalDecisionRequest,
+    ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse, CatalogColumnDto,
+    CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
+    ClassificationRulePackRecord, ClassificationSuggestion, ClonePolicyRequest, ColumnAction,
+    CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
+    CompletePartitionRequest, CompleteProbeJobRequest, ComplianceReport, Connection,
     ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
-    CreateClassificationRulePackRequest, CreateConnectionRequest, CreatePipelineRequest,
-    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
-    CreateSinkRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
-    DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
-    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
+    CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
+    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
+    CreateSecretRequest, CreateSinkRequest, DeleteClassificationRulePackResponse,
+    DeleteConnectionResponse, DeleteNotificationChannelResponse, DeletePipelineResponse,
+    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
+    DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest,
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, LogoutResponse, Permission,
-    PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
-    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, ResolveSchemaChangeRequest,
+    LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob, LeasedProbeJob, LineageEdge,
+    LogoutResponse, NotificationChannel, NotificationDelivery, Permission, PermissionOverride,
+    Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
+    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcPublicKeysResponse, ProbeJob, ProbeJobTargetSpec, ProbeStepResult,
+    ReportProbeProgressRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
     ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
     RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition, RunStatus,
     ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
     SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest,
     UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest,
-    UpdateUserRequest, UpsertDocRequest, UserProfile,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest,
+    UserProfile,
 };
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
@@ -94,6 +99,121 @@ pub const ALLOWED_API_TOKEN_TTL_DAYS: &[u16] = &[7, 30, 90, 180, 365];
 /// Server maximum TTL (in days) for personal API tokens.
 pub const MAX_API_TOKEN_TTL_DAYS: u16 = 365;
 
+/// Separate revocation counts returned by [`MetadataStore::change_own_password`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasswordChangeRevocations {
+    /// Number of previously active interactive bearer sessions revoked.
+    pub revoked_sessions: u32,
+    /// Number of previously active personal API tokens revoked.
+    pub revoked_api_tokens: u32,
+}
+
+/// Maximum number of outbound notification channels persisted per control-plane instance.
+pub const MAX_NOTIFICATION_CHANNELS: usize = 128;
+
+/// Maximum number of recent outbound notification deliveries retained in memory.
+pub const MAX_NOTIFICATION_DELIVERIES: usize = 500;
+
+/// Default number of recent notification deliveries returned by `GET /api/notifications/deliveries`.
+pub const DEFAULT_NOTIFICATION_DELIVERIES_LIMIT: usize = 50;
+
+/// Maximum character length of a notification channel display name.
+pub const MAX_NOTIFICATION_CHANNEL_NAME_LEN: usize = 80;
+
+/// Maximum character length of a notification webhook URL.
+pub const MAX_NOTIFICATION_URL_LEN: usize = 2048;
+
+/// Validate and normalize a notification channel name.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if empty, longer than [`MAX_NOTIFICATION_CHANNEL_NAME_LEN`],
+/// or containing control characters.
+pub fn validate_notification_channel_name(name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::Validation(
+            "notification channel name must be non-empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_NOTIFICATION_CHANNEL_NAME_LEN {
+        return Err(ServerError::Validation(format!(
+            "notification channel name must be at most {MAX_NOTIFICATION_CHANNEL_NAME_LEN} characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ServerError::Validation(
+            "notification channel name must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validate a production outbound webhook URL (must use `https://`, have a valid host, and never
+/// embed credentials in the URL authority).
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if the URL is empty, exceeds [`MAX_NOTIFICATION_URL_LEN`],
+/// does not use `https://`, embeds credentials, or cannot be parsed.
+pub fn validate_notification_webhook_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::Validation(
+            "notification webhook URL must be non-empty".to_owned(),
+        ));
+    }
+    if trimmed.len() > MAX_NOTIFICATION_URL_LEN {
+        return Err(ServerError::Validation(format!(
+            "notification webhook URL must be at most {MAX_NOTIFICATION_URL_LEN} bytes"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ServerError::Validation(
+            "notification webhook URL must not contain control characters".to_owned(),
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
+        ServerError::Validation("notification webhook URL must be a valid https:// URL".to_owned())
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(ServerError::Validation(
+            "notification webhook URL must use the https:// scheme".to_owned(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ServerError::Validation(
+            "notification webhook URL must not embed credentials; bind a signing secret instead"
+                .to_owned(),
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(ServerError::Validation(
+            "notification webhook URL must include a valid host".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validate and deduplicate a notification channel's subscribed [`crate::events::RealtimeEventKind`] list.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if the list is empty.
+pub fn validate_notification_events(
+    events: &[crate::events::RealtimeEventKind],
+) -> Result<Vec<crate::events::RealtimeEventKind>> {
+    if events.is_empty() {
+        return Err(ServerError::Validation(
+            "notification channel must subscribe to at least one event kind".to_owned(),
+        ));
+    }
+    let mut deduped = Vec::with_capacity(events.len());
+    for &kind in events {
+        if !deduped.contains(&kind) {
+            deduped.push(kind);
+        }
+    }
+    Ok(deduped)
+}
+
 /// Validate and normalize a [`CreateApiTokenRequest`] name and expiration duration.
 ///
 /// # Errors
@@ -143,6 +263,8 @@ pub struct AuditListParams {
     pub action: Option<String>,
     /// Optional case-insensitive resource kind filter (e.g. `"policy"`, `"run"`).
     pub resource_kind: Option<String>,
+    /// Optional case-insensitive exact resource ID filter (e.g. `"pol-1"`, `"dbo.patients"`).
+    pub resource_id: Option<String>,
     /// Optional inclusive lower bound on `occurred_at` (UTC timestamp).
     pub from: Option<Timestamp>,
     /// Optional inclusive upper bound on `occurred_at` (UTC timestamp).
@@ -173,6 +295,7 @@ impl AuditListParams {
             actor_role: clean(&self.actor_role),
             action: clean(&self.action),
             resource_kind: clean(&self.resource_kind),
+            resource_id: clean(&self.resource_id),
             from: self.from,
             to: self.to,
         })
@@ -209,7 +332,13 @@ pub struct RunListParams {
     pub offset: Option<usize>,
 }
 
-/// Filter parameters for [`MetadataStore::list_schema_changes`].
+/// Default number of schema changes returned by `GET /api/schema-changes` when `limit` is omitted.
+pub const DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT: usize = 100;
+
+/// Maximum number of schema changes returned by a single `GET /api/schema-changes` page request.
+pub const MAX_SCHEMA_CHANGES_PAGE_LIMIT: usize = 500;
+
+/// Filter and pagination parameters for [`MetadataStore::list_schema_changes`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SchemaChangeListParams {
     /// Optional source connection UUID filter.
@@ -220,6 +349,10 @@ pub struct SchemaChangeListParams {
     pub status: Option<SchemaChangeStatus>,
     /// Optional severity filter (`breaking` or `non_breaking`).
     pub severity: Option<SchemaChangeSeverity>,
+    /// Maximum number of schema changes to return (clamped to `1..=MAX_SCHEMA_CHANGES_PAGE_LIMIT`).
+    pub limit: Option<usize>,
+    /// Zero-based starting offset into the canonical schema-change ordering.
+    pub offset: Option<usize>,
 }
 
 /// Parameters for creating a local user account in [`MetadataStore`].
@@ -267,6 +400,14 @@ pub struct NewClassificationSuggestion {
 /// `migrations/0001_initial_schema.up.sql`.
 #[async_trait]
 pub trait MetadataStore: Send + Sync {
+    /// Return the server's configured allowed local backup directory prefix, if any.
+    ///
+    /// Used strictly for lexical validation of absolute `mssql-bak` paths; the control plane
+    /// never performs filesystem I/O against backup locations.
+    fn allowed_backup_dir(&self) -> Option<&Path> {
+        None
+    }
+
     /// Create a local user with Argon2id password hash and RBAC roles.
     async fn create_user(&self, user: NewUser) -> Result<UserProfile>;
 
@@ -416,6 +557,49 @@ pub trait MetadataStore: Send + Sync {
         req: FailDiscoveryJobRequest,
     ) -> Result<DiscoveryJob>;
 
+    /// Enqueue a worker-dispatched connection or sink probe job.
+    async fn enqueue_probe_job(
+        &self,
+        actor: &AuthUser,
+        target: ProbeJobTargetSpec,
+        initial_steps: Vec<ProbeStepResult>,
+    ) -> Result<ProbeJob>;
+
+    /// Fetch the current state of a worker-dispatched probe job.
+    async fn get_probe_job(&self, job_id: Uuid) -> Result<ProbeJob>;
+
+    /// Atomically lease the next pending or expired-lease probe job for a worker, attaching only
+    /// the KEK-wrapped secret payload (never plaintext; ADR 0008).
+    async fn lease_next_probe_job(
+        &self,
+        req: LeaseProbeJobRequest,
+        now: Timestamp,
+    ) -> Result<Option<LeasedProbeJob>>;
+
+    /// Record intermediate step progress reported by the worker owning a leased probe job.
+    async fn report_probe_progress(
+        &self,
+        job_id: Uuid,
+        req: ReportProbeProgressRequest,
+        now: Timestamp,
+    ) -> Result<ProbeJob>;
+
+    /// Complete a leased probe job with the worker's verified step outcomes.
+    async fn complete_probe_job(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: CompleteProbeJobRequest,
+    ) -> Result<ProbeJob>;
+
+    /// Mark a leased probe job failed with a sanitized error diagnostic and optional steps.
+    async fn fail_probe_job(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: FailProbeJobRequest,
+    ) -> Result<ProbeJob>;
+
     /// Fetch the catalog (tables, columns, FKs, classifications, docs) for a snapshot.
     async fn get_catalog(&self, snapshot_id: Uuid) -> Result<CatalogResponse>;
 
@@ -469,6 +653,15 @@ pub trait MetadataStore: Send + Sync {
         req: UnmaskSampleRequest,
     ) -> Result<UnmaskSampleResponse>;
 
+    /// Resolve typed navigation context (`connection_id` and `snapshot_id`) for a classification
+    /// suggestion or sample handle without returning any raw sample values.
+    async fn get_suggestion_route_context(
+        &self,
+        _suggestion_id: Uuid,
+    ) -> Result<Option<crate::events::RealtimeEventRouteContext>> {
+        Ok(None)
+    }
+
     /// List read-only built-in classification rule packs (`hipaa-18`, `secrets`) alongside
     /// persisted custom rule packs.
     async fn list_classification_rule_packs(&self) -> Result<Vec<ClassificationRulePackRecord>>;
@@ -495,11 +688,33 @@ pub trait MetadataStore: Send + Sync {
         pack_id: Uuid,
     ) -> Result<DeleteClassificationRulePackResponse>;
 
-    /// List all policies.
-    async fn list_policies(&self) -> Result<Vec<Policy>>;
+    /// List governance policies (active only by default; include archived when `include_archived` is `true`).
+    async fn list_policies(&self, include_archived: bool) -> Result<Vec<Policy>>;
 
     /// Create a policy header and append an audit entry.
     async fn create_policy(&self, actor: &AuthUser, req: CreatePolicyRequest) -> Result<Policy>;
+
+    /// Update metadata (and bindings if `latest_version == 0` and unbound) on an active policy.
+    async fn update_policy(
+        &self,
+        actor: &AuthUser,
+        policy_id: Uuid,
+        req: UpdatePolicyRequest,
+    ) -> Result<Policy>;
+
+    /// Atomically clone a policy header and optionally copy rules as a fresh `v1` draft.
+    async fn clone_policy(
+        &self,
+        actor: &AuthUser,
+        source_policy_id: Uuid,
+        req: ClonePolicyRequest,
+    ) -> Result<Policy>;
+
+    /// Soft-archive an unbound policy with no active runs.
+    async fn archive_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy>;
+
+    /// Restore a soft-archived policy if its name does not collide with an active policy.
+    async fn restore_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy>;
 
     /// List versions of a policy sorted by version descending, optionally filtered by lifecycle state.
     async fn list_policy_versions(
@@ -545,6 +760,18 @@ pub trait MetadataStore: Send + Sync {
 
     /// Export a policy and its latest approved (or requested) version.
     async fn export_policy(&self, policy_id: Uuid, version: Option<u32>) -> Result<PolicyExport>;
+
+    /// List aggregated approval queue entries for policies with versions.
+    ///
+    /// By default returns policies whose latest version is `in_review`, plus any policy in
+    /// `include_policy_ids` and any entry matching `version_id`. When `show_all` is `true`,
+    /// includes every policy with at least one version.
+    async fn list_approval_queue(
+        &self,
+        show_all: bool,
+        include_policy_ids: &[Uuid],
+        version_id: Option<Uuid>,
+    ) -> Result<Vec<ApprovalQueueEntry>>;
 
     /// Load catalog column metadata, reviewed classifications, and cached samples (masked by
     /// default; audited unmasked only when `req.use_unmasked` is `true`) for a stateless column
@@ -631,6 +858,15 @@ pub trait MetadataStore: Send + Sync {
 
     /// Abort a run before commit and append an audit entry.
     async fn abort_run(&self, actor: &AuthUser, run_id: Uuid, req: AbortRunRequest) -> Result<Run>;
+
+    /// Retry failed partitions in place on an existing failed run, re-queuing unfinished work
+    /// while preserving completed partitions, manifests, totals, and lineage.
+    async fn retry_failed_partitions(
+        &self,
+        actor: &AuthUser,
+        run_id: Uuid,
+        req: RetryFailedPartitionsRequest,
+    ) -> Result<Run>;
 
     /// Fetch the immutable compliance report for a committed run.
     async fn get_compliance_report(&self, run_id: Uuid) -> Result<ComplianceReport>;
@@ -855,18 +1091,21 @@ pub trait MetadataStore: Send + Sync {
     /// bounded `Argon2Limiter` (returning [`ServerError::TooManyRequests`] under saturation and
     /// [`ServerError::Unauthorized`] if incorrect), validate `new_password` strength, reject reuse
     /// of the identical password, hash `new_password` under `Argon2Limiter`, atomically replace the
-    /// stored hash and revoke all existing bearer tokens for `actor.id()`, and append an
-    /// `auth.password_changed` audit entry without leaking plaintext secrets.
+    /// stored hash and revoke existing interactive sessions for `actor.id()` (and personal API
+    /// tokens only when `revoke_api_tokens` is `true`), and append an `auth.password_changed`
+    /// audit entry without leaking plaintext secrets.
     ///
-    /// Returns the number of previously active bearer sessions revoked.
+    /// Returns the separate counts of previously active interactive sessions and personal API
+    /// tokens revoked.
     async fn change_own_password(
         &self,
         actor: &AuthUser,
         current_password: ZeroizingSecret,
         new_password: ZeroizingSecret,
         pqc_transport: &str,
+        revoke_api_tokens: bool,
         argon2_limiter: &Argon2Limiter,
-    ) -> Result<u32>;
+    ) -> Result<PasswordChangeRevocations>;
 
     /// Revoke the caller's current bearer token hash and append an `auth.logout` audit entry.
     async fn logout_session(
@@ -929,6 +1168,51 @@ pub trait MetadataStore: Send + Sync {
     /// enforce role target-dominance (`prev_perms ⊆ actor.permissions`), returning
     /// [`ServerError::Forbidden`] if the role holds any permission `actor` lacks.
     async fn delete_role(&self, actor: &AuthUser, role_id: Uuid) -> Result<DeleteRoleResponse>;
+
+    /// List all configured outbound notification channels ordered by creation timestamp.
+    async fn list_notification_channels(&self) -> Result<Vec<NotificationChannel>>;
+
+    /// Fetch a single outbound notification channel by ID.
+    async fn get_notification_channel(&self, channel_id: Uuid) -> Result<NotificationChannel>;
+
+    /// Create a new outbound notification channel and append an `ML-DSA-65`-signed audit entry.
+    async fn create_notification_channel(
+        &self,
+        actor: &AuthUser,
+        req: CreateNotificationChannelRequest,
+    ) -> Result<NotificationChannel>;
+
+    /// Update an existing outbound notification channel and append an `ML-DSA-65`-signed audit entry.
+    async fn update_notification_channel(
+        &self,
+        actor: &AuthUser,
+        channel_id: Uuid,
+        req: UpdateNotificationChannelRequest,
+    ) -> Result<NotificationChannel>;
+
+    /// Delete an outbound notification channel and append an `ML-DSA-65`-signed audit entry.
+    async fn delete_notification_channel(
+        &self,
+        actor: &AuthUser,
+        channel_id: Uuid,
+    ) -> Result<DeleteNotificationChannelResponse>;
+
+    /// Record a completed outbound notification delivery attempt in the bounded recent delivery log.
+    async fn record_notification_delivery(&self, delivery: NotificationDelivery) -> Result<()>;
+
+    /// List recent outbound notification deliveries ordered newest-first, optionally filtered by
+    /// `channel_id` and bounded by `limit`.
+    async fn list_notification_deliveries(
+        &self,
+        channel_id: Option<Uuid>,
+        limit: Option<usize>,
+    ) -> Result<Vec<NotificationDelivery>>;
+
+    /// Server-internal helper to unwrap a stored ADR 0008 envelope-encrypted secret into a
+    /// zeroizing [`SecretBytes`] buffer (for example, to compute HMAC-SHA256 webhook signatures).
+    ///
+    /// Callers must never log, serialize, or return the unwrapped bytes over HTTP.
+    async fn unwrap_secret_bytes(&self, secret_id: Uuid) -> Result<SecretBytes>;
 }
 
 /// Validate a local login username (`^[A-Za-z0-9._-]{2,64}$`).
@@ -2012,24 +2296,51 @@ pub struct ActivePolicyContext<'a> {
     pub version: &'a PolicyVersion,
 }
 
-fn find_affected_policies(
-    active_policies: &[ActivePolicyContext<'_>],
-    schema_name: &str,
-    table_name: &str,
-    column_name: Option<&str>,
-) -> (Vec<Uuid>, Vec<AffectedPolicyRef>) {
-    let mut ids = Vec::new();
-    let mut refs = Vec::new();
-    for ctx in active_policies {
-        let matches = ctx.version.definition.tables.iter().any(|t| {
-            t.schema_name == schema_name
-                && t.table_name == table_name
-                && match column_name {
-                    Some(col) => t.columns.iter().any(|c| c.column == col),
-                    None => true,
+struct PolicyLookupIndex<'a> {
+    active_policies: &'a [ActivePolicyContext<'a>],
+    by_table: HashMap<(&'a str, &'a str), Vec<usize>>,
+    by_column: HashMap<(&'a str, &'a str, &'a str), Vec<usize>>,
+}
+
+impl<'a> PolicyLookupIndex<'a> {
+    fn new(active_policies: &'a [ActivePolicyContext<'a>]) -> Self {
+        let mut by_table: HashMap<(&'a str, &'a str), Vec<usize>> = HashMap::new();
+        let mut by_column: HashMap<(&'a str, &'a str, &'a str), Vec<usize>> = HashMap::new();
+        for (idx, ctx) in active_policies.iter().enumerate() {
+            for table in &ctx.version.definition.tables {
+                let table_key = (table.schema_name.as_str(), table.table_name.as_str());
+                let table_entry = by_table.entry(table_key).or_default();
+                if table_entry.last() != Some(&idx) {
+                    table_entry.push(idx);
                 }
-        });
-        if matches {
+                for col in &table.columns {
+                    let col_key = (
+                        table.schema_name.as_str(),
+                        table.table_name.as_str(),
+                        col.column.as_str(),
+                    );
+                    let col_entry = by_column.entry(col_key).or_default();
+                    if col_entry.last() != Some(&idx) {
+                        col_entry.push(idx);
+                    }
+                }
+            }
+        }
+        Self {
+            active_policies,
+            by_table,
+            by_column,
+        }
+    }
+
+    fn materialize(&self, indices: Option<&Vec<usize>>) -> (Vec<Uuid>, Vec<AffectedPolicyRef>) {
+        let Some(indices) = indices else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut ids = Vec::with_capacity(indices.len());
+        let mut refs = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            let ctx = &self.active_policies[idx];
             ids.push(ctx.policy.id);
             refs.push(AffectedPolicyRef {
                 policy_id: ctx.policy.id,
@@ -2037,8 +2348,25 @@ fn find_affected_policies(
                 policy_version: ctx.version.version,
             });
         }
+        (ids, refs)
     }
-    (ids, refs)
+
+    fn affected_for_table(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+    ) -> (Vec<Uuid>, Vec<AffectedPolicyRef>) {
+        self.materialize(self.by_table.get(&(schema_name, table_name)))
+    }
+
+    fn affected_for_column(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+        column_name: &str,
+    ) -> (Vec<Uuid>, Vec<AffectedPolicyRef>) {
+        self.materialize(self.by_column.get(&(schema_name, table_name, column_name)))
+    }
 }
 
 fn nullable_label(nullable: bool) -> &'static str {
@@ -2099,13 +2427,14 @@ pub fn compute_schema_drift(
         .map(|t| ((t.schema_name.as_str(), t.table_name.as_str()), t))
         .collect();
 
+    let policy_index = PolicyLookupIndex::new(active_policies);
     let mut changes = Vec::new();
 
     // 1. Removed tables.
     for (&(schema, table), prev_tbl) in &prev_map {
         if !new_map.contains_key(&(schema, table)) {
             let (affected_policy_ids, affected_policies) =
-                find_affected_policies(active_policies, schema, table, None);
+                policy_index.affected_for_table(schema, table);
             changes.push(SchemaChange {
                 id: Uuid::new_v4(),
                 connection_id,
@@ -2197,7 +2526,7 @@ pub fn compute_schema_drift(
         for (&col_name, prev_col) in &prev_cols {
             if !new_cols.contains_key(col_name) {
                 let (affected_policy_ids, affected_policies) =
-                    find_affected_policies(active_policies, schema, table, Some(col_name));
+                    policy_index.affected_for_column(schema, table, col_name);
                 changes.push(SchemaChange {
                     id: Uuid::new_v4(),
                     connection_id,
@@ -2276,12 +2605,17 @@ pub fn compute_schema_drift(
             let Some(prev_col) = prev_cols.get(col_name) else {
                 continue;
             };
+            let type_changed = prev_col.native_type != new_col.native_type
+                || prev_col.logical_type != new_col.logical_type;
+            let nullability_changed = prev_col.nullable != new_col.nullable;
+            let pk_changed = prev_col.is_primary_key != new_col.is_primary_key;
+            if !type_changed && !nullability_changed && !pk_changed {
+                continue;
+            }
             let (affected_policy_ids, affected_policies) =
-                find_affected_policies(active_policies, schema, table, Some(col_name));
+                policy_index.affected_for_column(schema, table, col_name);
 
-            if prev_col.native_type != new_col.native_type
-                || prev_col.logical_type != new_col.logical_type
-            {
+            if type_changed {
                 let details = if prev_col.native_type != new_col.native_type {
                     format!(
                         "{} -> {}, {}",
@@ -2326,7 +2660,7 @@ pub fn compute_schema_drift(
                 });
             }
 
-            if prev_col.nullable != new_col.nullable {
+            if nullability_changed {
                 // Tightening NULL -> NOT NULL on an allow-listed column is breaking.
                 let tightening = prev_col.nullable && !new_col.nullable;
                 let severity = if tightening && !affected_policy_ids.is_empty() {
@@ -2368,7 +2702,7 @@ pub fn compute_schema_drift(
                 });
             }
 
-            if prev_col.is_primary_key != new_col.is_primary_key {
+            if pk_changed {
                 emitted_column_pk_change = true;
                 changes.push(SchemaChange {
                     id: Uuid::new_v4(),
@@ -2407,7 +2741,7 @@ pub fn compute_schema_drift(
         // 3d. Table-level primary key list change if not already captured at column level.
         if !emitted_column_pk_change && prev_tbl.primary_key != new_tbl.primary_key {
             let (affected_policy_ids, affected_policies) =
-                find_affected_policies(active_policies, schema, table, None);
+                policy_index.affected_for_table(schema, table);
             let prev_pk = if prev_tbl.primary_key.is_empty() {
                 "none".to_owned()
             } else {

@@ -29,7 +29,7 @@ use axum::response::{IntoResponse, Response};
 use futures::{SinkExt as _, StreamExt as _};
 use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -83,7 +83,13 @@ pub const DEFAULT_WS_AUTH_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// Broadcast channel capacity per control-plane instance.
 const EVENT_CHANNEL_CAPACITY: usize = 512;
 
-/// Categorized domain event kinds (38 variants) for the 10-screen Governance Console.
+/// Bounded in-process notification dispatch queue capacity.
+///
+/// Decouples synchronous API handlers from outbound webhook/Slack HTTP deliveries so slow or
+/// unreachable external endpoints never block control-plane requests.
+pub const NOTIFICATION_QUEUE_CAPACITY: usize = 512;
+
+/// Categorized domain event kinds for the 10-screen Governance Console.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RealtimeEventKind {
@@ -103,6 +109,8 @@ pub enum RealtimeEventKind {
     SnapshotDiscovered,
     /// A snapshot discovery job was queued, leased, or failed.
     DiscoveryJobUpdated,
+    /// A worker-dispatched connection or sink probe job was queued, progressed, completed, or failed.
+    ProbeJobUpdated,
     /// Schema drift was detected when comparing a newly discovered snapshot against its predecessor.
     SchemaDriftDetected,
     /// Catalog documentation was created or updated.
@@ -119,6 +127,12 @@ pub enum RealtimeEventKind {
     SampleUnmasked,
     /// A new governance policy was created.
     PolicyCreated,
+    /// A governance policy's metadata or bindings were updated.
+    PolicyUpdated,
+    /// A governance policy was soft-archived.
+    PolicyArchived,
+    /// A soft-archived governance policy was restored.
+    PolicyRestored,
     /// A new draft policy version was saved.
     PolicyVersionCreated,
     /// A draft policy version was submitted for four-eyes approval.
@@ -139,6 +153,8 @@ pub enum RealtimeEventKind {
     RunUpdated,
     /// A pipeline run committed atomically.
     RunCommitted,
+    /// A pipeline run failed terminally after a non-retryable or exhausted partition failure.
+    RunFailed,
     /// A pipeline run was aborted.
     RunAborted,
     /// An administrator created a new user account.
@@ -176,14 +192,19 @@ impl RealtimeEventKind {
             | Self::SinkUpdated
             | Self::SinkDeleted
             | Self::SnapshotDiscovered
-            | Self::DiscoveryJobUpdated => "connections",
+            | Self::DiscoveryJobUpdated
+            | Self::ProbeJobUpdated => "connections",
             Self::CatalogDocUpdated | Self::SchemaDriftDetected => "catalog",
             Self::ClassificationReviewed
             | Self::ClassificationRulePackCreated
             | Self::ClassificationRulePackUpdated
             | Self::ClassificationRulePackDeleted
             | Self::SampleUnmasked => "classifications",
-            Self::PolicyCreated | Self::PolicyVersionCreated => "policies",
+            Self::PolicyCreated
+            | Self::PolicyUpdated
+            | Self::PolicyArchived
+            | Self::PolicyRestored
+            | Self::PolicyVersionCreated => "policies",
             Self::PolicyVersionSubmitted
             | Self::PolicyVersionApproved
             | Self::PolicyVersionRejected => "approvals",
@@ -193,6 +214,7 @@ impl RealtimeEventKind {
             | Self::RunStarted
             | Self::RunUpdated
             | Self::RunCommitted
+            | Self::RunFailed
             | Self::RunAborted => "pipelines",
             Self::KeyCreated | Self::KeyRotated => "keys",
             Self::UserCreated
@@ -233,6 +255,38 @@ pub enum EventSeverity {
     Warning,
 }
 
+/// Typed navigation metadata carried on [`RealtimeEvent`] so UI deep-links never guess
+/// query parameters from `resource_id` or `parent_id`.
+///
+/// Security invariant: only opaque resource identifiers and schema/table/column names —
+/// never raw PHI, sample values, or secrets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RealtimeEventRouteContext {
+    /// Target source connection UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<Uuid>,
+    /// Target source snapshot UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<Uuid>,
+    /// Schema-qualified table reference (e.g., `dbo.Patients`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+    /// Column name within `table`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+}
+
+impl RealtimeEventRouteContext {
+    /// Returns `true` when all route context fields are `None`.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.connection_id.is_none()
+            && self.snapshot_id.is_none()
+            && self.table.is_none()
+            && self.column.is_none()
+    }
+}
+
 /// Real-time control-plane notification payload streamed over `GET /api/events/ws`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealtimeEvent {
@@ -260,6 +314,9 @@ pub struct RealtimeEvent {
     /// Optional parent resource ID (e.g., `snapshot_id`, `policy_id`, `pipeline_id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
+    /// Optional typed navigation context for UI deep-links (never contains raw PHI or secrets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_context: Option<RealtimeEventRouteContext>,
     /// Safe human-readable notification summary (never contains raw PHI, passwords, or secrets).
     pub summary: String,
     /// Optional list of user IDs directly targeted by an access/session change.
@@ -286,6 +343,8 @@ pub struct RealtimeEventDraft {
     pub resource_id: String,
     /// Optional parent identifier.
     pub parent_id: Option<String>,
+    /// Optional typed navigation context for UI deep-links (zero PHI/secrets).
+    pub route_context: Option<RealtimeEventRouteContext>,
     /// Human-readable notification summary (zero PHI/secrets).
     pub summary: String,
     /// Optional affected user IDs.
@@ -475,6 +534,8 @@ impl Drop for AuthenticatedConnectionGuard {
 #[derive(Clone)]
 pub struct EventHub {
     sender: broadcast::Sender<Arc<BroadcastEvent>>,
+    notification_tx: mpsc::Sender<RealtimeEvent>,
+    notification_rx: Arc<Mutex<Option<mpsc::Receiver<RealtimeEvent>>>>,
     next_seq: Arc<AtomicU64>,
     connections: Arc<Semaphore>,
     max_connections: usize,
@@ -514,8 +575,11 @@ impl EventHub {
     /// authenticated connection caps, per-user cap, and graceful-shutdown [`CancellationToken`].
     pub fn new() -> Self {
         let (sender, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (notification_tx, notification_rx) = mpsc::channel(NOTIFICATION_QUEUE_CAPACITY);
         Self {
             sender,
+            notification_tx,
+            notification_rx: Arc::new(Mutex::new(Some(notification_rx))),
             next_seq: Arc::new(AtomicU64::new(1)),
             connections: Arc::new(Semaphore::new(DEFAULT_MAX_WS_CONNECTIONS)),
             max_connections: DEFAULT_MAX_WS_CONNECTIONS,
@@ -603,6 +667,7 @@ impl EventHub {
             resource_kind: draft.resource_kind,
             resource_id: draft.resource_id,
             parent_id: draft.parent_id,
+            route_context: draft.route_context.filter(|ctx| !ctx.is_empty()),
             summary: draft.summary,
             affected_user_ids: draft.affected_user_ids,
             severity: draft.severity,
@@ -627,7 +692,29 @@ impl EventHub {
             });
             let _ = self.sender.send(shared);
         }
+        // Always forward every published event into the bounded notification dispatch queue even
+        // when zero WebSocket browser clients are connected.
+        if let Err(mpsc::error::TrySendError::Full(_)) =
+            self.notification_tx.try_send(event.clone())
+        {
+            tracing::warn!(
+                event_id = %event.id,
+                seq = event.seq,
+                kind = ?event.kind,
+                "notification dispatch queue is full; dropping outbound alert event"
+            );
+        }
         event
+    }
+
+    /// Take the single receiver half of the bounded in-process notification dispatch queue.
+    ///
+    /// Returns `None` if a background notification dispatcher has already claimed the receiver.
+    pub fn take_notification_receiver(&self) -> Option<mpsc::Receiver<RealtimeEvent>> {
+        self.notification_rx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     /// Subscribe to the live broadcast stream.
@@ -741,6 +828,7 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         | RealtimeEventKind::SinkDeleted
         | RealtimeEventKind::SnapshotDiscovered
         | RealtimeEventKind::DiscoveryJobUpdated
+        | RealtimeEventKind::ProbeJobUpdated
         | RealtimeEventKind::SchemaDriftDetected
         | RealtimeEventKind::CatalogDocUpdated
         | RealtimeEventKind::ClassificationReviewed
@@ -748,6 +836,9 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         | RealtimeEventKind::ClassificationRulePackUpdated
         | RealtimeEventKind::ClassificationRulePackDeleted
         | RealtimeEventKind::PolicyCreated
+        | RealtimeEventKind::PolicyUpdated
+        | RealtimeEventKind::PolicyArchived
+        | RealtimeEventKind::PolicyRestored
         | RealtimeEventKind::PolicyVersionCreated
         | RealtimeEventKind::PolicyVersionSubmitted
         | RealtimeEventKind::PolicyVersionApproved
@@ -758,6 +849,7 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         | RealtimeEventKind::RunStarted
         | RealtimeEventKind::RunUpdated
         | RealtimeEventKind::RunCommitted
+        | RealtimeEventKind::RunFailed
         | RealtimeEventKind::RunAborted => user.has_permission(Permission::CatalogRead),
     }
 }
@@ -1485,6 +1577,7 @@ mod tests {
             resource_kind: "policy_version".to_owned(),
             resource_id: "pol-1".to_owned(),
             parent_id: None,
+            route_context: None,
             summary: "Submitted policy v2".to_owned(),
             affected_user_ids: None,
             severity: EventSeverity::Info,
@@ -1501,6 +1594,7 @@ mod tests {
             resource_kind: "user".to_owned(),
             resource_id: "u-1".to_owned(),
             parent_id: None,
+            route_context: None,
             summary: "Created user".to_owned(),
             affected_user_ids: None,
             severity: EventSeverity::Success,
@@ -1517,6 +1611,7 @@ mod tests {
             resource_kind: "sample".to_owned(),
             resource_id: "s-1".to_owned(),
             parent_id: None,
+            route_context: None,
             summary: "Audited unmask recorded".to_owned(),
             affected_user_ids: None,
             severity: EventSeverity::Warning,
@@ -1533,6 +1628,7 @@ mod tests {
             resource_kind: "pqc_key".to_owned(),
             resource_id: "pqc-kem-v2".to_owned(),
             parent_id: None,
+            route_context: None,
             summary: "Rotated PQC keys".to_owned(),
             affected_user_ids: None,
             severity: EventSeverity::Warning,
@@ -1573,6 +1669,7 @@ mod tests {
             resource_kind: "user".to_owned(),
             resource_id: target_id.to_string(),
             parent_id: None,
+            route_context: None,
             summary: "Updated single user".to_owned(),
             affected_user_ids: Some(vec![target_id]),
             severity: EventSeverity::Info,
@@ -1588,6 +1685,7 @@ mod tests {
             resource_kind: "role".to_owned(),
             resource_id: "role-1".to_owned(),
             parent_id: None,
+            route_context: None,
             summary: "Updated role".to_owned(),
             affected_user_ids: None,
             severity: EventSeverity::Warning,
@@ -1797,6 +1895,7 @@ mod tests {
             resource_kind: "connection".to_owned(),
             resource_id: "conn-idle".to_owned(),
             parent_id: None,
+            route_context: None,
             summary: "Idle publish".to_owned(),
             affected_user_ids: None,
             severity: EventSeverity::Info,
@@ -1818,6 +1917,12 @@ mod tests {
             resource_kind: "user".to_owned(),
             resource_id: affected_id.to_string(),
             parent_id: Some("tenant-1".to_owned()),
+            route_context: Some(RealtimeEventRouteContext {
+                connection_id: Some(Uuid::new_v4()),
+                snapshot_id: Some(Uuid::new_v4()),
+                table: Some("dbo.Patients".to_owned()),
+                column: None,
+            }),
             summary: "Updated synthetic user permissions".to_owned(),
             affected_user_ids: Some(vec![affected_id]),
             severity: EventSeverity::Warning,
@@ -1844,6 +1949,7 @@ mod tests {
             resource_kind: "policy".to_owned(),
             resource_id: "pol-1".to_owned(),
             parent_id: None,
+            route_context: None,
             summary: "Created policy".to_owned(),
             affected_user_ids: None,
             severity: EventSeverity::Success,
@@ -1856,6 +1962,7 @@ mod tests {
             event: sparse_event,
         })
         .expect("serialize expected sparse event");
+        assert!(!expected_sparse.contains("route_context"));
         assert_eq!(
             sparse_a.frame_json.as_ref().map(Utf8Bytes::as_str),
             Some(expected_sparse.as_str())

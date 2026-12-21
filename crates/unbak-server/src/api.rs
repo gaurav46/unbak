@@ -2,9 +2,10 @@
 //! for `unbak-server`.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
@@ -12,7 +13,7 @@ use axum::{Json, Router};
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, broadcast};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
@@ -30,33 +31,42 @@ use crate::events::{
     EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind, ws_events_handler,
 };
 use crate::models::{
-    AbortRunRequest, ApiTokenSummary, ApprovalDecisionRequest, AuditEntry, AuditListResponse,
-    AuditVerifyResponse, CatalogResponse, ChangePasswordRequest, ChangePasswordResponse,
-    ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion, CommitRunRequest,
-    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
+    AbortRunRequest, ApiTokenSummary, ApprovalDecisionRequest, ApprovalQueueEntry, AuditEntry,
+    AuditListResponse, AuditVerifyResponse, CatalogResponse, ChangePasswordRequest,
+    ChangePasswordResponse, ClassificationRecord, ClassificationRulePackRecord,
+    ClassificationSuggestion, ClonePolicyRequest, CommitRunRequest, CompleteDiscoveryJobRequest,
+    CompleteDiscoveryJobResponse, CompletePartitionRequest, CompleteProbeJobRequest,
     ComplianceReport, Connection, ConnectionOverview, ConnectionTestResponse,
     CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
-    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
-    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    CreateUserRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
-    DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
-    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
+    CreateConnectionRequest, CreateNotificationChannelRequest, CreatePipelineRequest,
+    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
+    CreateSinkRequest, CreateUserRequest, DeleteClassificationRulePackResponse,
+    DeleteConnectionResponse, DeleteNotificationChannelResponse, DeletePipelineResponse,
+    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
+    DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest,
     HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest, KeyMetadataResponse,
     LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
-    LeasePartitionResponse, LineageEdge, LoginRequest, LoginResponse, LogoutResponse, Permission,
-    PermissionInfo, Pipeline, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
-    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
-    ResetPasswordRequest, ResolveSchemaChangeRequest, ReviewClassificationRequest,
-    RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LineageEdge, LoginRequest,
+    LoginResponse, LogoutResponse, NotificationChannel, NotificationDelivery, PartitionStatus,
+    Permission, PermissionInfo, Pipeline, Policy, PolicyDecisionResponse, PolicyExport,
+    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
+    ProbeStepStatus, ReportProbeProgressRequest, ResetPasswordRequest, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
+    RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SinkRecord, SourceSnapshot, StartRunRequest, TestConnectionRequest, TestSinkRequest,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
+use crate::notifications::{NotificationDispatcherConfig, send_test_notification};
 use crate::openapi::build_openapi_spec;
-use crate::probes::{ProbePolicy, probe_connection_with_policy, probe_sink_with_policy};
+use crate::probes::{
+    ProbePolicy, finalize_response_with_meta, partial_timeout_response, preflight_connection_probe,
+    preflight_sink_probe,
+};
 use crate::store::{
     AuditListParams, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MetadataStore, RunListParams,
     SchemaChangeListParams, validate_password_strength,
@@ -93,8 +103,20 @@ pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default maximum simultaneous in-flight `GET /api/audit/export` requests per server instance.
 pub const DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT: usize = 2;
 
-/// Default maximum number of simultaneous in-flight synchronous test probes per server instance.
+/// Default maximum number of simultaneous in-flight test probes per server instance.
 pub const DEFAULT_PROBE_MAX_CONCURRENCY: usize = 8;
+
+/// Default bounded long-poll window while waiting for an active worker to lease and complete a
+/// dispatched probe job before returning a `Partial check` response with the `job_id`.
+pub const DEFAULT_PROBE_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+type TestBarrierGate =
+    Arc<std::sync::Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>>;
+
+#[cfg(test)]
+type TestNotifyGate =
+    Arc<std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>;
 
 /// Shared application state injected into Axum handlers.
 #[derive(Clone)]
@@ -123,11 +145,18 @@ pub struct AppState {
     pub request_timeout: Duration,
     /// Per-instance Argon2id concurrency limiter for authenticated password hashing.
     pub argon2_limiter: Argon2Limiter,
-    /// Network SSRF policy enforced by synchronous connection/sink test probes.
+    /// Network SSRF policy enforced by connection/sink test probes.
     pub probe_policy: ProbePolicy,
-    /// Maximum simultaneous in-flight synchronous test probes before returning HTTP 429.
+    /// Maximum simultaneous in-flight test probes before returning HTTP 429.
     pub probe_concurrency_limit: usize,
     probe_semaphore: Arc<Semaphore>,
+    /// Bounded long-poll duration waiting for a worker to finish a dispatched probe job.
+    pub probe_long_poll_timeout: Duration,
+    probe_notify: Arc<broadcast::Sender<Uuid>>,
+    #[cfg(test)]
+    audit_export_blocking_gate: TestBarrierGate,
+    #[cfg(test)]
+    audit_export_after_render_gate: TestNotifyGate,
 }
 
 impl AppState {
@@ -156,7 +185,21 @@ impl AppState {
             probe_policy: ProbePolicy::strict(),
             probe_concurrency_limit,
             probe_semaphore: Arc::new(Semaphore::new(probe_concurrency_limit)),
+            probe_long_poll_timeout: DEFAULT_PROBE_LONG_POLL_TIMEOUT,
+            probe_notify: Arc::new(broadcast::channel(256).0),
+            #[cfg(test)]
+            audit_export_blocking_gate: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            audit_export_after_render_gate: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Override the bounded long-poll timeout used by connection and sink test endpoints when
+    /// waiting for an active worker to complete a dispatched probe job.
+    #[must_use]
+    pub fn with_probe_long_poll_timeout(mut self, timeout: Duration) -> Self {
+        self.probe_long_poll_timeout = timeout;
+        self
     }
 
     /// Override the SSRF network policy applied to synchronous connection/sink test probes.
@@ -282,6 +325,33 @@ fn emit_event(
     affected_user_ids: Option<Vec<Uuid>>,
     severity: EventSeverity,
 ) {
+    emit_event_with_route_context(
+        state,
+        actor,
+        kind,
+        resource_kind,
+        resource_id,
+        parent_id,
+        None,
+        summary,
+        affected_user_ids,
+        severity,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_event_with_route_context(
+    state: &AppState,
+    actor: &AuthUser,
+    kind: RealtimeEventKind,
+    resource_kind: &str,
+    resource_id: impl Into<String>,
+    parent_id: Option<String>,
+    route_context: Option<crate::events::RealtimeEventRouteContext>,
+    summary: String,
+    affected_user_ids: Option<Vec<Uuid>>,
+    severity: EventSeverity,
+) {
     state.events.publish(RealtimeEventDraft {
         kind,
         actor_id: Some(actor.id()),
@@ -290,6 +360,7 @@ fn emit_event(
         resource_kind: resource_kind.to_owned(),
         resource_id: resource_id.into(),
         parent_id,
+        route_context,
         summary,
         affected_user_ids,
         severity,
@@ -406,6 +477,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/sinks/test", post(test_sink_draft))
         .route("/api/sinks/{id}", patch(update_sink).delete(delete_sink))
         .route("/api/sinks/{id}/test", post(test_sink_by_id))
+        .route("/api/probe-jobs/{job_id}", get(get_probe_job))
         .route("/api/connections/{id}/snapshots", get(list_snapshots))
         .route(
             "/api/connections/{id}/discover",
@@ -440,6 +512,10 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/samples/{id}/unmask", post(unmask_sample))
         .route("/api/policies", get(list_policies).post(create_policy))
+        .route("/api/policies/{id}", patch(update_policy))
+        .route("/api/policies/{id}/clone", post(clone_policy))
+        .route("/api/policies/{id}/archive", post(archive_policy))
+        .route("/api/policies/{id}/restore", post(restore_policy))
         .route(
             "/api/policies/{id}/versions",
             get(list_policy_versions).post(create_policy_version),
@@ -457,6 +533,7 @@ pub fn build_router(mut state: AppState) -> Router {
             post(reject_policy_version),
         )
         .route("/api/policies/{id}/export", get(export_policy))
+        .route("/api/approvals/queue", get(list_approval_queue))
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
         .route(
             "/api/pipelines/{id}",
@@ -472,6 +549,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/runs/{id}", get(get_run))
         .route("/api/runs/{id}/commit", post(commit_run))
         .route("/api/runs/{id}/abort", post(abort_run))
+        .route("/api/runs/{id}/retry-failed", post(retry_failed_partitions))
         .route(
             "/api/runs/{id}/compliance-report",
             get(get_compliance_report),
@@ -500,6 +578,16 @@ pub fn build_router(mut state: AppState) -> Router {
             "/api/worker/discovery/{job_id}/fail",
             post(fail_discovery_job),
         )
+        .route("/api/worker/probes/lease", post(lease_probe_job))
+        .route(
+            "/api/worker/probes/{job_id}/progress",
+            post(report_probe_progress),
+        )
+        .route(
+            "/api/worker/probes/{job_id}/complete",
+            post(complete_probe_job),
+        )
+        .route("/api/worker/probes/{job_id}/fail", post(fail_probe_job))
         .route("/api/keys", get(list_keys).post(create_key))
         .route("/api/keys/metadata", get(get_key_metadata))
         .route("/api/keys/{id}/rotate", post(rotate_key))
@@ -507,6 +595,22 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/audit", get(list_audit))
         .route("/api/audit/export", get(export_audit))
         .route("/api/audit/verify", get(verify_audit))
+        .route(
+            "/api/notifications/channels",
+            get(list_notification_channels).post(create_notification_channel),
+        )
+        .route(
+            "/api/notifications/channels/{id}",
+            patch(update_notification_channel).delete(delete_notification_channel),
+        )
+        .route(
+            "/api/notifications/channels/{id}/test",
+            post(test_notification_channel),
+        )
+        .route(
+            "/api/notifications/deliveries",
+            get(list_notification_deliveries),
+        )
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             state.request_timeout,
@@ -743,13 +847,14 @@ async fn change_password(
         PLAINTEXT_TRANSPORT_LABEL
     };
 
-    let revoked_sessions = state
+    let revoked = state
         .store
         .change_own_password(
             &user,
             current_password,
             new_password,
             pqc_transport,
+            req.revoke_api_tokens,
             &state.argon2_limiter,
         )
         .await?;
@@ -769,8 +874,8 @@ async fn change_password(
         user.id().to_string(),
         None,
         format!(
-            "{} changed their password and revoked {} active session(s)",
-            user.profile.username, revoked_sessions
+            "{} changed their password and revoked {} active session(s) and {} personal API token(s)",
+            user.profile.username, revoked.revoked_sessions, revoked.revoked_api_tokens
         ),
         Some(vec![user.id()]),
         EventSeverity::Warning,
@@ -782,7 +887,8 @@ async fn change_password(
         expires_at,
         pqc_transport: pqc_transport.to_owned(),
         token_signature_algorithm: PQC_SIG_ALGORITHM.to_owned(),
-        revoked_sessions,
+        revoked_sessions: revoked.revoked_sessions,
+        revoked_api_tokens: revoked.revoked_api_tokens,
         user: refreshed_user,
     }))
 }
@@ -1178,6 +1284,82 @@ async fn delete_connection(
     Ok(Json(deleted))
 }
 
+async fn dispatch_and_wait_probe(
+    user: &AuthUser,
+    state: &AppState,
+    target: ProbeJobTargetSpec,
+    preflight: crate::probes::PreflightOutcome,
+    started: Instant,
+) -> Result<ConnectionTestResponse> {
+    if preflight.has_fatal {
+        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        return Ok(finalize_response_with_meta(
+            preflight.steps,
+            elapsed,
+            None,
+            None,
+        ));
+    }
+
+    let mut notify_rx = state.probe_notify.subscribe();
+    let job = state
+        .store
+        .enqueue_probe_job(user, target.clone(), preflight.steps.clone())
+        .await?;
+    let job_id = job.id;
+
+    emit_event(
+        state,
+        user,
+        RealtimeEventKind::ProbeJobUpdated,
+        "probe_job",
+        job_id.to_string(),
+        target.target_id.map(|id| id.to_string()),
+        format!(
+            "Queued worker verification probe for {} `{}`",
+            match target.target_kind {
+                ProbeJobTargetKind::Connection => "source",
+                ProbeJobTargetKind::Sink => "sink",
+            },
+            target.connector_kind
+        ),
+        None,
+        EventSeverity::Info,
+    );
+
+    let deadline = tokio::time::Instant::now() + state.probe_long_poll_timeout;
+    loop {
+        if let Ok(current) = state.store.get_probe_job(job_id).await
+            && matches!(
+                current.status,
+                ProbeJobStatus::Completed | ProbeJobStatus::Failed
+            )
+            && let Some(result) = current.result
+        {
+            return Ok(result);
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        match tokio::time::timeout(remaining, notify_rx.recv()).await {
+            Ok(Ok(notified_id)) if notified_id == job_id => continue,
+            Ok(Ok(_)) => continue,
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
+        }
+    }
+
+    Ok(partial_timeout_response(
+        preflight.steps,
+        target.target_kind,
+        job_id,
+        started,
+    ))
+}
+
 async fn test_connection_draft(
     user: AuthUser,
     State(state): State<AppState>,
@@ -1190,11 +1372,22 @@ async fn test_connection_draft(
         .try_acquire_owned()
         .map_err(|_| {
             ServerError::TooManyRequests(
-                "synchronous test probe concurrency limit reached; retry shortly".to_owned(),
+                "test probe concurrency limit reached; retry shortly".to_owned(),
             )
         })?;
+    let started = Instant::now();
+    let preflight =
+        preflight_connection_probe(state.store.as_ref(), &req, state.probe_policy).await;
+    let target = ProbeJobTargetSpec {
+        target_kind: ProbeJobTargetKind::Connection,
+        target_id: None,
+        connector_kind: req.kind,
+        config: req.config,
+        object_store_url: None,
+        secret_id: req.secret_id,
+    };
     Ok(Json(
-        probe_connection_with_policy(state.store.as_ref(), &req, state.probe_policy).await,
+        dispatch_and_wait_probe(&user, &state, target, preflight, started).await?,
     ))
 }
 
@@ -1210,18 +1403,29 @@ async fn test_connection_by_id(
         .try_acquire_owned()
         .map_err(|_| {
             ServerError::TooManyRequests(
-                "synchronous test probe concurrency limit reached; retry shortly".to_owned(),
+                "test probe concurrency limit reached; retry shortly".to_owned(),
             )
         })?;
+    let started = Instant::now();
     let conn = state.store.get_connection(connection_id).await?;
     let req = TestConnectionRequest {
         name: Some(conn.name),
-        kind: conn.kind,
+        kind: conn.kind.clone(),
+        config: conn.config.clone(),
+        secret_id: conn.secret_id,
+    };
+    let preflight =
+        preflight_connection_probe(state.store.as_ref(), &req, state.probe_policy).await;
+    let target = ProbeJobTargetSpec {
+        target_kind: ProbeJobTargetKind::Connection,
+        target_id: Some(connection_id),
+        connector_kind: conn.kind,
         config: conn.config,
+        object_store_url: None,
         secret_id: conn.secret_id,
     };
     Ok(Json(
-        probe_connection_with_policy(state.store.as_ref(), &req, state.probe_policy).await,
+        dispatch_and_wait_probe(&user, &state, target, preflight, started).await?,
     ))
 }
 
@@ -1315,11 +1519,21 @@ async fn test_sink_draft(
         .try_acquire_owned()
         .map_err(|_| {
             ServerError::TooManyRequests(
-                "synchronous test probe concurrency limit reached; retry shortly".to_owned(),
+                "test probe concurrency limit reached; retry shortly".to_owned(),
             )
         })?;
+    let started = Instant::now();
+    let preflight = preflight_sink_probe(state.store.as_ref(), &req, state.probe_policy).await;
+    let target = ProbeJobTargetSpec {
+        target_kind: ProbeJobTargetKind::Sink,
+        target_id: None,
+        connector_kind: req.kind,
+        config: req.config,
+        object_store_url: req.object_store_url,
+        secret_id: req.secret_id,
+    };
     Ok(Json(
-        probe_sink_with_policy(state.store.as_ref(), &req, state.probe_policy).await,
+        dispatch_and_wait_probe(&user, &state, target, preflight, started).await?,
     ))
 }
 
@@ -1335,20 +1549,39 @@ async fn test_sink_by_id(
         .try_acquire_owned()
         .map_err(|_| {
             ServerError::TooManyRequests(
-                "synchronous test probe concurrency limit reached; retry shortly".to_owned(),
+                "test probe concurrency limit reached; retry shortly".to_owned(),
             )
         })?;
+    let started = Instant::now();
     let sink = state.store.get_sink(sink_id).await?;
     let req = TestSinkRequest {
         name: Some(sink.name),
-        kind: sink.kind,
-        object_store_url: sink.object_store_url,
+        kind: sink.kind.clone(),
+        object_store_url: sink.object_store_url.clone(),
+        config: sink.config.clone(),
+        secret_id: sink.secret_id,
+    };
+    let preflight = preflight_sink_probe(state.store.as_ref(), &req, state.probe_policy).await;
+    let target = ProbeJobTargetSpec {
+        target_kind: ProbeJobTargetKind::Sink,
+        target_id: Some(sink_id),
+        connector_kind: sink.kind,
         config: sink.config,
+        object_store_url: sink.object_store_url,
         secret_id: sink.secret_id,
     };
     Ok(Json(
-        probe_sink_with_policy(state.store.as_ref(), &req, state.probe_policy).await,
+        dispatch_and_wait_probe(&user, &state, target, preflight, started).await?,
     ))
+}
+
+async fn get_probe_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(job_id): ApiPath<Uuid>,
+) -> Result<Json<ProbeJob>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    Ok(Json(state.store.get_probe_job(job_id).await?))
 }
 
 async fn list_snapshots(
@@ -1408,6 +1641,8 @@ struct SchemaChangesQuery {
     snapshot_id: Option<Uuid>,
     status: Option<SchemaChangeStatus>,
     severity: Option<SchemaChangeSeverity>,
+    limit: Option<usize>,
+    offset: Option<usize>,
 }
 
 async fn list_schema_changes(
@@ -1424,6 +1659,8 @@ async fn list_schema_changes(
                 snapshot_id: query.snapshot_id,
                 status: query.status,
                 severity: query.severity,
+                limit: query.limit,
+                offset: query.offset,
             })
             .await?,
     ))
@@ -1450,13 +1687,17 @@ async fn upsert_doc(
 ) -> Result<Json<DocEntry>> {
     user.require_permission(Permission::DocsWrite)?;
     let saved = state.store.upsert_doc(&user, req).await?;
-    emit_event(
+    emit_event_with_route_context(
         &state,
         &user,
         RealtimeEventKind::CatalogDocUpdated,
         "doc",
         saved.id.to_string(),
         Some(saved.object_ref.clone()),
+        Some(crate::events::RealtimeEventRouteContext {
+            table: Some(saved.object_ref.clone()),
+            ..Default::default()
+        }),
         format!(
             "{} updated {:?} documentation for {}",
             user.profile.username, saved.object_kind, saved.object_ref
@@ -1495,13 +1736,20 @@ async fn review_classification(
         .store
         .review_classification(&user, suggestion_id, req)
         .await?;
-    emit_event(
+    let route_context = state
+        .store
+        .get_suggestion_route_context(suggestion_id)
+        .await
+        .ok()
+        .flatten();
+    emit_event_with_route_context(
         &state,
         &user,
         RealtimeEventKind::ClassificationReviewed,
         "classification",
         reviewed.id.to_string(),
         Some(reviewed.column_id.to_string()),
+        route_context,
         format!(
             "{} {} classification ({})",
             user.profile.username,
@@ -1616,14 +1864,21 @@ async fn unmask_sample(
     // Strictly requires `samples:unmask` (Approver by default, never Viewer/Steward/Operator/Admin).
     user.require_permission(Permission::SamplesUnmask)?;
     let resp = state.store.unmask_sample(&user, sample_id, req).await?;
+    let route_context = state
+        .store
+        .get_suggestion_route_context(sample_id)
+        .await
+        .ok()
+        .flatten();
     // SECURITY: NEVER include any sample values in real-time events — metadata only!
-    emit_event(
+    emit_event_with_route_context(
         &state,
         &user,
         RealtimeEventKind::SampleUnmasked,
         "sample",
         sample_id.to_string(),
         None,
+        route_context,
         format!(
             "{} performed an audited sample unmask",
             user.profile.username
@@ -1634,9 +1889,21 @@ async fn unmask_sample(
     Ok(Json(resp))
 }
 
-async fn list_policies(user: AuthUser, State(state): State<AppState>) -> Result<Json<Vec<Policy>>> {
+#[derive(Debug, Default, Deserialize)]
+struct ListPoliciesQuery {
+    #[serde(default)]
+    include_archived: bool,
+}
+
+async fn list_policies(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<ListPoliciesQuery>,
+) -> Result<Json<Vec<Policy>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.list_policies().await?))
+    Ok(Json(
+        state.store.list_policies(query.include_archived).await?,
+    ))
 }
 
 async fn create_policy(
@@ -1661,6 +1928,107 @@ async fn create_policy(
         EventSeverity::Success,
     );
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_policy(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdatePolicyRequest>,
+) -> Result<Json<Policy>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let updated = state.store.update_policy(&user, policy_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyUpdated,
+        "policy",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated policy \"{}\"",
+            user.profile.username, updated.name
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
+async fn clone_policy(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(source_policy_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ClonePolicyRequest>,
+) -> Result<(StatusCode, Json<Policy>)> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let cloned = state
+        .store
+        .clone_policy(&user, source_policy_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyCreated,
+        "policy",
+        cloned.id.to_string(),
+        Some(source_policy_id.to_string()),
+        format!(
+            "{} cloned policy \"{}\"",
+            user.profile.username, cloned.name
+        ),
+        None,
+        EventSeverity::Success,
+    );
+    Ok((StatusCode::CREATED, Json(cloned)))
+}
+
+async fn archive_policy(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+) -> Result<Json<Policy>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let archived = state.store.archive_policy(&user, policy_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyArchived,
+        "policy",
+        archived.id.to_string(),
+        None,
+        format!(
+            "{} archived policy \"{}\"",
+            user.profile.username, archived.name
+        ),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(archived))
+}
+
+async fn restore_policy(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+) -> Result<Json<Policy>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let restored = state.store.restore_policy(&user, policy_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyRestored,
+        "policy",
+        restored.id.to_string(),
+        None,
+        format!(
+            "{} restored policy \"{}\"",
+            user.profile.username, restored.name
+        ),
+        None,
+        EventSeverity::Success,
+    );
+    Ok(Json(restored))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1808,6 +2176,91 @@ async fn export_policy(
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(
         state.store.export_policy(policy_id, query.version).await?,
+    ))
+}
+
+#[derive(Debug, Default)]
+struct ApprovalQueueQuery {
+    show_all: bool,
+    include_policy_ids: Vec<Uuid>,
+    version_id: Option<Uuid>,
+}
+
+impl<S> FromRequestParts<S> for ApprovalQueueQuery
+where
+    S: Send + Sync,
+{
+    type Rejection = ServerError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        let mut parsed = Self::default();
+        let mut seen_show_all = false;
+        let mut seen_version_id = false;
+        let Some(raw_query) = parts.uri.query() else {
+            return Ok(parsed);
+        };
+        for pair in raw_query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            match key {
+                "show_all" => {
+                    if seen_show_all {
+                        return Err(ServerError::Validation(
+                            "invalid query parameter format".to_owned(),
+                        ));
+                    }
+                    seen_show_all = true;
+                    parsed.show_all = match value {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(ServerError::Validation(
+                                "invalid query parameter format".to_owned(),
+                            ));
+                        }
+                    };
+                }
+                "include_policy_id" => {
+                    let id = Uuid::parse_str(value).map_err(|_| {
+                        ServerError::Validation("invalid query parameter format".to_owned())
+                    })?;
+                    parsed.include_policy_ids.push(id);
+                }
+                "version_id" => {
+                    if seen_version_id {
+                        return Err(ServerError::Validation(
+                            "invalid query parameter format".to_owned(),
+                        ));
+                    }
+                    seen_version_id = true;
+                    let id = Uuid::parse_str(value).map_err(|_| {
+                        ServerError::Validation("invalid query parameter format".to_owned())
+                    })?;
+                    parsed.version_id = Some(id);
+                }
+                _ => {}
+            }
+        }
+        Ok(parsed)
+    }
+}
+
+async fn list_approval_queue(
+    user: AuthUser,
+    State(state): State<AppState>,
+    query: ApprovalQueueQuery,
+) -> Result<Json<Vec<ApprovalQueueEntry>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(
+        state
+            .store
+            .list_approval_queue(query.show_all, &query.include_policy_ids, query.version_id)
+            .await?,
     ))
 }
 
@@ -2083,6 +2536,35 @@ async fn abort_run(
     Ok(Json(run))
 }
 
+async fn retry_failed_partitions(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(run_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<RetryFailedPartitionsRequest>,
+) -> Result<Json<Run>> {
+    user.require_permission(Permission::RunsExecute)?;
+    let run = state
+        .store
+        .retry_failed_partitions(&user, run_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::RunUpdated,
+        "run",
+        run.id.to_string(),
+        run.pipeline_id.map(|id| id.to_string()),
+        format!(
+            "{} retried failed partitions on run {}",
+            user.profile.username,
+            &run.id.to_string()[..8]
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(run))
+}
+
 async fn get_compliance_report(
     user: AuthUser,
     State(state): State<AppState>,
@@ -2183,18 +2665,33 @@ async fn fail_partition(
 ) -> Result<Json<RunPartition>> {
     user.require_permission(Permission::RunsExecute)?;
     let partition = state.store.fail_partition(partition_row_id, req).await?;
+    let (event_kind, summary) = if partition.status == PartitionStatus::Failed {
+        (
+            RealtimeEventKind::RunFailed,
+            format!(
+                "Run {} failed after terminal partition {} failure",
+                &partition.run_id.to_string()[..8],
+                partition.partition_id
+            ),
+        )
+    } else {
+        (
+            RealtimeEventKind::RunUpdated,
+            format!(
+                "Partition {} failed for run {} (requeued for retry)",
+                partition.partition_id,
+                &partition.run_id.to_string()[..8]
+            ),
+        )
+    };
     emit_event(
         &state,
         &user,
-        RealtimeEventKind::RunUpdated,
+        event_kind,
         "run",
         partition.run_id.to_string(),
         Some(partition.id.to_string()),
-        format!(
-            "Partition {} failed for run {}",
-            partition.partition_id,
-            &partition.run_id.to_string()[..8]
-        ),
+        summary,
         None,
         EventSeverity::Warning,
     );
@@ -2280,13 +2777,18 @@ async fn complete_discovery_job(
             } else {
                 EventSeverity::Info
             };
-            emit_event(
+            emit_event_with_route_context(
                 &state,
                 &user,
                 RealtimeEventKind::SchemaDriftDetected,
                 "snapshot",
                 completed.snapshot.id.to_string(),
                 Some(completed.snapshot.connection_id.to_string()),
+                Some(crate::events::RealtimeEventRouteContext {
+                    connection_id: Some(completed.snapshot.connection_id),
+                    snapshot_id: Some(completed.snapshot.id),
+                    ..Default::default()
+                }),
                 format!(
                     "Detected {} schema change(s) ({} breaking) in snapshot \"{}\"",
                     completed.schema_changes_detected,
@@ -2333,6 +2835,127 @@ async fn get_key_metadata(
     user.require_any_permission(&[Permission::KeysRead, Permission::KeysManage])?;
     let active_kek_id = state.store.active_kek_id().await?;
     Ok(Json(KeyMetadataResponse { active_kek_id }))
+}
+
+async fn lease_probe_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<LeaseProbeJobRequest>,
+) -> Result<Json<LeaseProbeJobResponse>> {
+    user.require_permission(Permission::RunsExecute)?;
+    let lease = state
+        .store
+        .lease_next_probe_job(req, Timestamp::now())
+        .await?;
+    if let Some(ref leased) = lease {
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::ProbeJobUpdated,
+            "probe_job",
+            leased.job.id.to_string(),
+            leased.job.target_id.map(|id| id.to_string()),
+            format!(
+                "Worker `{}` leased {} verification probe",
+                leased.job.lease_owner.as_deref().unwrap_or("worker"),
+                leased.job.connector_kind
+            ),
+            None,
+            EventSeverity::Info,
+        );
+    }
+    Ok(Json(LeaseProbeJobResponse { lease }))
+}
+
+async fn report_probe_progress(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(job_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ReportProbeProgressRequest>,
+) -> Result<Json<ProbeJob>> {
+    user.require_permission(Permission::RunsExecute)?;
+    let job = state
+        .store
+        .report_probe_progress(job_id, req, Timestamp::now())
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::ProbeJobUpdated,
+        "probe_job",
+        job.id.to_string(),
+        job.target_id.map(|id| id.to_string()),
+        format!(
+            "Worker `{}` reported {} probe stage(s) for `{}`",
+            job.lease_owner.as_deref().unwrap_or("worker"),
+            job.steps.len(),
+            job.connector_kind
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(job))
+}
+
+async fn complete_probe_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(job_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<CompleteProbeJobRequest>,
+) -> Result<Json<ProbeJob>> {
+    user.require_permission(Permission::RunsExecute)?;
+    let job = state.store.complete_probe_job(&user, job_id, req).await?;
+    let _ = state.probe_notify.send(job_id);
+    let severity = match job.result.as_ref().map(|r| r.status) {
+        Some(ProbeStepStatus::Pass) => EventSeverity::Success,
+        Some(ProbeStepStatus::Fatal | ProbeStepStatus::Warning | ProbeStepStatus::Skipped) => {
+            EventSeverity::Warning
+        }
+        None => EventSeverity::Info,
+    };
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::ProbeJobUpdated,
+        "probe_job",
+        job.id.to_string(),
+        job.target_id.map(|id| id.to_string()),
+        format!(
+            "Worker `{}` completed `{}` verification probe",
+            job.lease_owner.as_deref().unwrap_or("worker"),
+            job.connector_kind
+        ),
+        None,
+        severity,
+    );
+    Ok(Json(job))
+}
+
+async fn fail_probe_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(job_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<FailProbeJobRequest>,
+) -> Result<Json<ProbeJob>> {
+    user.require_permission(Permission::RunsExecute)?;
+    let job = state.store.fail_probe_job(&user, job_id, req).await?;
+    let _ = state.probe_notify.send(job_id);
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::ProbeJobUpdated,
+        "probe_job",
+        job.id.to_string(),
+        job.target_id.map(|id| id.to_string()),
+        format!(
+            "Worker `{}` reported verification probe failure for `{}`",
+            job.lease_owner.as_deref().unwrap_or("worker"),
+            job.connector_kind
+        ),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(job))
 }
 
 async fn list_keys(user: AuthUser, State(state): State<AppState>) -> Result<Json<Vec<SecretRef>>> {
@@ -2416,6 +3039,7 @@ struct AuditListQuery {
     actor_role: Option<String>,
     action: Option<String>,
     resource_kind: Option<String>,
+    resource_id: Option<String>,
     from: Option<Timestamp>,
     to: Option<Timestamp>,
 }
@@ -2436,6 +3060,7 @@ async fn list_audit(
                 actor_role: query.actor_role,
                 action: query.action,
                 resource_kind: query.resource_kind,
+                resource_id: query.resource_id,
                 from: query.from,
                 to: query.to,
             })
@@ -2451,34 +3076,75 @@ struct AuditExportQuery {
     actor_role: Option<String>,
     action: Option<String>,
     resource_kind: Option<String>,
+    resource_id: Option<String>,
     from: Option<Timestamp>,
     to: Option<Timestamp>,
 }
 
+const AUDIT_CSV_HEADER: &str = "seq,id,occurred_at,actor_id,actor_role,action,resource_kind,resource_id,metadata,prev_hash,entry_hash,pqc_key_id,pqc_algorithm,pqc_signature_b64\r\n";
+
+fn estimated_audit_entry_bytes(entries: &[AuditEntry]) -> usize {
+    if entries
+        .first()
+        .and_then(|entry| entry.pqc_signature_b64.as_ref())
+        .is_some()
+    {
+        6 * 1024
+    } else {
+        512
+    }
+}
+
+/// Neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, tab, CR, LF, or leading
+/// whitespace before `=`, `+`, `-`, `@`) and apply RFC 4180 CSV quoting when needed,
+/// appending directly into `out`.
+fn push_sanitized_csv_cell(out: &mut String, value: &str) {
+    let needs_neutralize = value.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
+        || value.trim_start().starts_with(['=', '+', '-', '@']);
+    let needs_quote = value.contains([',', '"', '\n', '\r']);
+    if needs_quote {
+        out.push('"');
+        if needs_neutralize {
+            out.push('\'');
+        }
+        for ch in value.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
+    } else {
+        if needs_neutralize {
+            out.push('\'');
+        }
+        out.push_str(value);
+    }
+}
+
 /// Neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, tab, CR, LF, or leading
 /// whitespace before `=`, `+`, `-`, `@`) and apply RFC 4180 CSV quoting when needed.
+#[cfg(test)]
 fn sanitize_csv_cell(value: &str) -> String {
-    let neutralized = if value.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
-        || value.trim_start().starts_with(['=', '+', '-', '@'])
-    {
-        format!("'{value}")
-    } else {
-        value.to_owned()
-    };
-    if neutralized.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", neutralized.replace('"', "\"\""))
-    } else {
-        neutralized
-    }
+    let mut out = String::with_capacity(value.len());
+    push_sanitized_csv_cell(&mut out, value);
+    out
 }
 
 /// Render audit entries as RFC 4180 CSV while respecting `max_bytes`.
 ///
 /// Returns `(csv_body, emitted_count, truncated_by_bytes)`.
 fn render_audit_csv(entries: &[AuditEntry], max_bytes: usize) -> (String, usize, bool) {
-    let mut out = String::from(
-        "seq,id,occurred_at,actor_id,actor_role,action,resource_kind,resource_id,metadata,prev_hash,entry_hash,pqc_key_id,pqc_algorithm,pqc_signature_b64\r\n",
-    );
+    let per_entry = estimated_audit_entry_bytes(entries);
+    let initial_capacity = AUDIT_CSV_HEADER
+        .len()
+        .saturating_add(entries.len().saturating_mul(per_entry))
+        .min(max_bytes)
+        .max(AUDIT_CSV_HEADER.len());
+    let mut out = String::with_capacity(initial_capacity);
+    out.push_str(AUDIT_CSV_HEADER);
+    let mut row = String::with_capacity(per_entry.min(max_bytes));
     let mut emitted = 0usize;
     let mut truncated_by_bytes = false;
 
@@ -2507,12 +3173,12 @@ fn render_audit_csv(entries: &[AuditEntry], max_bytes: usize) -> (String, usize,
             pqc_algorithm,
             pqc_signature_b64,
         ];
-        let mut row = String::new();
+        row.clear();
         for (idx, field) in fields.iter().enumerate() {
             if idx > 0 {
                 row.push(',');
             }
-            row.push_str(&sanitize_csv_cell(field));
+            push_sanitized_csv_cell(&mut row, field);
         }
         row.push_str("\r\n");
 
@@ -2531,12 +3197,22 @@ fn render_audit_csv(entries: &[AuditEntry], max_bytes: usize) -> (String, usize,
 ///
 /// Returns `(json_body, emitted_count, truncated_by_bytes)`.
 fn render_audit_json(entries: &[AuditEntry], max_bytes: usize) -> Result<(String, usize, bool)> {
-    let mut out = String::from("[");
+    let per_entry = estimated_audit_entry_bytes(entries);
+    let initial_capacity = 2usize
+        .saturating_add(entries.len().saturating_mul(per_entry))
+        .min(max_bytes)
+        .max(2);
+    let mut out = String::with_capacity(initial_capacity);
+    out.push('[');
+    let mut entry_buf = Vec::with_capacity(per_entry.min(max_bytes));
     let mut emitted = 0usize;
     let mut truncated_by_bytes = false;
 
     for entry in entries {
-        let encoded = serde_json::to_string(entry)
+        entry_buf.clear();
+        serde_json::to_writer(&mut entry_buf, entry)
+            .map_err(|e| ServerError::Internal(format!("failed to serialize audit export: {e}")))?;
+        let encoded = std::str::from_utf8(&entry_buf)
             .map_err(|e| ServerError::Internal(format!("failed to serialize audit export: {e}")))?;
         let sep_len = usize::from(emitted > 0);
         // Reserve 1 byte for the closing `]`.
@@ -2552,7 +3228,7 @@ fn render_audit_json(entries: &[AuditEntry], max_bytes: usize) -> Result<(String
         if emitted > 0 {
             out.push(',');
         }
-        out.push_str(&encoded);
+        out.push_str(encoded);
         emitted = emitted.saturating_add(1);
     }
 
@@ -2585,12 +3261,13 @@ async fn export_audit(
         actor_role: query.actor_role,
         action: query.action,
         resource_kind: query.resource_kind,
+        resource_id: query.resource_id,
         from: query.from,
         to: query.to,
     }
     .normalized()?;
 
-    let _export_permit = state
+    let export_permit = state
         .audit_export_semaphore
         .clone()
         .try_acquire_owned()
@@ -2610,28 +3287,56 @@ async fn export_audit(
         .await?;
 
     let max_bytes = state.audit_export_max_bytes;
-    let (content_type, disposition, body, emitted_count, bytes_truncated) = if format == "json" {
-        let (json_body, emitted, truncated_by_bytes) =
-            render_audit_json(&exported.entries, max_bytes)?;
+    let is_json = format == "json";
+    let (content_type, disposition) = if is_json {
         (
             HeaderValue::from_static("application/json; charset=utf-8"),
             HeaderValue::from_static("attachment; filename=\"unbak-audit-log.json\""),
-            json_body,
-            emitted,
-            truncated_by_bytes,
         )
     } else {
-        let (csv_body, emitted, truncated_by_bytes) =
-            render_audit_csv(&exported.entries, max_bytes);
         (
             HeaderValue::from_static("text/csv; charset=utf-8"),
             HeaderValue::from_static("attachment; filename=\"unbak-audit-log.csv\""),
-            csv_body,
-            emitted,
-            truncated_by_bytes,
         )
     };
+    let entries = exported.entries;
+    #[cfg(test)]
+    let blocking_gate = state
+        .audit_export_blocking_gate
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    let (body, emitted_count, bytes_truncated) = tokio::task::spawn_blocking(move || {
+        // Keep the concurrency permit alive for the full duration of blocking
+        // serialization even if the caller's future is cancelled or times out,
+        // and release it once rendering finishes (before `append_audit`).
+        let _permit = export_permit;
+        #[cfg(test)]
+        if let Some((entered, release)) = blocking_gate {
+            entered.wait();
+            release.wait();
+        }
+        if is_json {
+            render_audit_json(&entries, max_bytes)
+        } else {
+            Ok(render_audit_csv(&entries, max_bytes))
+        }
+    })
+    .await
+    .map_err(|err| ServerError::Internal(format!("audit export task failed: {err}")))??;
     let truncated = exported.truncated || bytes_truncated;
+
+    #[cfg(test)]
+    let after_render_gate = state
+        .audit_export_after_render_gate
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    #[cfg(test)]
+    if let Some((entered, release)) = after_render_gate {
+        entered.notify_one();
+        release.notified().await;
+    }
 
     state
         .store
@@ -2651,6 +3356,7 @@ async fn export_audit(
                 "actor_role": params.actor_role,
                 "action": params.action,
                 "resource_kind": params.resource_kind,
+                "resource_id": params.resource_id,
                 "from": params.from.map(|t| t.to_string()),
                 "to": params.to.map(|t| t.to_string()),
             }),
@@ -2685,6 +3391,96 @@ async fn verify_audit(
 ) -> Result<Json<AuditVerifyResponse>> {
     user.require_permission(Permission::AuditRead)?;
     Ok(Json(state.store.verify_audit_log().await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct NotificationDeliveriesQuery {
+    channel_id: Option<Uuid>,
+    limit: Option<usize>,
+}
+
+async fn list_notification_channels(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<NotificationChannel>>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    Ok(Json(state.store.list_notification_channels().await?))
+}
+
+async fn create_notification_channel(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<CreateNotificationChannelRequest>,
+) -> Result<(StatusCode, Json<NotificationChannel>)> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let created = state.store.create_notification_channel(&user, req).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_notification_channel(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(channel_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateNotificationChannelRequest>,
+) -> Result<Json<NotificationChannel>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let updated = state
+        .store
+        .update_notification_channel(&user, channel_id, req)
+        .await?;
+    Ok(Json(updated))
+}
+
+async fn delete_notification_channel(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(channel_id): ApiPath<Uuid>,
+) -> Result<Json<DeleteNotificationChannelResponse>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let deleted = state
+        .store
+        .delete_notification_channel(&user, channel_id)
+        .await?;
+    Ok(Json(deleted))
+}
+
+async fn test_notification_channel(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(channel_id): ApiPath<Uuid>,
+) -> Result<Json<NotificationDelivery>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let _permit = Arc::clone(&state.probe_semaphore)
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "too many concurrent outbound test requests in flight; retry shortly".to_owned(),
+            )
+        })?;
+    let channel = state.store.get_notification_channel(channel_id).await?;
+    let delivery = send_test_notification(
+        state.store.as_ref(),
+        &channel,
+        Some(user.id()),
+        user.profile.username.clone(),
+        user.primary_role_label(),
+        NotificationDispatcherConfig::production(state.probe_policy),
+    )
+    .await;
+    Ok(Json(delivery))
+}
+
+async fn list_notification_deliveries(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<NotificationDeliveriesQuery>,
+) -> Result<Json<Vec<NotificationDelivery>>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let deliveries = state
+        .store
+        .list_notification_deliveries(query.channel_id, query.limit)
+        .await?;
+    Ok(Json(deliveries))
 }
 
 #[cfg(test)]
@@ -2949,5 +3745,264 @@ mod audit_export_tests {
                 .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
                 .is_none()
         );
+    }
+
+    async fn login_admin_for_export_test(
+        app: &axum::Router,
+        username: &str,
+        password: &str,
+    ) -> String {
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode, header};
+        use tower::ServiceExt;
+
+        let login_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "username": username,
+                    "password": password,
+                })
+                .to_string(),
+            ))
+            .expect("build login request");
+        let login_resp = app.clone().oneshot(login_req).await.expect("login");
+        assert_eq!(login_resp.status(), StatusCode::OK);
+        let login_bytes = axum::body::to_bytes(login_resp.into_body(), usize::MAX)
+            .await
+            .expect("read login body");
+        let login_json: serde_json::Value =
+            serde_json::from_slice(&login_bytes).expect("parse login json");
+        login_json["access_token"]
+            .as_str()
+            .expect("access_token")
+            .to_owned()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn export_audit_offloads_serialization_to_blocking_thread_and_holds_permit_on_cancel() {
+        use super::{AppState, build_router};
+        use crate::auth::{hash_password, secret_string};
+        use crate::models::Role;
+        use crate::store::{MetadataStore, NewUser};
+        use crate::store_memory::InMemoryStore;
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode, header};
+        use std::sync::{Arc, Barrier};
+        use tower::ServiceExt;
+
+        let store = Arc::new(InMemoryStore::new());
+        let password = "Synthetic-Blocking-Pass-1!";
+        let password_hash = hash_password(&secret_string(password)).expect("hash password");
+        store
+            .create_user(NewUser {
+                username: "export.blocking.admin".to_owned(),
+                display_name: "Export Blocking Admin".to_owned(),
+                password_hash,
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("create admin");
+
+        let state = AppState::new(store).with_audit_export_concurrency_limit(1);
+        let export_semaphore = state.audit_export_semaphore.clone();
+        let blocking_gate_slot = state.audit_export_blocking_gate.clone();
+        let app = build_router(state);
+        let raw_token = login_admin_for_export_test(&app, "export.blocking.admin", password).await;
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        *blocking_gate_slot.lock().expect("lock gate") =
+            Some((Arc::clone(&entered), Arc::clone(&release)));
+
+        let app_export = app.clone();
+        let token_export = raw_token.clone();
+        let export_handle = tokio::spawn(async move {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/audit/export?format=csv")
+                .header(header::AUTHORIZATION, format!("Bearer {token_export}"))
+                .body(Body::empty())
+                .expect("build export request");
+            app_export.oneshot(req).await.expect("export response")
+        });
+
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .expect("wait for blocking serialization entry");
+
+        // The single Tokio async worker remains responsive while serialization runs on the
+        // blocking thread pool.
+        let health_req = Request::builder()
+            .method(Method::GET)
+            .uri("/healthz")
+            .body(Body::empty())
+            .expect("build healthz request");
+        let health_resp = app.clone().oneshot(health_req).await.expect("healthz");
+        assert_eq!(health_resp.status(), StatusCode::OK);
+
+        // Concurrency permit is occupied while serialization runs.
+        assert_eq!(export_semaphore.available_permits(), 0);
+        let concurrent_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/audit/export?format=json")
+            .header(header::AUTHORIZATION, format!("Bearer {raw_token}"))
+            .body(Body::empty())
+            .expect("build concurrent export request");
+        let concurrent_resp = app
+            .clone()
+            .oneshot(concurrent_req)
+            .await
+            .expect("concurrent export");
+        assert_eq!(concurrent_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Simulate client disconnect / HTTP timeout cancellation mid-serialization: the permit
+        // must stay held inside `spawn_blocking` until the blocking closure exits.
+        export_handle.abort();
+        let join_err = export_handle.await.expect_err("export should be cancelled");
+        assert!(join_err.is_cancelled());
+        assert_eq!(
+            export_semaphore.available_permits(),
+            0,
+            "permit must stay held until the blocking serialization closure exits"
+        );
+
+        *blocking_gate_slot.lock().expect("clear gate") = None;
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("release blocking serialization");
+        let permit = export_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("permit released once blocking closure finishes");
+        drop(permit);
+
+        let follow_up_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/audit/export?format=json")
+            .header(header::AUTHORIZATION, format!("Bearer {raw_token}"))
+            .body(Body::empty())
+            .expect("build follow-up request");
+        let follow_up_resp = app.oneshot(follow_up_req).await.expect("follow-up export");
+        assert_eq!(follow_up_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn export_audit_releases_permit_after_serialization_before_append_audit() {
+        use super::{AppState, build_router};
+        use crate::auth::{hash_password, secret_string};
+        use crate::models::Role;
+        use crate::store::{MetadataStore, NewUser};
+        use crate::store_memory::InMemoryStore;
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode, header};
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        use tower::ServiceExt;
+
+        let store = Arc::new(InMemoryStore::new());
+        let password = "Synthetic-Permit-Pass-1!";
+        let password_hash = hash_password(&secret_string(password)).expect("hash password");
+        store
+            .create_user(NewUser {
+                username: "export.permit.admin".to_owned(),
+                display_name: "Export Permit Admin".to_owned(),
+                password_hash,
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("create admin");
+
+        let state = AppState::new(store).with_audit_export_concurrency_limit(1);
+        let export_semaphore = state.audit_export_semaphore.clone();
+        let after_render_gate_slot = state.audit_export_after_render_gate.clone();
+        let app = build_router(state);
+        let raw_token = login_admin_for_export_test(&app, "export.permit.admin", password).await;
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *after_render_gate_slot.lock().expect("lock after_render") =
+            Some((Arc::clone(&entered), Arc::clone(&release)));
+
+        let app_export = app.clone();
+        let token_export = raw_token.clone();
+        let export_handle = tokio::spawn(async move {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/audit/export?format=json")
+                .header(header::AUTHORIZATION, format!("Bearer {token_export}"))
+                .body(Body::empty())
+                .expect("build export request");
+            app_export.oneshot(req).await.expect("export response")
+        });
+
+        entered.notified().await;
+        // Serialization has finished and `append_audit` has not run yet: the permit must
+        // already be released so another export is not blocked by `append_audit`.
+        assert_eq!(
+            export_semaphore.available_permits(),
+            1,
+            "export permit must be dropped before append_audit"
+        );
+
+        *after_render_gate_slot.lock().expect("clear after_render") = None;
+        release.notify_one();
+
+        let resp = export_handle.await.expect("join export");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(export_semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn large_audit_export_spawn_blocking_matches_inline_output_and_keeps_worker_polling() {
+        // Build 2,000 synthetic PQC-signed-sized audit entries (~5.5 KiB each, ~11 MiB total)
+        // to verify `spawn_blocking` offload produces byte-identical CSV and JSON output without
+        // relying on wall-clock timing assertions (offload concurrency is barrier-verified above).
+        let pqc_sig = "A".repeat(4412);
+        let entries: Vec<AuditEntry> = (1..=2_000u64)
+            .map(|seq| AuditEntry {
+                id: Uuid::new_v4(),
+                seq,
+                occurred_at: Timestamp::now(),
+                actor_id: Some(Uuid::new_v4()),
+                actor_role: "admin".to_owned(),
+                action: "policy.version.approve".to_owned(),
+                resource_kind: "policy_version".to_owned(),
+                resource_id: format!("pv-{seq}"),
+                metadata: json!({"note": format!("synthetic-entry-{seq}, \"quoted\""), "seq": seq}),
+                prev_hash: "0".repeat(64),
+                entry_hash: "a".repeat(64),
+                pqc_key_id: Some("pqc-key-1".to_owned()),
+                pqc_algorithm: Some("ML-DSA-65".to_owned()),
+                pqc_signature_b64: Some(pqc_sig.clone()),
+            })
+            .collect();
+
+        let max_bytes = crate::store::MAX_AUDIT_EXPORT_BYTES;
+        let (inline_csv, inline_csv_count, inline_csv_trunc) =
+            render_audit_csv(&entries, max_bytes);
+        let (inline_json, inline_json_count, inline_json_trunc) =
+            render_audit_json(&entries, max_bytes).expect("inline json");
+
+        let (
+            (blocking_csv, blocking_csv_count, blocking_csv_trunc),
+            (blocking_json, blocking_json_count, blocking_json_trunc),
+        ) = tokio::task::spawn_blocking(move || {
+            let csv = render_audit_csv(&entries, max_bytes);
+            let json = render_audit_json(&entries, max_bytes).expect("blocking json");
+            (csv, json)
+        })
+        .await
+        .expect("join blocking export");
+
+        assert_eq!(inline_csv_count, blocking_csv_count);
+        assert_eq!(inline_csv_trunc, blocking_csv_trunc);
+        assert_eq!(inline_csv, blocking_csv);
+        assert_eq!(inline_json_count, blocking_json_count);
+        assert_eq!(inline_json_trunc, blocking_json_trunc);
+        assert_eq!(inline_json, blocking_json);
     }
 }
