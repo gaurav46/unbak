@@ -154,14 +154,18 @@ impl WorkerProbeRuntime {
             .redirect(reqwest::redirect::Policy::none())
             .resolve(clean_host, addr);
         for cert in &self.custom_root_certs {
-            let req_cert = reqwest::Certificate::from_der(cert.as_ref())
-                .map_err(|err| format!("invalid custom root certificate: {err}"))?;
+            let req_cert = reqwest::Certificate::from_der(cert.as_ref()).map_err(|err| {
+                format!(
+                    "invalid custom root certificate: {}",
+                    sanitize_reqwest_error(err)
+                )
+            })?;
             builder = builder.add_root_certificate(req_cert);
         }
         builder.build().map_err(|err| {
             format!(
                 "failed to initialize HTTP client: {}",
-                sanitize_error(&err.to_string())
+                sanitize_reqwest_error(err)
             )
         })
     }
@@ -1341,7 +1345,7 @@ async fn probe_postgres_auth(
                                     message: "PostgreSQL SASL authentication does not advertise SCRAM-SHA-256"
                                         .to_owned(),
                                     hint: Some(
-                                        "Configure PostgreSQL password_encryption = 'scram-sha-256'."
+                                        "Configure PostgreSQL `password_encryption` to `scram-sha-256`."
                                             .to_owned(),
                                     ),
                                     latency_ms: Some(elapsed_ms(started)),
@@ -2008,7 +2012,7 @@ async fn probe_object_store_list(
 
         let resp = req.send().await.map_err(|err| {
             (
-                format!("S3 LIST request failed: {}", sanitize_error(&err.to_string())),
+                format!("S3 LIST request failed: {}", sanitize_reqwest_error(err)),
                 "Verify S3 endpoint reachability, TLS certificates, and network access from the worker."
                     .to_owned(),
             )
@@ -2067,10 +2071,7 @@ async fn probe_object_store_list(
         }
         let resp = req.send().await.map_err(|err| {
             (
-                format!(
-                    "GCS LIST request failed: {}",
-                    sanitize_error(&err.to_string())
-                ),
+                format!("GCS LIST request failed: {}", sanitize_reqwest_error(err)),
                 "Verify GCS reachability and credentials from the worker.".to_owned(),
             )
         })?;
@@ -2105,17 +2106,37 @@ async fn probe_object_store_list(
         let base_url = custom_endpoint
             .map(|e| e.trim_end_matches('/').to_owned())
             .unwrap_or_else(|| format!("https://{account}.blob.core.windows.net"));
-        let mut query = "restype=container&comp=list&maxresults=1".to_owned();
-        if !prefix.is_empty() {
+        let encoded_prefix = if prefix.is_empty() {
+            None
+        } else {
+            Some(url_encode_query(prefix))
+        };
+        let sas_trimmed = creds
+            .and_then(|c| c.sas_token.as_deref())
+            .map(|s| s.trim_start_matches('?'));
+        let base_query = "restype=container&comp=list&maxresults=1";
+        let query_cap = base_query.len()
+            + encoded_prefix.as_ref().map_or(0, |p| 8 + p.len())
+            + sas_trimmed.map_or(0, |s| 1 + s.len());
+        let mut query = Zeroizing::new(String::with_capacity(query_cap));
+        query.push_str(base_query);
+        if let Some(enc) = encoded_prefix.as_deref() {
             query.push_str("&prefix=");
-            query.push_str(&url_encode_query(prefix));
+            query.push_str(enc);
         }
-        if let Some(sas) = creds.and_then(|c| c.sas_token.as_deref()) {
+        if let Some(sas) = sas_trimmed {
             query.push('&');
-            query.push_str(sas.trim_start_matches('?'));
+            query.push_str(sas);
         }
-        let full_url = format!("{base_url}/{container}?{query}");
-        let (host, port) = parse_http_host_port(&full_url).ok_or_else(|| {
+        let mut full_url = Zeroizing::new(String::with_capacity(
+            base_url.len() + 1 + container.len() + 1 + query.len(),
+        ));
+        full_url.push_str(&base_url);
+        full_url.push('/');
+        full_url.push_str(container);
+        full_url.push('?');
+        full_url.push_str(query.as_str());
+        let (host, port) = parse_http_host_port(full_url.as_str()).ok_or_else(|| {
             (
                 "Invalid Azure Blob endpoint URL".to_owned(),
                 "Check the Azure container or custom endpoint configuration.".to_owned(),
@@ -2133,8 +2154,8 @@ async fn probe_object_store_list(
             .build_http_client(&host, addr)
             .map_err(|e| (e, "Check TLS/HTTP configuration.".to_owned()))?;
 
-        let mut req = client.get(&full_url);
-        if creds.and_then(|c| c.sas_token.as_deref()).is_none()
+        let mut req = client.get(full_url.as_str());
+        if sas_trimmed.is_none()
             && let Some(token) = creds.and_then(ProbeCredentials::effective_token)
         {
             req = req.bearer_auth(token);
@@ -2143,7 +2164,7 @@ async fn probe_object_store_list(
             (
                 format!(
                     "Azure Blob LIST request failed: {}",
-                    sanitize_error(&err.to_string())
+                    sanitize_reqwest_error(err)
                 ),
                 "Verify Azure Blob reachability and credentials from the worker.".to_owned(),
             )
@@ -2295,7 +2316,7 @@ async fn probe_clickhouse_auth(
             status: ProbeStepStatus::Fatal,
             message: format!(
                 "ClickHouse request to `{host}:{port}` failed: {}",
-                sanitize_error(&err.to_string())
+                sanitize_reqwest_error(err)
             ),
             hint: Some(
                 "Verify ClickHouse network reachability and TLS certificates from the worker."
@@ -2418,7 +2439,7 @@ async fn probe_clickhouse_database(
             status: ProbeStepStatus::Fatal,
             message: format!(
                 "ClickHouse database check failed: {}",
-                sanitize_error(&err.to_string())
+                sanitize_reqwest_error(err)
             ),
             hint: None,
             latency_ms: Some(elapsed_ms(started)),
@@ -2526,7 +2547,9 @@ async fn probe_iceberg_catalog(
                     "Iceberg REST catalog rejected request (HTTP {})",
                     resp.status().as_u16()
                 ),
-                hint: Some("Verify the Iceberg catalog bearer token and endpoint URL.".to_owned()),
+                hint: Some(
+                    "Verify the Iceberg catalog authentication token and endpoint URL.".to_owned(),
+                ),
                 latency_ms: Some(elapsed_ms(started)),
             },
             Err(err) => ProbeStepResult {
@@ -2534,7 +2557,7 @@ async fn probe_iceberg_catalog(
                 status: ProbeStepStatus::Fatal,
                 message: format!(
                     "Iceberg catalog request failed: {}",
-                    sanitize_error(&err.to_string())
+                    sanitize_reqwest_error(err)
                 ),
                 hint: Some("Verify Iceberg catalog reachability from the worker.".to_owned()),
                 latency_ms: Some(elapsed_ms(started)),
@@ -2813,7 +2836,7 @@ async fn probe_iceberg_warehouse_write(
                 status: ProbeStepStatus::Fatal,
                 message: format!(
                     "Iceberg warehouse PUT request failed: {}",
-                    sanitize_error(&err.to_string())
+                    sanitize_reqwest_error(err)
                 ),
                 hint: Some(
                     "Verify Iceberg object-store endpoint reachability from the worker.".to_owned(),
@@ -2874,7 +2897,7 @@ async fn probe_iceberg_warehouse_write(
             status: ProbeStepStatus::Fatal,
             message: format!(
                 "Iceberg warehouse DELETE request failed: {}",
-                sanitize_error(&err.to_string())
+                sanitize_reqwest_error(err)
             ),
             hint: None,
             latency_ms: Some(elapsed_ms(started)),
@@ -2987,4 +3010,11 @@ pub fn sanitize_error(raw: &str) -> String {
         }
     }
     cleaned.trim().to_owned()
+}
+
+/// Sanitize a [`reqwest::Error`] for operator-visible probe steps by stripping any embedded
+/// request URL (which may carry query-string credentials such as an Azure Blob SAS token,
+/// ADR 0008) before applying control-character stripping and length bounding.
+fn sanitize_reqwest_error(err: reqwest::Error) -> String {
+    sanitize_error(&err.without_url().to_string())
 }

@@ -63,8 +63,8 @@ struct ServerArgs {
 
     /// Optional bootstrap worker username (provisions a service account with the built-in
     /// `operator` role: `catalog:read`, `connections:manage`, `pipelines:manage`,
-    /// `pipelines:dry_run`, and `runs:execute`); requires `--bootstrap-worker-password-file`
-    /// (both flags must be provided together).
+    /// `pipelines:dry_run`, `runs:execute`, and `notifications:manage`); requires
+    /// `--bootstrap-worker-password-file` (both flags must be provided together).
     #[arg(long, requires = "bootstrap_worker_password_file")]
     bootstrap_worker_user: Option<String>,
 

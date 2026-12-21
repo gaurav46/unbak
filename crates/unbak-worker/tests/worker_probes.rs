@@ -632,3 +632,156 @@ async fn mssql_bak_and_iceberg_probes_verify_confinement_sigv4_and_nondestructiv
     let _ = HashMap::<String, String>::new();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn azure_blob_sas_probe_failure_never_leaks_sas_token_or_query_string() {
+    const SAS_SENTINEL: &str = "SUPERSECRETSASTOKENVALUE";
+    const SAS_TOKEN: &str = "sv=2024-01-01&sig=SUPERSECRETSASTOKENVALUE";
+
+    let kek: Arc<dyn KekProvider> = Arc::new(MemoryKekProvider::new());
+    let runtime = WorkerProbeRuntime::new(
+        Some(Arc::clone(&kek)),
+        ProbePolicy::allow_loopback_for_tests(),
+        None,
+        4,
+    );
+    let wrapped_sas = wrap_secret_json(&kek, json!({"sas_token": SAS_TOKEN})).await;
+
+    // 1. Deterministic transport failure: accept the TCP socket and immediately drop it without
+    //    sending an HTTP response so `req.send().await` returns a `reqwest::Error` that would
+    //    embed the full request URL (including `?restype=...&sv=...&sig=...`) unless stripped.
+    let drop_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let drop_port = drop_listener.local_addr().expect("addr").port();
+    let drop_task = tokio::spawn(async move {
+        if let Ok((sock, _)) = drop_listener.accept().await {
+            drop(sock);
+        }
+    });
+
+    let fail_lease = make_lease(
+        ProbeJobTargetKind::Connection,
+        "mssql-bak",
+        json!({
+            "backup_uri": "az://synthetic-container/backups/claims.bak",
+            "account_name": "synthacct",
+            "endpoint": format!("http://127.0.0.1:{drop_port}")
+        }),
+        None,
+        Some(Uuid::new_v4()),
+        Some(wrapped_sas.clone()),
+    );
+    let fail_resp = execute_probe_job("worker-az-sas-fail", &fail_lease, &runtime).await;
+    let _ = drop_task.await;
+
+    assert!(
+        !fail_resp.ok,
+        "expected failing Azure Blob SAS probe: {fail_resp:?}"
+    );
+    assert_eq!(fail_resp.status, ProbeStepStatus::Fatal);
+    assert!(
+        fail_resp
+            .steps
+            .iter()
+            .any(|s| s.message.contains("Azure Blob LIST request failed")),
+        "expected transport failure on Azure Blob LIST step, got: {:?}",
+        fail_resp.steps
+    );
+    for step in &fail_resp.steps {
+        for forbidden in [
+            SAS_SENTINEL,
+            SAS_TOKEN,
+            "sv=2024-01-01",
+            "sig=",
+            "restype=container",
+            "for url",
+        ] {
+            assert!(
+                !step.message.contains(forbidden),
+                "step `{}` message leaked `{forbidden}`: {}",
+                step.name,
+                step.message
+            );
+            if let Some(hint) = &step.hint {
+                assert!(
+                    !hint.contains(forbidden),
+                    "step `{}` hint leaked `{forbidden}`: {hint}",
+                    step.name
+                );
+            }
+        }
+    }
+
+    // 2. Verify valid Azure Blob SAS probe succeeds against a mock server validating the SAS query,
+    //    and HTTP 403 rejects an invalid SAS token without leaking credentials.
+    async fn az_list(axum::extract::RawQuery(query): axum::extract::RawQuery) -> StatusCode {
+        let q = query.unwrap_or_default();
+        if q.contains("restype=container")
+            && q.contains("comp=list")
+            && q.contains("sig=SUPERSECRETSASTOKENVALUE")
+        {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        }
+    }
+
+    let ok_app = Router::new().route("/synthetic-container", get(az_list));
+    let ok_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let ok_port = ok_listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        axum::serve(ok_listener, ok_app).await.expect("serve");
+    });
+
+    let ok_lease = make_lease(
+        ProbeJobTargetKind::Connection,
+        "mssql-bak",
+        json!({
+            "backup_uri": "az://synthetic-container/backups/claims.bak",
+            "account_name": "synthacct",
+            "endpoint": format!("http://127.0.0.1:{ok_port}")
+        }),
+        None,
+        Some(Uuid::new_v4()),
+        Some(wrapped_sas),
+    );
+    let ok_resp = execute_probe_job("worker-az-sas-ok", &ok_lease, &runtime).await;
+    assert!(
+        ok_resp.ok,
+        "expected Azure Blob SAS probe to pass: {ok_resp:?}"
+    );
+    for step in &ok_resp.steps {
+        assert!(!step.message.contains(SAS_SENTINEL));
+        if let Some(hint) = &step.hint {
+            assert!(!hint.contains(SAS_SENTINEL));
+        }
+    }
+
+    let bad_sas = wrap_secret_json(
+        &kek,
+        json!({"sas_token": "sv=2024-01-01&sig=WRONGSASTOKEN"}),
+    )
+    .await;
+    let bad_lease = make_lease(
+        ProbeJobTargetKind::Connection,
+        "mssql-bak",
+        json!({
+            "backup_uri": "az://synthetic-container/backups/claims.bak",
+            "account_name": "synthacct",
+            "endpoint": format!("http://127.0.0.1:{ok_port}")
+        }),
+        None,
+        Some(Uuid::new_v4()),
+        Some(bad_sas),
+    );
+    let bad_resp = execute_probe_job("worker-az-sas-403", &bad_lease, &runtime).await;
+    assert!(!bad_resp.ok);
+    assert_eq!(bad_resp.status, ProbeStepStatus::Fatal);
+    for step in &bad_resp.steps {
+        assert!(!step.message.contains("WRONGSASTOKEN"));
+        assert!(!step.message.contains("sv=2024-01-01"));
+        if let Some(hint) = &step.hint {
+            assert!(!hint.contains("WRONGSASTOKEN"));
+            assert!(!hint.contains("sv=2024-01-01"));
+        }
+    }
+}

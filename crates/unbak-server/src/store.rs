@@ -1949,16 +1949,18 @@ const LEGACY_TOKEN_PREFIX: &str = "unbak_tok_";
 ///
 /// The sanitizer:
 /// - normalizes `\r`, `\n`, and `\t` to single spaces and strips all other control characters;
-/// - redacts URI userinfo (`scheme://user:pass@host` → `scheme://<redacted>@host`);
+/// - redacts URI userinfo (`scheme://user:pass@host` → `scheme://<redacted>@host`) and URI query
+///   strings (`scheme://host/path?sig=...` → `scheme://host/path?<redacted>`);
 /// - redacts `unbak_tok_...` and `unbak_pqt_...` bearer tokens;
 /// - redacts `Bearer <token>` and `Basic <token>` authorization values;
 /// - redacts values of key-value pairs whose normalized key matches
-///   `FORBIDDEN_CONFIG_CREDENTIAL_TOKENS` (supporting `=` and `:` delimiters and quoted values);
+///   `FORBIDDEN_CONFIG_CREDENTIAL_TOKENS` or signature query/header keys (`sig`, `signature`,
+///   `x_amz_signature`, `x_amz_credential`), supporting `=` and `:` delimiters and quoted values;
 /// - caps the output at [`MAX_ERROR_DETAIL_CHARS`] Unicode scalar values.
 #[must_use]
 pub fn sanitize_error_detail(raw: &str) -> String {
     let normalized = strip_control_chars(raw);
-    let scrubbed_uris = scrub_uri_userinfo(&normalized);
+    let scrubbed_uris = scrub_uri_credentials(&normalized);
     let scrubbed_unbak = scrub_unbak_tokens(&scrubbed_uris);
     let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
     let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
@@ -1996,7 +1998,11 @@ fn is_authority_delimiter(ch: char) -> bool {
         )
 }
 
-fn scrub_uri_userinfo(input: &str) -> String {
+fn is_uri_tail_delimiter(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';' | '`')
+}
+
+fn scrub_uri_credentials(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0;
 
@@ -2034,6 +2040,23 @@ fn scrub_uri_userinfo(input: &str) -> String {
         } else {
             out.push_str(&input[cursor..after_sep + auth_len]);
             cursor = after_sep + auth_len;
+        }
+
+        let tail = &input[cursor..];
+        let tail_end = tail.find(is_uri_tail_delimiter).unwrap_or(tail.len());
+        let uri_tail = &tail[..tail_end];
+        if uri_tail.starts_with('/') || uri_tail.starts_with('?') {
+            let frag_start = uri_tail.find('#').unwrap_or(uri_tail.len());
+            let before_frag = &uri_tail[..frag_start];
+            if let Some(q_idx) = before_frag.find('?') {
+                let query_val = &before_frag[q_idx + 1..];
+                out.push_str(&before_frag[..=q_idx]);
+                if !query_val.is_empty() {
+                    out.push_str(REDACTED_ERROR_PLACEHOLDER);
+                }
+                out.push_str(&uri_tail[frag_start..]);
+                cursor += tail_end;
+            }
         }
     }
 
@@ -2195,7 +2218,11 @@ fn scrub_credential_kv_pairs(input: &str) -> String {
                     let normalized = key.to_ascii_lowercase().replace('-', "_");
                     let is_forbidden = FORBIDDEN_CONFIG_CREDENTIAL_TOKENS
                         .iter()
-                        .any(|tok| normalized.contains(tok));
+                        .any(|tok| normalized.contains(tok))
+                        || matches!(
+                            normalized.as_str(),
+                            "sig" | "signature" | "x_amz_signature" | "x_amz_credential"
+                        );
 
                     if is_forbidden {
                         let after_key_token = &after_key[closing_quote_len..];
@@ -3550,6 +3577,24 @@ mod tests {
         assert!(kv_sanitized.contains(r#"api-key: "<redacted>""#));
         assert!(kv_sanitized.contains("sas_token=<redacted>"));
         assert!(kv_sanitized.contains(r#"connection_string="<redacted>""#));
+
+        let sas_url_sanitized = sanitize_error_detail(
+            "Azure Blob LIST request failed: error sending request for url (https://acct.blob.core.windows.net/c?restype=container&comp=list&sv=2024-01-01&sig=SUPERSECRETSASTOKENVALUE)",
+        );
+        assert!(
+            sas_url_sanitized.contains("https://acct.blob.core.windows.net/c?<redacted>)"),
+            "expected URI query to be redacted: {sas_url_sanitized}"
+        );
+        assert!(!sas_url_sanitized.contains("SUPERSECRETSASTOKENVALUE"));
+        assert!(!sas_url_sanitized.contains("sv=2024-01-01"));
+
+        let sig_kv_sanitized = sanitize_error_detail(
+            "query rejected sig=canary_sig_value&x-amz-signature=canary_amz_sig",
+        );
+        assert!(!sig_kv_sanitized.contains("canary_sig_value"));
+        assert!(!sig_kv_sanitized.contains("canary_amz_sig"));
+        assert!(sig_kv_sanitized.contains("sig=<redacted>"));
+        assert!(sig_kv_sanitized.contains("x-amz-signature=<redacted>"));
 
         let oversized = "é".repeat(MAX_ERROR_DETAIL_CHARS + 50);
         let bounded = sanitize_error_detail(&oversized);

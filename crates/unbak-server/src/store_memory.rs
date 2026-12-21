@@ -155,9 +155,6 @@ pub const MAX_PROBE_JOB_STEPS: usize = 16;
 /// Maximum character length of a worker-reported probe step name.
 const MAX_PROBE_STEP_NAME_CHARS: usize = 80;
 
-/// Maximum character length of a worker-reported probe step message or hint.
-const MAX_PROBE_STEP_TEXT_CHARS: usize = 512;
-
 /// Expiration window (in seconds) after which an unleased `Pending` probe job is reaped so the
 /// queue cannot wedge when no worker is connected.
 const PROBE_JOB_PENDING_TTL_SECS: i64 = 300;
@@ -205,11 +202,14 @@ fn sanitize_probe_steps(steps: Vec<ProbeStepResult>) -> Vec<ProbeStepResult> {
         .into_iter()
         .take(MAX_PROBE_JOB_STEPS)
         .map(|step| {
-            let name = sanitize_probe_text(&step.name, MAX_PROBE_STEP_NAME_CHARS);
-            let message = sanitize_probe_text(&step.message, MAX_PROBE_STEP_TEXT_CHARS);
+            let name = sanitize_probe_text(
+                &sanitize_error_detail(&step.name),
+                MAX_PROBE_STEP_NAME_CHARS,
+            );
+            let message = sanitize_error_detail(&step.message);
             let hint = step
                 .hint
-                .map(|h| sanitize_probe_text(&h, MAX_PROBE_STEP_TEXT_CHARS))
+                .map(|h| sanitize_error_detail(&h))
                 .filter(|h| !h.is_empty());
             ProbeStepResult {
                 name: if name.is_empty() {
@@ -18471,5 +18471,70 @@ mod tests {
 
         assert_schema_change_indexes_consistent(&store);
         let _ = (block_p95, list_p95, approve_elapsed, disc_elapsed);
+    }
+
+    #[test]
+    fn sanitize_probe_steps_scrubs_credentials_and_preserves_normal_messages() {
+        let steps = vec![
+            ProbeStepResult {
+                name: "TLS & Credentials\n".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: "Azure Blob LIST request failed: error sending request for url (https://acct.blob.core.windows.net/c?restype=container&comp=list&sv=2024-01-01&sig=SUPERSECRETSASTOKENVALUE)"
+                    .to_owned(),
+                hint: Some(
+                    "Check auth header Bearer synth_secret_tok_99 and postgres://u:pw@db.example.invalid:5432/app"
+                        .to_owned(),
+                ),
+                latency_ms: Some(12),
+            },
+            ProbeStepResult {
+                name: "Read Access".to_owned(),
+                status: ProbeStepStatus::Pass,
+                message: "Authenticated to ClickHouse `127.0.0.1:8123` and verified `SELECT 1`"
+                    .to_owned(),
+                hint: Some(
+                    "Verify the Iceberg catalog authentication token and endpoint URL.".to_owned(),
+                ),
+                latency_ms: Some(4),
+            },
+        ];
+
+        let sanitized = sanitize_probe_steps(steps);
+        assert_eq!(sanitized.len(), 2);
+        assert_eq!(sanitized[0].name, "TLS & Credentials");
+        for forbidden in [
+            "SUPERSECRETSASTOKENVALUE",
+            "sv=2024-01-01",
+            "synth_secret_tok_99",
+            "u:pw@",
+        ] {
+            assert!(
+                !sanitized[0].message.contains(forbidden),
+                "message must not leak `{forbidden}`: {}",
+                sanitized[0].message
+            );
+            assert!(
+                !sanitized[0]
+                    .hint
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(forbidden),
+                "hint must not leak `{forbidden}`: {:?}",
+                sanitized[0].hint
+            );
+        }
+        assert!(
+            sanitized[0]
+                .message
+                .contains("https://acct.blob.core.windows.net/c?<redacted>)")
+        );
+        assert_eq!(
+            sanitized[1].message,
+            "Authenticated to ClickHouse `127.0.0.1:8123` and verified `SELECT 1`"
+        );
+        assert_eq!(
+            sanitized[1].hint.as_deref(),
+            Some("Verify the Iceberg catalog authentication token and endpoint URL.")
+        );
     }
 }
