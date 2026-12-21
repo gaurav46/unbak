@@ -15,6 +15,7 @@ import { DetailPopover } from '../components/DetailPopover';
 import { EmptyState } from '../components/EmptyState';
 import { Checkbox, TextInput } from '../components/FormControls';
 import { LoadingStatus } from '../components/LiveStatusRegion';
+import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { SchemaChangesPanel } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import {
@@ -26,9 +27,12 @@ import { StageHandoffBar } from '../components/StageHandoffBar';
 import { ClassificationBadge } from '../components/StatusBadge';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
+import { useSession } from '../context/SessionContext';
 import { formatBytes, formatNumber } from '../lib/format';
 import { formatClassificationLabel } from '../lib/presentation';
 import { isModifiedClick, serializeRoute, type AppRoute, type CatalogView } from '../lib/router';
+import { buildDefaultScreenAction } from '../lib/screenAccess';
+import type { ScreenId } from '../lib/screenMeta';
 
 export const FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
 
@@ -51,6 +55,7 @@ interface CatalogExplorerScreenProps {
   view?: CatalogView;
   onChangeView?: (view: CatalogView) => void;
   onOpenPolicy?: (policyId: string, tableKey?: string) => void;
+  onSelectScreen?: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute) => boolean;
 }
 
@@ -63,14 +68,17 @@ export function CatalogExplorerScreen({
   view = 'tree',
   onChangeView,
   onOpenPolicy,
+  onSelectScreen,
   onNavigate,
 }: CatalogExplorerScreenProps) {
-  const catalogQuery = useCatalog(selection.snapshotId);
-  const snapshotsQuery = useSnapshots(selection.connectionId);
+  const { user, hasPermission } = useSession();
+  const canReadCatalog = hasPermission('catalog:read');
+  const catalogQuery = useCatalog(canReadCatalog ? selection.snapshotId : null);
+  const snapshotsQuery = useSnapshots(canReadCatalog ? selection.connectionId : null);
   const snapshotChangesQuery = useSchemaChanges({
     connection_id: selection.connectionId,
     snapshot_id: selection.snapshotId,
-    enabled: Boolean(selection.connectionId || selection.snapshotId),
+    enabled: canReadCatalog && Boolean(selection.connectionId || selection.snapshotId),
   });
   const announce = useLiveAnnounce();
 
@@ -369,6 +377,30 @@ export function CatalogExplorerScreen({
       return acc;
     }, {});
   }, [tables]);
+
+  if (!canReadCatalog) {
+    const navigateToScreen = onSelectScreen
+      ? onSelectScreen
+      : onNavigate
+        ? (screen: ScreenId) => {
+            onNavigate({ screen, params: {} });
+          }
+        : undefined;
+    return (
+      <PermissionGateNotice
+        title="Catalog read permission required"
+        actionDescription="Browsing schemas, tables, column classifications, and schema changes"
+        requiredPermissions={['catalog:read']}
+        username={user?.username ?? ''}
+        effectivePermissions={user?.permissions ?? []}
+        primaryAction={buildDefaultScreenAction(
+          'catalog',
+          user?.permissions ?? [],
+          navigateToScreen,
+        )}
+      />
+    );
+  }
 
   return (
     <div className="space-y-4">

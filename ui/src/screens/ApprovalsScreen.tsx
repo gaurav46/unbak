@@ -27,6 +27,7 @@ import { EmptyState } from '../components/EmptyState';
 import { Checkbox, OutlinedButton, TextArea } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
+import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PolicyDiffTable } from '../components/PolicyDiffTable';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { StageHandoffBar } from '../components/StageHandoffBar';
@@ -48,6 +49,8 @@ import {
   serializeRoute,
   type AppRoute,
 } from '../lib/router';
+import { buildDefaultScreenAction } from '../lib/screenAccess';
+import type { ScreenId } from '../lib/screenMeta';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 
@@ -66,6 +69,7 @@ export interface ApprovalsScreenProps {
   selectedPolicyId?: string | null;
   selectedVersionId?: string | null;
   onOpenPolicy?: (policyId: string) => void;
+  onSelectScreen?: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute) => boolean;
 }
 
@@ -73,10 +77,12 @@ export function ApprovalsScreen({
   selectedPolicyId = null,
   selectedVersionId = null,
   onOpenPolicy,
+  onSelectScreen,
   onNavigate,
 }: ApprovalsScreenProps = {}) {
   const user = useCurrentUser();
   const { hasPermission } = useSession();
+  const canReadCatalog = hasPermission('catalog:read');
   const canManagePipelines = hasPermission('pipelines:manage');
   const canPreview =
     hasPermission('samples:view_masked') &&
@@ -99,6 +105,7 @@ export function ApprovalsScreen({
     showAll,
     includePolicyIds: includedPolicyIds,
     versionId: selectedVersionId,
+    enabled: canReadCatalog,
   });
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [lastDecidedId, setLastDecidedId] = useState<string | null>(null);
@@ -204,6 +211,26 @@ export function ApprovalsScreen({
               }),
           }
       : undefined;
+
+  if (!canReadCatalog) {
+    const navigateToScreen = onSelectScreen
+      ? onSelectScreen
+      : onNavigate
+        ? (screen: ScreenId) => {
+            onNavigate({ screen, params: {} });
+          }
+        : undefined;
+    return (
+      <PermissionGateNotice
+        title="Catalog read permission required"
+        actionDescription="Reviewing policy version diffs and dual-control approval requests"
+        requiredPermissions={['catalog:read']}
+        username={user.username}
+        effectivePermissions={user.permissions}
+        primaryAction={buildDefaultScreenAction('approvals', user.permissions, navigateToScreen)}
+      />
+    );
+  }
 
   return (
     <div className="space-y-5">

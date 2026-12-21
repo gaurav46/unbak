@@ -39,6 +39,8 @@ describe('router', () => {
 
     expect(parseRoute('/connections', '')).toEqual({ screen: 'connections', params: {} });
     expect(parseRoute('/', '')).toEqual({ screen: 'connections', params: {} });
+    expect(parseRoute('/', '', 'security')).toEqual({ screen: 'security', params: {} });
+    expect(parseRoute('/', '?ignored=1', 'account')).toEqual({ screen: 'account', params: {} });
     expect(parseRoute('/unknown/path', '', 'policies')).toEqual({
       screen: 'policies',
       params: {},

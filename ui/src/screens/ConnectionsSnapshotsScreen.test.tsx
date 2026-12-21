@@ -908,11 +908,25 @@ describe('ConnectionsSnapshotsScreen', () => {
     ).not.toBeInTheDocument();
   });
 
-  it('skips fetching /policies when the signed-in user lacks catalog:read permission', async () => {
+  it('skips catalog fetches and renders PermissionGateNotice when the signed-in user lacks catalog:read permission', async () => {
+    let overviewRequests = 0;
+    let sinksRequests = 0;
     let policiesRequests = 0;
     server.use(
-      http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
-      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/overview`, () => {
+        overviewRequests += 1;
+        return HttpResponse.json(
+          { error: { code: 'forbidden', message: 'missing catalog:read' } },
+          { status: 403 },
+        );
+      }),
+      http.get(`${API_BASE}/sinks`, () => {
+        sinksRequests += 1;
+        return HttpResponse.json(
+          { error: { code: 'forbidden', message: 'missing catalog:read' } },
+          { status: 403 },
+        );
+      }),
       http.get(`${API_BASE}/policies`, () => {
         policiesRequests += 1;
         return HttpResponse.json(
@@ -933,11 +947,14 @@ describe('ConnectionsSnapshotsScreen', () => {
 
     render(<App initialScreen="connections" initialSession={sessionWithoutCatalogRead} />);
 
-    const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
     expect(
-      await within(sourcesSection).findByText('No source connections yet'),
+      await screen.findByRole('heading', { level: 2, name: /catalog read permission required/i }),
     ).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: /source connections/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('region', { name: /getting started/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(overviewRequests).toBe(0);
+    expect(sinksRequests).toBe(0);
     expect(policiesRequests).toBe(0);
   });
 

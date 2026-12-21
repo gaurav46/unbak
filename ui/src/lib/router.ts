@@ -42,7 +42,6 @@ const SCREEN_PATHS: Record<ScreenId, string> = {
 };
 
 const PATH_TO_SCREEN: Record<string, ScreenId> = {
-  '/': 'connections',
   '/connections': 'connections',
   '/catalog': 'catalog',
   '/classifications': 'classifications',

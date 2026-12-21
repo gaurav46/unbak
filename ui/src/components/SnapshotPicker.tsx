@@ -2,6 +2,7 @@ import { useEffect, useMemo } from 'react';
 import { AlertCircle, RefreshCw } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { latestSnapshot, useCatalog, useConnections, useSnapshots } from '../api/hooks';
+import { useOptionalSession } from '../context/SessionContext';
 import { OutlinedButton, Select } from './FormControls';
 
 export interface SnapshotSelection {
@@ -17,6 +18,7 @@ interface SnapshotPickerProps {
   idPrefix: string;
   value: SnapshotSelection;
   onChange: (next: SnapshotSelection, options?: SnapshotChangeOptions) => void;
+  enabled?: boolean;
 }
 
 /**
@@ -25,15 +27,19 @@ interface SnapshotPickerProps {
  * snapshot-only deep links via `GET /api/snapshots/{id}/catalog`, and recovers stale connection
  * IDs cleanly.
  */
-export function SnapshotPicker({ idPrefix, value, onChange }: SnapshotPickerProps) {
-  const connectionsQuery = useConnections();
+export function SnapshotPicker({ idPrefix, value, onChange, enabled = true }: SnapshotPickerProps) {
+  const session = useOptionalSession();
+  const canReadCatalog = enabled && (session ? session.hasPermission('catalog:read') : true);
+  const connectionsQuery = useConnections({ enabled: canReadCatalog });
   const connections = useMemo(() => connectionsQuery.data ?? [], [connectionsQuery.data]);
   const hasLoadedConnections = connectionsQuery.isSuccess;
   const valueConnectionValid =
     value.connectionId !== null && connections.some((c) => c.id === value.connectionId);
 
   const needsSnapshotOwner = Boolean(
-    value.snapshotId && (!value.connectionId || (hasLoadedConnections && !valueConnectionValid)),
+    canReadCatalog &&
+    value.snapshotId &&
+    (!value.connectionId || (hasLoadedConnections && !valueConnectionValid)),
   );
   const snapshotCatalogQuery = useCatalog(needsSnapshotOwner ? value.snapshotId : null);
   const resolvedOwnerConnectionId = snapshotCatalogQuery.data?.snapshot.connection_id ?? null;
@@ -51,11 +57,11 @@ export function SnapshotPicker({ idPrefix, value, onChange }: SnapshotPickerProp
           ? resolvedOwnerConnectionId
           : (connections[0]?.id ?? null);
 
-  const snapshotsQuery = useSnapshots(connectionId);
+  const snapshotsQuery = useSnapshots(canReadCatalog ? connectionId : null);
   const snapshots = useMemo(() => snapshotsQuery.data ?? [], [snapshotsQuery.data]);
 
   useEffect(() => {
-    if (!hasLoadedConnections) return;
+    if (!canReadCatalog || !hasLoadedConnections) return;
 
     if (needsSnapshotOwner) {
       if (snapshotCatalogQuery.isLoading) return;
@@ -89,6 +95,7 @@ export function SnapshotPicker({ idPrefix, value, onChange }: SnapshotPickerProp
       onChange({ connectionId: value.connectionId, snapshotId: latest }, { replace: true });
     }
   }, [
+    canReadCatalog,
     hasLoadedConnections,
     needsSnapshotOwner,
     snapshotCatalogQuery.isLoading,

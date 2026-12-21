@@ -69,10 +69,11 @@ export function useConnections(options?: { enabled?: boolean }) {
   });
 }
 
-export function useConnectionsOverview() {
+export function useConnectionsOverview(options?: { enabled?: boolean }) {
   const queryClient = useQueryClient();
   return useQuery({
     queryKey: ['connections', 'overview'],
+    enabled: options?.enabled ?? true,
     queryFn: async ({ signal }) => {
       const overview = await apiCall('get', '/connections/overview', { signal });
       queryClient.setQueryData(
@@ -131,9 +132,10 @@ export function useTestConnectionById() {
   });
 }
 
-export function useSinks() {
+export function useSinks(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: ['sinks'],
+    enabled: options?.enabled ?? true,
     queryFn: ({ signal }) => apiCall('get', '/sinks', { signal }),
   });
 }
@@ -636,6 +638,7 @@ export interface UseApprovalQueueOptions {
   showAll?: boolean;
   includePolicyIds?: ReadonlySet<string>;
   versionId?: string | null;
+  enabled?: boolean;
 }
 
 /**
@@ -644,7 +647,7 @@ export interface UseApprovalQueueOptions {
  * `PolicyEditorScreen` reuses warm exports without refetching.
  */
 export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
-  const { showAll = false, includePolicyIds, versionId = null } = options;
+  const { showAll = false, includePolicyIds, versionId = null, enabled = true } = options;
   const queryClient = useQueryClient();
   const sortedIncludeIds = includePolicyIds ? Array.from(includePolicyIds).sort() : [];
 
@@ -654,6 +657,7 @@ export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
       'queue',
       { showAll, includePolicyIds: sortedIncludeIds, versionId },
     ] as const,
+    enabled,
     placeholderData: keepPreviousData,
     queryFn: async ({ signal }) => {
       const entries = await apiCall('get', '/approvals/queue', {
@@ -745,7 +749,9 @@ export function usePolicyDecision() {
 // Pipelines and runs
 // ---------------------------------------------------------------------------------------------
 
-export function usePipelines(enabled = true) {
+export function usePipelines(enabledOrOptions: boolean | { enabled?: boolean } = true) {
+  const enabled =
+    typeof enabledOrOptions === 'boolean' ? enabledOrOptions : (enabledOrOptions.enabled ?? true);
   return useQuery({
     queryKey: ['pipelines'],
     enabled,
@@ -846,10 +852,11 @@ export function getRunPollIntervalMs(): number {
   return runPollIntervalMs;
 }
 
-export function useRuns(filters: RunListFilters = {}) {
+export function useRuns(filters: RunListFilters = {}, options?: { enabled?: boolean }) {
   const connectionState = useRealtimeConnectionState();
   return useQuery({
     queryKey: ['runs', 'list', filters],
+    enabled: options?.enabled ?? true,
     placeholderData: keepPreviousData,
     queryFn: ({ signal }) =>
       apiCall('get', '/runs', {

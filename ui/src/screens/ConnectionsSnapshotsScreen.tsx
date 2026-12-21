@@ -67,6 +67,7 @@ import { EmptyState } from '../components/EmptyState';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { ActionButton, OutlinedButton } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
+import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { StageHandoffBar } from '../components/StageHandoffBar';
 import { useSession } from '../context/SessionContext';
@@ -79,6 +80,7 @@ import {
 } from '../lib/onboarding';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import type { AppRoute } from '../lib/router';
+import { buildDefaultScreenAction } from '../lib/screenAccess';
 
 interface ConnectionsSnapshotsScreenProps {
   selectedConnectionId?: string | null;
@@ -116,12 +118,14 @@ export function ConnectionsSnapshotsScreen({
   const canAuthorPolicies = hasPermission('policies:author');
   const canManagePipelines = hasPermission('pipelines:manage');
 
-  const overviewQuery = useConnectionsOverview();
-  const connectionsQuery = useConnections({ enabled: overviewQuery.isSuccess });
-  const sinksQuery = useSinks();
+  const overviewQuery = useConnectionsOverview({ enabled: canReadCatalog });
+  const connectionsQuery = useConnections({
+    enabled: canReadCatalog && overviewQuery.isSuccess,
+  });
+  const sinksQuery = useSinks({ enabled: canReadCatalog });
   const policiesQuery = usePolicies(canReadCatalog);
   const pipelinesQuery = usePipelines(canReadCatalog);
-  const keysQuery = useKeys(canReadKeys);
+  const keysQuery = useKeys(canReadCatalog && canReadKeys);
 
   const createConnection = useCreateConnection();
   const updateConnection = useUpdateConnection();
@@ -151,15 +155,17 @@ export function ConnectionsSnapshotsScreen({
   // Reuse the exact per-connection snapshot query keys used by ConnectionSnapshots so we reflect
   // live discovery progress without duplicate network requests.
   const snapshotQueries = useQueries({
-    queries: connections.map((conn) => ({
-      queryKey: ['connections', conn.id, 'snapshots'] as const,
-      staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
-      queryFn: ({ signal }: { signal: AbortSignal }) =>
-        apiCall('get', '/connections/{id}/snapshots', {
-          path: { id: conn.id },
-          signal,
-        }),
-    })),
+    queries: canReadCatalog
+      ? connections.map((conn) => ({
+          queryKey: ['connections', conn.id, 'snapshots'] as const,
+          staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
+          queryFn: ({ signal }: { signal: AbortSignal }) =>
+            apiCall('get', '/connections/{id}/snapshots', {
+              path: { id: conn.id },
+              signal,
+            }),
+        }))
+      : [],
   });
 
   const snapshotsSectionRef = useRef<HTMLElement | null>(null);
@@ -729,6 +735,30 @@ export function ConnectionsSnapshotsScreen({
         break;
     }
   };
+
+  if (!canReadCatalog) {
+    const navigateToScreen = onSelectScreen
+      ? onSelectScreen
+      : onNavigate
+        ? (screen: ScreenId) => {
+            onNavigate({ screen, params: {} });
+          }
+        : undefined;
+    return (
+      <PermissionGateNotice
+        title="Catalog read permission required"
+        actionDescription="Viewing source connections, target sinks, and discovered snapshots"
+        requiredPermissions={['catalog:read']}
+        username={user?.username ?? ''}
+        effectivePermissions={user?.permissions ?? []}
+        primaryAction={buildDefaultScreenAction(
+          'connections',
+          user?.permissions ?? [],
+          navigateToScreen,
+        )}
+      />
+    );
+  }
 
   return (
     <div className="space-y-6">
