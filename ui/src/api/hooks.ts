@@ -456,11 +456,7 @@ export function useCreatePolicy() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreatePolicyRequest) => apiCall('post', '/policies', { body }),
-    onSuccess: () =>
-      Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['policies'], exact: true }),
-        queryClient.invalidateQueries({ queryKey: ['approvals', 'queue'] }),
-      ]),
+    onSuccess: () => invalidatePolicyListsAndQueue(queryClient),
   });
 }
 
@@ -565,6 +561,7 @@ export function useCreatePolicyVersion(policyId: string) {
     onSuccess: (created) =>
       Promise.all([
         queryClient.invalidateQueries({ queryKey: ['policies'], exact: true }),
+        queryClient.invalidateQueries({ queryKey: ['policies', 'include-archived'], exact: true }),
         queryClient.invalidateQueries({ queryKey: ['policies', policyId, 'versions-list'] }),
         queryClient.invalidateQueries({
           queryKey: ['policies', policyId, 'versions', created.version],
@@ -585,6 +582,7 @@ export function useSubmitPolicyVersion(policyId: string) {
     onSuccess: (_data, version) =>
       Promise.all([
         queryClient.invalidateQueries({ queryKey: ['policies'], exact: true }),
+        queryClient.invalidateQueries({ queryKey: ['policies', 'include-archived'], exact: true }),
         queryClient.invalidateQueries({ queryKey: ['policies', policyId, 'versions-list'] }),
         queryClient.invalidateQueries({
           queryKey: ['policies', policyId, 'versions', version],
@@ -714,6 +712,10 @@ export function usePolicyDecision() {
       // Do not return the refetch promise: per-call `onSuccess` must record the decided version
       // before the invalidated queue refetches and filters out non-review cards.
       void queryClient.invalidateQueries({ queryKey: ['policies'], exact: true });
+      void queryClient.invalidateQueries({
+        queryKey: ['policies', 'include-archived'],
+        exact: true,
+      });
       void queryClient.invalidateQueries({
         queryKey: ['policies', variables.policyId, 'versions', variables.version],
         exact: true,
