@@ -2450,6 +2450,23 @@ impl InMemoryStore {
         Self::with_argon2_limiter(Argon2Limiter::default())
     }
 
+    /// Seed a historical [`Run`] and its partitions into the in-memory store for benchmarks.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Internal`] if the store lock is poisoned.
+    #[doc(hidden)]
+    pub fn seed_historical_run_for_bench(&self, run: Run) -> Result<()> {
+        let mut guard = self.write()?;
+        let mut by_run = BTreeSet::new();
+        for part in &run.partitions {
+            by_run.insert((part.partition_id.clone(), part.id));
+            guard.partitions.insert(part.id, part.clone());
+        }
+        guard.partitions_by_run.insert(run.id, by_run);
+        guard.insert_run(run);
+        Ok(())
+    }
+
     /// Create a fresh empty store resolving the ADR 0008 [`KekProvider`] from `UNBAK_KEK_FILE`.
     ///
     /// Falls back to an ephemeral in-memory KEK provider only when `UNBAK_KEK_FILE` is unset or
@@ -14882,136 +14899,6 @@ mod tests {
                 .await
                 .expect("approve prod version");
         }
-    }
-
-    #[tokio::test]
-    #[ignore = "manual timing harness; no wall-clock assertions"]
-    async fn list_runs_latency_harness_500_runs_256_partitions() {
-        let store = InMemoryStore::new();
-        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
-
-        let sample_run = store
-            .start_run(
-                &op,
-                pipeline.id,
-                StartRunRequest {
-                    snapshot_id: None,
-                    partition_count: Some(1),
-                },
-            )
-            .await
-            .expect("start sample_run");
-        let template_spec = sample_run.partitions[0].spec.clone();
-        let base_ts = Timestamp::now();
-        let other_pipeline_id = Uuid::new_v4();
-
-        {
-            let mut guard = store.write().expect("write");
-            for run_idx in 0..500u32 {
-                let hist_run_id = Uuid::new_v4();
-                let mut by_run = BTreeSet::new();
-                let mut stored_parts = Vec::with_capacity(256);
-                for part_idx in 0..256u32 {
-                    let part_id = Uuid::new_v4();
-                    let partition_id = format!("dbo.events:p{part_idx:04}");
-                    let part = RunPartition {
-                        id: part_id,
-                        run_id: hist_run_id,
-                        partition_id: partition_id.clone(),
-                        table_schema: "dbo".to_owned(),
-                        table_name: "events".to_owned(),
-                        spec: template_spec.clone(),
-                        status: PartitionStatus::Completed,
-                        lease_owner: None,
-                        lease_expires_at: None,
-                        attempts: 1,
-                        max_attempts: DEFAULT_MAX_ATTEMPTS,
-                        checkpoint: None,
-                        write_manifest: None,
-                        error_kind: None,
-                        error_detail: None,
-                    };
-                    by_run.insert((partition_id, part_id));
-                    guard.partitions.insert(part_id, part.clone());
-                    stored_parts.push(part);
-                }
-                guard.partitions_by_run.insert(hist_run_id, by_run);
-                let run_ts = base_ts + SignedDuration::from_secs(i64::from(run_idx));
-                let pipe_id = if run_idx % 5 == 0 {
-                    other_pipeline_id
-                } else {
-                    pipeline.id
-                };
-                guard.insert_run(Run {
-                    id: hist_run_id,
-                    pipeline_id: Some(pipe_id),
-                    pipeline_name: Some(pipeline.name.clone()),
-                    snapshot_id: None,
-                    policy_version_id: sample_run.policy_version_id,
-                    status: RunStatus::Committed,
-                    read_mode: sample_run.read_mode,
-                    stage_id: Some(format!("stage_hist_{run_idx}")),
-                    commit_id: Some(format!("commit_hist_{run_idx}")),
-                    key_versions: BTreeMap::new(),
-                    rows_in: 256,
-                    rows_out: 256,
-                    bytes_written: 4_096,
-                    triggered_by: op.id(),
-                    started_at: run_ts,
-                    finished_at: Some(run_ts),
-                    partitions: stored_parts,
-                });
-            }
-        }
-
-        // Warmup
-        let warm = store
-            .list_runs(RunListParams {
-                limit: Some(50),
-                offset: Some(0),
-                ..Default::default()
-            })
-            .await
-            .expect("warmup");
-        assert_eq!(warm.len(), 50);
-
-        let iterations = 50u32;
-        let t_unfiltered = std::time::Instant::now();
-        for _ in 0..iterations {
-            let page = store
-                .list_runs(RunListParams {
-                    limit: Some(50),
-                    offset: Some(0),
-                    ..Default::default()
-                })
-                .await
-                .expect("list_runs unfiltered");
-            assert_eq!(page.len(), 50);
-            assert_eq!(page[0].partitions.len(), 256);
-        }
-        let unfiltered_elapsed = t_unfiltered.elapsed();
-
-        let t_pipeline = std::time::Instant::now();
-        for _ in 0..iterations {
-            let page = store
-                .list_runs(RunListParams {
-                    pipeline_id: Some(other_pipeline_id),
-                    limit: Some(50),
-                    offset: Some(0),
-                    ..Default::default()
-                })
-                .await
-                .expect("list_runs pipeline");
-            assert_eq!(page.len(), 50);
-            assert_eq!(page[0].partitions.len(), 256);
-        }
-        let pipeline_elapsed = t_pipeline.elapsed();
-
-        eprintln!(
-            "list_runs_harness (500 runs x 256 parts, limit=50, {iterations} iters): unfiltered_avg={:.3}ms, pipeline_filtered_avg={:.3}ms",
-            unfiltered_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
-            pipeline_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
-        );
     }
 
     #[tokio::test]

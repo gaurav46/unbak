@@ -399,8 +399,17 @@ cd fuzz && cargo +nightly fuzz run --target x86_64-unknown-linux-gnu mssql_xpres
 
 ### 6.5 Benchmarks (optional)
 
+Manual benchmarks live in `crates/<crate>/benches/` as zero-dependency `[[bench]]` targets (`harness = false`) so they stay separate from `#[ignore]` Docker and factory integration tests:
+
 ```bash
 cargo bench -p source-mssql-bak --bench decode_throughput
+cargo bench -p source-mssql-bak --bench selective_planning
+cargo bench -p source-mssql-bak --bench multi_partition_range_read
+cargo bench -p sink-clickhouse --bench coalescing_throughput
+cargo bench -p unbak-deid --bench deid_batch_throughput
+cargo bench -p unbak-deid --bench deid_throughput_50k
+cargo bench -p unbak-server --bench list_runs_latency
+cargo bench -p unbak-worker --bench deid_pipeline_overlap
 ```
 
 ### 6.6 UI end-to-end

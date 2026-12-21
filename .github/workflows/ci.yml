@@ -301,6 +301,7 @@ jobs:
           python3 .github/scripts/check_workflow_pins.py
           python3 .github/scripts/check_container_pins.py
           python3 .github/scripts/check_release_version.py
+          python3 .github/scripts/check_ignored_tests.py
           python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 
   deploy-scripts:
