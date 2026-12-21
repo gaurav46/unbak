@@ -121,9 +121,12 @@ const COLUMN_ACTIONS = POLICY_COLUMN_ACTIONS;
 const ROW_OVERRIDE_ACTIONS = POLICY_ROW_OVERRIDE_ACTIONS;
 const LABELS = POLICY_CLASSIFICATION_LABELS;
 const UNDO_WINDOW_MS = 10_000;
+const WHOLE_POLICY_UNDO_WINDOW_MS = 15_000;
+
+type PendingUndoKind = 'discard' | 'row-rule' | 'restore' | 'import' | 'reload';
 
 interface PendingUndoState {
-  kind: 'discard' | 'row-rule';
+  kind: PendingUndoKind;
   message: string;
   snapshot: PolicyDraftState | null;
 }
@@ -802,12 +805,18 @@ function PolicyVersionEditor({
     }
   }, [dirty, editState, user.id]);
 
-  // Automatically expire pending undo snapshot after 10 seconds.
+  // Automatically expire pending undo snapshot (15s for whole-policy replacements, 10s otherwise).
   useEffect(() => {
     if (!pendingUndo) return;
+    const windowMs =
+      pendingUndo.kind === 'restore' ||
+      pendingUndo.kind === 'import' ||
+      pendingUndo.kind === 'reload'
+        ? WHOLE_POLICY_UNDO_WINDOW_MS
+        : UNDO_WINDOW_MS;
     const timer = window.setTimeout(() => {
       setPendingUndo(null);
-    }, UNDO_WINDOW_MS);
+    }, windowMs);
     return () => window.clearTimeout(timer);
   }, [pendingUndo]);
 
@@ -933,22 +942,39 @@ function PolicyVersionEditor({
       clearPolicyDraft(user.id, policy.id);
       setEditState(null);
     }
+    const statusText =
+      kind === 'row-rule'
+        ? 'Row rule restored.'
+        : kind === 'restore' || kind === 'import' || kind === 'reload'
+          ? 'Previous unsaved draft restored.'
+          : 'Unsaved draft restored.';
     setMessage({
       tone: 'ok',
-      text: kind === 'discard' ? 'Unsaved draft restored.' : 'Row rule restored.',
+      text: statusText,
     });
   }, [pendingUndo, user.id, policy.id]);
 
   const reloadLatestVersion = useCallback(() => {
+    const snapshot = dirty && editState ? structuredClone(editState) : null;
+    const versionNumber = latest?.version ?? policy.latest_version;
     clearPolicyDraft(user.id, policy.id);
     setEditState(null);
-    setPendingUndo(null);
     setShowConflictDiff(false);
-    setMessage({
-      tone: 'ok',
-      text: `Reloaded v${latest?.version ?? policy.latest_version}.`,
-    });
-  }, [user.id, policy.id, latest?.version, policy.latest_version]);
+    if (snapshot) {
+      setMessage(null);
+      setPendingUndo({
+        kind: 'reload',
+        message: `Reloaded v${versionNumber}. Your previous unsaved edits can be restored.`,
+        snapshot,
+      });
+    } else {
+      setPendingUndo(null);
+      setMessage({
+        tone: 'ok',
+        text: `Reloaded v${versionNumber}.`,
+      });
+    }
+  }, [dirty, editState, user.id, policy.id, latest?.version, policy.latest_version]);
 
   const saveVersionAsync = useCallback(async (): Promise<void> => {
     const created = await createVersion.mutateAsync(draft);
@@ -1024,6 +1050,7 @@ function PolicyVersionEditor({
 
   const handleRestoreVersion = (version: PolicyVersion) => {
     if (!canAuthor || isArchived) return;
+    const snapshot = dirty && editState ? structuredClone(editState) : null;
     setSelectedVersionNumber(null);
     const restored = structuredClone(version.definition);
     setEditState((prev) => {
@@ -1042,10 +1069,20 @@ function PolicyVersionEditor({
     if (firstRestoredTable) {
       handleSelectTable(tableKey(firstRestoredTable));
     }
-    setMessage({
-      tone: 'ok',
-      text: `Restored v${version.version} as an unsaved draft. Save to create v${policy.latest_version + 1}.`,
-    });
+    if (snapshot) {
+      setMessage(null);
+      setPendingUndo({
+        kind: 'restore',
+        message: `Restored v${version.version} as an unsaved draft. Your previous unsaved edits can be restored.`,
+        snapshot,
+      });
+    } else {
+      setPendingUndo(null);
+      setMessage({
+        tone: 'ok',
+        text: `Restored v${version.version} as an unsaved draft. Save to create v${policy.latest_version + 1}.`,
+      });
+    }
   };
 
   const importInputRef = useRef<HTMLInputElement | null>(null);
@@ -1096,7 +1133,7 @@ function PolicyVersionEditor({
       return;
     }
 
-    setPendingUndo(null);
+    const snapshot = dirty && editState ? structuredClone(editState) : null;
     setEditState((prev) => {
       const hasActiveDraft = prev !== null && prev.policyId === policy.id;
       return {
@@ -1116,10 +1153,20 @@ function PolicyVersionEditor({
     }
 
     const tableCount = parsed.definition.tables.length;
-    setMessage({
-      tone: 'ok',
-      text: `Imported ${tableCount} ${tableCount === 1 ? 'table' : 'tables'} from ${file.name} as an unsaved draft.`,
-    });
+    if (snapshot) {
+      setMessage(null);
+      setPendingUndo({
+        kind: 'import',
+        message: `Imported ${tableCount} ${tableCount === 1 ? 'table' : 'tables'} from ${file.name} as an unsaved draft. Your previous unsaved edits can be restored.`,
+        snapshot,
+      });
+    } else {
+      setPendingUndo(null);
+      setMessage({
+        tone: 'ok',
+        text: `Imported ${tableCount} ${tableCount === 1 ? 'table' : 'tables'} from ${file.name} as an unsaved draft.`,
+      });
+    }
   };
 
   const activeRule = displayedDefinition.tables.find((t) => tableKey(t) === activeKey);
@@ -2240,6 +2287,7 @@ function PolicyVersionEditor({
         latest={latest}
         canAuthor={canAuthor && !isArchived}
         canReviewPreSubmit={Boolean(editable && !dirty && latest?.state === 'draft')}
+        hasUnsavedChanges={dirty}
         onClose={() => setHistoryOpen(false)}
         onRestoreVersion={handleRestoreVersion}
         onOpenPreSubmitDiff={openPreSubmitDialog}
