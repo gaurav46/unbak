@@ -16,6 +16,7 @@ import {
   useDeleteConnection,
   useDeletePipeline,
   useDiscoveryJobs,
+  usePolicyDecision,
   useReviewClassifications,
   useRun,
   useSubmitPolicyVersion,
@@ -525,7 +526,7 @@ describe('useCreateConnection scoped invalidation', () => {
 });
 
 describe('scoped policy mutation invalidations', () => {
-  it('useCreatePolicy, useCreatePolicyVersion, and useSubmitPolicyVersion preserve unrelated cached policy exports', async () => {
+  it('useCreatePolicy, useCreatePolicyVersion, useSubmitPolicyVersion, and usePolicyDecision invalidate both policy list keys while preserving unrelated cached policy exports', async () => {
     const targetPolicyId = '00000000-0000-4000-8008-000000000901';
     const otherPolicyId = '00000000-0000-4000-8008-000000000902';
 
@@ -579,6 +580,20 @@ describe('scoped policy mutation invalidations', () => {
           finalized_at: null,
         }),
       ),
+      http.post(`${API_BASE}/policies/${targetPolicyId}/versions/2/approve`, () =>
+        HttpResponse.json({
+          id: '00000000-0000-4000-8009-000000000901',
+          policy_id: targetPolicyId,
+          version: 2,
+          state: 'approved',
+          author_id: '00000000-0000-4000-8001-000000000002',
+          definition: { tables: [] },
+          definition_hash: 'hash-v2',
+          created_at: '2026-12-14T00:00:00Z',
+          submitted_at: '2026-12-14T00:01:00Z',
+          finalized_at: '2026-12-14T00:02:00Z',
+        }),
+      ),
     );
 
     const makeClient = () => {
@@ -586,6 +601,7 @@ describe('scoped policy mutation invalidations', () => {
         defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
       });
       qc.setQueryData(['policies'], []);
+      qc.setQueryData(['policies', 'include-archived'], []);
       qc.setQueryData(
         ['approvals', 'queue', { showAll: false, includePolicyIds: [], versionId: null }],
         [],
@@ -597,7 +613,7 @@ describe('scoped policy mutation invalidations', () => {
       return qc;
     };
 
-    // 1. useCreatePolicy invalidates ['policies'] exact + ['approvals', 'queue'], preserving exports.
+    // 1. useCreatePolicy invalidates both policy list keys + ['approvals', 'queue'], preserving exports.
     {
       const qc = makeClient();
       const wrapper = ({ children }: { children: ReactNode }) => (
@@ -613,6 +629,7 @@ describe('scoped policy mutation invalidations', () => {
         sink_id: '00000000-0000-4000-8003-000000000001',
       });
       expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(true);
+      expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(true);
       expect(
         qc.getQueryState([
           'approvals',
@@ -628,7 +645,7 @@ describe('scoped policy mutation invalidations', () => {
       );
     }
 
-    // 2. useCreatePolicyVersion invalidates list, target versions-list, created version, and queue,
+    // 2. useCreatePolicyVersion invalidates both lists, target versions-list, created version, and queue,
     //    preserving other policies and earlier versions.
     {
       const qc = makeClient();
@@ -638,6 +655,7 @@ describe('scoped policy mutation invalidations', () => {
       const { result } = renderHook(() => useCreatePolicyVersion(targetPolicyId), { wrapper });
       await result.current.mutateAsync({ tables: [] });
       expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(true);
+      expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(true);
       expect(
         qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all'])?.isInvalidated,
       ).toBe(true);
@@ -659,7 +677,7 @@ describe('scoped policy mutation invalidations', () => {
       );
     }
 
-    // 3. useSubmitPolicyVersion invalidates list, target versions-list, submitted version, and queue,
+    // 3. useSubmitPolicyVersion invalidates both lists, target versions-list, submitted version, and queue,
     //    preserving other policies and earlier versions.
     {
       const qc = makeClient();
@@ -669,6 +687,44 @@ describe('scoped policy mutation invalidations', () => {
       const { result } = renderHook(() => useSubmitPolicyVersion(targetPolicyId), { wrapper });
       await result.current.mutateAsync(2);
       expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(true);
+      expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(true);
+      expect(
+        qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all'])?.isInvalidated,
+      ).toBe(true);
+      expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 2])?.isInvalidated).toBe(
+        true,
+      );
+      expect(
+        qc.getQueryState([
+          'approvals',
+          'queue',
+          { showAll: false, includePolicyIds: [], versionId: null },
+        ])?.isInvalidated,
+      ).toBe(true);
+      expect(qc.getQueryState(['policies', otherPolicyId, 'versions', 1])?.isInvalidated).toBe(
+        false,
+      );
+      expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 1])?.isInvalidated).toBe(
+        false,
+      );
+    }
+
+    // 4. usePolicyDecision invalidates both lists, target versions-list, decided version, and queue
+    //    without awaiting refetches, preserving other policies and earlier versions.
+    {
+      const qc = makeClient();
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(() => usePolicyDecision(), { wrapper });
+      await result.current.mutateAsync({
+        policyId: targetPolicyId,
+        version: 2,
+        decision: 'approve',
+        body: { comment: 'Looks good.' },
+      });
+      expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(true);
+      expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(true);
       expect(
         qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all'])?.isInvalidated,
       ).toBe(true);

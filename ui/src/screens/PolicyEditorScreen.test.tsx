@@ -1604,10 +1604,20 @@ describe('PolicyEditorScreen', () => {
     expect(
       await screen.findByRole('heading', { name: 'Clinical De-ID Analytics Clone' }),
     ).toBeInTheDocument();
+    // Lifted confirmation banner stays visible after switching to the newly cloned policy.
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+      'Cloned policy "Clinical De-ID Analytics Clone" with draft v1 rules.',
+    );
     // Clone starts as draft v1 (not approved) with copied rules.
     expect(await screen.findByText('v1')).toBeInTheDocument();
     expect(screen.getByText(/^draft$/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /submit v1 for approval/i })).toBeEnabled();
+
+    // Clicking another policy in the sidebar clears the screen-level banner.
+    const sidebar = screen.getByRole('complementary', { name: /^policies$/i });
+    await user.click(within(sidebar).getByRole('button', { name: /lower-env clinical de-id/i }));
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent('');
   });
 
   it('edits policy metadata inline and hides structural bindings when versions exist', async () => {
@@ -1673,9 +1683,14 @@ describe('PolicyEditorScreen', () => {
         within(sidebar).queryByRole('button', { name: /analytics prod export/i }),
       ).not.toBeInTheDocument();
     });
+    // Lifted archive confirmation banner remains visible after switching away from the archived policy.
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+      'Archived policy "Analytics Prod Export".',
+    );
 
     // 3. Toggle "Show archived" to reveal Legacy Billing Masking and Analytics Prod Export.
     await user.click(within(sidebar).getByRole('switch', { name: /show archived/i }));
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent('');
     const legacyBtn = await within(sidebar).findByRole('button', {
       name: /legacy billing masking/i,
     });
@@ -1932,5 +1947,46 @@ describe('PolicyEditorScreen', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('refreshes the policy list and latest version when Show archived is enabled', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    const sidebar = screen.getByRole('complementary', { name: /^policies$/i });
+
+    // Enable Show archived so PolicyEditorScreen reads ['policies', 'include-archived'].
+    await user.click(within(sidebar).getByRole('switch', { name: /show archived/i }));
+    await within(sidebar).findByRole('button', { name: /legacy billing masking/i });
+
+    // 1. Create a new policy and verify it appears in the Show archived list.
+    await user.click(within(sidebar).getByRole('button', { name: /new policy/i }));
+    await user.type(within(sidebar).getByLabelText(/^name$/i), 'Archived Mode New Policy');
+    await user.click(within(sidebar).getByRole('button', { name: /^create policy$/i }));
+
+    expect(
+      await within(sidebar).findByRole('button', { name: /archived mode new policy/i }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: 'Archived Mode New Policy' }),
+    ).toBeInTheDocument();
+
+    // 2. Switch to Lower-Env Clinical De-ID (v3), make an edit, save as v4, and verify
+    //    the Show archived cache updates policy.latest_version to v4.
+    await user.click(within(sidebar).getByRole('button', { name: /lower-env clinical de-id/i }));
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    const entityType = await screen.findByLabelText(/entity type/i);
+    await user.clear(entityType);
+    await user.type(entityType, 'clinical_patient');
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+
+    expect(await screen.findByText(/saved as draft v4\./i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        within(sidebar).getByRole('button', { name: /lower-env clinical de-id/i }),
+      ).toHaveTextContent(/v4/);
+    });
+    expect(screen.getByRole('button', { name: /submit v4 for approval/i })).toBeEnabled();
   });
 });
