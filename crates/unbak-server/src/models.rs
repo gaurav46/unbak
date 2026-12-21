@@ -3172,6 +3172,12 @@ pub struct NotificationChannel {
     pub url: String,
     /// Subscribed real-time event kinds that trigger outbound delivery on this channel.
     pub events: Vec<crate::events::RealtimeEventKind>,
+    /// Optional pipeline ID scope filter (empty means all pipelines).
+    #[serde(default)]
+    pub pipeline_ids: Vec<Uuid>,
+    /// Optional policy environment scope filter (empty means all environments).
+    #[serde(default)]
+    pub environments: Vec<PolicyEnvironment>,
     /// Whether outbound delivery is currently enabled for this channel.
     pub enabled: bool,
     /// Optional envelope-encrypted secret reference used for HMAC-SHA256 signing of generic webhooks.
@@ -3191,6 +3197,8 @@ impl fmt::Debug for NotificationChannel {
             .field("kind", &self.kind)
             .field("url", &redact_webhook_url_for_debug(&self.url))
             .field("events", &self.events)
+            .field("pipeline_ids", &self.pipeline_ids)
+            .field("environments", &self.environments)
             .field("enabled", &self.enabled)
             .field("secret_id", &self.secret_id)
             .field("created_at", &self.created_at)
@@ -3210,6 +3218,12 @@ pub struct CreateNotificationChannelRequest {
     pub url: String,
     /// Subscribed real-time event kinds (must be non-empty).
     pub events: Vec<crate::events::RealtimeEventKind>,
+    /// Optional pipeline ID scope filter (empty means all pipelines).
+    #[serde(default)]
+    pub pipeline_ids: Vec<Uuid>,
+    /// Optional policy environment scope filter (empty means all environments).
+    #[serde(default)]
+    pub environments: Vec<PolicyEnvironment>,
     /// Whether the channel starts enabled (defaults to `true`).
     #[serde(default = "default_notification_enabled")]
     pub enabled: bool,
@@ -3225,6 +3239,8 @@ impl fmt::Debug for CreateNotificationChannelRequest {
             .field("kind", &self.kind)
             .field("url", &redact_webhook_url_for_debug(&self.url))
             .field("events", &self.events)
+            .field("pipeline_ids", &self.pipeline_ids)
+            .field("environments", &self.environments)
             .field("enabled", &self.enabled)
             .field("secret_id", &self.secret_id)
             .finish()
@@ -3246,6 +3262,12 @@ pub struct UpdateNotificationChannelRequest {
     /// Optional replacement list of subscribed event kinds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<Vec<crate::events::RealtimeEventKind>>,
+    /// Optional replacement list of scoped pipeline IDs (empty clears to workspace-wide).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_ids: Option<Vec<Uuid>>,
+    /// Optional replacement list of scoped policy environments (empty clears to workspace-wide).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environments: Option<Vec<PolicyEnvironment>>,
     /// Optional updated enabled toggle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
@@ -3266,6 +3288,8 @@ impl fmt::Debug for UpdateNotificationChannelRequest {
             .field("kind", &self.kind)
             .field("url", &redacted_url)
             .field("events", &self.events)
+            .field("pipeline_ids", &self.pipeline_ids)
+            .field("environments", &self.environments)
             .field("enabled", &self.enabled)
             .field("secret_id", &self.secret_id)
             .finish()
@@ -3293,8 +3317,8 @@ pub enum NotificationDeliveryStatus {
     Blocked,
 }
 
-/// Recent outbound notification delivery record returned by `GET /api/notifications/deliveries`
-/// and `POST /api/notifications/channels/{id}/test`.
+/// Recent outbound notification delivery record returned by `GET /api/notifications/deliveries`,
+/// `POST /api/notifications/channels/{id}/test`, and `POST /api/notifications/deliveries/{id}/retry`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationDelivery {
     /// Unique delivery UUID (also sent in `X-Unbak-Delivery`).
@@ -3321,6 +3345,21 @@ pub struct NotificationDelivery {
     /// Sanitized error or policy message when `status != delivered` (never contains secrets/PHI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_detail: Option<String>,
+    /// Redacted, metadata-only JSON preview of the outbound request payload (bounded to 4 KiB UTF-8;
+    /// never contains raw PHI, secrets, or HMAC signatures).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_payload_preview: Option<String>,
+    /// Sanitized, size-bounded snippet of the remote receiver's HTTP response body (bounded to
+    /// 1 KiB UTF-8; never contains raw credentials or control characters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_body_snippet: Option<String>,
+    /// Original delivery UUID when this record was created via manual replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed_from_delivery_id: Option<Uuid>,
+    /// Internal metadata-only event context persisted in the store so manual retries can rebuild
+    /// the outbound payload without re-running the underlying pipeline.
+    #[serde(skip_serializing, default)]
+    pub replay_event: Option<crate::events::RealtimeEvent>,
     /// UTC timestamp when the final delivery attempt completed.
     pub attempted_at: Timestamp,
 }

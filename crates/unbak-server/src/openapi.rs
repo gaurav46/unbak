@@ -1316,6 +1316,21 @@ fn build_paths() -> Value {
             )
         }),
     );
+    add(
+        "/api/notifications/deliveries/{id}/retry",
+        json!({
+            "post": with_rate_limit_response(op(
+                "retryNotificationDelivery",
+                "notifications",
+                "Manually replay a stored notification delivery against its target channel with fresh SSRF validation and record a new linked delivery (notifications:manage)",
+                true,
+                json!([{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }]),
+                None,
+                "200",
+                ref_schema("NotificationDelivery")
+            ))
+        }),
+    );
 
     Value::Object(paths)
 }
@@ -3256,7 +3271,9 @@ fn build_schemas() -> Value {
                 "connection_id": { "type": ["string", "null"], "format": "uuid" },
                 "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
                 "table": { "type": ["string", "null"] },
-                "column": { "type": ["string", "null"] }
+                "column": { "type": ["string", "null"] },
+                "pipeline_id": { "type": ["string", "null"], "format": "uuid" },
+                "environment": { "oneOf": [ref_schema("PolicyEnvironment"), { "type": "null" }] }
             }
         }),
     );
@@ -3271,13 +3288,15 @@ fn build_schemas() -> Value {
         "NotificationChannel",
         json!({
             "type": "object",
-            "required": ["id", "name", "kind", "url", "events", "enabled", "created_at", "updated_at"],
+            "required": ["id", "name", "kind", "url", "events", "pipeline_ids", "environments", "enabled", "created_at", "updated_at"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "name": { "type": "string" },
                 "kind": ref_schema("NotificationChannelKind"),
                 "url": { "type": "string", "format": "uri" },
                 "events": { "type": "array", "items": ref_schema("RealtimeEventKind") },
+                "pipeline_ids": { "type": "array", "items": { "type": "string", "format": "uuid" } },
+                "environments": { "type": "array", "items": ref_schema("PolicyEnvironment") },
                 "enabled": { "type": "boolean" },
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
@@ -3295,6 +3314,8 @@ fn build_schemas() -> Value {
                 "kind": ref_schema("NotificationChannelKind"),
                 "url": { "type": "string", "format": "uri" },
                 "events": { "type": "array", "items": ref_schema("RealtimeEventKind"), "minItems": 1 },
+                "pipeline_ids": { "type": "array", "items": { "type": "string", "format": "uuid" }, "default": [] },
+                "environments": { "type": "array", "items": ref_schema("PolicyEnvironment"), "default": [] },
                 "enabled": { "type": "boolean", "default": true },
                 "secret_id": { "type": ["string", "null"], "format": "uuid" }
             }
@@ -3309,6 +3330,8 @@ fn build_schemas() -> Value {
                 "kind": { "oneOf": [ref_schema("NotificationChannelKind"), { "type": "null" }] },
                 "url": { "type": ["string", "null"], "format": "uri" },
                 "events": { "type": ["array", "null"], "items": ref_schema("RealtimeEventKind") },
+                "pipeline_ids": { "type": ["array", "null"], "items": { "type": "string", "format": "uuid" } },
+                "environments": { "type": ["array", "null"], "items": ref_schema("PolicyEnvironment") },
                 "enabled": { "type": ["boolean", "null"] },
                 "secret_id": { "type": ["string", "null"], "format": "uuid" }
             }
@@ -3360,6 +3383,9 @@ fn build_schemas() -> Value {
                 "http_status": { "type": ["integer", "null"], "minimum": 100, "maximum": 599 },
                 "attempts": { "type": "integer", "minimum": 1 },
                 "error_detail": { "type": ["string", "null"] },
+                "request_payload_preview": { "type": ["string", "null"] },
+                "response_body_snippet": { "type": ["string", "null"] },
+                "replayed_from_delivery_id": { "type": ["string", "null"], "format": "uuid" },
                 "attempted_at": { "type": "string", "format": "date-time" }
             }
         }),

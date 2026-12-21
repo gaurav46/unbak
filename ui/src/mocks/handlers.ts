@@ -4841,6 +4841,13 @@ export const handlers: HttpHandler[] = [
       if (body.secret_id && !state.secrets.some((s) => s.id === body.secret_id)) {
         throw notFound('secret', body.secret_id);
       }
+      const pipelineIds = [...new Set(body.pipeline_ids ?? [])];
+      for (const pid of pipelineIds) {
+        if (!state.pipelines.some((p) => p.id === pid)) {
+          throw notFound('pipeline', pid);
+        }
+      }
+      const environments = [...new Set(body.environments ?? [])];
       const now = new Date().toISOString();
       const channel: NotificationChannel = {
         id: nextMockId(MOCK_ID_KIND.notificationChannel),
@@ -4848,6 +4855,8 @@ export const handlers: HttpHandler[] = [
         kind: body.kind,
         url,
         events: [...new Set(body.events)],
+        pipeline_ids: pipelineIds,
+        environments,
         enabled: body.enabled ?? true,
         secret_id: body.secret_id ?? null,
         created_at: now,
@@ -4891,6 +4900,18 @@ export const handlers: HttpHandler[] = [
       }
       channel.events = [...new Set(body.events)];
     }
+    if (body.pipeline_ids !== undefined && body.pipeline_ids !== null) {
+      const pipelineIds = [...new Set(body.pipeline_ids)];
+      for (const pid of pipelineIds) {
+        if (!state.pipelines.some((p) => p.id === pid)) {
+          throw notFound('pipeline', pid);
+        }
+      }
+      channel.pipeline_ids = pipelineIds;
+    }
+    if (body.environments !== undefined && body.environments !== null) {
+      channel.environments = [...new Set(body.environments)];
+    }
     if (body.enabled !== undefined && body.enabled !== null) {
       channel.enabled = body.enabled;
     }
@@ -4914,17 +4935,31 @@ export const handlers: HttpHandler[] = [
     requirePermission(caller, 'notifications:manage');
     const channel = state.notificationChannels.find((c) => c.id === params.id);
     if (!channel) throw notFound('notification_channel', params.id ?? '');
+    const deliveryId = nextMockId(MOCK_ID_KIND.notificationDelivery);
+    const eventId = nextMockId(MOCK_ID_KIND.audit);
+    const eventKind = channel.events[0] ?? 'run_failed';
     const delivery: NotificationDelivery = {
-      id: nextMockId(MOCK_ID_KIND.notificationDelivery),
+      id: deliveryId,
       channel_id: channel.id,
       channel_name: channel.name,
       channel_kind: channel.kind,
-      event_id: nextMockId(MOCK_ID_KIND.audit),
-      event_kind: channel.events[0] ?? 'run_failed',
+      event_id: eventId,
+      event_kind: eventKind,
       status: 'delivered',
       http_status: 200,
       attempts: 1,
       error_detail: null,
+      request_payload_preview: JSON.stringify({
+        delivery_id: deliveryId,
+        event_id: eventId,
+        event_kind: eventKind,
+        resource_kind: 'notification_channel',
+        resource_id: channel.id,
+        summary: `Test notification for channel "${channel.name}" from unbak Governance Console`,
+        is_test: true,
+      }),
+      response_body_snippet: '{"ok":true}',
+      replayed_from_delivery_id: null,
       is_test: true,
       attempted_at: new Date().toISOString(),
     };
@@ -4941,6 +4976,33 @@ export const handlers: HttpHandler[] = [
       ? state.notificationDeliveries.filter((d) => d.channel_id === channelId)
       : state.notificationDeliveries;
     return filtered.slice(0, limit);
+  }),
+  route('post', '/notifications/deliveries/{id}/retry', ({ params, caller }) => {
+    requirePermission(caller, 'notifications:manage');
+    const original = state.notificationDeliveries.find((d) => d.id === params.id);
+    if (!original) throw notFound('notification_delivery', params.id ?? '');
+    const channel = state.notificationChannels.find((c) => c.id === original.channel_id);
+    if (!channel) throw notFound('notification_channel', original.channel_id);
+    const deliveryId = nextMockId(MOCK_ID_KIND.notificationDelivery);
+    const replayed: NotificationDelivery = {
+      id: deliveryId,
+      channel_id: channel.id,
+      channel_name: channel.name,
+      channel_kind: channel.kind,
+      event_id: original.event_id,
+      event_kind: original.event_kind,
+      status: 'delivered',
+      http_status: 200,
+      attempts: 1,
+      error_detail: null,
+      request_payload_preview: original.request_payload_preview ?? null,
+      response_body_snippet: '{"status":"accepted","replayed":true}',
+      replayed_from_delivery_id: original.id,
+      is_test: original.is_test,
+      attempted_at: new Date().toISOString(),
+    };
+    state.notificationDeliveries.unshift(replayed);
+    return replayed;
   }),
 ];
 

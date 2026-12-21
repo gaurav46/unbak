@@ -1703,6 +1703,7 @@ async fn catalog_doc_classification_review_and_sample_unmask_emit_typed_route_co
             snapshot_id: None,
             table: Some("dbo.Patients".to_owned()),
             column: None,
+            ..Default::default()
         })
     );
 
@@ -1734,6 +1735,7 @@ async fn catalog_doc_classification_review_and_sample_unmask_emit_typed_route_co
             snapshot_id: Some(snapshot.id),
             table: None,
             column: None,
+            ..Default::default()
         })
     );
 
@@ -1764,6 +1766,7 @@ async fn catalog_doc_classification_review_and_sample_unmask_emit_typed_route_co
             snapshot_id: Some(snapshot.id),
             table: None,
             column: None,
+            ..Default::default()
         })
     );
     let frame_json = unmask_broadcast

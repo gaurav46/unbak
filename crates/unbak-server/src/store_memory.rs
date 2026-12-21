@@ -78,17 +78,19 @@ use crate::store::{
     DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
     DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
     MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_NOTIFICATION_CHANNELS,
-    MAX_NOTIFICATION_DELIVERIES, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUNS_PAGE_LIMIT,
-    MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser,
-    PasswordChangeRevocations, RunListParams, SchemaChangeListParams,
+    MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
+    MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
+    MAX_RUNS_PAGE_LIMIT, MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion,
+    NewUser, PasswordChangeRevocations, RunListParams, SchemaChangeListParams,
     builtin_classification_rule_packs, compute_schema_drift, format_schema_drift_warning,
     has_full_admin_permissions, hash_policy_definition, is_builtin_rule_pack_id,
     policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
-    sanitize_error_detail, validate_api_token_request, validate_connection_config,
-    validate_custom_rule_pack, validate_notification_channel_name, validate_notification_events,
-    validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
-    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
-    validate_username,
+    sanitize_error_detail, sanitize_text_bounded_bytes, validate_api_token_request,
+    validate_connection_config, validate_custom_rule_pack, validate_notification_channel_name,
+    validate_notification_environments, validate_notification_events,
+    validate_notification_pipeline_ids, validate_notification_webhook_url,
+    validate_object_store_url, validate_password_strength, validate_policy_definition,
+    validate_policy_definition_with_lookup, validate_role_slug, validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -5307,6 +5309,7 @@ impl MetadataStore for InMemoryStore {
             snapshot_id: Some(suggestion.snapshot_id),
             table: None,
             column: None,
+            ..Default::default()
         }))
     }
 
@@ -10133,6 +10136,8 @@ impl MetadataStore for InMemoryStore {
         let name = validate_notification_channel_name(&req.name)?;
         let url = validate_notification_webhook_url(&req.url)?;
         let events = validate_notification_events(&req.events)?;
+        let pipeline_ids = validate_notification_pipeline_ids(&req.pipeline_ids)?;
+        let environments = validate_notification_environments(&req.environments);
 
         let audit_permit = self.reserve_audit_slot().await?;
         let (channel, audit_rx) = {
@@ -10150,6 +10155,14 @@ impl MetadataStore for InMemoryStore {
                     id: secret_id.to_string(),
                 });
             }
+            for &pipeline_id in &pipeline_ids {
+                if !guard.pipelines.contains_key(&pipeline_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "pipeline",
+                        id: pipeline_id.to_string(),
+                    });
+                }
+            }
             if guard
                 .notification_channels
                 .values()
@@ -10166,6 +10179,8 @@ impl MetadataStore for InMemoryStore {
                 kind: req.kind,
                 url,
                 events,
+                pipeline_ids,
+                environments,
                 enabled: req.enabled,
                 secret_id: req.secret_id,
                 created_at: now,
@@ -10185,6 +10200,8 @@ impl MetadataStore for InMemoryStore {
                     "kind": channel.kind,
                     "enabled": channel.enabled,
                     "events_count": channel.events.len(),
+                    "pipeline_ids_count": channel.pipeline_ids.len(),
+                    "environments": channel.environments,
                     "signed": channel.secret_id.is_some(),
                 }),
             };
@@ -10213,6 +10230,14 @@ impl MetadataStore for InMemoryStore {
             Some(ref evs) => Some(validate_notification_events(evs)?),
             None => None,
         };
+        let next_pipeline_ids = match req.pipeline_ids {
+            Some(ref ids) => Some(validate_notification_pipeline_ids(ids)?),
+            None => None,
+        };
+        let next_environments = req
+            .environments
+            .as_deref()
+            .map(validate_notification_environments);
 
         let audit_permit = self.reserve_audit_slot().await?;
         let (channel, audit_rx) = {
@@ -10230,6 +10255,16 @@ impl MetadataStore for InMemoryStore {
                     resource: "secret",
                     id: secret_id.to_string(),
                 });
+            }
+            if let Some(ref pipeline_ids) = next_pipeline_ids {
+                for &pipeline_id in pipeline_ids {
+                    if !guard.pipelines.contains_key(&pipeline_id) {
+                        return Err(ServerError::NotFound {
+                            resource: "pipeline",
+                            id: pipeline_id.to_string(),
+                        });
+                    }
+                }
             }
             if let Some(ref name) = next_name
                 && guard
@@ -10261,6 +10296,12 @@ impl MetadataStore for InMemoryStore {
                 if let Some(events) = next_events {
                     entry.events = events;
                 }
+                if let Some(pipeline_ids) = next_pipeline_ids {
+                    entry.pipeline_ids = pipeline_ids;
+                }
+                if let Some(environments) = next_environments {
+                    entry.environments = environments;
+                }
                 if let Some(enabled) = req.enabled {
                     entry.enabled = enabled;
                 }
@@ -10281,6 +10322,8 @@ impl MetadataStore for InMemoryStore {
                     "kind": updated.kind,
                     "enabled": updated.enabled,
                     "events_count": updated.events.len(),
+                    "pipeline_ids_count": updated.pipeline_ids.len(),
+                    "environments": updated.environments,
                     "signed": updated.secret_id.is_some(),
                 }),
             };
@@ -10335,6 +10378,14 @@ impl MetadataStore for InMemoryStore {
             .error_detail
             .map(|raw| sanitize_error_detail(&raw))
             .filter(|s| !s.is_empty());
+        delivery.request_payload_preview = delivery
+            .request_payload_preview
+            .map(|raw| sanitize_text_bounded_bytes(&raw, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES))
+            .filter(|s| !s.is_empty());
+        delivery.response_body_snippet = delivery
+            .response_body_snippet
+            .map(|raw| sanitize_text_bounded_bytes(&raw, MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES))
+            .filter(|s| !s.is_empty());
         let mut queue = self
             .notification_deliveries
             .lock()
@@ -10344,6 +10395,22 @@ impl MetadataStore for InMemoryStore {
         }
         queue.push_back(delivery);
         Ok(())
+    }
+
+    async fn get_notification_delivery(&self, delivery_id: Uuid) -> Result<NotificationDelivery> {
+        let queue = self
+            .notification_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue
+            .iter()
+            .rev()
+            .find(|d| d.id == delivery_id)
+            .cloned()
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "notification_delivery",
+                id: delivery_id.to_string(),
+            })
     }
 
     async fn list_notification_deliveries(

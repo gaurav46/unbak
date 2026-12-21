@@ -61,7 +61,9 @@ use crate::models::{
     UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest,
     UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
-use crate::notifications::{NotificationDispatcherConfig, send_test_notification};
+use crate::notifications::{
+    NotificationDispatcherConfig, replay_notification_delivery, send_test_notification,
+};
 use crate::openapi::build_openapi_spec;
 use crate::probes::{
     ProbePolicy, finalize_response_with_meta, partial_timeout_response, preflight_connection_probe,
@@ -610,6 +612,10 @@ pub fn build_router(mut state: AppState) -> Router {
         .route(
             "/api/notifications/deliveries",
             get(list_notification_deliveries),
+        )
+        .route(
+            "/api/notifications/deliveries/{id}/retry",
+            post(retry_notification_delivery),
         )
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
@@ -3481,6 +3487,52 @@ async fn list_notification_deliveries(
         .list_notification_deliveries(query.channel_id, query.limit)
         .await?;
     Ok(Json(deliveries))
+}
+
+async fn retry_notification_delivery(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(delivery_id): ApiPath<Uuid>,
+) -> Result<Json<NotificationDelivery>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let _permit = Arc::clone(&state.probe_semaphore)
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "too many concurrent outbound test requests in flight; retry shortly".to_owned(),
+            )
+        })?;
+    let original = state.store.get_notification_delivery(delivery_id).await?;
+    let channel = state
+        .store
+        .get_notification_channel(original.channel_id)
+        .await?;
+    let replayed = replay_notification_delivery(
+        state.store.as_ref(),
+        &channel,
+        &original,
+        NotificationDispatcherConfig::production(state.probe_policy),
+    )
+    .await?;
+    state
+        .store
+        .append_audit(AuditEvent {
+            actor_id: Some(user.id()),
+            actor_role: user.primary_role_label(),
+            action: "notification.delivery.retry".to_owned(),
+            resource_kind: "notification_delivery".to_owned(),
+            resource_id: replayed.id.to_string(),
+            metadata: json!({
+                "original_delivery_id": original.id,
+                "channel_id": channel.id,
+                "channel_name": channel.name,
+                "event_kind": original.event_kind,
+                "status": replayed.status,
+                "http_status": replayed.http_status,
+            }),
+        })
+        .await?;
+    Ok(Json(replayed))
 }
 
 #[cfg(test)]

@@ -274,6 +274,12 @@ pub struct RealtimeEventRouteContext {
     /// Column name within `table`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub column: Option<String>,
+    /// Target pipeline UUID, when the event is scoped to a pipeline or pipeline run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_id: Option<Uuid>,
+    /// Target policy environment (`prod-analytics` or `lower-env`), when resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<crate::models::PolicyEnvironment>,
 }
 
 impl RealtimeEventRouteContext {
@@ -284,6 +290,8 @@ impl RealtimeEventRouteContext {
             && self.snapshot_id.is_none()
             && self.table.is_none()
             && self.column.is_none()
+            && self.pipeline_id.is_none()
+            && self.environment.is_none()
     }
 }
 
@@ -1922,6 +1930,8 @@ mod tests {
                 snapshot_id: Some(Uuid::new_v4()),
                 table: Some("dbo.Patients".to_owned()),
                 column: None,
+                pipeline_id: None,
+                environment: None,
             }),
             summary: "Updated synthetic user permissions".to_owned(),
             affected_user_ids: Some(vec![affected_id]),

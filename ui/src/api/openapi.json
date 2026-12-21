@@ -1398,6 +1398,13 @@
             "default": true,
             "type": "boolean"
           },
+          "environments": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/PolicyEnvironment"
+            },
+            "type": "array"
+          },
           "events": {
             "items": {
               "$ref": "#/components/schemas/RealtimeEventKind"
@@ -1410,6 +1417,14 @@
           },
           "name": {
             "type": "string"
+          },
+          "pipeline_ids": {
+            "default": [],
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
           },
           "secret_id": {
             "format": "uuid",
@@ -2422,6 +2437,12 @@
           "enabled": {
             "type": "boolean"
           },
+          "environments": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyEnvironment"
+            },
+            "type": "array"
+          },
           "events": {
             "items": {
               "$ref": "#/components/schemas/RealtimeEventKind"
@@ -2437,6 +2458,13 @@
           },
           "name": {
             "type": "string"
+          },
+          "pipeline_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
           },
           "secret_id": {
             "format": "uuid",
@@ -2460,6 +2488,8 @@
           "kind",
           "url",
           "events",
+          "pipeline_ids",
+          "environments",
           "enabled",
           "created_at",
           "updated_at"
@@ -2520,6 +2550,25 @@
           },
           "is_test": {
             "type": "boolean"
+          },
+          "replayed_from_delivery_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request_payload_preview": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "response_body_snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "status": {
             "$ref": "#/components/schemas/NotificationDeliveryStatus"
@@ -3657,6 +3706,23 @@
               "null"
             ]
           },
+          "environment": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PolicyEnvironment"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pipeline_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "snapshot_id": {
             "format": "uuid",
             "type": [
@@ -4734,6 +4800,15 @@
               "null"
             ]
           },
+          "environments": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyEnvironment"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "events": {
             "items": {
               "$ref": "#/components/schemas/RealtimeEventKind"
@@ -4756,6 +4831,16 @@
           "name": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "pipeline_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": [
+              "array",
               "null"
             ]
           },
@@ -9053,6 +9138,106 @@
           }
         ],
         "summary": "List recent outbound notification deliveries ordered newest-first (notifications:manage)",
+        "tags": [
+          "notifications"
+        ]
+      }
+    },
+    "/api/notifications/deliveries/{id}/retry": {
+      "post": {
+        "operationId": "retryNotificationDelivery",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationDelivery"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Too many concurrent audit verifications; retry shortly"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Manually replay a stored notification delivery against its target channel with fresh SSRF validation and record a new linked delivery (notifications:manage)",
         "tags": [
           "notifications"
         ]

@@ -34,12 +34,17 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::error::{Result, ServerError};
 use crate::events::{EventSeverity, RealtimeEvent, RealtimeEventKind};
 use crate::models::{
     NotificationChannel, NotificationChannelKind, NotificationDelivery, NotificationDeliveryStatus,
+    PolicyEnvironment,
 };
 use crate::probes::{ProbePolicy, validate_probe_hostname, validate_probe_ip};
-use crate::store::{MetadataStore, sanitize_error_detail};
+use crate::store::{
+    MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES, MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MetadataStore,
+    sanitize_error_detail, sanitize_text_bounded_bytes,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -57,6 +62,154 @@ pub const DEFAULT_NOTIFICATION_BASE_BACKOFF: Duration = Duration::from_millis(25
 
 /// Default maximum number of concurrent outbound webhook/Slack deliveries in flight.
 pub const DEFAULT_NOTIFICATION_MAX_CONCURRENCY: usize = 8;
+
+/// Maximum raw response body bytes read off the wire per attempt before sanitization/truncation.
+const MAX_RESPONSE_BODY_READ_BYTES: usize = 4096;
+
+/// Resolved pipeline and environment scope associated with a [`RealtimeEvent`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedEventScope {
+    /// Pipeline UUIDs associated with the event (empty for workspace-global events).
+    pub pipeline_ids: Vec<Uuid>,
+    /// Policy environments associated with the event (empty for workspace-global events).
+    pub environments: Vec<PolicyEnvironment>,
+}
+
+impl ResolvedEventScope {
+    fn push_pipeline(&mut self, id: Uuid) {
+        if !self.pipeline_ids.contains(&id) {
+            self.pipeline_ids.push(id);
+        }
+    }
+
+    fn push_environment(&mut self, env: PolicyEnvironment) {
+        if !self.environments.contains(&env) {
+            self.environments.push(env);
+        }
+    }
+}
+
+/// Returns `true` when `channel`'s optional `pipeline_ids` and `environments` scope filters match
+/// `scope`.
+///
+/// Empty filter lists act as workspace-wide wildcards for backward compatibility.
+#[must_use]
+pub fn channel_matches_scope(channel: &NotificationChannel, scope: &ResolvedEventScope) -> bool {
+    if !channel.pipeline_ids.is_empty()
+        && !scope
+            .pipeline_ids
+            .iter()
+            .any(|pid| channel.pipeline_ids.contains(pid))
+    {
+        return false;
+    }
+    if !channel.environments.is_empty()
+        && !scope
+            .environments
+            .iter()
+            .any(|env| channel.environments.contains(env))
+    {
+        return false;
+    }
+    true
+}
+
+/// Resolve pipeline and policy environment context for a [`RealtimeEvent`] using its
+/// [`crate::events::RealtimeEventRouteContext`] and `MetadataStore` records.
+pub async fn resolve_event_scope(
+    store: &dyn MetadataStore,
+    event: &RealtimeEvent,
+) -> ResolvedEventScope {
+    let mut scope = ResolvedEventScope::default();
+    if let Some(ref ctx) = event.route_context {
+        if let Some(pipeline_id) = ctx.pipeline_id {
+            scope.push_pipeline(pipeline_id);
+        }
+        if let Some(env) = ctx.environment {
+            scope.push_environment(env);
+        }
+    }
+
+    let mut policy_ids: Vec<Uuid> = Vec::new();
+    match event.resource_kind.as_str() {
+        "pipeline" => {
+            if let Ok(pipeline_id) = Uuid::parse_str(&event.resource_id) {
+                scope.push_pipeline(pipeline_id);
+            }
+        }
+        "run" => {
+            if let Ok(run_id) = Uuid::parse_str(&event.resource_id)
+                && let Ok(run) = store.get_run(run_id).await
+                && let Some(pipeline_id) = run.pipeline_id
+            {
+                scope.push_pipeline(pipeline_id);
+            }
+        }
+        "policy_version" => {
+            if let Some(ref parent_id) = event.parent_id
+                && let Ok(policy_id) = Uuid::parse_str(parent_id)
+            {
+                policy_ids.push(policy_id);
+            }
+        }
+        "policy" => {
+            if let Ok(policy_id) = Uuid::parse_str(&event.resource_id) {
+                policy_ids.push(policy_id);
+            }
+        }
+        "snapshot" => {
+            let conn_id = event
+                .route_context
+                .as_ref()
+                .and_then(|ctx| ctx.connection_id)
+                .or_else(|| {
+                    event
+                        .parent_id
+                        .as_deref()
+                        .and_then(|raw| Uuid::parse_str(raw).ok())
+                });
+            if let Some(connection_id) = conn_id
+                && let Ok(pipelines) = store.list_pipelines().await
+            {
+                for pipeline in pipelines {
+                    if pipeline.connection_id == connection_id {
+                        scope.push_pipeline(pipeline.id);
+                        if !policy_ids.contains(&pipeline.policy_id) {
+                            policy_ids.push(pipeline.policy_id);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if (!scope.pipeline_ids.is_empty() || !policy_ids.is_empty())
+        && let Ok(pipelines) = store.list_pipelines().await
+    {
+        for pipeline in &pipelines {
+            if scope.pipeline_ids.contains(&pipeline.id)
+                && !policy_ids.contains(&pipeline.policy_id)
+            {
+                policy_ids.push(pipeline.policy_id);
+            } else if policy_ids.contains(&pipeline.policy_id) {
+                scope.push_pipeline(pipeline.id);
+            }
+        }
+    }
+
+    if !policy_ids.is_empty()
+        && let Ok(policies) = store.list_policies(true).await
+    {
+        for policy in policies {
+            if policy_ids.contains(&policy.id) {
+                scope.push_environment(policy.environment);
+            }
+        }
+    }
+
+    scope
+}
 
 /// Configuration governing the background notification dispatcher and synchronous test deliveries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,27 +474,83 @@ async fn validate_and_resolve_target(
 }
 
 enum AttemptOutcome {
-    Delivered(u16),
+    Delivered {
+        http_status: u16,
+        response_snippet: Option<String>,
+    },
     Blocked {
         http_status: Option<u16>,
         detail: String,
+        response_snippet: Option<String>,
     },
     FailedPermanent {
         http_status: Option<u16>,
         detail: String,
+        response_snippet: Option<String>,
     },
     Retryable {
         http_status: Option<u16>,
         detail: String,
+        response_snippet: Option<String>,
     },
+}
+
+fn build_payload_and_preview(
+    channel_kind: NotificationChannelKind,
+    event: &RealtimeEvent,
+    delivery_id: Uuid,
+    is_test: bool,
+) -> (Value, Option<String>) {
+    let payload = match channel_kind {
+        NotificationChannelKind::GenericWebhook => {
+            build_generic_webhook_payload(event, delivery_id, is_test)
+        }
+        NotificationChannelKind::SlackWebhook => build_slack_webhook_payload(event, is_test),
+    };
+    let preview = serde_json::to_string(&payload)
+        .ok()
+        .map(|raw| sanitize_text_bounded_bytes(&raw, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES))
+        .filter(|s| !s.is_empty());
+    (payload, preview)
+}
+
+async fn read_bounded_response_snippet(
+    mut resp: reqwest::Response,
+    read_timeout: Duration,
+) -> Option<String> {
+    let mut buf = Vec::new();
+    let read_fut = async {
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            let remaining = MAX_RESPONSE_BODY_READ_BYTES.saturating_sub(buf.len());
+            if remaining == 0 {
+                break;
+            }
+            let take = chunk.len().min(remaining);
+            buf.extend_from_slice(&chunk[..take]);
+            if buf.len() >= MAX_RESPONSE_BODY_READ_BYTES {
+                break;
+            }
+        }
+    };
+    let _ = timeout(read_timeout, read_fut).await;
+    if buf.is_empty() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    let sanitized = sanitize_text_bounded_bytes(&raw, MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES);
+    if sanitized.is_empty() {
+        None
+    } else {
+        Some(sanitized)
+    }
 }
 
 async fn send_single_attempt(
     store: &dyn MetadataStore,
     channel: &NotificationChannel,
     event: &RealtimeEvent,
+    payload: &Value,
     delivery_id: Uuid,
-    is_test: bool,
     config: NotificationDispatcherConfig,
 ) -> AttemptOutcome {
     let target = match validate_and_resolve_target(&channel.url, config).await {
@@ -350,28 +559,25 @@ async fn send_single_attempt(
             return AttemptOutcome::Blocked {
                 http_status: None,
                 detail,
+                response_snippet: None,
             };
         }
         Err(TargetValidationError::Transient(detail)) => {
             return AttemptOutcome::Retryable {
                 http_status: None,
                 detail,
+                response_snippet: None,
             };
         }
     };
 
-    let payload = match channel.kind {
-        NotificationChannelKind::GenericWebhook => {
-            build_generic_webhook_payload(event, delivery_id, is_test)
-        }
-        NotificationChannelKind::SlackWebhook => build_slack_webhook_payload(event, is_test),
-    };
-    let body_bytes = match serde_json::to_vec(&payload) {
+    let body_bytes = match serde_json::to_vec(payload) {
         Ok(bytes) => bytes,
         Err(err) => {
             return AttemptOutcome::FailedPermanent {
                 http_status: None,
                 detail: format!("failed to serialize notification payload: {err}"),
+                response_snippet: None,
             };
         }
     };
@@ -392,6 +598,7 @@ async fn send_single_attempt(
                         return AttemptOutcome::FailedPermanent {
                             http_status: None,
                             detail: "failed to compute HMAC-SHA256 webhook signature".to_owned(),
+                            response_snippet: None,
                         };
                     }
                 }
@@ -400,6 +607,7 @@ async fn send_single_attempt(
                 return AttemptOutcome::FailedPermanent {
                     http_status: None,
                     detail: "signing secret unavailable or could not be unwrapped".to_owned(),
+                    response_snippet: None,
                 };
             }
         }
@@ -422,6 +630,7 @@ async fn send_single_attempt(
             return AttemptOutcome::FailedPermanent {
                 http_status: None,
                 detail: format!("failed to build HTTP client: {err}"),
+                response_snippet: None,
             };
         }
     };
@@ -443,28 +652,36 @@ async fn send_single_attempt(
         req_builder = req_builder.header("X-Unbak-Signature-256", sig);
     }
 
+    let snippet_timeout = per_attempt_timeout.min(Duration::from_secs(1));
     match req_builder.send().await {
         Ok(resp) => {
             let status = resp.status();
             let code = status.as_u16();
+            let response_snippet = read_bounded_response_snippet(resp, snippet_timeout).await;
             if status.is_success() {
-                AttemptOutcome::Delivered(code)
+                AttemptOutcome::Delivered {
+                    http_status: code,
+                    response_snippet,
+                }
             } else if status.is_redirection() {
                 AttemptOutcome::Blocked {
                     http_status: Some(code),
                     detail: format!(
                         "HTTP redirect ({code}) rejected; automatic redirects are disabled by webhook policy"
                     ),
+                    response_snippet,
                 }
             } else if code == 429 || status.is_server_error() {
                 AttemptOutcome::Retryable {
                     http_status: Some(code),
                     detail: format!("remote endpoint returned HTTP {code}"),
+                    response_snippet,
                 }
             } else {
                 AttemptOutcome::FailedPermanent {
                     http_status: Some(code),
                     detail: format!("remote endpoint rejected request with HTTP {code}"),
+                    response_snippet,
                 }
             }
         }
@@ -482,6 +699,7 @@ async fn send_single_attempt(
             AttemptOutcome::Retryable {
                 http_status: None,
                 detail,
+                response_snippet: None,
             }
         }
     }
@@ -497,19 +715,46 @@ pub async fn deliver_to_channel(
     config: NotificationDispatcherConfig,
     shutdown: &CancellationToken,
 ) -> NotificationDelivery {
-    let delivery_id = Uuid::new_v4();
     let max_attempts = if is_test {
         1
     } else {
         config.max_retries.saturating_add(1)
     };
+    deliver_to_channel_inner(
+        store,
+        channel,
+        event,
+        is_test,
+        config,
+        shutdown,
+        None,
+        max_attempts,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deliver_to_channel_inner(
+    store: &dyn MetadataStore,
+    channel: &NotificationChannel,
+    event: &RealtimeEvent,
+    is_test: bool,
+    config: NotificationDispatcherConfig,
+    shutdown: &CancellationToken,
+    replayed_from_delivery_id: Option<Uuid>,
+    max_attempts: u32,
+) -> NotificationDelivery {
+    let delivery_id = Uuid::new_v4();
+    let (payload, request_payload_preview) =
+        build_payload_and_preview(channel.kind, event, delivery_id, is_test);
 
     let mut attempts = 0u32;
     let mut final_status = NotificationDeliveryStatus::Failed;
     let mut final_http_status = None;
     let mut final_error: Option<String> = None;
+    let mut final_response_snippet: Option<String> = None;
 
-    for attempt_idx in 0..max_attempts {
+    for attempt_idx in 0..max_attempts.max(1) {
         if attempt_idx > 0 {
             let shift = attempt_idx.saturating_sub(1).min(6);
             let multiplier = 1u32.checked_shl(shift).unwrap_or(64);
@@ -525,38 +770,48 @@ pub async fn deliver_to_channel(
         }
 
         attempts = attempt_idx + 1;
-        match send_single_attempt(store, channel, event, delivery_id, is_test, config).await {
-            AttemptOutcome::Delivered(code) => {
+        match send_single_attempt(store, channel, event, &payload, delivery_id, config).await {
+            AttemptOutcome::Delivered {
+                http_status,
+                response_snippet,
+            } => {
                 final_status = NotificationDeliveryStatus::Delivered;
-                final_http_status = Some(code);
+                final_http_status = Some(http_status);
                 final_error = None;
+                final_response_snippet = response_snippet;
                 break;
             }
             AttemptOutcome::Blocked {
                 http_status,
                 detail,
+                response_snippet,
             } => {
                 final_status = NotificationDeliveryStatus::Blocked;
                 final_http_status = http_status;
                 final_error = Some(sanitize_error_detail(&detail));
+                final_response_snippet = response_snippet;
                 break;
             }
             AttemptOutcome::FailedPermanent {
                 http_status,
                 detail,
+                response_snippet,
             } => {
                 final_status = NotificationDeliveryStatus::Failed;
                 final_http_status = http_status;
                 final_error = Some(sanitize_error_detail(&detail));
+                final_response_snippet = response_snippet;
                 break;
             }
             AttemptOutcome::Retryable {
                 http_status,
                 detail,
+                response_snippet,
             } => {
                 final_status = NotificationDeliveryStatus::Failed;
                 final_http_status = http_status;
                 final_error = Some(sanitize_error_detail(&detail));
+                final_response_snippet = response_snippet;
             }
         }
     }
@@ -573,6 +828,10 @@ pub async fn deliver_to_channel(
         http_status: final_http_status,
         attempts: attempts.max(1),
         error_detail: final_error,
+        request_payload_preview,
+        response_body_snippet: final_response_snippet,
+        replayed_from_delivery_id,
+        replay_event: Some(event.clone()),
         attempted_at: Timestamp::now(),
     };
 
@@ -586,6 +845,37 @@ pub async fn deliver_to_channel(
     }
 
     delivery
+}
+
+/// Synchronously replay a previously recorded [`NotificationDelivery`] against the target
+/// [`NotificationChannel`]'s current configuration, re-running SSRF and no-redirect validation
+/// and persisting a new delivery linked via `replayed_from_delivery_id`.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if `original` lacks persisted replayable event context.
+pub async fn replay_notification_delivery(
+    store: &dyn MetadataStore,
+    channel: &NotificationChannel,
+    original: &NotificationDelivery,
+    config: NotificationDispatcherConfig,
+) -> Result<NotificationDelivery> {
+    let event = original.replay_event.as_ref().ok_or_else(|| {
+        ServerError::Validation(
+            "delivery cannot be replayed because event context is unavailable".to_owned(),
+        )
+    })?;
+    let noop_shutdown = CancellationToken::new();
+    Ok(deliver_to_channel_inner(
+        store,
+        channel,
+        event,
+        original.is_test,
+        config,
+        &noop_shutdown,
+        Some(original.id),
+        1,
+    )
+    .await)
 }
 
 /// Execute a synchronous single-attempt test delivery for `channel` (used by
@@ -675,8 +965,23 @@ pub fn spawn_notification_dispatcher(
                         }
                     };
 
-                    for channel in channels {
-                        if !channel.enabled || !channel.events.contains(&event.kind) {
+                    let candidates: Vec<NotificationChannel> = channels
+                        .into_iter()
+                        .filter(|channel| channel.enabled && channel.events.contains(&event.kind))
+                        .collect();
+
+                    let event_scope = if candidates.iter().any(|channel| {
+                        !channel.pipeline_ids.is_empty() || !channel.environments.is_empty()
+                    }) {
+                        Some(resolve_event_scope(store.as_ref(), &event).await)
+                    } else {
+                        None
+                    };
+
+                    for channel in candidates {
+                        if let Some(ref scope) = event_scope
+                            && !channel_matches_scope(&channel, scope)
+                        {
                             continue;
                         }
                         let permit = tokio::select! {
@@ -761,6 +1066,8 @@ mod tests {
             kind,
             url,
             events,
+            pipeline_ids: Vec::new(),
+            environments: Vec::new(),
             enabled: true,
             secret_id,
             created_at: now,
@@ -1184,5 +1491,268 @@ mod tests {
         let dbg = format!("{ch:?}");
         assert!(dbg.contains("https://hooks.slack.com/<redacted>"));
         assert!(!dbg.contains("SUPER_SECRET_SLACK_TOKEN"));
+    }
+
+    #[test]
+    fn channel_scope_matching_respects_wildcards_pipelines_and_environments() {
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+        let mut global = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            "https://hooks.example.com/global".to_owned(),
+            vec![RealtimeEventKind::RunFailed],
+            None,
+        );
+        let empty_scope = ResolvedEventScope::default();
+        let lower_scope = ResolvedEventScope {
+            pipeline_ids: vec![p1],
+            environments: vec![PolicyEnvironment::LowerEnv],
+        };
+        let prod_scope = ResolvedEventScope {
+            pipeline_ids: vec![p2],
+            environments: vec![PolicyEnvironment::ProdAnalytics],
+        };
+
+        assert!(channel_matches_scope(&global, &empty_scope));
+        assert!(channel_matches_scope(&global, &lower_scope));
+        assert!(channel_matches_scope(&global, &prod_scope));
+
+        global.environments = vec![PolicyEnvironment::ProdAnalytics];
+        assert!(!channel_matches_scope(&global, &empty_scope));
+        assert!(!channel_matches_scope(&global, &lower_scope));
+        assert!(channel_matches_scope(&global, &prod_scope));
+
+        global.pipeline_ids = vec![p1];
+        assert!(!channel_matches_scope(&global, &prod_scope));
+        assert!(!channel_matches_scope(&global, &lower_scope));
+
+        let both_match = ResolvedEventScope {
+            pipeline_ids: vec![p1],
+            environments: vec![PolicyEnvironment::ProdAnalytics],
+        };
+        assert!(channel_matches_scope(&global, &both_match));
+    }
+
+    #[tokio::test]
+    async fn captures_sanitized_previews_and_replays_with_fresh_ssrf_check() {
+        let store = Arc::new(InMemoryStore::new());
+        let fail_first = Arc::new(AtomicUsize::new(0));
+        let oversized_body = format!(
+            "{{\"error\":\"service_unavailable\",\"token\":\"Bearer super_secret_tok\",\"pad\":\"{}\"}}",
+            "x".repeat(2048)
+        );
+
+        let app = Router::new().route(
+            "/receiver",
+            post({
+                let counter = Arc::clone(&fail_first);
+                let body_503 = oversized_body.clone();
+                move || {
+                    let counter = Arc::clone(&counter);
+                    let body_503 = body_503.clone();
+                    async move {
+                        let n = counter.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            (StatusCode::SERVICE_UNAVAILABLE, body_503).into_response()
+                        } else {
+                            (StatusCode::OK, "{\"accepted\":true}").into_response()
+                        }
+                    }
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = fast_loopback_config();
+        cfg.max_retries = 0; // fail immediately on first 503
+        let shutdown = CancellationToken::new();
+        let event = test_event(RealtimeEventKind::RunFailed);
+        let ch = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            format!("http://{addr}/receiver"),
+            vec![RealtimeEventKind::RunFailed],
+            None,
+        );
+
+        let failed = deliver_to_channel(store.as_ref(), &ch, &event, false, cfg, &shutdown).await;
+        assert_eq!(failed.status, NotificationDeliveryStatus::Failed);
+        assert_eq!(failed.http_status, Some(503));
+        assert!(failed.replayed_from_delivery_id.is_none());
+
+        let req_preview = failed
+            .request_payload_preview
+            .as_deref()
+            .expect("request_payload_preview");
+        assert!(req_preview.len() <= MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES);
+        assert!(req_preview.contains("\"event_kind\":\"run_failed\""));
+        assert!(!req_preview.contains("X-Unbak-Signature-256"));
+
+        let resp_snippet = failed
+            .response_body_snippet
+            .as_deref()
+            .expect("response_body_snippet");
+        assert!(resp_snippet.len() <= MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES);
+        assert!(!resp_snippet.contains("super_secret_tok"));
+
+        // Replay succeeds and links back to the original failed delivery without mutating it
+        let stored_original = store
+            .get_notification_delivery(failed.id)
+            .await
+            .expect("lookup original");
+        let replayed = replay_notification_delivery(store.as_ref(), &ch, &stored_original, cfg)
+            .await
+            .expect("replay succeeds");
+        assert_eq!(replayed.status, NotificationDeliveryStatus::Delivered);
+        assert_eq!(replayed.http_status, Some(200));
+        assert_eq!(replayed.replayed_from_delivery_id, Some(failed.id));
+        assert_eq!(
+            replayed.response_body_snippet.as_deref(),
+            Some("{\"accepted\":true}")
+        );
+
+        let still_failed = store
+            .get_notification_delivery(failed.id)
+            .await
+            .expect("original unchanged");
+        assert_eq!(still_failed.status, NotificationDeliveryStatus::Failed);
+        assert_eq!(still_failed.http_status, Some(503));
+
+        // Replay re-runs SSRF validation against updated strict policy
+        let strict_cfg = NotificationDispatcherConfig::production(ProbePolicy::strict());
+        let blocked =
+            replay_notification_delivery(store.as_ref(), &ch, &stored_original, strict_cfg)
+                .await
+                .expect("blocked replay returns delivery");
+        assert_eq!(blocked.status, NotificationDeliveryStatus::Blocked);
+        assert_eq!(blocked.replayed_from_delivery_id, Some(failed.id));
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn scoped_dispatcher_isolates_prod_and_lower_env_run_failed_events() {
+        let store = Arc::new(InMemoryStore::new());
+        let admin = store
+            .create_user(NewUser {
+                username: "admin.scope".to_owned(),
+                display_name: "Admin Scope".to_owned(),
+                password_hash: hash_password(&secret_string("test-pass-123")).expect("hash"),
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("admin");
+        let auth_admin = AuthUser { profile: admin };
+
+        let prod_ch = store
+            .create_notification_channel(
+                &auth_admin,
+                crate::models::CreateNotificationChannelRequest {
+                    name: "Prod PagerDuty".to_owned(),
+                    kind: NotificationChannelKind::GenericWebhook,
+                    url: "https://127.0.0.1/prod".to_owned(),
+                    events: vec![RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: vec![PolicyEnvironment::ProdAnalytics],
+                    enabled: true,
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("prod channel");
+        let lower_ch = store
+            .create_notification_channel(
+                &auth_admin,
+                crate::models::CreateNotificationChannelRequest {
+                    name: "Lower Env Slack".to_owned(),
+                    kind: NotificationChannelKind::GenericWebhook,
+                    url: "https://127.0.0.1/lower".to_owned(),
+                    events: vec![RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: vec![PolicyEnvironment::LowerEnv],
+                    enabled: true,
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("lower channel");
+        let global_ch = store
+            .create_notification_channel(
+                &auth_admin,
+                crate::models::CreateNotificationChannelRequest {
+                    name: "Global Audit Hook".to_owned(),
+                    kind: NotificationChannelKind::GenericWebhook,
+                    url: "https://127.0.0.1/global".to_owned(),
+                    events: vec![RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("global channel");
+
+        let hub = EventHub::new();
+        let rx = hub.take_notification_receiver().expect("rx");
+        let shutdown = CancellationToken::new();
+        let mut cfg = NotificationDispatcherConfig::production(ProbePolicy::strict());
+        cfg.max_retries = 0;
+        let dispatcher = spawn_notification_dispatcher(
+            Arc::clone(&store) as Arc<dyn MetadataStore>,
+            rx,
+            shutdown.clone(),
+            cfg,
+        );
+
+        hub.publish(RealtimeEventDraft {
+            kind: RealtimeEventKind::RunFailed,
+            actor_id: None,
+            actor_username: "ops.user".to_owned(),
+            actor_role: "operator".to_owned(),
+            resource_kind: "run".to_owned(),
+            resource_id: Uuid::new_v4().to_string(),
+            parent_id: None,
+            route_context: Some(crate::events::RealtimeEventRouteContext {
+                environment: Some(PolicyEnvironment::LowerEnv),
+                ..Default::default()
+            }),
+            summary: "Lower-env run failed".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Warning,
+        });
+
+        let mut deliveries = Vec::new();
+        for _ in 0..50 {
+            deliveries = store
+                .list_notification_deliveries(None, Some(10))
+                .await
+                .expect("list deliveries");
+            if deliveries.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        shutdown.cancel();
+        let _ = dispatcher.await;
+
+        let delivered_channel_ids: Vec<Uuid> = deliveries.iter().map(|d| d.channel_id).collect();
+        assert!(
+            !delivered_channel_ids.contains(&prod_ch.id),
+            "prod-analytics channel must NOT receive lower-env RunFailed event"
+        );
+        assert!(
+            delivered_channel_ids.contains(&lower_ch.id),
+            "lower-env channel must receive lower-env RunFailed event"
+        );
+        assert!(
+            delivered_channel_ids.contains(&global_ch.id),
+            "global wildcard channel must receive lower-env RunFailed event"
+        );
     }
 }

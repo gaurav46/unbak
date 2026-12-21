@@ -590,6 +590,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/notifications/deliveries/{id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Manually replay a stored notification delivery against its target channel with fresh SSRF validation and record a new linked delivery (notifications:manage) */
+        post: operations["retryNotificationDelivery"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/openapi.json": {
         parameters: {
             query?: never;
@@ -1865,9 +1882,13 @@ export interface components {
         CreateNotificationChannelRequest: {
             /** @default true */
             enabled: boolean;
+            /** @default [] */
+            environments: components["schemas"]["PolicyEnvironment"][];
             events: components["schemas"]["RealtimeEventKind"][];
             kind: components["schemas"]["NotificationChannelKind"];
             name: string;
+            /** @default [] */
+            pipeline_ids: string[];
             /** Format: uuid */
             secret_id?: string | null;
             /** Format: uri */
@@ -2130,11 +2151,13 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             enabled: boolean;
+            environments: components["schemas"]["PolicyEnvironment"][];
             events: components["schemas"]["RealtimeEventKind"][];
             /** Format: uuid */
             id: string;
             kind: components["schemas"]["NotificationChannelKind"];
             name: string;
+            pipeline_ids: string[];
             /** Format: uuid */
             secret_id?: string | null;
             /** Format: date-time */
@@ -2160,6 +2183,10 @@ export interface components {
             /** Format: uuid */
             id: string;
             is_test: boolean;
+            /** Format: uuid */
+            replayed_from_delivery_id?: string | null;
+            request_payload_preview?: string | null;
+            response_body_snippet?: string | null;
             status: components["schemas"]["NotificationDeliveryStatus"];
         };
         /** @enum {string} */
@@ -2431,6 +2458,9 @@ export interface components {
             column?: string | null;
             /** Format: uuid */
             connection_id?: string | null;
+            environment?: components["schemas"]["PolicyEnvironment"] | null;
+            /** Format: uuid */
+            pipeline_id?: string | null;
             /** Format: uuid */
             snapshot_id?: string | null;
             table?: string | null;
@@ -2702,9 +2732,11 @@ export interface components {
         };
         UpdateNotificationChannelRequest: {
             enabled?: boolean | null;
+            environments?: components["schemas"]["PolicyEnvironment"][] | null;
             events?: components["schemas"]["RealtimeEventKind"][] | null;
             kind?: components["schemas"]["NotificationChannelKind"] | null;
             name?: string | null;
+            pipeline_ids?: string[] | null;
             /** Format: uuid */
             secret_id?: string | null;
             /** Format: uri */
@@ -6028,6 +6060,89 @@ export interface operations {
             };
             /** @description Validation error */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    retryNotificationDelivery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationDelivery"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Too many concurrent audit verifications; retry shortly */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -1279,6 +1279,18 @@ export function useTestNotificationChannel() {
   });
 }
 
+export function useRetryNotificationDelivery() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      apiCall('post', '/notifications/deliveries/{id}/retry', { path: { id } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notifications', 'deliveries'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
 export function useNotificationDeliveries(
   enabled = true,
   params?: { channel_id?: string; limit?: number },
