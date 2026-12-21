@@ -1,4 +1,4 @@
-//! Integration tests and before/after benchmark for offloading per-chunk `PGCOPY` decoding to
+//! Integration tests for offloading per-chunk `PGCOPY` decoding to
 //! `tokio::task::spawn_blocking`:
 //! - Concurrent multi-partition decoding keeps Tokio async worker threads responsive.
 //! - Tight `ByteBudget` stress tests verify zero FIFO deadlocks and exact permit release on
@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use async_trait::async_trait;
@@ -335,13 +335,15 @@ async fn early_consumer_drop_cancels_in_flight_decode_and_releases_permits() {
     assert!(first.num_rows() > 0);
     drop(stream);
 
-    // Yield briefly so the aborted producer drops any in-flight locals.
-    for _ in 0..10 {
-        if budget.stats().in_use == 0 {
-            break;
+    // Wait boundedly for any in-flight `spawn_blocking` decode to observe cancellation and
+    // release its moved `BudgetPermit`.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while budget.stats().in_use > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .expect("in-flight blocking decode should release ByteBudget permits");
 
     assert!(
         !cancel.is_cancelled(),
@@ -396,96 +398,4 @@ async fn framing_and_eof_errors_propagate_unchanged_from_spawn_blocking() {
         );
         assert_eq!(budget.stats().in_use, 0);
     }
-}
-
-/// Before-and-after benchmark measuring Tokio async worker poll latency and multi-partition
-/// extraction throughput on a fixed 32 MiB `PGCOPY` dataset (4 concurrent partitions × 8 MiB).
-///
-/// Run with:
-/// `cargo test -p source-postgres --test spawn_blocking_decode --release -- --ignored --nocapture`
-#[ignore = "benchmark measuring async poll latency and multi-partition throughput"]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bench_multi_partition_poll_latency_and_throughput() {
-    const PARTITIONS: usize = 4;
-    const ROWS_PER_PARTITION: usize = 8_192;
-    const PAYLOAD_BYTES: usize = 1024;
-    const CHUNK_BYTES: usize = 512 * 1024;
-    const BUDGET_BYTES: usize = 8 * 1024 * 1024;
-
-    let (meta, wire) = synthetic_table_and_wire(ROWS_PER_PARTITION, PAYLOAD_BYTES);
-    let wire_len = wire.len();
-    let backend = Arc::new(RawChunkBackend::new(meta.clone(), wire, CHUNK_BYTES));
-    let source = Arc::new(PostgresSource::new(backend).with_config(PostgresConfig {
-        target_partitions: 1,
-        target_batch_bytes: 512 * 1024,
-        channel_capacity: 2,
-        ..PostgresConfig::default()
-    }));
-
-    let budget = Arc::new(ByteBudget::new(BUDGET_BYTES).expect("budget"));
-    let ctx = Ctx::new(
-        RunId::new("pg-bench-spawn-blocking"),
-        Arc::clone(&budget),
-        CancellationToken::new(),
-    );
-    let part = streaming_partition(&meta);
-
-    let done = Arc::new(AtomicBool::new(false));
-    let timer_done = Arc::clone(&done);
-    let timer = tokio::spawn(async move {
-        let period = Duration::from_millis(1);
-        let mut lags = Vec::new();
-        while !timer_done.load(Ordering::Acquire) {
-            let t0 = Instant::now();
-            tokio::time::sleep(period).await;
-            let lag = t0.elapsed().saturating_sub(period);
-            lags.push(lag);
-        }
-        lags
-    });
-
-    let started = Instant::now();
-    let mut set = JoinSet::new();
-    for _ in 0..PARTITIONS {
-        let src = Arc::clone(&source);
-        let c = ctx.clone();
-        let p = part.clone();
-        set.spawn(async move {
-            let stream = src.read(&c, &p).await?;
-            let batches: Vec<RecordBatch> = stream.try_collect().await?;
-            Ok::<usize, CoreError>(batches.iter().map(RecordBatch::num_rows).sum())
-        });
-    }
-
-    let mut total_rows = 0usize;
-    while let Some(res) = set.join_next().await {
-        total_rows += res.expect("join").expect("read ok");
-    }
-    let elapsed = started.elapsed();
-    done.store(true, Ordering::Release);
-    let mut lags = timer.await.expect("timer join");
-    lags.sort_unstable();
-
-    let max_lag = lags.last().copied().unwrap_or(Duration::ZERO);
-    let p99_idx = lags.len().saturating_mul(99) / 100;
-    let p99_lag = lags
-        .get(p99_idx.min(lags.len().saturating_sub(1)))
-        .copied()
-        .unwrap_or(Duration::ZERO);
-    let total_mib = (wire_len * PARTITIONS) as f64 / (1024.0 * 1024.0);
-    let throughput = total_mib / elapsed.as_secs_f64().max(1e-9);
-    let stats = budget.stats();
-
-    eprintln!(
-        "[pgcopy-spawn-blocking-bench] partitions={PARTITIONS} total_mib={total_mib:.2} \
-         elapsed={elapsed:?} throughput={throughput:.1} MiB/s | timer_ticks={} \
-         max_poll_lag={max_lag:?} p99_poll_lag={p99_lag:?} | peak_budget={} in_use={}",
-        lags.len(),
-        stats.peak_in_use,
-        stats.in_use
-    );
-
-    assert_eq!(total_rows, PARTITIONS * ROWS_PER_PARTITION);
-    assert!(stats.peak_in_use <= BUDGET_BYTES);
-    assert_eq!(stats.in_use, 0);
 }

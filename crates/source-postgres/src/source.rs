@@ -777,10 +777,12 @@ fn map_blocking_join_error(_err: tokio::task::JoinError) -> CoreError {
 async fn offload_push_chunk(
     mut decoder: PgCopyStreamDecoder,
     chunk: Vec<u8>,
+    chunk_permit: BudgetPermit,
     cancel: &CancellationToken,
 ) -> CoreResult<(PgCopyStreamDecoder, Vec<RecordBatch>)> {
     let decode_cancel = cancel.clone();
     tokio::task::spawn_blocking(move || {
+        let _chunk_permit = chunk_permit;
         let mut ready_batches = Vec::new();
         let res = decoder.push_chunk_cancellable(&chunk, &mut ready_batches, &decode_cancel);
         drop(chunk);
@@ -793,8 +795,10 @@ async fn offload_push_chunk(
 
 async fn offload_finish(
     mut decoder: PgCopyStreamDecoder,
+    working_permit: Option<BudgetPermit>,
 ) -> CoreResult<(PgCopyStreamDecoder, Option<RecordBatch>)> {
     tokio::task::spawn_blocking(move || {
+        let _working_permit = working_permit;
         let res = decoder.finish();
         res.map(|batch| (decoder, batch))
     })
@@ -877,13 +881,14 @@ async fn run_pgcopy_stream_decoder(
         }
 
         // Release any held working-set permit so the combined permit is acquired atomically at
-        // zero held bytes, then release all permits before offloading CPU decoding to
-        // `spawn_blocking`.
+        // zero held bytes, then move `chunk_permit` into `spawn_blocking` so the in-flight chunk
+        // and decoder buffers remain budgeted for the blocking decode lifetime and release before
+        // `send_decoded_batch` acquires per-batch permits.
         working_permit = None;
         let chunk_permit = budget.acquire_cancellable(combined_bytes, cancel).await?;
-        drop(chunk_permit);
 
-        let (next_decoder, ready_batches) = offload_push_chunk(decoder, chunk, cancel).await?;
+        let (next_decoder, ready_batches) =
+            offload_push_chunk(decoder, chunk, chunk_permit, cancel).await?;
         decoder = next_decoder;
 
         for batch in ready_batches {
@@ -900,12 +905,11 @@ async fn run_pgcopy_stream_decoder(
         }
     }
 
-    drop(working_permit);
     if cancel.is_cancelled() {
         return Err(CoreError::Cancelled);
     }
 
-    let (decoder, final_batch) = offload_finish(decoder).await?;
+    let (decoder, final_batch) = offload_finish(decoder, working_permit).await?;
     if let Some(batch) = final_batch {
         match send_decoded_batch(batch, budget, cancel, tx).await? {
             SendOutcome::Sent => batches_sent = batches_sent.saturating_add(1),
