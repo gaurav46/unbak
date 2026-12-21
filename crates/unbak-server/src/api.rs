@@ -2453,6 +2453,7 @@ struct RunListQuery {
     status: Option<RunStatus>,
     limit: Option<usize>,
     offset: Option<usize>,
+    include_partitions: Option<bool>,
 }
 
 async fn list_runs(
@@ -2469,6 +2470,7 @@ async fn list_runs(
                 status: query.status,
                 limit: query.limit,
                 offset: query.offset,
+                include_partitions: query.include_partitions,
             })
             .await?,
     ))

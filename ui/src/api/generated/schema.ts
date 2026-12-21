@@ -2530,6 +2530,8 @@ export interface components {
                 [key: string]: number;
             };
             partitions: components["schemas"]["RunPartition"][];
+            partitions_completed: number;
+            partitions_total: number;
             /** Format: uuid */
             pipeline_id?: string | null;
             pipeline_name?: string | null;
@@ -8141,6 +8143,8 @@ export interface operations {
                 limit?: number;
                 /** @description Zero-based starting offset into the newest-first run history (default 0) */
                 offset?: number;
+                /** @description Whether to hydrate full RunPartition rows on each returned run (default true). Pass false to return empty partitions arrays alongside partitions_total and partitions_completed. */
+                include_partitions?: boolean;
             };
             header?: never;
             path?: never;

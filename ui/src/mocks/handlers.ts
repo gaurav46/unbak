@@ -1482,6 +1482,8 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
     run.rows_in += rows;
     run.rows_out += rows - 40;
     run.bytes_written += rows * 96;
+    run.partitions_total = run.partitions.length;
+    run.partitions_completed = run.partitions.filter((p) => p.status === 'completed').length;
     return 'progressed';
   }
   run.status = 'committed';
@@ -4661,6 +4663,8 @@ export const handlers: HttpHandler[] = [
         snapshot_id: body.snapshot_id ?? null,
         status: 'planned',
         read_mode: 'selective',
+        partitions_total: partitions.length,
+        partitions_completed: 0,
         partitions,
         rows_in: 0,
         rows_out: 0,
@@ -4704,6 +4708,15 @@ export const handlers: HttpHandler[] = [
     const status = url.searchParams.get('status');
     const rawLimit = url.searchParams.get('limit');
     const rawOffset = url.searchParams.get('offset');
+    const rawIncludePartitions = url.searchParams.get('include_partitions');
+    if (
+      rawIncludePartitions !== null &&
+      rawIncludePartitions !== 'true' &&
+      rawIncludePartitions !== 'false'
+    ) {
+      throw validation('include_partitions must be a boolean');
+    }
+    const includePartitions = rawIncludePartitions !== 'false';
     const parsedLimit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : 50;
     const effectiveLimit = Number.isFinite(parsedLimit)
       ? Math.min(500, Math.max(1, parsedLimit))
@@ -4719,11 +4732,25 @@ export const handlers: HttpHandler[] = [
 
     const start = Math.min(effectiveOffset, filtered.length);
     const end = Math.min(start + effectiveLimit, filtered.length);
-    return filtered.slice(start, end);
+    return filtered.slice(start, end).map((run) => {
+      const partitionsTotal = run.partitions.length;
+      const partitionsCompleted = run.partitions.filter((p) => p.status === 'completed').length;
+      return {
+        ...run,
+        partitions_total: partitionsTotal,
+        partitions_completed: partitionsCompleted,
+        partitions: includePartitions ? run.partitions : [],
+      };
+    });
   }),
   route('get', '/runs/{id}', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');
-    return findRun(params.id ?? '');
+    const run = findRun(params.id ?? '');
+    return {
+      ...run,
+      partitions_total: run.partitions.length,
+      partitions_completed: run.partitions.filter((p) => p.status === 'completed').length,
+    };
   }),
   route('post', '/runs/{id}/abort', async ({ request, params, caller }) => {
     requirePermission(caller, 'runs:execute');

@@ -5,8 +5,9 @@ import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RealtimeConnectionContext } from '../context/RealtimeContext';
 import { PIPELINE_CLINICAL } from '../mocks/data';
+import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
-import { API_BASE } from './client';
+import { API_BASE, apiCall, setBearerToken } from './client';
 import {
   REVIEW_CONCURRENCY_LIMIT,
   setRunPollIntervalMs,
@@ -536,6 +537,47 @@ describe('scoped policy mutation invalidations', () => {
       expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 1])?.isInvalidated).toBe(
         false,
       );
+    }
+  });
+
+  it('MSW GET /runs honors include_partitions=false and default hydration with accurate counts', async () => {
+    const { accessToken } = issueMockSession('riley.operator');
+    setBearerToken(accessToken);
+    try {
+      const started = await apiCall('post', '/pipelines/{id}/runs', {
+        path: { id: PIPELINE_CLINICAL },
+        body: { partition_count: 4 },
+      });
+      expect(started.partitions).toHaveLength(4);
+      expect(started.partitions_total).toBe(4);
+      expect(started.partitions_completed).toBe(0);
+
+      const slim = await apiCall('get', '/runs', {
+        query: { pipeline_id: PIPELINE_CLINICAL, include_partitions: false },
+      });
+      const slimRun = slim.find((r) => r.id === started.id);
+      expect(slimRun).toBeDefined();
+      expect(slimRun?.partitions).toEqual([]);
+      expect(slimRun?.partitions_total).toBe(4);
+      expect(slimRun?.partitions_completed).toBe(0);
+
+      const defaultList = await apiCall('get', '/runs', {
+        query: { pipeline_id: PIPELINE_CLINICAL },
+      });
+      const defaultRun = defaultList.find((r) => r.id === started.id);
+      expect(defaultRun?.partitions).toHaveLength(4);
+      expect(defaultRun?.partitions_total).toBe(4);
+      expect(defaultRun?.partitions_completed).toBe(0);
+
+      const explicitTrue = await apiCall('get', '/runs', {
+        query: { pipeline_id: PIPELINE_CLINICAL, include_partitions: true },
+      });
+      const trueRun = explicitTrue.find((r) => r.id === started.id);
+      expect(trueRun?.partitions).toHaveLength(4);
+      expect(trueRun?.partitions_total).toBe(4);
+      expect(trueRun?.partitions_completed).toBe(0);
+    } finally {
+      setBearerToken(null);
     }
   });
 });

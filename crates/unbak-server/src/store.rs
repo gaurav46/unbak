@@ -330,6 +330,8 @@ pub struct RunListParams {
     pub limit: Option<usize>,
     /// Zero-based starting offset into the `started_at DESC` run history.
     pub offset: Option<usize>,
+    /// Whether to hydrate full [`RunPartition`] rows on each returned run (default: `true`).
+    pub include_partitions: Option<bool>,
 }
 
 /// Default number of schema changes returned by `GET /api/schema-changes` when `limit` is omitted.

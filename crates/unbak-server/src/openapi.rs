@@ -939,6 +939,13 @@ fn build_paths() -> Value {
                         "required": false,
                         "description": "Zero-based starting offset into the newest-first run history (default 0)",
                         "schema": { "type": "integer", "minimum": 0 }
+                    },
+                    {
+                        "name": "include_partitions",
+                        "in": "query",
+                        "required": false,
+                        "description": "Whether to hydrate full RunPartition rows on each returned run (default true). Pass false to return empty partitions arrays alongside partitions_total and partitions_completed.",
+                        "schema": { "type": "boolean", "default": true }
                     }
                 ]),
                 None,
@@ -2957,7 +2964,7 @@ fn build_schemas() -> Value {
         "Run",
         json!({
             "type": "object",
-            "required": ["id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions"],
+            "required": ["id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions_total", "partitions_completed", "partitions"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "pipeline_id": { "type": ["string", "null"], "format": "uuid" },
@@ -2975,6 +2982,8 @@ fn build_schemas() -> Value {
                 "triggered_by": { "type": "string", "format": "uuid" },
                 "started_at": { "type": "string", "format": "date-time" },
                 "finished_at": { "type": ["string", "null"], "format": "date-time" },
+                "partitions_total": { "type": "integer", "minimum": 0 },
+                "partitions_completed": { "type": "integer", "minimum": 0 },
                 "partitions": { "type": "array", "items": ref_schema("RunPartition") }
             }
         }),

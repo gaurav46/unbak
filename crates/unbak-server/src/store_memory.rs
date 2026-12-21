@@ -7421,6 +7421,8 @@ impl MetadataStore for InMemoryStore {
                             let planned =
                                 guard.plan_and_index_run_partitions(run_id, &conn.kind, &pv, 4)?;
 
+                            let partitions_total =
+                                u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
                             let run = Run {
                                 id: run_id,
                                 pipeline_id: Some(pipeline_id),
@@ -7438,6 +7440,8 @@ impl MetadataStore for InMemoryStore {
                                 triggered_by: pipeline_snapshot.created_by,
                                 started_at: now,
                                 finished_at: None,
+                                partitions_total,
+                                partitions_completed: 0,
                                 partitions: planned.partitions,
                             };
                             guard.insert_run(run.clone());
@@ -7595,6 +7599,7 @@ impl MetadataStore for InMemoryStore {
                     req.partition_count.unwrap_or(4),
                 )?;
 
+                let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
                 let mut run = Run {
                     id: run_id,
                     pipeline_id: Some(pipeline_id),
@@ -7612,6 +7617,8 @@ impl MetadataStore for InMemoryStore {
                     triggered_by: actor.id(),
                     started_at: Timestamp::now(),
                     finished_at: None,
+                    partitions_total,
+                    partitions_completed: 0,
                     partitions: Vec::new(),
                 };
                 guard.insert_run(run.clone());
@@ -7651,6 +7658,7 @@ impl MetadataStore for InMemoryStore {
         let Some(index) = index else {
             return Ok(Vec::new());
         };
+        let include_partitions = params.include_partitions.unwrap_or(true);
         let mut page: Vec<Run> = index
             .iter()
             .rev()
@@ -7660,8 +7668,10 @@ impl MetadataStore for InMemoryStore {
             .take(limit)
             .cloned()
             .collect();
-        for run in &mut page {
-            run.partitions = guard.run_partitions_for(run.id);
+        if include_partitions {
+            for run in &mut page {
+                run.partitions = guard.run_partitions_for(run.id);
+            }
         }
         Ok(page)
     }
@@ -8395,6 +8405,7 @@ impl MetadataStore for InMemoryStore {
                 run.bytes_written = run
                     .bytes_written
                     .saturating_add(req.write_manifest.bytes_written);
+                run.partitions_completed = run.partitions_completed.saturating_add(1);
                 Some(run.policy_version_id)
             } else {
                 None
@@ -14062,6 +14073,8 @@ mod tests {
                     triggered_by: op.id(),
                     started_at: t0,
                     finished_at: Some(t0),
+                    partitions_total: 1024,
+                    partitions_completed: 1024,
                     partitions: Vec::new(),
                 });
             }
@@ -14959,6 +14972,8 @@ mod tests {
                     triggered_by: op.id(),
                     started_at: run_ts,
                     finished_at: Some(run_ts),
+                    partitions_total: 256,
+                    partitions_completed: 256,
                     partitions: stored_parts,
                 });
             }
@@ -14977,19 +14992,48 @@ mod tests {
 
         let iterations = 50u32;
         let t_unfiltered = std::time::Instant::now();
+        let mut with_parts_bytes = 0usize;
         for _ in 0..iterations {
             let page = store
                 .list_runs(RunListParams {
                     limit: Some(50),
                     offset: Some(0),
+                    include_partitions: Some(true),
                     ..Default::default()
                 })
                 .await
                 .expect("list_runs unfiltered");
             assert_eq!(page.len(), 50);
             assert_eq!(page[0].partitions.len(), 256);
+            assert_eq!(page[0].partitions_total, 256);
+            assert_eq!(page[0].partitions_completed, 256);
+            if with_parts_bytes == 0 {
+                with_parts_bytes = serde_json::to_vec(&page).expect("serialize full").len();
+            }
         }
         let unfiltered_elapsed = t_unfiltered.elapsed();
+
+        let t_no_parts = std::time::Instant::now();
+        let mut without_parts_bytes = 0usize;
+        for _ in 0..iterations {
+            let page = store
+                .list_runs(RunListParams {
+                    limit: Some(50),
+                    offset: Some(0),
+                    include_partitions: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .expect("list_runs include_partitions=false");
+            assert_eq!(page.len(), 50);
+            assert!(page.iter().all(|r| r.partitions.is_empty()));
+            assert_eq!(page[0].partitions_total, 256);
+            assert_eq!(page[0].partitions_completed, 256);
+            if without_parts_bytes == 0 {
+                without_parts_bytes = serde_json::to_vec(&page).expect("serialize slim").len();
+            }
+        }
+        let no_parts_elapsed = t_no_parts.elapsed();
 
         let t_pipeline = std::time::Instant::now();
         for _ in 0..iterations {
@@ -15007,11 +15051,105 @@ mod tests {
         }
         let pipeline_elapsed = t_pipeline.elapsed();
 
+        let payload_reduction_pct =
+            (1.0 - (without_parts_bytes as f64 / with_parts_bytes as f64)) * 100.0;
         eprintln!(
-            "list_runs_harness (500 runs x 256 parts, limit=50, {iterations} iters): unfiltered_avg={:.3}ms, pipeline_filtered_avg={:.3}ms",
+            "list_runs_harness (500 runs x 256 parts, limit=50, {iterations} iters): include_partitions=true avg={:.3}ms ({with_parts_bytes} bytes), include_partitions=false avg={:.3}ms ({without_parts_bytes} bytes, -{payload_reduction_pct:.2}%), pipeline_filtered_avg={:.3}ms",
             unfiltered_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
+            no_parts_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
             pipeline_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
         );
+    }
+
+    #[tokio::test]
+    async fn list_runs_include_partitions_false_skips_hydration_and_tracks_counts_idempotently() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let started = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(3),
+                },
+            )
+            .await
+            .expect("start_run");
+        assert_eq!(started.partitions.len(), 3);
+        assert_eq!(started.partitions_total, 3);
+        assert_eq!(started.partitions_completed, 0);
+
+        // Lease and complete one partition, then send an idempotent retry of the same completion.
+        let leased = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-counts".to_owned(),
+                    run_id: Some(started.id),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease_next_partition")
+            .expect("leased partition");
+        let manifest = crate::models::PartitionWriteManifest {
+            partition_id: leased.partition_id.clone(),
+            rows_in: 100,
+            rows_out: 95,
+            bytes_written: 2_048,
+            artifact_ids: vec!["art-1".to_owned()],
+        };
+        let complete_req = CompletePartitionRequest {
+            worker_id: "worker-counts".to_owned(),
+            write_manifest: manifest,
+            lineage_edges: Vec::new(),
+        };
+        store
+            .complete_partition(leased.id, complete_req.clone())
+            .await
+            .expect("first complete_partition");
+        store
+            .complete_partition(leased.id, complete_req)
+            .await
+            .expect("idempotent retry complete_partition");
+
+        // include_partitions = false returns empty partitions with accurate counts.
+        let slim = store
+            .list_runs(RunListParams {
+                pipeline_id: Some(pipeline.id),
+                include_partitions: Some(false),
+                ..Default::default()
+            })
+            .await
+            .expect("list_runs include_partitions=false");
+        assert_eq!(slim.len(), 1);
+        assert!(slim[0].partitions.is_empty());
+        assert_eq!(slim[0].partitions_total, 3);
+        assert_eq!(slim[0].partitions_completed, 1);
+
+        // Default (None) and Some(true) hydrate partitions and return matching counts.
+        for flag in [None, Some(true)] {
+            let full = store
+                .list_runs(RunListParams {
+                    pipeline_id: Some(pipeline.id),
+                    include_partitions: flag,
+                    ..Default::default()
+                })
+                .await
+                .expect("list_runs full");
+            assert_eq!(full.len(), 1);
+            assert_eq!(full[0].partitions.len(), 3);
+            assert_eq!(full[0].partitions_total, 3);
+            assert_eq!(full[0].partitions_completed, 1);
+        }
+
+        // get_run still hydrates full partitions with matching counts.
+        let detail = store.get_run(started.id).await.expect("get_run");
+        assert_eq!(detail.partitions.len(), 3);
+        assert_eq!(detail.partitions_total, 3);
+        assert_eq!(detail.partitions_completed, 1);
     }
 
     #[tokio::test]
@@ -15226,6 +15364,8 @@ mod tests {
                     triggered_by: op.id(),
                     started_at: ts,
                     finished_at: None,
+                    partitions_total: 1,
+                    partitions_completed: 1,
                     partitions: vec![part],
                 });
             }
@@ -15287,6 +15427,7 @@ mod tests {
                             status,
                             limit: Some(limit),
                             offset: Some(offset),
+                            include_partitions: None,
                         })
                         .await
                         .expect("list_runs");
@@ -15404,6 +15545,8 @@ mod tests {
                     triggered_by: op.id(),
                     started_at: ts,
                     finished_at: Some(ts),
+                    partitions_total: 1_024,
+                    partitions_completed: 1_024,
                     partitions: stale_parts,
                 });
                 expected_newest_first.push(hist_run_id);

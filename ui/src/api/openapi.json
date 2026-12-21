@@ -4052,6 +4052,14 @@
             },
             "type": "array"
           },
+          "partitions_completed": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "partitions_total": {
+            "minimum": 0,
+            "type": "integer"
+          },
           "pipeline_id": {
             "format": "uuid",
             "type": [
@@ -4116,6 +4124,8 @@
           "bytes_written",
           "triggered_by",
           "started_at",
+          "partitions_total",
+          "partitions_completed",
           "partitions"
         ],
         "type": "object"
@@ -11650,6 +11660,16 @@
             "schema": {
               "minimum": 0,
               "type": "integer"
+            }
+          },
+          {
+            "description": "Whether to hydrate full RunPartition rows on each returned run (default true). Pass false to return empty partitions arrays alongside partitions_total and partitions_completed.",
+            "in": "query",
+            "name": "include_partitions",
+            "required": false,
+            "schema": {
+              "default": true,
+              "type": "boolean"
             }
           }
         ],

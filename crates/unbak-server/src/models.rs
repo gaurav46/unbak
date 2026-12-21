@@ -2557,6 +2557,12 @@ pub struct Run {
     pub started_at: Timestamp,
     /// Run completion timestamp.
     pub finished_at: Option<Timestamp>,
+    /// Total number of partitions planned for this run.
+    #[serde(default)]
+    pub partitions_total: u32,
+    /// Number of partitions that have completed for this run.
+    #[serde(default)]
+    pub partitions_completed: u32,
     /// Partition rows belonging to this run.
     pub partitions: Vec<RunPartition>,
 }
