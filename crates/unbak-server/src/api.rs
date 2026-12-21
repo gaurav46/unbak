@@ -32,9 +32,10 @@ use crate::events::{
 };
 use crate::models::{
     AbortRunRequest, ApiTokenSummary, ApprovalDecisionRequest, ApprovalQueueEntry, AuditEntry,
-    AuditListResponse, AuditVerifyResponse, CatalogResponse, ChangePasswordRequest,
-    ChangePasswordResponse, ClassificationRecord, ClassificationRulePackRecord,
-    ClassificationSuggestion, ClonePolicyRequest, CommitRunRequest, CompleteDiscoveryJobRequest,
+    AuditListResponse, AuditVerifyResponse, BulkPipelineScheduleRequest,
+    BulkPipelineScheduleResponse, CatalogResponse, ChangePasswordRequest, ChangePasswordResponse,
+    ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion,
+    ClonePipelineRequest, ClonePolicyRequest, CommitRunRequest, CompleteDiscoveryJobRequest,
     CompleteDiscoveryJobResponse, CompletePartitionRequest, CompleteProbeJobRequest,
     ComplianceReport, Connection, ConnectionOverview, ConnectionTestResponse,
     CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
@@ -48,8 +49,8 @@ use crate::models::{
     LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
     LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LineageEdge, LoginRequest,
     LoginResponse, LogoutResponse, NotificationChannel, NotificationDelivery, PartitionStatus,
-    Permission, PermissionInfo, Pipeline, Policy, PolicyDecisionResponse, PolicyExport,
-    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
+    Permission, PermissionInfo, Pipeline, PipelineScheduleStatus, Policy, PolicyDecisionResponse,
+    PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
     PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
     ProbeStepStatus, ReportProbeProgressRequest, ResetPasswordRequest, ResolveSchemaChangeRequest,
     RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
@@ -68,8 +69,8 @@ use crate::probes::{
     preflight_sink_probe,
 };
 use crate::store::{
-    AuditListParams, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MetadataStore, RunListParams,
-    SchemaChangeListParams, validate_password_strength,
+    AuditListParams, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MetadataStore,
+    PipelineListParams, RunListParams, SchemaChangeListParams, validate_password_strength,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -536,9 +537,14 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/approvals/queue", get(list_approval_queue))
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
         .route(
+            "/api/pipelines/bulk-schedule",
+            post(bulk_update_pipeline_schedule),
+        )
+        .route(
             "/api/pipelines/{id}",
             patch(update_pipeline).delete(delete_pipeline),
         )
+        .route("/api/pipelines/{id}/clone", post(clone_pipeline))
         .route(
             "/api/pipelines/{id}/schedule",
             patch(update_pipeline_schedule),
@@ -2294,12 +2300,27 @@ async fn preview_policy_columns(
     Ok(Json(resp))
 }
 
+#[derive(Debug, Deserialize)]
+struct PipelineListQuery {
+    q: Option<String>,
+    schedule_status: Option<PipelineScheduleStatus>,
+}
+
 async fn list_pipelines(
     user: AuthUser,
     State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<PipelineListQuery>,
 ) -> Result<Json<Vec<Pipeline>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.list_pipelines().await?))
+    Ok(Json(
+        state
+            .store
+            .list_pipelines_filtered(PipelineListParams {
+                q: query.q,
+                schedule_status: query.schedule_status,
+            })
+            .await?,
+    ))
 }
 
 async fn create_pipeline(
@@ -2324,6 +2345,34 @@ async fn create_pipeline(
         EventSeverity::Success,
     );
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn clone_pipeline(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(source_pipeline_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ClonePipelineRequest>,
+) -> Result<(StatusCode, Json<Pipeline>)> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let cloned = state
+        .store
+        .clone_pipeline(&user, source_pipeline_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PipelineCreated,
+        "pipeline",
+        cloned.id.to_string(),
+        Some(source_pipeline_id.to_string()),
+        format!(
+            "{} cloned pipeline \"{}\"",
+            user.profile.username, cloned.name
+        ),
+        None,
+        EventSeverity::Success,
+    );
+    Ok((StatusCode::CREATED, Json(cloned)))
 }
 
 async fn update_pipeline(
@@ -2409,6 +2458,44 @@ async fn update_pipeline_schedule(
         EventSeverity::Info,
     );
     Ok(Json(updated))
+}
+
+async fn bulk_update_pipeline_schedule(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<BulkPipelineScheduleRequest>,
+) -> Result<Json<BulkPipelineScheduleResponse>> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let schedule_enabled = req.schedule_enabled;
+    let response = state
+        .store
+        .bulk_update_pipeline_schedule(&user, req)
+        .await?;
+    for updated in &response.updated {
+        let summary = if schedule_enabled {
+            format!(
+                "{} resumed schedule on pipeline \"{}\" (bulk)",
+                user.profile.username, updated.name
+            )
+        } else {
+            format!(
+                "{} paused schedule on pipeline \"{}\" (bulk)",
+                user.profile.username, updated.name
+            )
+        };
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::PipelineUpdated,
+            "pipeline",
+            updated.id.to_string(),
+            None,
+            summary,
+            None,
+            EventSeverity::Info,
+        );
+    }
+    Ok(Json(response))
 }
 
 async fn dry_run_pipeline(

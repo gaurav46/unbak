@@ -1843,4 +1843,131 @@ describe('PipelinesRunsScreen', () => {
     await user.click(within(detail).getByRole('button', { name: /^confirm abort$/i }));
     await waitFor(() => expect(abortCalls).toBe(1));
   });
+
+  it('filters pipelines by search text and schedule status with a clearable empty state', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    expect(screen.getByRole('heading', { name: 'claims-to-iceberg-lake' })).toBeInTheDocument();
+
+    const searchInput = screen.getByLabelText(/search pipelines/i);
+    await user.type(searchInput, 'claims');
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
+      ).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole('heading', { name: 'claims-to-iceberg-lake' })).toBeInTheDocument();
+
+    await user.clear(searchInput);
+    const statusSelect = screen.getByLabelText(/filter pipelines by schedule status/i);
+    await user.selectOptions(statusSelect, 'manual');
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('heading', { name: 'claims-to-iceberg-lake' }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
+    ).toBeInTheDocument();
+
+    // Non-matching search shows filtered empty state with Clear Filters action.
+    await user.type(searchInput, 'nonexistent-pipeline-xyz');
+    expect(await screen.findByText(/no matching pipelines/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /clear filters/i }));
+    expect(
+      await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
+    ).toBeInTheDocument();
+  });
+
+  it('clones a scheduled pipeline from its card modal with schedule paused by default', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    await user.click(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByLabelText(/new pipeline name/i)).toHaveValue(
+      'claims-to-iceberg-lake (Copy)',
+    );
+    expect(within(dialog).getByLabelText(/schedule \(5-field utc cron/i)).toHaveValue('0 2 * * *');
+    expect(within(dialog).getByLabelText(/enable schedule immediately/i)).not.toBeChecked();
+
+    await user.click(within(dialog).getByRole('button', { name: /^clone pipeline$/i }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(
+      await screen.findByRole('heading', { name: 'claims-to-iceberg-lake (Copy)' }),
+    ).toBeInTheDocument();
+
+    // Filtering by paused shows the newly cloned pipeline.
+    await user.selectOptions(
+      screen.getByLabelText(/filter pipelines by schedule status/i),
+      'paused',
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('heading', { name: 'claims-to-iceberg-lake' }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole('heading', { name: 'claims-to-iceberg-lake (Copy)' }),
+    ).toBeInTheDocument();
+  });
+
+  it('bulk pauses and resumes selected pipelines with partial skipped feedback', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    const main = screen.getByRole('main');
+
+    // Bulk toolbar is hidden until at least one pipeline is selected.
+    expect(
+      within(main).queryByRole('region', { name: /bulk schedule actions/i }),
+    ).not.toBeInTheDocument();
+
+    await user.click(within(main).getByLabelText(/select pipeline claims-to-iceberg-lake/i));
+    const toolbar = await within(main).findByRole('region', { name: /bulk schedule actions/i });
+    expect(within(toolbar).getByText(/1 pipeline selected/i)).toBeInTheDocument();
+
+    // Select All Visible adds the manual-only clinical pipeline.
+    await user.click(within(toolbar).getByRole('button', { name: /select all visible/i }));
+    expect(within(toolbar).getByText(/2 pipelines selected/i)).toBeInTheDocument();
+
+    // Pause Selected updates the active claims pipeline and skips the manual-only clinical pipeline.
+    await user.click(within(toolbar).getByRole('button', { name: /pause selected/i }));
+    const summary = await within(main).findByRole('status');
+    expect(summary).toHaveTextContent(/bulk pause complete: 1 updated, 1 skipped/i);
+    expect(summary).toHaveTextContent(/manual-only pipeline has no cron schedule/i);
+
+    // Selection is cleared after bulk action; re-select claims pipeline and resume it.
+    await user.click(within(main).getByLabelText(/select pipeline claims-to-iceberg-lake/i));
+    const resumeToolbar = await within(main).findByRole('region', {
+      name: /bulk schedule actions/i,
+    });
+    await user.click(within(resumeToolbar).getByRole('button', { name: /resume selected/i }));
+
+    const resumeSummary = await within(main).findByRole('status');
+    expect(resumeSummary).toHaveTextContent(/bulk resume complete: 1 updated/i);
+  });
+
+  it('disables clone buttons and multi-select checkboxes for read-only viewers', async () => {
+    renderAppAs('pat.viewer', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    expect(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i })).toBeDisabled();
+    expect(screen.getByLabelText(/select pipeline claims-to-iceberg-lake/i)).toBeDisabled();
+    expect(
+      screen.queryByRole('region', { name: /bulk schedule actions/i }),
+    ).not.toBeInTheDocument();
+  });
 });

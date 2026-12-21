@@ -15,9 +15,10 @@ use crate::auth::{Argon2Limiter, AuthUser, ZeroizingSecret};
 use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, AffectedPolicyRef, ApiTokenSummary, ApprovalDecisionRequest,
-    ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse, CatalogColumnDto,
-    CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
-    ClassificationRulePackRecord, ClassificationSuggestion, ClonePolicyRequest, ColumnAction,
+    ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse,
+    BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, CatalogColumnDto, CatalogResponse,
+    CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
+    ClassificationSuggestion, ClonePipelineRequest, ClonePolicyRequest, ColumnAction,
     CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
     CompletePartitionRequest, CompleteProbeJobRequest, ComplianceReport, Connection,
     ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
@@ -30,9 +31,9 @@ use crate::models::{
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob, LeasedProbeJob, LineageEdge,
     LogoutResponse, NotificationChannel, NotificationDelivery, Permission, PermissionOverride,
-    Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
-    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobTargetSpec, ProbeStepResult,
+    Pipeline, PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyDefinition,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobTargetSpec, ProbeStepResult,
     ReportProbeProgressRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
     ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
     RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition, RunStatus,
@@ -318,6 +319,15 @@ pub const DEFAULT_RUNS_PAGE_LIMIT: usize = 50;
 
 /// Maximum number of runs returned by a single `GET /api/runs` page request.
 pub const MAX_RUNS_PAGE_LIMIT: usize = 500;
+
+/// Filter parameters for [`MetadataStore::list_pipelines_filtered`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PipelineListParams {
+    /// Optional case-insensitive substring filter on pipeline name.
+    pub q: Option<String>,
+    /// Optional schedule status filter (`active`, `paused`, or `manual`).
+    pub schedule_status: Option<PipelineScheduleStatus>,
+}
 
 /// Filter and pagination parameters for [`MetadataStore::list_runs`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -792,11 +802,22 @@ pub trait MetadataStore: Send + Sync {
     /// List all pipelines.
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>>;
 
+    /// List pipelines filtered by optional name substring and schedule status.
+    async fn list_pipelines_filtered(&self, params: PipelineListParams) -> Result<Vec<Pipeline>>;
+
     /// Create a pipeline referencing an approved policy version and append an audit entry.
     async fn create_pipeline(
         &self,
         actor: &AuthUser,
         req: CreatePipelineRequest,
+    ) -> Result<Pipeline>;
+
+    /// Clone an existing pipeline with optional overrides and append an audit entry.
+    async fn clone_pipeline(
+        &self,
+        actor: &AuthUser,
+        source_pipeline_id: Uuid,
+        req: ClonePipelineRequest,
     ) -> Result<Pipeline>;
 
     /// Update an existing pipeline when no active run exists and append an audit entry.
@@ -821,6 +842,13 @@ pub trait MetadataStore: Send + Sync {
         pipeline_id: Uuid,
         req: UpdatePipelineScheduleRequest,
     ) -> Result<Pipeline>;
+
+    /// Bulk pause or resume scheduled pipelines and append an audit entry for updated records.
+    async fn bulk_update_pipeline_schedule(
+        &self,
+        actor: &AuthUser,
+        req: BulkPipelineScheduleRequest,
+    ) -> Result<BulkPipelineScheduleResponse>;
 
     /// Evaluate all due scheduled pipelines at `now`, enforcing approved-policy governance,
     /// schema-drift gates, and single-active-run overlap protection, and return the recorded

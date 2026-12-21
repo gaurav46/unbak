@@ -44,11 +44,13 @@ use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, ApiTokenStatus, ApiTokenSummary, ApprovalDecision, ApprovalDecisionRequest,
     ApprovalQueueEntry, ApprovalRecord, AuditEntry, AuditListResponse, AuditVerifyResponse,
-    CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
-    ClassificationRulePackRecord, ClassificationSuggestion, ClonePolicyRequest, ColumnAction,
-    CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
-    CompletePartitionRequest, CompleteProbeJobRequest, ComplianceColumnSummary, ComplianceReport,
-    Connection, ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
+    BulkPipelineScheduleError, BulkPipelineScheduleRequest, BulkPipelineScheduleResponse,
+    BulkPipelineScheduleSkipped, CatalogResponse, CatalogTableDto, ClassificationLabel,
+    ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion,
+    ClonePipelineRequest, ClonePolicyRequest, ColumnAction, CommitRunRequest,
+    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
+    CompleteProbeJobRequest, ComplianceColumnSummary, ComplianceReport, Connection,
+    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
     CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
     CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
     CreateSecretRequest, CreateSinkRequest, DeleteClassificationRulePackResponse,
@@ -58,20 +60,20 @@ use crate::models::{
     FailPartitionRequest, FailProbeJobRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
     LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob,
     LeasedProbeJob, LineageEdge, LogoutResponse, NotificationChannel, NotificationDelivery,
-    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode,
-    Policy, PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion,
-    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetSpec, ProbeStepResult,
-    ProbeStepStatus, ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
-    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, RulePack, Run, RunPartition, RunStatus, ScheduledTickOutcome,
-    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest,
-    UserProfile,
+    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline,
+    PipelineScheduleStatus, PlannedReadMode, Policy, PolicyDecisionResponse, PolicyEnvironment,
+    PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus,
+    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, ReportProbeProgressRequest,
+    ReportedLineageEdge, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse,
+    Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition,
+    RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity,
+    SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus,
+    TargetMode, UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
     ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
@@ -80,7 +82,7 @@ use crate::store::{
     MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_NOTIFICATION_CHANNELS,
     MAX_NOTIFICATION_DELIVERIES, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUNS_PAGE_LIMIT,
     MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser,
-    PasswordChangeRevocations, RunListParams, SchemaChangeListParams,
+    PasswordChangeRevocations, PipelineListParams, RunListParams, SchemaChangeListParams,
     builtin_classification_rule_packs, compute_schema_drift, format_schema_drift_warning,
     has_full_admin_permissions, hash_policy_definition, is_builtin_rule_pack_id,
     policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
@@ -6825,8 +6827,40 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>> {
+        self.list_pipelines_filtered(PipelineListParams::default())
+            .await
+    }
+
+    async fn list_pipelines_filtered(&self, params: PipelineListParams) -> Result<Vec<Pipeline>> {
+        let query = params
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_lowercase);
         let guard = self.read()?;
-        Ok(guard.pipelines.values().cloned().collect())
+        Ok(guard
+            .pipelines
+            .values()
+            .filter(|p| {
+                if let Some(ref needle) = query
+                    && !p.name.to_lowercase().contains(needle)
+                {
+                    return false;
+                }
+                match params.schedule_status {
+                    None => true,
+                    Some(PipelineScheduleStatus::Active) => {
+                        p.schedule_cron.is_some() && p.schedule_enabled
+                    }
+                    Some(PipelineScheduleStatus::Paused) => {
+                        p.schedule_cron.is_some() && !p.schedule_enabled
+                    }
+                    Some(PipelineScheduleStatus::Manual) => p.schedule_cron.is_none(),
+                }
+            })
+            .cloned()
+            .collect())
     }
 
     async fn create_pipeline(
@@ -6939,6 +6973,175 @@ impl MetadataStore for InMemoryStore {
                     resource_id: pipeline.id.to_string(),
                     metadata: json!({
                         "name": pipeline.name,
+                        "policy_id": pipeline.policy_id,
+                        "policy_version": pipeline.policy_version,
+                        "drift_policy": pipeline.drift_policy.as_str(),
+                        "schedule_cron": pipeline.schedule_cron,
+                        "schedule_enabled": pipeline.schedule_enabled,
+                        "next_run_at": pipeline.next_run_at,
+                    }),
+                };
+                (pipeline, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn clone_pipeline(
+        &self,
+        actor: &AuthUser,
+        source_pipeline_id: Uuid,
+        req: ClonePipelineRequest,
+    ) -> Result<Pipeline> {
+        let trimmed_name = req.name.trim().to_owned();
+        if trimmed_name.is_empty() {
+            return Err(ServerError::Validation(
+                "pipeline name must be non-empty".to_owned(),
+            ));
+        }
+        let parsed_incoming_cron = parse_incoming_schedule_cron(req.schedule_cron)?;
+        let now = Timestamp::now();
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let source = guard.pipelines.get(&source_pipeline_id).cloned().ok_or(
+                    ServerError::NotFound {
+                        resource: "pipeline",
+                        id: source_pipeline_id.to_string(),
+                    },
+                )?;
+
+                let connection_id = req.connection_id.unwrap_or(source.connection_id);
+                let sink_id = req.sink_id.unwrap_or(source.sink_id);
+                let policy_id = req.policy_id.unwrap_or(source.policy_id);
+                let policy_version = req.policy_version.unwrap_or(source.policy_version);
+                let target_mode = req.target_mode.unwrap_or(source.target_mode);
+                let drift_policy = req.drift_policy.unwrap_or(source.drift_policy);
+
+                if !guard.connections.contains_key(&connection_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "connection",
+                        id: connection_id.to_string(),
+                    });
+                }
+                if !guard.sinks.contains_key(&sink_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "sink",
+                        id: sink_id.to_string(),
+                    });
+                }
+                let policy = guard
+                    .policies
+                    .get(&policy_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "policy",
+                        id: policy_id.to_string(),
+                    })?;
+                if policy.archived_at.is_some() {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be bound to a pipeline",
+                        policy.name
+                    )));
+                }
+                let pv = guard
+                    .policy_versions
+                    .get(&(policy_id, policy_version))
+                    .ok_or(ServerError::NotFound {
+                        resource: "policy_version",
+                        id: format!("{policy_id}:v{policy_version}"),
+                    })?;
+                if pv.state != PolicyVersionState::Approved {
+                    return Err(ServerError::Validation(format!(
+                        "pipeline requires an approved policy version (v{policy_version} is {:?})",
+                        pv.state
+                    )));
+                }
+                validate_policy_bindings(policy, connection_id, sink_id, target_mode)?;
+                if guard.pipelines.values().any(|p| p.name == trimmed_name) {
+                    return Err(ServerError::Conflict(format!(
+                        "pipeline `{trimmed_name}` already exists"
+                    )));
+                }
+
+                // Default schedule_enabled to false on clones unless explicitly enabled.
+                let desired_enabled = req.schedule_enabled.unwrap_or(false);
+                let (schedule_cron, schedule_enabled, next_run_at) = match parsed_incoming_cron {
+                    Some(None) => {
+                        if desired_enabled {
+                            return Err(ServerError::BadRequest(
+                                "cannot enable schedule without a cron expression".to_owned(),
+                            ));
+                        }
+                        (None, false, None)
+                    }
+                    Some(Some(parsed)) => {
+                        let next = if desired_enabled {
+                            Some(
+                                parsed
+                                    .next_run_after(now)
+                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+                            )
+                        } else {
+                            None
+                        };
+                        (Some(parsed.expression().to_owned()), desired_enabled, next)
+                    }
+                    None => match source.schedule_cron.as_deref() {
+                        Some(existing_cron) => {
+                            let next = if desired_enabled {
+                                let parsed = CronSchedule::parse(existing_cron)
+                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+                                Some(
+                                    parsed
+                                        .next_run_after(now)
+                                        .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+                                )
+                            } else {
+                                None
+                            };
+                            (Some(existing_cron.to_owned()), desired_enabled, next)
+                        }
+                        None => {
+                            if desired_enabled {
+                                return Err(ServerError::BadRequest(
+                                    "cannot enable schedule without a cron expression".to_owned(),
+                                ));
+                            }
+                            (None, false, None)
+                        }
+                    },
+                };
+
+                let pipeline = Pipeline {
+                    id: Uuid::new_v4(),
+                    name: trimmed_name,
+                    connection_id,
+                    sink_id,
+                    policy_id,
+                    policy_version,
+                    target_mode,
+                    drift_policy,
+                    schedule_cron,
+                    schedule_enabled,
+                    next_run_at,
+                    last_scheduled_at: None,
+                    created_by: actor.id(),
+                    created_at: now,
+                };
+                guard.pipelines.insert(pipeline.id, pipeline.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "pipeline.clone".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: pipeline.id.to_string(),
+                    metadata: json!({
+                        "name": pipeline.name,
+                        "source_pipeline_id": source_pipeline_id,
                         "policy_id": pipeline.policy_id,
                         "policy_version": pipeline.policy_version,
                         "drift_policy": pipeline.drift_policy.as_str(),
@@ -7290,6 +7493,134 @@ impl MetadataStore for InMemoryStore {
         };
         await_audit_entry(audit_rx).await?;
         Ok(result)
+    }
+
+    async fn bulk_update_pipeline_schedule(
+        &self,
+        actor: &AuthUser,
+        req: BulkPipelineScheduleRequest,
+    ) -> Result<BulkPipelineScheduleResponse> {
+        const MAX_BULK_SCHEDULE_IDS: usize = 500;
+        if req.pipeline_ids.is_empty() {
+            return Err(ServerError::Validation(
+                "pipeline_ids must contain at least one pipeline ID".to_owned(),
+            ));
+        }
+        if req.pipeline_ids.len() > MAX_BULK_SCHEDULE_IDS {
+            return Err(ServerError::Validation(format!(
+                "pipeline_ids exceeds maximum batch size of {MAX_BULK_SCHEDULE_IDS}"
+            )));
+        }
+
+        let mut unique_ids = Vec::with_capacity(req.pipeline_ids.len());
+        let mut seen = BTreeSet::new();
+        for id in req.pipeline_ids {
+            if seen.insert(id) {
+                unique_ids.push(id);
+            }
+        }
+
+        let now = Timestamp::now();
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (response, audit_rx) = {
+            let mut guard = self.write()?;
+            let mut updated = Vec::new();
+            let mut skipped = Vec::new();
+            let mut errors = Vec::new();
+
+            for pipeline_id in unique_ids {
+                let Some(pipeline) = guard.pipelines.get_mut(&pipeline_id) else {
+                    errors.push(BulkPipelineScheduleError {
+                        pipeline_id,
+                        code: "not_found".to_owned(),
+                        message: format!("pipeline `{pipeline_id}` not found"),
+                    });
+                    continue;
+                };
+
+                let Some(existing_cron) = pipeline.schedule_cron.as_deref() else {
+                    skipped.push(BulkPipelineScheduleSkipped {
+                        pipeline_id,
+                        reason: "manual-only pipeline has no cron schedule".to_owned(),
+                    });
+                    continue;
+                };
+
+                if pipeline.schedule_enabled == req.schedule_enabled {
+                    skipped.push(BulkPipelineScheduleSkipped {
+                        pipeline_id,
+                        reason: if req.schedule_enabled {
+                            "schedule is already active".to_owned()
+                        } else {
+                            "schedule is already paused".to_owned()
+                        },
+                    });
+                    continue;
+                }
+
+                if req.schedule_enabled {
+                    match CronSchedule::parse(existing_cron)
+                        .and_then(|parsed| parsed.next_run_after(now))
+                    {
+                        Ok(next_run_at) => {
+                            pipeline.schedule_enabled = true;
+                            pipeline.next_run_at = Some(next_run_at);
+                            updated.push(pipeline.clone());
+                        }
+                        Err(err) => {
+                            errors.push(BulkPipelineScheduleError {
+                                pipeline_id,
+                                code: "bad_request".to_owned(),
+                                message: err.to_string(),
+                            });
+                        }
+                    }
+                } else {
+                    pipeline.schedule_enabled = false;
+                    pipeline.next_run_at = None;
+                    updated.push(pipeline.clone());
+                }
+            }
+
+            let audit_rx = if !updated.is_empty() {
+                let updated_ids: Vec<Uuid> = updated.iter().map(|p| p.id).collect();
+                let skipped_ids: Vec<Uuid> = skipped.iter().map(|s| s.pipeline_id).collect();
+                let error_ids: Vec<Uuid> = errors.iter().map(|e| e.pipeline_id).collect();
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "pipeline.schedule.bulk_update".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: "bulk".to_owned(),
+                    metadata: json!({
+                        "schedule_enabled": req.schedule_enabled,
+                        "updated_ids": updated_ids,
+                        "skipped_ids": skipped_ids,
+                        "error_ids": error_ids,
+                        "updated_count": updated.len(),
+                        "skipped_count": skipped.len(),
+                        "error_count": errors.len(),
+                    }),
+                };
+                Some(audit_permit.enqueue(audit_event))
+            } else {
+                drop(audit_permit);
+                None
+            };
+
+            (
+                BulkPipelineScheduleResponse {
+                    updated,
+                    skipped,
+                    errors,
+                },
+                audit_rx,
+            )
+        };
+        if let Some(rx) = audit_rx {
+            await_audit_entry(rx).await?;
+        }
+        Ok(response)
     }
 
     async fn evaluate_scheduled_pipelines(

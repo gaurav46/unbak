@@ -631,11 +631,28 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List configured pipelines */
+        /** List configured pipelines with optional name substring and schedule status filters */
         get: operations["listPipelines"];
         put?: never;
         /** Create a pipeline referencing an approved policy version (pipelines:manage) */
         post: operations["createPipeline"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/pipelines/bulk-schedule": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Bulk pause or resume schedules across multiple pipelines with per-pipeline results (pipelines:manage) */
+        post: operations["bulkUpdatePipelineSchedule"];
         delete?: never;
         options?: never;
         head?: never;
@@ -658,6 +675,23 @@ export interface paths {
         head?: never;
         /** Update an idle pipeline (pipelines:manage; 409 Conflict if an active run exists) */
         patch: operations["updatePipeline"];
+        trace?: never;
+    };
+    "/api/pipelines/{id}/clone": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Clone an existing pipeline configuration with optional overrides; defaults schedule_enabled to false (pipelines:manage) */
+        post: operations["clonePipeline"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/pipelines/{id}/dry-run": {
@@ -1606,6 +1640,26 @@ export interface components {
             pqc_signatures_valid: boolean;
             signed_entries: number;
         };
+        BulkPipelineScheduleError: {
+            code: string;
+            message: string;
+            /** Format: uuid */
+            pipeline_id: string;
+        };
+        BulkPipelineScheduleRequest: {
+            pipeline_ids: string[];
+            schedule_enabled: boolean;
+        };
+        BulkPipelineScheduleResponse: {
+            errors: components["schemas"]["BulkPipelineScheduleError"][];
+            skipped: components["schemas"]["BulkPipelineScheduleSkipped"][];
+            updated: components["schemas"]["Pipeline"][];
+        };
+        BulkPipelineScheduleSkipped: {
+            /** Format: uuid */
+            pipeline_id: string;
+            reason: string;
+        };
         CatalogColumnDto: {
             classification_label?: string | null;
             description?: string | null;
@@ -1715,6 +1769,20 @@ export interface components {
             status: components["schemas"]["SuggestionStatus"];
             suggested_label: components["schemas"]["ClassificationLabel"];
             table_ref: string;
+        };
+        ClonePipelineRequest: {
+            /** Format: uuid */
+            connection_id?: string;
+            drift_policy?: components["schemas"]["DriftPolicy"];
+            name: string;
+            /** Format: uuid */
+            policy_id?: string;
+            policy_version?: number;
+            schedule_cron?: string | null;
+            schedule_enabled?: boolean;
+            /** Format: uuid */
+            sink_id?: string;
+            target_mode?: components["schemas"]["TargetMode"];
         };
         ClonePolicyRequest: {
             copy_rules?: boolean;
@@ -2213,6 +2281,8 @@ export interface components {
             sink_id: string;
             target_mode: components["schemas"]["TargetMode"];
         };
+        /** @enum {string} */
+        PipelineScheduleStatus: "active" | "paused" | "manual";
         /** @enum {string} */
         PlannedReadMode: "streaming" | "selective" | "columnstore";
         Policy: {
@@ -6183,7 +6253,12 @@ export interface operations {
     };
     listPipelines: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional case-insensitive substring match on pipeline name */
+                q?: string;
+                /** @description Optional schedule status filter (active, paused, or manual) */
+                schedule_status?: components["schemas"]["PipelineScheduleStatus"];
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -6338,6 +6413,82 @@ export interface operations {
             };
         };
     };
+    bulkUpdatePipelineSchedule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkPipelineScheduleRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkPipelineScheduleResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     deletePipeline: {
         parameters: {
             query?: never;
@@ -6436,6 +6587,94 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Pipeline"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    clonePipeline: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClonePipelineRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Pipeline"];
+                };
+            };
+            /** @description Invalid 5-field UTC cron schedule expression or enabling schedule without cron */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Unauthorized */

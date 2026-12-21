@@ -2387,6 +2387,93 @@ pub struct UpdatePipelineScheduleRequest {
     pub schedule_enabled: Option<bool>,
 }
 
+/// Schedule status filter for `GET /api/pipelines`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineScheduleStatus {
+    /// Pipelines with a cron schedule that is currently active.
+    Active,
+    /// Pipelines with a cron schedule that is currently paused.
+    Paused,
+    /// Manual-only pipelines without a cron schedule.
+    Manual,
+}
+
+/// Request body for `POST /api/pipelines/{id}/clone`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClonePipelineRequest {
+    /// Unique pipeline name for the clone.
+    pub name: String,
+    /// Optional source connection ID override (defaults to source pipeline's connection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<Uuid>,
+    /// Optional target sink ID override (defaults to source pipeline's sink).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink_id: Option<Uuid>,
+    /// Optional policy ID override (defaults to source pipeline's policy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<Uuid>,
+    /// Optional approved policy version override (defaults to source pipeline's version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u32>,
+    /// Optional target write mode override (defaults to source pipeline's target mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_mode: Option<TargetMode>,
+    /// Optional schema-drift gate override (defaults to source pipeline's drift policy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_policy: Option<DriftPolicy>,
+    /// Optional 5-field UTC cron schedule override (`null` or empty clears to manual-only; omitted inherits source).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub schedule_cron: Option<Option<String>>,
+    /// Whether automated recurring runs are active on the clone (defaults to `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_enabled: Option<bool>,
+}
+
+/// Request body for `POST /api/pipelines/bulk-schedule`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BulkPipelineScheduleRequest {
+    /// Pipeline UUIDs to pause or resume.
+    pub pipeline_ids: Vec<Uuid>,
+    /// Target active (`true`) or paused (`false`) schedule state.
+    pub schedule_enabled: bool,
+}
+
+/// A pipeline skipped during `POST /api/pipelines/bulk-schedule`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BulkPipelineScheduleSkipped {
+    /// Skipped pipeline UUID.
+    pub pipeline_id: Uuid,
+    /// Human-readable reason the pipeline was skipped.
+    pub reason: String,
+}
+
+/// A pipeline error recorded during `POST /api/pipelines/bulk-schedule`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BulkPipelineScheduleError {
+    /// Failed pipeline UUID.
+    pub pipeline_id: Uuid,
+    /// Machine-readable error code (e.g. `not_found`, `bad_request`).
+    pub code: String,
+    /// Human-readable error message.
+    pub message: String,
+}
+
+/// Response returned by `POST /api/pipelines/bulk-schedule`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BulkPipelineScheduleResponse {
+    /// Pipelines whose schedule state was updated.
+    pub updated: Vec<Pipeline>,
+    /// Pipelines skipped (for example, manual-only pipelines or pipelines already in the requested state).
+    pub skipped: Vec<BulkPipelineScheduleSkipped>,
+    /// Pipelines that could not be processed (for example, unknown pipeline IDs).
+    pub errors: Vec<BulkPipelineScheduleError>,
+}
+
 /// Outcome recorded by the in-process cron scheduler for a single due pipeline.
 #[derive(Debug, Clone)]
 pub enum ScheduledTickOutcome {

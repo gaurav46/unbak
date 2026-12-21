@@ -11,6 +11,8 @@ import type {
   AbortRunRequest,
   ApprovalDecisionRequest,
   ApprovalQueueEntry,
+  BulkPipelineScheduleRequest,
+  ClonePipelineRequest,
   ClonePolicyRequest,
   CreateApiTokenRequest,
   CreateClassificationRulePackRequest,
@@ -22,6 +24,7 @@ import type {
   CreateSecretRequest,
   CreateSinkRequest,
   CreateUserRequest,
+  PipelineScheduleStatus,
   Policy,
   PolicyDefinition,
   PolicyExport,
@@ -745,11 +748,31 @@ export function usePolicyDecision() {
 // Pipelines and runs
 // ---------------------------------------------------------------------------------------------
 
-export function usePipelines(enabled = true) {
+export interface PipelineListFilters {
+  q?: string;
+  schedule_status?: PipelineScheduleStatus;
+}
+
+export interface UsePipelinesOptions extends PipelineListFilters {
+  enabled?: boolean;
+}
+
+export function usePipelines(enabledOrOptions: boolean | UsePipelinesOptions = true) {
+  const options: UsePipelinesOptions =
+    typeof enabledOrOptions === 'boolean' ? { enabled: enabledOrOptions } : enabledOrOptions;
+  const enabled = options.enabled ?? true;
+  const q = options.q?.trim() || undefined;
+  const schedule_status = options.schedule_status || undefined;
+  const hasFilters = Boolean(q || schedule_status);
   return useQuery({
-    queryKey: ['pipelines'],
+    queryKey: hasFilters ? ['pipelines', 'list', { q, schedule_status }] : ['pipelines'],
     enabled,
-    queryFn: ({ signal }) => apiCall('get', '/pipelines', { signal }),
+    placeholderData: hasFilters ? keepPreviousData : undefined,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/pipelines', {
+        query: hasFilters ? { q, schedule_status } : undefined,
+        signal,
+      }),
   });
 }
 
@@ -757,6 +780,29 @@ export function useCreatePipeline() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreatePipelineRequest) => apiCall('post', '/pipelines', { body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
+  });
+}
+
+export function useClonePipeline() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      sourcePipelineId,
+      body,
+    }: {
+      sourcePipelineId: string;
+      body: ClonePipelineRequest;
+    }) => apiCall('post', '/pipelines/{id}/clone', { path: { id: sourcePipelineId }, body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
+  });
+}
+
+export function useBulkUpdatePipelineSchedule() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: BulkPipelineScheduleRequest) =>
+      apiCall('post', '/pipelines/bulk-schedule', { body }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
   });
 }
