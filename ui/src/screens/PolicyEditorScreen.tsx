@@ -83,6 +83,7 @@ import {
   LoadingStatus,
   type LiveStatusAction,
 } from '../components/LiveStatusRegion';
+import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { PolicyDiffTable } from '../components/PolicyDiffTable';
 import { PolicyVersionHistoryDrawer } from '../components/PolicyVersionHistoryDrawer';
@@ -116,6 +117,7 @@ import {
 import { formatActorName, formatClassificationLabel } from '../lib/presentation';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import type { AppRoute } from '../lib/router';
+import { buildDefaultScreenAction } from '../lib/screenAccess';
 
 const COLUMN_ACTIONS = POLICY_COLUMN_ACTIONS;
 const ROW_OVERRIDE_ACTIONS = POLICY_ROW_OVERRIDE_ACTIONS;
@@ -192,11 +194,12 @@ export function PolicyEditorScreen({
   onSelectScreen,
   onNavigate,
 }: PolicyEditorScreenProps = {}) {
-  const { hasPermission } = useSession();
+  const { user, hasPermission } = useSession();
+  const canReadCatalog = hasPermission('catalog:read');
   const canAuthor = hasPermission('policies:author');
 
   const [showArchived, setShowArchived] = useState(false);
-  const policiesQuery = usePolicies(true, { includeArchived: showArchived });
+  const policiesQuery = usePolicies(canReadCatalog, { includeArchived: showArchived });
   const policies = useMemo(() => policiesQuery.data ?? [], [policiesQuery.data]);
   const [localPolicyId, setLocalPolicyId] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
@@ -208,8 +211,8 @@ export function PolicyEditorScreen({
   const effectivePolicyId = onSelectPolicy ? routePolicyId : localPolicyId;
   const policy = policies.find((p) => p.id === effectivePolicyId) ?? policies[0];
   const activeVersionQuery = usePolicyVersion(
-    policy?.id ?? null,
-    policy ? policy.latest_version : null,
+    canReadCatalog ? (policy?.id ?? null) : null,
+    canReadCatalog && policy ? policy.latest_version : null,
   );
   const activeVersion = activeVersionQuery.data?.version;
 
@@ -256,6 +259,30 @@ export function PolicyEditorScreen({
             }),
         }
     : undefined;
+
+  if (!canReadCatalog) {
+    const navigateToScreen = onSelectScreen
+      ? onSelectScreen
+      : onNavigate
+        ? (screen: ScreenId) => {
+            onNavigate({ screen, params: {} });
+          }
+        : undefined;
+    return (
+      <PermissionGateNotice
+        title="Catalog read permission required"
+        actionDescription="Viewing and authoring de-identification policies, entity bindings, and row rules"
+        requiredPermissions={['catalog:read']}
+        username={user?.username ?? ''}
+        effectivePermissions={user?.permissions ?? []}
+        primaryAction={buildDefaultScreenAction(
+          'policies',
+          user?.permissions ?? [],
+          navigateToScreen,
+        )}
+      />
+    );
+  }
 
   return (
     <div className="space-y-4">

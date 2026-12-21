@@ -1,8 +1,10 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { describe, expect, it } from 'vitest';
 import { App } from './App';
-import { setBearerToken } from './api/client';
+import { API_BASE, setBearerToken } from './api/client';
+import type { Permission } from './api/types';
 import { emitSimulatedRemotePacket } from './lib/realtime/mockRealtimeBus';
 import {
   CONN_CLAIMS,
@@ -11,6 +13,8 @@ import {
   PIPELINE_CLAIMS,
   SNAP_CLINICAL_FULL,
 } from './mocks/data';
+import { issueMockSession } from './mocks/handlers';
+import { server } from './mocks/server';
 import { renderAppAs } from './test/renderApp';
 
 /** The connection list (the name also appears as a heading in the snapshot section). */
@@ -609,5 +613,279 @@ describe('navigation and Connections screen', () => {
     expect(roleParams.get('tab')).toBe('roles');
     expect(roleParams.get('roleId')).toBeTruthy();
     userRender.unmount();
+  });
+});
+
+describe('permission-aware landing and zero-403 catalog gating', () => {
+  it('lands an audit-only custom-role user directly on /security with zero 403s and zero alerts', async () => {
+    window.history.replaceState(null, '', '/');
+    const forbiddenPaths: string[] = [];
+    const baseSession = issueMockSession('casey.admin');
+    const auditorSession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        id: '00000000-0000-4000-8001-000000000099',
+        username: 'auditor1',
+        display_name: 'Compliance Auditor',
+        roles: ['compliance_auditor'],
+        permissions: ['audit:read'] as const,
+      },
+    };
+
+    const onResponse = ({ request, response }: { request: Request; response: Response }) => {
+      if (response.status === 403) {
+        forbiddenPaths.push(new URL(request.url).pathname);
+      }
+    };
+    server.events.on('response:mocked', onResponse);
+
+    try {
+      const { unmount } = render(
+        <App
+          initialSession={{
+            ...auditorSession,
+            user: { ...auditorSession.user, permissions: [...auditorSession.user.permissions] },
+          }}
+        />,
+      );
+
+      expect(
+        await screen.findByRole('heading', { name: 'Security & Audit', level: 1 }),
+      ).toBeInTheDocument();
+      expect(
+        await screen.findByText(/end-to-end nist post-quantum cryptography active/i),
+      ).toBeInTheDocument();
+      await waitFor(() => {
+        expect(window.location.pathname).toBe('/security');
+      });
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(forbiddenPaths).toEqual([]);
+
+      const nav = screen.getByRole('navigation', { name: /primary navigation/i });
+      expect(
+        within(nav).getByRole('link', { name: 'Connections & Snapshots (restricted)' }),
+      ).toBeInTheDocument();
+      expect(within(nav).getByRole('link', { name: /security & audit/i })).not.toHaveAttribute(
+        'data-restricted',
+      );
+      unmount();
+    } finally {
+      server.events.removeListener('response:mocked', onResponse);
+    }
+  });
+
+  it('lands a zero-permission user directly on /account with zero 403s', async () => {
+    window.history.replaceState(null, '', '/');
+    const forbiddenPaths: string[] = [];
+    const baseSession = issueMockSession('pat.viewer');
+    const zeroPermSession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        id: '00000000-0000-4000-8001-000000000098',
+        username: 'minimal.user',
+        roles: ['no_console_access'],
+        permissions: [],
+      },
+    };
+
+    const onResponse = ({ request, response }: { request: Request; response: Response }) => {
+      if (response.status === 403) {
+        forbiddenPaths.push(new URL(request.url).pathname);
+      }
+    };
+    server.events.on('response:mocked', onResponse);
+
+    try {
+      const { unmount } = render(<App initialSession={zeroPermSession} />);
+
+      expect(
+        await screen.findByRole('heading', { name: 'Account Settings', level: 1 }),
+      ).toBeInTheDocument();
+      await waitFor(() => {
+        expect(window.location.pathname).toBe('/account');
+      });
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(forbiddenPaths).toEqual([]);
+      unmount();
+    } finally {
+      server.events.removeListener('response:mocked', onResponse);
+    }
+  });
+
+  it('navigates across all six catalog screens without catalog:read issuing zero catalog API requests and offering a working return button', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', '/policies');
+
+    const catalogApiCalls: string[] = [];
+    const catalogEndpoints = [
+      `${API_BASE}/connections`,
+      `${API_BASE}/connections/overview`,
+      `${API_BASE}/sinks`,
+      `${API_BASE}/policies`,
+      `${API_BASE}/pipelines`,
+      `${API_BASE}/runs`,
+      `${API_BASE}/classification-rules`,
+      `${API_BASE}/approvals/queue`,
+    ];
+    server.use(
+      ...catalogEndpoints.map((url) =>
+        http.get(url, ({ request }) => {
+          catalogApiCalls.push(new URL(request.url).pathname);
+          return HttpResponse.json(
+            { error: { code: 'forbidden', message: 'missing catalog:read' } },
+            { status: 403 },
+          );
+        }),
+      ),
+    );
+
+    const baseSession = issueMockSession('casey.admin');
+    const auditorSession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        id: '00000000-0000-4000-8001-000000000097',
+        username: 'auditor1',
+        roles: ['compliance_auditor'],
+        permissions: ['audit:read'] as Permission[],
+      },
+    };
+
+    const { unmount } = render(<App initialSession={auditorSession} />);
+
+    // Deep link to /policies is preserved and renders PermissionGateNotice with return action.
+    expect(
+      await screen.findByRole('heading', { name: 'Policy Editor', level: 1 }),
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/policies');
+    expect(
+      await screen.findByRole('heading', { level: 2, name: /catalog read permission required/i }),
+    ).toBeInTheDocument();
+
+    const nav = screen.getByRole('navigation', { name: /primary navigation/i });
+    const catalogDestinations = [
+      { linkName: 'Connections & Snapshots (restricted)', heading: 'Connections & Snapshots' },
+      { linkName: 'Catalog Explorer (restricted)', heading: 'Catalog Explorer' },
+      { linkName: 'Classification Queue (restricted)', heading: 'Classification Queue' },
+      { linkName: 'Approvals (Four-Eyes) (restricted)', heading: 'Approvals (Four-Eyes)' },
+      { linkName: 'Pipelines & Runs (restricted)', heading: 'Pipelines & Runs' },
+    ];
+
+    for (const dest of catalogDestinations) {
+      await user.click(within(nav).getByRole('link', { name: dest.linkName }));
+      expect(await screen.findByRole('heading', { name: dest.heading, level: 1 })).toBeVisible();
+      expect(
+        await screen.findByRole('heading', { level: 2, name: /catalog read permission required/i }),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    }
+
+    // Clicking the primary return button navigates to Security & Audit.
+    await user.click(screen.getByRole('button', { name: 'Go to Security & Audit' }));
+    expect(
+      await screen.findByRole('heading', { name: 'Security & Audit', level: 1 }),
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/security');
+    expect(catalogApiCalls).toEqual([]);
+    unmount();
+  });
+
+  it('resets route to incoming custom-role user default screen after signing out from Admin', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', '/');
+
+    const baseSession = issueMockSession('casey.admin');
+    const auditorProfile = {
+      ...baseSession.user,
+      id: '00000000-0000-4000-8001-000000000096',
+      username: 'auditor1',
+      roles: ['compliance_auditor'],
+      permissions: ['audit:read'] as Permission[],
+    };
+
+    server.use(
+      http.post(`${API_BASE}/auth/login`, async ({ request }) => {
+        const body = (await request.json()) as { username?: string };
+        if (body.username === 'auditor1') {
+          return HttpResponse.json({
+            access_token: baseSession.accessToken,
+            expires_in: 3600,
+            user: auditorProfile,
+          });
+        }
+        return HttpResponse.json(
+          { error: { code: 'unauthorized', message: 'bad' } },
+          { status: 401 },
+        );
+      }),
+    );
+
+    const { unmount } = render(<App initialSession={baseSession} />);
+    await findConnection('clinical-backups-s3');
+
+    const nav = screen.getByRole('navigation', { name: /primary navigation/i });
+    await user.click(within(nav).getByRole('link', { name: /users & access/i }));
+    expect(await screen.findByRole('heading', { name: 'Users & Access', level: 1 })).toBeVisible();
+
+    const userPanel = screen.getByRole('region', { name: /signed-in user/i });
+    await user.click(within(userPanel).getByRole('button', { name: /sign out/i }));
+    expect(screen.getByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText(/username/i), 'auditor1');
+    await user.type(screen.getByLabelText(/password/i), MOCK_PASSWORD);
+    await user.click(screen.getByRole('button', { name: /^sign in$/i }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'Security & Audit', level: 1 }),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(window.location.pathname).toBe('/security');
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    unmount();
+  });
+
+  it('shows PermissionGateNotice cleanly on live catalog:read revocation', async () => {
+    window.history.replaceState(null, '', '/connections');
+    const session = issueMockSession('casey.admin');
+    const { unmount } = render(<App initialSession={session} />);
+
+    expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
+
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000881',
+          seq: 202,
+          occurred_at: '2026-12-07T15:40:00Z',
+          kind: 'user_updated',
+          screen: 'users',
+          actor_id: session.user.id,
+          actor_username: session.user.username,
+          actor_role: 'admin',
+          resource_kind: 'user',
+          resource_id: session.user.id,
+          parent_id: null,
+          summary: 'Updated roles for casey.admin',
+          affected_user_ids: [session.user.id],
+          severity: 'info',
+        },
+        updatedProfiles: [
+          {
+            ...session.user,
+            roles: ['compliance_auditor'],
+            permissions: ['audit:read'],
+          },
+        ],
+      });
+    });
+
+    expect(
+      await screen.findByRole('heading', { level: 2, name: /catalog read permission required/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Go to Security & Audit' })).toBeInTheDocument();
+    unmount();
   });
 });

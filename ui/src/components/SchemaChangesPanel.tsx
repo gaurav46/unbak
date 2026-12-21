@@ -122,6 +122,7 @@ export function SchemaChangesPanel({
   onOpenPolicy,
 }: SchemaChangesPanelProps) {
   const { hasPermission } = useSession();
+  const canReadCatalog = hasPermission('catalog:read');
   const canAuthorPolicies = hasPermission('policies:author');
   const announce = useLiveAnnounce();
   const queryClient = useQueryClient();
@@ -150,9 +151,9 @@ export function SchemaChangesPanel({
   const changesQuery = useSchemaChanges({
     connection_id: connectionId,
     snapshot_id: snapshotId,
-    enabled: Boolean(connectionId || snapshotId),
+    enabled: canReadCatalog && Boolean(connectionId || snapshotId),
   });
-  const pipelinesQuery = usePipelines();
+  const pipelinesQuery = usePipelines(canReadCatalog);
   const resolveMutation = useResolveSchemaChange();
 
   const allChanges = useMemo(() => changesQuery.data ?? [], [changesQuery.data]);

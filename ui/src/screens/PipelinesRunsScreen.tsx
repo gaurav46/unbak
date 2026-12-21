@@ -58,6 +58,7 @@ import { ActionButton, OutlinedButton, Select, TextInput } from '../components/F
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
+import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { ProgressBar, type ProgressBarTone } from '../components/ProgressBar';
 import { ScrollableRegion } from '../components/ScrollableRegion';
@@ -83,6 +84,7 @@ import {
 } from '../lib/format';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { buildAbsoluteRouteUrl, type AppRoute } from '../lib/router';
+import { buildDefaultScreenAction } from '../lib/screenAccess';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 
 const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
@@ -186,20 +188,21 @@ export function PipelinesRunsScreen({
   onSelectScreen,
   onNavigate,
 }: PipelinesRunsScreenProps = {}) {
-  const { hasPermission } = useSession();
+  const { user, hasPermission } = useSession();
   // UI hints mirroring the server's granular RBAC.
+  const canReadCatalog = hasPermission('catalog:read');
   const canCreate = hasPermission('pipelines:manage');
   const canAuthorPolicies = hasPermission('policies:author');
   const canDryRun = hasPermission('pipelines:dry_run');
   const canStart = hasPermission('runs:execute');
   const accessNotice = pipelineAccessNotice({ canCreate, canDryRun, canStart });
 
-  const pipelinesQuery = usePipelines();
+  const pipelinesQuery = usePipelines(canReadCatalog);
   const pipelines = pipelinesQuery.data ?? [];
-  const policiesQuery = usePolicies();
+  const policiesQuery = usePolicies(canReadCatalog);
   const policies = policiesQuery.data ?? [];
-  const sinks = useSinks().data ?? [];
-  const connections = useConnections().data ?? [];
+  const sinks = useSinks({ enabled: canReadCatalog }).data ?? [];
+  const connections = useConnections({ enabled: canReadCatalog }).data ?? [];
   const dryRun = useDryRunPipeline();
   const startRun = useStartRun();
   const deletePipeline = useDeletePipeline();
@@ -244,10 +247,13 @@ export function PipelinesRunsScreen({
   const [localSelectedRunId, setLocalSelectedRunId] = useState<string | null>(null);
   const [pinnedRunId, setPinnedRunId] = useState<string | null>(null);
 
-  const runsQuery = useRuns({
-    pipeline_id: pipelineFilter || undefined,
-    status: statusFilter || undefined,
-  });
+  const runsQuery = useRuns(
+    {
+      pipeline_id: pipelineFilter || undefined,
+      status: statusFilter || undefined,
+    },
+    { enabled: canReadCatalog },
+  );
 
   const normalizedSearch = lookupId.trim().toLowerCase();
   const allFetchedRuns = runsQuery.data ?? [];
@@ -380,6 +386,30 @@ export function PipelinesRunsScreen({
               : onSelectScreen?.('approvals'),
         }
       : undefined;
+
+  if (!canReadCatalog) {
+    const navigateToScreen = onSelectScreen
+      ? onSelectScreen
+      : onNavigate
+        ? (screen: ScreenId) => {
+            onNavigate({ screen, params: {} });
+          }
+        : undefined;
+    return (
+      <PermissionGateNotice
+        title="Catalog read permission required"
+        actionDescription="Viewing pipelines, dry-run plans, run history, compliance reports, and lineage"
+        requiredPermissions={['catalog:read']}
+        username={user?.username ?? ''}
+        effectivePermissions={user?.permissions ?? []}
+        primaryAction={buildDefaultScreenAction(
+          'pipelines',
+          user?.permissions ?? [],
+          navigateToScreen,
+        )}
+      />
+    );
+  }
 
   return (
     <div className="space-y-6">
