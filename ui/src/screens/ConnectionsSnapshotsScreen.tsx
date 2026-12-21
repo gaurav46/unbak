@@ -1920,11 +1920,11 @@ function ConnectionSnapshots({
                   <span>Discovered {new Date(snap.discovered_at).toLocaleString()}</span>
                 </div>
               </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                 <OutlinedButton
                   onClick={() => onInspect({ connectionId: connection.id, snapshotId: snap.id })}
                   aria-label={`Inspect catalog of ${snap.snapshot_key}`}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap max-w-full"
                 >
                   Inspect Catalog
                   <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1936,7 +1936,7 @@ function ConnectionSnapshots({
                       onReviewClassifications({ connectionId: connection.id, snapshotId: snap.id })
                     }
                     aria-label={`Review classifications of ${snap.snapshot_key}`}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap max-w-full"
                   >
                     Review Classifications
                     <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
