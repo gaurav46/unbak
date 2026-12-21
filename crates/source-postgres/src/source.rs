@@ -455,25 +455,29 @@ impl PostgresSource {
 
         let (tx, rx) = mpsc::channel::<CoreResult<(RecordBatch, BudgetPermit)>>(channel_cap);
         let budget = Arc::clone(ctx.budget());
-        let cancel = ctx.cancel().clone();
+        let task_cancel = ctx.cancel().child_token();
+        let cancel_for_task = task_cancel.clone();
         let table_id = table_meta.id.clone();
         let projected_cols = selection.projection.len();
 
-        let task_guard = AbortOnDrop(tokio::spawn(async move {
-            let res = run_pgcopy_stream_decoder(
-                wire_stream,
-                decoder,
-                &budget,
-                &cancel,
-                &tx,
-                &table_id,
-                projected_cols,
-            )
-            .await;
-            if let Err(err) = res {
-                let _ = send_cancellable(&tx, &cancel, Err(err)).await;
-            }
-        }));
+        let task_guard = AbortOnDrop::with_cancel(
+            tokio::spawn(async move {
+                let res = run_pgcopy_stream_decoder(
+                    wire_stream,
+                    decoder,
+                    &budget,
+                    &cancel_for_task,
+                    &tx,
+                    &table_id,
+                    projected_cols,
+                )
+                .await;
+                if let Err(err) = res {
+                    let _ = send_cancellable(&tx, &cancel_for_task, Err(err)).await;
+                }
+            }),
+            task_cancel,
+        );
 
         Ok(channel_batch_stream(rx, ctx.cancel().clone(), task_guard))
     }
@@ -721,101 +725,33 @@ fn resolve_key_range(
     }
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+struct AbortOnDrop {
+    handle: tokio::task::JoinHandle<()>,
+    cancel: Option<CancellationToken>,
+}
+
+impl AbortOnDrop {
+    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            handle,
+            cancel: None,
+        }
+    }
+
+    fn with_cancel(handle: tokio::task::JoinHandle<()>, cancel: CancellationToken) -> Self {
+        Self {
+            handle,
+            cancel: Some(cancel),
+        }
+    }
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-/// Tracks active decoder working-set [`BudgetPermit`]s so carry-buffer and column-builder memory
-/// remain budgeted across `.await` points while never awaiting a second permit whose combined sum
-/// with held permits exceeds `ByteBudget::capacity()`.
-struct WorkingPermitSet {
-    permits: Vec<BudgetPermit>,
-    total_bytes: usize,
-}
-
-impl WorkingPermitSet {
-    fn new() -> Self {
-        Self {
-            permits: Vec::new(),
-            total_bytes: 0,
+        if let Some(cancel) = &self.cancel {
+            cancel.cancel();
         }
-    }
-
-    fn clear(&mut self) {
-        self.permits.clear();
-        self.total_bytes = 0;
-    }
-
-    fn shrink_to(&mut self, target_bytes: usize, budget: &ByteBudget) {
-        if target_bytes == 0 {
-            self.clear();
-            return;
-        }
-        while let Some(last) = self.permits.last() {
-            if self.total_bytes.saturating_sub(last.bytes()) >= target_bytes {
-                self.total_bytes = self.total_bytes.saturating_sub(last.bytes());
-                let _ = self.permits.pop();
-            } else {
-                break;
-            }
-        }
-        if self.total_bytes > target_bytes
-            && let Ok(Some(smaller)) = budget.try_acquire(target_bytes)
-        {
-            self.permits.clear();
-            self.permits.push(smaller);
-            self.total_bytes = target_bytes;
-        }
-    }
-
-    async fn ensure_at_least(
-        &mut self,
-        needed_bytes: usize,
-        budget: &ByteBudget,
-        cancel: &CancellationToken,
-    ) -> CoreResult<()> {
-        if needed_bytes <= self.total_bytes {
-            return Ok(());
-        }
-        let capacity = budget.capacity();
-        if needed_bytes > capacity {
-            return Err(CoreError::BudgetExceeded {
-                requested: needed_bytes,
-                capacity,
-            });
-        }
-        let delta = needed_bytes - self.total_bytes;
-        let permit = budget.acquire_cancellable(delta, cancel).await?;
-        self.total_bytes = needed_bytes;
-        self.permits.push(permit);
-        Ok(())
-    }
-
-    async fn acquire_additional(
-        &self,
-        additional_bytes: usize,
-        budget: &ByteBudget,
-        cancel: &CancellationToken,
-    ) -> CoreResult<BudgetPermit> {
-        let capacity = budget.capacity();
-        let combined =
-            self.total_bytes
-                .checked_add(additional_bytes)
-                .ok_or(CoreError::BudgetExceeded {
-                    requested: usize::MAX,
-                    capacity,
-                })?;
-        if combined > capacity {
-            return Err(CoreError::BudgetExceeded {
-                requested: combined,
-                capacity,
-            });
-        }
-        budget.acquire_cancellable(additional_bytes, cancel).await
+        self.handle.abort();
     }
 }
 
@@ -829,6 +765,53 @@ fn compute_effective_batch_bytes(
     let slots = channel_cap.saturating_add(4).max(1);
     let per_slot = (budget.capacity() / slots).max(1);
     target_batch_bytes.min(per_slot).max(1)
+}
+
+fn map_blocking_join_error(_err: tokio::task::JoinError) -> CoreError {
+    CoreError::from(PgSourceError::BackendTransient {
+        context: "copy_binary_decode",
+        detail: "blocking PGCOPY decode task aborted".to_owned(),
+    })
+}
+
+async fn offload_push_chunk(
+    mut decoder: PgCopyStreamDecoder,
+    chunk: Vec<u8>,
+    cancel: &CancellationToken,
+) -> CoreResult<(PgCopyStreamDecoder, Vec<RecordBatch>)> {
+    let decode_cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut ready_batches = Vec::new();
+        let res = decoder.push_chunk_cancellable(&chunk, &mut ready_batches, &decode_cancel);
+        drop(chunk);
+        res.map(|()| (decoder, ready_batches))
+    })
+    .await
+    .map_err(map_blocking_join_error)?
+    .map_err(CoreError::from)
+}
+
+async fn offload_finish(
+    mut decoder: PgCopyStreamDecoder,
+) -> CoreResult<(PgCopyStreamDecoder, Option<RecordBatch>)> {
+    tokio::task::spawn_blocking(move || {
+        let res = decoder.finish();
+        res.map(|batch| (decoder, batch))
+    })
+    .await
+    .map_err(map_blocking_join_error)?
+    .map_err(CoreError::from)
+}
+
+async fn send_decoded_batch(
+    batch: RecordBatch,
+    budget: &ByteBudget,
+    cancel: &CancellationToken,
+    tx: &mpsc::Sender<CoreResult<(RecordBatch, BudgetPermit)>>,
+) -> CoreResult<SendOutcome> {
+    let batch_bytes = batch.get_array_memory_size().max(1);
+    let batch_permit = budget.acquire_cancellable(batch_bytes, cancel).await?;
+    Ok(send_cancellable(tx, cancel, Ok((batch, batch_permit))).await)
 }
 
 enum SendOutcome {
@@ -867,8 +850,7 @@ async fn run_pgcopy_stream_decoder(
     table_id: &TableId,
     projected_cols: usize,
 ) -> CoreResult<()> {
-    let mut working = WorkingPermitSet::new();
-    let mut ready_batches = Vec::new();
+    let mut working_permit: Option<BudgetPermit> = None;
     let mut batches_sent = 0usize;
 
     while !decoder.is_stopped_at_max_rows() {
@@ -885,43 +867,47 @@ async fn run_pgcopy_stream_decoder(
             continue;
         }
 
-        let chunk_permit = working
-            .acquire_additional(chunk.len(), budget, cancel)
-            .await?;
-        let push_res = decoder.push_chunk(&chunk, &mut ready_batches);
-        drop(chunk);
+        let combined_bytes = decoder.live_working_bytes().saturating_add(chunk.len());
+        let capacity = budget.capacity();
+        if combined_bytes > capacity {
+            return Err(CoreError::BudgetExceeded {
+                requested: combined_bytes,
+                capacity,
+            });
+        }
+
+        // Release any held working-set permit so the combined permit is acquired atomically at
+        // zero held bytes, then release all permits before offloading CPU decoding to
+        // `spawn_blocking`.
+        working_permit = None;
+        let chunk_permit = budget.acquire_cancellable(combined_bytes, cancel).await?;
         drop(chunk_permit);
-        push_res.map_err(CoreError::from)?;
 
-        let live_after = decoder.live_working_bytes();
-        working.shrink_to(live_after, budget);
+        let (next_decoder, ready_batches) = offload_push_chunk(decoder, chunk, cancel).await?;
+        decoder = next_decoder;
 
-        for batch in ready_batches.drain(..) {
-            let batch_bytes = batch.get_array_memory_size().max(1);
-            let batch_permit = working
-                .acquire_additional(batch_bytes, budget, cancel)
-                .await?;
-            match send_cancellable(tx, cancel, Ok((batch, batch_permit))).await {
+        for batch in ready_batches {
+            match send_decoded_batch(batch, budget, cancel, tx).await? {
                 SendOutcome::Sent => batches_sent = batches_sent.saturating_add(1),
                 SendOutcome::Closed => return Ok(()),
                 SendOutcome::Cancelled => return Err(CoreError::Cancelled),
             }
         }
 
-        working.ensure_at_least(live_after, budget, cancel).await?;
+        let live_after = decoder.live_working_bytes();
+        if live_after > 0 && !decoder.is_stopped_at_max_rows() {
+            working_permit = Some(budget.acquire_cancellable(live_after, cancel).await?);
+        }
     }
 
+    drop(working_permit);
     if cancel.is_cancelled() {
         return Err(CoreError::Cancelled);
     }
 
-    let final_batch = decoder.finish().map_err(CoreError::from)?;
-    working.clear();
-
+    let (decoder, final_batch) = offload_finish(decoder).await?;
     if let Some(batch) = final_batch {
-        let batch_bytes = batch.get_array_memory_size().max(1);
-        let batch_permit = budget.acquire_cancellable(batch_bytes, cancel).await?;
-        match send_cancellable(tx, cancel, Ok((batch, batch_permit))).await {
+        match send_decoded_batch(batch, budget, cancel, tx).await? {
             SendOutcome::Sent => batches_sent = batches_sent.saturating_add(1),
             SendOutcome::Closed => return Ok(()),
             SendOutcome::Cancelled => return Err(CoreError::Cancelled),
@@ -1251,7 +1237,7 @@ impl PostgresBackend for InMemoryPostgresBackend {
         let cancel = ctx.cancel().clone();
         let (tx, rx) = mpsc::channel::<PgResult<Vec<u8>>>(DEFAULT_STREAM_CHANNEL_CAPACITY);
 
-        let task_guard = AbortOnDrop(tokio::spawn(async move {
+        let task_guard = AbortOnDrop::new(tokio::spawn(async move {
             let res = stream_filtered_in_memory_pgcopy(
                 raw_bytes,
                 full_schema,

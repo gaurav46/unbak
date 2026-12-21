@@ -537,6 +537,33 @@ impl PgCopyStreamDecoder {
     /// # Errors
     /// Returns [`PgSourceError`] on any header, framing, payload, limit, or budget violation.
     pub fn push_chunk(&mut self, chunk: &[u8], out: &mut Vec<RecordBatch>) -> PgResult<()> {
+        self.push_chunk_inner(chunk, out, None)
+    }
+
+    /// Feed the next wire byte chunk into the decoder while observing `cancel` between tuples so
+    /// offloaded `spawn_blocking` chunks abort promptly with [`CoreError::Cancelled`].
+    ///
+    /// # Errors
+    /// Returns [`PgSourceError::Core`] with [`CoreError::Cancelled`] if `cancel` is triggered, or
+    /// any header, framing, payload, limit, or budget violation.
+    pub fn push_chunk_cancellable(
+        &mut self,
+        chunk: &[u8],
+        out: &mut Vec<RecordBatch>,
+        cancel: &CancellationToken,
+    ) -> PgResult<()> {
+        if cancel.is_cancelled() {
+            return Err(PgSourceError::Core(CoreError::Cancelled));
+        }
+        self.push_chunk_inner(chunk, out, Some(cancel))
+    }
+
+    fn push_chunk_inner(
+        &mut self,
+        chunk: &[u8],
+        out: &mut Vec<RecordBatch>,
+        cancel: Option<&CancellationToken>,
+    ) -> PgResult<()> {
         if chunk.is_empty() {
             return Ok(());
         }
@@ -553,7 +580,7 @@ impl PgCopyStreamDecoder {
 
         self.pending.extend_from_slice(chunk);
 
-        let res = self.drain_available(out);
+        let res = self.drain_available(out, cancel);
         self.compact_pending();
         res
     }
@@ -656,7 +683,11 @@ impl PgCopyStreamDecoder {
         }
     }
 
-    fn drain_available(&mut self, out: &mut Vec<RecordBatch>) -> PgResult<()> {
+    fn drain_available(
+        &mut self,
+        out: &mut Vec<RecordBatch>,
+        cancel: Option<&CancellationToken>,
+    ) -> PgResult<()> {
         loop {
             match self.state {
                 DecoderState::HeaderPrefix => {
@@ -670,6 +701,9 @@ impl PgCopyStreamDecoder {
                     }
                 }
                 DecoderState::TupleHeader => {
+                    if cancel.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(PgSourceError::Core(CoreError::Cancelled));
+                    }
                     if !self.step_tuple_header()? {
                         break;
                     }
@@ -3050,5 +3084,48 @@ mod tests {
             dec.push_chunk(&[0x00], &mut out),
             Err(PgSourceError::MalformedTuple { .. })
         ));
+    }
+
+    #[test]
+    fn stream_decoder_push_chunk_cancellable_stops_on_cancellation() {
+        let schema = Arc::new(Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int32, false),
+            arrow_schema::Field::new("label", arrow_schema::DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+            ],
+        )
+        .expect("batch");
+        let wire = encode_copy_binary_batch(&batch).expect("encode");
+
+        // 1. Pre-cancelled token returns CoreError::Cancelled without decoding any rows.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut dec = PgCopyStreamDecoder::new(&schema, CopyBinaryConfig::default()).expect("dec");
+        let mut out = Vec::new();
+        let err = dec
+            .push_chunk_cancellable(&wire, &mut out, &cancel)
+            .expect_err("cancelled push_chunk must fail");
+        assert!(matches!(err, PgSourceError::Core(CoreError::Cancelled)));
+        assert_eq!(dec.total_rows(), 0);
+        assert_eq!(out.len(), 0);
+
+        // 2. Active token produces identical output to push_chunk.
+        let active = CancellationToken::new();
+        let mut dec_ok =
+            PgCopyStreamDecoder::new(&schema, CopyBinaryConfig::default()).expect("dec");
+        let mut out_ok = Vec::new();
+        dec_ok
+            .push_chunk_cancellable(&wire, &mut out_ok, &active)
+            .expect("active push_chunk");
+        if let Some(final_batch) = dec_ok.finish().expect("finish") {
+            out_ok.push(final_batch);
+        }
+        assert_eq!(dec_ok.total_rows(), 4);
+        assert_eq!(out_ok, vec![batch]);
     }
 }
