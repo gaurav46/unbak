@@ -4,6 +4,7 @@ import { http, HttpResponse } from 'msw';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { setRunPollIntervalMs } from '../api/hooks';
+import type { Run } from '../api/types';
 import { PIPELINE_CLAIMS, PIPELINE_CLINICAL, POLICY_CLINICAL, POLICY_PROD } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -187,11 +188,12 @@ describe('PipelinesRunsScreen', () => {
     await user.type(abortInput, 'Maintenance window');
     expect(abortButton).toBeEnabled();
     await user.click(abortButton);
+    await user.click(screen.getByRole('button', { name: /^confirm abort$/i }));
     expect(await screen.findByRole('alert')).toHaveTextContent(/abort temporarily denied/i);
 
     // Now allow the real mock abort handler to run.
     server.resetHandlers();
-    await user.click(abortButton);
+    await user.click(screen.getByRole('button', { name: /^confirm abort$/i }));
     await waitFor(() =>
       expect(
         within(screen.getByRole('article', { name: /^Run / })).getByText('Aborted'),
@@ -557,6 +559,229 @@ describe('PipelinesRunsScreen', () => {
     expect(within(detail).getByText('failed (data)')).toBeInTheDocument();
     expect(within(detail).getByText('unsupported column type on dbo.Patients')).toBeInTheDocument();
     expect(within(detail).getByRole('button', { name: /re-run pipeline/i })).toBeDisabled();
+    expect(within(detail).getByRole('button', { name: /retry failed partitions/i })).toBeDisabled();
+    expect(within(detail).getByRole('button', { name: /retry partition part-04/i })).toBeDisabled();
+  });
+
+  it('lets an operator retry all failed partitions or a single failed partition in place', async () => {
+    const failedRunId = '9f4a21c8-0000-4000-800c-0000000003e9';
+    const makeFailedRun = (): Run => ({
+      id: failedRunId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000301',
+          run_id: failedRunId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: {
+            partition_id: 'dbo.Patients#0',
+            rows_in: 249400,
+            rows_out: 249400,
+            bytes_written: 48000000,
+            artifact_ids: ['blk-0'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000302',
+          run_id: failedRunId,
+          partition_id: 'dbo.Encounters#1',
+          table_schema: 'dbo',
+          table_name: 'Encounters',
+          spec: {},
+          status: 'failed',
+          attempts: 3,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: 'transient',
+          error_detail: 'sink write timeout after 30s on batch 412',
+          write_manifest: null,
+        },
+      ],
+      rows_in: 249400,
+      rows_out: 249400,
+      bytes_written: 48000000,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-13T14:02:00Z',
+      finished_at: '2026-12-13T14:05:00Z',
+      commit_id: null,
+      stage_id: 'stage_retry_ui',
+    });
+
+    let currentRun = makeFailedRun();
+    const receivedBodies: unknown[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json([currentRun])),
+      http.get(`${API_BASE}/runs/${failedRunId}`, () => HttpResponse.json(currentRun)),
+      http.post(`${API_BASE}/runs/${failedRunId}/retry-failed`, async ({ request }) => {
+        const body = (await request.json()) as { partition_ids?: string[] };
+        receivedBodies.push(body);
+        currentRun = {
+          ...currentRun,
+          status: 'running',
+          finished_at: null,
+          partitions: currentRun.partitions.map((p) =>
+            p.status === 'failed' &&
+            (!body.partition_ids || body.partition_ids.includes(p.partition_id))
+              ? {
+                  ...p,
+                  status: 'pending',
+                  error_kind: null,
+                  error_detail: null,
+                  max_attempts: p.max_attempts + 3,
+                }
+              : p,
+          ),
+        };
+        return HttpResponse.json(currentRun);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    // Single-partition inline Retry sends partition_ids: ['dbo.Encounters#1'].
+    const detail = await screen.findByRole('article', { name: `Run ${failedRunId}` });
+    expect(
+      within(detail).getByRole('button', { name: /retry failed partitions \(1\)/i }),
+    ).toBeEnabled();
+    const inlineRetry = within(detail).getByRole('button', {
+      name: /retry partition dbo\.Encounters#1/i,
+    });
+    await user.click(inlineRetry);
+
+    await waitFor(() => {
+      expect(receivedBodies).toEqual([{ partition_ids: ['dbo.Encounters#1'] }]);
+    });
+    await waitFor(() => {
+      expect(within(detail).getByText('3/6')).toBeInTheDocument();
+    });
+    expect(within(detail).getByText('249,400')).toBeInTheDocument();
+  });
+
+  it('lets an operator bulk-retry all failed partitions from the run header', async () => {
+    const failedRunId = '9f4a21c8-0000-4000-800c-0000000003ea';
+    let currentRun: Run = {
+      id: failedRunId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000311',
+          run_id: failedRunId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: {
+            partition_id: 'dbo.Patients#0',
+            rows_in: 249400,
+            rows_out: 249400,
+            bytes_written: 48000000,
+            artifact_ids: ['blk-0'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000312',
+          run_id: failedRunId,
+          partition_id: 'dbo.Encounters#1',
+          table_schema: 'dbo',
+          table_name: 'Encounters',
+          spec: {},
+          status: 'failed',
+          attempts: 3,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: 'transient',
+          error_detail: 'sink write timeout after 30s on batch 412',
+          write_manifest: null,
+        },
+      ],
+      rows_in: 249400,
+      rows_out: 249400,
+      bytes_written: 48000000,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-13T14:02:00Z',
+      finished_at: '2026-12-13T14:05:00Z',
+      commit_id: null,
+      stage_id: 'stage_retry_bulk',
+    };
+
+    const receivedBodies: unknown[] = [];
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json([currentRun])),
+      http.get(`${API_BASE}/runs/${failedRunId}`, () => HttpResponse.json(currentRun)),
+      http.post(`${API_BASE}/runs/${failedRunId}/retry-failed`, async ({ request }) => {
+        const body = (await request.json()) as { partition_ids?: string[] };
+        receivedBodies.push(body);
+        currentRun = {
+          ...currentRun,
+          status: 'running',
+          finished_at: null,
+          partitions: currentRun.partitions.map((p) =>
+            p.status === 'failed'
+              ? {
+                  ...p,
+                  status: 'pending',
+                  error_kind: null,
+                  error_detail: null,
+                  max_attempts: p.max_attempts + 3,
+                }
+              : p,
+          ),
+        };
+        return HttpResponse.json(currentRun);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    const detail = await screen.findByRole('article', { name: `Run ${failedRunId}` });
+    await user.click(
+      within(detail).getByRole('button', { name: /retry failed partitions \(1\)/i }),
+    );
+    await waitFor(() => {
+      expect(receivedBodies).toEqual([{}]);
+    });
+    await waitFor(() => {
+      expect(within(detail).getByText('3/6')).toBeInTheDocument();
+    });
+    expect(within(detail).getByText('249,400')).toBeInTheDocument();
   });
 
   it('resets local RunDetail form and alert state when switching selected runs', async () => {
@@ -629,6 +854,7 @@ describe('PipelinesRunsScreen', () => {
     // Type an abort reason and trigger abortError on the first running run.
     await user.type(within(runningDetail).getByLabelText(/abort reason/i), 'Planned cutover');
     await user.click(within(runningDetail).getByRole('button', { name: /^abort run$/i }));
+    await user.click(within(runningDetail).getByRole('button', { name: /^confirm abort$/i }));
     expect(await within(runningDetail).findByRole('alert')).toHaveTextContent(
       /abort denied for test/i,
     );
@@ -717,17 +943,65 @@ describe('PipelinesRunsScreen', () => {
     );
   });
 
-  it('renders EmptyState directing to Policy Editor when zero policies and zero pipelines exist', async () => {
+  it('gates Open Policy Editor on policies:author and shows role-appropriate guidance when zero policies exist', async () => {
     const user = userEvent.setup();
     server.use(
       http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
     );
 
-    renderAppAs('riley.operator', 'pipelines');
+    // Operator lacks policies:author -> no dead Open Policy Editor CTA; sees role note and can open CreatePipelineForm with disabled Policy select.
+    const opView = renderAppAs('riley.operator', 'pipelines');
+    expect(await screen.findByRole('heading', { name: /no pipelines yet/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /open policy editor/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('note')).toHaveTextContent(
+      /requires data steward or admin role to author policies/i,
+    );
 
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const opForm = screen.getByRole('form', { name: /create pipeline/i });
+    const policySelect = within(opForm).getByLabelText(/^policy$/i);
+    expect(policySelect).toBeDisabled();
+    expect(
+      within(policySelect).getByRole('option', { name: /no policies available/i }),
+    ).toBeInTheDocument();
+    expect(within(opForm).getByRole('note')).toHaveTextContent(
+      /requires data steward or admin role to author policies/i,
+    );
+    expect(within(opForm).getByRole('button', { name: /^create pipeline$/i })).toBeDisabled();
+    opView.unmount();
+
+    // Viewer lacks both policies:author and pipelines:manage -> disabled New Pipeline has accessible guidance.
+    const viewerView = renderAppAs('pat.viewer', 'pipelines');
+    expect(await screen.findByRole('heading', { name: /no pipelines yet/i })).toBeInTheDocument();
+    const disabledNewPipeline = screen.getByRole('button', { name: /new pipeline/i });
+    expect(disabledNewPipeline).toBeDisabled();
+    expect(disabledNewPipeline).toHaveAttribute(
+      'title',
+      'Creating pipelines requires the Operator or Admin role.',
+    );
+    expect(disabledNewPipeline).toHaveAccessibleDescription(
+      'Creating pipelines requires the Operator or Admin role.',
+    );
+    viewerView.unmount();
+
+    // Data Steward holds policies:author -> gets Open Policy Editor CTA and a note that Operator/Admin creates pipelines.
+    const stewardView = renderAppAs('alex.steward', 'pipelines');
     expect(await screen.findByRole('heading', { name: /no pipelines yet/i })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /open policy editor/i }));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /policy editor/i }),
+    ).toBeInTheDocument();
+    stewardView.unmount();
+    window.history.replaceState(null, '', '/');
+
+    // Admin holds both policies:author and pipelines:manage -> CreatePipelineForm prerequisite banner offers Open Policy Editor.
+    renderAppAs('casey.admin', 'pipelines');
+    expect(await screen.findByRole('heading', { name: /no pipelines yet/i })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const adminForm = screen.getByRole('form', { name: /create pipeline/i });
+    const adminNote = within(adminForm).getByRole('note');
+    await user.click(within(adminNote).getByRole('button', { name: /open policy editor/i }));
     expect(
       await screen.findByRole('heading', { level: 1, name: /policy editor/i }),
     ).toBeInTheDocument();
@@ -1243,5 +1517,330 @@ describe('PipelinesRunsScreen', () => {
     expect(
       screen.queryByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
     ).not.toBeInTheDocument();
+  });
+
+  it('shows PermissionNotice, disabledReason explanations, and role-aware Runs empty state for Viewers', async () => {
+    const failedRunId = '00000000-0000-4000-800c-000000000888';
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/runs/${failedRunId}`, () =>
+        HttpResponse.json({
+          id: failedRunId,
+          pipeline_id: PIPELINE_CLINICAL,
+          policy_version_id: '00000000-0000-4000-8009-000000000002',
+          snapshot_id: null,
+          status: 'failed',
+          read_mode: 'selective',
+          partitions: [],
+          rows_in: 0,
+          rows_out: 0,
+          bytes_written: 0,
+          commit_id: null,
+          started_at: '2026-12-14T00:00:00Z',
+          finished_at: '2026-12-14T00:01:00Z',
+        }),
+      ),
+    );
+    const user = userEvent.setup();
+    renderAppAs('pat.viewer', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    const notice = screen.getByRole('note');
+    expect(notice).toHaveTextContent(/read-only pipeline view/i);
+    expect(notice).toHaveTextContent(/operator or admin role/i);
+    expect(notice).toHaveTextContent(
+      /running a dry-run plan requires the data steward, operator, or admin role/i,
+    );
+    expect(notice).toHaveTextContent(/view only/i);
+
+    const newPipelineBtn = screen.getByRole('button', { name: /new pipeline/i });
+    expect(newPipelineBtn).toBeDisabled();
+    expect(newPipelineBtn).toHaveAttribute(
+      'title',
+      'Creating pipelines requires the Operator or Admin role.',
+    );
+    expect(newPipelineBtn).toHaveAccessibleDescription(
+      'Creating pipelines requires the Operator or Admin role.',
+    );
+
+    const editBtn = screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i });
+    expect(editBtn).toBeDisabled();
+    expect(editBtn).toHaveAccessibleDescription(
+      'Editing pipelines requires the Operator or Admin role.',
+    );
+
+    const deleteBtn = screen.getByRole('button', {
+      name: /delete clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(deleteBtn).toBeDisabled();
+    expect(deleteBtn).toHaveAccessibleDescription(
+      'Deleting pipelines requires the Operator or Admin role.',
+    );
+
+    const dryRunBtn = screen.getByRole('button', {
+      name: /dry run \(plan\) clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(dryRunBtn).toBeDisabled();
+    expect(dryRunBtn).toHaveAttribute(
+      'title',
+      'Running a dry-run plan requires the Data Steward, Operator, or Admin role.',
+    );
+    expect(dryRunBtn).toHaveAccessibleDescription(
+      'Running a dry-run plan requires the Data Steward, Operator, or Admin role.',
+    );
+
+    const startRunBtn = screen.getByRole('button', {
+      name: /start run clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(startRunBtn).toBeDisabled();
+    expect(startRunBtn).toHaveAttribute(
+      'title',
+      'Starting a run requires the Operator or Admin role.',
+    );
+    expect(startRunBtn).toHaveAccessibleDescription(
+      'Starting a run requires the Operator or Admin role.',
+    );
+
+    // Role-aware Runs empty state does not tell Viewers to start a run.
+    expect(
+      await screen.findByText(
+        /enter a run id above to inspect partition progress, compliance reports, and column lineage\. starting a run requires the operator or admin role\./i,
+      ),
+    ).toBeInTheDocument();
+
+    // Open a failed run by ID to verify Re-run Pipeline exposes disabledReason for !canExecute.
+    await user.type(screen.getByLabelText(/open run by id/i), failedRunId);
+    await user.click(screen.getByRole('button', { name: /^open$/i }));
+    const rerunBtn = await screen.findByRole('button', { name: /re-run pipeline/i });
+    expect(rerunBtn).toBeDisabled();
+    expect(rerunBtn).toHaveAttribute(
+      'title',
+      'Re-running a pipeline requires the Operator or Admin role.',
+    );
+    expect(rerunBtn).toHaveAccessibleDescription(
+      'Re-running a pipeline requires the Operator or Admin role.',
+    );
+  });
+
+  it('names only the missing pipeline permissions when a role lacks some but not all of them', async () => {
+    renderAppAs('alex.steward', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    const notice = screen.getByRole('note');
+    expect(notice).not.toHaveTextContent(/read-only/i);
+    expect(notice).not.toHaveTextContent(/view only/i);
+    expect(notice).not.toHaveTextContent(/dry-run/i);
+    expect(notice).toHaveTextContent(/limited pipeline access/i);
+    expect(notice).toHaveTextContent(
+      /creating, editing, and deleting pipelines and starting runs require the operator or admin role\./i,
+    );
+
+    const dryRunBtn = screen.getByRole('button', {
+      name: /dry run \(plan\) clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(dryRunBtn).toBeEnabled();
+    expect(screen.getByRole('button', { name: /new pipeline/i })).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i }),
+    ).toBeDisabled();
+  });
+
+  it('shows no permission notice when every pipeline action is allowed', async () => {
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    expect(screen.queryByRole('note')).not.toBeInTheDocument();
+  });
+
+  it('shows completed/active partition counts and written rows in inline Abort Run confirmation, focuses Cancel, and cancels on Escape', async () => {
+    const user = userEvent.setup();
+    const runId = '00000000-0000-4000-8011-000000009001';
+    let abortCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json([
+          {
+            id: runId,
+            pipeline_id: '00000000-0000-4000-8010-000000000001',
+            policy_version_id: '00000000-0000-4000-8009-000000000002',
+            snapshot_id: '00000000-0000-4000-8004-000000000001',
+            status: 'running',
+            read_mode: 'snapshot',
+            partitions: [
+              {
+                id: 'p-1',
+                run_id: runId,
+                partition_id: 'dbo.Patients#0',
+                table_schema: 'dbo',
+                table_name: 'Patients',
+                spec: {},
+                status: 'completed',
+                attempts: 1,
+                max_attempts: 3,
+                lease_owner: null,
+                lease_expires_at: null,
+                checkpoint: null,
+                error_kind: null,
+                error_detail: null,
+                write_manifest: {
+                  partition_id: 'dbo.Patients#0',
+                  rows_in: 12_400,
+                  rows_out: 12_400,
+                  bytes_written: 1_048_576,
+                  artifact_ids: ['p-1'],
+                },
+              },
+              {
+                id: 'p-2',
+                run_id: runId,
+                partition_id: 'dbo.Patients#1',
+                table_schema: 'dbo',
+                table_name: 'Patients',
+                spec: {},
+                status: 'leased',
+                attempts: 1,
+                max_attempts: 3,
+                lease_owner: 'worker-01',
+                lease_expires_at: null,
+                checkpoint: null,
+                error_kind: null,
+                error_detail: null,
+                write_manifest: null,
+              },
+              {
+                id: 'p-3',
+                run_id: runId,
+                partition_id: 'dbo.Encounters#0',
+                table_schema: 'dbo',
+                table_name: 'Encounters',
+                spec: {},
+                status: 'pending',
+                attempts: 0,
+                max_attempts: 3,
+                lease_owner: null,
+                lease_expires_at: null,
+                checkpoint: null,
+                error_kind: null,
+                error_detail: null,
+                write_manifest: null,
+              },
+            ],
+            rows_in: 12_400,
+            rows_out: 12_400,
+            bytes_written: 1_048_576,
+            commit_id: null,
+            started_at: '2026-12-08T10:00:00Z',
+            finished_at: null,
+            created_at: '2026-12-08T10:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/runs/${runId}`, () =>
+        HttpResponse.json({
+          id: runId,
+          pipeline_id: '00000000-0000-4000-8010-000000000001',
+          policy_version_id: '00000000-0000-4000-8009-000000000002',
+          snapshot_id: '00000000-0000-4000-8004-000000000001',
+          status: abortCalls > 0 ? 'aborted' : 'running',
+          read_mode: 'snapshot',
+          partitions: [
+            {
+              id: 'p-1',
+              run_id: runId,
+              partition_id: 'dbo.Patients#0',
+              table_schema: 'dbo',
+              table_name: 'Patients',
+              spec: {},
+              status: 'completed',
+              attempts: 1,
+              max_attempts: 3,
+              lease_owner: null,
+              lease_expires_at: null,
+              checkpoint: null,
+              error_kind: null,
+              error_detail: null,
+              write_manifest: {
+                partition_id: 'dbo.Patients#0',
+                rows_in: 12_400,
+                rows_out: 12_400,
+                bytes_written: 1_048_576,
+                artifact_ids: ['p-1'],
+              },
+            },
+            {
+              id: 'p-2',
+              run_id: runId,
+              partition_id: 'dbo.Patients#1',
+              table_schema: 'dbo',
+              table_name: 'Patients',
+              spec: {},
+              status: 'leased',
+              attempts: 1,
+              max_attempts: 3,
+              lease_owner: 'worker-01',
+              lease_expires_at: null,
+              checkpoint: null,
+              error_kind: null,
+              error_detail: null,
+              write_manifest: null,
+            },
+            {
+              id: 'p-3',
+              run_id: runId,
+              partition_id: 'dbo.Encounters#0',
+              table_schema: 'dbo',
+              table_name: 'Encounters',
+              spec: {},
+              status: 'pending',
+              attempts: 0,
+              max_attempts: 3,
+              lease_owner: null,
+              lease_expires_at: null,
+              checkpoint: null,
+              error_kind: null,
+              error_detail: null,
+              write_manifest: null,
+            },
+          ],
+          rows_in: 12_400,
+          rows_out: 12_400,
+          bytes_written: 1_048_576,
+          commit_id: null,
+          started_at: '2026-12-08T10:00:00Z',
+          finished_at: null,
+          created_at: '2026-12-08T10:00:00Z',
+        }),
+      ),
+      http.post(`${API_BASE}/runs/${runId}/abort`, () => {
+        abortCalls += 1;
+        return HttpResponse.json({ status: 'aborted' });
+      }),
+    );
+
+    setRunPollIntervalMs(60_000);
+    renderAppAs('riley.operator', 'pipelines');
+
+    const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+    await user.type(within(detail).getByLabelText(/abort reason/i), 'Emergency maintenance');
+    await user.click(within(detail).getByRole('button', { name: /^abort run$/i }));
+
+    expect(abortCalls).toBe(0);
+    expect(
+      within(detail).getByText(/1 of 3 partitions completed · 2 active · 12,400 rows written/i),
+    ).toBeInTheDocument();
+    expect(within(detail).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
+
+    // Escape cancels without calling abort and restores focus to Abort Run.
+    await user.keyboard('{Escape}');
+    expect(abortCalls).toBe(0);
+    expect(within(detail).getByRole('button', { name: /^abort run$/i })).toHaveFocus();
+
+    // Reopen and confirm.
+    await user.click(within(detail).getByRole('button', { name: /^abort run$/i }));
+    await user.click(within(detail).getByRole('button', { name: /^confirm abort$/i }));
+    await waitFor(() => expect(abortCalls).toBe(1));
   });
 });

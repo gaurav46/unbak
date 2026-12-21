@@ -98,6 +98,10 @@ describe('Policy Editor', () => {
     expect(await within(main).findByRole('status')).toHaveTextContent(/saved as draft v4/i);
 
     await user.click(await screen.findByRole('button', { name: /submit v4 for approval/i }));
+    const submitDialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v4/i,
+    });
+    await user.click(within(submitDialog).getByRole('button', { name: /confirm & submit v4/i }));
     expect(await within(main).findByRole('status')).toHaveTextContent(/v4 submitted for approval/i);
   });
 
@@ -131,6 +135,7 @@ describe('Approvals', () => {
 
     await user.type(within(peer).getByLabelText(/review comment/i), 'Verified tokenization.');
     await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
+    await user.click(within(peer).getByRole('button', { name: /confirm approve v3/i }));
 
     expect(await within(peer).findByText('Approved')).toBeInTheDocument();
     expect(within(peer).getByText(/verified tokenization/i)).toBeInTheDocument();

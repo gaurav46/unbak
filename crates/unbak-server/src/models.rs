@@ -67,11 +67,14 @@ pub enum Permission {
     /// Create, update, and delete roles and edit granular role permission matrices (high-risk).
     #[serde(rename = "roles:manage")]
     RolesManage,
+    /// Create, edit, test, toggle, and delete outbound Slack and webhook alert channels and inspect deliveries.
+    #[serde(rename = "notifications:manage")]
+    NotificationsManage,
 }
 
 impl Permission {
-    /// All 17 control-plane permissions in canonical display order.
-    pub const ALL: [Self; 17] = [
+    /// All 18 control-plane permissions in canonical display order.
+    pub const ALL: [Self; 18] = [
         Self::CatalogRead,
         Self::ConnectionsManage,
         Self::DocsWrite,
@@ -89,6 +92,7 @@ impl Permission {
         Self::AuditRead,
         Self::UsersManage,
         Self::RolesManage,
+        Self::NotificationsManage,
     ];
 
     /// Canonical colon-namespaced permission identifier persisted in PostgreSQL and OpenAPI.
@@ -111,6 +115,7 @@ impl Permission {
             Self::AuditRead => "audit:read",
             Self::UsersManage => "users:manage",
             Self::RolesManage => "roles:manage",
+            Self::NotificationsManage => "notifications:manage",
         }
     }
 
@@ -126,7 +131,9 @@ impl Permission {
             Self::PipelinesManage | Self::PipelinesDryRun | Self::RunsExecute => {
                 "Pipelines & Execution"
             }
-            Self::KeysRead | Self::KeysManage | Self::AuditRead => "Keys & Audit",
+            Self::KeysRead | Self::KeysManage | Self::AuditRead | Self::NotificationsManage => {
+                "Keys & Audit"
+            }
             Self::UsersManage | Self::RolesManage => "Administration",
         }
     }
@@ -151,6 +158,7 @@ impl Permission {
             Self::AuditRead => "Read & Verify Audit Log",
             Self::UsersManage => "Manage Users & Sessions",
             Self::RolesManage => "Manage Roles & Permissions",
+            Self::NotificationsManage => "Manage Alert Channels",
         }
     }
 
@@ -203,6 +211,9 @@ impl Permission {
             }
             Self::RolesManage => {
                 "Create, edit, and delete custom roles and customize granular permission matrices."
+            }
+            Self::NotificationsManage => {
+                "Create, edit, test, toggle, and delete outbound Slack and HTTPS webhook alert channels and inspect delivery logs."
             }
         }
     }
@@ -382,6 +393,7 @@ impl Role {
                 Permission::PipelinesManage,
                 Permission::PipelinesDryRun,
                 Permission::RunsExecute,
+                Permission::NotificationsManage,
             ],
             Self::Admin => &[
                 Permission::CatalogRead,
@@ -399,6 +411,7 @@ impl Role {
                 Permission::AuditRead,
                 Permission::UsersManage,
                 Permission::RolesManage,
+                Permission::NotificationsManage,
             ],
         }
     }
@@ -855,6 +868,10 @@ pub struct ChangePasswordRequest {
     /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated new password envelope.
     #[serde(default)]
     pub pqc_encrypted_new_password: Option<PqcEncryptedEnvelope>,
+    /// When `true`, also revoke all active personal API tokens belonging to the caller.
+    /// Defaults to `false` so routine password rotation keeps worker/automation tokens active.
+    #[serde(default)]
+    pub revoke_api_tokens: bool,
 }
 
 impl fmt::Debug for ChangePasswordRequest {
@@ -873,12 +890,14 @@ impl fmt::Debug for ChangePasswordRequest {
                 "pqc_encrypted_new_password",
                 &self.pqc_encrypted_new_password.as_ref().map(|e| &e.key_id),
             )
+            .field("revoke_api_tokens", &self.revoke_api_tokens)
             .finish()
     }
 }
 
 /// Response returned by `POST /api/auth/change-password` containing a freshly rotated
-/// `ML-DSA-65` bearer token for the active caller after revoking all prior sessions.
+/// `ML-DSA-65` bearer token for the active caller after revoking prior interactive sessions
+/// (and optionally personal API tokens when requested).
 ///
 /// Custom [`fmt::Debug`] redacts `access_token`.
 #[derive(Clone, Serialize, Deserialize)]
@@ -893,8 +912,10 @@ pub struct ChangePasswordResponse {
     pub pqc_transport: String,
     /// Signature algorithm protecting the issued bearer token (`"ML-DSA-65"`).
     pub token_signature_algorithm: String,
-    /// Number of previously active bearer sessions revoked.
+    /// Number of previously active interactive bearer sessions revoked.
     pub revoked_sessions: u32,
+    /// Number of previously active personal API tokens revoked.
+    pub revoked_api_tokens: u32,
     /// Refreshed authenticated user profile.
     pub user: UserProfile,
 }
@@ -908,6 +929,7 @@ impl fmt::Debug for ChangePasswordResponse {
             .field("pqc_transport", &self.pqc_transport)
             .field("token_signature_algorithm", &self.token_signature_algorithm)
             .field("revoked_sessions", &self.revoked_sessions)
+            .field("revoked_api_tokens", &self.revoked_api_tokens)
             .field("user", &self.user)
             .finish()
     }
@@ -1199,24 +1221,26 @@ pub struct TestSinkRequest {
     pub secret_id: Option<Uuid>,
 }
 
-/// Outcome severity for a single synchronous connection/sink probe step.
+/// Outcome severity for a single connection/sink probe step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProbeStepStatus {
     /// Check succeeded with no issues.
     Pass,
-    /// Check completed with a non-blocking advisory warning.
+    /// Check completed with a non-blocking advisory warning or partial verification.
     Warning,
+    /// Check was skipped because an earlier prerequisite step failed or no worker ran it.
+    Skipped,
     /// Check failed and blocks a healthy connection.
     Fatal,
 }
 
-/// Result of a single step within a synchronous connection or sink test probe.
+/// Result of a single step within a connection or sink test probe.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProbeStepResult {
-    /// Short step label (for example `"Configuration valid"` or `"Network reachable"`).
+    /// Short step label (for example `"Configuration"` or `"TLS & Credentials"`).
     pub name: String,
-    /// Outcome status (`pass`, `warning`, or `fatal`).
+    /// Outcome status (`pass`, `warning`, `skipped`, or `fatal`).
     pub status: ProbeStepStatus,
     /// Human-readable, value-free summary of what was checked.
     pub message: String,
@@ -1228,17 +1252,23 @@ pub struct ProbeStepResult {
     pub latency_ms: Option<u64>,
 }
 
-/// Aggregated response returned by synchronous connection and sink test endpoints.
+/// Aggregated response returned by connection and sink test endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConnectionTestResponse {
-    /// `true` when no probe step reported `fatal` (all steps `pass` or `warning`).
+    /// `true` strictly when every probe step reported `pass` (never `true` on `warning`, `skipped`, or `fatal`).
     pub ok: bool,
-    /// Overall worst status across `steps` (`fatal` > `warning` > `pass`).
+    /// Overall worst status across `steps` (`fatal` > `warning`/`skipped` > `pass`).
     pub status: ProbeStepStatus,
     /// Total elapsed wall-clock latency in milliseconds.
     pub total_latency_ms: u64,
     /// Ordered step-by-step probe results.
     pub steps: Vec<ProbeStepResult>,
+    /// Optional asynchronous probe job ID when dispatched to a worker queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<Uuid>,
+    /// Executing worker identifier once a worker leases or completes the probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
 }
 
 /// Discovered source snapshot (backup set / LSN point-in-time).
@@ -1904,6 +1934,15 @@ pub struct Policy {
     /// Lifecycle state of the latest policy version (`None` if `latest_version == 0`).
     #[serde(default)]
     pub latest_version_state: Option<PolicyVersionState>,
+    /// Highest approved policy version number (`None` if no version has been approved yet).
+    #[serde(default)]
+    pub latest_approved_version: Option<u32>,
+    /// Timestamp when the policy was soft-archived (`None` if active).
+    #[serde(default)]
+    pub archived_at: Option<Timestamp>,
+    /// User ID that archived the policy (`None` if active).
+    #[serde(default)]
+    pub archived_by: Option<Uuid>,
 }
 
 /// Request body for `POST /api/policies`.
@@ -1922,6 +1961,58 @@ pub struct CreatePolicyRequest {
     pub environment: PolicyEnvironment,
     /// Target write mode.
     pub target_mode: TargetMode,
+}
+
+/// Request body for `PATCH /api/policies/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdatePolicyRequest {
+    /// Optional updated policy name (must be non-empty and unique among active policies).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional updated human-readable description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional updated source connection ID (allowed only when `latest_version == 0` and unbound).
+    #[serde(default)]
+    pub connection_id: Option<Uuid>,
+    /// Optional updated target sink ID (allowed only when `latest_version == 0` and unbound).
+    #[serde(default)]
+    pub sink_id: Option<Uuid>,
+    /// Optional updated environment tag (allowed only when `latest_version == 0` and unbound).
+    #[serde(default)]
+    pub environment: Option<PolicyEnvironment>,
+    /// Optional updated target mode (allowed only when `latest_version == 0` and unbound).
+    #[serde(default)]
+    pub target_mode: Option<TargetMode>,
+}
+
+const fn default_copy_rules() -> bool {
+    true
+}
+
+/// Request body for `POST /api/policies/{id}/clone`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClonePolicyRequest {
+    /// Unique policy name for the clone (among active policies).
+    pub name: String,
+    /// Optional description (defaults to source policy's description when omitted).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional target environment (defaults to source policy's environment when omitted).
+    #[serde(default)]
+    pub environment: Option<PolicyEnvironment>,
+    /// Optional target sink ID (defaults to source policy's sink when omitted).
+    #[serde(default)]
+    pub sink_id: Option<Uuid>,
+    /// Optional target mode (defaults to source policy's target mode when omitted).
+    #[serde(default)]
+    pub target_mode: Option<TargetMode>,
+    /// When `true` (default), copies rules from `source_version` (or latest version) into a new `v1` draft.
+    #[serde(default = "default_copy_rules")]
+    pub copy_rules: bool,
+    /// Optional explicit source version to copy when `copy_rules` is `true` (defaults to latest version).
+    #[serde(default)]
+    pub source_version: Option<u32>,
 }
 
 /// Immutable policy version row.
@@ -2023,6 +2114,17 @@ pub struct PolicyExport {
     pub version: PolicyVersion,
     /// Associated approval records.
     pub approvals: Vec<ApprovalRecord>,
+}
+
+/// Aggregated approval queue entry returned by `GET /api/approvals/queue`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovalQueueEntry {
+    /// Policy metadata.
+    pub policy: Policy,
+    /// Export bundle for the policy version under review (or requested version).
+    pub current: PolicyExport,
+    /// Export bundle for the immediately preceding version (`current.version.version - 1`), if any.
+    pub previous: Option<PolicyExport>,
 }
 
 /// Maximum number of sample values evaluated per column in `POST /api/policies/{id}/preview`.
@@ -2491,6 +2593,18 @@ pub struct AbortRunRequest {
     pub reason: String,
 }
 
+/// Request body for `POST /api/runs/{id}/retry-failed`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RetryFailedPartitionsRequest {
+    /// Optional list of failed partition IDs (either `partition_id` or row UUID) to retry.
+    /// When omitted, all failed partitions in the run are retried.
+    #[serde(default)]
+    pub partition_ids: Option<Vec<String>>,
+    /// Optional additional attempts to grant each retried partition (default: 3, range: 1..=100).
+    #[serde(default)]
+    pub additional_attempts: Option<u32>,
+}
+
 /// Request body for `POST /api/worker/lease`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeasePartitionRequest {
@@ -2710,6 +2824,156 @@ pub struct FailDiscoveryJobRequest {
     pub error_detail: String,
 }
 
+/// Whether a worker-dispatched probe job targets a source connection or a target sink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeJobTargetKind {
+    /// Source connection probe (`mssql-bak` or `postgres`).
+    Connection,
+    /// Target sink probe (`clickhouse` or `iceberg`).
+    Sink,
+}
+
+/// Lifecycle state of a worker-dispatched connection or sink probe job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeJobStatus {
+    /// Queued and waiting for an active worker to claim the lease.
+    Pending,
+    /// Claimed by a worker actively running TLS, credential, and storage checks.
+    Leased,
+    /// Completed by a worker with per-stage verification results.
+    Completed,
+    /// Failed with a sanitized diagnostic or worker execution error.
+    Failed,
+}
+
+/// Non-secret target specification carried by a leased worker probe job.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProbeJobTargetSpec {
+    /// Whether this probe targets a source connection or a target sink.
+    pub target_kind: ProbeJobTargetKind,
+    /// Saved connection or sink ID, or `None` for an unsaved draft probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<Uuid>,
+    /// Connector kind (`"postgres"`, `"mssql-bak"`, `"clickhouse"`, or `"iceberg"`).
+    pub connector_kind: String,
+    /// Non-secret connector configuration JSON.
+    pub config: serde_json::Value,
+    /// Optional object-store warehouse URL (for Iceberg sinks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_store_url: Option<String>,
+    /// Optional envelope-encrypted secret reference ID (ADR 0008).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Uuid>,
+}
+
+/// Worker-dispatched connection or sink probe job record returned by `GET /api/probe-jobs/{job_id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProbeJob {
+    /// Unique probe job identifier.
+    pub id: Uuid,
+    /// Whether this probe targets a source connection or a target sink.
+    pub target_kind: ProbeJobTargetKind,
+    /// Saved connection or sink ID, or `None` for a draft probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<Uuid>,
+    /// Connector kind (`"postgres"`, `"mssql-bak"`, `"clickhouse"`, or `"iceberg"`).
+    pub connector_kind: String,
+    /// Current lifecycle status.
+    pub status: ProbeJobStatus,
+    /// User ID that requested the probe.
+    pub requested_by: Option<Uuid>,
+    /// Worker ID that currently holds or last held the lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_owner: Option<String>,
+    /// Lease expiration timestamp while `status == Leased`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<Timestamp>,
+    /// Latest ordered per-stage probe steps reported so far.
+    #[serde(default)]
+    pub steps: Vec<ProbeStepResult>,
+    /// Final aggregated test response once `status` is `Completed` or `Failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<ConnectionTestResponse>,
+    /// Sanitized, value-free error diagnostic when `status == Failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<String>,
+    /// Job enqueue timestamp.
+    pub created_at: Timestamp,
+    /// Timestamp when a worker leased the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
+    /// Completion or failure timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<Timestamp>,
+}
+
+/// Request body for `POST /api/worker/probes/lease`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseProbeJobRequest {
+    /// Unique worker instance identifier.
+    pub worker_id: String,
+    /// Lease duration in seconds (clamped to `[5, 120]`, default `30`).
+    pub lease_ttl_secs: Option<i64>,
+}
+
+/// A leased probe job paired with its non-secret target specification and optional KEK-wrapped
+/// secret envelope (never plaintext; ADR 0008).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeasedProbeJob {
+    /// Leased probe job metadata.
+    pub job: ProbeJob,
+    /// Non-secret connector configuration for the target under test.
+    pub target: ProbeJobTargetSpec,
+    /// Optional KEK-wrapped secret payload required for this probe job.
+    /// Workers unwrap this envelope into zeroizing `SecretBytes` and drop it immediately after use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_secret: Option<unbak_keys::WrappedSecret>,
+}
+
+/// Response returned by `POST /api/worker/probes/lease`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeaseProbeJobResponse {
+    /// Leased probe job and target metadata, or `null` if the probe queue is empty.
+    pub lease: Option<LeasedProbeJob>,
+}
+
+/// Request body for `POST /api/worker/probes/{job_id}/progress`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportProbeProgressRequest {
+    /// Worker ID that owns the active probe lease.
+    pub worker_id: String,
+    /// Ordered step-by-step probe progress snapshot.
+    pub steps: Vec<ProbeStepResult>,
+}
+
+/// Request body for `POST /api/worker/probes/{job_id}/complete`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompleteProbeJobRequest {
+    /// Worker ID that owns the active probe lease.
+    pub worker_id: String,
+    /// Ordered step-by-step verification results produced by the worker.
+    pub steps: Vec<ProbeStepResult>,
+    /// Total elapsed wall-clock latency in milliseconds measured by the worker.
+    pub total_latency_ms: u64,
+}
+
+/// Request body for `POST /api/worker/probes/{job_id}/fail`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailProbeJobRequest {
+    /// Worker ID that owns the active probe lease.
+    pub worker_id: String,
+    /// Sanitized, value-free failure diagnostic.
+    pub error_detail: String,
+    /// Optional partial step results recorded before the failure.
+    #[serde(default)]
+    pub steps: Vec<ProbeStepResult>,
+    /// Optional total elapsed latency in milliseconds.
+    #[serde(default)]
+    pub total_latency_ms: u64,
+}
+
 /// Column compliance summary inside a [`ComplianceReport`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ComplianceColumnSummary {
@@ -2852,6 +3116,215 @@ pub struct EntityType {
     pub built_in: bool,
 }
 
+/// Outbound notification target transport format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationChannelKind {
+    /// Generic JSON HTTPS webhook with optional HMAC-SHA256 signing (`X-Unbak-Signature-256`).
+    GenericWebhook,
+    /// Native Slack Incoming Webhook formatted with Slack Block Kit payloads.
+    SlackWebhook,
+}
+
+impl NotificationChannelKind {
+    /// Canonical lowercase snake_case representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GenericWebhook => "generic_webhook",
+            Self::SlackWebhook => "slack_webhook",
+        }
+    }
+}
+
+impl fmt::Display for NotificationChannelKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+fn default_notification_enabled() -> bool {
+    true
+}
+
+fn redact_webhook_url_for_debug(raw: &str) -> String {
+    match reqwest::Url::parse(raw.trim()) {
+        Ok(parsed) => match parsed.host_str() {
+            Some(host) => match parsed.port() {
+                Some(port) => format!("{}://{host}:{port}/<redacted>", parsed.scheme()),
+                None => format!("{}://{host}/<redacted>", parsed.scheme()),
+            },
+            None => "<redacted-url>".to_owned(),
+        },
+        Err(_) => "<redacted-url>".to_owned(),
+    }
+}
+
+/// Persisted outbound notification channel configuration.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationChannel {
+    /// Unique channel UUID.
+    pub id: Uuid,
+    /// Operator-chosen display name (for example `"Prod Ops Slack"`).
+    pub name: String,
+    /// Outbound payload/transport format (`generic_webhook` or `slack_webhook`).
+    pub kind: NotificationChannelKind,
+    /// Target HTTPS webhook URL (never contains embedded credentials).
+    pub url: String,
+    /// Subscribed real-time event kinds that trigger outbound delivery on this channel.
+    pub events: Vec<crate::events::RealtimeEventKind>,
+    /// Whether outbound delivery is currently enabled for this channel.
+    pub enabled: bool,
+    /// Optional envelope-encrypted secret reference used for HMAC-SHA256 signing of generic webhooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Uuid>,
+    /// UTC creation timestamp.
+    pub created_at: Timestamp,
+    /// UTC last-modification timestamp.
+    pub updated_at: Timestamp,
+}
+
+impl fmt::Debug for NotificationChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NotificationChannel")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("url", &redact_webhook_url_for_debug(&self.url))
+            .field("events", &self.events)
+            .field("enabled", &self.enabled)
+            .field("secret_id", &self.secret_id)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+/// Request body for `POST /api/notifications/channels`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CreateNotificationChannelRequest {
+    /// Operator-chosen display name.
+    pub name: String,
+    /// Target format (`generic_webhook` or `slack_webhook`).
+    pub kind: NotificationChannelKind,
+    /// Target HTTPS endpoint URL.
+    pub url: String,
+    /// Subscribed real-time event kinds (must be non-empty).
+    pub events: Vec<crate::events::RealtimeEventKind>,
+    /// Whether the channel starts enabled (defaults to `true`).
+    #[serde(default = "default_notification_enabled")]
+    pub enabled: bool,
+    /// Optional envelope-encrypted signing secret ID (`keys:read` / `unbak-keys`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Uuid>,
+}
+
+impl fmt::Debug for CreateNotificationChannelRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateNotificationChannelRequest")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("url", &redact_webhook_url_for_debug(&self.url))
+            .field("events", &self.events)
+            .field("enabled", &self.enabled)
+            .field("secret_id", &self.secret_id)
+            .finish()
+    }
+}
+
+/// Request body for `PATCH /api/notifications/channels/{id}`.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct UpdateNotificationChannelRequest {
+    /// Optional updated display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional updated target kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<NotificationChannelKind>,
+    /// Optional updated target HTTPS URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Optional replacement list of subscribed event kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<crate::events::RealtimeEventKind>>,
+    /// Optional updated enabled toggle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Optional updated signing secret reference (`null` clears; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub secret_id: Option<Option<Uuid>>,
+}
+
+impl fmt::Debug for UpdateNotificationChannelRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_url = self.url.as_deref().map(redact_webhook_url_for_debug);
+        f.debug_struct("UpdateNotificationChannelRequest")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("url", &redacted_url)
+            .field("events", &self.events)
+            .field("enabled", &self.enabled)
+            .field("secret_id", &self.secret_id)
+            .finish()
+    }
+}
+
+/// Response body for `DELETE /api/notifications/channels/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteNotificationChannelResponse {
+    /// Deleted channel UUID.
+    pub id: Uuid,
+    /// Always `true` when deletion succeeded.
+    pub deleted: bool,
+}
+
+/// Outcome status of an outbound notification delivery attempt sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationDeliveryStatus {
+    /// Remote endpoint returned a 2xx HTTP status code.
+    Delivered,
+    /// Delivery failed after exhausting retries or receiving a non-2xx error response.
+    Failed,
+    /// Delivery was rejected prior to opening a socket (or on redirect) by SSRF/security policy.
+    Blocked,
+}
+
+/// Recent outbound notification delivery record returned by `GET /api/notifications/deliveries`
+/// and `POST /api/notifications/channels/{id}/test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationDelivery {
+    /// Unique delivery UUID (also sent in `X-Unbak-Delivery`).
+    pub id: Uuid,
+    /// Target notification channel UUID.
+    pub channel_id: Uuid,
+    /// Channel display name captured at delivery time.
+    pub channel_name: String,
+    /// Channel transport format captured at delivery time.
+    pub channel_kind: NotificationChannelKind,
+    /// Source [`crate::events::RealtimeEvent`] UUID (or synthetic test event UUID).
+    pub event_id: Uuid,
+    /// Domain event kind that triggered this delivery.
+    pub event_kind: crate::events::RealtimeEventKind,
+    /// Whether this delivery was triggered manually via `POST /api/notifications/channels/{id}/test`.
+    pub is_test: bool,
+    /// Final delivery outcome (`delivered`, `failed`, or `blocked`).
+    pub status: NotificationDeliveryStatus,
+    /// Last HTTP status code observed from the remote endpoint, if a response was received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// Total number of attempts performed (`1..=4`, or `1` when blocked before connect).
+    pub attempts: u32,
+    /// Sanitized error or policy message when `status != delivered` (never contains secrets/PHI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<String>,
+    /// UTC timestamp when the final delivery attempt completed.
+    pub attempted_at: Timestamp,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2871,8 +3344,8 @@ mod tests {
             assert!(!role.default_permissions().is_empty());
         }
 
-        // All 17 permissions serialize with colon namespace and expose rich metadata.
-        assert_eq!(Permission::ALL.len(), 17);
+        // All 18 permissions serialize with colon namespace and expose rich metadata.
+        assert_eq!(Permission::ALL.len(), 18);
         for perm in Permission::ALL {
             let info = perm.info();
             assert_eq!(info.permission, perm);

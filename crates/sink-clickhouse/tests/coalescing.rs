@@ -518,6 +518,85 @@ async fn tight_budget_and_oversized_single_blocks_respect_capacity_without_overr
 }
 
 #[tokio::test]
+async fn flush_threshold_equal_to_budget_capacity_fails_fast_instead_of_deadlocking() {
+    let server = MockClickHouseServer::start(Duration::ZERO).await;
+    let schema = int64_schema();
+    let batch = make_int64_batch(&schema, 0, 128);
+    let (part, handle) = test_partition_and_handle();
+
+    // Mirror `WorkerRunner`: an upstream producer still holds a permit for a queued batch, which it
+    // only releases once the sink reads more input. Reserving the whole budget up front would wait
+    // on that permit forever, so `write` must reject the configuration before reserving anything.
+    let capacity = 64 * 1024;
+    let budget = Arc::new(ByteBudget::new(capacity).unwrap());
+    let ctx = Ctx::new(
+        RunId::new("run-equal-threshold"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let producer_permit = budget.try_acquire(1024).unwrap().expect("producer permit");
+
+    let sink = ClickHouseSink::new(
+        ClickHouseConfig::new(&server.endpoint, "analytics").with_target_insert_bytes(capacity),
+    )
+    .unwrap();
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        sink.write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(vec![Ok(batch.clone())])),
+        ),
+    )
+    .await
+    .expect("flush threshold == budget capacity must fail fast, not wait on the producer")
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+    assert_eq!(err.kind(), ErrorKind::Data);
+    assert!(server.recorded().is_empty());
+    assert_eq!(budget.stats().in_use, 1024);
+    drop(producer_permit);
+    assert_eq!(budget.stats().in_use, 0);
+
+    // `batch_budget_bytes` caps the effective threshold, so the same rule applies through it.
+    let capped_sink = ClickHouseSink::new(
+        ClickHouseConfig::new(&server.endpoint, "analytics").with_batch_budget_bytes(capacity),
+    )
+    .unwrap();
+    let err = capped_sink
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(vec![Ok(batch.clone())])),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+
+    // One byte either side keeps working: below capacity uses the up-front reservation and above
+    // capacity uses incremental reservation.
+    for target in [capacity - 1, capacity + 1] {
+        let sink = ClickHouseSink::new(
+            ClickHouseConfig::new(&server.endpoint, "analytics").with_target_insert_bytes(target),
+        )
+        .unwrap();
+        let pw = sink
+            .write(
+                &ctx,
+                &handle,
+                &part,
+                Box::pin(stream::iter(vec![Ok(batch.clone()), Ok(batch.clone())])),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pw.rows_written, 256, "target {target}");
+        assert_eq!(budget.stats().in_use, 0, "target {target}");
+    }
+}
+
+#[tokio::test]
 async fn regression_coalescing_reduces_http_post_count_versus_uncoalesced() {
     let server = MockClickHouseServer::start(Duration::ZERO).await;
     let schema = int64_schema();

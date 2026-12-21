@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Check,
   Clock,
   Copy,
@@ -14,6 +15,7 @@ import {
   PlayCircle,
   Plus,
   Printer,
+  RefreshCw,
   RotateCcw,
   ScanSearch,
   ShieldCheck,
@@ -31,6 +33,7 @@ import {
   usePipelines,
   usePolicies,
   usePolicyVersions,
+  useRetryFailedPartitions,
   useRun,
   useRunLineage,
   useRuns,
@@ -52,11 +55,14 @@ import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import { EmptyState } from '../components/EmptyState';
 import { ActionButton, OutlinedButton, Select, TextInput } from '../components/FormControls';
+import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
+import { PermissionNotice } from '../components/PermissionNotice';
 import { ProgressBar, type ProgressBarTone } from '../components/ProgressBar';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { StageHandoffBar } from '../components/StageHandoffBar';
 import { RunStatusBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
@@ -75,7 +81,8 @@ import {
   formatShortHash,
   formatTimestamp,
 } from '../lib/format';
-import { buildAbsoluteRouteUrl } from '../lib/router';
+import { formatRbacRequirement } from '../lib/rbacGuidance';
+import { buildAbsoluteRouteUrl, type AppRoute } from '../lib/router';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 
 const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
@@ -108,20 +115,84 @@ function progressToneForRun(status: RunStatus): ProgressBarTone {
 
 export interface PipelinesRunsScreenProps {
   selectedRunId?: string | null;
+  selectedPipelineId?: string | null;
+  selectedPolicyId?: string | null;
   onSelectRun?: (runId: string | null) => void;
+  onSelectPipeline?: (pipelineId: string | null) => void;
   onSelectScreen?: (screen: ScreenId) => void;
+  onNavigate?: (route: AppRoute) => boolean;
+}
+
+const OPERATOR_ROLES = 'Operator or Admin';
+const DRY_RUN_ROLES = 'Data Steward, Operator, or Admin';
+const DRY_RUN_DISABLED_REASON = `Running a dry-run plan requires the ${DRY_RUN_ROLES} role.`;
+
+interface PipelineAccess {
+  canCreate: boolean;
+  canDryRun: boolean;
+  canStart: boolean;
+}
+
+interface PipelineAccessNotice {
+  title: string;
+  badge?: string;
+  body: string;
+}
+
+function capitalize(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function joinActions(actions: readonly string[]): string {
+  if (actions.length <= 1) return actions.join('');
+  return `${actions.slice(0, -1).join(', ')} and ${actions[actions.length - 1]}`;
+}
+
+/**
+ * Banner copy naming only the pipeline actions the signed-in user is missing, so a role that holds
+ * some pipeline permissions (e.g. Data Steward with dry-run) is not told the whole page is
+ * read-only. Returns `null` when nothing is blocked.
+ */
+function pipelineAccessNotice({
+  canCreate,
+  canDryRun,
+  canStart,
+}: PipelineAccess): PipelineAccessNotice | null {
+  const operatorOnly = [
+    ...(canCreate ? [] : ['creating, editing, and deleting pipelines']),
+    ...(canStart ? [] : ['starting runs']),
+  ];
+  const sentences = [
+    ...(operatorOnly.length > 0
+      ? [
+          `${capitalize(joinActions(operatorOnly))} ${operatorOnly.length > 1 ? 'require' : 'requires'} the ${OPERATOR_ROLES} role.`,
+        ]
+      : []),
+    ...(canDryRun ? [] : [DRY_RUN_DISABLED_REASON]),
+  ];
+  if (sentences.length === 0) return null;
+  const nothingAllowed = !canCreate && !canDryRun && !canStart;
+  return nothingAllowed
+    ? { title: 'Read-only pipeline view', badge: 'View only', body: sentences.join(' ') }
+    : { title: 'Limited pipeline access', body: sentences.join(' ') };
 }
 
 export function PipelinesRunsScreen({
   selectedRunId: routeRunId = null,
+  selectedPipelineId: routePipelineId = null,
+  selectedPolicyId = null,
   onSelectRun,
+  onSelectPipeline,
   onSelectScreen,
+  onNavigate,
 }: PipelinesRunsScreenProps = {}) {
   const { hasPermission } = useSession();
   // UI hints mirroring the server's granular RBAC.
   const canCreate = hasPermission('pipelines:manage');
+  const canAuthorPolicies = hasPermission('policies:author');
   const canDryRun = hasPermission('pipelines:dry_run');
   const canStart = hasPermission('runs:execute');
+  const accessNotice = pipelineAccessNotice({ canCreate, canDryRun, canStart });
 
   const pipelinesQuery = usePipelines();
   const pipelines = pipelinesQuery.data ?? [];
@@ -140,7 +211,14 @@ export function PipelinesRunsScreen({
     announce(`Copied run ID ${value} to clipboard.`);
   };
 
-  const [showCreate, setShowCreate] = useState(false);
+  const [showCreate, setShowCreate] = useState(() => Boolean(selectedPolicyId && canCreate));
+  const [trackedPolicyId, setTrackedPolicyId] = useState<string | null>(selectedPolicyId);
+  if (trackedPolicyId !== selectedPolicyId) {
+    setTrackedPolicyId(selectedPolicyId);
+    if (selectedPolicyId && canCreate) {
+      setShowCreate(true);
+    }
+  }
   const [editingPipelineId, setEditingPipelineId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -152,7 +230,15 @@ export function PipelinesRunsScreen({
     () => new Set(),
   );
   const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
-  const [pipelineFilter, setPipelineFilter] = useState('');
+  const [localPipelineFilter, setLocalPipelineFilter] = useState(routePipelineId ?? '');
+  const pipelineFilter = onSelectPipeline ? (routePipelineId ?? '') : localPipelineFilter;
+  const updatePipelineFilter = (next: string) => {
+    if (onSelectPipeline) {
+      onSelectPipeline(next || null);
+    } else {
+      setLocalPipelineFilter(next);
+    }
+  };
   const [statusFilter, setStatusFilter] = useState<RunStatus | ''>('');
   const [lookupId, setLookupId] = useState('');
   const [localSelectedRunId, setLocalSelectedRunId] = useState<string | null>(null);
@@ -199,7 +285,9 @@ export function PipelinesRunsScreen({
         setDeleteTarget(null);
         setDeleteError(null);
         setEditingPipelineId((current) => (current === targetId ? null : current));
-        setPipelineFilter((current) => (current === targetId ? '' : current));
+        if (pipelineFilter === targetId) {
+          updatePipelineFilter('');
+        }
         setPlan((current) => (current?.pipeline_id === targetId ? null : current));
       },
       onError: (err) => setDeleteError(errorMessage(err)),
@@ -282,8 +370,29 @@ export function PipelinesRunsScreen({
     );
   };
 
+  const stageAction =
+    onNavigate || onSelectScreen
+      ? {
+          label: 'Review Approvals',
+          onClick: () =>
+            onNavigate
+              ? onNavigate({ screen: 'approvals', params: {} })
+              : onSelectScreen?.('approvals'),
+        }
+      : undefined;
+
   return (
     <div className="space-y-6">
+      <StageHandoffBar activeStage="pipelines" action={stageAction} />
+      {accessNotice && (
+        <PermissionNotice
+          title={accessNotice.title}
+          badge={accessNotice.badge}
+          className="print:hidden"
+        >
+          {accessNotice.body}
+        </PermissionNotice>
+      )}
       <section aria-labelledby="pipelines-heading" className="space-y-3 print:hidden">
         <InlineDisclosure open={showCreate} onOpenChange={setShowCreate}>
           {({ open, triggerProps, panelProps, toggle }) => (
@@ -292,21 +401,26 @@ export function PipelinesRunsScreen({
                 <h2 id="pipelines-heading" className="text-base font-semibold text-slate-900">
                   Pipelines
                 </h2>
-                <button
+                <ActionButton
                   {...triggerProps}
-                  type="button"
                   disabled={!canCreate}
+                  disabledReason="Creating pipelines requires the Operator or Admin role."
                   onClick={toggle}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0 disabled:opacity-50"
+                  icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                  className="rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
                 >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                   New Pipeline
-                </button>
+                </ActionButton>
               </div>
 
               {open && (
                 <div {...panelProps}>
-                  <CreatePipelineForm onDone={() => setShowCreate(false)} />
+                  <CreatePipelineForm
+                    initialPolicyId={selectedPolicyId}
+                    onNavigate={onNavigate}
+                    onSelectScreen={onSelectScreen}
+                    onDone={() => setShowCreate(false)}
+                  />
                 </div>
               )}
             </>
@@ -335,14 +449,31 @@ export function PipelinesRunsScreen({
               title="No pipelines yet"
               description={
                 !policiesQuery.isLoading && policies.length === 0
-                  ? 'Create and approve a de-identification policy before configuring your first pipeline.'
-                  : 'Create a pipeline to link a source connection, approved policy, and target sink.'
+                  ? canAuthorPolicies
+                    ? 'Create and approve a de-identification policy before configuring your first pipeline.'
+                    : 'An approved de-identification policy is required before a pipeline can be configured.'
+                  : canCreate
+                    ? 'Create a pipeline to link a source connection, approved policy, and target sink.'
+                    : 'Pipelines link a source connection, approved policy, and target sink.'
+              }
+              note={
+                policiesQuery.isLoading
+                  ? undefined
+                  : policies.length === 0
+                    ? !canAuthorPolicies
+                      ? formatRbacRequirement('policies:author', 'author policies')
+                      : !canCreate
+                        ? formatRbacRequirement('pipelines:manage', 'create pipelines')
+                        : undefined
+                    : !canCreate
+                      ? formatRbacRequirement('pipelines:manage', 'create pipelines')
+                      : undefined
               }
               action={
                 policiesQuery.isLoading
                   ? undefined
                   : policies.length === 0
-                    ? onSelectScreen
+                    ? canAuthorPolicies && onSelectScreen
                       ? {
                           label: 'Open Policy Editor',
                           onClick: () => onSelectScreen('policies'),
@@ -456,6 +587,7 @@ export function PipelinesRunsScreen({
                     <div className="flex items-center gap-1.5 shrink-0">
                       <OutlinedButton
                         disabled={!canCreate}
+                        disabledReason="Editing pipelines requires the Operator or Admin role."
                         onClick={() => {
                           setActionError(null);
                           setEditingScheduleId(null);
@@ -473,6 +605,7 @@ export function PipelinesRunsScreen({
                       <OutlinedButton
                         tone="danger"
                         disabled={!canCreate}
+                        disabledReason="Deleting pipelines requires the Operator or Admin role."
                         onClick={() => {
                           setDeleteError(null);
                           setDeleteTarget({ id: pipe.id, name: pipe.name });
@@ -488,6 +621,7 @@ export function PipelinesRunsScreen({
                     <ActionButton
                       tone="outlined"
                       disabled={!canDryRun}
+                      disabledReason={DRY_RUN_DISABLED_REASON}
                       pending={isPlanning}
                       pendingLabel="Planning…"
                       onClick={() => handleDryRun(pipe)}
@@ -501,6 +635,7 @@ export function PipelinesRunsScreen({
                     </ActionButton>
                     <ActionButton
                       disabled={!canStart}
+                      disabledReason="Starting a run requires the Operator or Admin role."
                       pending={isStarting}
                       pendingLabel="Starting…"
                       onClick={() => handleStart(pipe)}
@@ -615,7 +750,7 @@ export function PipelinesRunsScreen({
               value={pipelineFilter}
               onChange={(e) => {
                 setPinnedRunId(null);
-                setPipelineFilter(e.target.value);
+                updatePipelineFilter(e.target.value);
               }}
               className="h-8 rounded-lg px-2.5 text-xs min-w-[150px]"
             >
@@ -690,7 +825,9 @@ export function PipelinesRunsScreen({
               description={
                 hasActiveFilters
                   ? 'Clear or adjust the pipeline, status, or run ID filters above to view runs.'
-                  : 'Start a pipeline run above or enter a run ID to inspect partition progress, compliance reports, and column lineage.'
+                  : canStart
+                    ? 'Start a pipeline run above or enter a run ID to inspect partition progress, compliance reports, and column lineage.'
+                    : 'Enter a run ID above to inspect partition progress, compliance reports, and column lineage. Starting a run requires the Operator or Admin role.'
               }
             />
           }
@@ -1122,17 +1259,41 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   );
 }
 
-function CreatePipelineForm({ onDone }: { onDone: () => void }) {
-  const policies = usePolicies().data ?? [];
+function CreatePipelineForm({
+  initialPolicyId = null,
+  onNavigate,
+  onSelectScreen,
+  onDone,
+}: {
+  initialPolicyId?: string | null;
+  onNavigate?: (route: AppRoute) => boolean;
+  onSelectScreen?: (screen: ScreenId) => void;
+  onDone: () => void;
+}) {
+  const { hasPermission } = useSession();
+  const canAuthorPolicies = hasPermission('policies:author');
+  const policiesQuery = usePolicies();
+  const policies = policiesQuery.data ?? [];
   const create = useCreatePipeline();
   const [name, setName] = useState('');
-  const [policyId, setPolicyId] = useState('');
+  const [policyId, setPolicyId] = useState(() => initialPolicyId ?? '');
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
+  // Adopt a newly handed-off policy in place instead of remounting, so other route changes (such
+  // as opening a run, which drops `policyId` from the URL) never wipe a half-filled form.
+  const [handedOffPolicyId, setHandedOffPolicyId] = useState(initialPolicyId);
+  if (initialPolicyId !== handedOffPolicyId) {
+    setHandedOffPolicyId(initialPolicyId);
+    if (initialPolicyId && initialPolicyId !== policyId) {
+      setPolicyId(initialPolicyId);
+      setSelectedVersion(null);
+    }
+  }
   const [cron, setCron] = useState('');
   const [targetMode, setTargetMode] = useState<TargetMode | ''>('');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
   const [error, setError] = useState<string | null>(null);
 
+  const missingPolicies = !policiesQuery.isLoading && policies.length === 0;
   const policy = policies.find((p) => p.id === policyId) ?? policies[0];
   const approvedVersionsQuery = usePolicyVersions(policy?.id ?? null, 'approved');
   const approvedVersions = approvedVersionsQuery.data ?? [];
@@ -1175,6 +1336,27 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
       aria-label="Create pipeline"
       className="rounded-xl border border-slate-200 bg-slate-50 p-4 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs"
     >
+      {missingPolicies && (
+        <div
+          role="note"
+          className="sm:col-span-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-600 space-y-1.5"
+        >
+          <p>An approved de-identification policy is required before creating a pipeline.</p>
+          {canAuthorPolicies && onSelectScreen ? (
+            <button
+              type="button"
+              onClick={() => onSelectScreen('policies')}
+              className="font-semibold text-indigo-800 underline underline-offset-2 hover:text-indigo-900"
+            >
+              Open Policy Editor
+            </button>
+          ) : (
+            <p className="text-[11px] text-slate-500">
+              {formatRbacRequirement('policies:author', 'author policies')}
+            </p>
+          )}
+        </div>
+      )}
       <label className="block">
         <span className="font-medium text-slate-700">Pipeline name</span>
         <TextInput
@@ -1188,6 +1370,7 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
         <span className="font-medium text-slate-700">Policy</span>
         <Select
           value={policy?.id ?? ''}
+          disabled={policiesQuery.isLoading || policies.length === 0}
           onChange={(e) => {
             setPolicyId(e.target.value);
             setSelectedVersion(null);
@@ -1195,11 +1378,17 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
           }}
           className="mt-1 w-full rounded-md px-2 py-1"
         >
-          {policies.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name}
-            </option>
-          ))}
+          {policiesQuery.isLoading ? (
+            <option value="">Loading policies…</option>
+          ) : policies.length === 0 ? (
+            <option value="">No policies available</option>
+          ) : (
+            policies.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))
+          )}
         </Select>
       </label>
       <label className="block">
@@ -1278,11 +1467,31 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
             <span className="mt-1 block text-rose-700 font-medium">{cronValidation.error}</span>
           ))}
       </label>
-      {hasNoApprovedVersions && (
-        <p role="status" className="sm:col-span-2 text-amber-900 font-medium">
-          An approved policy version is required before creating a pipeline. Submit and approve a
-          version for this policy first.
-        </p>
+      {hasNoApprovedVersions && policy && (
+        <div className="sm:col-span-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-amber-900 space-y-2">
+          <p role="status" className="font-medium">
+            An approved policy version is required before creating a pipeline. Submit and approve a
+            version for this policy first.
+          </p>
+          {onNavigate && (
+            <div className="flex flex-wrap items-center gap-2">
+              <OutlinedButton
+                tone="primary"
+                onClick={() => onNavigate({ screen: 'policies', params: { policyId: policy.id } })}
+                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
+              >
+                Open Policy Editor
+              </OutlinedButton>
+              <OutlinedButton
+                tone="neutral"
+                onClick={() => onNavigate({ screen: 'approvals', params: { policyId: policy.id } })}
+                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
+              >
+                Open Approvals
+              </OutlinedButton>
+            </div>
+          )}
+        </div>
       )}
       {approvedVersionsQuery.error && (
         <div role="alert" className="sm:col-span-2 text-rose-700">
@@ -1301,7 +1510,11 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
         <ActionButton
           type="submit"
           disabled={
-            !policy || approvedVersionsQuery.isLoading || effectiveVersion === null || isCronInvalid
+            policiesQuery.isLoading ||
+            !policy ||
+            approvedVersionsQuery.isLoading ||
+            effectiveVersion === null ||
+            isCronInvalid
           }
           pending={create.isPending}
           pendingLabel="Creating…"
@@ -1340,9 +1553,13 @@ function RunDetail({
   const lineageQuery = useRunLineage(runId, committed);
   const abort = useAbortRun();
   const rerun = useStartRun();
+  const retryFailed = useRetryFailedPartitions();
   const [abortReason, setAbortReason] = useState('');
+  const [abortConfirming, setAbortConfirming] = useState(false);
   const [abortError, setAbortError] = useState<string | null>(null);
   const [rerunError, setRerunError] = useState<string | null>(null);
+  const [retryError, setRetryError] = useState<string | null>(null);
+  const [retryingPartitionId, setRetryingPartitionId] = useState<string | null>(null);
 
   if (runQuery.isLoading) {
     return (
@@ -1364,6 +1581,16 @@ function RunDetail({
   }
 
   const done = run.partitions.filter((p) => p.status === 'completed').length;
+  const activePartitions = run.partitions.filter(
+    (p) => p.status === 'leased' || p.status === 'pending',
+  ).length;
+  const partitionRowsWritten = run.partitions.reduce(
+    (sum, p) => sum + (p.write_manifest?.rows_out ?? 0),
+    0,
+  );
+  const writtenRows = partitionRowsWritten > 0 ? partitionRowsWritten : run.rows_out;
+  const failedPartitions = run.partitions.filter((p) => p.status === 'failed');
+  const canRetryFailed = run.status === 'failed' && failedPartitions.length > 0;
   const total = run.partitions.length;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
   const report = reportQuery.data;
@@ -1387,6 +1614,38 @@ function RunDetail({
           onRunStarted(created.id);
         },
         onError: (err) => setRerunError(errorMessage(err)),
+      },
+    );
+  };
+
+  const handleRetryAllFailed = () => {
+    setRetryError(null);
+    setRetryingPartitionId(null);
+    retryFailed.mutate(
+      { runId: run.id, body: {} },
+      {
+        onSuccess: () => {
+          announce(`Retried failed partitions on run ${run.id}`);
+        },
+        onError: (err) => setRetryError(errorMessage(err)),
+      },
+    );
+  };
+
+  const handleRetryPartition = (partitionId: string) => {
+    setRetryError(null);
+    setRetryingPartitionId(partitionId);
+    retryFailed.mutate(
+      { runId: run.id, body: { partition_ids: [partitionId] } },
+      {
+        onSuccess: () => {
+          setRetryingPartitionId(null);
+          announce(`Retried partition ${partitionId} on run ${run.id}`);
+        },
+        onError: (err) => {
+          setRetryingPartitionId(null);
+          setRetryError(errorMessage(err));
+        },
       },
     );
   };
@@ -1455,30 +1714,50 @@ function RunDetail({
             </span>
             {canRerunStatus && (
               <ActionButton
+                tone={canRetryFailed ? 'outlined' : 'primary'}
                 disabled={!canExecute || !run.pipeline_id}
+                disabledReason={
+                  !run.pipeline_id
+                    ? 'Cannot re-run because the parent pipeline was deleted.'
+                    : !canExecute
+                      ? 'Re-running a pipeline requires the Operator or Admin role.'
+                      : undefined
+                }
                 pending={rerun.isPending}
                 pendingLabel="Starting…"
                 onClick={handleRerun}
-                title={
-                  !run.pipeline_id
-                    ? 'Cannot re-run because the parent pipeline was deleted.'
-                    : undefined
-                }
                 icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
                 className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
               >
                 Re-run Pipeline
               </ActionButton>
             )}
+            {canRetryFailed && (
+              <ActionButton
+                tone="primary"
+                disabled={!canExecute || !run.stage_id || retryFailed.isPending}
+                pending={retryFailed.isPending && retryingPartitionId === null}
+                pendingLabel="Retrying…"
+                onClick={handleRetryAllFailed}
+                aria-label={`Retry Failed Partitions (${failedPartitions.length})`}
+                title={
+                  !run.stage_id ? 'Cannot retry because this run has no active stage.' : undefined
+                }
+                icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
+                className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+              >
+                Retry Failed ({failedPartitions.length})
+              </ActionButton>
+            )}
           </div>
         </div>
 
-        {rerunError && (
+        {(rerunError || retryError) && (
           <div
             role="alert"
             className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
           >
-            {rerunError}
+            {retryError ?? rerunError}
           </div>
         )}
 
@@ -1524,11 +1803,15 @@ function RunDetail({
                 <th scope="col" className="px-3 py-2 text-right">
                   Rows out
                 </th>
+                <th scope="col" className="px-3 py-2 text-right">
+                  Actions
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {run.partitions.map((p) => {
                 const isFailed = p.status === 'failed';
+                const canRetryRow = isFailed && run.status === 'failed';
                 return (
                   <tr key={p.id} className={isFailed ? 'bg-rose-50/70' : undefined}>
                     <td className="px-3 py-2 font-mono">{p.partition_id}</td>
@@ -1562,6 +1845,28 @@ function RunDetail({
                     <td className="px-3 py-2 text-right tabular-nums">
                       {p.write_manifest ? formatNumber(p.write_manifest.rows_out) : '—'}
                     </td>
+                    <td className="px-3 py-2 text-right whitespace-nowrap">
+                      {canRetryRow ? (
+                        <ActionButton
+                          tone="outlined-primary"
+                          disabled={!canExecute || !run.stage_id || retryFailed.isPending}
+                          pending={retryFailed.isPending && retryingPartitionId === p.partition_id}
+                          pendingLabel="Retrying…"
+                          onClick={() => handleRetryPartition(p.partition_id)}
+                          aria-label={`Retry partition ${p.partition_id}`}
+                          title={
+                            !run.stage_id
+                              ? 'Cannot retry because this run has no active stage.'
+                              : undefined
+                          }
+                          className="rounded-full px-2.5 py-1 text-xs font-semibold"
+                        >
+                          Retry
+                        </ActionButton>
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
+                    </td>
                   </tr>
                 );
               })}
@@ -1570,33 +1875,68 @@ function RunDetail({
         </ScrollableRegion>
 
         {canExecute && isRunActive(run) && (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <label htmlFor="abort-reason">Abort reason</label>
-            <TextInput
-              id="abort-reason"
-              value={abortReason}
-              onChange={(e) => setAbortReason(e.target.value)}
-              className="min-w-0 flex-1 w-full sm:w-auto sm:min-w-[200px] rounded-md px-2 py-1"
-            />
-            <ActionButton
-              tone="danger"
-              disabled={!abortReason.trim()}
-              pending={abort.isPending}
-              pendingLabel="Aborting…"
-              onClick={() =>
-                abort.mutate(
-                  { runId: run.id, body: { reason: abortReason.trim() } },
-                  { onError: (err) => setAbortError(errorMessage(err)) },
-                )
-              }
-              className="rounded-full px-2.5 py-1 text-xs font-semibold"
-            >
-              Abort Run
-            </ActionButton>
+          <div className="space-y-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <label htmlFor="abort-reason">Abort reason</label>
+              <TextInput
+                id="abort-reason"
+                value={abortReason}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setAbortReason(next);
+                  if (abortConfirming && !next.trim()) {
+                    setAbortConfirming(false);
+                  }
+                }}
+                className="min-w-0 flex-1 w-full sm:w-auto sm:min-w-[200px] rounded-md px-2 py-1"
+              />
+              <InlineConfirmAction
+                confirming={abortConfirming}
+                onConfirmingChange={(next) => {
+                  setAbortError(null);
+                  setAbortConfirming(next);
+                }}
+                triggerLabel="Abort Run"
+                triggerDisabled={!abortReason.trim() || abort.isPending}
+                confirmLabel="Confirm Abort"
+                confirmPendingLabel="Aborting…"
+                confirmGroupLabel={`Confirm aborting run ${run.id}`}
+                pending={abort.isPending}
+                onConfirm={async () => {
+                  setAbortError(null);
+                  try {
+                    await abort.mutateAsync({
+                      runId: run.id,
+                      body: { reason: abortReason.trim() },
+                    });
+                    setAbortConfirming(false);
+                  } catch (err) {
+                    setAbortError(errorMessage(err));
+                    throw err;
+                  }
+                }}
+                triggerClassName="inline-flex min-h-9 items-center gap-1.5 rounded-full bg-rose-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                confirmGroupClassName="basis-full w-full rounded-xl border border-rose-200 bg-rose-50/90 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+                confirmClassName="inline-flex min-h-9 items-center justify-center rounded-full bg-rose-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-800 disabled:opacity-50 transition-colors"
+                cancelClassName="inline-flex min-h-9 items-center justify-center rounded-full border border-outline bg-white px-3.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 transition-colors"
+                confirmSummary={
+                  <div className="flex items-center gap-2.5 min-w-0 text-xs text-rose-950">
+                    <AlertTriangle className="h-4 w-4 text-rose-700 shrink-0" aria-hidden="true" />
+                    <p className="min-w-0">
+                      <strong className="font-semibold">Abort active run?</strong>{' '}
+                      <span className="text-rose-900">
+                        {done} of {total} {total === 1 ? 'partition' : 'partitions'} completed ·{' '}
+                        {activePartitions} active · {formatNumber(writtenRows)} rows written.
+                      </span>
+                    </p>
+                  </div>
+                }
+              />
+            </div>
             {abortError && (
-              <span role="alert" className="text-rose-700">
+              <div role="alert" className="text-rose-700">
                 {abortError}
-              </span>
+              </div>
             )}
           </div>
         )}

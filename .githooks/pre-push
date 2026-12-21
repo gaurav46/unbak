@@ -32,7 +32,9 @@ require_pyyaml() {
 check_rust=0
 check_fuzz=0
 check_ui=0
+check_ui_api_schema=0
 check_workflows=0
+check_release_version=0
 check_helm=0
 
 record_path() {
@@ -53,6 +55,16 @@ record_path() {
     case "$path" in
         ui/*)
             check_ui=1
+            ;;
+    esac
+    case "$path" in
+        ui/src/api/openapi.json|ui/src/api/generated/schema.ts|ui/package.json|ui/package-lock.json)
+            check_ui_api_schema=1
+            ;;
+    esac
+    case "$path" in
+        Cargo.toml|deploy/helm/unbak/Chart.yaml|ui/package.json|ui/package-lock.json|.github/scripts/check_release_version.py)
+            check_release_version=1
             ;;
     esac
     case "$path" in
@@ -97,10 +109,21 @@ fi
 
 if [ "$check_workflows" -eq 1 ] || [ "$check_helm" -eq 1 ]; then
     require_pyyaml
+elif [ "$check_release_version" -eq 1 ]; then
+    require_cmd python3 "Install Python 3.10+ (see docs/DEVELOPMENT.md)."
 fi
 
 if [ "$check_helm" -eq 1 ]; then
     require_cmd "${HELM_BIN:-helm}" "Install Helm 3 (v3.17.2 or compatible) or set HELM_BIN to its path (see docs/DEVELOPMENT.md)."
+fi
+
+if [ "$check_release_version" -eq 1 ] || [ "$check_workflows" -eq 1 ]; then
+    echo "pre-push: checking release manifest versions..."
+    if ! python3 .github/scripts/check_release_version.py; then
+        echo "pre-push: release manifest version check failed." >&2
+        echo "Fix manifest version mismatch and re-run: python3 .github/scripts/check_release_version.py" >&2
+        exit 1
+    fi
 fi
 
 if [ "$check_rust" -eq 1 ]; then
@@ -144,13 +167,41 @@ if [ "$check_fuzz" -eq 1 ] && [ -f fuzz/Cargo.toml ]; then
     fi
 fi
 
-if [ "$check_ui" -eq 1 ]; then
+if [ "$check_ui" -eq 1 ] || [ "$check_ui_api_schema" -eq 1 ]; then
     require_cmd npm "Install Node.js 22+ and UI dependencies with: (cd ui && npm ci)"
     if [ ! -d ui/node_modules ]; then
         echo "pre-push: ui/node_modules is missing." >&2
         echo "Install UI dependencies with: (cd ui && npm ci) (or bash .agents/install.sh)" >&2
         exit 1
     fi
+fi
+
+if [ "$check_ui_api_schema" -eq 1 ]; then
+    echo "pre-push: checking UI OpenAPI generated schema..."
+    tmp_base="${TMPDIR:-/tmp}"
+    tmp_base="${tmp_base%/}"
+    schema_tmp_dir="$(mktemp -d "${tmp_base:-/}/unbak-openapi-schema.XXXXXX")"
+    schema_tmp_dir="$(cd "$schema_tmp_dir" && pwd)"
+    cleanup_schema_tmp() {
+        rm -rf "${schema_tmp_dir:-}"
+    }
+    trap cleanup_schema_tmp EXIT
+    schema_tmp="${schema_tmp_dir}/schema.ts"
+    if ! (cd ui && npm exec --no -- openapi-typescript src/api/openapi.json -o "$schema_tmp"); then
+        echo "pre-push: failed to generate UI OpenAPI schema." >&2
+        echo "Re-run: (cd ui && npm run gen:api)" >&2
+        exit 1
+    fi
+    if ! cmp -s "$schema_tmp" ui/src/api/generated/schema.ts; then
+        echo "pre-push: ui/src/api/generated/schema.ts is stale." >&2
+        echo "Regenerate it and commit the update: (cd ui && npm run gen:api)" >&2
+        exit 1
+    fi
+    cleanup_schema_tmp
+    trap - EXIT
+fi
+
+if [ "$check_ui" -eq 1 ]; then
     echo "pre-push: running UI typecheck..."
     if ! (cd ui && npm run typecheck); then
         echo "pre-push: UI typecheck failed." >&2
@@ -174,11 +225,6 @@ if [ "$check_workflows" -eq 1 ]; then
     if ! python3 .github/scripts/check_container_pins.py; then
         echo "pre-push: container image digest pin check failed." >&2
         echo "Fix container digest pins and re-run: python3 .github/scripts/check_container_pins.py" >&2
-        exit 1
-    fi
-    if ! python3 .github/scripts/check_release_version.py; then
-        echo "pre-push: release manifest version check failed." >&2
-        echo "Fix manifest version mismatch and re-run: python3 .github/scripts/check_release_version.py" >&2
         exit 1
     fi
     if ! python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v; then

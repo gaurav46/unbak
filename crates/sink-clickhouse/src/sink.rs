@@ -107,6 +107,10 @@ pub struct ClickHouseConfig {
     /// (such as `WorkerRunner`) should ensure
     /// `target_insert_bytes + (channel_capacity + 1) * max_batch_bytes <= worker_byte_budget`
     /// (or set `target_insert_bytes = 1` for uncoalesced single-block inserts).
+    ///
+    /// [`ClickHouseSink`]'s `Sink::write` returns a non-retryable [`Error::InvalidInput`] when
+    /// `min(target_insert_bytes, batch_budget_bytes)` equals the worker budget capacity, because
+    /// reserving the whole budget up front waits forever on producers that hold permits.
     pub target_insert_bytes: usize,
     /// HTTP timeout applied to each ClickHouse request.
     pub request_timeout: Duration,
@@ -277,7 +281,7 @@ impl PendingPayload {
             flush_threshold.min(budget_capacity).max(required_len)
         };
 
-        if self.is_empty() && flush_threshold <= budget_capacity {
+        if self.is_empty() && flush_threshold < budget_capacity {
             // Acquire the full flush reservation atomically while holding 0 permits. Subsequent
             // blocks in this flush never block on `ctx.budget()`, eliminating hold-and-wait
             // deadlocks across concurrent partitions and bounded worker channels.
@@ -290,7 +294,8 @@ impl PendingPayload {
                 acquire_cancellable_with_in_flight(ctx, upfront, in_flight, totals).await?;
             self.push_permit(permit)?;
         } else {
-            // When `flush_threshold > budget_capacity` (tight worker budget), acquire only the
+            // When `flush_threshold > budget_capacity` (tight worker budget; `write` rejects
+            // `flush_threshold == budget_capacity` up front), acquire only the
             // mandatory bytes needed for `required_len`, plus any speculative doubling headroom
             // available without blocking (clamped to `budget_capacity`).
             let desired_cap = if self.payload.capacity() < required_len {
@@ -343,6 +348,29 @@ impl PendingPayload {
 
         Ok(())
     }
+}
+
+/// Reject a flush threshold equal to the worker [`ByteBudget`](unbak_core::ByteBudget) capacity.
+///
+/// With `flush_threshold == budget_capacity` the up-front flush reservation would claim the whole
+/// budget. Any upstream producer that holds permits for queued batches (such as `WorkerRunner`'s
+/// bounded channel) can only release them once this sink reads more input, so the reservation
+/// would wait forever (hold-and-wait). Fail fast with a non-retryable error instead.
+/// `flush_threshold < budget_capacity` keeps the up-front path and `flush_threshold >
+/// budget_capacity` uses incremental reservation, so both stay allowed.
+fn check_flush_threshold_fits_budget(flush_threshold: usize, budget_capacity: usize) -> Result<()> {
+    if flush_threshold == budget_capacity {
+        return Err(Error::data(
+            "sink-clickhouse::write",
+            format!(
+                "flush threshold min(target_insert_bytes, batch_budget_bytes) ({flush_threshold}) \
+                 must not equal the worker ByteBudget capacity ({budget_capacity}): reserving the \
+                 whole budget up front deadlocks against upstream producers holding permits; size \
+                 target_insert_bytes + (channel_capacity + 1) * max_batch_bytes <= budget capacity"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 struct CompletedFlush {
@@ -803,6 +831,7 @@ impl ClickHouseSink {
             .config
             .target_insert_bytes
             .min(self.config.batch_budget_bytes);
+        check_flush_threshold_fits_budget(flush_threshold, budget_capacity)?;
 
         let mut totals = WriteTotals::default();
         let mut pending = PendingPayload::default();

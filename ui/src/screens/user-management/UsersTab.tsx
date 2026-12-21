@@ -9,7 +9,7 @@ import {
   type KeyboardEvent,
   type RefObject,
 } from 'react';
-import { ChevronUp, KeyRound, MoreVertical, UserPlus } from 'lucide-react';
+import { ChevronUp, KeyRound, MoreVertical, Search, UserPlus, Users } from 'lucide-react';
 import { apiCall, errorMessage } from '../../api/client';
 import {
   useCreateUser,
@@ -30,9 +30,17 @@ import type {
   RoleRecord,
   UserProfile,
 } from '../../api/types';
-import { Checkbox, OutlinedButton, Select, TextInput } from '../../components/FormControls';
+import { AsyncSection } from '../../components/AsyncSection';
+import { EmptyState } from '../../components/EmptyState';
+import {
+  ActionButton,
+  Checkbox,
+  OutlinedButton,
+  Select,
+  TextInput,
+} from '../../components/FormControls';
 import { InlineDisclosure } from '../../components/InlineDisclosure';
-import { LoadingStatus } from '../../components/LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { formatRoleLabel } from '../../context/SessionContext';
 import { formatTimestamp } from '../../lib/format';
@@ -43,7 +51,6 @@ import {
   InlineErrorAlert,
   KpiCard,
   PermissionOverridesEditor,
-  TabFeedbackBanner,
   computeLocalEffectivePermissions,
   groupPermissions,
   hasFullAdminPermissions,
@@ -63,9 +70,15 @@ export interface UsersTabProps {
   currentUserId: string;
   callerPermissions: readonly Permission[];
   permissions: readonly PermissionInfo[];
+  selectedUserId?: string | null;
 }
 
-export function UsersTab({ currentUserId, callerPermissions, permissions }: UsersTabProps) {
+export function UsersTab({
+  currentUserId,
+  callerPermissions,
+  permissions,
+  selectedUserId = null,
+}: UsersTabProps) {
   const usersHeadingId = useId();
   const usersQuery = useUsers(true);
   const rolesQuery = useRoles(true);
@@ -200,342 +213,410 @@ export function UsersTab({ currentUserId, callerPermissions, permissions }: User
     setResetUserId(null);
   };
 
-  if (usersQuery.isLoading) {
-    return (
-      <LoadingStatus as="p" className="text-sm text-slate-600">
-        Loading user directory…
-      </LoadingStatus>
-    );
-  }
-  if (usersQuery.error) {
-    return (
-      <QueryErrorBanner
-        error={usersQuery.error}
-        title="Unable to load users."
-        fallback="Could not load users."
-        onRetry={() => void usersQuery.refetch()}
-        isRetrying={usersQuery.isFetching}
-      />
-    );
-  }
+  const hasActiveFilters = Boolean(search.trim() || statusFilter !== 'all' || roleFilter !== 'all');
 
   return (
-    <div className="space-y-4">
-      <h2 id={usersHeadingId} className="sr-only">
-        User accounts
-      </h2>
+    <AsyncSection
+      isLoading={usersQuery.isLoading}
+      error={usersQuery.error}
+      onRetry={() => void usersQuery.refetch()}
+      isRetrying={usersQuery.isFetching}
+      loadingLabel="Loading user directory…"
+      errorTitle="Unable to load users."
+      errorFallback="Could not load users."
+    >
+      <div className="space-y-4">
+        <h2 id={usersHeadingId} className="sr-only">
+          User accounts
+        </h2>
 
-      {/* KPI Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        <KpiCard label="Total users" value={String(users.length)} />
-        <KpiCard label="Active accounts" value={String(activeCount)} />
-        <KpiCard label="Active sessions" value={String(totalSessions)} />
-        <KpiCard label="Available roles" value={String(roles.length)} />
-      </div>
+        {/* KPI Strip */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <KpiCard label="Total users" value={String(users.length)} />
+          <KpiCard label="Active accounts" value={String(activeCount)} />
+          <KpiCard label="Active sessions" value={String(totalSessions)} />
+          <KpiCard
+            label="Available roles"
+            value={rolesQuery.isLoading || rolesQuery.error ? '—' : String(roles.length)}
+          />
+        </div>
 
-      <InlineDisclosure open={showCreateForm} onOpenChange={setShowCreateForm}>
-        {({ open, triggerProps, panelProps, toggle }) => (
-          <>
-            {/* Filter & Actions Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4">
-              <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
-                <TextInput
-                  type="search"
-                  aria-label="Search users"
-                  placeholder="Search username, name, or role…"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  className="w-full sm:w-64 rounded-lg px-3 py-2 text-sm"
-                />
-                <Select
-                  aria-label="Filter by status"
-                  value={statusFilter}
-                  onChange={(e) => setStatusFilter(e.target.value as 'all' | 'active' | 'inactive')}
-                  className="rounded-lg px-3 py-2 text-sm"
-                >
-                  <option value="all">All statuses</option>
-                  <option value="active">Active only</option>
-                  <option value="inactive">Inactive only</option>
-                </Select>
-                <Select
-                  aria-label="Filter by role"
-                  value={roleFilter}
-                  onChange={(e) => setRoleFilter(e.target.value)}
-                  className="rounded-lg px-3 py-2 text-sm"
-                >
-                  <option value="all">All roles</option>
-                  {roles.map((r) => (
-                    <option key={r.id} value={r.name}>
-                      {r.display_name}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-
-              <button
-                {...triggerProps}
-                type="button"
-                onClick={() => {
-                  toggle();
-                  setFeedback(null);
-                }}
-                className="inline-flex min-h-10 items-center gap-2 rounded-full bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700"
-              >
-                <UserPlus className="h-4 w-4" aria-hidden="true" />
-                {open ? 'Close form' : 'New user'}
-              </button>
-            </div>
-
-            <TabFeedbackBanner feedback={feedback} bannerRef={feedbackRef} />
-
-            {open && (
-              <div {...panelProps}>
-                <CreateUserForm
-                  roles={roles}
-                  permissions={permissions}
-                  callerPermissions={callerPermissions}
-                  pqcKeys={pqcKeys}
-                  pending={createUser.isPending}
-                  onSubmit={async (payload) => {
-                    const created = await createUser.mutateAsync(payload);
-                    setShowCreateForm(false);
-                    setFeedback({
-                      kind: 'ok',
-                      text: `Created user ${created.username}.`,
-                    });
-                  }}
-                  onCancel={() => setShowCreateForm(false)}
-                />
-              </div>
-            )}
-          </>
+        {rolesQuery.error && (
+          <QueryErrorBanner
+            error={rolesQuery.error}
+            title="Unable to load roles."
+            fallback="Could not load available roles. Role filters and role assignment lists are unavailable."
+            onRetry={() => void rolesQuery.refetch()}
+            isRetrying={rolesQuery.isFetching}
+          />
         )}
-      </InlineDisclosure>
 
-      {/* Users List */}
-      <section className="space-y-3" aria-labelledby={usersHeadingId}>
-        {filteredUsers.length === 0 ? (
-          <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-600">
-            No user accounts match the current filters.
-          </div>
-        ) : (
-          filteredUsers.map((u) => {
-            const isSelf = u.id === currentUserId;
-            const isEditing = editingUserId === u.id;
-            const isResetting = resetUserId === u.id;
-            const rowPendingAction = pendingAction?.userId === u.id ? pendingAction : null;
-            const actionPending =
-              (rowPendingAction?.kind === 'revoke_sessions' && revokeSessions.isPending) ||
-              (rowPendingAction?.kind === 'deactivate' && updateUser.isPending) ||
-              (rowPendingAction?.kind === 'delete' && deleteUser.isPending);
+        <InlineDisclosure open={showCreateForm} onOpenChange={setShowCreateForm}>
+          {({ open, triggerProps, panelProps, toggle }) => (
+            <>
+              <div>
+                {/* Filter & Actions Bar */}
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
+                  <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
+                    <TextInput
+                      type="search"
+                      aria-label="Search users"
+                      placeholder="Search username, name, or role…"
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                      className="w-full sm:w-64 rounded-lg px-3 py-2 text-sm"
+                    />
+                    <Select
+                      aria-label="Filter by status"
+                      value={statusFilter}
+                      onChange={(e) =>
+                        setStatusFilter(e.target.value as 'all' | 'active' | 'inactive')
+                      }
+                      className="rounded-lg px-3 py-2 text-sm"
+                    >
+                      <option value="all">All statuses</option>
+                      <option value="active">Active only</option>
+                      <option value="inactive">Inactive only</option>
+                    </Select>
+                    <Select
+                      aria-label="Filter by role"
+                      value={roleFilter}
+                      onChange={(e) => setRoleFilter(e.target.value)}
+                      className="rounded-lg px-3 py-2 text-sm"
+                    >
+                      <option value="all">All roles</option>
+                      {roles.map((r) => (
+                        <option key={r.id} value={r.name}>
+                          {r.display_name}
+                        </option>
+                      ))}
+                    </Select>
+                  </div>
 
-            return (
-              <InlineDisclosure
-                key={u.id}
-                open={isEditing}
-                onOpenChange={(next) => {
-                  setEditingUserId(next ? u.id : null);
-                  if (next) {
-                    setResetUserId(null);
-                    setPendingAction(null);
-                  }
-                }}
-              >
-                {(editDisclosure) => (
-                  <article
-                    aria-label={`User ${u.username}`}
-                    className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3"
+                  <ActionButton
+                    {...triggerProps}
+                    tone="primary"
+                    icon={<UserPlus className="h-4 w-4" aria-hidden="true" />}
+                    onClick={() => {
+                      toggle();
+                      setFeedback(null);
+                    }}
+                    className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
                   >
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h3 className="text-base font-semibold text-slate-900">
-                            {u.display_name}
-                          </h3>
-                          <span className="font-mono text-xs text-slate-500">@{u.username}</span>
-                          <span
-                            className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
-                              u.active
-                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                                : 'bg-slate-100 text-slate-600 border border-slate-200'
-                            }`}
-                          >
-                            {u.active ? 'Active' : 'Inactive'}
-                          </span>
-                          {isSelf && (
-                            <span className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-xs font-semibold text-indigo-800">
-                              You
-                            </span>
-                          )}
-                        </div>
+                    {open ? 'Close form' : 'New user'}
+                  </ActionButton>
+                </div>
 
-                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                          {u.roles.map((r) => (
+                <LiveStatusRegion
+                  message={feedback?.text ?? null}
+                  tone={feedback?.kind === 'err' ? 'error' : 'success'}
+                  onDismiss={() => setFeedback(null)}
+                  statusRef={feedbackRef}
+                  testId="users-status-region"
+                  alertTestId="users-alert-region"
+                  className="mt-4"
+                />
+              </div>
+
+              {open && (
+                <div {...panelProps}>
+                  <CreateUserForm
+                    roles={roles}
+                    permissions={permissions}
+                    callerPermissions={callerPermissions}
+                    pqcKeys={pqcKeys}
+                    pqcKeysError={pqcKeysQuery.error}
+                    pqcKeysLoading={pqcKeysQuery.isLoading}
+                    pqcKeysFetching={pqcKeysQuery.isFetching}
+                    onRetryPqcKeys={() => void pqcKeysQuery.refetch()}
+                    pending={createUser.isPending}
+                    onSubmit={async (payload) => {
+                      const created = await createUser.mutateAsync(payload);
+                      setShowCreateForm(false);
+                      setFeedback({
+                        kind: 'ok',
+                        text: `Created user ${created.username}.`,
+                      });
+                    }}
+                    onCancel={() => setShowCreateForm(false)}
+                  />
+                </div>
+              )}
+            </>
+          )}
+        </InlineDisclosure>
+
+        {/* Users List */}
+        <section className="space-y-3" aria-labelledby={usersHeadingId}>
+          {filteredUsers.length === 0 ? (
+            <EmptyState
+              icon={hasActiveFilters ? Search : Users}
+              title={
+                hasActiveFilters
+                  ? 'No user accounts match the current filters.'
+                  : 'No user accounts registered yet.'
+              }
+              description={
+                hasActiveFilters
+                  ? 'Adjust your search term, status, or role filter, or reset filters to view all user accounts.'
+                  : 'Create a local user account to grant console access.'
+              }
+              action={
+                hasActiveFilters
+                  ? {
+                      label: 'Reset filters',
+                      onClick: () => {
+                        setSearch('');
+                        setStatusFilter('all');
+                        setRoleFilter('all');
+                      },
+                    }
+                  : {
+                      label: 'New user',
+                      onClick: () => {
+                        setShowCreateForm(true);
+                        setFeedback(null);
+                      },
+                    }
+              }
+            />
+          ) : (
+            filteredUsers.map((u) => {
+              const isSelf = u.id === currentUserId;
+              const isSelected = selectedUserId === u.id;
+              const isEditing = editingUserId === u.id;
+              const isResetting = resetUserId === u.id;
+              const rowPendingAction = pendingAction?.userId === u.id ? pendingAction : null;
+              const actionPending =
+                (rowPendingAction?.kind === 'revoke_sessions' && revokeSessions.isPending) ||
+                (rowPendingAction?.kind === 'deactivate' && updateUser.isPending) ||
+                (rowPendingAction?.kind === 'delete' && deleteUser.isPending);
+
+              return (
+                <InlineDisclosure
+                  key={u.id}
+                  open={isEditing}
+                  onOpenChange={(next) => {
+                    setEditingUserId(next ? u.id : null);
+                    if (next) {
+                      setResetUserId(null);
+                      setPendingAction(null);
+                    }
+                  }}
+                >
+                  {(editDisclosure) => (
+                    <article
+                      aria-label={`User ${u.username}`}
+                      data-selected={isSelected ? 'true' : undefined}
+                      className={`rounded-xl border bg-white p-4 space-y-3 transition-colors ${
+                        isSelected
+                          ? 'border-indigo-500 ring-2 ring-indigo-200 bg-indigo-50/30'
+                          : 'border-slate-200'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="text-base font-semibold text-slate-900">
+                              {u.display_name}
+                            </h3>
+                            <span className="font-mono text-xs text-slate-500">@{u.username}</span>
                             <span
-                              key={r}
-                              className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-700"
-                            >
-                              {formatRoleLabel(r)}
-                            </span>
-                          ))}
-                          {u.permission_overrides.map((ov) => (
-                            <span
-                              key={ov.permission}
-                              title={ov.reason || `${ov.effect} ${ov.permission}`}
-                              className={`rounded-lg px-2 py-0.5 font-mono text-[11px] font-medium border ${
-                                ov.effect === 'grant'
-                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                  : 'bg-rose-50 text-rose-800 border-rose-200'
+                              className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
+                                u.active
+                                  ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                  : 'bg-slate-100 text-slate-600 border border-slate-200'
                               }`}
                             >
-                              {ov.effect === 'grant' ? '+' : '−'}
-                              {ov.permission}
+                              {u.active ? 'Active' : 'Inactive'}
                             </span>
-                          ))}
+                            {isSelf && (
+                              <span className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-xs font-semibold text-indigo-800">
+                                You
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                            {u.roles.map((r) => (
+                              <span
+                                key={r}
+                                className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-700"
+                              >
+                                {formatRoleLabel(r)}
+                              </span>
+                            ))}
+                            {u.permission_overrides.map((ov) => (
+                              <span
+                                key={ov.permission}
+                                title={ov.reason || `${ov.effect} ${ov.permission}`}
+                                className={`rounded-lg px-2 py-0.5 font-mono text-[11px] font-medium border ${
+                                  ov.effect === 'grant'
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                    : 'bg-rose-50 text-rose-800 border-rose-200'
+                                }`}
+                              >
+                                {ov.effect === 'grant' ? '+' : '−'}
+                                {ov.permission}
+                              </span>
+                            ))}
+                          </div>
+
+                          <div className="text-xs text-slate-500">
+                            {u.permissions.length} effective permissions · {u.active_sessions}{' '}
+                            active session(s) · Created {formatTimestamp(u.created_at)}
+                          </div>
                         </div>
 
-                        <div className="text-xs text-slate-500">
-                          {u.permissions.length} effective permissions · {u.active_sessions} active
-                          session(s) · Created {formatTimestamp(u.created_at)}
-                        </div>
+                        {rowPendingAction ? (
+                          <UserActionConfirmationBar
+                            user={u}
+                            kind={rowPendingAction.kind}
+                            pending={actionPending}
+                            onConfirm={() =>
+                              void handleConfirmPendingAction(u, rowPendingAction.kind)
+                            }
+                            onCancel={() => cancelPendingAction(u.id)}
+                          />
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <OutlinedButton
+                              {...editDisclosure.triggerProps}
+                              tone={isEditing ? 'primary' : 'neutral'}
+                              onClick={editDisclosure.toggle}
+                              className={`inline-flex min-h-9 items-center gap-1 rounded-full px-3.5 py-1.5 text-xs font-semibold ${
+                                isEditing ? 'bg-indigo-50! text-indigo-900' : ''
+                              }`}
+                            >
+                              {isEditing && (
+                                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                              )}
+                              {isEditing ? 'Close editor' : 'Edit access'}
+                            </OutlinedButton>
+
+                            <UserRowActionMenu
+                              user={u}
+                              isSelf={isSelf}
+                              activatePending={updateUser.isPending}
+                              triggerRef={(el) => {
+                                if (el) moreTriggerRefs.current.set(u.id, el);
+                                else moreTriggerRefs.current.delete(u.id);
+                              }}
+                              onResetPassword={() => {
+                                setEditingUserId(null);
+                                setPendingAction(null);
+                                setResetUserId(u.id);
+                              }}
+                              onRevokeSessions={() => {
+                                setEditingUserId(null);
+                                setResetUserId(null);
+                                setPendingAction({ userId: u.id, kind: 'revoke_sessions' });
+                              }}
+                              onDeactivate={() => {
+                                setEditingUserId(null);
+                                setResetUserId(null);
+                                setPendingAction({ userId: u.id, kind: 'deactivate' });
+                              }}
+                              onActivate={() => {
+                                setEditingUserId(null);
+                                setResetUserId(null);
+                                setPendingAction(null);
+                                void handleToggleActive(u);
+                              }}
+                              onDelete={() => {
+                                setEditingUserId(null);
+                                setResetUserId(null);
+                                setPendingAction({ userId: u.id, kind: 'delete' });
+                              }}
+                            />
+                          </div>
+                        )}
                       </div>
 
-                      {rowPendingAction ? (
-                        <UserActionConfirmationBar
-                          user={u}
-                          kind={rowPendingAction.kind}
-                          pending={actionPending}
-                          onConfirm={() =>
-                            void handleConfirmPendingAction(u, rowPendingAction.kind)
-                          }
-                          onCancel={() => cancelPendingAction(u.id)}
-                        />
-                      ) : (
-                        <div className="flex flex-wrap items-center gap-2">
-                          <OutlinedButton
-                            {...editDisclosure.triggerProps}
-                            tone={isEditing ? 'primary' : 'neutral'}
-                            onClick={editDisclosure.toggle}
-                            className={`inline-flex min-h-9 items-center gap-1 rounded-full px-3.5 py-1.5 text-xs font-semibold ${
-                              isEditing ? 'bg-indigo-50! text-indigo-900' : ''
-                            }`}
-                          >
-                            {isEditing && <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />}
-                            {isEditing ? 'Close editor' : 'Edit access'}
-                          </OutlinedButton>
-
-                          <UserRowActionMenu
+                      {editDisclosure.open && (
+                        <div {...editDisclosure.panelProps}>
+                          <EditUserAccessPanel
                             user={u}
                             isSelf={isSelf}
-                            activatePending={updateUser.isPending}
-                            triggerRef={(el) => {
-                              if (el) moreTriggerRefs.current.set(u.id, el);
-                              else moreTriggerRefs.current.delete(u.id);
-                            }}
-                            onResetPassword={() => {
+                            roles={roles}
+                            permissions={permissions}
+                            callerPermissions={callerPermissions}
+                            pending={updateUser.isPending}
+                            onSave={async (body) => {
+                              const updated = await updateUser.mutateAsync({
+                                userId: u.id,
+                                body,
+                              });
                               setEditingUserId(null);
-                              setPendingAction(null);
-                              setResetUserId(u.id);
+                              setFeedback({
+                                kind: 'ok',
+                                text: `Updated access for ${updated.username} (${updated.permissions.length} effective permissions).`,
+                              });
                             }}
-                            onRevokeSessions={() => {
-                              setEditingUserId(null);
-                              setResetUserId(null);
-                              setPendingAction({ userId: u.id, kind: 'revoke_sessions' });
-                            }}
-                            onDeactivate={() => {
-                              setEditingUserId(null);
-                              setResetUserId(null);
-                              setPendingAction({ userId: u.id, kind: 'deactivate' });
-                            }}
-                            onActivate={() => {
-                              setEditingUserId(null);
-                              setResetUserId(null);
-                              setPendingAction(null);
-                              void handleToggleActive(u);
-                            }}
-                            onDelete={() => {
-                              setEditingUserId(null);
-                              setResetUserId(null);
-                              setPendingAction({ userId: u.id, kind: 'delete' });
-                            }}
+                            onCancel={() => setEditingUserId(null)}
                           />
                         </div>
                       )}
-                    </div>
 
-                    {editDisclosure.open && (
-                      <div {...editDisclosure.panelProps}>
-                        <EditUserAccessPanel
+                      {isResetting && (
+                        <ResetPasswordPanel
                           user={u}
-                          isSelf={isSelf}
-                          roles={roles}
-                          permissions={permissions}
-                          callerPermissions={callerPermissions}
-                          pending={updateUser.isPending}
-                          onSave={async (body) => {
-                            const updated = await updateUser.mutateAsync({
+                          pqcKeys={pqcKeys}
+                          pqcKeysError={pqcKeysQuery.error}
+                          pqcKeysLoading={pqcKeysQuery.isLoading}
+                          pqcKeysFetching={pqcKeysQuery.isFetching}
+                          onRetryPqcKeys={() => void pqcKeysQuery.refetch()}
+                          pending={resetPassword.isPending}
+                          onSubmit={async (newPassword) => {
+                            if (!pqcKeys) {
+                              throw new Error(
+                                pqcKeysQuery.error
+                                  ? 'Encryption key failed to load. Retry loading the encryption key first.'
+                                  : 'PQC keys are still loading.',
+                              );
+                            }
+                            const [initialChallengeRes, { encapsulateChallengedPassword }] =
+                              await Promise.all([
+                                apiCall('post', '/crypto/pqc-challenge'),
+                                import('../../lib/pqcKem'),
+                              ]);
+                            let challengeRes = initialChallengeRes;
+                            const activeKeys =
+                              pqcKeys.credential_kem.key_id === challengeRes.key_id
+                                ? pqcKeys
+                                : await apiCall('get', '/crypto/pqc-keys');
+                            if (activeKeys.credential_kem.key_id !== challengeRes.key_id) {
+                              challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+                            }
+                            const env = await encapsulateChallengedPassword(
+                              activeKeys.credential_kem,
+                              `users.reset-password:${u.id}`,
+                              challengeRes.challenge,
+                              newPassword,
+                            );
+                            const res = await resetPassword.mutateAsync({
                               userId: u.id,
-                              body,
+                              body: { pqc_encrypted_password: env },
                             });
-                            setEditingUserId(null);
+                            setResetUserId(null);
+                            shouldFocusFeedbackRef.current = true;
                             setFeedback({
                               kind: 'ok',
-                              text: `Updated access for ${updated.username} (${updated.permissions.length} effective permissions).`,
+                              text: `Reset password for ${u.username} and revoked ${res.revoked_count} active session(s).`,
                             });
                           }}
-                          onCancel={() => setEditingUserId(null)}
+                          onCancel={() => closeResetPanel(u.id)}
                         />
-                      </div>
-                    )}
-
-                    {isResetting && (
-                      <ResetPasswordPanel
-                        user={u}
-                        pqcKeys={pqcKeys}
-                        pending={resetPassword.isPending}
-                        onSubmit={async (newPassword) => {
-                          if (!pqcKeys) throw new Error('PQC keys are still loading.');
-                          const [initialChallengeRes, { encapsulateChallengedPassword }] =
-                            await Promise.all([
-                              apiCall('post', '/crypto/pqc-challenge'),
-                              import('../../lib/pqcKem'),
-                            ]);
-                          let challengeRes = initialChallengeRes;
-                          const activeKeys =
-                            pqcKeys.credential_kem.key_id === challengeRes.key_id
-                              ? pqcKeys
-                              : await apiCall('get', '/crypto/pqc-keys');
-                          if (activeKeys.credential_kem.key_id !== challengeRes.key_id) {
-                            challengeRes = await apiCall('post', '/crypto/pqc-challenge');
-                          }
-                          const env = await encapsulateChallengedPassword(
-                            activeKeys.credential_kem,
-                            `users.reset-password:${u.id}`,
-                            challengeRes.challenge,
-                            newPassword,
-                          );
-                          const res = await resetPassword.mutateAsync({
-                            userId: u.id,
-                            body: { pqc_encrypted_password: env },
-                          });
-                          setResetUserId(null);
-                          shouldFocusFeedbackRef.current = true;
-                          setFeedback({
-                            kind: 'ok',
-                            text: `Reset password for ${u.username} and revoked ${res.revoked_count} active session(s).`,
-                          });
-                        }}
-                        onCancel={() => closeResetPanel(u.id)}
-                      />
-                    )}
-                  </article>
-                )}
-              </InlineDisclosure>
-            );
-          })
-        )}
-      </section>
-    </div>
+                      )}
+                    </article>
+                  )}
+                </InlineDisclosure>
+              );
+            })
+          )}
+        </section>
+      </div>
+    </AsyncSection>
   );
 }
 
@@ -776,29 +857,30 @@ function UserActionConfirmationBar({
       groupLabel: string;
       message: string;
       confirmLabel: string;
-      confirmClassName: string;
+      pendingLabel: string;
+      tone: 'primary' | 'danger';
     }
   > = {
     revoke_sessions: {
       groupLabel: `Confirm revoke sessions for ${user.username}`,
       message: `Revoke ${user.active_sessions} active session(s) for ${user.display_name}?`,
       confirmLabel: 'Confirm revoke',
-      confirmClassName:
-        'min-h-9 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50',
+      pendingLabel: 'Revoking…',
+      tone: 'primary',
     },
     deactivate: {
       groupLabel: `Confirm deactivate ${user.username}`,
       message: `Deactivate ${user.display_name} and revoke active sessions?`,
       confirmLabel: 'Confirm deactivate',
-      confirmClassName:
-        'min-h-9 rounded-full bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50',
+      pendingLabel: 'Deactivating…',
+      tone: 'danger',
     },
     delete: {
       groupLabel: `Confirm delete ${user.username}`,
       message: `Delete ${user.display_name} permanently?`,
       confirmLabel: 'Confirm delete',
-      confirmClassName:
-        'min-h-9 rounded-full bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50',
+      pendingLabel: 'Deleting…',
+      tone: 'danger',
     },
   };
 
@@ -822,14 +904,15 @@ function UserActionConfirmationBar({
     >
       <span className="text-xs font-medium text-slate-700">{current.message}</span>
       <div className="flex items-center gap-2">
-        <button
-          type="button"
-          disabled={pending}
+        <ActionButton
+          tone={current.tone}
+          pending={pending}
+          pendingLabel={current.pendingLabel}
           onClick={onConfirm}
-          className={current.confirmClassName}
+          className="min-h-9 rounded-full px-3.5 py-1.5 text-xs font-semibold"
         >
           {current.confirmLabel}
-        </button>
+        </ActionButton>
         <OutlinedButton
           ref={cancelRef}
           onClick={onCancel}
@@ -847,6 +930,10 @@ interface CreateUserFormProps {
   permissions: readonly PermissionInfo[];
   callerPermissions: readonly Permission[];
   pqcKeys: PqcPublicKeysResponse | undefined;
+  pqcKeysError: unknown;
+  pqcKeysLoading: boolean;
+  pqcKeysFetching: boolean;
+  onRetryPqcKeys: () => void;
   pending: boolean;
   onSubmit: (body: {
     username: string;
@@ -863,6 +950,10 @@ function CreateUserForm({
   permissions,
   callerPermissions,
   pqcKeys,
+  pqcKeysError,
+  pqcKeysLoading,
+  pqcKeysFetching,
+  onRetryPqcKeys,
   pending,
   onSubmit,
   onCancel,
@@ -908,7 +999,11 @@ function CreateUserForm({
     e.preventDefault();
     setError(null);
     if (!pqcKeys) {
-      setError('Waiting for encryption key from server.');
+      setError(
+        pqcKeysError
+          ? 'Encryption key failed to load. Retry loading the encryption key before creating this user.'
+          : 'Waiting for encryption key from server.',
+      );
       return;
     }
     if (selectedRoles.length === 0) {
@@ -955,7 +1050,7 @@ function CreateUserForm({
     <form
       onSubmit={(e) => void handleSubmit(e)}
       aria-label="Create user"
-      className="rounded-2xl border border-indigo-200 bg-white p-5 space-y-4"
+      className="rounded-xl border border-indigo-200 bg-white p-5 space-y-4"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-base font-semibold text-slate-900">Create local user account</h3>
@@ -964,6 +1059,23 @@ function CreateUserForm({
           Encrypted transport
         </span>
       </div>
+
+      {pqcKeysError ? (
+        <QueryErrorBanner
+          error={pqcKeysError}
+          title="Unable to load encryption key."
+          fallback="Could not fetch the server ML-KEM-768 public key required to encrypt the initial password."
+          onRetry={onRetryPqcKeys}
+          isRetrying={pqcKeysFetching}
+        />
+      ) : (
+        pqcKeysLoading &&
+        !pqcKeys && (
+          <LoadingStatus as="p" className="text-xs text-slate-600">
+            Loading server encryption key…
+          </LoadingStatus>
+        )
+      )}
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div>
@@ -1093,14 +1205,16 @@ function CreateUserForm({
       <InlineErrorAlert error={error} />
 
       <div className="flex flex-wrap items-center gap-2">
-        <button
+        <ActionButton
           type="submit"
-          disabled={pending}
-          className="inline-flex min-h-10 items-center gap-2 rounded-full bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+          tone="primary"
+          pending={pending}
+          pendingLabel="Creating user…"
+          icon={<UserPlus className="h-4 w-4" aria-hidden="true" />}
+          className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
         >
-          <UserPlus className="h-4 w-4" aria-hidden="true" />
-          {pending ? 'Creating user…' : 'Create user'}
-        </button>
+          Create user
+        </ActionButton>
         <OutlinedButton
           onClick={onCancel}
           className="min-h-10 rounded-full px-4 py-2 text-sm font-medium"
@@ -1359,13 +1473,15 @@ function EditUserAccessPanel({
       <InlineErrorAlert error={error} />
 
       <div className="flex flex-wrap items-center gap-2">
-        <button
+        <ActionButton
           type="submit"
-          disabled={pending}
-          className="min-h-9 rounded-full bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+          tone="primary"
+          pending={pending}
+          pendingLabel="Saving…"
+          className="min-h-9 rounded-full px-4 py-1.5 text-xs font-semibold"
         >
-          {pending ? 'Saving…' : 'Save user access'}
-        </button>
+          Save user access
+        </ActionButton>
         <OutlinedButton
           onClick={onCancel}
           className="min-h-9 rounded-full px-4 py-1.5 text-xs font-medium"
@@ -1380,6 +1496,10 @@ function EditUserAccessPanel({
 interface ResetPasswordPanelProps {
   user: UserProfile;
   pqcKeys: PqcPublicKeysResponse | undefined;
+  pqcKeysError: unknown;
+  pqcKeysLoading: boolean;
+  pqcKeysFetching: boolean;
+  onRetryPqcKeys: () => void;
   pending: boolean;
   onSubmit: (newPassword: string) => Promise<void>;
   onCancel: () => void;
@@ -1388,6 +1508,10 @@ interface ResetPasswordPanelProps {
 function ResetPasswordPanel({
   user,
   pqcKeys,
+  pqcKeysError,
+  pqcKeysLoading,
+  pqcKeysFetching,
+  onRetryPqcKeys,
   pending,
   onSubmit,
   onCancel,
@@ -1430,6 +1554,24 @@ function ResetPasswordPanel({
       aria-label={`Reset password for ${user.username}`}
       className="border-t border-slate-200 pt-3 flex flex-wrap items-end gap-3"
     >
+      {pqcKeysError ? (
+        <div className="w-full">
+          <QueryErrorBanner
+            error={pqcKeysError}
+            title="Unable to load encryption key."
+            fallback="Could not fetch the server ML-KEM-768 public key required to encrypt the password reset."
+            onRetry={onRetryPqcKeys}
+            isRetrying={pqcKeysFetching}
+          />
+        </div>
+      ) : (
+        pqcKeysLoading &&
+        !pqcKeys && (
+          <LoadingStatus as="p" className="w-full text-xs text-slate-600">
+            Loading server encryption key…
+          </LoadingStatus>
+        )
+      )}
       <div className="flex-1 min-w-[200px]">
         <label htmlFor={`reset-pw-${user.id}`} className="block text-xs font-medium text-slate-700">
           New password for {user.username} (encrypted · revokes sessions)
@@ -1447,13 +1589,16 @@ function ResetPasswordPanel({
         />
       </div>
       <div className="flex items-center gap-2">
-        <button
+        <ActionButton
           type="submit"
-          disabled={pending || !pqcKeys}
-          className="min-h-9 rounded-full bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+          tone="primary"
+          pending={pending}
+          pendingLabel="Setting password…"
+          disabled={!pqcKeys}
+          className="min-h-9 rounded-full px-4 py-1.5 text-xs font-semibold"
         >
-          {pending ? 'Setting password…' : 'Set password'}
-        </button>
+          Set password
+        </ActionButton>
         <OutlinedButton onClick={onCancel} className="min-h-9 rounded-full px-3 py-1.5 text-xs">
           Cancel
         </OutlinedButton>

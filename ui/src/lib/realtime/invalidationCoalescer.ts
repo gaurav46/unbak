@@ -72,6 +72,8 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       targets.push(auditTarget());
       return targets;
     }
+    case 'probe_job_updated':
+      return [opTarget(['probe-jobs', event.resource_id], { exact: true, immediate: true })];
     case 'snapshot_discovered': {
       const targets: InvalidationTarget[] = [];
       if (event.parent_id) {
@@ -117,12 +119,24 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'sample_unmasked':
       return [auditTarget()];
     case 'policy_created':
-      return [opTarget(['policies'], { exact: true }), auditTarget()];
+    case 'policy_updated':
+    case 'policy_archived':
+    case 'policy_restored':
+      return [
+        opTarget(['policies'], { exact: true }),
+        opTarget(['policies', 'include-archived'], { exact: true }),
+        opTarget(['approvals', 'queue']),
+        auditTarget(),
+      ];
     case 'policy_version_created':
     case 'policy_version_submitted':
     case 'policy_version_approved':
     case 'policy_version_rejected': {
-      const targets: InvalidationTarget[] = [opTarget(['policies'], { exact: true })];
+      const targets: InvalidationTarget[] = [
+        opTarget(['policies'], { exact: true }),
+        opTarget(['policies', 'include-archived'], { exact: true }),
+        opTarget(['approvals', 'queue']),
+      ];
       if (event.parent_id) {
         const versionKey = ['policies', event.parent_id, 'versions'] as const;
         targets.push({
@@ -170,6 +184,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         auditTarget(),
       ];
     case 'run_committed':
+    case 'run_failed':
     case 'run_aborted':
       return [
         opTarget(['runs', event.resource_id], { exact: false, immediate: true }),
@@ -180,8 +195,14 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'user_updated':
     case 'user_deleted':
     case 'user_password_reset':
-    case 'user_sessions_revoked':
       return [opTarget(['users']), opTarget(['roles']), auditTarget()];
+    case 'user_sessions_revoked':
+      return [
+        opTarget(['users']),
+        opTarget(['roles']),
+        opTarget(['auth', 'tokens']),
+        auditTarget(),
+      ];
     case 'role_created':
     case 'role_updated':
     case 'role_deleted':

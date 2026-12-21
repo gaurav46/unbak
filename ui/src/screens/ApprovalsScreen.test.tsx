@@ -3,6 +3,8 @@ import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
+import { resolveApprovalBaselineVersion } from '../api/hooks';
+import type { Policy } from '../api/types';
 import { POLICY_CLINICAL } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -33,19 +35,24 @@ describe('ApprovalsScreen', () => {
         ),
       ),
     );
+    await user.type(
+      within(peer).getByLabelText(/review comment/i),
+      'SSN removal needs privacy sign-off.',
+    );
     await user.click(within(peer).getByRole('button', { name: /reject policy v3/i }));
+    await user.click(within(peer).getByRole('button', { name: /confirm reject v3/i }));
     expect(await within(peer).findByRole('alert')).toHaveTextContent(
       /already finalized elsewhere/i,
     );
 
-    // Reset handlers and reject cleanly without a comment.
+    // Reset handlers and reject cleanly via confirmation strip.
     server.resetHandlers();
-    await user.click(within(peer).getByRole('button', { name: /reject policy v3/i }));
+    await user.click(within(peer).getByRole('button', { name: /confirm reject v3/i }));
     expect(await within(peer).findByText('Rejected')).toBeInTheDocument();
   });
 
   it('shows empty state and error alert for the approval queue', async () => {
-    server.use(http.get(`${API_BASE}/policies`, () => HttpResponse.json([])));
+    server.use(http.get(`${API_BASE}/approvals/queue`, () => HttpResponse.json([])));
     const { unmount } = renderAppAs('morgan.approver', 'approvals');
     expect(
       await screen.findByText(/no policy versions are waiting for review/i),
@@ -53,7 +60,7 @@ describe('ApprovalsScreen', () => {
     unmount();
 
     server.use(
-      http.get(`${API_BASE}/policies`, () =>
+      http.get(`${API_BASE}/approvals/queue`, () =>
         HttpResponse.json(
           { error: { code: 'internal', message: 'approvals backend down' } },
           { status: 500 },
@@ -73,177 +80,193 @@ describe('ApprovalsScreen', () => {
     });
     await user.type(within(peer).getByLabelText(/review comment/i), 'Verified four-eyes sign-off.');
     await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
+    await user.click(within(peer).getByRole('button', { name: /confirm approve v3/i }));
 
     expect(await within(peer).findByText('Approved')).toBeInTheDocument();
     expect(within(peer).getByText(/verified four-eyes sign-off\./i)).toBeInTheDocument();
   });
 
-  it('fetches only in_review exports on mount (1 + 2R), fetches remaining on showAll, and refetches O(1) on approve', async () => {
+  it('emits 1 GET /approvals/queue and 0 GET /policies/:id/export requests for N >= 5 policies on mount, showAll, and version-only deep link', async () => {
     const user = userEvent.setup();
+    const queueGets: string[] = [];
     const policyGets: string[] = [];
     const exportGets: string[] = [];
-    const onRequest = ({ request }: { request: Request }) => {
-      if (request.method !== 'GET') return;
-      const url = new URL(request.url);
-      if (url.pathname === `${API_BASE}/policies`) {
-        policyGets.push(url.pathname);
-      } else if (
-        url.pathname.startsWith(`${API_BASE}/policies/`) &&
-        url.pathname.endsWith('/export')
-      ) {
-        exportGets.push(`${url.pathname}${url.search}`);
-      }
+
+    const makeEntry = (index: number, state: 'in_review' | 'draft' | 'approved') => {
+      const id = `00000000-0000-4000-8008-00000000010${index}`;
+      const v1Id = `00000000-0000-4000-8009-0000000001${index}1`;
+      const v2Id = `00000000-0000-4000-8009-0000000001${index}2`;
+      const policy = {
+        id,
+        name: `Scale Policy ${index}`,
+        description: `Governance policy ${index}`,
+        environment: 'lower-env' as const,
+        target_mode: 'lake' as const,
+        connection_id: '00000000-0000-4000-8002-000000000001',
+        sink_id: '00000000-0000-4000-8003-000000000001',
+        latest_version: 2,
+        latest_version_state: state,
+        created_by: '00000000-0000-4000-8001-000000000002',
+        created_at: '2026-12-01T09:00:00Z',
+      };
+      const def = {
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'patients',
+            columns: [{ column: 'id', classification: 'public', action: 'keep' }],
+          },
+        ],
+      };
+      return {
+        policy,
+        current: {
+          export_version: '1',
+          policy,
+          version: {
+            id: v2Id,
+            policy_id: id,
+            version: 2,
+            state,
+            author_id: '00000000-0000-4000-8001-000000000002',
+            author_display_name: 'Alex Chen',
+            author_username: 'alex.steward',
+            definition: def,
+            definition_hash: `hash-${index}-2`,
+            created_at: '2026-12-02T09:00:00Z',
+            submitted_at: state === 'draft' ? null : '2026-12-02T10:00:00Z',
+            finalized_at: state === 'approved' ? '2026-12-02T11:00:00Z' : null,
+          },
+          approvals: [],
+        },
+        previous: {
+          export_version: '1',
+          policy,
+          version: {
+            id: v1Id,
+            policy_id: id,
+            version: 1,
+            state: 'approved' as const,
+            author_id: '00000000-0000-4000-8001-000000000002',
+            author_display_name: 'Alex Chen',
+            author_username: 'alex.steward',
+            definition: def,
+            definition_hash: `hash-${index}-1`,
+            created_at: '2026-12-01T09:00:00Z',
+            submitted_at: '2026-12-01T10:00:00Z',
+            finalized_at: '2026-12-01T11:00:00Z',
+          },
+          approvals: [],
+        },
+      };
     };
 
-    server.events.on('request:start', onRequest);
-    try {
-      renderAppAs('morgan.approver', 'approvals');
-
-      const peer = await screen.findByRole('article', {
-        name: /approval review for Lower-Env Clinical De-ID version 3/i,
-      });
-      expect(
-        await screen.findByRole('article', {
-          name: /approval review for Claims Sandbox Subset version 2/i,
-        }),
-      ).toBeInTheDocument();
-
-      // Seeded mock state has 3 policies: 2 in_review (v3 -> v3+v2, v2 -> v2+v1) and 1 draft (v1).
-      // Default mount emits 1 GET /policies + 2R = 4 GET /policies/:id/export requests (draft skipped).
-      expect(policyGets).toHaveLength(1);
-      expect(exportGets).toHaveLength(4);
-
-      // Toggling showAll fetches only the previously skipped draft policy export.
-      policyGets.length = 0;
-      exportGets.length = 0;
-      await user.click(screen.getByLabelText(/show decided and draft versions/i));
-      expect(
-        await screen.findByRole('article', {
-          name: /approval review for Analytics Prod Export version 1/i,
-        }),
-      ).toBeInTheDocument();
-      expect(policyGets).toHaveLength(0);
-      expect(exportGets).toHaveLength(1);
-
-      // Approving a policy invalidates only ['policies'] and the decided version export (O(1)).
-      await user.click(screen.getByLabelText(/show decided and draft versions/i));
-      policyGets.length = 0;
-      exportGets.length = 0;
-      await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
-      expect(await within(peer).findByText('Approved')).toBeInTheDocument();
-      expect(policyGets).toHaveLength(1);
-      expect(exportGets).toHaveLength(1);
-      expect(exportGets[0]).toContain('version=3');
-    } finally {
-      server.events.removeListener('request:start', onRequest);
-    }
-  });
-
-  it('refetches O(1) requests on reject and keeps the rejected card visible', async () => {
-    const user = userEvent.setup();
-    const policyGets: string[] = [];
-    const exportGets: string[] = [];
-    const onRequest = ({ request }: { request: Request }) => {
-      if (request.method !== 'GET') return;
-      const url = new URL(request.url);
-      if (url.pathname === `${API_BASE}/policies`) {
-        policyGets.push(url.pathname);
-      } else if (
-        url.pathname.startsWith(`${API_BASE}/policies/`) &&
-        url.pathname.endsWith('/export')
-      ) {
-        exportGets.push(`${url.pathname}${url.search}`);
-      }
-    };
-
-    server.events.on('request:start', onRequest);
-    try {
-      renderAppAs('morgan.approver', 'approvals');
-      const peer = await screen.findByRole('article', {
-        name: /approval review for Lower-Env Clinical De-ID version 3/i,
-      });
-
-      policyGets.length = 0;
-      exportGets.length = 0;
-      await user.click(within(peer).getByRole('button', { name: /reject policy v3/i }));
-      expect(await within(peer).findByText('Rejected')).toBeInTheDocument();
-      expect(policyGets).toHaveLength(1);
-      expect(exportGets).toHaveLength(1);
-      expect(exportGets[0]).toContain('version=3');
-    } finally {
-      server.events.removeListener('request:start', onRequest);
-    }
-  });
-
-  it('emits zero exports for latest_version 0 and falls back to fetching when latest_version_state is omitted or null', async () => {
-    const exportGets: string[] = [];
-    const unversionedId = '00000000-0000-4000-8008-000000000099';
-    const legacyPolicyId = '00000000-0000-4000-8008-000000000003';
-    const nullStatePolicyId = '00000000-0000-4000-8008-000000000001';
-    const draftPolicyId = '00000000-0000-4000-8008-000000000098';
+    const allEntries = [
+      makeEntry(1, 'in_review'),
+      makeEntry(2, 'in_review'),
+      makeEntry(3, 'in_review'),
+      makeEntry(4, 'draft'),
+      makeEntry(5, 'approved'),
+      makeEntry(6, 'draft'),
+    ];
+    const targetDraftVersionId = allEntries[3]!.current.version.id;
 
     server.use(
-      http.get(`${API_BASE}/policies`, () =>
-        HttpResponse.json([
-          {
-            id: unversionedId,
-            name: 'Unversioned Policy',
-            description: 'No versions yet',
-            environment: 'lower-env',
-            target_mode: 'raw',
-            connection_id: '00000000-0000-4000-8002-000000000001',
-            sink_id: '00000000-0000-4000-8003-000000000001',
-            latest_version: 0,
-            latest_version_state: null,
-            created_by: '00000000-0000-4000-8001-000000000002',
-            created_at: '2026-11-21T09:00:00Z',
-          },
-          {
-            id: draftPolicyId,
-            name: 'Known Draft Policy',
-            description: 'Draft should be skipped on default mount',
-            environment: 'lower-env',
-            target_mode: 'raw',
-            connection_id: '00000000-0000-4000-8002-000000000001',
-            sink_id: '00000000-0000-4000-8003-000000000001',
-            latest_version: 1,
-            latest_version_state: 'draft',
-            created_by: '00000000-0000-4000-8001-000000000002',
-            created_at: '2026-11-21T09:00:00Z',
-          },
-          {
-            id: legacyPolicyId,
-            name: 'Legacy Server Policy',
-            description: 'Server omitted latest_version_state',
-            environment: 'prod-analytics',
-            target_mode: 'raw',
-            connection_id: '00000000-0000-4000-8002-000000000001',
-            sink_id: '00000000-0000-4000-8003-000000000001',
-            latest_version: 1,
-            created_by: '00000000-0000-4000-8001-000000000002',
-            created_at: '2026-11-20T09:00:00Z',
-          },
-          {
-            id: nullStatePolicyId,
-            name: 'Unexpected Null State Policy',
-            description: 'Server returned null latest_version_state for latest_version > 0',
-            environment: 'prod-analytics',
-            target_mode: 'raw',
-            connection_id: '00000000-0000-4000-8002-000000000001',
-            sink_id: '00000000-0000-4000-8003-000000000001',
-            latest_version: 1,
-            latest_version_state: null,
-            created_by: '00000000-0000-4000-8001-000000000002',
-            created_at: '2026-11-19T09:00:00Z',
-          },
-        ]),
-      ),
+      http.get(`${API_BASE}/approvals/queue`, ({ request }) => {
+        const url = new URL(request.url);
+        const showAll = url.searchParams.get('show_all') === 'true';
+        const versionId = url.searchParams.get('version_id');
+        if (showAll) return HttpResponse.json(allEntries);
+        return HttpResponse.json(
+          allEntries.filter(
+            (e) =>
+              e.current.version.state === 'in_review' ||
+              (versionId !== null && e.current.version.id === versionId),
+          ),
+        );
+      }),
     );
 
     const onRequest = ({ request }: { request: Request }) => {
       if (request.method !== 'GET') return;
       const url = new URL(request.url);
-      if (url.pathname.startsWith(`${API_BASE}/policies/`) && url.pathname.endsWith('/export')) {
+      if (url.pathname === `${API_BASE}/approvals/queue`) {
+        queueGets.push(`${url.pathname}${url.search}`);
+      } else if (url.pathname === `${API_BASE}/policies`) {
+        policyGets.push(url.pathname);
+      } else if (
+        url.pathname.startsWith(`${API_BASE}/policies/`) &&
+        url.pathname.endsWith('/export')
+      ) {
+        exportGets.push(`${url.pathname}${url.search}`);
+      }
+    };
+
+    server.events.on('request:start', onRequest);
+    try {
+      // 1. Initial load with N = 6 policies emits exactly 1 GET /approvals/queue and 0 exports.
+      const { unmount } = renderAppAs('morgan.approver', 'approvals');
+      expect(
+        await screen.findByRole('article', {
+          name: /approval review for Scale Policy 1 version 2/i,
+        }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole('article', {
+          name: /approval review for Scale Policy 3 version 2/i,
+        }),
+      ).toBeInTheDocument();
+      expect(queueGets).toHaveLength(1);
+      expect(policyGets).toHaveLength(0);
+      expect(exportGets).toHaveLength(0);
+
+      // 2. Toggling showAll emits 1 GET /approvals/queue?show_all=true and 0 exports.
+      queueGets.length = 0;
+      await user.click(screen.getByLabelText(/show decided and draft versions/i));
+      expect(
+        await screen.findByRole('article', {
+          name: /approval review for Scale Policy 6 version 2/i,
+        }),
+      ).toBeInTheDocument();
+      expect(queueGets).toHaveLength(1);
+      expect(queueGets[0]).toContain('show_all=true');
+      expect(policyGets).toHaveLength(0);
+      expect(exportGets).toHaveLength(0);
+      unmount();
+
+      // 3. Version-only deep link sends version_id without forcing show_all=true in 1 request.
+      queueGets.length = 0;
+      window.history.replaceState(null, '', `/approvals?versionId=${targetDraftVersionId}`);
+      renderAppAs('morgan.approver', 'approvals');
+      expect(
+        await screen.findByRole('article', {
+          name: /approval review for Scale Policy 4 version 2/i,
+        }),
+      ).toBeInTheDocument();
+      expect(queueGets).toHaveLength(1);
+      expect(queueGets[0]).toContain(`version_id=${targetDraftVersionId}`);
+      expect(queueGets[0]).not.toContain('show_all=true');
+      expect(policyGets).toHaveLength(0);
+      expect(exportGets).toHaveLength(0);
+    } finally {
+      window.history.replaceState(null, '', '/');
+      server.events.removeListener('request:start', onRequest);
+    }
+  });
+
+  it('refetches O(1) requests on approve and reject and keeps the decided card visible', async () => {
+    const user = userEvent.setup();
+    const queueGets: string[] = [];
+    const exportGets: string[] = [];
+    const onRequest = ({ request }: { request: Request }) => {
+      if (request.method !== 'GET') return;
+      const url = new URL(request.url);
+      if (url.pathname === `${API_BASE}/approvals/queue`) {
+        queueGets.push(`${url.pathname}${url.search}`);
+      } else if (
+        url.pathname.startsWith(`${API_BASE}/policies/`) &&
+        url.pathname.endsWith('/export')
+      ) {
         exportGets.push(`${url.pathname}${url.search}`);
       }
     };
@@ -251,16 +274,22 @@ describe('ApprovalsScreen', () => {
     server.events.on('request:start', onRequest);
     try {
       renderAppAs('morgan.approver', 'approvals');
-      expect(
-        await screen.findByText(/no policy versions are waiting for review/i),
-      ).toBeInTheDocument();
-      // Only policies missing or null latest_version_state with latest_version > 0 were fetched as a safe fallback.
-      expect([...exportGets].sort()).toEqual(
-        [
-          `${API_BASE}/policies/${legacyPolicyId}/export?version=1`,
-          `${API_BASE}/policies/${nullStatePolicyId}/export?version=1`,
-        ].sort(),
+      const peer = await screen.findByRole('article', {
+        name: /approval review for Lower-Env Clinical De-ID version 3/i,
+      });
+
+      queueGets.length = 0;
+      exportGets.length = 0;
+      await user.type(
+        within(peer).getByLabelText(/review comment/i),
+        'Missing justification for column removal.',
       );
+      await user.click(within(peer).getByRole('button', { name: /reject policy v3/i }));
+      await user.click(within(peer).getByRole('button', { name: /confirm reject v3/i }));
+      expect(await within(peer).findByText('Rejected')).toBeInTheDocument();
+      expect(queueGets).toHaveLength(1);
+      expect(queueGets[0]).toContain(`include_policy_id=${POLICY_CLINICAL}`);
+      expect(exportGets).toHaveLength(0);
     } finally {
       server.events.removeListener('request:start', onRequest);
     }
@@ -283,6 +312,9 @@ describe('ApprovalsScreen', () => {
     approveBtn.focus();
     expect(document.activeElement).toBe(approveBtn);
 
+    await user.keyboard('{Enter}');
+    const confirmApproveBtn = within(peer).getByRole('button', { name: /confirm approve v3/i });
+    confirmApproveBtn.focus();
     await user.keyboard('{Enter}');
 
     expect(await within(peer).findByText('Approved')).toBeInTheDocument();
@@ -308,7 +340,7 @@ describe('ApprovalsScreen', () => {
     const user = userEvent.setup();
     let returnEmpty = false;
     server.use(
-      http.get(`${API_BASE}/policies`, () => {
+      http.get(`${API_BASE}/approvals/queue`, () => {
         if (returnEmpty) {
           return HttpResponse.json([]);
         }
@@ -324,6 +356,7 @@ describe('ApprovalsScreen', () => {
     // After approval, the next policies refetch returns empty so the decided card unmounts.
     returnEmpty = true;
     await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
+    await user.click(within(peer).getByRole('button', { name: /confirm approve v3/i }));
 
     expect(
       await screen.findByText(/no policy versions are waiting for review/i),
@@ -344,8 +377,15 @@ describe('ApprovalsScreen', () => {
     const peer = await screen.findByRole('article', {
       name: /approval review for Lower-Env Clinical De-ID version 3/i,
     });
+    await user.type(
+      within(peer).getByLabelText(/review comment/i),
+      'Requires additional privacy review.',
+    );
     const rejectBtn = within(peer).getByRole('button', { name: /reject policy v3/i });
     rejectBtn.focus();
+    await user.keyboard('{Enter}');
+    const confirmRejectBtn = within(peer).getByRole('button', { name: /confirm reject v3/i });
+    confirmRejectBtn.focus();
     await user.keyboard('{Enter}');
 
     expect(await within(peer).findByText('Rejected')).toBeInTheDocument();
@@ -362,7 +402,7 @@ describe('ApprovalsScreen', () => {
 
   it('exposes role="status" while loading the approval queue', async () => {
     server.use(
-      http.get(`${API_BASE}/policies`, async () => {
+      http.get(`${API_BASE}/approvals/queue`, async () => {
         await new Promise((resolve) => setTimeout(resolve, 60));
         return HttpResponse.json([]);
       }),
@@ -444,6 +484,7 @@ describe('ApprovalsScreen', () => {
 
       // Approve and verify recorded decision shows formatted timestamp and zero /api/users calls.
       await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
+      await user.click(within(peer).getByRole('button', { name: /confirm approve v3/i }));
       expect(await within(peer).findByText('Approved')).toBeInTheDocument();
       expect(within(peer).getByText(/recorded decisions/i)).toBeInTheDocument();
       expect(
@@ -480,6 +521,7 @@ describe('ApprovalsScreen', () => {
       name: /approval review for Lower-Env Clinical De-ID version 3/i,
     });
     await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
+    await user.click(within(peer).getByRole('button', { name: /confirm approve v3/i }));
 
     const approvingBtn = await within(peer).findByRole('button', { name: /approving…/i });
     expect(approvingBtn).toBeDisabled();
@@ -490,5 +532,274 @@ describe('ApprovalsScreen', () => {
     expect(await screen.findByTestId('approval-status-region')).toHaveTextContent(
       /approved lower-env clinical de-id v3/i,
     );
+  });
+
+  it('defaults approval diff to last approved version when a rejected draft exists and allows switching to immediate prior version', async () => {
+    const user = userEvent.setup();
+    const policyId = '00000000-0000-4000-8008-000000000077';
+    const policyObj: Policy = {
+      id: policyId,
+      name: 'Resubmitted Policy',
+      description: 'v1 approved, v2 rejected, v3 in review',
+      environment: 'lower-env',
+      target_mode: 'raw',
+      connection_id: '00000000-0000-4000-8002-000000000001',
+      sink_id: '00000000-0000-4000-8003-000000000001',
+      latest_version: 3,
+      latest_version_state: 'in_review',
+      latest_approved_version: 1,
+      created_by: '00000000-0000-4000-8001-000000000002',
+      created_at: '2026-11-10T09:00:00Z',
+    };
+
+    const mkExport = (
+      ver: number,
+      state: 'approved' | 'rejected' | 'in_review',
+      action: 'redact' | 'null' | 'generalize',
+    ) => ({
+      export_version: '1',
+      policy: policyObj,
+      version: {
+        id: `00000000-0000-4000-8009-00000000007${ver}`,
+        policy_id: policyId,
+        version: ver,
+        state,
+        author_id: '00000000-0000-4000-8001-000000000002',
+        author_display_name: 'Alex Steward',
+        author_username: 'alex.steward',
+        definition: {
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              columns: [{ column: 'zip_code', classification: 'phi.quasi', action }],
+              rows: [],
+            },
+          ],
+        },
+        definition_hash: `hash-v${ver}`,
+        created_at: `2026-12-0${ver}T09:00:00Z`,
+        submitted_at: `2026-12-0${ver}T10:00:00Z`,
+        finalized_at: state === 'in_review' ? null : `2026-12-0${ver}T11:00:00Z`,
+      },
+      approvals: [],
+    });
+
+    server.use(
+      http.get(`${API_BASE}/approvals/queue`, () =>
+        HttpResponse.json([
+          {
+            policy: policyObj,
+            current: mkExport(3, 'in_review', 'null'),
+            previous: mkExport(1, 'approved', 'generalize'),
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/policies/${policyId}/export`, ({ request }) => {
+        const ver = Number(new URL(request.url).searchParams.get('version') ?? '3');
+        if (ver === 1) return HttpResponse.json(mkExport(1, 'approved', 'generalize'));
+        if (ver === 2) return HttpResponse.json(mkExport(2, 'rejected', 'redact'));
+        return HttpResponse.json(mkExport(3, 'in_review', 'null'));
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'approvals');
+    const card = await screen.findByRole('article', {
+      name: /approval review for Resubmitted Policy version 3/i,
+    });
+
+    // Defaults to Diff v1 -> v3 (Approved baseline) and notes 1 rejected/skipped draft.
+    expect(within(card).getByText(/diff v1 → v3/i)).toBeInTheDocument();
+    expect(
+      within(card).getByText(/1 rejected or skipped draft since v1 \(approved\)/i),
+    ).toBeInTheDocument();
+    expect(within(card).getByText(/generalize/i)).toBeInTheDocument();
+
+    // Switch baseline to v2 (Previous) -> Diff v2 -> v3.
+    await user.click(within(card).getByRole('button', { name: /v2 \(previous\)/i }));
+    expect(await within(card).findByText(/diff v2 → v3/i)).toBeInTheDocument();
+    expect(within(card).getByText(/redact/i)).toBeInTheDocument();
+  });
+
+  it('resolves approval baseline with fallback when latest_approved_version is omitted', () => {
+    const base: Policy = {
+      id: POLICY_CLINICAL,
+      name: 'Test',
+      description: '',
+      environment: 'lower-env',
+      target_mode: 'raw',
+      connection_id: 'c1',
+      sink_id: 's1',
+      latest_version: 3,
+      latest_version_state: 'in_review',
+      created_by: 'u1',
+      created_at: '2026-11-10T09:00:00Z',
+    };
+    expect(resolveApprovalBaselineVersion({ ...base, latest_approved_version: 1 })).toEqual({
+      version: 1,
+      isApproved: true,
+    });
+    expect(resolveApprovalBaselineVersion({ ...base, latest_approved_version: undefined })).toEqual(
+      {
+        version: 2,
+        isApproved: false,
+      },
+    );
+    expect(resolveApprovalBaselineVersion({ ...base, latest_approved_version: null })).toEqual({
+      version: 2,
+      isApproved: false,
+    });
+    expect(
+      resolveApprovalBaselineVersion({ ...base, latest_version: 1, latest_approved_version: null }),
+    ).toEqual({
+      version: null,
+      isApproved: false,
+    });
+  });
+
+  it('switches to Full policy tab and opens ColumnPreviewDrawer from both tabs with focus restoration', async () => {
+    const user = userEvent.setup();
+    renderAppAs('morgan.approver', 'approvals');
+
+    const peer = await screen.findByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 3/i,
+    });
+    expect(within(peer).getByText('Diff v2 → v3')).toBeInTheDocument();
+    expect(within(peer).getByText('Approved baseline')).toBeInTheDocument();
+    expect(within(peer).getByRole('tab', { name: /changes vs approved v2/i })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+
+    // 1. Click Preview on a changed column in the Changes tab (dbo.Patients.zip_code).
+    const diffPreviewBtn = within(peer).getByRole('button', {
+      name: /preview dbo\.Patients\.zip_code/i,
+    });
+    await user.click(diffPreviewBtn);
+
+    const drawer = await screen.findByRole('complementary', { name: /column preview/i });
+    expect(within(drawer).getByTestId('column-preview-target')).toHaveTextContent(
+      'dbo.Patients.zip_code',
+    );
+    expect(await within(drawer).findByTestId('column-preview-table')).toBeInTheDocument();
+    expect(within(drawer).getByTestId('column-preview-info')).toHaveTextContent(
+      /masked catalog samples/i,
+    );
+
+    // Close drawer via Close button -> focus returns to triggering Preview button.
+    await user.click(within(drawer).getByRole('button', { name: /close column preview/i }));
+    expect(
+      screen.queryByRole('complementary', { name: /column preview/i }),
+    ).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(diffPreviewBtn);
+
+    // 2. Switch to Full policy tab and verify all tables, columns, bindings, keys, and row rules.
+    const fullTab = within(peer).getByRole('tab', { name: /full policy \(2 tables\)/i });
+    await user.click(fullTab);
+    expect(fullTab).toHaveAttribute('aria-selected', 'true');
+
+    const fullPanel = within(peer).getByRole('tabpanel', { name: /full policy \(2 tables\)/i });
+    expect(within(fullPanel).getByText('dbo.Patients')).toBeInTheDocument();
+    expect(within(fullPanel).getByText('dbo.Encounters')).toBeInTheDocument();
+    expect(within(fullPanel).getAllByText(/patient via patient_id/i).length).toBeGreaterThan(0);
+    expect(within(fullPanel).getAllByText(/key=patient-token-key/i).length).toBeGreaterThan(0);
+    expect(within(fullPanel).getByText(/when diagnosis_code LIKE 'F%'/i)).toBeInTheDocument();
+
+    // 3. Open ColumnPreviewDrawer from Full policy tab and close with Escape -> focus returns.
+    const fullPreviewBtn = within(fullPanel).getByRole('button', {
+      name: /preview dbo\.Patients\.mrn/i,
+    });
+    await user.click(fullPreviewBtn);
+    const mrnDrawer = await screen.findByRole('complementary', { name: /column preview/i });
+    expect(within(mrnDrawer).getByTestId('column-preview-target')).toHaveTextContent(
+      'dbo.Patients.mrn',
+    );
+    expect(await within(mrnDrawer).findByText('MRN-****-4821')).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('complementary', { name: /column preview/i }),
+    ).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(fullPreviewBtn);
+  });
+
+  it('hides column Preview actions on ApprovalsScreen for users without samples:view_masked', async () => {
+    const user = userEvent.setup();
+    renderAppAs('pat.viewer', 'approvals');
+
+    const peer = await screen.findByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 3/i,
+    });
+    expect(within(peer).queryByRole('button', { name: /preview/i })).not.toBeInTheDocument();
+
+    await user.click(within(peer).getByRole('tab', { name: /full policy/i }));
+    expect(within(peer).queryByRole('button', { name: /preview/i })).not.toBeInTheDocument();
+  });
+
+  it('requires a non-empty comment for rejection, focuses Cancel by default on inline confirmation, and cancels on Escape', async () => {
+    const user = userEvent.setup();
+    const postCalls: string[] = [];
+    const onRequest = ({ request }: { request: Request }) => {
+      if (request.method === 'POST') {
+        postCalls.push(new URL(request.url).pathname);
+      }
+    };
+
+    server.events.on('request:start', onRequest);
+    try {
+      renderAppAs('morgan.approver', 'approvals');
+      const peer = await screen.findByRole('article', {
+        name: /approval review for Lower-Env Clinical De-ID version 3/i,
+      });
+
+      // Clicking Reject with empty comment blocks submission, shows error, and focuses textarea.
+      const commentBox = within(peer).getByLabelText(/review comment/i);
+      await user.click(within(peer).getByRole('button', { name: /reject policy v3/i }));
+      expect(within(peer).getByRole('alert')).toHaveTextContent(/rejection reason is required/i);
+      expect(commentBox).toHaveFocus();
+      expect(commentBox).toHaveAttribute('aria-invalid', 'true');
+      expect(
+        within(peer).queryByRole('button', { name: /confirm reject v3/i }),
+      ).not.toBeInTheDocument();
+      expect(postCalls).toHaveLength(0);
+
+      // Typing whitespace-only still blocks rejection.
+      await user.type(commentBox, '   ');
+      await user.click(within(peer).getByRole('button', { name: /reject policy v3/i }));
+      expect(within(peer).getByRole('alert')).toHaveTextContent(/rejection reason is required/i);
+      expect(commentBox).toHaveFocus();
+      expect(postCalls).toHaveLength(0);
+
+      // Entering a real comment opens the inline confirmation strip with Cancel focused.
+      await user.clear(commentBox);
+      await user.type(commentBox, 'SSN column removal requires privacy sign-off.');
+      expect(within(peer).queryByRole('alert')).not.toBeInTheDocument();
+
+      await user.click(within(peer).getByRole('button', { name: /reject policy v3/i }));
+      expect(within(peer).getByRole('button', { name: /approve policy v3/i })).toBeDisabled();
+      expect(
+        within(peer).getByText(/recorded permanently in the signed audit log/i),
+      ).toBeInTheDocument();
+      const cancelRejectBtn = within(peer).getByRole('button', { name: /^cancel$/i });
+      expect(cancelRejectBtn).toHaveFocus();
+
+      // Escape closes the strip without sending a request and restores focus to Reject Policy v3.
+      await user.keyboard('{Escape}');
+      expect(
+        within(peer).queryByRole('button', { name: /confirm reject v3/i }),
+      ).not.toBeInTheDocument();
+      expect(within(peer).getByRole('button', { name: /reject policy v3/i })).toHaveFocus();
+      expect(postCalls).toHaveLength(0);
+
+      // Approve also opens an inline confirmation strip with Cancel focused and closes on Escape.
+      await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
+      expect(within(peer).getByRole('button', { name: /reject policy v3/i })).toBeDisabled();
+      expect(within(peer).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
+      await user.keyboard('{Escape}');
+      expect(within(peer).getByRole('button', { name: /approve policy v3/i })).toHaveFocus();
+      expect(postCalls).toHaveLength(0);
+    } finally {
+      server.events.removeListener('request:start', onRequest);
+    }
   });
 });

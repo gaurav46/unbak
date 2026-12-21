@@ -171,17 +171,24 @@ describe('ConnectionsSnapshotsScreen', () => {
     const connectionsSection = screen.getByRole('region', { name: /source connections/i });
     await within(connectionsSection).findByText('claims-postgres');
 
-    // Row Test action on claims-postgres renders 3-step probe result.
+    // Row Test action on claims-postgres (ambient/no secret attached) renders worker probe card with Partial check.
     await user.click(
       within(connectionsSection).getByRole('button', { name: /^test claims-postgres$/i }),
     );
-    const probeStatus = await within(connectionsSection).findByRole('status');
-    expect(probeStatus).toHaveTextContent(/configuration valid/i);
-    expect(probeStatus).toHaveTextContent(/secret reference/i);
-    expect(probeStatus).toHaveTextContent(/network reachability/i);
+    const probeAlert = await within(connectionsSection).findByRole('alert');
+    expect(probeAlert).toHaveTextContent(/partial check/i);
+    expect(probeAlert).toHaveTextContent(/worker-local-1/i);
+    expect(probeAlert).toHaveTextContent(/configuration valid/i);
+    expect(probeAlert).toHaveTextContent(/secret reference/i);
+    expect(probeAlert).toHaveTextContent(/tls & credentials/i);
+    expect(probeAlert).toHaveTextContent(/read access/i);
+    expect(probeAlert).toHaveTextContent(/credentials unwrapped on worker only \(adr 0008\)/i);
+    expect(
+      within(probeAlert).getByRole('button', { name: /retry on worker/i }),
+    ).toBeInTheDocument();
 
-    await user.click(within(probeStatus).getByRole('button', { name: /dismiss test result/i }));
-    expect(within(connectionsSection).queryByRole('status')).not.toBeInTheDocument();
+    await user.click(within(probeAlert).getByRole('button', { name: /dismiss test result/i }));
+    expect(within(connectionsSection).queryByRole('alert')).not.toBeInTheDocument();
 
     // Expand inline Edit on claims-postgres -> exposes Cancel, Test Connection, and Save Changes.
     await user.click(
@@ -1095,5 +1102,314 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(
       queryClient.getQueryState(['snapshots', unrelatedSnapId, 'classifications'])?.isInvalidated,
     ).toBe(false);
+  });
+
+  it('shows PermissionNotice and disabledReason on all management and scan buttons for Viewers', async () => {
+    renderAppAs('pat.viewer', 'connections');
+
+    await screen.findByRole('heading', { name: /source connections/i });
+    await screen.findByRole('button', { name: /test clinical-backups-s3/i });
+
+    const notice = screen.getByRole('note');
+    expect(notice).toHaveTextContent(/read-only connections view/i);
+    expect(notice).toHaveTextContent(/operator or admin role/i);
+
+    const addSource = screen.getByRole('button', { name: /add source/i });
+    expect(addSource).toBeDisabled();
+    expect(addSource).toHaveAccessibleDescription(
+      'Registering source connections requires the Operator or Admin role.',
+    );
+
+    const addSink = screen.getByRole('button', { name: /add sink/i });
+    expect(addSink).toBeDisabled();
+    expect(addSink).toHaveAccessibleDescription(
+      'Registering target sinks requires the Operator or Admin role.',
+    );
+
+    const testSource = screen.getByRole('button', { name: /test clinical-backups-s3/i });
+    expect(testSource).toBeDisabled();
+    expect(testSource).toHaveAccessibleDescription(
+      'Testing source connections requires the Operator or Admin role.',
+    );
+
+    const editSource = screen.getByRole('button', { name: /edit clinical-backups-s3/i });
+    expect(editSource).toBeDisabled();
+    expect(editSource).toHaveAccessibleDescription(
+      'Editing source connections requires the Operator or Admin role.',
+    );
+
+    const deleteSource = screen.getByRole('button', { name: /delete clinical-backups-s3/i });
+    expect(deleteSource).toBeDisabled();
+    expect(deleteSource).toHaveAccessibleDescription(
+      'Deleting source connections requires the Operator or Admin role.',
+    );
+
+    const scanBtn = screen.getByRole('button', {
+      name: /scan for snapshots on clinical-backups-s3/i,
+    });
+    expect(scanBtn).toBeDisabled();
+    expect(scanBtn).toHaveAccessibleDescription(
+      'Scanning sources requires the Operator or Admin role.',
+    );
+  });
+
+  it('activates Step 3 Jump to Snapshot Discovery with focus handoff and shows role-aware ConnectionSnapshots empty states', async () => {
+    const user = userEvent.setup();
+    const connId = '00000000-0000-4000-8002-000000000701';
+    const sinkId = '00000000-0000-4000-8003-000000000701';
+    const scrollIntoViewMock = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+    const overviewWithNoSnapshots = [
+      {
+        connection: {
+          id: connId,
+          name: 'clinical-backups-s3',
+          kind: 'mssql-bak',
+          config: { uri: 's3://synthetic-backups/mssql/clinical/' },
+          secret_id: null,
+          created_by: '00000000-0000-4000-8001-000000000006',
+          created_at: '2026-12-14T00:00:00Z',
+        },
+        snapshots: [],
+        discovery_jobs: [],
+      },
+    ];
+    const sinksPayload = [
+      {
+        id: sinkId,
+        name: 'clickhouse-lower-env',
+        kind: 'clickhouse',
+        config: { endpoint: 'http://clickhouse.synthetic.example:8123', database: 'lower_env' },
+        object_store_url: null,
+        secret_id: null,
+        created_by: '00000000-0000-4000-8001-000000000006',
+        created_at: '2026-12-14T00:00:00Z',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json(overviewWithNoSnapshots),
+      ),
+      http.get(`${API_BASE}/connections/${connId}/snapshots`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json(sinksPayload)),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+    );
+
+    // Admin sees 2 of 4 complete and Jump to Snapshot Discovery, which scrolls and focuses Scan for Snapshots.
+    const { unmount } = renderAppAs('casey.admin', 'connections');
+    const onboarding = await screen.findByRole('region', { name: /getting started/i });
+    expect(within(onboarding).getByText('2 of 4 complete')).toBeInTheDocument();
+
+    const jumpBtn = within(onboarding).getByRole('button', {
+      name: /jump to snapshot discovery/i,
+    });
+    await user.click(jumpBtn);
+    expect(scrollIntoViewMock).toHaveBeenCalled();
+    const scanBtn = screen.getByRole('button', {
+      name: /scan for snapshots on clinical-backups-s3/i,
+    });
+    expect(scanBtn).toHaveFocus();
+    unmount();
+
+    // Data Steward lacks connections:manage -> sees role note on Step 3, disabled button descriptions, and role-aware empty state.
+    renderAppAs('alex.steward', 'connections');
+    const stewardOnboarding = await screen.findByRole('region', { name: /getting started/i });
+    expect(
+      within(stewardOnboarding).queryByRole('button', { name: /jump to snapshot discovery/i }),
+    ).not.toBeInTheDocument();
+    expect(within(stewardOnboarding).getByRole('note')).toHaveTextContent(
+      /requires operator or admin role to run discovery scans/i,
+    );
+
+    const addSourceBtn = screen.getByRole('button', { name: /add source/i });
+    expect(addSourceBtn).toBeDisabled();
+    expect(addSourceBtn).toHaveAccessibleDescription(
+      'Registering source connections requires the Operator or Admin role.',
+    );
+
+    const addSinkBtn = screen.getByRole('button', { name: /add sink/i });
+    expect(addSinkBtn).toBeDisabled();
+    expect(addSinkBtn).toHaveAccessibleDescription(
+      'Registering target sinks requires the Operator or Admin role.',
+    );
+
+    const disabledScanBtn = screen.getByRole('button', {
+      name: /scan for snapshots on clinical-backups-s3/i,
+    });
+    expect(disabledScanBtn).toBeDisabled();
+    expect(disabledScanBtn).toHaveAccessibleDescription(
+      'Scanning sources requires the Operator or Admin role.',
+    );
+
+    const snapshotsSection = screen.getByRole('region', { name: /discovered snapshots/i });
+    expect(
+      within(snapshotsSection).queryByText(/click scan for snapshots/i),
+    ).not.toBeInTheDocument();
+    expect(
+      within(snapshotsSection).getByText(/no snapshots have been discovered for this source yet/i),
+    ).toBeInTheDocument();
+  });
+
+  it('keeps Step 4 incomplete until both a policy and a pipeline exist and gates CTAs by role', async () => {
+    const user = userEvent.setup();
+
+    // Case 1: Sources, sinks, snapshots exist, but 0 policies and 0 pipelines.
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+    );
+
+    // Operator lacks policies:author -> sees role note on Step 4.
+    const opView = renderAppAs('riley.operator', 'connections');
+    const opOnboarding = await screen.findByRole('region', { name: /getting started/i });
+    expect(within(opOnboarding).getByText('3 of 4 complete')).toBeInTheDocument();
+    expect(
+      within(opOnboarding).queryByRole('button', { name: /open policy editor/i }),
+    ).not.toBeInTheDocument();
+    expect(within(opOnboarding).getByRole('note')).toHaveTextContent(
+      /requires data steward or admin role to author policies/i,
+    );
+    opView.unmount();
+
+    // Data Steward holds policies:author -> sees Open Policy Editor on Step 4.
+    const stewardView = renderAppAs('alex.steward', 'connections');
+    const stewardOnboarding = await screen.findByRole('region', { name: /getting started/i });
+    expect(
+      within(stewardOnboarding).getByRole('button', { name: /open policy editor/i }),
+    ).toBeInTheDocument();
+    stewardView.unmount();
+
+    // Case 2: Policies exist, but 0 pipelines -> Step 4 remains incomplete!
+    server.resetHandlers();
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+
+    // Data Steward lacks pipelines:manage -> sees role note on Step 4.
+    const stewardNoPipelines = renderAppAs('alex.steward', 'connections');
+    const stewardStep4 = await screen.findByRole('region', { name: /getting started/i });
+    expect(within(stewardStep4).getByText('3 of 4 complete')).toBeInTheDocument();
+    expect(
+      within(stewardStep4).queryByRole('button', { name: /open pipelines/i }),
+    ).not.toBeInTheDocument();
+    expect(within(stewardStep4).getByRole('note')).toHaveTextContent(
+      /requires operator or admin role to create pipelines/i,
+    );
+    stewardNoPipelines.unmount();
+
+    // Operator holds pipelines:manage -> gets Open Pipelines CTA that navigates to Pipelines & Runs.
+    renderAppAs('riley.operator', 'connections');
+    const opStep4 = await screen.findByRole('region', { name: /getting started/i });
+    await user.click(within(opStep4).getByRole('button', { name: /open pipelines/i }));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /pipelines & runs/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('persists Getting Started dismissal per user in localStorage across reloads', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+    );
+
+    const operatorSession = issueMockSession('riley.operator');
+    const firstMount = render(<App initialScreen="connections" initialSession={operatorSession} />);
+    const onboarding = await screen.findByRole('region', { name: /getting started/i });
+    await user.click(within(onboarding).getByRole('button', { name: /dismiss getting started/i }));
+    expect(screen.queryByRole('region', { name: /getting started/i })).not.toBeInTheDocument();
+    expect(
+      window.localStorage.getItem(`unbak.onboardingDismissed.v1:${operatorSession.user.id}`),
+    ).toBe('true');
+    firstMount.unmount();
+
+    // Remounting as the same user keeps Getting Started dismissed.
+    const secondMount = render(
+      <App initialScreen="connections" initialSession={operatorSession} />,
+    );
+    const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
+    expect(
+      await within(sourcesSection).findByText('No source connections yet'),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: /getting started/i })).not.toBeInTheDocument();
+    secondMount.unmount();
+
+    // Another user in the same browser still sees Getting Started.
+    renderAppAs('casey.admin', 'connections');
+    expect(await screen.findByRole('region', { name: /getting started/i })).toBeInTheDocument();
+  });
+
+  it('accepts relative local .bak paths, rejects .. traversal client-side, and shows discovery readiness probe steps', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'connections');
+    await screen.findByText('clickhouse-lower-env');
+
+    await user.click(screen.getByRole('button', { name: /add source/i }));
+    const connForm = screen.getByRole('form', { name: /register source connection/i });
+
+    // Local-first helper copy is visible under Backup URI.
+    expect(
+      within(connForm).getByText(
+        /enter a relative path \(e\.g\. sample\.bak\) or a file:\/\/\/ uri inside the configured backup directory/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Parent-directory traversal is rejected client-side.
+    await user.type(within(connForm).getByLabelText(/connection name/i), 'local-clinical-bak');
+    const backupUri = within(connForm).getByLabelText(/backup uri/i);
+    await user.type(backupUri, '../outside/secret.bak');
+    await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
+    expect(await within(connForm).findByRole('alert')).toHaveTextContent(
+      /must not contain "\.\." parent-directory traversal/i,
+    );
+
+    // Relative local .bak path passes probe with Worker discovery pass step and saves cleanly.
+    await user.clear(backupUri);
+    await user.type(backupUri, 'sample.bak');
+    await user.click(within(connForm).getByRole('button', { name: /test connection/i }));
+    expect(
+      await within(connForm).findByText(/verification passed|partial check/i),
+    ).toBeInTheDocument();
+    expect(
+      within(connForm).getByText(/ready for local \.bak snapshot discovery/i),
+    ).toBeInTheDocument();
+
+    // Cloud URI probe returns a Worker discovery warning.
+    await user.clear(backupUri);
+    await user.type(backupUri, 's3://synthetic-backups/sample.bak');
+    await user.click(within(connForm).getByRole('button', { name: /test connection/i }));
+    expect(
+      await within(connForm).findByText(
+        /unbak-worker currently discovers local \.bak files only; cloud object-store uri discovery is not yet enabled/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Switching to PostgreSQL shows the capability note and warns on Worker discovery during probe.
+    await user.selectOptions(within(connForm).getByLabelText(/source kind/i), 'postgres');
+    expect(
+      within(connForm).getByText(
+        /unbak-worker currently discovers local \.bak files only\. postgresql sources can be registered/i,
+      ),
+    ).toBeInTheDocument();
+    await user.type(within(connForm).getByLabelText(/^host$/i), 'pg.synthetic.example');
+    await user.type(within(connForm).getByLabelText(/^database$/i), 'claims');
+    await user.click(within(connForm).getByRole('button', { name: /test connection/i }));
+    expect(
+      await within(connForm).findByText(
+        /unbak-worker currently discovers local \.bak files only; live postgresql snapshot discovery is not yet enabled/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Switch back to mssql-bak with relative path and save.
+    await user.selectOptions(within(connForm).getByLabelText(/source kind/i), 'mssql-bak');
+    const backupUriAgain = within(connForm).getByLabelText(/backup uri/i);
+    await user.clear(backupUriAgain);
+    await user.type(backupUriAgain, 'sample.bak');
+    await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
+    const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+    expect(await within(sourcesSection).findByText('local-clinical-bak')).toBeInTheDocument();
   });
 });

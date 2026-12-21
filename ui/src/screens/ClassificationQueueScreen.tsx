@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   CheckCircle2,
   CheckSquare,
@@ -44,27 +45,40 @@ import {
 } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LiveStatusRegion, type LiveStatusTone } from '../components/LiveStatusRegion';
+import { PermissionNotice } from '../components/PermissionNotice';
 import { ProgressBar } from '../components/ProgressBar';
 import {
   RulePackEditorDrawer,
   type RulePackFormSubmission,
 } from '../components/RulePackEditorDrawer';
-import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
+import { ScrollableRegion } from '../components/ScrollableRegion';
+import {
+  SnapshotPicker,
+  type SnapshotChangeOptions,
+  type SnapshotSelection,
+} from '../components/SnapshotPicker';
+import { StageHandoffBar } from '../components/StageHandoffBar';
 import { ClassificationBadge, SuggestionStatusBadge } from '../components/StatusBadge';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { formatPercent } from '../lib/format';
 import { formatClassificationLabel } from '../lib/presentation';
-import type { ClassificationTab } from '../lib/router';
+import { formatRbacRequirement } from '../lib/rbacGuidance';
+import type { AppRoute, ClassificationTab } from '../lib/router';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
+import {
+  filterSuggestions,
+  matchesSuggestionFilters,
+  type QueueFilters,
+  type StatusFilter,
+} from './classificationQueueFilters';
 
 const CLASSIFICATION_TABS: readonly TabItem<ClassificationTab>[] = [
   { id: 'queue', label: 'Review Queue' },
   { id: 'rules', label: 'Custom Rules' },
 ];
 
-type StatusFilter = 'all' | SuggestionStatus;
 const STATUS_FILTERS: readonly StatusFilter[] = [
   'all',
   'pending',
@@ -92,45 +106,165 @@ const MIN_SCORE_OPTIONS: readonly { value: number; label: string }[] = [
   { value: 95, label: '≥ 95%' },
 ];
 
-interface QueueFilters {
-  statusFilter: StatusFilter;
-  searchText: string;
-  tableFilter: string;
-  labelFilter: '' | ClassificationLabel;
-  minScore: number;
-}
-
-function filterSuggestions(
-  all: readonly ClassificationSuggestion[],
-  filters: QueueFilters,
-): ClassificationSuggestion[] {
-  const term = filters.searchText.trim().toLowerCase();
-  return all.filter((s) => {
-    if (filters.statusFilter !== 'all' && s.status !== filters.statusFilter) return false;
-    if (filters.tableFilter && s.table_ref !== filters.tableFilter) return false;
-    if (filters.labelFilter) {
-      const effectiveLabel = s.approved_classification?.label ?? s.suggested_label;
-      if (effectiveLabel !== filters.labelFilter) return false;
-    }
-    if (filters.minScore > 0 && Math.round(s.score * 100) < filters.minScore) return false;
-    if (term) {
-      const qualified = `${s.table_ref}.${s.column_name}`.toLowerCase();
-      if (!qualified.includes(term)) return false;
-    }
-    return true;
-  });
-}
+const ESTIMATED_CARD_HEIGHT = 240;
+const CARD_GAP_PX = 12;
+const INITIAL_QUEUE_RECT = { width: 800, height: 720 };
 
 /** Unmasked samples are dropped from the screen after this long, even if the user does nothing. */
 export const UNMASK_VISIBLE_MS = 120_000;
+
+function useSuggestionUnmaskState() {
+  // `mutateAsync` settles once per call. Per-call `mutate(vars, { onSuccess })` callbacks only fire
+  // for the latest call on a shared observer, so a second unmask started before the first returned
+  // would silently drop the first card's result.
+  const { mutateAsync: unmaskMutateAsync } = useUnmaskSample();
+  const announce = useLiveAnnounce();
+  const [unmaskedById, setUnmaskedById] = useState<ReadonlyMap<string, UnmaskSampleResponse>>(
+    () => new Map(),
+  );
+  const [pendingIds, setPendingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [errorsById, setErrorsById] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const timersRef = useRef<Map<string, number>>(new Map());
+  const resetGenRef = useRef(0);
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        window.clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
+
+  const clearTimer = useCallback((suggestionId: string) => {
+    const existing = timersRef.current.get(suggestionId);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      timersRef.current.delete(suggestionId);
+    }
+  }, []);
+
+  const resetUnmaskState = useCallback(() => {
+    resetGenRef.current += 1;
+    for (const timer of timersRef.current.values()) {
+      window.clearTimeout(timer);
+    }
+    timersRef.current.clear();
+    setUnmaskedById((prev) => (prev.size === 0 ? prev : new Map()));
+    setPendingIds((prev) => (prev.size === 0 ? prev : new Set()));
+    setErrorsById((prev) => (prev.size === 0 ? prev : new Map()));
+  }, []);
+
+  const clearUnmaskError = useCallback((suggestionId: string) => {
+    setErrorsById((prev) => {
+      if (!prev.has(suggestionId)) return prev;
+      const next = new Map(prev);
+      next.delete(suggestionId);
+      return next;
+    });
+  }, []);
+
+  const remaskSample = useCallback(
+    (suggestionId: string, qualifiedName: string) => {
+      clearTimer(suggestionId);
+      setUnmaskedById((prev) => {
+        if (!prev.has(suggestionId)) return prev;
+        const next = new Map(prev);
+        next.delete(suggestionId);
+        return next;
+      });
+      announce(`Re-masked samples for ${qualifiedName}.`);
+    },
+    [announce, clearTimer],
+  );
+
+  const unmaskSample = useCallback(
+    (suggestionId: string, qualifiedName: string, reason: string, onSuccess?: () => void) => {
+      const trimmed = reason.trim();
+      if (!trimmed) return;
+      const startGen = resetGenRef.current;
+
+      setErrorsById((prev) => {
+        if (!prev.has(suggestionId)) return prev;
+        const next = new Map(prev);
+        next.delete(suggestionId);
+        return next;
+      });
+      setPendingIds((prev) => {
+        const next = new Set(prev);
+        next.add(suggestionId);
+        return next;
+      });
+
+      void unmaskMutateAsync({ suggestionId, body: { reason: trimmed } })
+        .then(
+          (response) => {
+            if (resetGenRef.current !== startGen) return;
+            clearTimer(suggestionId);
+            setUnmaskedById((prev) => {
+              const next = new Map(prev);
+              next.set(suggestionId, response);
+              return next;
+            });
+            const timer = window.setTimeout(() => {
+              timersRef.current.delete(suggestionId);
+              if (resetGenRef.current !== startGen) return;
+              setUnmaskedById((prev) => {
+                if (!prev.has(suggestionId)) return prev;
+                const next = new Map(prev);
+                next.delete(suggestionId);
+                return next;
+              });
+              announce(`Samples for ${qualifiedName} were automatically re-masked.`);
+            }, UNMASK_VISIBLE_MS);
+            timersRef.current.set(suggestionId, timer);
+            announce(
+              `Unmasked samples for ${qualifiedName} (audit entry ${response.audit_entry_id}).`,
+            );
+            onSuccess?.();
+          },
+          (err: unknown) => {
+            if (resetGenRef.current !== startGen) return;
+            setErrorsById((prev) => {
+              const next = new Map(prev);
+              next.set(suggestionId, errorMessage(err, 'Audited unmask failed.'));
+              return next;
+            });
+          },
+        )
+        .finally(() => {
+          if (resetGenRef.current !== startGen) return;
+          setPendingIds((prev) => {
+            if (!prev.has(suggestionId)) return prev;
+            const next = new Set(prev);
+            next.delete(suggestionId);
+            return next;
+          });
+        });
+    },
+    [announce, clearTimer, unmaskMutateAsync],
+  );
+
+  return {
+    unmaskedById,
+    pendingIds,
+    errorsById,
+    unmaskSample,
+    remaskSample,
+    clearUnmaskError,
+    resetUnmaskState,
+  };
+}
 
 interface ClassificationQueueScreenProps {
   selection: SnapshotSelection;
   selectedTable?: string | null;
   selectedColumn?: string | null;
-  onChangeSelection: (next: SnapshotSelection) => void;
+  onChangeSelection: (next: SnapshotSelection, options?: SnapshotChangeOptions) => void;
   onClearDeepLinkFilter?: () => void;
   onSelectScreen?: (screen: ScreenId) => void;
+  onNavigate?: (route: AppRoute) => boolean;
   selectedTab?: ClassificationTab | null;
   onSelectTab?: (tab: ClassificationTab) => void;
 }
@@ -169,6 +303,7 @@ export function ClassificationQueueScreen({
   onChangeSelection,
   onClearDeepLinkFilter,
   onSelectScreen,
+  onNavigate,
   selectedTab = null,
   onSelectTab,
 }: ClassificationQueueScreenProps) {
@@ -187,7 +322,9 @@ export function ClassificationQueueScreen({
 
   const connectionsQuery = useConnections();
   const suggestionsQuery = useClassifications(selection.snapshotId);
-  const review = useReviewClassifications(selection.snapshotId);
+  const { mutate: reviewMutate } = useReviewClassifications(selection.snapshotId);
+  const unmaskState = useSuggestionUnmaskState();
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [searchText, setSearchText] = useState(() => selectedColumn ?? '');
@@ -222,6 +359,12 @@ export function ClassificationQueueScreen({
 
   const allSuggestions = useMemo(() => suggestionsQuery.data ?? [], [suggestionsQuery.data]);
 
+  const suggestionsById = useMemo(() => {
+    const map = new Map<string, ClassificationSuggestion>();
+    for (const s of allSuggestions) map.set(s.id, s);
+    return map;
+  }, [allSuggestions]);
+
   const tableOptions = useMemo(
     () => [...new Set(allSuggestions.map((s) => s.table_ref))].sort(),
     [allSuggestions],
@@ -243,6 +386,64 @@ export function ClassificationQueueScreen({
 
   const visibleIdSet = useMemo(() => new Set(suggestions.map((s) => s.id)), [suggestions]);
 
+  const getItemKey = useCallback((index: number) => suggestions[index]?.id ?? index, [suggestions]);
+
+  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
+  const rowVirtualizer = useVirtualizer({
+    count: suggestions.length,
+    getScrollElement: () => scrollContainerRef.current,
+    getItemKey,
+    estimateSize: () => ESTIMATED_CARD_HEIGHT,
+    gap: CARD_GAP_PX,
+    overscan: 8,
+    useFlushSync: false,
+    initialRect: INITIAL_QUEUE_RECT,
+    observeElementRect: (instance, cb) => {
+      const element = instance.scrollElement;
+      if (!element) return;
+      const emit = () => {
+        const rect = element.getBoundingClientRect();
+        cb({
+          width: rect.width > 0 ? rect.width : INITIAL_QUEUE_RECT.width,
+          height: rect.height > 0 ? rect.height : INITIAL_QUEUE_RECT.height,
+        });
+      };
+      emit();
+      if (typeof ResizeObserver === 'undefined') return;
+      const observer = new ResizeObserver(emit);
+      observer.observe(element);
+      return () => observer.disconnect();
+    },
+    measureElement: (element, entry, instance) => {
+      const box = entry?.borderBoxSize?.[0];
+      const fallbackOffset = element instanceof HTMLElement ? element.offsetHeight : 0;
+      const measured = box
+        ? Math.round(box.blockSize)
+        : Math.round(element.getBoundingClientRect().height || fallbackOffset);
+      return measured > 0
+        ? measured
+        : instance.options.estimateSize(instance.indexFromElement(element));
+    },
+    scrollToFn: (offset, options, instance) => {
+      const element = instance.scrollElement;
+      if (!element) return;
+      const adjustedOffset = offset + (options.adjustments ?? 0);
+      if (typeof element.scrollTo === 'function') {
+        element.scrollTo({ top: adjustedOffset, behavior: options.behavior });
+      } else {
+        element.scrollTop = adjustedOffset;
+        element.dispatchEvent(new Event('scroll'));
+      }
+    },
+  });
+
+  const virtualItems = rowVirtualizer.getVirtualItems();
+  const totalHeight = rowVirtualizer.getTotalSize();
+  const virtualRangeKey =
+    virtualItems.length > 0
+      ? `${virtualItems[0]?.index ?? -1}:${virtualItems[virtualItems.length - 1]?.index ?? -1}:${virtualItems.length}`
+      : 'empty';
+
   const isCurrentSnapshot = queueState.snapshotId === selection.snapshotId;
   const selectedIds = useMemo(() => {
     if (!isCurrentSnapshot || queueState.selectedIds.size === 0) return EMPTY_SELECTED_IDS;
@@ -261,7 +462,109 @@ export function ClassificationQueueScreen({
     labelFilter !== '' ||
     minScore > 0;
 
-  const focusHandoff = useFocusHandoff([suggestions]);
+  const focusHandoff = useFocusHandoff([suggestions, virtualRangeKey]);
+  const pendingScrollFocusRef = useRef<{
+    targetId: string;
+    candidates: readonly string[];
+    options?: { waitForRemoval?: readonly string[] };
+    lastScrolledIndex: number;
+  } | null>(null);
+  const [scrollFocusSeq, setScrollFocusSeq] = useState(0);
+
+  const cancelQueueFocus = useCallback(() => {
+    pendingScrollFocusRef.current = null;
+    focusHandoff.cancelFocus();
+  }, [focusHandoff]);
+
+  const scrollToCardIndex = useCallback(
+    (index: number) => {
+      const element = scrollContainerRef.current;
+      if (element && element.scrollHeight === 0 && element.clientHeight === 0) {
+        const fallbackOffset = Math.max(0, index * (ESTIMATED_CARD_HEIGHT + CARD_GAP_PX));
+        element.scrollTop = fallbackOffset;
+        element.dispatchEvent(new Event('scroll'));
+        return;
+      }
+      rowVirtualizer.scrollToIndex(index, { align: 'auto' });
+    },
+    [rowVirtualizer],
+  );
+
+  const requestQueueFocus = useCallback(
+    (candidates: readonly string[], options?: { waitForRemoval?: readonly string[] }) => {
+      const targetIndex = candidates.reduce<number>((found, key) => {
+        if (found >= 0) return found;
+        return suggestions.findIndex((s) => s.id === key);
+      }, -1);
+
+      if (targetIndex < 0) {
+        pendingScrollFocusRef.current = null;
+        focusHandoff.requestFocus(candidates, options);
+        return;
+      }
+
+      const targetSuggestion = suggestions[targetIndex];
+      if (!targetSuggestion) {
+        pendingScrollFocusRef.current = null;
+        focusHandoff.requestFocus(candidates, options);
+        return;
+      }
+
+      const isMounted = rowVirtualizer
+        .getVirtualItems()
+        .some((item) => suggestions[item.index]?.id === targetSuggestion.id);
+
+      if (isMounted) {
+        pendingScrollFocusRef.current = null;
+        focusHandoff.requestFocus(candidates, options);
+        return;
+      }
+
+      pendingScrollFocusRef.current = {
+        targetId: targetSuggestion.id,
+        candidates,
+        options,
+        lastScrolledIndex: targetIndex,
+      };
+      scrollToCardIndex(targetIndex);
+      setScrollFocusSeq((n) => n + 1);
+    },
+    [focusHandoff, rowVirtualizer, scrollToCardIndex, suggestions],
+  );
+
+  useEffect(() => {
+    const pending = pendingScrollFocusRef.current;
+    if (!pending) return;
+
+    const currentIdx = suggestions.findIndex((s) => s.id === pending.targetId);
+    if (currentIdx === -1) {
+      pendingScrollFocusRef.current = null;
+      focusHandoff.requestFocus(pending.candidates, pending.options);
+      return;
+    }
+
+    const isMounted = rowVirtualizer
+      .getVirtualItems()
+      .some((item) => suggestions[item.index]?.id === pending.targetId);
+    if (isMounted) {
+      pendingScrollFocusRef.current = null;
+      focusHandoff.requestFocus(pending.candidates, pending.options);
+      return;
+    }
+
+    if (pending.lastScrolledIndex !== currentIdx) {
+      pending.lastScrolledIndex = currentIdx;
+      scrollToCardIndex(currentIdx);
+    }
+  }, [
+    focusHandoff,
+    rowVirtualizer,
+    scrollFocusSeq,
+    scrollToCardIndex,
+    suggestions,
+    virtualRangeKey,
+  ]);
+
   const viewGenRef = useRef(0);
   const visibleIdSetRef = useRef(visibleIdSet);
   const currentViewRef = useRef({
@@ -307,18 +610,21 @@ export function ClassificationQueueScreen({
       minScore,
       ...nextPatch,
     };
-    const nextVisible = new Set(filterSuggestions(allSuggestions, nextFilters).map((s) => s.id));
     viewGenRef.current += 1;
     currentViewRef.current = {
       snapshotId: selection.snapshotId,
       ...nextFilters,
     };
-    focusHandoff.cancelFocus();
+    cancelQueueFocus();
     setQueueState((prev) => {
       if (prev.snapshotId !== selection.snapshotId || prev.selectedIds.size === 0) return prev;
+      const term = nextFilters.searchText.trim().toLowerCase();
       const pruned = new Set<string>();
       for (const id of prev.selectedIds) {
-        if (nextVisible.has(id)) pruned.add(id);
+        const suggestion = suggestionsById.get(id);
+        if (suggestion && matchesSuggestionFilters(suggestion, nextFilters, term)) {
+          pruned.add(id);
+        }
       }
       if (pruned.size === prev.selectedIds.size) return prev;
       return { ...prev, selectedIds: pruned };
@@ -330,24 +636,28 @@ export function ClassificationQueueScreen({
     if (nextPatch.minScore !== undefined) setMinScore(nextPatch.minScore);
   };
 
-  const toggleSelect = (id: string) => {
-    setQueueState((prev) => {
-      const baseIds =
-        prev.snapshotId === selection.snapshotId ? prev.selectedIds : EMPTY_SELECTED_IDS;
-      const next = new Set<string>();
-      for (const existing of baseIds) {
-        if (visibleIdSet.has(existing)) next.add(existing);
-      }
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return {
-        snapshotId: selection.snapshotId,
-        selectedIds: next,
-        reviewMessage: prev.snapshotId === selection.snapshotId ? prev.reviewMessage : null,
-        reviewTone: prev.snapshotId === selection.snapshotId ? prev.reviewTone : 'success',
-      };
-    });
-  };
+  const toggleSelect = useCallback(
+    (id: string) => {
+      const snapshotId = selection.snapshotId;
+      const currentVisible = visibleIdSetRef.current;
+      setQueueState((prev) => {
+        const baseIds = prev.snapshotId === snapshotId ? prev.selectedIds : EMPTY_SELECTED_IDS;
+        const next = new Set<string>();
+        for (const existing of baseIds) {
+          if (currentVisible.has(existing)) next.add(existing);
+        }
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return {
+          snapshotId,
+          selectedIds: next,
+          reviewMessage: prev.snapshotId === snapshotId ? prev.reviewMessage : null,
+          reviewTone: prev.snapshotId === snapshotId ? prev.reviewTone : 'success',
+        };
+      });
+    },
+    [selection.snapshotId],
+  );
 
   const toggleSelectAllVisible = () => {
     const allSelected = suggestions.length > 0 && suggestions.every((s) => selectedIds.has(s.id));
@@ -359,137 +669,174 @@ export function ClassificationQueueScreen({
     }));
   };
 
-  const runReviews = (
-    ids: readonly string[],
-    decision: ReviewDecision,
-    label?: ClassificationLabel,
-    scope: 'bulk' | 'single' = 'single',
-  ) => {
-    const reviewedIdSet = new Set(ids);
-    const reviewedItems = suggestions.filter((s) => reviewedIdSet.has(s.id));
-    const firstIndex = suggestions.findIndex((s) => reviewedIdSet.has(s.id));
-    const pivot = firstIndex >= 0 ? firstIndex : 0;
-    const remainingAfter = suggestions
-      .slice(pivot)
-      .filter((s) => !reviewedIdSet.has(s.id))
-      .map((s) => s.id);
-    const remainingBefore = suggestions
-      .slice(0, pivot)
-      .filter((s) => !reviewedIdSet.has(s.id))
-      .reverse()
-      .map((s) => s.id);
-    const remainingIds = [...remainingAfter, ...remainingBefore];
-    const leavesFilteredList =
-      (statusFilter !== 'all' && statusFilter !== decisionToStatus(decision)) ||
-      (decision === 'override' && Boolean(labelFilter) && Boolean(label) && label !== labelFilter);
-    const startGen = viewGenRef.current;
-    const startSnapshotId = selection.snapshotId;
-    const startStatusFilter = statusFilter;
+  const runReviews = useCallback(
+    (
+      ids: readonly string[],
+      decision: ReviewDecision,
+      label?: ClassificationLabel,
+      scope: 'bulk' | 'single' = 'single',
+    ) => {
+      const reviewedIdSet = new Set(ids);
+      const reviewedItems = suggestions.filter((s) => reviewedIdSet.has(s.id));
+      const firstIndex = suggestions.findIndex((s) => reviewedIdSet.has(s.id));
+      const pivot = firstIndex >= 0 ? firstIndex : 0;
+      const remainingAfter = suggestions
+        .slice(pivot)
+        .filter((s) => !reviewedIdSet.has(s.id))
+        .map((s) => s.id);
+      const remainingBefore = suggestions
+        .slice(0, pivot)
+        .filter((s) => !reviewedIdSet.has(s.id))
+        .reverse()
+        .map((s) => s.id);
+      const remainingIds = [...remainingAfter, ...remainingBefore];
+      const leavesFilteredList =
+        (statusFilter !== 'all' && statusFilter !== decisionToStatus(decision)) ||
+        (decision === 'override' &&
+          Boolean(labelFilter) &&
+          Boolean(label) &&
+          label !== labelFilter);
+      const startGen = viewGenRef.current;
+      const startSnapshotId = selection.snapshotId;
+      const startStatusFilter = statusFilter;
 
-    if (scope === 'bulk') {
-      setPendingBulkDecision(decision);
-    }
-    setPendingCardDecisions((prev) => {
-      const next = new Map(prev);
-      for (const id of ids) next.set(id, decision);
-      return next;
-    });
+      if (scope === 'bulk') {
+        setPendingBulkDecision(decision);
+      }
+      setPendingCardDecisions((prev) => {
+        const next = new Map(prev);
+        for (const id of ids) next.set(id, decision);
+        return next;
+      });
 
-    setQueueState((prev) => ({
-      snapshotId: selection.snapshotId,
-      selectedIds: prev.snapshotId === selection.snapshotId ? prev.selectedIds : EMPTY_SELECTED_IDS,
-      reviewMessage: null,
-      reviewTone: 'success',
-    }));
-    review.mutate(
-      ids.map((suggestionId) => ({
-        suggestionId,
-        body: { decision, label: decision === 'override' ? label : undefined },
-      })),
-      {
-        onSuccess: ({ reviewed, failures }) => {
-          const isStaleSnapshot = currentViewRef.current.snapshotId !== startSnapshotId;
-          const isStaleView =
-            viewGenRef.current !== startGen ||
-            isStaleSnapshot ||
-            currentViewRef.current.statusFilter !== startStatusFilter;
+      setQueueState((prev) => ({
+        snapshotId: selection.snapshotId,
+        selectedIds:
+          prev.snapshotId === selection.snapshotId ? prev.selectedIds : EMPTY_SELECTED_IDS,
+        reviewMessage: null,
+        reviewTone: 'success',
+      }));
+      reviewMutate(
+        ids.map((suggestionId) => ({
+          suggestionId,
+          body: { decision, label: decision === 'override' ? label : undefined },
+        })),
+        {
+          onSuccess: ({ reviewed, failures }) => {
+            const isStaleSnapshot = currentViewRef.current.snapshotId !== startSnapshotId;
+            const isStaleView =
+              viewGenRef.current !== startGen ||
+              isStaleSnapshot ||
+              currentViewRef.current.statusFilter !== startStatusFilter;
 
-          if (failures.length > 0) {
-            const failedIds = failures.map((f) => f.suggestionId);
+            if (failures.length > 0) {
+              const failedIds = failures.map((f) => f.suggestionId);
+              if (!isStaleSnapshot) {
+                const retainedFailedIds = new Set(
+                  isStaleView
+                    ? failedIds.filter((id) => visibleIdSetRef.current.has(id))
+                    : failedIds,
+                );
+                setQueueState({
+                  snapshotId: startSnapshotId,
+                  selectedIds: retainedFailedIds,
+                  reviewMessage: `${reviewed} reviewed, ${failures.length} failed: ${errorMessage(failures[0]?.error)}`,
+                  reviewTone: 'error',
+                });
+              }
+              if (!isStaleView) {
+                requestQueueFocus([...failedIds, ...remainingIds, 'empty-state', 'filter-group']);
+              }
+              return;
+            }
+
             if (!isStaleSnapshot) {
-              const retainedFailedIds = new Set(
-                isStaleView ? failedIds.filter((id) => visibleIdSetRef.current.has(id)) : failedIds,
-              );
               setQueueState({
                 snapshotId: startSnapshotId,
-                selectedIds: retainedFailedIds,
-                reviewMessage: `${reviewed} reviewed, ${failures.length} failed: ${errorMessage(failures[0]?.error)}`,
-                reviewTone: 'error',
+                selectedIds: EMPTY_SELECTED_IDS,
+                reviewMessage: formatReviewConfirmation(reviewedItems, reviewed, decision, label),
+                reviewTone: 'success',
               });
             }
-            if (!isStaleView) {
-              focusHandoff.requestFocus([
-                ...failedIds,
-                ...remainingIds,
-                'empty-state',
-                'filter-group',
-              ]);
+
+            if (isStaleView) {
+              return;
             }
-            return;
-          }
 
-          if (!isStaleSnapshot) {
-            setQueueState({
-              snapshotId: startSnapshotId,
-              selectedIds: EMPTY_SELECTED_IDS,
-              reviewMessage: formatReviewConfirmation(reviewedItems, reviewed, decision, label),
-              reviewTone: 'success',
+            if (!leavesFilteredList) {
+              requestQueueFocus([...ids, 'filter-group']);
+            } else if (remainingIds.length > 0) {
+              requestQueueFocus([...remainingIds, 'empty-state', 'filter-group']);
+            } else {
+              requestQueueFocus(['empty-state', 'filter-group'], { waitForRemoval: ids });
+            }
+          },
+          onSettled: () => {
+            if (scope === 'bulk') {
+              setPendingBulkDecision(null);
+            }
+            setPendingCardDecisions((prev) => {
+              const next = new Map(prev);
+              for (const id of ids) next.delete(id);
+              return next;
             });
-          }
-
-          if (isStaleView) {
-            return;
-          }
-
-          if (!leavesFilteredList) {
-            focusHandoff.requestFocus([...ids, 'filter-group']);
-          } else if (remainingIds.length > 0) {
-            focusHandoff.requestFocus([...remainingIds, 'empty-state', 'filter-group']);
-          } else {
-            focusHandoff.requestFocus(['empty-state', 'filter-group'], { waitForRemoval: ids });
-          }
+          },
         },
-        onSettled: () => {
-          if (scope === 'bulk') {
-            setPendingBulkDecision(null);
-          }
-          setPendingCardDecisions((prev) => {
-            const next = new Map(prev);
-            for (const id of ids) next.delete(id);
-            return next;
-          });
-        },
-      },
-    );
+      );
+    },
+    [labelFilter, requestQueueFocus, reviewMutate, selection.snapshotId, statusFilter, suggestions],
+  );
+
+  const handleCardReview = useCallback(
+    (id: string, decision: ReviewDecision, label?: ClassificationLabel) => {
+      runReviews([id], decision, label, 'single');
+    },
+    [runReviews],
+  );
+
+  const openPolicyEditor = () => {
+    if (onNavigate) {
+      onNavigate({ screen: 'policies', params: {} });
+    } else {
+      onSelectScreen?.('policies');
+    }
   };
 
   return (
     <div className="space-y-5">
-      <div
-        role="note"
-        className="rounded-xl border border-indigo-200 bg-indigo-50/70 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3"
+      <StageHandoffBar
+        activeStage="classifications"
+        action={
+          onNavigate || onSelectScreen
+            ? { label: 'Open Policy Editor', onClick: openPolicyEditor }
+            : undefined
+        }
+      />
+      <PermissionNotice
+        title={!canReview ? 'Read-only classification view' : 'Masked by default'}
+        badge={
+          !canReview
+            ? canUnmask
+              ? 'View only · Audited unmask'
+              : 'View only · Masked'
+            : canUnmask
+              ? 'Audited unmask available'
+              : 'Masked only'
+        }
       >
-        <div className="flex items-center gap-2.5 text-sm text-indigo-950">
-          <Lock className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
-          <span>
-            <strong>Masked by default:</strong> the server masks sample values. Only the{' '}
+        {!canReview ? (
+          <>
+            Reviewing classification suggestions requires the <strong>Data Steward</strong> or{' '}
+            <strong>Admin</strong> role. Sample values are masked by default; only the{' '}
             <strong>Approver</strong> role can request an audited unmask.
-          </span>
-        </div>
-        <span className="text-xs font-semibold text-indigo-800">
-          {canUnmask ? 'Audited unmask available' : 'Masked only'}
-        </span>
-      </div>
+          </>
+        ) : (
+          <>
+            The server masks sample values. Only the <strong>Approver</strong> role can request an
+            audited unmask.
+          </>
+        )}
+      </PermissionNotice>
 
       <Tabs
         tabs={CLASSIFICATION_TABS}
@@ -506,12 +853,13 @@ export function ClassificationQueueScreen({
                   <SnapshotPicker
                     idPrefix="classifications"
                     value={selection}
-                    onChange={(next) => {
+                    onChange={(next, options) => {
                       if (
                         selection.snapshotId !== null &&
                         next.snapshotId !== selection.snapshotId
                       ) {
                         setTableFilter('');
+                        unmaskState.resetUnmaskState();
                         viewGenRef.current += 1;
                         currentViewRef.current = {
                           snapshotId: next.snapshotId,
@@ -522,8 +870,8 @@ export function ClassificationQueueScreen({
                           minScore,
                         };
                       }
-                      focusHandoff.cancelFocus();
-                      onChangeSelection(next);
+                      cancelQueueFocus();
+                      onChangeSelection(next, options);
                     }}
                   />
                   <div className="flex flex-wrap items-center justify-between gap-4">
@@ -543,7 +891,7 @@ export function ClassificationQueueScreen({
                             if (tab !== statusFilter) {
                               applyFilterChange({ statusFilter: tab });
                             } else {
-                              focusHandoff.cancelFocus();
+                              cancelQueueFocus();
                             }
                           }}
                           className={`rounded-full px-3 py-2 sm:py-1.5 text-xs font-semibold capitalize transition-colors ${
@@ -557,83 +905,95 @@ export function ClassificationQueueScreen({
                       ))}
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
-                      <OutlinedButton
-                        onClick={toggleSelectAllVisible}
-                        className="rounded-full px-3 py-1.5 text-xs font-medium"
-                      >
-                        Toggle Select All ({selectedIds.size})
-                      </OutlinedButton>
-                      <ActionButton
-                        tone="success"
-                        disabled={
-                          !canReview ||
-                          selectedIds.size === 0 ||
-                          (pendingBulkDecision !== null && pendingBulkDecision !== 'accept')
-                        }
-                        pending={pendingBulkDecision === 'accept'}
-                        pendingLabel="Accepting…"
-                        onClick={() => runReviews([...selectedIds], 'accept', undefined, 'bulk')}
-                        icon={<CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
-                        className="rounded-full px-3 py-1.5 text-xs font-semibold"
-                      >
-                        Accept Selected ({selectedIds.size})
-                      </ActionButton>
-                      <ActionButton
-                        tone="danger"
-                        disabled={
-                          !canReview ||
-                          selectedIds.size === 0 ||
-                          (pendingBulkDecision !== null && pendingBulkDecision !== 'reject')
-                        }
-                        pending={pendingBulkDecision === 'reject'}
-                        pendingLabel="Rejecting…"
-                        onClick={() => runReviews([...selectedIds], 'reject', undefined, 'bulk')}
-                        icon={<XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
-                        className="rounded-full px-3 py-1.5 text-xs font-semibold"
-                      >
-                        Reject Selected ({selectedIds.size})
-                      </ActionButton>
-                      <div className="inline-flex flex-wrap items-center gap-1.5">
-                        <label htmlFor="bulk-override-label" className="sr-only">
-                          Bulk override label
-                        </label>
-                        <Select
-                          id="bulk-override-label"
-                          aria-label="Bulk override label"
-                          disabled={
-                            !canReview || selectedIds.size === 0 || pendingBulkDecision !== null
-                          }
-                          value={bulkOverrideLabel}
-                          onChange={(e) =>
-                            setBulkOverrideLabel(e.target.value as ClassificationLabel)
-                          }
-                          className="rounded-md px-2 py-1 text-xs"
+                    {canReview && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <OutlinedButton
+                          onClick={toggleSelectAllVisible}
+                          className="rounded-full px-3 py-1.5 text-xs font-medium"
                         >
-                          {ALL_LABELS.map((l) => (
-                            <option key={l} value={l}>
-                              {formatClassificationLabel(l)}
-                            </option>
-                          ))}
-                        </Select>
+                          Toggle Select All ({selectedIds.size})
+                        </OutlinedButton>
                         <ActionButton
-                          tone="outlined-primary"
+                          tone="success"
                           disabled={
-                            !canReview ||
                             selectedIds.size === 0 ||
-                            (pendingBulkDecision !== null && pendingBulkDecision !== 'override')
+                            (pendingBulkDecision !== null && pendingBulkDecision !== 'accept')
                           }
-                          pending={pendingBulkDecision === 'override'}
-                          pendingLabel="Overriding…"
-                          onClick={() =>
-                            runReviews([...selectedIds], 'override', bulkOverrideLabel, 'bulk')
+                          disabledReason={
+                            selectedIds.size === 0
+                              ? 'Select one or more suggestions to accept.'
+                              : undefined
                           }
+                          pending={pendingBulkDecision === 'accept'}
+                          pendingLabel="Accepting…"
+                          onClick={() => runReviews([...selectedIds], 'accept', undefined, 'bulk')}
+                          icon={<CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
                           className="rounded-full px-3 py-1.5 text-xs font-semibold"
                         >
-                          Override Selected ({selectedIds.size})
+                          Accept Selected ({selectedIds.size})
                         </ActionButton>
+                        <ActionButton
+                          tone="danger"
+                          disabled={
+                            selectedIds.size === 0 ||
+                            (pendingBulkDecision !== null && pendingBulkDecision !== 'reject')
+                          }
+                          disabledReason={
+                            selectedIds.size === 0
+                              ? 'Select one or more suggestions to reject.'
+                              : undefined
+                          }
+                          pending={pendingBulkDecision === 'reject'}
+                          pendingLabel="Rejecting…"
+                          onClick={() => runReviews([...selectedIds], 'reject', undefined, 'bulk')}
+                          icon={<XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
+                          className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                        >
+                          Reject Selected ({selectedIds.size})
+                        </ActionButton>
+                        <div className="inline-flex flex-wrap items-center gap-1.5">
+                          <label htmlFor="bulk-override-label" className="sr-only">
+                            Bulk override label
+                          </label>
+                          <Select
+                            id="bulk-override-label"
+                            aria-label="Bulk override label"
+                            disabled={selectedIds.size === 0 || pendingBulkDecision !== null}
+                            value={bulkOverrideLabel}
+                            onChange={(e) =>
+                              setBulkOverrideLabel(e.target.value as ClassificationLabel)
+                            }
+                            className="rounded-md px-2 py-1 text-xs"
+                          >
+                            {ALL_LABELS.map((l) => (
+                              <option key={l} value={l}>
+                                {formatClassificationLabel(l)}
+                              </option>
+                            ))}
+                          </Select>
+                          <ActionButton
+                            tone="outlined-primary"
+                            disabled={
+                              selectedIds.size === 0 ||
+                              (pendingBulkDecision !== null && pendingBulkDecision !== 'override')
+                            }
+                            disabledReason={
+                              selectedIds.size === 0
+                                ? 'Select one or more suggestions to override.'
+                                : undefined
+                            }
+                            pending={pendingBulkDecision === 'override'}
+                            pendingLabel="Overriding…"
+                            onClick={() =>
+                              runReviews([...selectedIds], 'override', bulkOverrideLabel, 'bulk')
+                            }
+                            className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                          >
+                            Override Selected ({selectedIds.size})
+                          </ActionButton>
+                        </div>
                       </div>
-                    </div>
+                    )}
                   </div>
 
                   <div
@@ -725,6 +1085,11 @@ export function ClassificationQueueScreen({
                   tone={reviewTone}
                   testId="classification-status-region"
                   className="mt-4"
+                  action={
+                    reviewMessage && reviewTone === 'success' && (onNavigate || onSelectScreen)
+                      ? { label: 'Open Policy Editor', onClick: openPolicyEditor }
+                      : undefined
+                  }
                   onDismiss={() => {
                     setQueueState((prev) => ({
                       snapshotId: selection.snapshotId,
@@ -736,7 +1101,7 @@ export function ClassificationQueueScreen({
                       reviewTone: 'success',
                     }));
                     const fallbackTarget = suggestions[0]?.id;
-                    focusHandoff.requestFocus(
+                    requestQueueFocus(
                       fallbackTarget
                         ? [fallbackTarget, 'empty-state', 'filter-group']
                         : ['empty-state', 'filter-group'],
@@ -751,9 +1116,21 @@ export function ClassificationQueueScreen({
                     icon={CheckSquare}
                     headingLevel="h2"
                     title="No snapshot selected"
-                    description="Register a source connection and discover a snapshot to review classification suggestions."
+                    description={
+                      hasPermission('connections:manage')
+                        ? 'Register a source connection and discover a snapshot to review classification suggestions.'
+                        : 'Classification suggestions appear once a source connection is registered and a snapshot is discovered.'
+                    }
+                    note={
+                      !hasPermission('connections:manage')
+                        ? formatRbacRequirement(
+                            'connections:manage',
+                            'register sources and run discovery scans',
+                          )
+                        : undefined
+                    }
                     action={
-                      onSelectScreen
+                      hasPermission('connections:manage') && onSelectScreen
                         ? {
                             label: 'Go to Connections & Snapshots',
                             onClick: () => onSelectScreen('connections'),
@@ -782,26 +1159,59 @@ export function ClassificationQueueScreen({
                         description={
                           hasActiveFilters || statusFilter !== 'all'
                             ? 'Try adjusting or clearing the active filters above.'
-                            : 'Scan a source snapshot to generate automated classification suggestions.'
+                            : hasPermission('connections:manage')
+                              ? 'Scan a source snapshot to generate automated classification suggestions.'
+                              : 'Automated classification suggestions appear after a source snapshot is scanned.'
+                        }
+                        note={
+                          !(hasActiveFilters || statusFilter !== 'all') &&
+                          !hasPermission('connections:manage')
+                            ? formatRbacRequirement('connections:manage', 'run discovery scans')
+                            : undefined
                         }
                       />
                     }
                   >
-                    {suggestions.map((sug) => (
-                      <SuggestionCard
-                        key={sug.id}
-                        suggestion={sug}
-                        checked={selectedIds.has(sug.id)}
-                        onToggle={() => toggleSelect(sug.id)}
-                        canReview={canReview}
-                        canUnmask={canUnmask}
-                        pendingDecision={pendingCardDecisions.get(sug.id) ?? null}
-                        headingRef={focusHandoff.register(sug.id)}
-                        onReview={(decision, label) =>
-                          runReviews([sug.id], decision, label, 'single')
-                        }
-                      />
-                    ))}
+                    <ScrollableRegion
+                      ref={scrollContainerRef}
+                      axis="y"
+                      data-testid="classification-suggestion-list"
+                      ariaLabel="Classification suggestion queue"
+                      className="max-h-[65vh] sm:max-h-[720px] rounded-xl px-0.5 py-0.5"
+                    >
+                      <div className="relative w-full" style={{ height: `${totalHeight}px` }}>
+                        {virtualItems.map((virtualItem) => {
+                          const sug = suggestions[virtualItem.index];
+                          if (!sug) return null;
+                          return (
+                            <div
+                              key={sug.id}
+                              data-index={virtualItem.index}
+                              ref={rowVirtualizer.measureElement}
+                              className="absolute top-0 left-0 w-full"
+                              style={{ transform: `translateY(${virtualItem.start}px)` }}
+                            >
+                              <SuggestionCard
+                                suggestion={sug}
+                                checked={selectedIds.has(sug.id)}
+                                onToggle={toggleSelect}
+                                canReview={canReview}
+                                canUnmask={canUnmask}
+                                pendingDecision={pendingCardDecisions.get(sug.id) ?? null}
+                                headingRef={focusHandoff.register(sug.id)}
+                                onReview={handleCardReview}
+                                unmasked={unmaskState.unmaskedById.get(sug.id) ?? null}
+                                isUnmaskPending={unmaskState.pendingIds.has(sug.id)}
+                                unmaskError={unmaskState.errorsById.get(sug.id) ?? null}
+                                onUnmask={unmaskState.unmaskSample}
+                                onRemask={unmaskState.remaskSample}
+                                onClearUnmaskError={unmaskState.clearUnmaskError}
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </ScrollableRegion>
                   </AsyncSection>
                 )}
               </div>
@@ -1108,8 +1518,13 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
                             aria-checked={pack.enabled}
                             aria-label={`Enable ${pack.name}`}
                             disabled={!canManageRules || isToggling}
+                            title={
+                              !canManageRules
+                                ? 'Managing custom rule packs requires the Data Steward or Admin role.'
+                                : undefined
+                            }
                             onClick={() => handleToggleEnabled(pack)}
-                            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
+                            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                               pack.enabled ? 'bg-indigo-600' : 'bg-slate-300'
                             }`}
                           >
@@ -1191,15 +1606,26 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
 interface SuggestionCardProps {
   suggestion: ClassificationSuggestion;
   checked: boolean;
-  onToggle: () => void;
+  onToggle: (id: string) => void;
   canReview: boolean;
   canUnmask: boolean;
   pendingDecision: ReviewDecision | null;
   headingRef: (node: HTMLElement | null) => void;
-  onReview: (decision: ReviewDecision, label?: ClassificationLabel) => void;
+  onReview: (id: string, decision: ReviewDecision, label?: ClassificationLabel) => void;
+  unmasked: UnmaskSampleResponse | null;
+  isUnmaskPending: boolean;
+  unmaskError: string | null;
+  onUnmask: (
+    suggestionId: string,
+    qualifiedName: string,
+    reason: string,
+    onSuccess?: () => void,
+  ) => void;
+  onRemask: (suggestionId: string, qualifiedName: string) => void;
+  onClearUnmaskError: (suggestionId: string) => void;
 }
 
-function SuggestionCard({
+const SuggestionCard = memo(function SuggestionCard({
   suggestion: sug,
   checked,
   onToggle,
@@ -1208,49 +1634,30 @@ function SuggestionCard({
   pendingDecision,
   headingRef,
   onReview,
+  unmasked,
+  isUnmaskPending,
+  unmaskError,
+  onUnmask,
+  onRemask,
+  onClearUnmaskError,
 }: SuggestionCardProps) {
   const isCardPending = pendingDecision !== null;
-  const unmask = useUnmaskSample();
-  const announce = useLiveAnnounce();
   const [overrideLabel, setOverrideLabel] = useState<ClassificationLabel>(sug.suggested_label);
   const [promptOpen, setPromptOpen] = useState(false);
   const [reason, setReason] = useState('');
-  const [unmaskError, setUnmaskError] = useState<string | null>(null);
-  const [unmasked, setUnmasked] = useState<UnmaskSampleResponse | null>(null);
   const remaskButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const qualifiedName = `${sug.table_ref}.${sug.column_name}`;
-
-  // Re-mask automatically so revealed values never linger on screen.
-  useEffect(() => {
-    if (!unmasked) return;
-    const timer = window.setTimeout(() => {
-      setUnmasked(null);
-      announce(`Samples for ${qualifiedName} were automatically re-masked.`);
-    }, UNMASK_VISIBLE_MS);
-    return () => window.clearTimeout(timer);
-  }, [announce, qualifiedName, unmasked]);
 
   const scorePct = Math.round(sug.score * 100);
   const shownSamples = unmasked ? unmasked.unmasked_samples : sug.masked_samples;
 
   const confirmUnmask = () => {
     if (!reason.trim()) return;
-    setUnmaskError(null);
-    unmask.mutate(
-      { suggestionId: sug.id, body: { reason: reason.trim() } },
-      {
-        onSuccess: (response) => {
-          setUnmasked(response);
-          setPromptOpen(false);
-          setReason('');
-          announce(
-            `Unmasked samples for ${qualifiedName} (audit entry ${response.audit_entry_id}).`,
-          );
-        },
-        onError: (err) => setUnmaskError(errorMessage(err, 'Audited unmask failed.')),
-      },
-    );
+    onUnmask(sug.id, qualifiedName, reason, () => {
+      setPromptOpen(false);
+      setReason('');
+    });
   };
 
   return (
@@ -1260,12 +1667,14 @@ function SuggestionCard({
     >
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="flex items-start gap-3 min-w-0">
-          <Checkbox
-            aria-label={`Select ${qualifiedName}`}
-            checked={checked}
-            onChange={onToggle}
-            className="mt-1 shrink-0"
-          />
+          {canReview && (
+            <Checkbox
+              aria-label={`Select ${qualifiedName}`}
+              checked={checked}
+              onChange={() => onToggle(sug.id)}
+              className="mt-1 shrink-0"
+            />
+          )}
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h2
@@ -1317,7 +1726,7 @@ function SuggestionCard({
             disabled={isCardPending && pendingDecision !== 'accept'}
             pending={pendingDecision === 'accept'}
             pendingLabel="Accepting…"
-            onClick={() => onReview('accept')}
+            onClick={() => onReview(sug.id, 'accept')}
             className="rounded-full px-2.5 py-1 text-xs font-semibold"
           >
             Accept
@@ -1327,7 +1736,7 @@ function SuggestionCard({
             disabled={isCardPending && pendingDecision !== 'reject'}
             pending={pendingDecision === 'reject'}
             pendingLabel="Rejecting…"
-            onClick={() => onReview('reject')}
+            onClick={() => onReview(sug.id, 'reject')}
             className="rounded-full px-2.5 py-1 text-xs font-semibold"
           >
             Reject
@@ -1353,7 +1762,7 @@ function SuggestionCard({
             disabled={isCardPending && pendingDecision !== 'override'}
             pending={pendingDecision === 'override'}
             pendingLabel="Overriding…"
-            onClick={() => onReview('override', overrideLabel)}
+            onClick={() => onReview(sug.id, 'override', overrideLabel)}
             className="rounded-full px-3 py-1 text-xs font-semibold hover:bg-slate-100"
           >
             Override
@@ -1385,10 +1794,7 @@ function SuggestionCard({
                   unmasked ? (
                     <OutlinedButton
                       ref={remaskButtonRef}
-                      onClick={() => {
-                        setUnmasked(null);
-                        announce(`Re-masked samples for ${qualifiedName}.`);
-                      }}
+                      onClick={() => onRemask(sug.id, qualifiedName)}
                       className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold hover:bg-slate-100"
                     >
                       <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1399,7 +1805,7 @@ function SuggestionCard({
                       {...triggerProps}
                       type="button"
                       onClick={() => {
-                        if (!open) setUnmaskError(null);
+                        if (!open) onClearUnmaskError(sug.id);
                         toggle();
                       }}
                       className="inline-flex items-center gap-1.5 rounded-md border border-rose-600 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-800 hover:bg-rose-100"
@@ -1438,7 +1844,7 @@ function SuggestionCard({
                     <ActionButton
                       tone="danger"
                       disabled={reason.trim().length === 0}
-                      pending={unmask.isPending}
+                      pending={isUnmaskPending}
                       pendingLabel="Unmasking…"
                       onClick={confirmUnmask}
                       className="rounded-full bg-rose-700 px-3 py-1.5 text-xs font-semibold hover:bg-rose-800"
@@ -1484,4 +1890,4 @@ function SuggestionCard({
       </div>
     </article>
   );
-}
+});

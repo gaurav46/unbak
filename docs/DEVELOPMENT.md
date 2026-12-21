@@ -75,7 +75,7 @@ rustc --version   # rustc 1.100.0
 | `crates/unbak-cli` | The `unbak` CLI |
 | `crates/unbak-testkit` | Factory cache, oracle diffing, canary scanner |
 | `ui/` | React + TypeScript + Vite console ([ui/README.md](../ui/README.md)) |
-| `migrations/` | Reversible Postgres schema (`0001_initial_schema` core governance, `0002_rbac_permissions_pqc` granular RBAC & PQC keys/audit, `0003_pipeline_policy_bindings` policy-pipeline bindings, `0004_lineage_edges_unique_index` lineage uniqueness, `0005_discovery_jobs` async snapshot discovery queue, `0006_audit_log_filter_indexes` B-tree filter indexes on `audit_log`, `0007_runs_list_indexes` runs list indexes, `0008_pipeline_delete_run_history` nullable `runs.pipeline_id` for preserved history, `0009_pipeline_schedule_state` UTC cron schedule state, `0010_schema_changes` schema drift change records, `0011_custom_rule_packs` custom classification rule packs) |
+| `migrations/` | Reversible Postgres schema (`0001_initial_schema` core governance, `0002_rbac_permissions_pqc` granular RBAC & PQC keys/audit, `0003_pipeline_policy_bindings` policy-pipeline bindings, `0004_lineage_edges_unique_index` lineage uniqueness, `0005_discovery_jobs` async snapshot discovery queue, `0006_audit_log_filter_indexes` B-tree filter indexes on `audit_log`, `0007_runs_list_indexes` runs list indexes, `0008_pipeline_delete_run_history` nullable `runs.pipeline_id` for preserved history, `0009_pipeline_schedule_state` UTC cron schedule state, `0010_schema_changes` schema drift change records, `0011_custom_rule_packs` custom classification rule packs, `0012_policy_archive` soft-archive metadata on `policies`) |
 | `deploy/` | Docker Compose dev stack and Helm chart ([deploy/README.md](../deploy/README.md)) |
 | `testdata/factory/` | Synthetic SQL Server backup factory and committed oracles ([testdata/README.md](../testdata/README.md)) |
 | `fuzz/` | `cargo-fuzz` targets (a separate workspace) |
@@ -102,13 +102,15 @@ for benchmarks or realistic throughput.
 
 ### 5.1 The CLI (Standalone Demo Mode)
 
-The CLI works without any services. Every command accepts `--json` for the stable machine-readable
-envelope (`schema_version = "1"`).
+The CLI (`unbak-cli`) runs offline without any services, server authentication, or personal API
+tokens. Every command accepts `--json` for the stable machine-readable envelope
+(`schema_version = "1"`).
 
 Standalone `catalog`, `plan`, and `run` execute local synthetic simulations (no real source files
 are read and no sink files are written) and require `--demo` with a supported connector kind
 (`mssql-bak` or `postgres`). Local utility commands (`verify`, `openapi`, and `lake views`) perform
-real local operations without `--demo`.
+real local operations without `--demo`. To authenticate against `unbak-server`, use `unbak-worker`
+or an HTTP REST API client with a personal API token from **Account Settings** (`/account`).
 
 ```bash
 cargo run -p unbak-cli -- --help
@@ -172,36 +174,56 @@ Server flags: `--bind`, `--cors-origin` (repeatable), `--bootstrap-admin-user` +
 `--bootstrap-admin-password-file` (paired; provisions an `admin` + `operator` + `data_steward`
 account), `--bootstrap-approver-user` + `--bootstrap-approver-password-file` (paired;
 provisions an initial `approver` account with `policies:approve` and `samples:unmask` under strict
-separation of duties), `--allowed-backup-dir` (explicit allowed directory prefix for absolute local
-`mssql-bak` connection paths), and `--probe-allow-private-networks` (allows synchronous
-connection/sink test probes to reach RFC 1918, CGNAT, and IPv6 ULA private networks while keeping
-loopback, link-local, and cloud metadata addresses blocked). Passing only one flag from either
-bootstrap pair returns a CLI argument error. Omitting all bootstrap flags starts `InMemoryStore`
-with zero users and logs a startup warning. `unbak-server` loads `UNBAK_KEK_FILE` via
-`InMemoryStore::try_from_env()` / `FileKekProvider::from_env()`, falling back to
-`EphemeralKekProvider` only when `UNBAK_KEK_FILE` is unset and failing closed at startup if
-configured and unreadable or invalid (permissions/format). Logging is controlled by `RUST_LOG`.
+separation of duties), `--bootstrap-worker-user` + `--bootstrap-worker-password-file` (paired;
+provisions a worker account with the built-in `operator` role: `catalog:read`, `connections:manage`,
+`pipelines:manage`, `pipelines:dry_run`, `runs:execute`, and `notifications:manage`), `--allowed-backup-dir`
+(explicit allowed directory prefix for absolute local `mssql-bak` connection paths), and
+`--probe-allow-private-networks` (allows synchronous connection/sink test probes to reach RFC 1918,
+CGNAT, and IPv6 ULA private networks while keeping loopback, link-local, and cloud metadata
+addresses blocked). Passing only one flag from any bootstrap pair returns a CLI argument error.
+Omitting all bootstrap flags starts `InMemoryStore` with zero users and logs a startup warning.
+`unbak-server` loads `UNBAK_KEK_FILE` via `InMemoryStore::try_from_env()` /
+`FileKekProvider::from_env()`, falling back to `EphemeralKekProvider` only when `UNBAK_KEK_FILE` is
+unset and failing closed at startup if configured and unreadable or invalid (permissions/format).
+Logging defaults to `unbak_server=info,warn` and can be overridden via `RUST_LOG`.
 
 ### 5.3 A worker
 
 Workers lease partitions from the server with a bearer token of a user holding the `runs:execute`
-permission (`Operator` or `Admin` role). Locally, use the bootstrap admin's token (it expires; log in again when it does):
+permission (`Operator` or `Admin` role); accounts without `runs:execute` (such as `Viewer`,
+`Data Steward`, or `Approver`) can still use personal API tokens for permitted REST API requests,
+but worker lease routes return HTTP 403.
+
+You can mint a long-lived named personal API token from **Account Settings** (`/account`) in the
+console UI (which provides a copyable `--server-url` and `--token-file` command for eligible users;
+the server URL must use `https://` unless it is a loopback address such as `127.0.0.1` or `localhost`),
+or locally log in as the bootstrap admin (short-lived session token; log in again when it expires):
 
 ```bash
 jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login | jq -r .access_token > .dev-secrets/worker-token && chmod 0600 .dev-secrets/worker-token
 ```
 
+Pass `--server-url` explicitly whenever the control-plane server is not running on the default
+`http://127.0.0.1:8080`:
+
 ```bash
-RUST_LOG=unbak_worker=info cargo run -p unbak-worker -- --server-url http://127.0.0.1:8080 --worker-id worker-local-1 --token-file .dev-secrets/worker-token --memory-limit-bytes 67108864
+mkdir -p .dev-backups
+RUST_LOG=unbak_worker=info cargo run -p unbak-worker -- --server-url http://127.0.0.1:8080 --worker-id worker-local-1 --token-file .dev-secrets/worker-token --memory-limit-bytes 67108864 --allowed-backup-dir "$(pwd)/.dev-backups"
 ```
+
+Pass the same `--allowed-backup-dir` path to `unbak-server` if you register absolute `file:///` backup URIs (relative paths such as `sample.bak` are always resolved inside the worker's `--allowed-backup-dir`). In the Docker Compose dev stack (`deploy/docker-compose.yml`), `.dev-backups/` (overridable via `UNBAK_BACKUPS_DIR`) is mounted read-only at `/var/lib/unbak/backups` into `unbak-worker` only, and both `unbak-server` and `unbak-worker` are started with `--allowed-backup-dir /var/lib/unbak/backups`.
 
 It logs `starting lease loop` and polls until you press Ctrl-C. Worker flags: `--server-url`,
 `--worker-id`, authentication via either `--token-file` or paired `--username` + `--password-file`
 (exchanges credentials via `POST /api/auth/login` and re-authenticates automatically on HTTP 401;
 mutually exclusive with `--token-file`), `--memory-limit-bytes` (the worker's `ByteBudget`),
-`--poll-interval-ms` (default 500; how often an idle worker polls), and `--allowed-backup-dir`
-(allowed root directory for local `mssql-bak` backup files; fails closed if omitted). `unbak-worker`
-reads `RUST_LOG` and still ignores `UNBAK_KEK_FILE`. Workers never open an inbound port. The
+`--poll-interval-ms` (default 500; how often an idle worker polls), `--allowed-backup-dir`
+(allowed root directory for local `mssql-bak` backup files; fails closed if omitted), `--kek-file`
+(KEK file path for unwrapping KEK-protected credentials during worker-side probes; falls back to
+`UNBAK_KEK_FILE` when unset), and `--allow-private-probe-networks` (allows worker-side probes to
+reach RFC 1918, CGNAT, and IPv6 ULA private networks while keeping loopback, link-local, and cloud
+metadata addresses blocked). `unbak-worker` defaults logging to `unbak_worker=info,warn`
+(overridable via `RUST_LOG`). Workers never open an inbound port. The
 standalone binary's partition handler is still a no-op (it acknowledges leased partitions without
 writing data); the real decode → de-id → sink path is exercised by the end-to-end tests in
 `crates/unbak-worker/tests/`.
@@ -236,7 +258,7 @@ cargo run -p unbak-cli -- openapi --output docs/api/openapi.json && cp docs/api/
 
 ### 5.5 Local infrastructure (Docker Compose)
 
-Postgres 19, ClickHouse 26.7 and an S3-compatible object store (RustFS), bound to `127.0.0.1` with **dev-only** credentials:
+Postgres 19, ClickHouse 26.9 and an S3-compatible object store (RustFS), bound to `127.0.0.1` with **dev-only** credentials:
 
 ```bash
 docker compose -f deploy/docker-compose.yml up -d
@@ -430,7 +452,7 @@ git config core.hooksPath .githooks
 The hooks run automatically during normal Git workflows:
 - `pre-commit`: checks staged Rust formatting (`cargo fmt --all --check` for workspace and `fuzz/`), `ui/` formatting and lint (`npm run format:check && npm run lint`), `docs/deck/unbak-plan.html` freshness when `docs/deck/source/` is staged, `deploy/dev` Python unit tests (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) when `deploy/dev/*.py` files are staged, doc-sync contracts (`python3 .github/scripts/check_doc_sync.py`) when watched code, docs, or `.github/CODEOWNERS` are staged, and offline Markdown links (`lychee --offline --no-progress`, required) when `.md` files are staged.
 - `commit-msg`: verifies non-merge commits include a DCO `Signed-off-by:` trailer (`git commit -s`).
-- `pre-push`: runs path-scoped static checks before pushing — workspace `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo deny --all-features --locked check`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`; `fuzz/` `cargo clippy` and `cargo deny` (including when root `Cargo.toml`/`Cargo.lock`, `rust-toolchain.toml`, `clippy.toml`, `crates/*/Cargo.toml`, or fuzz path-dependent crates change); `(cd ui && npm run typecheck)`; `.github/scripts/` workflow, container-pin, and release-version policy checks and unit tests (requires `python3` and PyYAML); and `python3 deploy/helm/verify_render.py` when `deploy/helm/*`, `crates/unbak-server/src/main.rs`, or `crates/unbak-worker/src/main.rs` change (requires `python3`, PyYAML, and `helm`/`HELM_BIN`).
+- `pre-push`: runs path-scoped static checks before pushing — workspace `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo deny --all-features --locked check`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`; `fuzz/` `cargo clippy` and `cargo deny` (including when root `Cargo.toml`/`Cargo.lock`, `rust-toolchain.toml`, `clippy.toml`, `crates/*/Cargo.toml`, or fuzz path-dependent crates change); non-mutating UI OpenAPI schema verification against `ui/src/api/generated/schema.ts` when `ui/src/api/openapi.json`, `ui/src/api/generated/schema.ts`, `ui/package.json`, or `ui/package-lock.json` change (remediate with `(cd ui && npm run gen:api)`) and `(cd ui && npm run typecheck)`; `python3 .github/scripts/check_release_version.py` when `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`, `.github/scripts/check_release_version.py`, or workflow files change (requires only `python3` for manifest-only changes); `.github/scripts/` workflow and container-pin policy checks and unit tests (requires `python3` and PyYAML); and `python3 deploy/helm/verify_render.py` when `deploy/helm/*`, `crates/unbak-server/src/main.rs`, or `crates/unbak-worker/src/main.rs` change (requires `python3`, PyYAML, and `helm`/`HELM_BIN`).
 
 Run the canonical CI-enforced checks in [AGENTS.md](../AGENTS.md#checks-before-every-pr) and
 [ci.md#pre-pr-verification-commands](ci.md#pre-pr-verification-commands) (Rust fmt/clippy/test/doc,

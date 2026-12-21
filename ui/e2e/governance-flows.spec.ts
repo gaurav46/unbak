@@ -224,6 +224,11 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     );
 
     await page.getByRole('button', { name: /submit v4 for approval/i }).click();
+    const submitDialog = page.getByRole('dialog', {
+      name: /review changes before submitting v4/i,
+    });
+    await expect(submitDialog).toBeVisible();
+    await submitDialog.getByRole('button', { name: /confirm & submit v4/i }).click();
     await expect(page.getByRole('main').getByTestId('policy-status-region')).toContainText(
       /v4 submitted for approval/i,
     );
@@ -249,6 +254,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     });
     await peer.getByLabel(/review comment/i).fill('Need explicit retention window on zip_code.');
     await peer.getByRole('button', { name: /reject policy v3/i }).click();
+    await peer.getByRole('button', { name: /confirm reject v3/i }).click();
 
     await expect(peer.getByText('Rejected', { exact: true })).toBeVisible();
     await expect(peer.getByText(/need explicit retention window on zip_code\./i)).toBeVisible();
@@ -277,6 +283,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     await expect(abortInput).toBeVisible();
     await abortInput.fill('Maintenance window started.');
     await page.getByRole('button', { name: /abort run/i }).click();
+    await page.getByRole('button', { name: /^confirm abort$/i }).click();
     const runArticle = page.locator('article[aria-label^="Run "]');
     await expect(runArticle.getByText('Aborted', { exact: true })).toBeVisible();
 

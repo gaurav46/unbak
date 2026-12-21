@@ -2,9 +2,11 @@
 //! governance enforcement, granular RBAC permissions, NIST PQC (`ML-KEM-768` + `ML-DSA-65`),
 //! envelope-encrypted secret storage, and hash-chained + PQC-signed audit logging.
 
+use std::cmp::Reverse;
 use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -41,49 +43,59 @@ use crate::cron::CronSchedule;
 use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, ApiTokenStatus, ApiTokenSummary, ApprovalDecision, ApprovalDecisionRequest,
-    ApprovalRecord, AuditEntry, AuditListResponse, AuditVerifyResponse, CatalogResponse,
-    CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
-    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
-    CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceColumnSummary,
-    ComplianceReport, Connection, ConnectionOverview, CreateApiTokenRequest,
-    CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
+    ApprovalQueueEntry, ApprovalRecord, AuditEntry, AuditListResponse, AuditVerifyResponse,
+    CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
+    ClassificationRulePackRecord, ClassificationSuggestion, ClonePolicyRequest, ColumnAction,
+    CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
+    CompletePartitionRequest, CompleteProbeJobRequest, ComplianceColumnSummary, ComplianceReport,
+    Connection, ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
+    CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
     CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
     CreateSecretRequest, CreateSinkRequest, DeleteClassificationRulePackResponse,
-    DeleteConnectionResponse, DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse,
-    DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry, DocObjectKind, DriftPolicy,
-    DryRunResponse, EntityType, FailDiscoveryJobRequest, FailPartitionRequest,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, LogoutResponse, PartitionStatus,
-    Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
-    PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
-    PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, ReportedLineageEdge, ResolveSchemaChangeRequest,
-    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse,
-    Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition,
-    RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus,
-    TargetMode, UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    DeleteConnectionResponse, DeleteNotificationChannelResponse, DeletePipelineResponse,
+    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
+    DocEntry, DocObjectKind, DriftPolicy, DryRunResponse, EntityType, FailDiscoveryJobRequest,
+    FailPartitionRequest, FailProbeJobRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob,
+    LeasedProbeJob, LineageEdge, LogoutResponse, NotificationChannel, NotificationDelivery,
+    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode,
+    Policy, PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion,
+    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetSpec, ProbeStepResult,
+    ProbeStepStatus, ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
+    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, RulePack, Run, RunPartition, RunStatus, ScheduledTickOutcome,
+    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest,
+    UserProfile,
 };
 use crate::store::{
     ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
-    DEFAULT_RUNS_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
-    MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
-    MAX_RUNS_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser, RunListParams,
-    SchemaChangeListParams, builtin_classification_rule_packs, compute_schema_drift,
-    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
-    is_builtin_rule_pack_id, policy_definition_references_change, reject_credential_keys_in_config,
-    render_duckdb_views_sql, sanitize_error_detail, validate_api_token_request,
-    validate_connection_config, validate_custom_rule_pack, validate_object_store_url,
-    validate_password_strength, validate_policy_definition, validate_policy_definition_with_lookup,
-    validate_role_slug, validate_username,
+    DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
+    DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
+    MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_NOTIFICATION_CHANNELS,
+    MAX_NOTIFICATION_DELIVERIES, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUNS_PAGE_LIMIT,
+    MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser,
+    PasswordChangeRevocations, RunListParams, SchemaChangeListParams,
+    builtin_classification_rule_packs, compute_schema_drift, format_schema_drift_warning,
+    has_full_admin_permissions, hash_policy_definition, is_builtin_rule_pack_id,
+    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
+    sanitize_error_detail, validate_api_token_request, validate_connection_config,
+    validate_custom_rule_pack, validate_notification_channel_name, validate_notification_events,
+    validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
+    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
+    validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
 const MIN_LEASE_TTL_SECS: i64 = 5;
 const MAX_LEASE_TTL_SECS: i64 = 3600;
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+const MAX_ADDITIONAL_ATTEMPTS: u32 = 100;
 
 fn matches_audit_filters(entry: &AuditEntry, params: &AuditListParams) -> bool {
     if let Some(actor_id) = params.actor_id
@@ -106,6 +118,11 @@ fn matches_audit_filters(entry: &AuditEntry, params: &AuditListParams) -> bool {
     {
         return false;
     }
+    if let Some(ref resource_id) = params.resource_id
+        && !entry.resource_id.eq_ignore_ascii_case(resource_id)
+    {
+        return false;
+    }
     if let Some(from) = params.from
         && entry.occurred_at < from
     {
@@ -125,6 +142,94 @@ pub const MAX_ACTIVE_DISCOVERY_JOBS: usize = 256;
 /// Documented cap on total snapshot discovery jobs retained in memory (oldest terminal jobs are
 /// evicted once reached).
 pub const MAX_DISCOVERY_JOBS: usize = 1_024;
+
+/// Documented cap on concurrently active (`pending` or `leased`) worker probe jobs.
+pub const MAX_ACTIVE_PROBE_JOBS: usize = 256;
+
+/// Documented cap on total worker probe jobs retained in memory (oldest terminal jobs are evicted).
+pub const MAX_PROBE_JOBS: usize = 1_024;
+
+/// Maximum number of step entries accepted from a worker probe report.
+pub const MAX_PROBE_JOB_STEPS: usize = 16;
+
+/// Maximum character length of a worker-reported probe step name.
+const MAX_PROBE_STEP_NAME_CHARS: usize = 80;
+
+/// Expiration window (in seconds) after which an unleased `Pending` probe job is reaped so the
+/// queue cannot wedge when no worker is connected.
+const PROBE_JOB_PENDING_TTL_SECS: i64 = 300;
+
+/// Default lease TTL (in seconds) for worker probe jobs.
+const DEFAULT_PROBE_LEASE_TTL_SECS: i64 = 30;
+
+fn clamp_probe_lease_ttl(requested: Option<i64>) -> i64 {
+    requested
+        .unwrap_or(DEFAULT_PROBE_LEASE_TTL_SECS)
+        .clamp(5, 120)
+}
+
+fn sanitize_probe_error_detail(raw: &str) -> String {
+    let sanitized = sanitize_error_detail(raw);
+    if sanitized.is_empty() {
+        "worker probe failed".to_owned()
+    } else {
+        sanitized
+    }
+}
+
+fn sanitize_probe_text(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars));
+    let mut chars = 0usize;
+    for ch in raw.chars() {
+        if chars >= max_chars {
+            break;
+        }
+        if ch.is_control() {
+            if !cleaned.ends_with(' ') {
+                cleaned.push(' ');
+                chars += 1;
+            }
+        } else {
+            cleaned.push(ch);
+            chars += 1;
+        }
+    }
+    cleaned.trim().to_owned()
+}
+
+fn sanitize_probe_steps(steps: Vec<ProbeStepResult>) -> Vec<ProbeStepResult> {
+    steps
+        .into_iter()
+        .take(MAX_PROBE_JOB_STEPS)
+        .map(|step| {
+            let name = sanitize_probe_text(
+                &sanitize_error_detail(&step.name),
+                MAX_PROBE_STEP_NAME_CHARS,
+            );
+            let message = sanitize_error_detail(&step.message);
+            let hint = step
+                .hint
+                .map(|h| sanitize_error_detail(&h))
+                .filter(|h| !h.is_empty());
+            ProbeStepResult {
+                name: if name.is_empty() {
+                    "Worker check".to_owned()
+                } else {
+                    name
+                },
+                status: step.status,
+                message,
+                hint,
+                latency_ms: step.latency_ms,
+            }
+        })
+        .collect()
+}
+
+struct StoredProbeJob {
+    job: ProbeJob,
+    target: ProbeJobTargetSpec,
+}
 
 const DEFAULT_PQC_CHALLENGE_TTL_SECS: i64 = 60;
 const PQC_REPLAY_CACHE_TTL_SECS: i64 = 600;
@@ -874,6 +979,7 @@ fn insert_lineage_edge_if_absent(
 }
 
 type SnapshotOrderKey = (Timestamp, Uuid);
+type SuggestionOrderKey = (String, String, Uuid);
 
 #[derive(Debug, Clone)]
 struct ColumnCatalogLocation {
@@ -887,6 +993,28 @@ struct ColumnCatalogLocation {
 type LatestConnectionClassifications =
     BTreeMap<String, BTreeMap<String, BTreeMap<String, (SnapshotOrderKey, ClassificationLabel)>>>;
 
+/// Canonical sort key for persisted schema changes:
+/// `(detected_at DESC, breaking before non_breaking, schema_name ASC, table_name ASC, column_name ASC, id ASC)`.
+type SchemaChangeOrderKey = (Reverse<Timestamp>, u8, String, String, Option<String>, Uuid);
+
+fn schema_change_severity_rank(severity: SchemaChangeSeverity) -> u8 {
+    match severity {
+        SchemaChangeSeverity::Breaking => 0,
+        SchemaChangeSeverity::NonBreaking => 1,
+    }
+}
+
+fn schema_change_order_key(change: &SchemaChange) -> SchemaChangeOrderKey {
+    (
+        Reverse(change.detected_at),
+        schema_change_severity_rank(change.severity),
+        change.schema_name.clone(),
+        change.table_name.clone(),
+        change.column_name.clone(),
+        change.id,
+    )
+}
+
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     users: BTreeMap<Uuid, StoredUser>,
@@ -899,18 +1027,29 @@ struct StoreInner {
     connections: BTreeMap<Uuid, Connection>,
     sinks: BTreeMap<Uuid, SinkRecord>,
     snapshots: BTreeMap<Uuid, SourceSnapshot>,
+    snapshots_by_connection: BTreeMap<Uuid, BTreeSet<SnapshotOrderKey>>,
+    snapshot_keys_by_connection: HashMap<(Uuid, String), Uuid>,
     discovery_jobs: BTreeMap<Uuid, DiscoveryJob>,
     pending_discovery_jobs: BTreeSet<(Timestamp, Uuid)>,
     discovery_lease_expiries: BTreeSet<(Timestamp, Uuid)>,
     active_discovery_by_connection: HashMap<Uuid, Uuid>,
     terminal_discovery_jobs: BTreeSet<(Timestamp, Uuid)>,
     discovery_jobs_by_connection: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
-    catalog_tables: BTreeMap<Uuid, Vec<CatalogTableDto>>,
+    probe_jobs: BTreeMap<Uuid, StoredProbeJob>,
+    pending_probe_jobs: BTreeSet<(Timestamp, Uuid)>,
+    probe_lease_expiries: BTreeSet<(Timestamp, Uuid)>,
+    terminal_probe_jobs: BTreeSet<(Timestamp, Uuid)>,
+    catalog_tables: BTreeMap<Uuid, Arc<Vec<CatalogTableDto>>>,
     schema_changes: BTreeMap<Uuid, SchemaChange>,
+    unresolved_schema_changes_by_connection: BTreeMap<Uuid, BTreeSet<Uuid>>,
+    schema_changes_by_snapshot: BTreeMap<Uuid, BTreeSet<Uuid>>,
+    schema_changes_ordered: BTreeSet<SchemaChangeOrderKey>,
+    schema_changes_by_connection: BTreeMap<Uuid, BTreeSet<SchemaChangeOrderKey>>,
     column_locations: BTreeMap<Uuid, ColumnCatalogLocation>,
     latest_classifications_by_connection: BTreeMap<Uuid, LatestConnectionClassifications>,
     doc_entries: BTreeMap<String, DocEntry>,
     suggestions: BTreeMap<Uuid, ClassificationSuggestion>,
+    suggestions_by_snapshot: BTreeMap<Uuid, BTreeSet<SuggestionOrderKey>>,
     unmasked_samples: BTreeMap<Uuid, Sensitive<Zeroizing<Vec<String>>>>,
     classifications: BTreeMap<Uuid, Vec<ClassificationRecord>>,
     custom_rule_packs: BTreeMap<Uuid, ClassificationRulePackRecord>,
@@ -930,6 +1069,7 @@ struct StoreInner {
     lease_expiries: BTreeSet<(Timestamp, Uuid)>,
     lineage: BTreeMap<Uuid, BTreeMap<LineageEdgeKey, LineageEdge>>,
     compliance_reports: BTreeMap<Uuid, ComplianceReport>,
+    notification_channels: BTreeMap<Uuid, NotificationChannel>,
 }
 
 struct PipelineExecutionContext<'a> {
@@ -1003,18 +1143,29 @@ impl StoreInner {
             connections: BTreeMap::new(),
             sinks: BTreeMap::new(),
             snapshots: BTreeMap::new(),
+            snapshots_by_connection: BTreeMap::new(),
+            snapshot_keys_by_connection: HashMap::new(),
             discovery_jobs: BTreeMap::new(),
             pending_discovery_jobs: BTreeSet::new(),
             discovery_lease_expiries: BTreeSet::new(),
             active_discovery_by_connection: HashMap::new(),
             terminal_discovery_jobs: BTreeSet::new(),
             discovery_jobs_by_connection: BTreeMap::new(),
+            probe_jobs: BTreeMap::new(),
+            pending_probe_jobs: BTreeSet::new(),
+            probe_lease_expiries: BTreeSet::new(),
+            terminal_probe_jobs: BTreeSet::new(),
             catalog_tables: BTreeMap::new(),
             schema_changes: BTreeMap::new(),
+            unresolved_schema_changes_by_connection: BTreeMap::new(),
+            schema_changes_by_snapshot: BTreeMap::new(),
+            schema_changes_ordered: BTreeSet::new(),
+            schema_changes_by_connection: BTreeMap::new(),
             column_locations: BTreeMap::new(),
             latest_classifications_by_connection: BTreeMap::new(),
             doc_entries: BTreeMap::new(),
             suggestions: BTreeMap::new(),
+            suggestions_by_snapshot: BTreeMap::new(),
             unmasked_samples: BTreeMap::new(),
             classifications: BTreeMap::new(),
             custom_rule_packs: BTreeMap::new(),
@@ -1034,6 +1185,7 @@ impl StoreInner {
             lease_expiries: BTreeSet::new(),
             lineage: BTreeMap::new(),
             compliance_reports: BTreeMap::new(),
+            notification_channels: BTreeMap::new(),
         }
     }
 
@@ -1136,6 +1288,28 @@ impl StoreInner {
         enriched.approver_display_name = approver_display_name;
         enriched.approver_username = approver_username;
         enriched
+    }
+
+    fn build_policy_export(&self, policy: &Policy, version: u32) -> Option<PolicyExport> {
+        let pv = self
+            .policy_versions
+            .get(&(policy.id, version))
+            .map(|pv| self.enrich_policy_version(pv))?;
+        let approvals = self
+            .approvals
+            .get(&pv.id)
+            .map(|list| {
+                list.iter()
+                    .map(|a| self.enrich_approval_record(a))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(PolicyExport {
+            export_version: "1".to_owned(),
+            policy: policy.clone(),
+            version: pv,
+            approvals,
+        })
     }
 
     fn role_record(&self, role: &StoredRole) -> RoleRecord {
@@ -1329,20 +1503,41 @@ impl StoreInner {
         }
     }
 
-    fn revoke_user_tokens_locked(&mut self, user_id: Uuid) -> u32 {
+    fn revoke_user_tokens_locked(
+        &mut self,
+        user_id: Uuid,
+        revoke_api_tokens: bool,
+    ) -> PasswordChangeRevocations {
         let now = Timestamp::now();
-        let mut revoked_count: u32 = 0;
+        let mut revoked_sessions: u32 = 0;
+        let mut revoked_api_tokens: u32 = 0;
         if let Some(hashes) = self.user_tokens.remove(&user_id) {
+            let mut retained = HashSet::new();
             for key in hashes {
+                let is_personal = self
+                    .tokens_by_hash
+                    .get(&key)
+                    .is_some_and(|tok| tok.personal_token_id.is_some());
+                if is_personal && !revoke_api_tokens {
+                    retained.insert(key);
+                    continue;
+                }
                 if let Some(tok) = self.tokens_by_hash.remove(&key) {
                     self.token_expiries.remove(&(tok.expires_at, key.0));
                     if tok.expires_at > now {
-                        revoked_count = revoked_count.saturating_add(1);
+                        if tok.personal_token_id.is_some() {
+                            revoked_api_tokens = revoked_api_tokens.saturating_add(1);
+                        } else {
+                            revoked_sessions = revoked_sessions.saturating_add(1);
+                        }
                     }
                 }
             }
+            if !retained.is_empty() {
+                self.user_tokens.insert(user_id, retained);
+            }
         }
-        if let Some(ids) = self.user_personal_tokens.get(&user_id) {
+        if revoke_api_tokens && let Some(ids) = self.user_personal_tokens.get(&user_id) {
             for id in ids {
                 if let Some(tok) = self.personal_tokens.get_mut(id)
                     && tok.revoked_at.is_none()
@@ -1352,7 +1547,10 @@ impl StoreInner {
                 }
             }
         }
-        revoked_count
+        PasswordChangeRevocations {
+            revoked_sessions,
+            revoked_api_tokens,
+        }
     }
 
     fn insert_run(&mut self, mut run: Run) {
@@ -1380,30 +1578,200 @@ impl StoreInner {
         }
     }
 
+    fn insert_schema_change(&mut self, change: SchemaChange) {
+        let id = change.id;
+        let connection_id = change.connection_id;
+        let snapshot_id = change.snapshot_id;
+        let status = change.status;
+        let order_key = schema_change_order_key(&change);
+
+        if let Some(prev) = self.schema_changes.insert(id, change) {
+            let prev_key = schema_change_order_key(&prev);
+            self.schema_changes_ordered.remove(&prev_key);
+            if let Some(by_conn) = self
+                .schema_changes_by_connection
+                .get_mut(&prev.connection_id)
+            {
+                by_conn.remove(&prev_key);
+                if by_conn.is_empty() {
+                    self.schema_changes_by_connection
+                        .remove(&prev.connection_id);
+                }
+            }
+            if let Some(by_snap) = self.schema_changes_by_snapshot.get_mut(&prev.snapshot_id) {
+                by_snap.remove(&prev.id);
+                if by_snap.is_empty() {
+                    self.schema_changes_by_snapshot.remove(&prev.snapshot_id);
+                }
+            }
+            if prev.status == SchemaChangeStatus::Unresolved
+                && let Some(unresolved) = self
+                    .unresolved_schema_changes_by_connection
+                    .get_mut(&prev.connection_id)
+            {
+                unresolved.remove(&prev.id);
+                if unresolved.is_empty() {
+                    self.unresolved_schema_changes_by_connection
+                        .remove(&prev.connection_id);
+                }
+            }
+        }
+
+        self.schema_changes_ordered.insert(order_key.clone());
+        self.schema_changes_by_connection
+            .entry(connection_id)
+            .or_default()
+            .insert(order_key);
+        self.schema_changes_by_snapshot
+            .entry(snapshot_id)
+            .or_default()
+            .insert(id);
+        if status == SchemaChangeStatus::Unresolved {
+            self.unresolved_schema_changes_by_connection
+                .entry(connection_id)
+                .or_default()
+                .insert(id);
+        }
+    }
+
+    fn set_schema_change_status(
+        &mut self,
+        change_id: Uuid,
+        status: SchemaChangeStatus,
+        resolved_by: Option<Uuid>,
+        resolved_at: Option<Timestamp>,
+        resolution_note: Option<String>,
+    ) -> Option<SchemaChange> {
+        let change = self.schema_changes.get_mut(&change_id)?;
+        let connection_id = change.connection_id;
+        change.status = status;
+        change.resolved_by = resolved_by;
+        change.resolved_at = resolved_at;
+        change.resolution_note = resolution_note;
+        let updated = change.clone();
+
+        if status == SchemaChangeStatus::Unresolved {
+            self.unresolved_schema_changes_by_connection
+                .entry(connection_id)
+                .or_default()
+                .insert(change_id);
+        } else if let Some(unresolved) = self
+            .unresolved_schema_changes_by_connection
+            .get_mut(&connection_id)
+        {
+            unresolved.remove(&change_id);
+            if unresolved.is_empty() {
+                self.unresolved_schema_changes_by_connection
+                    .remove(&connection_id);
+            }
+        }
+
+        Some(updated)
+    }
+
+    fn remove_schema_changes_for_connection(&mut self, connection_id: Uuid) {
+        self.unresolved_schema_changes_by_connection
+            .remove(&connection_id);
+        if let Some(keys) = self.schema_changes_by_connection.remove(&connection_id) {
+            for key in keys {
+                self.schema_changes_ordered.remove(&key);
+                let change_id = key.5;
+                if let Some(removed) = self.schema_changes.remove(&change_id)
+                    && let Some(by_snap) = self
+                        .schema_changes_by_snapshot
+                        .get_mut(&removed.snapshot_id)
+                {
+                    by_snap.remove(&change_id);
+                    if by_snap.is_empty() {
+                        self.schema_changes_by_snapshot.remove(&removed.snapshot_id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn active_policy_fingerprint(&self, connection_id: Uuid) -> Vec<(Uuid, u32, String)> {
+        self.policies
+            .values()
+            .filter(|p| p.connection_id == connection_id && p.archived_at.is_none())
+            .filter_map(|p| {
+                self.policy_versions
+                    .range((p.id, 0)..=(p.id, u32::MAX))
+                    .rev()
+                    .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                    .map(|(_, pv)| (p.id, pv.version, p.name.clone()))
+            })
+            .collect()
+    }
+
+    fn reap_expired_pending_probe_jobs(&mut self, now: Timestamp) {
+        let cutoff = now - SignedDuration::from_secs(PROBE_JOB_PENDING_TTL_SECS);
+        let expired: Vec<(Timestamp, Uuid)> = self
+            .pending_probe_jobs
+            .range(..=(cutoff, Uuid::max()))
+            .copied()
+            .collect();
+        for (created_at, job_id) in expired {
+            self.pending_probe_jobs.remove(&(created_at, job_id));
+            if let Some(entry) = self.probe_jobs.get_mut(&job_id)
+                && entry.job.status == ProbeJobStatus::Pending
+            {
+                entry.job.status = ProbeJobStatus::Failed;
+                entry.job.error_detail =
+                    Some("probe job expired waiting for an active worker".to_owned());
+                entry.job.finished_at = Some(now);
+                self.terminal_probe_jobs.insert((created_at, job_id));
+            }
+        }
+        while self.probe_jobs.len() > MAX_PROBE_JOBS {
+            let Some((_, evict_id)) = self.terminal_probe_jobs.pop_first() else {
+                break;
+            };
+            self.probe_jobs.remove(&evict_id);
+        }
+    }
+
+    fn count_snapshot_schema_changes(&self, snapshot_id: Uuid) -> (u32, u32) {
+        let Some(ids) = self.schema_changes_by_snapshot.get(&snapshot_id) else {
+            return (0, 0);
+        };
+        let mut total = 0u32;
+        let mut breaking = 0u32;
+        for id in ids {
+            if let Some(change) = self.schema_changes.get(id) {
+                total = total.saturating_add(1);
+                if change.severity == SchemaChangeSeverity::Breaking {
+                    breaking = breaking.saturating_add(1);
+                }
+            }
+        }
+        (total, breaking)
+    }
+
     fn blocking_schema_change_ids(&self, pipeline: &Pipeline, pv: &PolicyVersion) -> Vec<Uuid> {
         if pipeline.drift_policy == DriftPolicy::Warn {
             return Vec::new();
         }
-        let mut blocking: Vec<Uuid> = self
-            .schema_changes
-            .values()
-            .filter(|c| {
-                c.connection_id == pipeline.connection_id
-                    && c.status == SchemaChangeStatus::Unresolved
-                    && match pipeline.drift_policy {
-                        DriftPolicy::Warn => false,
-                        DriftPolicy::BlockBreaking => {
-                            c.severity == SchemaChangeSeverity::Breaking
-                                && (policy_definition_references_change(&pv.definition, c)
-                                    || c.affected_policy_ids.contains(&pipeline.policy_id))
-                        }
-                        DriftPolicy::BlockAll => true,
-                    }
+        let Some(unresolved_ids) = self
+            .unresolved_schema_changes_by_connection
+            .get(&pipeline.connection_id)
+        else {
+            return Vec::new();
+        };
+        unresolved_ids
+            .iter()
+            .filter_map(|id| self.schema_changes.get(id))
+            .filter(|c| match pipeline.drift_policy {
+                DriftPolicy::Warn => false,
+                DriftPolicy::BlockBreaking => {
+                    c.severity == SchemaChangeSeverity::Breaking
+                        && (policy_definition_references_change(&pv.definition, c)
+                            || c.affected_policy_ids.contains(&pipeline.policy_id))
+                }
+                DriftPolicy::BlockAll => true,
             })
             .map(|c| c.id)
-            .collect();
-        blocking.sort();
-        blocking
+            .collect()
     }
 
     fn is_run_active(&self, run_id: Uuid) -> bool {
@@ -1455,6 +1823,12 @@ impl StoreInner {
                 resource: "policy",
                 id: pipeline.policy_id.to_string(),
             })?;
+        if policy.archived_at.is_some() {
+            return Err(ServerError::Conflict(format!(
+                "archived policy `{}` cannot be executed",
+                policy.name
+            )));
+        }
         validate_policy_bindings(
             policy,
             pipeline.connection_id,
@@ -1801,6 +2175,62 @@ impl StoreInner {
         }
     }
 
+    fn insert_snapshot(&mut self, snapshot: SourceSnapshot) {
+        let id = snapshot.id;
+        let connection_id = snapshot.connection_id;
+        let order_key = (snapshot.discovered_at, id);
+        let snapshot_key = snapshot.snapshot_key.clone();
+        if let Some(prev) = self.snapshots.insert(id, snapshot) {
+            if let Some(entries) = self.snapshots_by_connection.get_mut(&prev.connection_id) {
+                entries.remove(&(prev.discovered_at, prev.id));
+                if entries.is_empty() {
+                    self.snapshots_by_connection.remove(&prev.connection_id);
+                }
+            }
+            self.snapshot_keys_by_connection
+                .remove(&(prev.connection_id, prev.snapshot_key));
+        }
+        self.snapshots_by_connection
+            .entry(connection_id)
+            .or_default()
+            .insert(order_key);
+        self.snapshot_keys_by_connection
+            .insert((connection_id, snapshot_key), id);
+    }
+
+    fn latest_snapshot_id_for_connection(&self, connection_id: Uuid) -> Option<Uuid> {
+        self.snapshots_by_connection
+            .get(&connection_id)
+            .and_then(|entries| entries.last().map(|(_, snap_id)| *snap_id))
+    }
+
+    fn insert_suggestion(
+        &mut self,
+        suggestion: ClassificationSuggestion,
+        unmasked_samples: Sensitive<Zeroizing<Vec<String>>>,
+    ) {
+        let id = suggestion.id;
+        let snapshot_id = suggestion.snapshot_id;
+        let order_key = (
+            suggestion.table_ref.clone(),
+            suggestion.column_name.clone(),
+            id,
+        );
+        if let Some(prev) = self.suggestions.insert(id, suggestion)
+            && let Some(entries) = self.suggestions_by_snapshot.get_mut(&prev.snapshot_id)
+        {
+            entries.remove(&(prev.table_ref, prev.column_name, prev.id));
+            if entries.is_empty() {
+                self.suggestions_by_snapshot.remove(&prev.snapshot_id);
+            }
+        }
+        self.suggestions_by_snapshot
+            .entry(snapshot_id)
+            .or_default()
+            .insert(order_key);
+        self.unmasked_samples.insert(id, unmasked_samples);
+    }
+
     fn index_snapshot_catalog(&mut self, snapshot: &SourceSnapshot, tables: &[CatalogTableDto]) {
         let order_key = (snapshot.discovered_at, snapshot.id);
         for table in tables {
@@ -1997,6 +2427,7 @@ pub struct InMemoryStore {
     pqc_verify_count: Arc<AtomicUsize>,
     token_auth_count: Arc<AtomicUsize>,
     allowed_backup_dir: Option<PathBuf>,
+    notification_deliveries: Arc<StdMutex<VecDeque<NotificationDelivery>>>,
     #[cfg(test)]
     audit_verify_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
 }
@@ -2072,6 +2503,7 @@ impl InMemoryStore {
             pqc_verify_count: Arc::new(AtomicUsize::new(0)),
             token_auth_count: Arc::new(AtomicUsize::new(0)),
             allowed_backup_dir: None,
+            notification_deliveries: Arc::new(StdMutex::new(VecDeque::new())),
             #[cfg(test)]
             audit_verify_blocking_gate: Arc::new(StdMutex::new(None)),
         };
@@ -2351,8 +2783,399 @@ fn plan_deterministic_partitions(
     Ok((mode, out))
 }
 
+impl InMemoryStore {
+    #[allow(clippy::too_many_lines)]
+    async fn complete_discovery_job_inner<F, Fut>(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: CompleteDiscoveryJobRequest,
+        after_precompute_hook: F,
+    ) -> Result<CompleteDiscoveryJobResponse>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        if req.worker_id.trim().is_empty() || req.snapshot_key.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id and snapshot_key must be non-empty".to_owned(),
+            ));
+        }
+
+        // Phase 1: Under a brief read lock, check idempotency/lease/uniqueness and capture
+        // O(1) Arc handle to previous catalog tables + active policy snapshots so drift
+        // computation can run without holding the global write lock.
+        let (connection_id, precompute_inputs) = {
+            let guard = self.read()?;
+            let job = guard
+                .discovery_jobs
+                .get(&job_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "discovery_job",
+                    id: job_id.to_string(),
+                })?;
+
+            // Support idempotent completion retries from the same worker for the same snapshot key.
+            if job.status == DiscoveryJobStatus::Completed
+                && job.lease_owner.as_deref() == Some(req.worker_id.as_str())
+                && let Some(existing_snap_id) = job.snapshot_id
+                && let Some(existing_snap) = guard.snapshots.get(&existing_snap_id)
+                && existing_snap.snapshot_key == req.snapshot_key
+            {
+                let (existing_total, existing_breaking) =
+                    guard.count_snapshot_schema_changes(existing_snap_id);
+                return Ok(CompleteDiscoveryJobResponse {
+                    job: job.clone(),
+                    snapshot: existing_snap.clone(),
+                    schema_changes_detected: existing_total,
+                    breaking_changes_detected: existing_breaking,
+                    idempotent_retry: true,
+                });
+            }
+
+            if job.status != DiscoveryJobStatus::Leased
+                || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
+            {
+                return Err(ServerError::Conflict(
+                    "discovery job lease is not owned by this worker".to_owned(),
+                ));
+            }
+            let connection_id = job.connection_id;
+
+            if !guard.connections.contains_key(&connection_id) {
+                return Err(ServerError::NotFound {
+                    resource: "connection",
+                    id: connection_id.to_string(),
+                });
+            }
+
+            // Enforce PostgreSQL `UNIQUE (connection_id, snapshot_key)` early before doing work.
+            if guard
+                .snapshot_keys_by_connection
+                .contains_key(&(connection_id, req.snapshot_key.clone()))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "snapshot `{}` is already registered for connection `{connection_id}`",
+                    req.snapshot_key
+                )));
+            }
+
+            let previous_snapshot_id = guard.latest_snapshot_id_for_connection(connection_id);
+            let precompute_inputs = previous_snapshot_id.map(|prev_snap_id| {
+                let prev_tables = guard
+                    .catalog_tables
+                    .get(&prev_snap_id)
+                    .map(Arc::clone)
+                    .unwrap_or_else(|| Arc::new(Vec::new()));
+                let owned_policies: Vec<(Policy, PolicyVersion)> = guard
+                    .policies
+                    .values()
+                    .filter(|p| p.connection_id == connection_id && p.archived_at.is_none())
+                    .filter_map(|p| {
+                        guard
+                            .policy_versions
+                            .range((p.id, 0)..=(p.id, u32::MAX))
+                            .rev()
+                            .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                            .map(|(_, pv)| (p.clone(), pv.clone()))
+                    })
+                    .collect();
+                let policy_fingerprint: Vec<(Uuid, u32, String)> = owned_policies
+                    .iter()
+                    .map(|(p, pv)| (p.id, pv.version, p.name.clone()))
+                    .collect();
+                (
+                    prev_snap_id,
+                    prev_tables,
+                    owned_policies,
+                    policy_fingerprint,
+                )
+            });
+
+            (connection_id, precompute_inputs)
+        };
+
+        // Unlocked phase: prepare column lookup map, snapshot hash, and compute schema drift
+        // without holding any store lock.
+        let new_tables = Arc::new(req.tables);
+        let mut column_ids: HashMap<(String, String), Uuid> = HashMap::new();
+        for table in new_tables.iter() {
+            let table_ref = format!("{}.{}", table.schema_name, table.table_name);
+            for col in &table.columns {
+                column_ids.insert((table_ref.clone(), col.name.clone()), col.id);
+            }
+        }
+        let tables_discovered = u32::try_from(new_tables.len()).unwrap_or(u32::MAX);
+
+        let snapshot_id = Uuid::new_v4();
+        let precompute_ts = Timestamp::now();
+        let mut snap_hasher = Sha256::new();
+        snap_hasher.update(connection_id.as_bytes());
+        snap_hasher.update(req.snapshot_key.as_bytes());
+        let content_hash = hex::encode(snap_hasher.finalize());
+
+        let precomputed_prev_snapshot_id = precompute_inputs.as_ref().map(|(id, _, _, _)| *id);
+        let precomputed_policy_fingerprint: Vec<(Uuid, u32, String)> = precompute_inputs
+            .as_ref()
+            .map(|(_, _, _, fp)| fp.clone())
+            .unwrap_or_default();
+        let precomputed_drift: Vec<SchemaChange> =
+            if let Some((prev_snap_id, ref prev_tables, ref owned_policies, _)) = precompute_inputs
+            {
+                let active_policies: Vec<ActivePolicyContext<'_>> = owned_policies
+                    .iter()
+                    .map(|(p, pv)| ActivePolicyContext {
+                        policy: p,
+                        version: pv,
+                    })
+                    .collect();
+                compute_schema_drift(
+                    connection_id,
+                    prev_snap_id,
+                    snapshot_id,
+                    prev_tables,
+                    &new_tables,
+                    &active_policies,
+                    precompute_ts,
+                )
+            } else {
+                Vec::new()
+            };
+
+        // Hook point used by unit tests to inject concurrent mutations (e.g., policy approval)
+        // during the unlocked window before Phase 2 revalidation.
+        after_precompute_hook().await;
+
+        // Phase 2: Perform lease verification, idempotency check, revalidation, snapshot +
+        // drift + suggestion registration, job completion, and audit enqueue atomically under
+        // a single write lock so a losing worker in a lease-expiry race can never persist
+        // orphaned snapshots, drift records, or suggestions.
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (response, audit_rx) = {
+            let mut guard = self.write()?;
+            let connection_id = {
+                let job = guard
+                    .discovery_jobs
+                    .get(&job_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "discovery_job",
+                        id: job_id.to_string(),
+                    })?;
+
+                // Re-check idempotent completion retries from the same worker for the same snapshot key.
+                if job.status == DiscoveryJobStatus::Completed
+                    && job.lease_owner.as_deref() == Some(req.worker_id.as_str())
+                    && let Some(existing_snap_id) = job.snapshot_id
+                    && let Some(existing_snap) = guard.snapshots.get(&existing_snap_id)
+                    && existing_snap.snapshot_key == req.snapshot_key
+                {
+                    let (existing_total, existing_breaking) =
+                        guard.count_snapshot_schema_changes(existing_snap_id);
+                    return Ok(CompleteDiscoveryJobResponse {
+                        job: job.clone(),
+                        snapshot: existing_snap.clone(),
+                        schema_changes_detected: existing_total,
+                        breaking_changes_detected: existing_breaking,
+                        idempotent_retry: true,
+                    });
+                }
+
+                if job.status != DiscoveryJobStatus::Leased
+                    || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
+                {
+                    return Err(ServerError::Conflict(
+                        "discovery job lease is not owned by this worker".to_owned(),
+                    ));
+                }
+                job.connection_id
+            };
+
+            if !guard.connections.contains_key(&connection_id) {
+                return Err(ServerError::NotFound {
+                    resource: "connection",
+                    id: connection_id.to_string(),
+                });
+            }
+
+            // Enforce PostgreSQL `UNIQUE (connection_id, snapshot_key)` before mutating any state.
+            if guard
+                .snapshot_keys_by_connection
+                .contains_key(&(connection_id, req.snapshot_key.clone()))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "snapshot `{}` is already registered for connection `{connection_id}`",
+                    req.snapshot_key
+                )));
+            }
+
+            let now = Timestamp::now();
+            // Revalidate previous snapshot and active approved policy versions before committing.
+            let current_previous_snapshot_id =
+                guard.latest_snapshot_id_for_connection(connection_id);
+            let inputs_unchanged = current_previous_snapshot_id == precomputed_prev_snapshot_id
+                && (current_previous_snapshot_id.is_none()
+                    || guard.active_policy_fingerprint(connection_id)
+                        == precomputed_policy_fingerprint);
+
+            let detected = if inputs_unchanged {
+                let mut changes = precomputed_drift;
+                for change in &mut changes {
+                    change.detected_at = now;
+                }
+                changes
+            } else if let Some(prev_snap_id) = current_previous_snapshot_id {
+                let empty_tables: Vec<CatalogTableDto> = Vec::new();
+                let prev_tables: &[CatalogTableDto] = guard
+                    .catalog_tables
+                    .get(&prev_snap_id)
+                    .map_or(&empty_tables, |t| t.as_slice());
+                let active_policies: Vec<ActivePolicyContext<'_>> = guard
+                    .policies
+                    .values()
+                    .filter(|p| p.connection_id == connection_id && p.archived_at.is_none())
+                    .filter_map(|p| {
+                        guard
+                            .policy_versions
+                            .range((p.id, 0)..=(p.id, u32::MAX))
+                            .rev()
+                            .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                            .map(|(_, pv)| ActivePolicyContext {
+                                policy: p,
+                                version: pv,
+                            })
+                    })
+                    .collect();
+                compute_schema_drift(
+                    connection_id,
+                    prev_snap_id,
+                    snapshot_id,
+                    prev_tables,
+                    &new_tables,
+                    &active_policies,
+                    now,
+                )
+            } else {
+                Vec::new()
+            };
+
+            let snapshot = SourceSnapshot {
+                id: snapshot_id,
+                connection_id,
+                snapshot_key: req.snapshot_key,
+                database_name: req.database_name,
+                backup_lsn: req.backup_lsn,
+                content_hash: Some(content_hash),
+                discovered_at: now,
+            };
+            guard.insert_snapshot(snapshot.clone());
+            guard.index_snapshot_catalog(&snapshot, &new_tables);
+            guard.catalog_tables.insert(snapshot.id, new_tables);
+
+            let mut schema_changes_detected = 0u32;
+            let mut breaking_changes_detected = 0u32;
+            for change in detected {
+                schema_changes_detected = schema_changes_detected.saturating_add(1);
+                if change.severity == SchemaChangeSeverity::Breaking {
+                    breaking_changes_detected = breaking_changes_detected.saturating_add(1);
+                }
+                guard.insert_schema_change(change);
+            }
+
+            let mut suggestions_registered = 0u32;
+            for reported in req.suggestions {
+                let Some(&column_id) =
+                    column_ids.get(&(reported.table_ref.clone(), reported.column_name.clone()))
+                else {
+                    continue;
+                };
+                let suggestion_id = Uuid::new_v4();
+                let mut hasher = Sha256::new();
+                hasher.update(snapshot.id.as_bytes());
+                hasher.update(column_id.as_bytes());
+                hasher.update(reported.detector.as_bytes());
+                hasher.update(reported.suggested_label.as_str().as_bytes());
+                let evidence_hash = hex::encode(hasher.finalize());
+
+                let record = ClassificationSuggestion {
+                    id: suggestion_id,
+                    snapshot_id: snapshot.id,
+                    column_id,
+                    table_ref: reported.table_ref,
+                    column_name: reported.column_name,
+                    suggested_label: reported.suggested_label,
+                    detector: reported.detector,
+                    score: reported.score.clamp(0.0, 1.0),
+                    match_rate: reported.match_rate.map(|r| r.clamp(0.0, 1.0)),
+                    evidence_hash,
+                    masked_samples: reported.masked_samples,
+                    status: SuggestionStatus::Pending,
+                    approved_classification: None,
+                };
+                guard.insert_suggestion(record, Sensitive::new(Zeroizing::new(Vec::new())));
+                suggestions_registered = suggestions_registered.saturating_add(1);
+            }
+
+            let (old_exp, created_at, job) = {
+                let job = guard
+                    .discovery_jobs
+                    .get_mut(&job_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "discovery_job",
+                        id: job_id.to_string(),
+                    })?;
+                let old_exp = job.lease_expires_at;
+                let created_at = job.created_at;
+                job.status = DiscoveryJobStatus::Completed;
+                job.lease_expires_at = None;
+                job.snapshot_id = Some(snapshot.id);
+                job.tables_discovered = tables_discovered;
+                job.suggestions_registered = suggestions_registered;
+                job.error_detail = None;
+                job.finished_at = Some(now);
+                (old_exp, created_at, job.clone())
+            };
+            guard.mark_discovery_job_terminal(job_id, connection_id, created_at, old_exp);
+
+            let audit_rx = audit_permit.enqueue(AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "discovery.complete".to_owned(),
+                resource_kind: "discovery_job".to_owned(),
+                resource_id: job.id.to_string(),
+                metadata: json!({
+                    "connection_id": connection_id,
+                    "snapshot_id": snapshot.id,
+                    "snapshot_key": snapshot.snapshot_key,
+                    "worker_id": req.worker_id,
+                    "tables_discovered": tables_discovered,
+                    "suggestions_registered": suggestions_registered,
+                    "schema_changes_detected": schema_changes_detected,
+                    "breaking_changes_detected": breaking_changes_detected,
+                }),
+            });
+
+            (
+                CompleteDiscoveryJobResponse {
+                    job,
+                    snapshot,
+                    schema_changes_detected,
+                    breaking_changes_detected,
+                    idempotent_retry: false,
+                },
+                audit_rx,
+            )
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(response)
+    }
+}
+
 #[async_trait]
 impl MetadataStore for InMemoryStore {
+    fn allowed_backup_dir(&self) -> Option<&std::path::Path> {
+        self.allowed_backup_dir.as_deref()
+    }
+
     async fn create_user(&self, user: NewUser) -> Result<UserProfile> {
         if user.username.trim().is_empty() {
             return Err(ServerError::Validation(
@@ -2479,17 +3302,20 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_connections_overview(&self) -> Result<Vec<ConnectionOverview>> {
         let guard = self.read()?;
-        let mut snapshots_by_conn: HashMap<Uuid, Vec<SourceSnapshot>> = HashMap::new();
-        for snap in guard.snapshots.values() {
-            snapshots_by_conn
-                .entry(snap.connection_id)
-                .or_default()
-                .push(snap.clone());
-        }
         Ok(guard
             .connections
             .values()
             .map(|conn| {
+                let snapshots = guard
+                    .snapshots_by_connection
+                    .get(&conn.id)
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter_map(|(_, snap_id)| guard.snapshots.get(snap_id).cloned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let discovery_jobs = guard
                     .discovery_jobs_by_connection
                     .get(&conn.id)
@@ -2503,7 +3329,7 @@ impl MetadataStore for InMemoryStore {
                     .unwrap_or_default();
                 ConnectionOverview {
                     connection: conn.clone(),
-                    snapshots: snapshots_by_conn.remove(&conn.id).unwrap_or_default(),
+                    snapshots,
                     discovery_jobs,
                 }
             })
@@ -2696,10 +3522,9 @@ impl MetadataStore for InMemoryStore {
                         id: connection_id.to_string(),
                     })?;
                 let snapshot_refs = guard
-                    .snapshots
-                    .values()
-                    .filter(|s| s.connection_id == connection_id)
-                    .count();
+                    .snapshots_by_connection
+                    .get(&connection_id)
+                    .map_or(0, BTreeSet::len);
                 if snapshot_refs > 0 {
                     return Err(ServerError::Conflict(format!(
                         "connection `{}` is referenced by {} snapshot(s) and cannot be deleted",
@@ -2739,9 +3564,7 @@ impl MetadataStore for InMemoryStore {
                 }
                 guard.connections.remove(&connection_id);
                 guard.remove_discovery_jobs_for_connection(connection_id);
-                guard
-                    .schema_changes
-                    .retain(|_, c| c.connection_id != connection_id);
+                guard.remove_schema_changes_for_connection(connection_id);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -3264,9 +4087,9 @@ impl MetadataStore for InMemoryStore {
             content_hash: Some(content_hash),
             discovered_at: Timestamp::now(),
         };
-        guard.snapshots.insert(snapshot.id, snapshot.clone());
+        guard.insert_snapshot(snapshot.clone());
         guard.index_snapshot_catalog(&snapshot, &tables);
-        guard.catalog_tables.insert(snapshot.id, tables);
+        guard.catalog_tables.insert(snapshot.id, Arc::new(tables));
         Ok(snapshot)
     }
 
@@ -3279,11 +4102,15 @@ impl MetadataStore for InMemoryStore {
             });
         }
         Ok(guard
-            .snapshots
-            .values()
-            .filter(|s| s.connection_id == connection_id)
-            .cloned()
-            .collect())
+            .snapshots_by_connection
+            .get(&connection_id)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|(_, snap_id)| guard.snapshots.get(snap_id).cloned())
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     async fn enqueue_discovery_job(
@@ -3532,260 +4359,8 @@ impl MetadataStore for InMemoryStore {
         job_id: Uuid,
         req: CompleteDiscoveryJobRequest,
     ) -> Result<CompleteDiscoveryJobResponse> {
-        if req.worker_id.trim().is_empty() || req.snapshot_key.trim().is_empty() {
-            return Err(ServerError::Validation(
-                "worker_id and snapshot_key must be non-empty".to_owned(),
-            ));
-        }
-
-        // Perform lease verification, idempotency check, snapshot + suggestion registration, job
-        // completion, and audit enqueue atomically under a single write lock so a losing worker in
-        // a lease-expiry race can never persist orphaned snapshots or suggestions.
-        let audit_permit = self.reserve_audit_slot().await?;
-        let (response, audit_rx) = {
-            let mut guard = self.write()?;
-            let connection_id = {
-                let job = guard
-                    .discovery_jobs
-                    .get(&job_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "discovery_job",
-                        id: job_id.to_string(),
-                    })?;
-
-                // Support idempotent completion retries from the same worker for the same snapshot key.
-                if job.status == DiscoveryJobStatus::Completed
-                    && job.lease_owner.as_deref() == Some(req.worker_id.as_str())
-                    && let Some(existing_snap_id) = job.snapshot_id
-                    && let Some(existing_snap) = guard.snapshots.get(&existing_snap_id)
-                    && existing_snap.snapshot_key == req.snapshot_key
-                {
-                    let mut existing_total = 0u32;
-                    let mut existing_breaking = 0u32;
-                    for change in guard.schema_changes.values() {
-                        if change.snapshot_id == existing_snap_id {
-                            existing_total = existing_total.saturating_add(1);
-                            if change.severity == SchemaChangeSeverity::Breaking {
-                                existing_breaking = existing_breaking.saturating_add(1);
-                            }
-                        }
-                    }
-                    return Ok(CompleteDiscoveryJobResponse {
-                        job: job.clone(),
-                        snapshot: existing_snap.clone(),
-                        schema_changes_detected: existing_total,
-                        breaking_changes_detected: existing_breaking,
-                        idempotent_retry: true,
-                    });
-                }
-
-                if job.status != DiscoveryJobStatus::Leased
-                    || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
-                {
-                    return Err(ServerError::Conflict(
-                        "discovery job lease is not owned by this worker".to_owned(),
-                    ));
-                }
-                job.connection_id
-            };
-
-            if !guard.connections.contains_key(&connection_id) {
-                return Err(ServerError::NotFound {
-                    resource: "connection",
-                    id: connection_id.to_string(),
-                });
-            }
-
-            // Enforce PostgreSQL `UNIQUE (connection_id, snapshot_key)` before mutating any state.
-            if guard
-                .snapshots
-                .values()
-                .any(|s| s.connection_id == connection_id && s.snapshot_key == req.snapshot_key)
-            {
-                return Err(ServerError::Conflict(format!(
-                    "snapshot `{}` is already registered for connection `{connection_id}`",
-                    req.snapshot_key
-                )));
-            }
-
-            let mut column_ids: HashMap<(String, String), Uuid> = HashMap::new();
-            for table in &req.tables {
-                let table_ref = format!("{}.{}", table.schema_name, table.table_name);
-                for col in &table.columns {
-                    column_ids.insert((table_ref.clone(), col.name.clone()), col.id);
-                }
-            }
-            let tables_discovered = u32::try_from(req.tables.len()).unwrap_or(u32::MAX);
-
-            let now = Timestamp::now();
-            // Identify the connection's immediately preceding snapshot before inserting the new one.
-            // First snapshot for a connection cleanly produces zero drift records.
-            let previous_snapshot_id = guard
-                .snapshots
-                .values()
-                .filter(|s| s.connection_id == connection_id)
-                .max_by(|a, b| {
-                    a.discovered_at
-                        .cmp(&b.discovered_at)
-                        .then_with(|| a.id.cmp(&b.id))
-                })
-                .map(|s| s.id);
-
-            let mut snap_hasher = Sha256::new();
-            snap_hasher.update(connection_id.as_bytes());
-            snap_hasher.update(req.snapshot_key.as_bytes());
-            let content_hash = hex::encode(snap_hasher.finalize());
-
-            let snapshot = SourceSnapshot {
-                id: Uuid::new_v4(),
-                connection_id,
-                snapshot_key: req.snapshot_key,
-                database_name: req.database_name,
-                backup_lsn: req.backup_lsn,
-                content_hash: Some(content_hash),
-                discovered_at: now,
-            };
-            guard.snapshots.insert(snapshot.id, snapshot.clone());
-            guard.index_snapshot_catalog(&snapshot, &req.tables);
-            guard.catalog_tables.insert(snapshot.id, req.tables);
-
-            // Compute and persist schema drift against the immediately preceding snapshot.
-            let mut schema_changes_detected = 0u32;
-            let mut breaking_changes_detected = 0u32;
-            if let Some(prev_snap_id) = previous_snapshot_id {
-                let prev_tables = guard
-                    .catalog_tables
-                    .get(&prev_snap_id)
-                    .cloned()
-                    .unwrap_or_default();
-                let new_tables = guard
-                    .catalog_tables
-                    .get(&snapshot.id)
-                    .cloned()
-                    .unwrap_or_default();
-                let active_policies: Vec<ActivePolicyContext<'_>> = guard
-                    .policies
-                    .values()
-                    .filter(|p| p.connection_id == connection_id)
-                    .filter_map(|p| {
-                        guard
-                            .policy_versions
-                            .range((p.id, 0)..=(p.id, u32::MAX))
-                            .rev()
-                            .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
-                            .map(|(_, pv)| ActivePolicyContext {
-                                policy: p,
-                                version: pv,
-                            })
-                    })
-                    .collect();
-                let detected = compute_schema_drift(
-                    connection_id,
-                    prev_snap_id,
-                    snapshot.id,
-                    &prev_tables,
-                    &new_tables,
-                    &active_policies,
-                    now,
-                );
-                for change in detected {
-                    schema_changes_detected = schema_changes_detected.saturating_add(1);
-                    if change.severity == SchemaChangeSeverity::Breaking {
-                        breaking_changes_detected = breaking_changes_detected.saturating_add(1);
-                    }
-                    guard.schema_changes.insert(change.id, change);
-                }
-            }
-
-            let mut suggestions_registered = 0u32;
-            for reported in req.suggestions {
-                let Some(&column_id) =
-                    column_ids.get(&(reported.table_ref.clone(), reported.column_name.clone()))
-                else {
-                    continue;
-                };
-                let suggestion_id = Uuid::new_v4();
-                let mut hasher = Sha256::new();
-                hasher.update(snapshot.id.as_bytes());
-                hasher.update(column_id.as_bytes());
-                hasher.update(reported.detector.as_bytes());
-                hasher.update(reported.suggested_label.as_str().as_bytes());
-                let evidence_hash = hex::encode(hasher.finalize());
-
-                let record = ClassificationSuggestion {
-                    id: suggestion_id,
-                    snapshot_id: snapshot.id,
-                    column_id,
-                    table_ref: reported.table_ref,
-                    column_name: reported.column_name,
-                    suggested_label: reported.suggested_label,
-                    detector: reported.detector,
-                    score: reported.score.clamp(0.0, 1.0),
-                    match_rate: reported.match_rate.map(|r| r.clamp(0.0, 1.0)),
-                    evidence_hash,
-                    masked_samples: reported.masked_samples,
-                    status: SuggestionStatus::Pending,
-                    approved_classification: None,
-                };
-                guard.suggestions.insert(suggestion_id, record);
-                guard
-                    .unmasked_samples
-                    .insert(suggestion_id, Sensitive::new(Zeroizing::new(Vec::new())));
-                suggestions_registered = suggestions_registered.saturating_add(1);
-            }
-
-            let (old_exp, created_at, job) = {
-                let job = guard
-                    .discovery_jobs
-                    .get_mut(&job_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "discovery_job",
-                        id: job_id.to_string(),
-                    })?;
-                let old_exp = job.lease_expires_at;
-                let created_at = job.created_at;
-                job.status = DiscoveryJobStatus::Completed;
-                job.lease_expires_at = None;
-                job.snapshot_id = Some(snapshot.id);
-                job.tables_discovered = tables_discovered;
-                job.suggestions_registered = suggestions_registered;
-                job.error_detail = None;
-                job.finished_at = Some(now);
-                (old_exp, created_at, job.clone())
-            };
-            guard.mark_discovery_job_terminal(job_id, connection_id, created_at, old_exp);
-
-            let audit_rx = audit_permit.enqueue(AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "discovery.complete".to_owned(),
-                resource_kind: "discovery_job".to_owned(),
-                resource_id: job.id.to_string(),
-                metadata: json!({
-                    "connection_id": connection_id,
-                    "snapshot_id": snapshot.id,
-                    "snapshot_key": snapshot.snapshot_key,
-                    "worker_id": req.worker_id,
-                    "tables_discovered": tables_discovered,
-                    "suggestions_registered": suggestions_registered,
-                    "schema_changes_detected": schema_changes_detected,
-                    "breaking_changes_detected": breaking_changes_detected,
-                }),
-            });
-
-            (
-                CompleteDiscoveryJobResponse {
-                    job,
-                    snapshot,
-                    schema_changes_detected,
-                    breaking_changes_detected,
-                    idempotent_retry: false,
-                },
-                audit_rx,
-            )
-        };
-        await_audit_entry(audit_rx).await?;
-        Ok(response)
+        self.complete_discovery_job_inner(actor, job_id, req, || async {})
+            .await
     }
 
     async fn fail_discovery_job(
@@ -3846,6 +4421,403 @@ impl MetadataStore for InMemoryStore {
         Ok(job)
     }
 
+    async fn enqueue_probe_job(
+        &self,
+        actor: &AuthUser,
+        target: ProbeJobTargetSpec,
+        initial_steps: Vec<ProbeStepResult>,
+    ) -> Result<ProbeJob> {
+        let mut guard = self.write()?;
+        let now = Timestamp::now();
+        guard.reap_expired_pending_probe_jobs(now);
+        let active_count = guard
+            .probe_jobs
+            .values()
+            .filter(|entry| {
+                matches!(
+                    entry.job.status,
+                    ProbeJobStatus::Pending | ProbeJobStatus::Leased
+                )
+            })
+            .count();
+        if active_count >= MAX_ACTIVE_PROBE_JOBS {
+            return Err(ServerError::TooManyRequests(
+                "probe job queue is full; retry shortly".to_owned(),
+            ));
+        }
+
+        let job_id = Uuid::new_v4();
+        let job = ProbeJob {
+            id: job_id,
+            target_kind: target.target_kind,
+            target_id: target.target_id,
+            connector_kind: target.connector_kind.clone(),
+            status: ProbeJobStatus::Pending,
+            requested_by: Some(actor.id()),
+            lease_owner: None,
+            lease_expires_at: None,
+            steps: sanitize_probe_steps(initial_steps),
+            result: None,
+            error_detail: None,
+            created_at: now,
+            started_at: None,
+            finished_at: None,
+        };
+        guard.probe_jobs.insert(
+            job_id,
+            StoredProbeJob {
+                job: job.clone(),
+                target,
+            },
+        );
+        guard.pending_probe_jobs.insert((now, job_id));
+        Ok(job)
+    }
+
+    async fn get_probe_job(&self, job_id: Uuid) -> Result<ProbeJob> {
+        let guard = self.read()?;
+        guard
+            .probe_jobs
+            .get(&job_id)
+            .map(|entry| entry.job.clone())
+            .ok_or(ServerError::NotFound {
+                resource: "probe_job",
+                id: job_id.to_string(),
+            })
+    }
+
+    async fn lease_next_probe_job(
+        &self,
+        req: LeaseProbeJobRequest,
+        now: Timestamp,
+    ) -> Result<Option<LeasedProbeJob>> {
+        let worker_id = req.worker_id.trim();
+        if worker_id.is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must be non-empty".to_owned(),
+            ));
+        }
+        let ttl_secs = clamp_probe_lease_ttl(req.lease_ttl_secs);
+
+        {
+            let guard = self.read()?;
+            let has_pending = !guard.pending_probe_jobs.is_empty();
+            let has_expired = guard
+                .probe_lease_expiries
+                .first()
+                .is_some_and(|(exp, _)| *exp <= now);
+            if !has_pending && !has_expired {
+                return Ok(None);
+            }
+        }
+
+        let mut guard = self.write()?;
+        guard.reap_expired_pending_probe_jobs(now);
+        let mut best: Option<(Timestamp, Uuid)> = guard.pending_probe_jobs.first().copied();
+        for &(_, candidate_id) in guard.probe_lease_expiries.range(..=(now, Uuid::max())) {
+            let Some(entry) = guard.probe_jobs.get(&candidate_id) else {
+                continue;
+            };
+            if entry.job.status != ProbeJobStatus::Leased
+                || !entry.job.lease_expires_at.is_some_and(|exp| exp <= now)
+            {
+                continue;
+            }
+            let candidate_key = (entry.job.created_at, entry.job.id);
+            if best.is_none_or(|best_key| candidate_key < best_key) {
+                best = Some(candidate_key);
+            }
+        }
+
+        let Some((_, job_id)) = best else {
+            return Ok(None);
+        };
+
+        let new_exp = now + SignedDuration::from_secs(ttl_secs);
+        let (old_status, old_exp, created_at, job, target) = {
+            let entry = guard
+                .probe_jobs
+                .get_mut(&job_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "probe_job",
+                    id: job_id.to_string(),
+                })?;
+            let old_status = entry.job.status;
+            let old_exp = entry.job.lease_expires_at;
+            let created_at = entry.job.created_at;
+            entry.job.status = ProbeJobStatus::Leased;
+            entry.job.lease_owner = Some(worker_id.to_owned());
+            entry.job.lease_expires_at = Some(new_exp);
+            if entry.job.started_at.is_none() {
+                entry.job.started_at = Some(now);
+            }
+            (
+                old_status,
+                old_exp,
+                created_at,
+                entry.job.clone(),
+                entry.target.clone(),
+            )
+        };
+
+        if old_status == ProbeJobStatus::Pending {
+            guard.pending_probe_jobs.remove(&(created_at, job_id));
+        }
+        if let Some(prev_exp) = old_exp {
+            guard.probe_lease_expiries.remove(&(prev_exp, job_id));
+        }
+        guard.probe_lease_expiries.insert((new_exp, job_id));
+
+        // Deliver ONLY the KEK-wrapped envelope payload required for this probe job (never plaintext).
+        let wrapped_secret = target.secret_id.and_then(|sid| {
+            guard
+                .secrets
+                .get(&sid)
+                .and_then(|stored| match &stored.material {
+                    StoredSecretMaterial::Envelope(wrapped) => {
+                        Some(wrapped.expose_secret().clone())
+                    }
+                    StoredSecretMaterial::PreWrapped { .. } => None,
+                })
+        });
+
+        Ok(Some(LeasedProbeJob {
+            job,
+            target,
+            wrapped_secret,
+        }))
+    }
+
+    async fn report_probe_progress(
+        &self,
+        job_id: Uuid,
+        req: ReportProbeProgressRequest,
+        now: Timestamp,
+    ) -> Result<ProbeJob> {
+        let worker_id = req.worker_id.trim();
+        if worker_id.is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must be non-empty".to_owned(),
+            ));
+        }
+        let sanitized_steps = sanitize_probe_steps(req.steps);
+        let mut guard = self.write()?;
+        let entry = guard
+            .probe_jobs
+            .get_mut(&job_id)
+            .ok_or(ServerError::NotFound {
+                resource: "probe_job",
+                id: job_id.to_string(),
+            })?;
+        if entry.job.status != ProbeJobStatus::Leased
+            || entry.job.lease_owner.as_deref() != Some(worker_id)
+        {
+            return Err(ServerError::Conflict(
+                "probe job lease is not owned by this worker".to_owned(),
+            ));
+        }
+        let old_exp = entry.job.lease_expires_at;
+        let new_exp = now + SignedDuration::from_secs(DEFAULT_PROBE_LEASE_TTL_SECS);
+        entry.job.steps = sanitized_steps;
+        entry.job.lease_expires_at = Some(new_exp);
+        let updated = entry.job.clone();
+        if let Some(prev_exp) = old_exp {
+            guard.probe_lease_expiries.remove(&(prev_exp, job_id));
+        }
+        guard.probe_lease_expiries.insert((new_exp, job_id));
+        Ok(updated)
+    }
+
+    async fn complete_probe_job(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: CompleteProbeJobRequest,
+    ) -> Result<ProbeJob> {
+        let worker_id = req.worker_id.trim().to_owned();
+        if worker_id.is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must be non-empty".to_owned(),
+            ));
+        }
+        let sanitized_steps = sanitize_probe_steps(req.steps);
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (job, audit_rx) = {
+            let mut guard = self.write()?;
+            let (old_exp, created_at, job) = {
+                let entry = guard
+                    .probe_jobs
+                    .get_mut(&job_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "probe_job",
+                        id: job_id.to_string(),
+                    })?;
+                if entry.job.status == ProbeJobStatus::Completed
+                    && entry.job.lease_owner.as_deref() == Some(worker_id.as_str())
+                {
+                    return Ok(entry.job.clone());
+                }
+                if entry.job.status != ProbeJobStatus::Leased
+                    || entry.job.lease_owner.as_deref() != Some(worker_id.as_str())
+                {
+                    return Err(ServerError::Conflict(
+                        "probe job lease is not owned by this worker".to_owned(),
+                    ));
+                }
+                let old_exp = entry.job.lease_expires_at;
+                let created_at = entry.job.created_at;
+                let response = crate::probes::finalize_response_with_meta(
+                    sanitized_steps.clone(),
+                    req.total_latency_ms,
+                    Some(job_id),
+                    Some(worker_id.clone()),
+                );
+                entry.job.status = ProbeJobStatus::Completed;
+                entry.job.lease_expires_at = None;
+                entry.job.steps = sanitized_steps;
+                entry.job.result = Some(response);
+                entry.job.finished_at = Some(Timestamp::now());
+                (old_exp, created_at, entry.job.clone())
+            };
+            guard.pending_probe_jobs.remove(&(created_at, job_id));
+            if let Some(exp) = old_exp {
+                guard.probe_lease_expiries.remove(&(exp, job_id));
+            }
+            guard.terminal_probe_jobs.insert((created_at, job_id));
+            while guard.probe_jobs.len() > MAX_PROBE_JOBS {
+                let Some((_, evict_id)) = guard.terminal_probe_jobs.pop_first() else {
+                    break;
+                };
+                guard.probe_jobs.remove(&evict_id);
+            }
+
+            let status_label = job
+                .result
+                .as_ref()
+                .map(|r| match r.status {
+                    ProbeStepStatus::Pass => "pass",
+                    ProbeStepStatus::Warning | ProbeStepStatus::Skipped => "warning",
+                    ProbeStepStatus::Fatal => "fatal",
+                })
+                .unwrap_or("unknown");
+            let audit_rx = audit_permit.enqueue(AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "probe.complete".to_owned(),
+                resource_kind: "probe_job".to_owned(),
+                resource_id: job.id.to_string(),
+                metadata: json!({
+                    "connector_kind": job.connector_kind,
+                    "target_id": job.target_id,
+                    "worker_id": worker_id,
+                    "status": status_label,
+                }),
+            });
+            (job, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(job)
+    }
+
+    async fn fail_probe_job(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: FailProbeJobRequest,
+    ) -> Result<ProbeJob> {
+        let worker_id = req.worker_id.trim().to_owned();
+        if worker_id.is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must be non-empty".to_owned(),
+            ));
+        }
+        let sanitized = sanitize_probe_error_detail(&req.error_detail);
+        let mut sanitized_steps = sanitize_probe_steps(req.steps);
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (job, audit_rx) = {
+            let mut guard = self.write()?;
+            let (old_exp, created_at, job) = {
+                let entry = guard
+                    .probe_jobs
+                    .get_mut(&job_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "probe_job",
+                        id: job_id.to_string(),
+                    })?;
+                if entry.job.status == ProbeJobStatus::Failed
+                    && entry.job.lease_owner.as_deref() == Some(worker_id.as_str())
+                {
+                    return Ok(entry.job.clone());
+                }
+                if entry.job.status != ProbeJobStatus::Leased
+                    || entry.job.lease_owner.as_deref() != Some(worker_id.as_str())
+                {
+                    return Err(ServerError::Conflict(
+                        "probe job lease is not owned by this worker".to_owned(),
+                    ));
+                }
+                let old_exp = entry.job.lease_expires_at;
+                let created_at = entry.job.created_at;
+                if !sanitized_steps
+                    .iter()
+                    .any(|s| s.status == ProbeStepStatus::Fatal)
+                {
+                    sanitized_steps.push(ProbeStepResult {
+                        name: "Worker verification".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: sanitized.clone(),
+                        hint: Some(
+                            "Inspect worker connectivity, TLS certificates, and Secret Key configuration, then retry on worker."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(req.total_latency_ms),
+                    });
+                }
+                let response = crate::probes::finalize_response_with_meta(
+                    sanitized_steps.clone(),
+                    req.total_latency_ms,
+                    Some(job_id),
+                    Some(worker_id.clone()),
+                );
+                entry.job.status = ProbeJobStatus::Failed;
+                entry.job.lease_expires_at = None;
+                entry.job.steps = sanitized_steps;
+                entry.job.result = Some(response);
+                entry.job.error_detail = Some(sanitized.clone());
+                entry.job.finished_at = Some(Timestamp::now());
+                (old_exp, created_at, entry.job.clone())
+            };
+            guard.pending_probe_jobs.remove(&(created_at, job_id));
+            if let Some(exp) = old_exp {
+                guard.probe_lease_expiries.remove(&(exp, job_id));
+            }
+            guard.terminal_probe_jobs.insert((created_at, job_id));
+            while guard.probe_jobs.len() > MAX_PROBE_JOBS {
+                let Some((_, evict_id)) = guard.terminal_probe_jobs.pop_first() else {
+                    break;
+                };
+                guard.probe_jobs.remove(&evict_id);
+            }
+
+            let audit_rx = audit_permit.enqueue(AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "probe.fail".to_owned(),
+                resource_kind: "probe_job".to_owned(),
+                resource_id: job.id.to_string(),
+                metadata: json!({
+                    "connector_kind": job.connector_kind,
+                    "target_id": job.target_id,
+                    "worker_id": worker_id,
+                    "error_detail": sanitized,
+                }),
+            });
+            (job, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(job)
+    }
+
     async fn get_catalog(&self, snapshot_id: Uuid) -> Result<CatalogResponse> {
         let guard = self.read()?;
         let snapshot = guard
@@ -3859,7 +4831,7 @@ impl MetadataStore for InMemoryStore {
         let mut tables = guard
             .catalog_tables
             .get(&snapshot_id)
-            .cloned()
+            .map(|t| (**t).clone())
             .unwrap_or_default();
 
         // Hydrate live documentation descriptions and latest approved classifications.
@@ -3886,36 +4858,66 @@ impl MetadataStore for InMemoryStore {
         &self,
         params: SchemaChangeListParams,
     ) -> Result<Vec<SchemaChange>> {
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT)
+            .clamp(1, MAX_SCHEMA_CHANGES_PAGE_LIMIT);
+        let offset = params.offset.unwrap_or(0);
         let guard = self.read()?;
-        let mut results: Vec<SchemaChange> = guard
-            .schema_changes
-            .values()
+
+        if let Some(snapshot_id) = params.snapshot_id {
+            let Some(ids) = guard.schema_changes_by_snapshot.get(&snapshot_id) else {
+                return Ok(Vec::new());
+            };
+            let mut matches: Vec<&SchemaChange> = ids
+                .iter()
+                .filter_map(|id| guard.schema_changes.get(id))
+                .filter(|c| {
+                    params
+                        .connection_id
+                        .is_none_or(|cid| c.connection_id == cid)
+                        && params.status.is_none_or(|st| c.status == st)
+                        && params.severity.is_none_or(|sev| c.severity == sev)
+                })
+                .collect();
+            matches.sort_by(|a, b| {
+                b.detected_at
+                    .cmp(&a.detected_at)
+                    .then_with(|| {
+                        schema_change_severity_rank(a.severity)
+                            .cmp(&schema_change_severity_rank(b.severity))
+                    })
+                    .then_with(|| a.schema_name.cmp(&b.schema_name))
+                    .then_with(|| a.table_name.cmp(&b.table_name))
+                    .then_with(|| a.column_name.cmp(&b.column_name))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            return Ok(matches
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .cloned()
+                .collect());
+        }
+
+        let index: Option<&BTreeSet<SchemaChangeOrderKey>> = match params.connection_id {
+            Some(connection_id) => guard.schema_changes_by_connection.get(&connection_id),
+            None => Some(&guard.schema_changes_ordered),
+        };
+        let Some(index) = index else {
+            return Ok(Vec::new());
+        };
+        Ok(index
+            .iter()
+            .filter_map(|key| guard.schema_changes.get(&key.5))
             .filter(|c| {
-                params
-                    .connection_id
-                    .is_none_or(|cid| c.connection_id == cid)
-                    && params.snapshot_id.is_none_or(|sid| c.snapshot_id == sid)
-                    && params.status.is_none_or(|st| c.status == st)
+                params.status.is_none_or(|st| c.status == st)
                     && params.severity.is_none_or(|sev| c.severity == sev)
             })
+            .skip(offset)
+            .take(limit)
             .cloned()
-            .collect();
-        results.sort_by(|a, b| {
-            b.detected_at
-                .cmp(&a.detected_at)
-                .then_with(|| {
-                    let rank = |s: SchemaChangeSeverity| match s {
-                        SchemaChangeSeverity::Breaking => 0u8,
-                        SchemaChangeSeverity::NonBreaking => 1u8,
-                    };
-                    rank(a.severity).cmp(&rank(b.severity))
-                })
-                .then_with(|| a.schema_name.cmp(&b.schema_name))
-                .then_with(|| a.table_name.cmp(&b.table_name))
-                .then_with(|| a.column_name.cmp(&b.column_name))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        Ok(results)
+            .collect())
     }
 
     async fn resolve_schema_change(
@@ -3951,20 +4953,19 @@ impl MetadataStore for InMemoryStore {
         let audit_permit = self.reserve_audit_slot().await?;
         let (updated, audit_rx) = {
             let mut guard = self.write()?;
-            let change = guard
-                .schema_changes
-                .get_mut(&change_id)
+            let now = Timestamp::now();
+            let updated = guard
+                .set_schema_change_status(
+                    change_id,
+                    req.status,
+                    Some(actor.id()),
+                    Some(now),
+                    clean_note.clone(),
+                )
                 .ok_or(ServerError::NotFound {
                     resource: "schema_change",
                     id: change_id.to_string(),
                 })?;
-
-            let now = Timestamp::now();
-            change.status = req.status;
-            change.resolved_by = Some(actor.id());
-            change.resolved_at = Some(now);
-            change.resolution_note = clean_note.clone();
-            let updated = change.clone();
 
             let audit_rx = audit_permit.enqueue(AuditEvent {
                 actor_id: Some(actor.id()),
@@ -4072,10 +5073,7 @@ impl MetadataStore for InMemoryStore {
             status: SuggestionStatus::Pending,
             approved_classification: None,
         };
-        guard.suggestions.insert(id, record.clone());
-        guard
-            .unmasked_samples
-            .insert(id, suggestion.unmasked_samples);
+        guard.insert_suggestion(record.clone(), suggestion.unmasked_samples);
         Ok(record)
     }
 
@@ -4091,24 +5089,36 @@ impl MetadataStore for InMemoryStore {
                 id: snapshot_id.to_string(),
             });
         }
-        let mut items: Vec<ClassificationSuggestion> = guard
-            .suggestions
-            .values()
-            .filter(|s| s.snapshot_id == snapshot_id)
-            .cloned()
-            .map(|mut s| {
-                s.approved_classification = guard.latest_classification_for_column(s.column_id);
-                if !include_masked_samples {
-                    s.masked_samples.clear();
-                }
-                s
+        let items = guard
+            .suggestions_by_snapshot
+            .get(&snapshot_id)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|(_, _, suggestion_id)| guard.suggestions.get(suggestion_id))
+                    .map(|s| ClassificationSuggestion {
+                        id: s.id,
+                        snapshot_id: s.snapshot_id,
+                        column_id: s.column_id,
+                        table_ref: s.table_ref.clone(),
+                        column_name: s.column_name.clone(),
+                        suggested_label: s.suggested_label,
+                        detector: s.detector.clone(),
+                        score: s.score,
+                        match_rate: s.match_rate,
+                        evidence_hash: s.evidence_hash.clone(),
+                        masked_samples: if include_masked_samples {
+                            s.masked_samples.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        status: s.status,
+                        approved_classification: guard
+                            .latest_classification_for_column(s.column_id),
+                    })
+                    .collect()
             })
-            .collect();
-        items.sort_by(|a, b| {
-            a.table_ref
-                .cmp(&b.table_ref)
-                .then(a.column_name.cmp(&b.column_name))
-        });
+            .unwrap_or_default();
         Ok(items)
     }
 
@@ -4278,6 +5288,26 @@ impl MetadataStore for InMemoryStore {
             unmasked_samples: samples,
             accessed_at,
         })
+    }
+
+    async fn get_suggestion_route_context(
+        &self,
+        suggestion_id: Uuid,
+    ) -> Result<Option<crate::events::RealtimeEventRouteContext>> {
+        let guard = self.read()?;
+        let Some(suggestion) = guard.suggestions.get(&suggestion_id) else {
+            return Ok(None);
+        };
+        let connection_id = guard
+            .snapshots
+            .get(&suggestion.snapshot_id)
+            .map(|snapshot| snapshot.connection_id);
+        Ok(Some(crate::events::RealtimeEventRouteContext {
+            connection_id,
+            snapshot_id: Some(suggestion.snapshot_id),
+            table: None,
+            column: None,
+        }))
     }
 
     async fn list_classification_rule_packs(&self) -> Result<Vec<ClassificationRulePackRecord>> {
@@ -4508,9 +5538,23 @@ impl MetadataStore for InMemoryStore {
         })
     }
 
-    async fn list_policies(&self) -> Result<Vec<Policy>> {
+    async fn list_policies(&self, include_archived: bool) -> Result<Vec<Policy>> {
         let guard = self.read()?;
-        Ok(guard.policies.values().cloned().collect())
+        Ok(guard
+            .policies
+            .values()
+            .filter(|p| include_archived || p.archived_at.is_none())
+            .cloned()
+            .map(|mut policy| {
+                policy.latest_approved_version = guard
+                    .policy_versions
+                    .range((policy.id, 0)..=(policy.id, u32::MAX))
+                    .rev()
+                    .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                    .map(|((_, v), _)| *v);
+                policy
+            })
+            .collect())
     }
 
     async fn create_policy(&self, actor: &AuthUser, req: CreatePolicyRequest) -> Result<Policy> {
@@ -4535,7 +5579,11 @@ impl MetadataStore for InMemoryStore {
                         id: req.sink_id.to_string(),
                     });
                 }
-                if guard.policies.values().any(|p| p.name == req.name) {
+                if guard
+                    .policies
+                    .values()
+                    .any(|p| p.archived_at.is_none() && p.name == req.name)
+                {
                     return Err(ServerError::Conflict(format!(
                         "policy `{}` already exists",
                         req.name
@@ -4554,6 +5602,9 @@ impl MetadataStore for InMemoryStore {
                     created_at: Timestamp::now(),
                     latest_version: 0,
                     latest_version_state: None,
+                    latest_approved_version: None,
+                    archived_at: None,
+                    archived_by: None,
                 };
                 guard.policies.insert(policy.id, policy.clone());
                 let audit_event = AuditEvent {
@@ -4565,6 +5616,404 @@ impl MetadataStore for InMemoryStore {
                     metadata: json!({"name": policy.name, "environment": policy.environment}),
                 };
                 (policy, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn update_policy(
+        &self,
+        actor: &AuthUser,
+        policy_id: Uuid,
+        req: UpdatePolicyRequest,
+    ) -> Result<Policy> {
+        if let Some(ref name) = req.name
+            && name.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "policy name must be non-empty".to_owned(),
+            ));
+        }
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let existing =
+                    guard
+                        .policies
+                        .get(&policy_id)
+                        .cloned()
+                        .ok_or(ServerError::NotFound {
+                            resource: "policy",
+                            id: policy_id.to_string(),
+                        })?;
+                if existing.archived_at.is_some() {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be modified",
+                        existing.name
+                    )));
+                }
+
+                let next_name =
+                    match req.name {
+                        Some(name) => {
+                            if guard.policies.values().any(|p| {
+                                p.id != policy_id && p.archived_at.is_none() && p.name == name
+                            }) {
+                                return Err(ServerError::Conflict(format!(
+                                    "policy `{name}` already exists"
+                                )));
+                            }
+                            name
+                        }
+                        None => existing.name.clone(),
+                    };
+                let next_description = req
+                    .description
+                    .unwrap_or_else(|| existing.description.clone());
+                let next_connection_id = req.connection_id.unwrap_or(existing.connection_id);
+                let next_sink_id = req.sink_id.unwrap_or(existing.sink_id);
+                let next_environment = req.environment.unwrap_or(existing.environment);
+                let next_target_mode = req.target_mode.unwrap_or(existing.target_mode);
+
+                let bindings_changed = next_connection_id != existing.connection_id
+                    || next_sink_id != existing.sink_id
+                    || next_environment != existing.environment
+                    || next_target_mode != existing.target_mode;
+
+                if bindings_changed {
+                    if existing.latest_version != 0 {
+                        return Err(ServerError::Conflict(format!(
+                            "policy `{}` cannot change connection, sink, environment, or target_mode after versions exist (latest_version = {})",
+                            existing.name, existing.latest_version
+                        )));
+                    }
+                    if let Some(pipeline) = guard
+                        .pipelines
+                        .values()
+                        .find(|pl| pl.policy_id == policy_id)
+                    {
+                        return Err(ServerError::Conflict(format!(
+                            "policy `{}` cannot change bindings while referenced by pipeline `{}`",
+                            existing.name, pipeline.name
+                        )));
+                    }
+                    if !guard.connections.contains_key(&next_connection_id) {
+                        return Err(ServerError::NotFound {
+                            resource: "connection",
+                            id: next_connection_id.to_string(),
+                        });
+                    }
+                    if !guard.sinks.contains_key(&next_sink_id) {
+                        return Err(ServerError::NotFound {
+                            resource: "sink",
+                            id: next_sink_id.to_string(),
+                        });
+                    }
+                }
+
+                let updated = Policy {
+                    name: next_name,
+                    description: next_description,
+                    connection_id: next_connection_id,
+                    sink_id: next_sink_id,
+                    environment: next_environment,
+                    target_mode: next_target_mode,
+                    ..existing
+                };
+                guard.policies.insert(policy_id, updated.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "policy.update".to_owned(),
+                    resource_kind: "policy".to_owned(),
+                    resource_id: policy_id.to_string(),
+                    metadata: json!({
+                        "name": updated.name,
+                        "environment": updated.environment,
+                        "bindings_changed": bindings_changed,
+                    }),
+                };
+                (updated, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn clone_policy(
+        &self,
+        actor: &AuthUser,
+        source_policy_id: Uuid,
+        req: ClonePolicyRequest,
+    ) -> Result<Policy> {
+        if req.name.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "policy name must be non-empty".to_owned(),
+            ));
+        }
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let source = guard.policies.get(&source_policy_id).cloned().ok_or(
+                    ServerError::NotFound {
+                        resource: "policy",
+                        id: source_policy_id.to_string(),
+                    },
+                )?;
+
+                if guard
+                    .policies
+                    .values()
+                    .any(|p| p.archived_at.is_none() && p.name == req.name)
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "policy `{}` already exists",
+                        req.name
+                    )));
+                }
+
+                let target_sink_id = req.sink_id.unwrap_or(source.sink_id);
+                if !guard.sinks.contains_key(&target_sink_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "sink",
+                        id: target_sink_id.to_string(),
+                    });
+                }
+                let target_environment = req.environment.unwrap_or(source.environment);
+                let target_mode = req.target_mode.unwrap_or(source.target_mode);
+                let target_description = req.description.unwrap_or(source.description);
+
+                let copied_source = if req.copy_rules {
+                    let target_ver = match req.source_version {
+                        Some(v) => Some(v),
+                        None if source.latest_version > 0 => Some(source.latest_version),
+                        None => None,
+                    };
+                    match target_ver {
+                        Some(ver) => {
+                            let pv = guard.policy_versions.get(&(source_policy_id, ver)).ok_or(
+                                ServerError::NotFound {
+                                    resource: "policy_version",
+                                    id: format!("{source_policy_id}:v{ver}"),
+                                },
+                            )?;
+                            let def = pv.definition.clone();
+                            match target_environment {
+                                PolicyEnvironment::ProdAnalytics => {
+                                    validate_policy_definition(target_environment, &def)?;
+                                }
+                                PolicyEnvironment::LowerEnv => {
+                                    validate_policy_definition_with_lookup(
+                                        target_environment,
+                                        &def,
+                                        |schema, table, column| {
+                                            guard.latest_classification_for_column_name(
+                                                source.connection_id,
+                                                schema,
+                                                table,
+                                                column,
+                                            )
+                                        },
+                                    )?;
+                                }
+                            }
+                            let definition_hash = hash_policy_definition(&def)?;
+                            Some((ver, def, definition_hash))
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+
+                let now = Timestamp::now();
+                let new_policy_id = Uuid::new_v4();
+                let (latest_version, latest_version_state, copied_from_version) =
+                    if let Some((source_ver, definition, definition_hash)) = copied_source {
+                        let pv = PolicyVersion {
+                            id: Uuid::new_v4(),
+                            policy_id: new_policy_id,
+                            version: 1,
+                            state: PolicyVersionState::Draft,
+                            author_id: actor.id(),
+                            author_display_name: None,
+                            author_username: None,
+                            definition,
+                            definition_hash,
+                            created_at: now,
+                            submitted_at: None,
+                            finalized_at: None,
+                        };
+                        guard.policy_versions.insert((new_policy_id, 1), pv);
+                        (1, Some(PolicyVersionState::Draft), Some(source_ver))
+                    } else {
+                        (0, None, None)
+                    };
+
+                let cloned = Policy {
+                    id: new_policy_id,
+                    name: req.name,
+                    description: target_description,
+                    connection_id: source.connection_id,
+                    sink_id: target_sink_id,
+                    environment: target_environment,
+                    target_mode,
+                    created_by: actor.id(),
+                    created_at: now,
+                    latest_version,
+                    latest_version_state,
+                    latest_approved_version: None,
+                    archived_at: None,
+                    archived_by: None,
+                };
+                guard.policies.insert(cloned.id, cloned.clone());
+
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "policy.clone".to_owned(),
+                    resource_kind: "policy".to_owned(),
+                    resource_id: cloned.id.to_string(),
+                    metadata: json!({
+                        "name": cloned.name,
+                        "environment": cloned.environment,
+                        "source_policy_id": source_policy_id,
+                        "source_version": copied_from_version,
+                        "copy_rules": req.copy_rules,
+                    }),
+                };
+                (cloned, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn archive_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy> {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) =
+            {
+                let mut guard = self.write()?;
+                let (result, audit_event) =
+                    {
+                        let existing = guard.policies.get(&policy_id).cloned().ok_or(
+                            ServerError::NotFound {
+                                resource: "policy",
+                                id: policy_id.to_string(),
+                            },
+                        )?;
+                        if existing.archived_at.is_some() {
+                            return Err(ServerError::Conflict(format!(
+                                "policy `{}` is already archived",
+                                existing.name
+                            )));
+                        }
+                        if let Some(pipeline) = guard
+                            .pipelines
+                            .values()
+                            .find(|pl| pl.policy_id == policy_id)
+                        {
+                            return Err(ServerError::Conflict(format!(
+                                "policy `{}` cannot be archived while referenced by pipeline `{}`",
+                                existing.name, pipeline.name
+                            )));
+                        }
+                        let policy_version_ids: HashSet<Uuid> = guard
+                            .policy_versions
+                            .range((policy_id, 0)..=(policy_id, u32::MAX))
+                            .map(|(_, pv)| pv.id)
+                            .collect();
+                        if let Some(active_run) = guard.runs.values().find(|run| {
+                            policy_version_ids.contains(&run.policy_version_id)
+                                && matches!(
+                                    run.status,
+                                    RunStatus::Planned | RunStatus::Running | RunStatus::Committing
+                                )
+                        }) {
+                            return Err(ServerError::Conflict(format!(
+                                "policy `{}` cannot be archived while run `{}` is {}",
+                                existing.name,
+                                active_run.id,
+                                run_status_label(active_run.status)
+                            )));
+                        }
+
+                        let archived = Policy {
+                            archived_at: Some(Timestamp::now()),
+                            archived_by: Some(actor.id()),
+                            ..existing
+                        };
+                        guard.policies.insert(policy_id, archived.clone());
+                        let audit_event = AuditEvent {
+                            actor_id: Some(actor.id()),
+                            actor_role: actor.primary_role_label(),
+                            action: "policy.archive".to_owned(),
+                            resource_kind: "policy".to_owned(),
+                            resource_id: policy_id.to_string(),
+                            metadata: json!({"name": archived.name}),
+                        };
+                        (archived, audit_event)
+                    };
+                let audit_rx = audit_permit.enqueue(audit_event);
+                (result, audit_rx)
+            };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn restore_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy> {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let existing =
+                    guard
+                        .policies
+                        .get(&policy_id)
+                        .cloned()
+                        .ok_or(ServerError::NotFound {
+                            resource: "policy",
+                            id: policy_id.to_string(),
+                        })?;
+                if existing.archived_at.is_none() {
+                    return Err(ServerError::Conflict(format!(
+                        "policy `{}` is not archived",
+                        existing.name
+                    )));
+                }
+                if guard.policies.values().any(|p| {
+                    p.id != policy_id && p.archived_at.is_none() && p.name == existing.name
+                }) {
+                    return Err(ServerError::Conflict(format!(
+                        "cannot restore policy `{}` because an active policy with the same name already exists",
+                        existing.name
+                    )));
+                }
+
+                let restored = Policy {
+                    archived_at: None,
+                    archived_by: None,
+                    ..existing
+                };
+                guard.policies.insert(policy_id, restored.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "policy.restore".to_owned(),
+                    resource_kind: "policy".to_owned(),
+                    resource_id: policy_id.to_string(),
+                    metadata: json!({"name": restored.name}),
+                };
+                (restored, audit_event)
             };
             let audit_rx = audit_permit.enqueue(audit_event);
             (result, audit_rx)
@@ -4591,6 +6040,12 @@ impl MetadataStore for InMemoryStore {
                             resource: "policy",
                             id: policy_id.to_string(),
                         })?;
+                    if policy.archived_at.is_some() {
+                        return Err(ServerError::Conflict(format!(
+                            "archived policy `{}` cannot be modified",
+                            policy.name
+                        )));
+                    }
                     (policy.connection_id, policy.environment)
                 };
 
@@ -4674,6 +6129,14 @@ impl MetadataStore for InMemoryStore {
         let (result, audit_rx) = {
             let mut guard = self.write()?;
             let (result, audit_event) = {
+                if let Some(policy) = guard.policies.get(&policy_id)
+                    && policy.archived_at.is_some()
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be modified",
+                        policy.name
+                    )));
+                }
                 let pv = guard.policy_versions.get_mut(&(policy_id, version)).ok_or(
                     ServerError::NotFound {
                         resource: "policy_version",
@@ -4731,6 +6194,12 @@ impl MetadataStore for InMemoryStore {
                             resource: "policy",
                             id: policy_id.to_string(),
                         })?;
+                    if policy.archived_at.is_some() {
+                        return Err(ServerError::Conflict(format!(
+                            "archived policy `{}` cannot be modified",
+                            policy.name
+                        )));
+                    }
                     (policy.connection_id, policy.environment)
                 };
 
@@ -4802,6 +6271,7 @@ impl MetadataStore for InMemoryStore {
                         .map(|v| v.state);
                     if let Some(policy) = guard.policies.get_mut(&policy_id) {
                         policy.latest_version_state = latest_state;
+                        policy.latest_approved_version = Some(version);
                     }
                 }
 
@@ -4827,40 +6297,53 @@ impl MetadataStore for InMemoryStore {
                 // approved policy version.
                 let auto_resolve_now = Timestamp::now();
                 let mut auto_resolved_drift_ids: Vec<Uuid> = Vec::new();
-                for change in guard.schema_changes.values_mut() {
-                    if change.connection_id != connection_id
-                        || change.status != SchemaChangeStatus::Unresolved
-                    {
-                        continue;
-                    }
-                    let only_this_or_no_other_policy = change
-                        .affected_policy_ids
-                        .iter()
-                        .all(|pid| *pid == policy_id);
-                    if !only_this_or_no_other_policy {
-                        continue;
-                    }
-                    let addressed = match change.change_kind {
-                        SchemaChangeKind::TableRemoved | SchemaChangeKind::ColumnRemoved => {
-                            change.affected_policy_ids.contains(&policy_id)
-                                && !policy_definition_references_change(&updated.definition, change)
-                        }
-                        SchemaChangeKind::TypeChanged
-                        | SchemaChangeKind::NullabilityChanged
-                        | SchemaChangeKind::PrimaryKeyChanged => {
-                            change.affected_policy_ids.contains(&policy_id)
-                        }
-                        SchemaChangeKind::TableAdded | SchemaChangeKind::ColumnAdded => {
-                            policy_definition_references_change(&updated.definition, change)
+                let candidate_ids: Vec<Uuid> = guard
+                    .unresolved_schema_changes_by_connection
+                    .get(&connection_id)
+                    .map(|ids| ids.iter().copied().collect())
+                    .unwrap_or_default();
+                let resolution_note = format!("Auto-resolved by approving policy v{version}");
+                for change_id in candidate_ids {
+                    let addressed = {
+                        let Some(change) = guard.schema_changes.get(&change_id) else {
+                            continue;
+                        };
+                        let only_this_or_no_other_policy = change
+                            .affected_policy_ids
+                            .iter()
+                            .all(|pid| *pid == policy_id);
+                        if !only_this_or_no_other_policy {
+                            false
+                        } else {
+                            match change.change_kind {
+                                SchemaChangeKind::TableRemoved
+                                | SchemaChangeKind::ColumnRemoved => {
+                                    change.affected_policy_ids.contains(&policy_id)
+                                        && !policy_definition_references_change(
+                                            &updated.definition,
+                                            change,
+                                        )
+                                }
+                                SchemaChangeKind::TypeChanged
+                                | SchemaChangeKind::NullabilityChanged
+                                | SchemaChangeKind::PrimaryKeyChanged => {
+                                    change.affected_policy_ids.contains(&policy_id)
+                                }
+                                SchemaChangeKind::TableAdded | SchemaChangeKind::ColumnAdded => {
+                                    policy_definition_references_change(&updated.definition, change)
+                                }
+                            }
                         }
                     };
                     if addressed {
-                        change.status = SchemaChangeStatus::Resolved;
-                        change.resolved_by = Some(actor.id());
-                        change.resolved_at = Some(auto_resolve_now);
-                        change.resolution_note =
-                            Some(format!("Auto-resolved by approving policy v{version}"));
-                        auto_resolved_drift_ids.push(change.id);
+                        guard.set_schema_change_status(
+                            change_id,
+                            SchemaChangeStatus::Resolved,
+                            Some(actor.id()),
+                            Some(auto_resolve_now),
+                            Some(resolution_note.clone()),
+                        );
+                        auto_resolved_drift_ids.push(change_id);
                     }
                 }
                 let audit_event = AuditEvent {
@@ -4903,6 +6386,14 @@ impl MetadataStore for InMemoryStore {
         let (result, audit_rx) = {
             let mut guard = self.write()?;
             let (result, audit_event) = {
+                if let Some(policy) = guard.policies.get(&policy_id)
+                    && policy.archived_at.is_some()
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be modified",
+                        policy.name
+                    )));
+                }
                 let pv = guard.policy_versions.get_mut(&(policy_id, version)).ok_or(
                     ServerError::NotFound {
                         resource: "policy_version",
@@ -5014,29 +6505,88 @@ impl MetadataStore for InMemoryStore {
                 .max()
                 .unwrap_or(policy.latest_version),
         };
-        let pv = guard
-            .policy_versions
-            .get(&(policy_id, target_ver))
-            .map(|pv| guard.enrich_policy_version(pv))
+        guard
+            .build_policy_export(&policy, target_ver)
             .ok_or(ServerError::NotFound {
                 resource: "policy_version",
                 id: format!("{policy_id}:v{target_ver}"),
-            })?;
-        let approvals = guard
-            .approvals
-            .get(&pv.id)
-            .map(|list| {
-                list.iter()
-                    .map(|a| guard.enrich_approval_record(a))
-                    .collect()
             })
-            .unwrap_or_default();
-        Ok(PolicyExport {
-            export_version: "1".to_owned(),
-            policy,
-            version: pv,
-            approvals,
-        })
+    }
+
+    async fn list_approval_queue(
+        &self,
+        show_all: bool,
+        include_policy_ids: &[Uuid],
+        version_id: Option<Uuid>,
+    ) -> Result<Vec<ApprovalQueueEntry>> {
+        let guard = self.read()?;
+        let include_set: HashSet<Uuid> = include_policy_ids.iter().copied().collect();
+        let matched_version: Option<(Uuid, u32)> = version_id.and_then(|vid| {
+            guard
+                .policy_versions
+                .iter()
+                .find(|(_, pv)| pv.id == vid)
+                .map(|(&(pid, ver), _)| (pid, ver))
+        });
+
+        let mut entries = Vec::new();
+        for policy in guard.policies.values() {
+            if policy.latest_version == 0 {
+                continue;
+            }
+            let matched_ver_for_policy =
+                matched_version.and_then(|(pid, ver)| (pid == policy.id).then_some(ver));
+            let explicitly_requested =
+                include_set.contains(&policy.id) || matched_ver_for_policy.is_some();
+            if policy.archived_at.is_some() && !explicitly_requested {
+                continue;
+            }
+
+            let mut hydrated_policy = policy.clone();
+            hydrated_policy.latest_approved_version = guard
+                .policy_versions
+                .range((policy.id, 0)..=(policy.id, u32::MAX))
+                .rev()
+                .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                .map(|((_, v), _)| *v);
+            let baseline_for = |target_ver: u32| -> Option<PolicyExport> {
+                let prev_ver = hydrated_policy
+                    .latest_approved_version
+                    .filter(|&approved| approved < target_ver)
+                    .or_else(|| (target_ver > 1).then_some(target_ver - 1))?;
+                guard.build_policy_export(&hydrated_policy, prev_ver)
+            };
+
+            let include_latest = show_all
+                || hydrated_policy.latest_version_state == Some(PolicyVersionState::InReview)
+                || include_set.contains(&hydrated_policy.id)
+                || matched_ver_for_policy == Some(hydrated_policy.latest_version);
+
+            if include_latest
+                && let Some(current) =
+                    guard.build_policy_export(&hydrated_policy, hydrated_policy.latest_version)
+            {
+                let previous = baseline_for(hydrated_policy.latest_version);
+                entries.push(ApprovalQueueEntry {
+                    policy: hydrated_policy.clone(),
+                    current,
+                    previous,
+                });
+            }
+
+            if let Some(target_ver) = matched_ver_for_policy
+                && target_ver != hydrated_policy.latest_version
+                && let Some(current) = guard.build_policy_export(&hydrated_policy, target_ver)
+            {
+                let previous = baseline_for(target_ver);
+                entries.push(ApprovalQueueEntry {
+                    policy: hydrated_policy.clone(),
+                    current,
+                    previous,
+                });
+            }
+        }
+        Ok(entries)
     }
 
     async fn load_policy_preview_context(
@@ -5114,12 +6664,7 @@ impl MetadataStore for InMemoryStore {
                     }
                     Some(sid)
                 }
-                None => guard
-                    .snapshots
-                    .values()
-                    .filter(|s| s.connection_id == policy.connection_id)
-                    .max_by_key(|s| s.discovered_at)
-                    .map(|s| s.id),
+                None => guard.latest_snapshot_id_for_connection(policy.connection_id),
             };
 
             let mut catalog_columns = BTreeMap::new();
@@ -5152,15 +6697,19 @@ impl MetadataStore for InMemoryStore {
             if let Some(sid) = snapshot_id {
                 // Collect and deterministically sort matching suggestions by descending confidence
                 // score, tie-broken by suggestion ID, so sample selection never depends on map order.
+                let start_key = (table_ref.clone(), String::new(), Uuid::nil());
                 let mut matching_suggestions: Vec<&ClassificationSuggestion> = guard
-                    .suggestions
-                    .values()
-                    .filter(|s| {
-                        s.snapshot_id == sid
-                            && s.table_ref == table_ref
-                            && target_col_names.contains(s.column_name.as_str())
+                    .suggestions_by_snapshot
+                    .get(&sid)
+                    .map(|entries| {
+                        entries
+                            .range((Bound::Included(start_key), Bound::Unbounded))
+                            .take_while(|(t, _, _)| t == &table_ref)
+                            .filter(|(_, col_name, _)| target_col_names.contains(col_name.as_str()))
+                            .filter_map(|(_, _, sug_id)| guard.suggestions.get(sug_id))
+                            .collect()
                     })
-                    .collect();
+                    .unwrap_or_default();
                 matching_suggestions
                     .sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
 
@@ -5330,6 +6879,12 @@ impl MetadataStore for InMemoryStore {
                         resource: "policy",
                         id: req.policy_id.to_string(),
                     })?;
+                if policy.archived_at.is_some() {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be bound to a pipeline",
+                        policy.name
+                    )));
+                }
                 let pv = guard
                     .policy_versions
                     .get(&(req.policy_id, req.policy_version))
@@ -5504,6 +7059,12 @@ impl MetadataStore for InMemoryStore {
                             resource: "policy",
                             id: next_policy_id.to_string(),
                         })?;
+                if policy.archived_at.is_some() {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be bound to a pipeline",
+                        policy.name
+                    )));
+                }
                 let pv = guard
                     .policy_versions
                     .get(&(next_policy_id, next_policy_version))
@@ -5796,10 +7357,11 @@ impl MetadataStore for InMemoryStore {
                     .next_run_after(now)
                     .map_err(|err| ServerError::Internal(err.to_string()))?;
 
-                // Governance check: bound policy version must still exist and remain Approved.
+                // Governance check: bound policy must be active (not archived) and version Approved.
                 let policy_approved = guard
                     .policies
                     .get(&pipeline_snapshot.policy_id)
+                    .filter(|policy| policy.archived_at.is_none())
                     .and_then(|policy| {
                         validate_policy_bindings(
                             policy,
@@ -5950,23 +7512,22 @@ impl MetadataStore for InMemoryStore {
         let estimated_bytes = estimated_rows.saturating_mul(256);
 
         let mut drift_changes: Vec<&SchemaChange> = guard
-            .schema_changes
-            .values()
-            .filter(|c| {
-                c.connection_id == pipeline.connection_id
-                    && c.status == SchemaChangeStatus::Unresolved
-                    && (pipeline.drift_policy == DriftPolicy::BlockAll
-                        || policy_definition_references_change(&pv.definition, c)
-                        || c.affected_policy_ids.contains(&pipeline.policy_id))
+            .unresolved_schema_changes_by_connection
+            .get(&pipeline.connection_id)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| guard.schema_changes.get(id))
+                    .filter(|c| {
+                        pipeline.drift_policy == DriftPolicy::BlockAll
+                            || policy_definition_references_change(&pv.definition, c)
+                            || c.affected_policy_ids.contains(&pipeline.policy_id)
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
         drift_changes.sort_by(|a, b| {
-            let rank = |s: SchemaChangeSeverity| match s {
-                SchemaChangeSeverity::Breaking => 0u8,
-                SchemaChangeSeverity::NonBreaking => 1u8,
-            };
-            rank(a.severity)
-                .cmp(&rank(b.severity))
+            schema_change_severity_rank(a.severity)
+                .cmp(&schema_change_severity_rank(b.severity))
                 .then_with(|| a.schema_name.cmp(&b.schema_name))
                 .then_with(|| a.table_name.cmp(&b.table_name))
                 .then_with(|| a.column_name.cmp(&b.column_name))
@@ -6381,6 +7942,223 @@ impl MetadataStore for InMemoryStore {
                     metadata: json!({"reason": req.reason}),
                 };
                 (run, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn retry_failed_partitions(
+        &self,
+        actor: &AuthUser,
+        run_id: Uuid,
+        req: RetryFailedPartitionsRequest,
+    ) -> Result<Run> {
+        let additional_attempts = req.additional_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS);
+        if additional_attempts == 0 || additional_attempts > MAX_ADDITIONAL_ATTEMPTS {
+            return Err(ServerError::Validation(format!(
+                "additional_attempts must be between 1 and {MAX_ADDITIONAL_ATTEMPTS}"
+            )));
+        }
+        if let Some(ref ids) = req.partition_ids
+            && ids.is_empty()
+        {
+            return Err(ServerError::Validation(
+                "partition_ids must not be empty when specified".to_owned(),
+            ));
+        }
+
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let policy_version_id = {
+                    let run = guard.runs.get(&run_id).ok_or(ServerError::NotFound {
+                        resource: "run",
+                        id: run_id.to_string(),
+                    })?;
+                    if run.status != RunStatus::Failed {
+                        return Err(ServerError::Conflict(format!(
+                            "cannot retry failed partitions for run `{run_id}` in status {:?}",
+                            run.status
+                        )));
+                    }
+                    if run
+                        .stage_id
+                        .as_deref()
+                        .is_none_or(|stage_id| stage_id.trim().is_empty())
+                    {
+                        return Err(ServerError::Conflict(format!(
+                            "cannot retry failed partitions for run `{run_id}`: no active stage_id"
+                        )));
+                    }
+                    run.policy_version_id
+                };
+
+                let pv = guard
+                    .policy_versions
+                    .values()
+                    .find(|v| v.id == policy_version_id)
+                    .ok_or_else(|| {
+                        ServerError::Conflict(format!(
+                            "cannot retry run `{run_id}`: policy version `{policy_version_id}` no longer exists"
+                        ))
+                    })?;
+                if pv.state != PolicyVersionState::Approved {
+                    return Err(ServerError::Conflict(format!(
+                        "cannot retry run `{run_id}`: policy version `{policy_version_id}` is {:?} and no longer approved",
+                        pv.state
+                    )));
+                }
+                if let Some(policy) = guard.policies.get(&pv.policy_id)
+                    && policy.archived_at.is_some()
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "cannot retry run `{run_id}`: policy `{}` is archived",
+                        policy.name
+                    )));
+                }
+
+                let run_part_entries: Vec<(String, Uuid)> = guard
+                    .partitions_by_run
+                    .get(&run_id)
+                    .map(|entries| entries.iter().cloned().collect())
+                    .unwrap_or_default();
+
+                let mut targeted_row_ids = BTreeSet::new();
+                if let Some(requested_ids) = req.partition_ids {
+                    for raw_id in requested_ids {
+                        let req_id = raw_id.trim();
+                        if req_id.is_empty() {
+                            return Err(ServerError::Validation(
+                                "partition_ids must not contain empty values".to_owned(),
+                            ));
+                        }
+                        let matched = run_part_entries.iter().find_map(|(_, row_id)| {
+                            let part = guard.partitions.get(row_id)?;
+                            if part.partition_id == req_id || part.id.to_string() == req_id {
+                                Some(*row_id)
+                            } else {
+                                None
+                            }
+                        });
+                        let Some(row_id) = matched else {
+                            return Err(ServerError::NotFound {
+                                resource: "run_partition",
+                                id: req_id.to_owned(),
+                            });
+                        };
+                        let part = guard.partitions.get(&row_id).ok_or(ServerError::NotFound {
+                            resource: "run_partition",
+                            id: row_id.to_string(),
+                        })?;
+                        if part.status != PartitionStatus::Failed {
+                            return Err(ServerError::Conflict(format!(
+                                "partition `{}` is in status {:?} and cannot be retried",
+                                part.partition_id, part.status
+                            )));
+                        }
+                        targeted_row_ids.insert(row_id);
+                    }
+                } else {
+                    for (_, row_id) in &run_part_entries {
+                        if let Some(part) = guard.partitions.get(row_id)
+                            && part.status == PartitionStatus::Failed
+                        {
+                            targeted_row_ids.insert(*row_id);
+                        }
+                    }
+                }
+
+                if targeted_row_ids.is_empty() {
+                    return Err(ServerError::Conflict(format!(
+                        "run `{run_id}` has no failed partitions to retry"
+                    )));
+                }
+
+                let mut retried_partition_ids = Vec::with_capacity(targeted_row_ids.len());
+                let mut stale_lease_expiries = Vec::new();
+                for (_, row_id) in &run_part_entries {
+                    if !targeted_row_ids.contains(row_id) {
+                        continue;
+                    }
+                    if let Some(part) = guard.partitions.get_mut(row_id) {
+                        if let Some(exp) = part.lease_expires_at {
+                            stale_lease_expiries.push((exp, *row_id));
+                        }
+                        part.status = PartitionStatus::Pending;
+                        part.lease_owner = None;
+                        part.lease_expires_at = None;
+                        part.error_kind = None;
+                        part.error_detail = None;
+                        part.max_attempts = part.max_attempts.saturating_add(additional_attempts);
+                        retried_partition_ids.push(part.partition_id.clone());
+                    }
+                }
+                for key in stale_lease_expiries {
+                    guard.lease_expiries.remove(&key);
+                }
+
+                // Re-index all pending partitions (both newly retried and previously deactivated)
+                // and restore lease expiry tracking for any still-leased partitions.
+                let mut pending_to_index = Vec::new();
+                let mut active_leases_to_index = Vec::new();
+                for (_, row_id) in &run_part_entries {
+                    if let Some(part) = guard.partitions.get(row_id) {
+                        match part.status {
+                            PartitionStatus::Pending => {
+                                pending_to_index.push((part.partition_id.clone(), *row_id));
+                            }
+                            PartitionStatus::Leased => {
+                                if let Some(exp) = part.lease_expires_at
+                                    && part.attempts < part.max_attempts
+                                {
+                                    active_leases_to_index.push((exp, *row_id));
+                                }
+                            }
+                            PartitionStatus::Completed | PartitionStatus::Failed => {}
+                        }
+                    }
+                }
+                let requeued_pending_count = pending_to_index.len();
+                for (partition_id, row_id) in pending_to_index {
+                    guard.index_pending_partition(run_id, partition_id, row_id);
+                }
+                for key in active_leases_to_index {
+                    guard.lease_expiries.insert(key);
+                }
+
+                if let Some(run) = guard.runs.get_mut(&run_id) {
+                    run.status = RunStatus::Running;
+                    run.finished_at = None;
+                }
+
+                let mut updated_run =
+                    guard
+                        .runs
+                        .get(&run_id)
+                        .cloned()
+                        .ok_or(ServerError::NotFound {
+                            resource: "run",
+                            id: run_id.to_string(),
+                        })?;
+                updated_run.partitions = guard.run_partitions_for(run_id);
+
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "run.retry_failed".to_owned(),
+                    resource_kind: "run".to_owned(),
+                    resource_id: run_id.to_string(),
+                    metadata: json!({
+                        "retried_partition_ids": retried_partition_ids,
+                        "additional_attempts": additional_attempts,
+                        "requeued_pending_count": requeued_pending_count,
+                    }),
+                };
+                (updated_run, audit_event)
             };
             let audit_rx = audit_permit.enqueue(audit_event);
             (result, audit_rx)
@@ -7662,7 +9440,10 @@ impl MetadataStore for InMemoryStore {
                 }
 
                 let revoked_sessions = if downgraded {
-                    guard.revoke_user_tokens_locked(user_id)
+                    let revoked = guard.revoke_user_tokens_locked(user_id, true);
+                    revoked
+                        .revoked_sessions
+                        .saturating_add(revoked.revoked_api_tokens)
                 } else {
                     0
                 };
@@ -7738,7 +9519,10 @@ impl MetadataStore for InMemoryStore {
                     user.password_hash = secret_string(password_hash);
                     user.username.clone()
                 };
-                let revoked_count = guard.revoke_user_tokens_locked(user_id);
+                let revoked = guard.revoke_user_tokens_locked(user_id, true);
+                let revoked_count = revoked
+                    .revoked_sessions
+                    .saturating_add(revoked.revoked_api_tokens);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -7801,7 +9585,10 @@ impl MetadataStore for InMemoryStore {
                     "target-dominance violation: cannot revoke sessions for a user with permissions you do not hold",
                 )?;
                 let high_risk = target_prev_perms.iter().any(|p| p.is_high_risk());
-                let revoked_count = guard.revoke_user_tokens_locked(user_id);
+                let revoked = guard.revoke_user_tokens_locked(user_id, true);
+                let revoked_count = revoked
+                    .revoked_sessions
+                    .saturating_add(revoked.revoked_api_tokens);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -7835,8 +9622,9 @@ impl MetadataStore for InMemoryStore {
         current_password: ZeroizingSecret,
         new_password: ZeroizingSecret,
         pqc_transport: &str,
+        revoke_api_tokens: bool,
         argon2_limiter: &Argon2Limiter,
-    ) -> Result<u32> {
+    ) -> Result<PasswordChangeRevocations> {
         validate_password_strength(&new_password)?;
 
         let stored_hash = {
@@ -7904,7 +9692,7 @@ impl MetadataStore for InMemoryStore {
                 user.password_hash = secret_string(new_hash);
                 user.username.clone()
             };
-            let revoked_count = guard.revoke_user_tokens_locked(user_id);
+            let revoked = guard.revoke_user_tokens_locked(user_id, revoke_api_tokens);
             let audit_event = AuditEvent {
                 actor_id: Some(user_id),
                 actor_role: actor.primary_role_label(),
@@ -7913,13 +9701,14 @@ impl MetadataStore for InMemoryStore {
                 resource_id: user_id.to_string(),
                 metadata: json!({
                     "username": username,
-                    "revoked_sessions": revoked_count,
+                    "revoked_sessions": revoked.revoked_sessions,
+                    "revoked_api_tokens": revoked.revoked_api_tokens,
                     "transport_crypto": pqc_transport,
                     "token_signature_algorithm": PQC_SIG_ALGORITHM
                 }),
             };
             let audit_rx = audit_permit.enqueue(audit_event);
-            (revoked_count, audit_rx)
+            (revoked, audit_rx)
         };
         await_audit_entry(audit_rx).await?;
         Ok(revoked_count)
@@ -7991,7 +9780,10 @@ impl MetadataStore for InMemoryStore {
                     ));
                 }
 
-                let revoked = guard.revoke_user_tokens_locked(user_id);
+                let revoked_tokens = guard.revoke_user_tokens_locked(user_id, true);
+                let revoked = revoked_tokens
+                    .revoked_sessions
+                    .saturating_add(revoked_tokens.revoked_api_tokens);
                 guard.remove_user_personal_tokens_locked(user_id);
                 guard.users.remove(&user_id);
                 let audit_event = AuditEvent {
@@ -8199,8 +9991,12 @@ impl MetadataStore for InMemoryStore {
                             .map(|u| u.id)
                             .collect();
                         for uid in affected_users {
-                            revoked_sessions_total = revoked_sessions_total
-                                .saturating_add(guard.revoke_user_tokens_locked(uid));
+                            let revoked = guard.revoke_user_tokens_locked(uid, true);
+                            revoked_sessions_total = revoked_sessions_total.saturating_add(
+                                revoked
+                                    .revoked_sessions
+                                    .saturating_add(revoked.revoked_api_tokens),
+                            );
                         }
                     }
                 }
@@ -8307,6 +10103,293 @@ impl MetadataStore for InMemoryStore {
         };
         await_audit_entry(audit_rx).await?;
         Ok(result)
+    }
+
+    async fn list_notification_channels(&self) -> Result<Vec<NotificationChannel>> {
+        let guard = self.read()?;
+        let mut channels: Vec<NotificationChannel> =
+            guard.notification_channels.values().cloned().collect();
+        channels.sort_by_key(|c| (c.created_at, c.id));
+        Ok(channels)
+    }
+
+    async fn get_notification_channel(&self, channel_id: Uuid) -> Result<NotificationChannel> {
+        let guard = self.read()?;
+        guard
+            .notification_channels
+            .get(&channel_id)
+            .cloned()
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "notification_channel",
+                id: channel_id.to_string(),
+            })
+    }
+
+    async fn create_notification_channel(
+        &self,
+        actor: &AuthUser,
+        req: CreateNotificationChannelRequest,
+    ) -> Result<NotificationChannel> {
+        let name = validate_notification_channel_name(&req.name)?;
+        let url = validate_notification_webhook_url(&req.url)?;
+        let events = validate_notification_events(&req.events)?;
+
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (channel, audit_rx) = {
+            let mut guard = self.write()?;
+            if guard.notification_channels.len() >= MAX_NOTIFICATION_CHANNELS {
+                return Err(ServerError::Validation(format!(
+                    "maximum of {MAX_NOTIFICATION_CHANNELS} notification channels reached"
+                )));
+            }
+            if let Some(secret_id) = req.secret_id
+                && !guard.secrets.contains_key(&secret_id)
+            {
+                return Err(ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                });
+            }
+            if guard
+                .notification_channels
+                .values()
+                .any(|c| c.name.eq_ignore_ascii_case(&name))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "notification channel named `{name}` already exists"
+                )));
+            }
+            let now = Timestamp::now();
+            let channel = NotificationChannel {
+                id: Uuid::new_v4(),
+                name,
+                kind: req.kind,
+                url,
+                events,
+                enabled: req.enabled,
+                secret_id: req.secret_id,
+                created_at: now,
+                updated_at: now,
+            };
+            guard
+                .notification_channels
+                .insert(channel.id, channel.clone());
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "notification.channel.create".to_owned(),
+                resource_kind: "notification_channel".to_owned(),
+                resource_id: channel.id.to_string(),
+                metadata: json!({
+                    "name": channel.name,
+                    "kind": channel.kind,
+                    "enabled": channel.enabled,
+                    "events_count": channel.events.len(),
+                    "signed": channel.secret_id.is_some(),
+                }),
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (channel, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(channel)
+    }
+
+    async fn update_notification_channel(
+        &self,
+        actor: &AuthUser,
+        channel_id: Uuid,
+        req: UpdateNotificationChannelRequest,
+    ) -> Result<NotificationChannel> {
+        let next_name = match req.name {
+            Some(ref raw) => Some(validate_notification_channel_name(raw)?),
+            None => None,
+        };
+        let next_url = match req.url {
+            Some(ref raw) => Some(validate_notification_webhook_url(raw)?),
+            None => None,
+        };
+        let next_events = match req.events {
+            Some(ref evs) => Some(validate_notification_events(evs)?),
+            None => None,
+        };
+
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (channel, audit_rx) = {
+            let mut guard = self.write()?;
+            if !guard.notification_channels.contains_key(&channel_id) {
+                return Err(ServerError::NotFound {
+                    resource: "notification_channel",
+                    id: channel_id.to_string(),
+                });
+            }
+            if let Some(Some(secret_id)) = req.secret_id
+                && !guard.secrets.contains_key(&secret_id)
+            {
+                return Err(ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                });
+            }
+            if let Some(ref name) = next_name
+                && guard
+                    .notification_channels
+                    .values()
+                    .any(|c| c.id != channel_id && c.name.eq_ignore_ascii_case(name))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "notification channel named `{name}` already exists"
+                )));
+            }
+            let updated = {
+                let entry = guard
+                    .notification_channels
+                    .get_mut(&channel_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "notification_channel",
+                        id: channel_id.to_string(),
+                    })?;
+                if let Some(name) = next_name {
+                    entry.name = name;
+                }
+                if let Some(kind) = req.kind {
+                    entry.kind = kind;
+                }
+                if let Some(url) = next_url {
+                    entry.url = url;
+                }
+                if let Some(events) = next_events {
+                    entry.events = events;
+                }
+                if let Some(enabled) = req.enabled {
+                    entry.enabled = enabled;
+                }
+                if let Some(secret_opt) = req.secret_id {
+                    entry.secret_id = secret_opt;
+                }
+                entry.updated_at = Timestamp::now();
+                entry.clone()
+            };
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "notification.channel.update".to_owned(),
+                resource_kind: "notification_channel".to_owned(),
+                resource_id: updated.id.to_string(),
+                metadata: json!({
+                    "name": updated.name,
+                    "kind": updated.kind,
+                    "enabled": updated.enabled,
+                    "events_count": updated.events.len(),
+                    "signed": updated.secret_id.is_some(),
+                }),
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (updated, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(channel)
+    }
+
+    async fn delete_notification_channel(
+        &self,
+        actor: &AuthUser,
+        channel_id: Uuid,
+    ) -> Result<DeleteNotificationChannelResponse> {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let removed = guard
+                .notification_channels
+                .remove(&channel_id)
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "notification_channel",
+                    id: channel_id.to_string(),
+                })?;
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "notification.channel.delete".to_owned(),
+                resource_kind: "notification_channel".to_owned(),
+                resource_id: removed.id.to_string(),
+                metadata: json!({
+                    "name": removed.name,
+                    "kind": removed.kind,
+                }),
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (
+                DeleteNotificationChannelResponse {
+                    id: removed.id,
+                    deleted: true,
+                },
+                audit_rx,
+            )
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn record_notification_delivery(&self, mut delivery: NotificationDelivery) -> Result<()> {
+        delivery.error_detail = delivery
+            .error_detail
+            .map(|raw| sanitize_error_detail(&raw))
+            .filter(|s| !s.is_empty());
+        let mut queue = self
+            .notification_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while queue.len() >= MAX_NOTIFICATION_DELIVERIES {
+            queue.pop_front();
+        }
+        queue.push_back(delivery);
+        Ok(())
+    }
+
+    async fn list_notification_deliveries(
+        &self,
+        channel_id: Option<Uuid>,
+        limit: Option<usize>,
+    ) -> Result<Vec<NotificationDelivery>> {
+        let cap = limit
+            .unwrap_or(DEFAULT_NOTIFICATION_DELIVERIES_LIMIT)
+            .clamp(1, MAX_NOTIFICATION_DELIVERIES);
+        let queue = self
+            .notification_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let items = queue
+            .iter()
+            .rev()
+            .filter(|d| channel_id.is_none_or(|cid| d.channel_id == cid))
+            .take(cap)
+            .cloned()
+            .collect();
+        Ok(items)
+    }
+
+    async fn unwrap_secret_bytes(&self, secret_id: Uuid) -> Result<SecretBytes> {
+        let wrapped = {
+            let guard = self.read()?;
+            let stored = guard
+                .secrets
+                .get(&secret_id)
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                })?;
+            match &stored.material {
+                StoredSecretMaterial::Envelope(w) => w.expose_secret().clone(),
+                StoredSecretMaterial::PreWrapped { .. } => {
+                    return Err(ServerError::Validation(
+                        "secret was uploaded pre-wrapped without server-managed envelope metadata"
+                            .to_owned(),
+                    ));
+                }
+            }
+        };
+        let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+        cipher.unwrap_secret(&wrapped).await.map_err(map_key_error)
     }
 }
 
@@ -9341,6 +11424,7 @@ mod tests {
                 actor_role: Some("ADMIN".to_owned()),
                 action: Some("policy.".to_owned()),
                 resource_kind: Some("POLICY".to_owned()),
+                resource_id: None,
                 from: Some(e1.occurred_at),
                 to: Some(e3.occurred_at),
             })
@@ -9352,6 +11436,37 @@ mod tests {
         assert!(filtered.has_more);
         assert_eq!(filtered.entries.len(), 1);
         assert_eq!(filtered.entries[0].id, e1.id);
+
+        // Filter by resource_id (trimmed, case-insensitive) narrows to exact resource.
+        let by_resource = store
+            .list_audit(AuditListParams {
+                resource_id: Some("  POL-2  ".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("filtered by resource_id");
+        assert!(by_resource.chain_valid);
+        assert!(by_resource.pqc_verified);
+        assert_eq!(by_resource.total, 1);
+        assert!(!by_resource.has_more);
+        assert_eq!(by_resource.entries.len(), 1);
+        assert_eq!(by_resource.entries[0].id, e3.id);
+
+        // Export respects resource_id filtering as well.
+        let exported_by_resource = store
+            .list_audit_export(
+                AuditListParams {
+                    resource_id: Some("DBO.PATIENTS".to_owned()),
+                    ..Default::default()
+                },
+                10,
+            )
+            .await
+            .expect("export filtered by resource_id");
+        assert_eq!(exported_by_resource.total_matching, 1);
+        assert!(!exported_by_resource.truncated);
+        assert_eq!(exported_by_resource.entries.len(), 1);
+        assert_eq!(exported_by_resource.entries[0].id, e2.id);
 
         // Export enforces bounded cap and reports truncation accurately.
         let exported = store
@@ -12103,9 +14218,9 @@ mod tests {
                 "patients",
                 vec![(col_snap0, "ssn", Some("public"))],
             )];
-            guard.snapshots.insert(snap0.id, snap0.clone());
+            guard.insert_snapshot(snap0.clone());
             guard.index_snapshot_catalog(&snap0, &tables0);
-            guard.catalog_tables.insert(snap0.id, tables0);
+            guard.catalog_tables.insert(snap0.id, Arc::new(tables0));
 
             assert_eq!(
                 guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "ssn"),
@@ -12117,9 +14232,9 @@ mod tests {
                 "patients",
                 vec![(col_snap1, "ssn", Some("phi.direct"))],
             )];
-            guard.snapshots.insert(snap1.id, snap1.clone());
+            guard.insert_snapshot(snap1.clone());
             guard.index_snapshot_catalog(&snap1, &tables1);
-            guard.catalog_tables.insert(snap1.id, tables1);
+            guard.catalog_tables.insert(snap1.id, Arc::new(tables1));
 
             assert_eq!(
                 guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "ssn"),
@@ -12132,9 +14247,9 @@ mod tests {
                 "patients",
                 vec![(col_snap2, "ssn", None)],
             )];
-            guard.snapshots.insert(snap2.id, snap2.clone());
+            guard.insert_snapshot(snap2.clone());
             guard.index_snapshot_catalog(&snap2, &tables2);
-            guard.catalog_tables.insert(snap2.id, tables2);
+            guard.catalog_tables.insert(snap2.id, Arc::new(tables2));
 
             assert_eq!(
                 guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "ssn"),
@@ -12656,9 +14771,9 @@ mod tests {
                         .collect(),
                 );
                 let tables = vec![table];
-                guard.snapshots.insert(snap.id, snap.clone());
+                guard.insert_snapshot(snap.clone());
                 guard.index_snapshot_catalog(&snap, &tables);
-                guard.catalog_tables.insert(snap.id, tables);
+                guard.catalog_tables.insert(snap.id, Arc::new(tables));
             }
 
             assert_eq!(guard.snapshots.len(), SNAPSHOT_COUNT);
@@ -13976,5 +16091,2450 @@ mod tests {
         assert_eq!(reclaimed.job.id, job.id);
         assert_eq!(reclaimed.job.lease_owner.as_deref(), Some("worker-2"));
         assert_discovery_indexes_consistent(&store);
+    }
+
+    fn assert_snapshot_and_suggestion_indexes_consistent(store: &InMemoryStore) {
+        let guard = store.read().expect("read");
+
+        let mut expected_snaps_by_conn: BTreeMap<Uuid, BTreeSet<SnapshotOrderKey>> =
+            BTreeMap::new();
+        let mut expected_keys: HashMap<(Uuid, String), Uuid> = HashMap::new();
+        for snap in guard.snapshots.values() {
+            expected_snaps_by_conn
+                .entry(snap.connection_id)
+                .or_default()
+                .insert((snap.discovered_at, snap.id));
+            expected_keys.insert((snap.connection_id, snap.snapshot_key.clone()), snap.id);
+        }
+        assert_eq!(guard.snapshots_by_connection, expected_snaps_by_conn);
+        assert_eq!(guard.snapshot_keys_by_connection, expected_keys);
+
+        let mut expected_sugs_by_snap: BTreeMap<Uuid, BTreeSet<SuggestionOrderKey>> =
+            BTreeMap::new();
+        for sug in guard.suggestions.values() {
+            expected_sugs_by_snap
+                .entry(sug.snapshot_id)
+                .or_default()
+                .insert((sug.table_ref.clone(), sug.column_name.clone(), sug.id));
+        }
+        assert_eq!(guard.suggestions_by_snapshot, expected_sugs_by_snap);
+    }
+
+    #[tokio::test]
+    async fn snapshot_and_suggestion_secondary_index_consistency_and_tie_breaking() {
+        use crate::models::{
+            PolicyColumnRule, PolicyPreviewRequest, PolicyTableRule,
+            ReportedClassificationSuggestion, ReviewClassificationRequest, ReviewDecision,
+        };
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "idx-admin", vec![Role::Admin]).await;
+        let sink = store
+            .create_sink(
+                &admin,
+                CreateSinkRequest {
+                    name: "idx-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/idx".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+        let conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "idx-conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create conn");
+        let empty_conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "idx-empty-conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create empty conn");
+
+        // Deleting a connection with zero snapshots succeeds.
+        store
+            .delete_connection(&admin, empty_conn.id)
+            .await
+            .expect("delete empty conn");
+
+        // Insert two snapshots with the exact same timestamp to test deterministic tie-breaking by id.
+        let same_ts = Timestamp::from_second(1_700_000_100).expect("ts");
+        let low_id = Uuid::from_u128(10);
+        let high_id = Uuid::from_u128(20);
+        let low_col = Uuid::new_v4();
+        let high_col = Uuid::new_v4();
+        {
+            let mut guard = store.write().expect("write");
+            let low_snap = SourceSnapshot {
+                id: low_id,
+                connection_id: conn.id,
+                snapshot_key: "same-ts-low.bak".to_owned(),
+                database_name: Some("synth".to_owned()),
+                backup_lsn: None,
+                content_hash: None,
+                discovered_at: same_ts,
+            };
+            let high_snap = SourceSnapshot {
+                id: high_id,
+                connection_id: conn.id,
+                snapshot_key: "same-ts-high.bak".to_owned(),
+                database_name: Some("synth".to_owned()),
+                backup_lsn: None,
+                content_hash: None,
+                discovered_at: same_ts,
+            };
+            let low_tables = vec![mk_catalog_table(
+                "dbo",
+                "patients",
+                vec![(low_col, "email", Some("public"))],
+            )];
+            let high_tables = vec![mk_catalog_table(
+                "dbo",
+                "patients",
+                vec![(high_col, "email", Some("phi.direct"))],
+            )];
+            // Insert high_snap first to prove index ordering is by (discovered_at, id), not insertion order.
+            guard.insert_snapshot(high_snap.clone());
+            guard.index_snapshot_catalog(&high_snap, &high_tables);
+            guard
+                .catalog_tables
+                .insert(high_snap.id, Arc::new(high_tables));
+
+            guard.insert_snapshot(low_snap.clone());
+            guard.index_snapshot_catalog(&low_snap, &low_tables);
+            guard
+                .catalog_tables
+                .insert(low_snap.id, Arc::new(low_tables));
+        }
+        assert_snapshot_and_suggestion_indexes_consistent(&store);
+
+        // Both list_snapshots and list_connections_overview must return (discovered_at, id) ascending order.
+        let listed = store.list_snapshots(conn.id).await.expect("list_snapshots");
+        assert_eq!(
+            listed.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![low_id, high_id]
+        );
+        let overview = store
+            .list_connections_overview()
+            .await
+            .expect("list_connections_overview");
+        let conn_overview = overview
+            .iter()
+            .find(|o| o.connection.id == conn.id)
+            .expect("conn overview");
+        assert_eq!(
+            conn_overview
+                .snapshots
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![low_id, high_id]
+        );
+
+        // delete_connection must reject with the exact snapshot reference count.
+        let del_err = store
+            .delete_connection(&admin, conn.id)
+            .await
+            .expect_err("delete referenced connection must fail");
+        assert!(
+            matches!(del_err, ServerError::Conflict(ref msg) if msg.contains("2 snapshot(s)")),
+            "unexpected error: {del_err:?}"
+        );
+
+        // Policy preview with snapshot_id = None must pick high_id (tie-break by id).
+        let policy = store
+            .create_policy(
+                &admin,
+                CreatePolicyRequest {
+                    name: "tie-break-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        let preview_req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "email".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::Tokenize,
+                    entity_type: None,
+                    key_name: None,
+                }],
+                rows: Vec::new(),
+            },
+            column: Some("email".to_owned()),
+            use_unmasked: false,
+            reason: None,
+        };
+        let preview_ctx = store
+            .load_policy_preview_context(&admin, policy.id, &preview_req)
+            .await
+            .expect("preview context");
+        assert_eq!(preview_ctx.snapshot_id, Some(high_id));
+
+        // register_snapshot updates secondary indexes as well.
+        let reg_col = Uuid::new_v4();
+        let reg_snap = store
+            .register_snapshot(
+                conn.id,
+                "registered-snap.bak".to_owned(),
+                Some("synth".to_owned()),
+                None,
+                vec![mk_catalog_table(
+                    "dbo",
+                    "patients",
+                    vec![(reg_col, "email", Some("phi.direct"))],
+                )],
+            )
+            .await
+            .expect("register_snapshot");
+        assert_snapshot_and_suggestion_indexes_consistent(&store);
+
+        // complete_discovery_job rejects duplicate (connection_id, snapshot_key) without mutating indexes.
+        let job = store
+            .enqueue_discovery_job(&admin, conn.id)
+            .await
+            .expect("enqueue");
+        let _leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "idx-worker".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease")
+            .expect("leased");
+        let dup_err = store
+            .complete_discovery_job(
+                &admin,
+                job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "idx-worker".to_owned(),
+                    snapshot_key: "registered-snap.bak".to_owned(),
+                    database_name: Some("synth".to_owned()),
+                    backup_lsn: None,
+                    tables: vec![],
+                    suggestions: vec![],
+                },
+            )
+            .await
+            .expect_err("duplicate snapshot_key must conflict");
+        assert!(matches!(dup_err, ServerError::Conflict(_)));
+        assert_snapshot_and_suggestion_indexes_consistent(&store);
+
+        // Completing with a fresh key succeeds and populates suggestions_by_snapshot.
+        let completed_col = Uuid::new_v4();
+        let completed = store
+            .complete_discovery_job(
+                &admin,
+                job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "idx-worker".to_owned(),
+                    snapshot_key: "completed-snap.bak".to_owned(),
+                    database_name: Some("synth".to_owned()),
+                    backup_lsn: None,
+                    tables: vec![mk_catalog_table(
+                        "dbo",
+                        "patients",
+                        vec![(completed_col, "email", None)],
+                    )],
+                    suggestions: vec![ReportedClassificationSuggestion {
+                        table_ref: "dbo.patients".to_owned(),
+                        column_name: "email".to_owned(),
+                        suggested_label: ClassificationLabel::PhiDirect,
+                        detector: "regex".to_owned(),
+                        score: 0.91,
+                        match_rate: Some(0.9),
+                        masked_samples: vec!["a***@example.test".to_owned()],
+                    }],
+                },
+            )
+            .await
+            .expect("complete discovery job");
+        assert_snapshot_and_suggestion_indexes_consistent(&store);
+
+        // Review the completed suggestion and also register a manual suggestion on reg_snap.
+        let completed_sugs = store
+            .list_classifications(completed.snapshot.id, true)
+            .await
+            .expect("list completed suggestions");
+        assert_eq!(completed_sugs.len(), 1);
+        store
+            .review_classification(
+                &admin,
+                completed_sugs[0].id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Accept,
+                    label: None,
+                    rationale: Some("confirmed".to_owned()),
+                },
+            )
+            .await
+            .expect("review classification");
+        let after_review = store
+            .list_classifications(completed.snapshot.id, false)
+            .await
+            .expect("list after review");
+        assert_eq!(after_review[0].status, SuggestionStatus::Accepted);
+        assert!(after_review[0].approved_classification.is_some());
+        assert!(after_review[0].masked_samples.is_empty());
+
+        let _manual_sug = store
+            .register_classification_suggestion(NewClassificationSuggestion {
+                snapshot_id: reg_snap.id,
+                column_id: reg_col,
+                table_ref: "dbo.patients".to_owned(),
+                column_name: "email".to_owned(),
+                suggested_label: ClassificationLabel::PhiDirect,
+                detector: "manual".to_owned(),
+                score: 0.8,
+                match_rate: None,
+                masked_samples: vec!["m***@example.test".to_owned()],
+                unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+            })
+            .await
+            .expect("register manual suggestion");
+        assert_snapshot_and_suggestion_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn list_classifications_ordering_and_masked_samples_gating() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "order-admin", vec![Role::Admin]).await;
+        let conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "order-conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create conn");
+
+        let col_id = Uuid::new_v4();
+        let snap_a = store
+            .register_snapshot(
+                conn.id,
+                "order-a.bak".to_owned(),
+                Some("synth".to_owned()),
+                None,
+                vec![mk_catalog_table(
+                    "dbo",
+                    "patients",
+                    vec![(col_id, "email", None)],
+                )],
+            )
+            .await
+            .expect("snap_a");
+        let snap_b = store
+            .register_snapshot(
+                conn.id,
+                "order-b.bak".to_owned(),
+                Some("synth".to_owned()),
+                None,
+                vec![mk_catalog_table(
+                    "dbo",
+                    "patients",
+                    vec![(col_id, "email", None)],
+                )],
+            )
+            .await
+            .expect("snap_b");
+
+        // Register suggestions intentionally out of (table_ref, column_name) order, plus a tie on
+        // ("dbo.alpha", "col_a") and an unrelated suggestion on snap_b.
+        let entries = [
+            (snap_a.id, "dbo.zeta", "col_z", vec!["z-sample"]),
+            (snap_a.id, "dbo.alpha", "col_b", vec!["ab-sample"]),
+            (snap_a.id, "dbo.alpha", "col_a", vec!["aa-sample-1"]),
+            (snap_a.id, "dbo.alpha", "col_a", vec!["aa-sample-2"]),
+            (snap_b.id, "dbo.alpha", "col_a", vec!["other-snap"]),
+        ];
+        for (sid, table_ref, col_name, samples) in entries {
+            store
+                .register_classification_suggestion(NewClassificationSuggestion {
+                    snapshot_id: sid,
+                    column_id: col_id,
+                    table_ref: table_ref.to_owned(),
+                    column_name: col_name.to_owned(),
+                    suggested_label: ClassificationLabel::Confidential,
+                    detector: "heuristic".to_owned(),
+                    score: 0.75,
+                    match_rate: Some(0.75),
+                    masked_samples: samples.into_iter().map(str::to_owned).collect(),
+                    unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+                })
+                .await
+                .expect("register suggestion");
+        }
+
+        let without_samples = store
+            .list_classifications(snap_a.id, false)
+            .await
+            .expect("list without samples");
+        let with_samples = store
+            .list_classifications(snap_a.id, true)
+            .await
+            .expect("list with samples");
+
+        assert_eq!(without_samples.len(), 4);
+        assert_eq!(with_samples.len(), 4);
+
+        // Identical ordering by (table_ref, column_name, id).
+        let keys_without: Vec<(&str, &str, Uuid)> = without_samples
+            .iter()
+            .map(|s| (s.table_ref.as_str(), s.column_name.as_str(), s.id))
+            .collect();
+        let keys_with: Vec<(&str, &str, Uuid)> = with_samples
+            .iter()
+            .map(|s| (s.table_ref.as_str(), s.column_name.as_str(), s.id))
+            .collect();
+        assert_eq!(keys_without, keys_with);
+        let mut expected_keys = keys_with.clone();
+        expected_keys.sort();
+        assert_eq!(keys_with, expected_keys);
+
+        // When include_masked_samples is false, masked_samples must be empty; when true, non-empty.
+        assert!(without_samples.iter().all(|s| s.masked_samples.is_empty()));
+        assert!(with_samples.iter().all(|s| !s.masked_samples.is_empty()));
+        assert_snapshot_and_suggestion_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn snapshot_and_suggestion_secondary_index_scaling() {
+        use std::time::Instant;
+
+        use crate::models::{PolicyColumnRule, PolicyPreviewRequest, PolicyTableRule};
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "bench-admin", vec![Role::Admin]).await;
+        let sink = store
+            .create_sink(
+                &admin,
+                CreateSinkRequest {
+                    name: "scale-idx-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/scale-idx".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        // Target connection with a small, fixed workload: 2 snapshots and 10 suggestions on the latest.
+        let target_conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "target-conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create target conn");
+
+        let target_col_id = Uuid::new_v4();
+        let target_table = mk_catalog_table(
+            "dbo",
+            "patients",
+            vec![(target_col_id, "email", Some("phi.direct"))],
+        );
+        let _old_snap = store
+            .register_snapshot(
+                target_conn.id,
+                "target-snap-0.bak".to_owned(),
+                Some("synth".to_owned()),
+                None,
+                vec![target_table.clone()],
+            )
+            .await
+            .expect("register old target snap");
+        let target_snap = store
+            .register_snapshot(
+                target_conn.id,
+                "target-snap-1.bak".to_owned(),
+                Some("synth".to_owned()),
+                None,
+                vec![target_table.clone()],
+            )
+            .await
+            .expect("register target snap");
+
+        for i in 0..10 {
+            store
+                .register_classification_suggestion(NewClassificationSuggestion {
+                    snapshot_id: target_snap.id,
+                    column_id: target_col_id,
+                    table_ref: if i == 0 {
+                        "dbo.patients".to_owned()
+                    } else {
+                        format!("dbo.other_table_{i:02}")
+                    },
+                    column_name: if i == 0 {
+                        "email".to_owned()
+                    } else {
+                        format!("col_{i:02}")
+                    },
+                    suggested_label: ClassificationLabel::PhiDirect,
+                    detector: "regex".to_owned(),
+                    score: 0.95,
+                    match_rate: Some(0.95),
+                    masked_samples: vec![
+                        "m***@example.test".to_owned(),
+                        "n***@example.test".to_owned(),
+                        "o***@example.test".to_owned(),
+                    ],
+                    unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+                })
+                .await
+                .expect("register target suggestion");
+        }
+
+        let target_policy = store
+            .create_policy(
+                &admin,
+                CreatePolicyRequest {
+                    name: "target-preview-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: target_conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create target policy");
+
+        // Populate unrelated background connections with many historical snapshots and suggestions.
+        const BG_CONNECTIONS: usize = 20;
+        const SNAPS_PER_BG_CONN: usize = 60;
+        const SUGS_PER_BG_SNAP: usize = 20;
+        for c in 0..BG_CONNECTIONS {
+            let bg_conn = store
+                .create_connection(
+                    &admin,
+                    CreateConnectionRequest {
+                        name: format!("bg-conn-{c:02}"),
+                        kind: "postgres".to_owned(),
+                        config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
+                        secret_id: None,
+                    },
+                )
+                .await
+                .expect("create bg conn");
+            for s in 0..SNAPS_PER_BG_CONN {
+                let col_id = Uuid::new_v4();
+                let snap = store
+                    .register_snapshot(
+                        bg_conn.id,
+                        format!("bg-{c:02}-snap-{s:04}.bak"),
+                        Some("synth".to_owned()),
+                        None,
+                        vec![mk_catalog_table(
+                            "dbo",
+                            "events",
+                            vec![(col_id, "payload", None)],
+                        )],
+                    )
+                    .await
+                    .expect("register bg snap");
+                for k in 0..SUGS_PER_BG_SNAP {
+                    store
+                        .register_classification_suggestion(NewClassificationSuggestion {
+                            snapshot_id: snap.id,
+                            column_id: col_id,
+                            table_ref: format!("dbo.bg_table_{:02}", k % 5),
+                            column_name: format!("col_{k:02}"),
+                            suggested_label: ClassificationLabel::Confidential,
+                            detector: "heuristic".to_owned(),
+                            score: 0.7,
+                            match_rate: Some(0.5),
+                            masked_samples: vec![
+                                "mask-a".to_owned(),
+                                "mask-b".to_owned(),
+                                "mask-c".to_owned(),
+                            ],
+                            unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+                        })
+                        .await
+                        .expect("register bg suggestion");
+                }
+            }
+        }
+
+        const ITERS: usize = 50;
+        let t_list = Instant::now();
+        for _ in 0..ITERS {
+            let items = store
+                .list_classifications(target_snap.id, false)
+                .await
+                .expect("list_classifications");
+            assert_eq!(items.len(), 10);
+            assert!(items.iter().all(|s| s.masked_samples.is_empty()));
+        }
+        let list_elapsed = t_list.elapsed();
+
+        let preview_req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "email".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::Tokenize,
+                    entity_type: None,
+                    key_name: None,
+                }],
+                rows: Vec::new(),
+            },
+            column: Some("email".to_owned()),
+            use_unmasked: false,
+            reason: None,
+        };
+        let t_preview = Instant::now();
+        for _ in 0..ITERS {
+            let ctx = store
+                .load_policy_preview_context(&admin, target_policy.id, &preview_req)
+                .await
+                .expect("load_policy_preview_context");
+            assert_eq!(ctx.snapshot_id, Some(target_snap.id));
+            assert!(ctx.column_samples.contains_key("email"));
+        }
+        let preview_elapsed = t_preview.elapsed();
+
+        let t_complete = Instant::now();
+        for i in 0..5 {
+            let job = store
+                .enqueue_discovery_job(&admin, target_conn.id)
+                .await
+                .expect("enqueue");
+            let leased = store
+                .lease_next_discovery_job(
+                    LeaseDiscoveryJobRequest {
+                        worker_id: "bench-worker".to_owned(),
+                        lease_ttl_secs: Some(60),
+                    },
+                    Timestamp::now(),
+                )
+                .await
+                .expect("lease")
+                .expect("leased job");
+            assert_eq!(leased.job.id, job.id);
+            let completed = store
+                .complete_discovery_job(
+                    &admin,
+                    job.id,
+                    CompleteDiscoveryJobRequest {
+                        worker_id: "bench-worker".to_owned(),
+                        snapshot_key: format!("target-complete-{i}.bak"),
+                        database_name: Some("synth".to_owned()),
+                        backup_lsn: None,
+                        tables: vec![target_table.clone()],
+                        suggestions: vec![],
+                    },
+                )
+                .await
+                .expect("complete discovery job");
+            assert!(!completed.idempotent_retry);
+        }
+        let complete_elapsed = t_complete.elapsed();
+
+        assert_snapshot_and_suggestion_indexes_consistent(&store);
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(
+                guard
+                    .snapshots_by_connection
+                    .get(&target_conn.id)
+                    .map(BTreeSet::len),
+                Some(7)
+            );
+            assert_eq!(
+                guard
+                    .suggestions_by_snapshot
+                    .get(&target_snap.id)
+                    .map(BTreeSet::len),
+                Some(10)
+            );
+        }
+
+        eprintln!(
+            "BENCHMARK (bg: {} snaps, {} suggestions): list_classifications(x{})={:?} ({:?}/op), load_policy_preview_context(x{})={:?} ({:?}/op), complete_discovery_job(x5)={:?} ({:?}/op)",
+            BG_CONNECTIONS * SNAPS_PER_BG_CONN,
+            BG_CONNECTIONS * SNAPS_PER_BG_CONN * SUGS_PER_BG_SNAP,
+            ITERS,
+            list_elapsed,
+            list_elapsed / ITERS as u32,
+            ITERS,
+            preview_elapsed,
+            preview_elapsed / ITERS as u32,
+            complete_elapsed,
+            complete_elapsed / 5,
+        );
+    }
+
+    async fn setup_retry_test_pipeline(
+        store: &InMemoryStore,
+        op: &AuthUser,
+        approver: &AuthUser,
+        suffix: &str,
+    ) -> (Uuid, Uuid, Uuid) {
+        let conn = store
+            .create_connection(
+                op,
+                CreateConnectionRequest {
+                    name: format!("conn-retry-{suffix}"),
+                    kind: "postgres".to_owned(),
+                    config: json!({"host": "pg-synth.local", "database": "synth"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                op,
+                CreateSinkRequest {
+                    name: format!("sink-retry-{suffix}"),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({"host": "ch-synth.local", "database": "synth"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+        let policy = store
+            .create_policy(
+                op,
+                CreatePolicyRequest {
+                    name: format!("policy-retry-{suffix}"),
+                    description: "synthetic retry policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("create policy");
+        let pv = store
+            .create_policy_version(
+                op,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_single_col_policy_def(
+                        "dbo",
+                        "Patients",
+                        "patient_id",
+                        Some(ClassificationLabel::Public),
+                        ColumnAction::Keep,
+                    ),
+                },
+            )
+            .await
+            .expect("create policy version");
+        store
+            .submit_policy_version(op, policy.id, pv.version)
+            .await
+            .expect("submit policy version");
+        store
+            .approve_policy_version(
+                approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved for synthetic retry test".to_owned(),
+                },
+            )
+            .await
+            .expect("approve policy version");
+        let pipe = store
+            .create_pipeline(
+                op,
+                CreatePipelineRequest {
+                    name: format!("pipe-retry-{suffix}"),
+                    connection_id: conn.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    sink_id: sink.id,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    schedule_cron: None,
+                },
+            )
+            .await
+            .expect("create pipeline");
+        (pipe.id, policy.id, pv.id)
+    }
+
+    #[tokio::test]
+    async fn retry_failed_partitions_requeues_unfinished_preserves_completed_and_commits() {
+        use crate::models::PartitionWriteManifest;
+
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-retry", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-retry", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "full").await;
+
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(3),
+                },
+            )
+            .await
+            .expect("start run");
+        assert_eq!(run.partitions.len(), 3);
+        let t0 = Timestamp::now();
+
+        // Lease and complete partition 0.
+        let p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-1".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p0")
+            .expect("p0 leased");
+        let p0_manifest = PartitionWriteManifest {
+            partition_id: p0.partition_id.clone(),
+            rows_in: 120,
+            rows_out: 115,
+            bytes_written: 4096,
+            artifact_ids: vec!["block-p0".to_owned()],
+        };
+        store
+            .complete_partition(
+                p0.id,
+                CompletePartitionRequest {
+                    worker_id: "worker-1".to_owned(),
+                    write_manifest: p0_manifest.clone(),
+                    lineage_edges: vec![ReportedLineageEdge {
+                        source_table: "dbo.Patients".to_owned(),
+                        source_column: "patient_id".to_owned(),
+                        rule: "pass".to_owned(),
+                        dest_table: "dbo.Patients".to_owned(),
+                        dest_column: "patient_id".to_owned(),
+                    }],
+                },
+            )
+            .await
+            .expect("complete p0");
+
+        // Lease partition 1, persist a checkpoint, then fail it terminally (partition 2 stays Pending).
+        let p1 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-2".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p1")
+            .expect("p1 leased");
+        let saved_checkpoint = json!({"batch": 42, "last_key": "k-42"});
+        store
+            .heartbeat_partition(
+                p1.id,
+                HeartbeatRequest {
+                    worker_id: "worker-2".to_owned(),
+                    lease_ttl_secs: Some(60),
+                    checkpoint: Some(saved_checkpoint.clone()),
+                },
+                t0,
+            )
+            .await
+            .expect("heartbeat p1");
+        store
+            .fail_partition(
+                p1.id,
+                FailPartitionRequest {
+                    worker_id: "worker-2".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "sink write timeout".to_owned(),
+                    retryable: false,
+                },
+            )
+            .await
+            .expect("fail p1");
+
+        // Run is failed and no partition can be leased while failed.
+        let failed = store.get_run(run.id).await.expect("get failed run");
+        assert_eq!(failed.status, RunStatus::Failed);
+        assert!(failed.finished_at.is_some());
+        assert!(
+            store
+                .lease_next_partition(
+                    LeasePartitionRequest {
+                        worker_id: "worker-3".to_owned(),
+                        run_id: Some(run.id),
+                        lease_ttl_secs: Some(60),
+                    },
+                    t0,
+                )
+                .await
+                .expect("lease while failed")
+                .is_none()
+        );
+
+        // Retry failed partitions in place.
+        let retried = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect("retry failed partitions");
+        assert_eq!(retried.status, RunStatus::Running);
+        assert!(retried.finished_at.is_none());
+        assert_eq!(retried.rows_in, 120);
+        assert_eq!(retried.rows_out, 115);
+        assert_eq!(retried.bytes_written, 4096);
+
+        let p0_after = retried.partitions.iter().find(|p| p.id == p0.id).unwrap();
+        assert_eq!(p0_after.status, PartitionStatus::Completed);
+        assert_eq!(p0_after.write_manifest.as_ref(), Some(&p0_manifest));
+
+        let p1_after = retried.partitions.iter().find(|p| p.id == p1.id).unwrap();
+        assert_eq!(p1_after.status, PartitionStatus::Pending);
+        assert_eq!(p1_after.attempts, 1);
+        assert_eq!(p1_after.max_attempts, DEFAULT_MAX_ATTEMPTS * 2);
+        assert!(p1_after.lease_owner.is_none());
+        assert!(p1_after.lease_expires_at.is_none());
+        assert!(p1_after.error_kind.is_none());
+        assert!(p1_after.error_detail.is_none());
+        assert_eq!(p1_after.checkpoint, Some(saved_checkpoint));
+
+        // Audit log contains signed run.retry_failed entry with actor and retried partition IDs.
+        let audit = store
+            .list_audit(AuditListParams {
+                action: Some("run.retry_failed".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("list audit");
+        assert_eq!(audit.entries.len(), 1);
+        assert_eq!(audit.entries[0].actor_id, Some(op.id()));
+        assert_eq!(audit.entries[0].resource_id, run.id.to_string());
+        assert_eq!(
+            audit.entries[0].metadata["retried_partition_ids"],
+            json!([p1.partition_id])
+        );
+
+        // Workers lease ONLY the two unfinished partitions (p1 and p2), never p0.
+        let mut leased_ids = Vec::new();
+        while let Some(part) = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-recovery".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease recovered")
+        {
+            assert_ne!(part.id, p0.id, "completed partition must not be re-leased");
+            leased_ids.push(part.id);
+            store
+                .complete_partition(
+                    part.id,
+                    CompletePartitionRequest {
+                        worker_id: "worker-recovery".to_owned(),
+                        write_manifest: PartitionWriteManifest {
+                            partition_id: part.partition_id.clone(),
+                            rows_in: 100,
+                            rows_out: 100,
+                            bytes_written: 2048,
+                            artifact_ids: vec![format!("block-{}", part.partition_id)],
+                        },
+                        lineage_edges: vec![],
+                    },
+                )
+                .await
+                .expect("complete recovered partition");
+        }
+        assert_eq!(leased_ids.len(), 2);
+
+        // Commit succeeds and compliance report totals match exact sum without double counting.
+        let committed = store
+            .commit_run(
+                &op,
+                run.id,
+                CommitRunRequest {
+                    commit_id: "commit-recovered-1".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                },
+            )
+            .await
+            .expect("commit recovered run");
+        assert_eq!(committed.status, RunStatus::Committed);
+        assert_eq!(committed.rows_in, 320);
+        assert_eq!(committed.rows_out, 315);
+        assert_eq!(committed.bytes_written, 4096 + 2048 * 2);
+
+        let report = store
+            .get_compliance_report(run.id)
+            .await
+            .expect("compliance report");
+        assert_eq!(report.rows_in, 320);
+        assert_eq!(report.rows_out, 315);
+        assert!(report.leak_scan_passed);
+
+        let lineage = store.get_lineage(run.id).await.expect("lineage");
+        assert_eq!(lineage.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retry_failed_partitions_enforces_guardrails_and_single_partition_targeting() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-guard", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-guard", vec![Role::Approver]).await;
+        let (pipe_id, policy_id, _) =
+            setup_retry_test_pipeline(&store, &op, &approver, "guard").await;
+        let t0 = Timestamp::now();
+
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect("start run");
+
+        // Planned run -> 409 Conflict.
+        let err = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect_err("planned run cannot retry");
+        assert!(matches!(err, ServerError::Conflict(_)));
+
+        // Validation: additional_attempts == 0 or empty partition_ids -> Validation error.
+        let err = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: None,
+                    additional_attempts: Some(0),
+                },
+            )
+            .await
+            .expect_err("zero additional_attempts rejected");
+        assert!(matches!(err, ServerError::Validation(_)));
+
+        let err = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![]),
+                    additional_attempts: None,
+                },
+            )
+            .await
+            .expect_err("empty partition_ids rejected");
+        assert!(matches!(err, ServerError::Validation(_)));
+
+        // Lease p0 -> run is Running -> 409 Conflict.
+        let p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w1".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p0")
+            .expect("p0");
+        let err = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect_err("running run cannot retry");
+        assert!(matches!(err, ServerError::Conflict(_)));
+
+        // Fail p0 terminally -> run becomes Failed.
+        store
+            .fail_partition(
+                p0.id,
+                FailPartitionRequest {
+                    worker_id: "w1".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "timeout".to_owned(),
+                    retryable: false,
+                },
+            )
+            .await
+            .expect("fail p0");
+
+        // Unknown partition ID -> NotFound.
+        let err = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec!["does-not-exist".to_owned()]),
+                    additional_attempts: None,
+                },
+            )
+            .await
+            .expect_err("unknown partition rejected");
+        assert!(matches!(err, ServerError::NotFound { .. }));
+
+        // Missing stage_id -> Conflict.
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.runs.get_mut(&run.id).unwrap().stage_id = None;
+        }
+        let err = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect_err("missing stage_id rejected");
+        assert!(matches!(err, ServerError::Conflict(_)));
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.runs.get_mut(&run.id).unwrap().stage_id = Some("stage_restored".to_owned());
+        }
+
+        // Single-partition retry by partition_id with custom additional_attempts succeeds.
+        let retried = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![p0.partition_id.clone()]),
+                    additional_attempts: Some(2),
+                },
+            )
+            .await
+            .expect("single partition retry");
+        let p0_retried = retried.partitions.iter().find(|p| p.id == p0.id).unwrap();
+        assert_eq!(p0_retried.max_attempts, DEFAULT_MAX_ATTEMPTS + 2);
+        assert_eq!(p0_retried.status, PartitionStatus::Pending);
+
+        // Fail again and retire the policy version by approving v2 -> retry rejected with Conflict.
+        let p0_re = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w2".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("re-lease p0")
+            .expect("p0_re");
+        store
+            .fail_partition(
+                p0_re.id,
+                FailPartitionRequest {
+                    worker_id: "w2".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "timeout 2".to_owned(),
+                    retryable: false,
+                },
+            )
+            .await
+            .expect("fail p0 again");
+
+        let pv2 = store
+            .create_policy_version(
+                &op,
+                policy_id,
+                CreatePolicyVersionRequest {
+                    definition: mk_single_col_policy_def(
+                        "dbo",
+                        "Patients",
+                        "patient_id",
+                        Some(ClassificationLabel::Public),
+                        ColumnAction::Keep,
+                    ),
+                },
+            )
+            .await
+            .expect("create pv2");
+        store
+            .submit_policy_version(&op, policy_id, pv2.version)
+            .await
+            .expect("submit pv2");
+        store
+            .approve_policy_version(
+                &approver,
+                policy_id,
+                pv2.version,
+                ApprovalDecisionRequest {
+                    comment: "supersede v1".to_owned(),
+                },
+            )
+            .await
+            .expect("approve pv2");
+
+        let err = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect_err("retired policy version rejected");
+        assert!(matches!(err, ServerError::Conflict(_)));
+
+        // Aborted run -> 409 Conflict.
+        store
+            .abort_run(
+                &op,
+                run.id,
+                AbortRunRequest {
+                    reason: "cancelled".to_owned(),
+                },
+            )
+            .await
+            .expect("abort run");
+        let err = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect_err("aborted run cannot retry");
+        assert!(matches!(err, ServerError::Conflict(_)));
+    }
+
+    #[tokio::test]
+    async fn list_policies_populates_latest_approved_version_across_lifecycle() {
+        let store = InMemoryStore::new();
+        let author = mk_fast_user(&store, "steward", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "approver", vec![Role::Approver]).await;
+        let conn = store
+            .create_connection(
+                &author,
+                CreateConnectionRequest {
+                    name: "policy-ver-src".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"bucket": "synthetic-bucket"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &author,
+                CreateSinkRequest {
+                    name: "policy-ver-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+        let policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "latest-approved-test".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        assert_eq!(policy.latest_approved_version, None);
+
+        let def = mk_single_col_policy_def(
+            "dbo",
+            "patients",
+            "city",
+            Some(ClassificationLabel::Public),
+            ColumnAction::Keep,
+        );
+
+        // v1 draft + submit: still None until approved.
+        let v1 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: def.clone(),
+                },
+            )
+            .await
+            .expect("create v1");
+        store
+            .submit_policy_version(&author, policy.id, v1.version)
+            .await
+            .expect("submit v1");
+        let listed = store
+            .list_policies(false)
+            .await
+            .expect("list after v1 submit");
+        let listed_policy = listed.iter().find(|p| p.id == policy.id).expect("policy");
+        assert_eq!(listed_policy.latest_approved_version, None);
+
+        // Approve v1 -> latest_approved_version == Some(1).
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v1.version,
+                ApprovalDecisionRequest {
+                    comment: "v1 ok".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v1");
+        let listed = store
+            .list_policies(false)
+            .await
+            .expect("list after v1 approve");
+        let listed_policy = listed.iter().find(|p| p.id == policy.id).expect("policy");
+        assert_eq!(listed_policy.latest_approved_version, Some(1));
+
+        // v2 rejected -> latest_approved_version remains Some(1).
+        let v2 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: def.clone(),
+                },
+            )
+            .await
+            .expect("create v2");
+        store
+            .submit_policy_version(&author, policy.id, v2.version)
+            .await
+            .expect("submit v2");
+        store
+            .reject_policy_version(
+                &approver,
+                policy.id,
+                v2.version,
+                ApprovalDecisionRequest {
+                    comment: "needs adjustment".to_owned(),
+                },
+            )
+            .await
+            .expect("reject v2");
+
+        // v3 in_review -> latest_approved_version remains Some(1).
+        let v3 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest { definition: def },
+            )
+            .await
+            .expect("create v3");
+        store
+            .submit_policy_version(&author, policy.id, v3.version)
+            .await
+            .expect("submit v3");
+        let listed = store
+            .list_policies(false)
+            .await
+            .expect("list after v3 submit");
+        let listed_policy = listed.iter().find(|p| p.id == policy.id).expect("policy");
+        assert_eq!(listed_policy.latest_version, 3);
+        assert_eq!(
+            listed_policy.latest_version_state,
+            Some(PolicyVersionState::InReview)
+        );
+        assert_eq!(listed_policy.latest_approved_version, Some(1));
+
+        // Approve v3 -> latest_approved_version advances to Some(3).
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v3.version,
+                ApprovalDecisionRequest {
+                    comment: "v3 ok".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v3");
+        let listed = store
+            .list_policies(false)
+            .await
+            .expect("list after v3 approve");
+        let listed_policy = listed.iter().find(|p| p.id == policy.id).expect("policy");
+        assert_eq!(listed_policy.latest_approved_version, Some(3));
+    }
+
+    fn assert_schema_change_indexes_consistent(store: &InMemoryStore) {
+        let guard = store.read().expect("read store");
+        let mut expected_ordered: BTreeSet<SchemaChangeOrderKey> = BTreeSet::new();
+        let mut expected_by_conn: BTreeMap<Uuid, BTreeSet<SchemaChangeOrderKey>> = BTreeMap::new();
+        let mut expected_by_snap: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+        let mut expected_unresolved: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+
+        for change in guard.schema_changes.values() {
+            let key = schema_change_order_key(change);
+            expected_ordered.insert(key.clone());
+            expected_by_conn
+                .entry(change.connection_id)
+                .or_default()
+                .insert(key);
+            expected_by_snap
+                .entry(change.snapshot_id)
+                .or_default()
+                .insert(change.id);
+            if change.status == SchemaChangeStatus::Unresolved {
+                expected_unresolved
+                    .entry(change.connection_id)
+                    .or_default()
+                    .insert(change.id);
+            }
+        }
+
+        assert_eq!(
+            guard.schema_changes_ordered, expected_ordered,
+            "schema_changes_ordered out of sync"
+        );
+        assert_eq!(
+            guard.schema_changes_by_connection, expected_by_conn,
+            "schema_changes_by_connection out of sync"
+        );
+        assert_eq!(
+            guard.schema_changes_by_snapshot, expected_by_snap,
+            "schema_changes_by_snapshot out of sync"
+        );
+        assert_eq!(
+            guard.unresolved_schema_changes_by_connection, expected_unresolved,
+            "unresolved_schema_changes_by_connection out of sync"
+        );
+    }
+
+    async fn run_discovery_snapshot(
+        store: &InMemoryStore,
+        op: &AuthUser,
+        connection_id: Uuid,
+        worker_id: &str,
+        snapshot_key: &str,
+        tables: Vec<CatalogTableDto>,
+    ) -> CompleteDiscoveryJobResponse {
+        let job = store
+            .enqueue_discovery_job(op, connection_id)
+            .await
+            .expect("enqueue discovery");
+        let leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: worker_id.to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease discovery")
+            .expect("leased job");
+        assert_eq!(leased.job.id, job.id);
+        store
+            .complete_discovery_job(
+                op,
+                job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: worker_id.to_owned(),
+                    snapshot_key: snapshot_key.to_owned(),
+                    database_name: Some("clinical_synth".to_owned()),
+                    backup_lsn: None,
+                    tables,
+                    suggestions: Vec::new(),
+                },
+            )
+            .await
+            .expect("complete discovery")
+    }
+
+    #[tokio::test]
+    async fn schema_change_secondary_indexes_stay_consistent_across_lifecycle() {
+        use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule};
+
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op", vec![Role::Operator]).await;
+        let author = mk_fast_user(&store, "author", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "approver", vec![Role::Approver]).await;
+        let conn_a = mk_discovery_connection(&store, &op, "drift-idx-a").await;
+        let conn_b = mk_discovery_connection(&store, &op, "drift-idx-b").await;
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "drift-idx-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        // Initial snapshot on conn_a and conn_b.
+        let base_tables = vec![mk_catalog_table(
+            "dbo",
+            "patients",
+            vec![
+                (Uuid::new_v4(), "id", Some("public")),
+                (Uuid::new_v4(), "ssn", Some("phi.direct")),
+                (Uuid::new_v4(), "email", Some("phi.direct")),
+            ],
+        )];
+        let snap_a1 =
+            run_discovery_snapshot(&store, &op, conn_a.id, "w1", "a-1.bak", base_tables.clone())
+                .await;
+        assert_eq!(snap_a1.schema_changes_detected, 0);
+        let _snap_b1 =
+            run_discovery_snapshot(&store, &op, conn_b.id, "w1", "b-1.bak", base_tables.clone())
+                .await;
+        assert_schema_change_indexes_consistent(&store);
+
+        // Approve a policy on conn_a referencing `dbo.patients.ssn` and `dbo.patients.email`.
+        let policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "patients-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: conn_a.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        let v1_def = PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "ssn".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Tokenize,
+                        entity_type: Some("patient".to_owned()),
+                        key_name: None,
+                    },
+                    PolicyColumnRule {
+                        column: "email".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                    },
+                ],
+                rows: Vec::new(),
+            }],
+        };
+        let v1 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest { definition: v1_def },
+            )
+            .await
+            .expect("create v1");
+        store
+            .submit_policy_version(&author, policy.id, v1.version)
+            .await
+            .expect("submit v1");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v1.version,
+                ApprovalDecisionRequest {
+                    comment: "approve v1".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v1");
+
+        // Second snapshot on conn_a: drop `ssn`, add `phone`, keep `email`.
+        let tables_a2 = vec![mk_catalog_table(
+            "dbo",
+            "patients",
+            vec![
+                (Uuid::new_v4(), "id", Some("public")),
+                (Uuid::new_v4(), "email", Some("phi.direct")),
+                (Uuid::new_v4(), "phone", Some("phi.direct")),
+            ],
+        )];
+        let snap_a2 =
+            run_discovery_snapshot(&store, &op, conn_a.id, "w1", "a-2.bak", tables_a2.clone())
+                .await;
+        assert_eq!(snap_a2.schema_changes_detected, 2);
+        assert_eq!(snap_a2.breaking_changes_detected, 1);
+        assert_schema_change_indexes_consistent(&store);
+
+        // Idempotent retry on the completed job must return identical counts via snapshot index.
+        let retry = store
+            .complete_discovery_job(
+                &op,
+                snap_a2.job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "w1".to_owned(),
+                    snapshot_key: "a-2.bak".to_owned(),
+                    database_name: Some("clinical_synth".to_owned()),
+                    backup_lsn: None,
+                    tables: tables_a2,
+                    suggestions: Vec::new(),
+                },
+            )
+            .await
+            .expect("idempotent retry");
+        assert!(retry.idempotent_retry);
+        assert_eq!(retry.schema_changes_detected, 2);
+        assert_eq!(retry.breaking_changes_detected, 1);
+        assert_schema_change_indexes_consistent(&store);
+
+        // Also generate 1 drift record on conn_b so we verify connection deletion isolation.
+        let tables_b2 = vec![mk_catalog_table(
+            "dbo",
+            "patients",
+            vec![
+                (Uuid::new_v4(), "id", Some("public")),
+                (Uuid::new_v4(), "ssn", Some("phi.direct")),
+            ],
+        )];
+        let snap_b2 =
+            run_discovery_snapshot(&store, &op, conn_b.id, "w1", "b-2.bak", tables_b2).await;
+        assert_eq!(snap_b2.schema_changes_detected, 1);
+        assert_schema_change_indexes_consistent(&store);
+
+        // Manually acknowledge `phone` (ColumnAdded) on conn_a.
+        let conn_a_changes = store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: Some(conn_a.id),
+                ..Default::default()
+            })
+            .await
+            .expect("list conn_a changes");
+        let phone_change = conn_a_changes
+            .iter()
+            .find(|c| c.column_name.as_deref() == Some("phone"))
+            .expect("phone change");
+        store
+            .resolve_schema_change(
+                &author,
+                phone_change.id,
+                ResolveSchemaChangeRequest {
+                    status: SchemaChangeStatus::Acknowledged,
+                    note: Some("will add later".to_owned()),
+                },
+            )
+            .await
+            .expect("ack phone change");
+        assert_schema_change_indexes_consistent(&store);
+
+        // Approve policy v2 removing `ssn`: must auto-resolve `ssn` drift and remove it from unresolved index.
+        let v2_def = mk_single_col_policy_def("dbo", "patients", "email", None, ColumnAction::Keep);
+        let v2 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest { definition: v2_def },
+            )
+            .await
+            .expect("create v2");
+        store
+            .submit_policy_version(&author, policy.id, v2.version)
+            .await
+            .expect("submit v2");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v2.version,
+                ApprovalDecisionRequest {
+                    comment: "drop ssn from policy".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v2");
+        assert_schema_change_indexes_consistent(&store);
+
+        let remaining_unresolved_a = store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: Some(conn_a.id),
+                status: Some(SchemaChangeStatus::Unresolved),
+                ..Default::default()
+            })
+            .await
+            .expect("list unresolved a");
+        assert!(remaining_unresolved_a.is_empty());
+
+        // Clear snapshot refs for conn_b so delete_connection exercises schema_change index cleanup.
+        {
+            let mut guard = store.write().expect("write");
+            guard.snapshots.retain(|_, s| s.connection_id != conn_b.id);
+            guard.snapshots_by_connection.remove(&conn_b.id);
+            guard
+                .snapshot_keys_by_connection
+                .retain(|(cid, _), _| *cid != conn_b.id);
+        }
+        // Delete conn_b: must remove conn_b's drift records from all indexes while preserving conn_a.
+        store
+            .delete_connection(&op, conn_b.id)
+            .await
+            .expect("delete conn_b");
+        assert_schema_change_indexes_consistent(&store);
+        let after_del_b = store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: Some(conn_b.id),
+                ..Default::default()
+            })
+            .await
+            .expect("list conn_b after delete");
+        assert!(after_del_b.is_empty());
+        let after_del_a = store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: Some(conn_a.id),
+                ..Default::default()
+            })
+            .await
+            .expect("list conn_a after delete");
+        assert_eq!(after_del_a.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn complete_discovery_job_revalidates_on_concurrent_policy_approval() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op", vec![Role::Operator]).await;
+        let author = mk_fast_user(&store, "author", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "approver", vec![Role::Approver]).await;
+        let conn = mk_discovery_connection(&store, &op, "reval-conn").await;
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "reval-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        // Snapshot 1 with `id` and `ssn`.
+        let tables_v1 = vec![mk_catalog_table(
+            "dbo",
+            "patients",
+            vec![
+                (Uuid::new_v4(), "id", Some("public")),
+                (Uuid::new_v4(), "ssn", Some("phi.direct")),
+            ],
+        )];
+        run_discovery_snapshot(&store, &op, conn.id, "w1", "snap-1.bak", tables_v1).await;
+
+        // Create and submit policy referencing `ssn`, but do NOT approve yet.
+        let policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "reval-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        let pv = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_single_col_policy_def(
+                        "dbo",
+                        "patients",
+                        "ssn",
+                        Some(ClassificationLabel::PhiDirect),
+                        ColumnAction::Tokenize,
+                    ),
+                },
+            )
+            .await
+            .expect("create pv");
+        store
+            .submit_policy_version(&author, policy.id, pv.version)
+            .await
+            .expect("submit pv");
+
+        // Enqueue and lease snapshot 2 where `ssn` is dropped.
+        let job = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue");
+        let leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "w1".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease")
+            .expect("leased");
+        assert_eq!(leased.job.id, job.id);
+
+        let tables_v2 = vec![mk_catalog_table(
+            "dbo",
+            "patients",
+            vec![(Uuid::new_v4(), "id", Some("public"))],
+        )];
+
+        // Approve the policy during the unlocked window between Phase 1 and Phase 2!
+        let completed = store
+            .complete_discovery_job_inner(
+                &op,
+                job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "w1".to_owned(),
+                    snapshot_key: "snap-2.bak".to_owned(),
+                    database_name: Some("clinical_synth".to_owned()),
+                    backup_lsn: None,
+                    tables: tables_v2,
+                    suggestions: Vec::new(),
+                },
+                || async {
+                    store
+                        .approve_policy_version(
+                            &approver,
+                            policy.id,
+                            pv.version,
+                            ApprovalDecisionRequest {
+                                comment: "concurrent approval during discovery".to_owned(),
+                            },
+                        )
+                        .await
+                        .expect("approve during unlocked window");
+                },
+            )
+            .await
+            .expect("complete discovery with revalidation");
+
+        assert_eq!(completed.schema_changes_detected, 1);
+        assert_eq!(completed.breaking_changes_detected, 1);
+
+        let changes = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(completed.snapshot.id),
+                ..Default::default()
+            })
+            .await
+            .expect("list changes");
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].column_name.as_deref(), Some("ssn"));
+        assert_eq!(
+            changes[0].affected_policy_ids,
+            vec![policy.id],
+            "Phase 2 revalidation must recompute drift so concurrently approved policy is linked"
+        );
+        assert_eq!(changes[0].affected_policies.len(), 1);
+        assert_eq!(changes[0].affected_policies[0].policy_id, policy.id);
+        assert_eq!(changes[0].affected_policies[0].policy_version, pv.version);
+        assert_schema_change_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn list_schema_changes_pagination_clamping_and_canonical_ordering() {
+        let store = InMemoryStore::new();
+        let conn_a = Uuid::new_v4();
+        let conn_b = Uuid::new_v4();
+        let snap_1 = Uuid::new_v4();
+        let snap_2 = Uuid::new_v4();
+        let t_old = Timestamp::from_second(1_700_000_100).expect("ts");
+        let t_new = Timestamp::from_second(1_700_000_200).expect("ts");
+
+        let mk_change = |id_num: u128,
+                         connection_id: Uuid,
+                         snapshot_id: Uuid,
+                         detected_at: Timestamp,
+                         severity: SchemaChangeSeverity,
+                         status: SchemaChangeStatus,
+                         schema_name: &str,
+                         table_name: &str,
+                         column_name: Option<&str>| SchemaChange {
+            id: Uuid::from_u128(id_num),
+            connection_id,
+            previous_snapshot_id: Uuid::from_u128(1),
+            snapshot_id,
+            schema_name: schema_name.to_owned(),
+            table_name: table_name.to_owned(),
+            column_name: column_name.map(str::to_owned),
+            change_kind: SchemaChangeKind::ColumnRemoved,
+            severity,
+            status,
+            previous_native_type: None,
+            new_native_type: None,
+            previous_logical_type: None,
+            new_logical_type: None,
+            previous_nullable: None,
+            new_nullable: None,
+            previous_is_primary_key: None,
+            new_is_primary_key: None,
+            details: "test".to_owned(),
+            affected_policy_ids: Vec::new(),
+            affected_policies: Vec::new(),
+            detected_at,
+            resolved_by: None,
+            resolved_at: None,
+            resolution_note: None,
+        };
+
+        {
+            let mut guard = store.write().expect("write");
+            // Insert out of canonical order to verify BTreeSet index ordering.
+            guard.insert_schema_change(mk_change(
+                20,
+                conn_a,
+                snap_1,
+                t_old,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                "dbo",
+                "a_tbl",
+                Some("col_a"),
+            ));
+            guard.insert_schema_change(mk_change(
+                12,
+                conn_a,
+                snap_2,
+                t_new,
+                SchemaChangeSeverity::NonBreaking,
+                SchemaChangeStatus::Unresolved,
+                "dbo",
+                "a_tbl",
+                Some("col_a"),
+            ));
+            guard.insert_schema_change(mk_change(
+                11,
+                conn_a,
+                snap_2,
+                t_new,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Resolved,
+                "dbo",
+                "a_tbl",
+                Some("col_b"),
+            ));
+            guard.insert_schema_change(mk_change(
+                10,
+                conn_a,
+                snap_2,
+                t_new,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                "dbo",
+                "a_tbl",
+                None,
+            ));
+            guard.insert_schema_change(mk_change(
+                15,
+                conn_b,
+                snap_2,
+                t_new,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                "dbo",
+                "b_tbl",
+                Some("col_a"),
+            ));
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        // Expected canonical order across all 5 records:
+        // 1. id=10 (t_new, Breaking, dbo, a_tbl, None)
+        // 2. id=11 (t_new, Breaking, dbo, a_tbl, Some("col_b"))
+        // 3. id=15 (t_new, Breaking, dbo, b_tbl, Some("col_a"))
+        // 4. id=12 (t_new, NonBreaking, dbo, a_tbl, Some("col_a"))
+        // 5. id=20 (t_old, Breaking, dbo, a_tbl, Some("col_a"))
+        let expected_ids: Vec<Uuid> = [10u128, 11, 15, 12, 20]
+            .into_iter()
+            .map(Uuid::from_u128)
+            .collect();
+        let all = store
+            .list_schema_changes(SchemaChangeListParams::default())
+            .await
+            .expect("list all");
+        assert_eq!(all.iter().map(|c| c.id).collect::<Vec<_>>(), expected_ids);
+
+        // Pagination slices.
+        let page1 = store
+            .list_schema_changes(SchemaChangeListParams {
+                limit: Some(2),
+                offset: Some(0),
+                ..Default::default()
+            })
+            .await
+            .expect("page1");
+        assert_eq!(
+            page1.iter().map(|c| c.id).collect::<Vec<_>>(),
+            expected_ids[0..2]
+        );
+        let page2 = store
+            .list_schema_changes(SchemaChangeListParams {
+                limit: Some(2),
+                offset: Some(2),
+                ..Default::default()
+            })
+            .await
+            .expect("page2");
+        assert_eq!(
+            page2.iter().map(|c| c.id).collect::<Vec<_>>(),
+            expected_ids[2..4]
+        );
+        let page3 = store
+            .list_schema_changes(SchemaChangeListParams {
+                limit: Some(2),
+                offset: Some(4),
+                ..Default::default()
+            })
+            .await
+            .expect("page3");
+        assert_eq!(
+            page3.iter().map(|c| c.id).collect::<Vec<_>>(),
+            expected_ids[4..5]
+        );
+
+        // Snapshot-filtered pagination must preserve the same canonical ordering.
+        let snap2_page = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_2),
+                limit: Some(2),
+                offset: Some(1),
+                ..Default::default()
+            })
+            .await
+            .expect("snap2 page");
+        assert_eq!(
+            snap2_page.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![Uuid::from_u128(11), Uuid::from_u128(15)]
+        );
+
+        // Clamping: limit=0 clamps to 1.
+        let zero_limit = store
+            .list_schema_changes(SchemaChangeListParams {
+                limit: Some(0),
+                ..Default::default()
+            })
+            .await
+            .expect("zero limit");
+        assert_eq!(zero_limit.len(), 1);
+        assert_eq!(zero_limit[0].id, Uuid::from_u128(10));
+
+        // Seed > MAX_SCHEMA_CHANGES_PAGE_LIMIT records to verify default and max clamping.
+        {
+            let mut guard = store.write().expect("write bulk");
+            for i in 0..600u128 {
+                guard.insert_schema_change(mk_change(
+                    10_000 + i,
+                    conn_a,
+                    snap_1,
+                    t_old,
+                    SchemaChangeSeverity::NonBreaking,
+                    SchemaChangeStatus::Resolved,
+                    "dbo",
+                    "bulk",
+                    Some("c"),
+                ));
+            }
+        }
+        let default_page = store
+            .list_schema_changes(SchemaChangeListParams::default())
+            .await
+            .expect("default page");
+        assert_eq!(default_page.len(), DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT);
+
+        let max_clamped = store
+            .list_schema_changes(SchemaChangeListParams {
+                limit: Some(10_000),
+                ..Default::default()
+            })
+            .await
+            .expect("max clamped");
+        assert_eq!(max_clamped.len(), MAX_SCHEMA_CHANGES_PAGE_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn schema_drift_benchmark_10k_history_and_500_col_catalog() {
+        let store = Arc::new(InMemoryStore::new());
+        let op = mk_fast_user(&store, "op", vec![Role::Operator]).await;
+        let author = mk_fast_user(&store, "author", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "approver", vec![Role::Approver]).await;
+        let conn = mk_discovery_connection(&store, &op, "bench-drift-conn").await;
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "bench-drift-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        // Build a 500-column catalog (10 tables x 50 columns).
+        let build_500_col_catalog = |drop_last_col: bool| -> Vec<CatalogTableDto> {
+            (0..10usize)
+                .map(|t_idx| {
+                    let col_count = if drop_last_col && t_idx == 9 { 49 } else { 50 };
+                    let cols: Vec<(Uuid, String, Option<&str>)> = (0..col_count)
+                        .map(|c_idx| {
+                            (
+                                Uuid::new_v4(),
+                                format!("col_{c_idx:02}"),
+                                if c_idx == 0 {
+                                    Some("phi.direct")
+                                } else {
+                                    Some("public")
+                                },
+                            )
+                        })
+                        .collect();
+                    mk_catalog_table(
+                        "dbo",
+                        &format!("table_{t_idx:02}"),
+                        cols.iter()
+                            .map(|(id, name, lbl)| (*id, name.as_str(), *lbl))
+                            .collect(),
+                    )
+                })
+                .collect()
+        };
+
+        let snap1 = run_discovery_snapshot(
+            &store,
+            &op,
+            conn.id,
+            "bench-w1",
+            "bench-snap-1.bak",
+            build_500_col_catalog(false),
+        )
+        .await;
+
+        // Seed 10,000 historical resolved drift records + 1 unresolved drift record.
+        let base_ts = 1_700_000_000i64;
+        {
+            let mut guard = store.write().expect("write 10k drift");
+            for i in 0..10_000u64 {
+                let change = SchemaChange {
+                    id: Uuid::from_u128(1_000_000 + u128::from(i)),
+                    connection_id: conn.id,
+                    previous_snapshot_id: snap1.snapshot.id,
+                    snapshot_id: snap1.snapshot.id,
+                    schema_name: "dbo".to_owned(),
+                    table_name: format!("hist_tbl_{:02}", i % 50),
+                    column_name: Some(format!("col_{:04}", i)),
+                    change_kind: SchemaChangeKind::ColumnAdded,
+                    severity: SchemaChangeSeverity::NonBreaking,
+                    status: SchemaChangeStatus::Resolved,
+                    previous_native_type: None,
+                    new_native_type: Some("int".to_owned()),
+                    previous_logical_type: None,
+                    new_logical_type: Some("int64".to_owned()),
+                    previous_nullable: None,
+                    new_nullable: Some(true),
+                    previous_is_primary_key: None,
+                    new_is_primary_key: Some(false),
+                    details: "historical resolved drift".to_owned(),
+                    affected_policy_ids: Vec::new(),
+                    affected_policies: Vec::new(),
+                    detected_at: Timestamp::from_second(base_ts + i64::try_from(i).unwrap_or(0))
+                        .expect("ts"),
+                    resolved_by: Some(approver.id()),
+                    resolved_at: Some(Timestamp::now()),
+                    resolution_note: Some("resolved".to_owned()),
+                };
+                guard.insert_schema_change(change);
+            }
+        }
+
+        // Create approved policy & BlockBreaking pipeline.
+        let policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "bench-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        let pv1 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_single_col_policy_def(
+                        "dbo",
+                        "table_09",
+                        "col_49",
+                        None,
+                        ColumnAction::Keep,
+                    ),
+                },
+            )
+            .await
+            .expect("create pv1");
+        store
+            .submit_policy_version(&author, policy.id, pv1.version)
+            .await
+            .expect("submit pv1");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv1.version,
+                ApprovalDecisionRequest {
+                    comment: "approve v1".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v1");
+
+        let pipeline = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "bench-pipeline".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id: policy.id,
+                    policy_version: pv1.version,
+                    target_mode: TargetMode::Lake,
+                    schedule_cron: None,
+                    drift_policy: Some(DriftPolicy::BlockBreaking),
+                },
+            )
+            .await
+            .expect("create pipeline");
+
+        // Run discovery job for 500-column catalog diff (drops `dbo.table_09.col_49`).
+        let t_disc = std::time::Instant::now();
+        let snap2 = run_discovery_snapshot(
+            &store,
+            &op,
+            conn.id,
+            "bench-w1",
+            "bench-snap-2.bak",
+            build_500_col_catalog(true),
+        )
+        .await;
+        let disc_elapsed = t_disc.elapsed();
+        assert_eq!(snap2.schema_changes_detected, 1);
+        assert_eq!(snap2.breaking_changes_detected, 1);
+
+        // Benchmark blocking_schema_change_ids across 50 iterations with 10,001 records.
+        let mut block_samples = Vec::with_capacity(50);
+        {
+            let guard = store.read().expect("read");
+            let stored_pv = guard
+                .policy_versions
+                .get(&(policy.id, pv1.version))
+                .expect("pv1");
+            for _ in 0..50 {
+                let start = std::time::Instant::now();
+                let blocking = guard.blocking_schema_change_ids(&pipeline, stored_pv);
+                block_samples.push(start.elapsed());
+                assert_eq!(blocking.len(), 1);
+            }
+        }
+        block_samples.sort();
+        let block_p95 = block_samples[47];
+
+        // Benchmark paginated list_schema_changes across 50 iterations with 10,001 records.
+        let mut list_samples = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let start = std::time::Instant::now();
+            let page = store
+                .list_schema_changes(SchemaChangeListParams {
+                    connection_id: Some(conn.id),
+                    limit: Some(50),
+                    offset: Some(0),
+                    ..Default::default()
+                })
+                .await
+                .expect("list page");
+            list_samples.push(start.elapsed());
+            assert_eq!(page.len(), 50);
+        }
+        list_samples.sort();
+        let list_p95 = list_samples[47];
+
+        // Benchmark approve_policy_version auto-resolution with 10,001 records.
+        let pv2 = store
+            .create_policy_version(
+                &author,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_single_col_policy_def(
+                        "dbo",
+                        "table_00",
+                        "col_01",
+                        None,
+                        ColumnAction::Keep,
+                    ),
+                },
+            )
+            .await
+            .expect("create pv2");
+        store
+            .submit_policy_version(&author, policy.id, pv2.version)
+            .await
+            .expect("submit pv2");
+        let t_approve = std::time::Instant::now();
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv2.version,
+                ApprovalDecisionRequest {
+                    comment: "auto-resolve bench".to_owned(),
+                },
+            )
+            .await
+            .expect("approve pv2");
+        let approve_elapsed = t_approve.elapsed();
+
+        eprintln!(
+            "[schema_drift_benchmark] 10k_history + 500_cols: blocking_p95={block_p95:?}, list_page_p95={list_p95:?}, approve={approve_elapsed:?}, complete_discovery={disc_elapsed:?}"
+        );
+
+        assert_schema_change_indexes_consistent(&store);
+        let _ = (block_p95, list_p95, approve_elapsed, disc_elapsed);
+    }
+
+    #[test]
+    fn sanitize_probe_steps_scrubs_credentials_and_preserves_normal_messages() {
+        let steps = vec![
+            ProbeStepResult {
+                name: "TLS & Credentials\n".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: "Azure Blob LIST request failed: error sending request for url (https://acct.blob.core.windows.net/c?restype=container&comp=list&sv=2024-01-01&sig=SUPERSECRETSASTOKENVALUE)"
+                    .to_owned(),
+                hint: Some(
+                    "Check auth header Bearer synth_secret_tok_99 and postgres://u:pw@db.example.invalid:5432/app"
+                        .to_owned(),
+                ),
+                latency_ms: Some(12),
+            },
+            ProbeStepResult {
+                name: "Read Access".to_owned(),
+                status: ProbeStepStatus::Pass,
+                message: "Authenticated to ClickHouse `127.0.0.1:8123` and verified `SELECT 1`"
+                    .to_owned(),
+                hint: Some(
+                    "Verify the Iceberg catalog authentication token and endpoint URL.".to_owned(),
+                ),
+                latency_ms: Some(4),
+            },
+        ];
+
+        let sanitized = sanitize_probe_steps(steps);
+        assert_eq!(sanitized.len(), 2);
+        assert_eq!(sanitized[0].name, "TLS & Credentials");
+        for forbidden in [
+            "SUPERSECRETSASTOKENVALUE",
+            "sv=2024-01-01",
+            "synth_secret_tok_99",
+            "u:pw@",
+        ] {
+            assert!(
+                !sanitized[0].message.contains(forbidden),
+                "message must not leak `{forbidden}`: {}",
+                sanitized[0].message
+            );
+            assert!(
+                !sanitized[0]
+                    .hint
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(forbidden),
+                "hint must not leak `{forbidden}`: {:?}",
+                sanitized[0].hint
+            );
+        }
+        assert!(
+            sanitized[0]
+                .message
+                .contains("https://acct.blob.core.windows.net/c?<redacted>)")
+        );
+        assert_eq!(
+            sanitized[1].message,
+            "Authenticated to ClickHouse `127.0.0.1:8123` and verified `SELECT 1`"
+        );
+        assert_eq!(
+            sanitized[1].hint.as_deref(),
+            Some("Verify the Iceberg catalog authentication token and endpoint URL.")
+        );
     }
 }

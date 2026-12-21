@@ -32,9 +32,9 @@ pub use query::{
     CopyQuery, KeyRangeFilter, ParsedPredicate, build_copy_query, quote_ident, quote_literal,
 };
 pub use source::{
-    CopyRequest, DEFAULT_COPY_CHUNK_BYTES, DEFAULT_STREAM_CHANNEL_CAPACITY,
-    DEFAULT_TARGET_PARTITIONS, InMemoryPostgresBackend, KeyBounds, PgCopyByteStream,
-    PostgresBackend, PostgresConfig, PostgresSource,
+    CopyRequest, DEFAULT_CATALOG_CACHE_TTL, DEFAULT_COPY_CHUNK_BYTES,
+    DEFAULT_STREAM_CHANNEL_CAPACITY, DEFAULT_TARGET_PARTITIONS, InMemoryPostgresBackend, KeyBounds,
+    PgCopyByteStream, PostgresBackend, PostgresConfig, PostgresSource,
 };
 pub use type_mapper::{
     DEFAULT_NUMERIC_PRECISION, DEFAULT_NUMERIC_SCALE, MAX_PG_TEMPORAL_SCALE, PostgresTypeMapper,

@@ -17,6 +17,7 @@ pub mod cron;
 pub mod error;
 pub mod events;
 pub mod models;
+pub mod notifications;
 pub mod openapi;
 pub mod preview;
 pub mod probes;
@@ -49,21 +50,23 @@ pub use error::{ApiJson, ApiPath, ApiQuery, ErrorBody, ErrorEnvelope, Result, Se
 pub use events::{
     BroadcastEvent, DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS_PER_USER,
     DEFAULT_MAX_WS_PRE_AUTH_CONNECTIONS, DEFAULT_WS_AUTH_RECHECK_INTERVAL, EventHub, EventSeverity,
-    RealtimeEvent, RealtimeEventDraft, RealtimeEventKind, WS_AUTH_TIMEOUT, WS_CLOSE_GOING_AWAY,
-    WS_CLOSE_INTERNAL_ERROR, WS_CLOSE_TRY_AGAIN_LATER, WS_CLOSE_UNAUTHORIZED, WS_MAX_FRAME_SIZE,
-    WS_MAX_MESSAGE_SIZE, WsClientFrame, WsServerFrame, can_receive_event,
+    RealtimeEvent, RealtimeEventDraft, RealtimeEventKind, RealtimeEventRouteContext,
+    WS_AUTH_TIMEOUT, WS_CLOSE_GOING_AWAY, WS_CLOSE_INTERNAL_ERROR, WS_CLOSE_TRY_AGAIN_LATER,
+    WS_CLOSE_UNAUTHORIZED, WS_MAX_FRAME_SIZE, WS_MAX_MESSAGE_SIZE, WsClientFrame, WsServerFrame,
+    can_receive_event,
 };
 pub use openapi::{build_openapi_spec, openapi_json_pretty};
 pub use probes::ProbePolicy;
 pub use scheduler::{DEFAULT_SCHEDULER_TICK_INTERVAL, run_scheduler_tick, spawn_scheduler};
 pub use store::{
     AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
-    MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_ERROR_DETAIL_CHARS,
-    MAX_RUNS_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser, RunListParams,
-    has_full_admin_permissions, hash_policy_definition, reject_credential_keys_in_config,
-    render_duckdb_views_sql, sanitize_error_detail, validate_connection_config,
-    validate_object_store_url, validate_password_strength, validate_policy_definition,
-    validate_policy_definition_with_catalog, validate_role_slug, validate_sql_ident,
-    validate_username,
+    DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
+    MAX_AUDIT_PAGE_LIMIT, MAX_ERROR_DETAIL_CHARS, MAX_RUNS_PAGE_LIMIT,
+    MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser,
+    RunListParams, has_full_admin_permissions, hash_policy_definition,
+    reject_credential_keys_in_config, render_duckdb_views_sql, sanitize_error_detail,
+    validate_connection_config, validate_object_store_url, validate_password_strength,
+    validate_policy_definition, validate_policy_definition_with_catalog, validate_role_slug,
+    validate_sql_ident, validate_username,
 };
 pub use store_memory::InMemoryStore;

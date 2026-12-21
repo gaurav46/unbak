@@ -27,6 +27,7 @@ import {
   useDeleteSink,
   useDiscoveryJobs,
   useKeys,
+  usePipelines,
   usePolicies,
   useSinks,
   useSnapshots,
@@ -63,15 +64,27 @@ import { CreateSecretDialog } from '../components/CreateSecretDialog';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import { EmptyState } from '../components/EmptyState';
+import { PermissionNotice } from '../components/PermissionNotice';
 import { ActionButton, OutlinedButton } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
+import { StageHandoffBar } from '../components/StageHandoffBar';
 import { useSession } from '../context/SessionContext';
 import { formatShortHash } from '../lib/format';
+import {
+  computeOnboardingState,
+  dismissOnboarding,
+  isOnboardingDismissed,
+  type OnboardingStepAction,
+} from '../lib/onboarding';
+import { formatRbacRequirement } from '../lib/rbacGuidance';
+import type { AppRoute } from '../lib/router';
 
 interface ConnectionsSnapshotsScreenProps {
+  selectedConnectionId?: string | null;
   onInspectSnapshot: (selection: SnapshotSelection) => void;
   onSelectScreen?: (screen: ScreenId) => void;
+  onNavigate?: (route: AppRoute) => boolean;
 }
 
 function configSummary(config: unknown): string {
@@ -89,20 +102,25 @@ function formatSecretLabel(secretId: string, keysById: Map<string, SecretRef>): 
 }
 
 export function ConnectionsSnapshotsScreen({
+  selectedConnectionId = null,
   onInspectSnapshot,
   onSelectScreen,
+  onNavigate,
 }: ConnectionsSnapshotsScreenProps) {
-  const { hasPermission } = useSession();
+  const { user, hasPermission } = useSession();
   // Mirrors the server's granular RBAC for /connections, /sinks, and /keys.
   const canRegister = hasPermission('connections:manage');
   const canReadKeys = hasPermission('keys:read');
   const canManageKeys = hasPermission('keys:manage');
   const canReadCatalog = hasPermission('catalog:read');
+  const canAuthorPolicies = hasPermission('policies:author');
+  const canManagePipelines = hasPermission('pipelines:manage');
 
   const overviewQuery = useConnectionsOverview();
   const connectionsQuery = useConnections({ enabled: overviewQuery.isSuccess });
   const sinksQuery = useSinks();
   const policiesQuery = usePolicies(canReadCatalog);
+  const pipelinesQuery = usePipelines(canReadCatalog);
   const keysQuery = useKeys(canReadKeys);
 
   const createConnection = useCreateConnection();
@@ -128,6 +146,7 @@ export function ConnectionsSnapshotsScreen({
     void (overviewQuery.error ? overviewQuery.refetch() : connectionsQuery.refetch());
   const sinks = sinksQuery.data ?? [];
   const policies = policiesQuery.data ?? [];
+  const pipelines = pipelinesQuery.data ?? [];
 
   // Reuse the exact per-connection snapshot query keys used by ConnectionSnapshots so we reflect
   // live discovery progress without duplicate network requests.
@@ -143,21 +162,100 @@ export function ConnectionsSnapshotsScreen({
     })),
   });
 
-  const [dismissedOnboarding, setDismissedOnboarding] = useState(false);
+  const snapshotsSectionRef = useRef<HTMLElement | null>(null);
+  const [dismissedUserIds, setDismissedUserIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [dismissedAnonymous, setDismissedAnonymous] = useState(false);
+  const userId = user?.id ?? null;
+  const dismissedOnboarding = userId
+    ? dismissedUserIds.has(userId) || isOnboardingDismissed(userId)
+    : dismissedAnonymous;
 
   const hasConnections = connections.length > 0;
   const hasSinks = sinks.length > 0;
   const hasSnapshots = snapshotQueries.some((q) => (q.data?.length ?? 0) > 0);
   const hasPolicies = policies.length > 0;
+  const hasPipelines = pipelines.length > 0;
   const snapshotsSettled = snapshotQueries.every((q) => !q.isLoading);
-  const isSetupComplete = hasConnections && hasSinks && hasSnapshots && hasPolicies;
+
+  const onboarding = useMemo(
+    () =>
+      computeOnboardingState({
+        hasConnections,
+        hasSinks,
+        hasSnapshots,
+        hasPolicies,
+        hasPipelines,
+        canManageConnections: canRegister,
+        canAuthorPolicies,
+        canManagePipelines,
+      }),
+    [
+      canAuthorPolicies,
+      canManagePipelines,
+      canRegister,
+      hasConnections,
+      hasPipelines,
+      hasPolicies,
+      hasSinks,
+      hasSnapshots,
+    ],
+  );
+
   const showOnboarding =
     !dismissedOnboarding &&
     overviewQuery.isSuccess &&
     sinksQuery.isSuccess &&
     policiesQuery.isSuccess &&
+    pipelinesQuery.isSuccess &&
     snapshotsSettled &&
-    !isSetupComplete;
+    !onboarding.isSetupComplete;
+
+  let firstDiscoveredSnapshot: SnapshotSelection | null = null;
+  for (let i = 0; i < connections.length; i += 1) {
+    const conn = connections[i];
+    const snaps = snapshotQueries[i]?.data;
+    if (conn && snaps && snaps.length > 0) {
+      const newest = [...snaps].sort((a, b) => b.discovered_at.localeCompare(a.discovered_at))[0];
+      if (newest) {
+        firstDiscoveredSnapshot = { connectionId: conn.id, snapshotId: newest.id };
+        break;
+      }
+    }
+  }
+
+  const openCatalog = () => {
+    if (onNavigate) {
+      onNavigate({
+        screen: 'catalog',
+        params: {
+          ...(firstDiscoveredSnapshot?.connectionId
+            ? { connectionId: firstDiscoveredSnapshot.connectionId }
+            : {}),
+          ...(firstDiscoveredSnapshot?.snapshotId
+            ? { snapshotId: firstDiscoveredSnapshot.snapshotId }
+            : {}),
+        },
+      });
+    } else if (firstDiscoveredSnapshot) {
+      onInspectSnapshot(firstDiscoveredSnapshot);
+    } else {
+      onSelectScreen?.('catalog');
+    }
+  };
+
+  const handleReviewSnapshotClassifications = (selection: SnapshotSelection) => {
+    if (onNavigate) {
+      onNavigate({
+        screen: 'classifications',
+        params: {
+          ...(selection.connectionId ? { connectionId: selection.connectionId } : {}),
+          ...(selection.snapshotId ? { snapshotId: selection.snapshotId } : {}),
+        },
+      });
+    } else {
+      onSelectScreen?.('classifications');
+    }
+  };
 
   const keysById = useMemo(() => {
     const map = new Map<string, SecretRef>();
@@ -335,6 +433,33 @@ export function ConnectionsSnapshotsScreen({
     );
   };
 
+  const handleSaveConnectionWithoutLiveVerification = async (connId: string) => {
+    const built = validateAndBuildConnectionPayload(editConnForm, {
+      requireName: true,
+      validateUuid: !canReadKeys,
+    });
+    if (built.error) {
+      setEditConnError(built.error);
+      return;
+    }
+    setEditConnError(null);
+    try {
+      await updateConnection.mutateAsync({
+        id: connId,
+        body: {
+          name: built.name,
+          kind: built.kind,
+          config: built.config,
+          secret_id: built.secret_id,
+        },
+      });
+      setEditingConnId(null);
+      setEditConnProbe(null);
+    } catch (err) {
+      setEditConnError(errorMessage(err));
+    }
+  };
+
   const handleTestConnectionRow = (connId: string) => {
     setProbingConnId(connId);
     setConnRowProbeErrors((prev) => {
@@ -478,6 +603,34 @@ export function ConnectionsSnapshotsScreen({
     );
   };
 
+  const handleSaveSinkWithoutLiveVerification = async (sinkId: string) => {
+    const built = validateAndBuildSinkPayload(editSinkForm, {
+      requireName: true,
+      validateUuid: !canReadKeys,
+    });
+    if (built.error) {
+      setEditSinkError(built.error);
+      return;
+    }
+    setEditSinkError(null);
+    try {
+      await updateSink.mutateAsync({
+        id: sinkId,
+        body: {
+          name: built.name,
+          kind: built.kind,
+          config: built.config,
+          object_store_url: built.object_store_url,
+          secret_id: built.secret_id,
+        },
+      });
+      setEditingSinkId(null);
+      setEditSinkProbe(null);
+    } catch (err) {
+      setEditSinkError(errorMessage(err));
+    }
+  };
+
   const handleTestSinkRow = (sinkId: string) => {
     setProbingSinkId(sinkId);
     setSinkRowProbeErrors((prev) => {
@@ -522,51 +675,74 @@ export function ConnectionsSnapshotsScreen({
 
   const isDeleting = deleteConnection.isPending || deleteSink.isPending;
 
-  const onboardingSteps = [
-    {
-      id: 'source',
-      title: '1. Register a source',
-      description: 'Connect a backup or PostgreSQL source',
-      done: hasConnections,
-      action: canRegister
-        ? { label: 'Add Source', onClick: () => setShowConnForm(true) }
-        : undefined,
-    },
-    {
-      id: 'sink',
-      title: '2. Register a target sink',
-      description: 'Configure ClickHouse or Apache Iceberg',
-      done: hasSinks,
-      action: canRegister ? { label: 'Add Sink', onClick: () => setShowSinkForm(true) } : undefined,
-    },
-    {
-      id: 'snapshots',
-      title: '3. Discover snapshots',
-      description: 'Inspect tables in Catalog Explorer',
-      done: hasSnapshots,
-      action:
-        hasSnapshots && onSelectScreen
-          ? { label: 'Open Catalog', onClick: () => onSelectScreen('catalog') }
-          : undefined,
-    },
-    {
-      id: 'policy',
-      title: '4. Create policy & pipeline',
-      description: 'Define rules and run a dry-run plan',
-      done: hasPolicies,
-      action: onSelectScreen
-        ? { label: 'Open Policy Editor', onClick: () => onSelectScreen('policies') }
-        : undefined,
-    },
-  ];
-  const activeOnboardingIndex = onboardingSteps.findIndex((step) => !step.done);
+  const handleDismissOnboarding = () => {
+    if (userId) {
+      dismissOnboarding(userId);
+      setDismissedUserIds((prev) => new Set(prev).add(userId));
+    } else {
+      setDismissedAnonymous(true);
+    }
+  };
+
+  const handleJumpToSnapshotDiscovery = () => {
+    const heading = document.getElementById('snapshots-heading');
+    if (heading && typeof heading.scrollIntoView === 'function') {
+      heading.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    const firstScanButton = snapshotsSectionRef.current?.querySelector<HTMLButtonElement>(
+      'button[data-scan-trigger="true"]:not(:disabled)',
+    );
+    if (firstScanButton) {
+      firstScanButton.focus();
+    } else if (heading) {
+      heading.focus();
+    }
+  };
+
+  const handleOnboardingAction = (action: OnboardingStepAction) => {
+    switch (action.kind) {
+      case 'add-source':
+        setShowConnForm(true);
+        break;
+      case 'add-sink':
+        setShowSinkForm(true);
+        break;
+      case 'jump-to-snapshots':
+        handleJumpToSnapshotDiscovery();
+        break;
+      case 'open-catalog':
+        openCatalog();
+        break;
+      case 'open-policy-editor':
+        if (onNavigate) {
+          onNavigate({ screen: 'policies', params: {} });
+        } else {
+          onSelectScreen?.('policies');
+        }
+        break;
+      case 'open-pipelines':
+        if (onNavigate) {
+          onNavigate({ screen: 'pipelines', params: {} });
+        } else {
+          onSelectScreen?.('pipelines');
+        }
+        break;
+    }
+  };
 
   return (
     <div className="space-y-6">
+      <StageHandoffBar
+        activeStage="connections"
+        action={
+          onNavigate || onSelectScreen ? { label: 'Open Catalog', onClick: openCatalog } : undefined
+        }
+      />
       {!canRegister && (
-        <p role="note" className="text-xs text-slate-500">
-          Managing sources and sinks requires the Operator or Admin role.
-        </p>
+        <PermissionNotice title="Read-only connections view" badge="View only">
+          Registering, editing, testing, deleting, and scanning sources or sinks requires the
+          Operator or Admin role.
+        </PermissionNotice>
       )}
       {showOnboarding && (
         <section
@@ -574,21 +750,31 @@ export function ConnectionsSnapshotsScreen({
           className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
         >
           <div className="flex items-center justify-between gap-3">
-            <h2 id="getting-started-heading" className="text-sm font-semibold text-slate-900">
-              Getting Started
-            </h2>
+            <div className="flex items-baseline gap-2.5">
+              <h2 id="getting-started-heading" className="text-sm font-semibold text-slate-900">
+                Getting Started
+              </h2>
+              <span className="text-xs text-slate-500">
+                {onboarding.completedCount} of {onboarding.totalCount} complete
+              </span>
+            </div>
             <button
               type="button"
               aria-label="Dismiss Getting Started"
-              onClick={() => setDismissedOnboarding(true)}
+              onClick={handleDismissOnboarding}
               className="rounded-md p-1 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700"
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
           <ol className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
-            {onboardingSteps.map((step, index) => {
-              const isActive = index === activeOnboardingIndex;
+            {onboarding.steps.map((step, index) => {
+              const isActive = index === onboarding.activeIndex;
+              const canRunAction =
+                Boolean(step.action) &&
+                ((step.action?.kind !== 'open-policy-editor' &&
+                  step.action?.kind !== 'open-pipelines') ||
+                  Boolean(onSelectScreen));
               return (
                 <li
                   key={step.id}
@@ -633,16 +819,32 @@ export function ConnectionsSnapshotsScreen({
                       {step.description}
                     </p>
                   </div>
-                  {isActive && step.action && (
+                  {step.done && step.doneAction && (onNavigate || onSelectScreen) && (
                     <div className="mt-2.5">
                       <button
                         type="button"
-                        onClick={step.action.onClick}
+                        onClick={() => handleOnboardingAction(step.doneAction!)}
+                        className="inline-flex items-center text-xs font-semibold text-emerald-900 underline underline-offset-2 hover:text-emerald-950"
+                      >
+                        {step.doneAction.label}
+                      </button>
+                    </div>
+                  )}
+                  {isActive && step.action && canRunAction && (
+                    <div className="mt-2.5">
+                      <button
+                        type="button"
+                        onClick={() => handleOnboardingAction(step.action!)}
                         className="inline-flex items-center text-xs font-semibold text-indigo-800 underline underline-offset-2 hover:text-indigo-900"
                       >
                         {step.action.label}
                       </button>
                     </div>
+                  )}
+                  {isActive && !step.action && step.roleNote && (
+                    <p role="note" className="mt-2.5 text-[11px] text-slate-500">
+                      {step.roleNote}
+                    </p>
                   )}
                 </li>
               );
@@ -683,16 +885,16 @@ export function ConnectionsSnapshotsScreen({
                       </p>
                     </div>
                   </div>
-                  <button
+                  <ActionButton
                     {...triggerProps}
-                    type="button"
                     disabled={!canRegister}
+                    disabledReason="Registering source connections requires the Operator or Admin role."
                     onClick={toggle}
-                    className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
+                    icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                    className="rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
                   >
-                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                     Add Source
-                  </button>
+                  </ActionButton>
                 </div>
 
                 {open && (
@@ -720,7 +922,14 @@ export function ConnectionsSnapshotsScreen({
                           {addConnError}
                         </div>
                       )}
-                      {addConnProbe && <TestResultBox result={addConnProbe} />}
+                      {addConnProbe && (
+                        <TestResultBox
+                          result={addConnProbe}
+                          onDismiss={() => setAddConnProbe(null)}
+                          onRetry={handleTestAddConnection}
+                          retrying={testConnection.isPending}
+                        />
+                      )}
                       <div className="flex flex-wrap justify-end gap-2">
                         <OutlinedButton
                           onClick={() => setShowConnForm(false)}
@@ -771,7 +980,16 @@ export function ConnectionsSnapshotsScreen({
                   surface="plain"
                   icon={Cloud}
                   title="No source connections yet"
-                  description="Connect a SQL Server backup or PostgreSQL database using structured fields and secret IDs."
+                  description={
+                    canRegister
+                      ? 'Connect a SQL Server backup or PostgreSQL database using structured fields and secret IDs.'
+                      : 'No source connections have been registered yet.'
+                  }
+                  note={
+                    !canRegister
+                      ? formatRbacRequirement('connections:manage', 'register source connections')
+                      : undefined
+                  }
                   action={
                     canRegister
                       ? {
@@ -785,13 +1003,20 @@ export function ConnectionsSnapshotsScreen({
               }
             >
               {connections.map((conn) => {
+                const isSelected = selectedConnectionId === conn.id;
                 const isEditing = editingConnId === conn.id;
                 const isProbingRow = probingConnId === conn.id;
                 const rowProbe = connRowProbes[conn.id];
                 const rowProbeError = connRowProbeErrors[conn.id];
 
                 return (
-                  <div key={conn.id} className="px-5 py-3.5">
+                  <div
+                    key={conn.id}
+                    data-selected={isSelected ? 'true' : undefined}
+                    className={`px-5 py-3.5 transition-colors ${
+                      isSelected ? 'bg-indigo-50/60 ring-2 ring-inset ring-indigo-500/70' : ''
+                    }`}
+                  >
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2">
@@ -819,6 +1044,11 @@ export function ConnectionsSnapshotsScreen({
                       <div className="flex items-center gap-1.5 shrink-0">
                         <OutlinedButton
                           disabled={!canRegister || isProbingRow}
+                          disabledReason={
+                            !canRegister
+                              ? 'Testing source connections requires the Operator or Admin role.'
+                              : undefined
+                          }
                           onClick={() => handleTestConnectionRow(conn.id)}
                           aria-label={`Test ${conn.name}`}
                           className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium"
@@ -830,6 +1060,7 @@ export function ConnectionsSnapshotsScreen({
                         </OutlinedButton>
                         <OutlinedButton
                           disabled={!canRegister}
+                          disabledReason="Editing source connections requires the Operator or Admin role."
                           onClick={() => handleOpenEditConnection(conn)}
                           aria-label={`Edit ${conn.name}`}
                           aria-expanded={isEditing}
@@ -842,6 +1073,7 @@ export function ConnectionsSnapshotsScreen({
                         <OutlinedButton
                           tone="danger"
                           disabled={!canRegister}
+                          disabledReason="Deleting source connections requires the Operator or Admin role."
                           onClick={() => {
                             setDeleteError(null);
                             setDeleteTarget({ kind: 'connection', id: conn.id, name: conn.name });
@@ -871,6 +1103,8 @@ export function ConnectionsSnapshotsScreen({
                               return next;
                             })
                           }
+                          onRetry={() => handleTestConnectionRow(conn.id)}
+                          retrying={isProbingRow}
                         />
                       </div>
                     )}
@@ -899,7 +1133,18 @@ export function ConnectionsSnapshotsScreen({
                             {editConnError}
                           </div>
                         )}
-                        {editConnProbe && <TestResultBox result={editConnProbe} />}
+                        {editConnProbe && (
+                          <TestResultBox
+                            result={editConnProbe}
+                            onDismiss={() => setEditConnProbe(null)}
+                            onRetry={handleTestEditConnection}
+                            retrying={testConnection.isPending}
+                            onSaveWithoutLiveVerification={() =>
+                              void handleSaveConnectionWithoutLiveVerification(conn.id)
+                            }
+                            savingWithoutLiveVerification={updateConnection.isPending}
+                          />
+                        )}
                         <div className="flex flex-wrap justify-end gap-2 pt-1">
                           <OutlinedButton
                             onClick={() => {
@@ -970,16 +1215,16 @@ export function ConnectionsSnapshotsScreen({
                       </p>
                     </div>
                   </div>
-                  <button
+                  <ActionButton
                     {...triggerProps}
-                    type="button"
                     disabled={!canRegister}
+                    disabledReason="Registering target sinks requires the Operator or Admin role."
                     onClick={toggle}
-                    className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
+                    icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                    className="rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
                   >
-                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                     Add Sink
-                  </button>
+                  </ActionButton>
                 </div>
 
                 {open && (
@@ -1007,7 +1252,14 @@ export function ConnectionsSnapshotsScreen({
                           {addSinkError}
                         </div>
                       )}
-                      {addSinkProbe && <TestResultBox result={addSinkProbe} />}
+                      {addSinkProbe && (
+                        <TestResultBox
+                          result={addSinkProbe}
+                          onDismiss={() => setAddSinkProbe(null)}
+                          onRetry={handleTestAddSink}
+                          retrying={testSink.isPending}
+                        />
+                      )}
                       <div className="flex flex-wrap justify-end gap-2">
                         <OutlinedButton
                           onClick={() => setShowSinkForm(false)}
@@ -1058,7 +1310,16 @@ export function ConnectionsSnapshotsScreen({
                   surface="plain"
                   icon={Server}
                   title="No target sinks yet"
-                  description="Add a ClickHouse or Apache Iceberg destination for transformed outputs."
+                  description={
+                    canRegister
+                      ? 'Add a ClickHouse or Apache Iceberg destination for transformed outputs.'
+                      : 'No target sinks have been configured yet.'
+                  }
+                  note={
+                    !canRegister
+                      ? formatRbacRequirement('connections:manage', 'register target sinks')
+                      : undefined
+                  }
                   action={
                     canRegister
                       ? {
@@ -1108,6 +1369,11 @@ export function ConnectionsSnapshotsScreen({
                       <div className="flex items-center gap-1.5 shrink-0">
                         <OutlinedButton
                           disabled={!canRegister || isProbingRow}
+                          disabledReason={
+                            !canRegister
+                              ? 'Testing target sinks requires the Operator or Admin role.'
+                              : undefined
+                          }
                           onClick={() => handleTestSinkRow(sink.id)}
                           aria-label={`Test ${sink.name}`}
                           className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium"
@@ -1119,6 +1385,7 @@ export function ConnectionsSnapshotsScreen({
                         </OutlinedButton>
                         <OutlinedButton
                           disabled={!canRegister}
+                          disabledReason="Editing target sinks requires the Operator or Admin role."
                           onClick={() => handleOpenEditSink(sink)}
                           aria-label={`Edit ${sink.name}`}
                           aria-expanded={isEditing}
@@ -1131,6 +1398,7 @@ export function ConnectionsSnapshotsScreen({
                         <OutlinedButton
                           tone="danger"
                           disabled={!canRegister}
+                          disabledReason="Deleting target sinks requires the Operator or Admin role."
                           onClick={() => {
                             setDeleteError(null);
                             setDeleteTarget({ kind: 'sink', id: sink.id, name: sink.name });
@@ -1160,6 +1428,8 @@ export function ConnectionsSnapshotsScreen({
                               return next;
                             })
                           }
+                          onRetry={() => handleTestSinkRow(sink.id)}
+                          retrying={isProbingRow}
                         />
                       </div>
                     )}
@@ -1188,7 +1458,18 @@ export function ConnectionsSnapshotsScreen({
                             {editSinkError}
                           </div>
                         )}
-                        {editSinkProbe && <TestResultBox result={editSinkProbe} />}
+                        {editSinkProbe && (
+                          <TestResultBox
+                            result={editSinkProbe}
+                            onDismiss={() => setEditSinkProbe(null)}
+                            onRetry={handleTestEditSink}
+                            retrying={testSink.isPending}
+                            onSaveWithoutLiveVerification={() =>
+                              void handleSaveSinkWithoutLiveVerification(sink.id)
+                            }
+                            savingWithoutLiveVerification={updateSink.isPending}
+                          />
+                        )}
                         <div className="flex flex-wrap justify-end gap-2 pt-1">
                           <OutlinedButton
                             onClick={() => {
@@ -1233,13 +1514,18 @@ export function ConnectionsSnapshotsScreen({
 
       {/* Discovered Snapshots */}
       <section
+        ref={snapshotsSectionRef}
         aria-labelledby="snapshots-heading"
         className="rounded-xl border border-slate-200 bg-white shadow-xs"
       >
         <div className="border-b border-slate-200 px-4 sm:px-5 py-4 flex items-center gap-2.5">
           <GitBranch className="h-5 w-5 text-indigo-600 shrink-0" aria-hidden="true" />
           <div>
-            <h2 id="snapshots-heading" className="text-base font-semibold text-slate-900">
+            <h2
+              id="snapshots-heading"
+              tabIndex={-1}
+              className="text-base font-semibold text-slate-900"
+            >
               Discovered Snapshots
             </h2>
             <p className="text-xs text-slate-500">Backup sets and database snapshots per source</p>
@@ -1262,7 +1548,19 @@ export function ConnectionsSnapshotsScreen({
                 surface="plain"
                 icon={GitBranch}
                 title="No snapshots discovered yet"
-                description="Snapshots appear here automatically after you register a source connection and run discovery."
+                description={
+                  canRegister
+                    ? 'Snapshots appear here automatically after you register a source connection and run discovery.'
+                    : 'Snapshots appear here once a source connection is registered and scanned.'
+                }
+                note={
+                  !canRegister
+                    ? formatRbacRequirement(
+                        'connections:manage',
+                        'register sources and run discovery scans',
+                      )
+                    : undefined
+                }
               />
             }
           >
@@ -1272,6 +1570,9 @@ export function ConnectionsSnapshotsScreen({
                 connection={conn}
                 canScan={canRegister}
                 onInspect={onInspectSnapshot}
+                onReviewClassifications={
+                  onNavigate || onSelectScreen ? handleReviewSnapshotClassifications : undefined
+                }
               />
             ))}
           </AsyncSection>
@@ -1456,10 +1757,12 @@ function ConnectionSnapshots({
   connection,
   canScan,
   onInspect,
+  onReviewClassifications,
 }: {
   connection: Connection;
   canScan: boolean;
   onInspect: (selection: SnapshotSelection) => void;
+  onReviewClassifications?: (selection: SnapshotSelection) => void;
 }) {
   const queryClient = useQueryClient();
   const snapshotsQuery = useSnapshots(connection.id);
@@ -1532,11 +1835,12 @@ function ConnectionSnapshots({
           </span>
         </div>
         <ActionButton
+          data-scan-trigger="true"
           disabled={!canScan}
+          disabledReason="Scanning sources requires the Operator or Admin role."
           pending={isActiveJob || triggerDiscovery.isPending}
           pendingLabel="Scanning…"
           onClick={() => triggerDiscovery.mutate()}
-          title={!canScan ? 'Scanning sources requires the Operator or Admin role.' : undefined}
           aria-label={`Scan for snapshots on ${connection.name}`}
           className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
         >
@@ -1573,10 +1877,19 @@ function ConnectionSnapshots({
             icon={GitBranch}
             title="No snapshots discovered yet"
             description={
-              <>
-                Click <strong>Scan for Snapshots</strong> to inspect this source with{' '}
-                <code className="font-mono">unbak-worker</code>.
-              </>
+              canScan ? (
+                <>
+                  Click <strong>Scan for Snapshots</strong> to inspect this source with{' '}
+                  <code className="font-mono">unbak-worker</code>.
+                </>
+              ) : (
+                'No snapshots have been discovered for this source yet.'
+              )
+            }
+            note={
+              !canScan
+                ? formatRbacRequirement('connections:manage', 'run discovery scans')
+                : undefined
             }
             className="border-dashed bg-white/70"
           />
@@ -1607,14 +1920,29 @@ function ConnectionSnapshots({
                   <span>Discovered {new Date(snap.discovered_at).toLocaleString()}</span>
                 </div>
               </div>
-              <OutlinedButton
-                onClick={() => onInspect({ connectionId: connection.id, snapshotId: snap.id })}
-                aria-label={`Inspect catalog of ${snap.snapshot_key}`}
-                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
-              >
-                Inspect Catalog
-                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-              </OutlinedButton>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <OutlinedButton
+                  onClick={() => onInspect({ connectionId: connection.id, snapshotId: snap.id })}
+                  aria-label={`Inspect catalog of ${snap.snapshot_key}`}
+                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                >
+                  Inspect Catalog
+                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </OutlinedButton>
+                {onReviewClassifications && (
+                  <OutlinedButton
+                    tone="primary"
+                    onClick={() =>
+                      onReviewClassifications({ connectionId: connection.id, snapshotId: snap.id })
+                    }
+                    aria-label={`Review classifications of ${snap.snapshot_key}`}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                  >
+                    Review Classifications
+                    <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </OutlinedButton>
+                )}
+              </div>
             </li>
           ))}
         </ul>

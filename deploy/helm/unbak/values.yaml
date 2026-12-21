@@ -42,7 +42,8 @@ kek:
   # and worker.auth.mountPath (render fails closed if parent directories match or nest).
   # Note: unbak-server loads UNBAK_KEK_FILE via FileKekProvider::from_env()
   # (falls back to EphemeralKekProvider only when unset; fails closed at startup
-  # if configured and unreadable or invalid); unbak-worker still ignores UNBAK_KEK_FILE.
+  # if configured and unreadable or invalid); unbak-worker loads --kek-file or
+  # UNBAK_KEK_FILE for worker-side credential probes (ADR 0008).
   mountPath: "/run/secrets/unbak/kek/kek.json"
   # 288 decimal (0440 octal, -r--r-----): readable by non-root UID 65532 via
   # fsGroup: 65532 when Kubernetes mounts Secret files owned by root:<fsGroup>.
@@ -104,7 +105,7 @@ server:
       existingSecretName: ""
       passwordKey: "password"
       # Mounted read-only from parent directory (no subPath) in a sibling directory
-      # separate from kek.mountPath, approver.mountPath, and worker.auth.mountPath.
+      # separate from kek.mountPath, approver.mountPath, worker.mountPath, and worker.auth.mountPath.
       mountPath: "/run/secrets/unbak/bootstrap-admin/password"
       # 288 decimal (0440 octal, -r--r-----): readable by UID 65532 via fsGroup: 65532.
       defaultMode: 288
@@ -114,6 +115,18 @@ server:
       existingSecretName: ""
       passwordKey: "password"
       mountPath: "/run/secrets/unbak/bootstrap-approver/password"
+      defaultMode: 288
+    worker:
+      # Optional (recommended): dedicated worker account with the built-in Operator role
+      # (catalog:read, connections:manage, pipelines:manage, pipelines:dry_run, runs:execute,
+      # notifications:manage).
+      # Set existingSecretName to a pre-created Secret holding the worker password (a separate
+      # Secret from worker.auth.existingSecretName per Risk R7, holding the same password).
+      # When set and worker.auth.username is empty, workers sign in as this user.
+      user: "worker"
+      existingSecretName: ""
+      passwordKey: "password"
+      mountPath: "/run/secrets/unbak/bootstrap-worker/password"
       defaultMode: 288
 
   # Built from the in-repo distroless Dockerfile (`--target unbak-server`,
@@ -291,9 +304,10 @@ worker:
     #   bearer token and re-authenticates automatically on HTTP 401.
     # - "tokenFile": passes --token-file for externally minted ML-DSA-65 tokens.
     mode: "credentials"
-    # Control-plane username used when mode is "credentials" (must hold runs:execute,
-    # e.g. Operator or Admin role).
-    username: "admin"
+    # Control-plane username used when mode is "credentials" (must hold runs:execute).
+    # Empty (default): server.bootstrap.worker.user when server.bootstrap.worker.existingSecretName
+    # is set, otherwise "admin" (the previous default, kept so existing releases upgrade cleanly).
+    username: ""
     existingSecretName: ""
     # Secret key holding the password (when mode="credentials") or bearer token
     # (when mode="tokenFile"). When empty, defaults to "password" for credentials

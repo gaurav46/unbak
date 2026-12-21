@@ -1,0 +1,69 @@
+import { screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it } from 'vitest';
+import { renderAppAs } from '../test/renderApp';
+
+describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
+  it('renders seeded channels and deliveries, creates a signed webhook, and sends a test notification', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    const alertsTab = await screen.findByRole('tab', { name: /alert channels & webhooks/i });
+    await user.click(alertsTab);
+
+    // Seeded channels & deliveries load
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    expect(await within(channelsRegion).findByText('Slack #data-platform-ops')).toBeInTheDocument();
+    expect(within(channelsRegion).getByText('PagerDuty Security Webhook')).toBeInTheDocument();
+
+    const deliveriesRegion = screen.getByRole('region', {
+      name: /recent notification deliveries/i,
+    });
+    expect(await within(deliveriesRegion).findByText('502 Failed')).toBeInTheDocument();
+
+    // Validation blocks plain http:// URL
+    const formRegion = screen.getByRole('region', { name: /new alert channel/i });
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+    await user.type(within(formRegion).getByLabelText(/^name$/i), 'Ops SIEM Webhook');
+    await user.type(
+      within(formRegion).getByLabelText(/endpoint url/i),
+      'http://siem.example.com/ingest',
+    );
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+    expect(
+      await within(formRegion).findByText(/endpoint url must start with https:\/\//i),
+    ).toBeInTheDocument();
+
+    // Fix URL to https:// and save
+    const urlInput = within(formRegion).getByLabelText(/endpoint url/i);
+    await user.clear(urlInput);
+    await user.type(urlInput, 'https://siem.example.com/ingest');
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+
+    expect(
+      await within(formRegion).findByText(/saved alert channel "ops siem webhook"/i),
+    ).toBeInTheDocument();
+    expect(await within(channelsRegion).findByText('Ops SIEM Webhook')).toBeInTheDocument();
+
+    // Trigger Send test on the first channel and verify delivery feedback + Test pill
+    const testButtons = within(channelsRegion).getAllByRole('button', { name: /send test/i });
+    await user.click(testButtons[0]!);
+    expect(
+      await within(channelsRegion).findByText(/test notification delivered/i),
+    ).toBeInTheDocument();
+    expect(await within(deliveriesRegion).findByText('Test')).toBeInTheDocument();
+  });
+
+  it('defaults Operator directly to Alert Channels & Webhooks when they hold notifications:manage without audit:read', async () => {
+    renderAppAs('riley.operator', 'security');
+
+    const alertsTab = await screen.findByRole('tab', { name: /alert channels & webhooks/i });
+    expect(alertsTab).toHaveAttribute('aria-selected', 'true');
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    expect(await within(channelsRegion).findByText('Slack #data-platform-ops')).toBeInTheDocument();
+  });
+});

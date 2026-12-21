@@ -12,11 +12,12 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **Never streams raw row data.** Sample values are stored masked; unmasking requires the
   `samples:unmask` permission, a non-empty business justification, and writes both `sample_access`
   and `audit_log`.
-- **Granular 17-permission RBAC, custom roles & overrides (ADR 0012):** every endpoint enforces a
+- **Granular 18-permission RBAC, custom roles & overrides (ADR 0012):** every endpoint enforces a
   specific colon-namespaced `Permission` (`catalog:read`, `connections:manage`, `docs:write`,
   `classifications:review`, `classifications:rules_manage`, `samples:view_masked`, `samples:unmask`,
   `policies:author`, `policies:approve`, `pipelines:manage`, `pipelines:dry_run`, `runs:execute`,
-  `keys:read`, `keys:manage`, `audit:read`, `users:manage`, `roles:manage`). Five built-in roles
+  `keys:read`, `keys:manage`, `audit:read`, `users:manage`, `roles:manage`, `notifications:manage`).
+  Five built-in roles
   (`viewer`, `data_steward`, `approver`, `operator`, `admin`) preserve separation-of-duties defaults,
   while `/api/users`, `/api/roles`, and `/api/permissions` support custom roles and per-user
   `grant`/`deny` overrides (`deny` always wins). Custom classification rule packs are managed via
@@ -39,7 +40,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - **Bootstrap separation of duties:** `--bootstrap-admin-user` / `--bootstrap-admin-password-file`
     provisions an initial admin without `policies:approve` or `samples:unmask`;
     `--bootstrap-approver-user` / `--bootstrap-approver-password-file` provisions an initial
-    `approver` account via CLI bootstrap (each user/password-file pair is enforced by `clap`).
+    `approver` account; `--bootstrap-worker-user` / `--bootstrap-worker-password-file` provisions a
+    worker service account with the built-in `operator` role (`catalog:read`, `connections:manage`,
+    `pipelines:manage`, `pipelines:dry_run`, `runs:execute`, and `notifications:manage`; narrower
+    than the bootstrap admin, but not limited to `runs:execute`) via CLI bootstrap (each
+    user/password-file pair is enforced by `clap`).
   - **Last-active-admin protection:** refuses mutations that would leave zero active users holding
     both `users:manage` and `roles:manage`.
   - **Self-lockout protection:** admins cannot deactivate/delete themselves or strip their own
@@ -67,11 +72,12 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     exceeding the authenticated or per-user cap receive a `too_many_requests` error frame and close
     with RFC 6455 code `1013` (`WS_CLOSE_TRY_AGAIN_LATER`).
   - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
-    (`tokio::sync::broadcast`) filters all 38 event kinds per subscriber's effective permissions
-    (including `discovery_job_updated`, `schema_drift_detected`, `pipeline_updated`,
-    `pipeline_deleted`, and `classification_rule_pack_{created,updated,deleted}`, routing
-    `key_created` and `key_rotated` to the `"keys"` console screen and `pqc_keys_rotated` to
-    `"users"`), never emits sample values or secrets, performs full `ML-DSA-65` verification on
+    (`tokio::sync::broadcast`) filters all 43 event kinds per subscriber's effective permissions
+    (including `discovery_job_updated`, `probe_job_updated`, `schema_drift_detected`,
+    `policy_updated`, `policy_archived`, `policy_restored`, `pipeline_updated`,
+    `pipeline_deleted`, and `classification_rule_pack_{created,updated,deleted}`, carrying typed
+    `route_context` deep-link metadata and routing `key_created` / `key_rotated` to `"keys"` and
+    `pqc_keys_rotated` to `"users"`), never emits sample values or secrets, performs full `ML-DSA-65` verification on
     initial auth and in-band `Auth` rotations, and re-validates steady-state sessions in O(1) via
     the stored SHA-256 `token_hash` on targeted auth mutations (with `RoleUpdated`/`RoleDeleted`
     scoped to assigned users), `RecvError::Lagged` (before `Resync`), `Ping`, and periodic
@@ -180,6 +186,10 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **Immutable policy versions:** once approved, policy versions cannot be mutated.
   - `GET /api/policies/{id}/versions` (`catalog:read`) lists versions for a policy ordered by
     `version DESC` with an optional `state` filter (`draft`, `in_review`, `approved`, `retired`, `rejected`).
+  - `GET /api/approvals/queue` (`catalog:read`) returns server-aggregated `ApprovalQueueEntry`
+    records (`policy`, `current`, and optional `previous` `PolicyExport` bundles) under a single
+    read lock, supporting `show_all`, repeatable `include_policy_id`, and `version_id` deep-link
+    resolution.
 - **Append-only PQC-signed hash-chained audit log:** every mutating endpoint appends a SHA-256
   hash-chained entry with a detached FIPS 204 `ML-DSA-65` signature verifiable via
   [`audit::verify_chain_with_pqc`] and `GET /api/audit/verify`.

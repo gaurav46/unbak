@@ -3,6 +3,8 @@ import { useId, useRef, type KeyboardEvent, type ReactNode } from 'react';
 export interface TabItem<T extends string> {
   id: T;
   label: string;
+  icon?: ReactNode;
+  badge?: ReactNode;
 }
 
 export interface TabsProps<T extends string> {
@@ -11,6 +13,7 @@ export interface TabsProps<T extends string> {
   onTabChange: (tabId: T) => void;
   ariaLabel: string;
   renderPanel: (tabId: T) => ReactNode;
+  renderHeader?: (tabList: ReactNode) => ReactNode;
   className?: string;
   tabListClassName?: string;
   panelClassName?: string;
@@ -22,6 +25,7 @@ export function Tabs<T extends string>({
   onTabChange,
   ariaLabel,
   renderPanel,
+  renderHeader,
   className = 'space-y-5',
   tabListClassName = 'flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2',
   panelClassName,
@@ -63,42 +67,48 @@ export function Tabs<T extends string>({
     tabRefs.current.get(nextTab.id)?.focus();
   };
 
+  const tabList = (
+    <div role="tablist" aria-label={ariaLabel} className={tabListClassName}>
+      {tabs.map((tab, index) => {
+        const selected = tab.id === resolvedActiveTab;
+        const tabId = `${baseId}-tab-${tab.id}`;
+        const panelId = `${baseId}-panel-${tab.id}`;
+        return (
+          <button
+            key={tab.id}
+            ref={(el) => {
+              if (el) {
+                tabRefs.current.set(tab.id, el);
+              } else {
+                tabRefs.current.delete(tab.id);
+              }
+            }}
+            id={tabId}
+            type="button"
+            role="tab"
+            aria-selected={selected}
+            aria-controls={panelId}
+            tabIndex={selected ? 0 : -1}
+            onClick={() => onTabChange(tab.id)}
+            onKeyDown={(event) => handleKeyDown(event, index)}
+            className={`inline-flex items-center gap-1.5 min-h-11 sm:min-h-9 rounded-full px-4 py-1.5 text-sm font-semibold transition-colors ${
+              selected
+                ? 'bg-indigo-600 text-white'
+                : 'bg-white border border-outline text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            {tab.icon}
+            {tab.label}
+            {tab.badge}
+          </button>
+        );
+      })}
+    </div>
+  );
+
   return (
     <div className={className}>
-      <div role="tablist" aria-label={ariaLabel} className={tabListClassName}>
-        {tabs.map((tab, index) => {
-          const selected = tab.id === resolvedActiveTab;
-          const tabId = `${baseId}-tab-${tab.id}`;
-          const panelId = `${baseId}-panel-${tab.id}`;
-          return (
-            <button
-              key={tab.id}
-              ref={(el) => {
-                if (el) {
-                  tabRefs.current.set(tab.id, el);
-                } else {
-                  tabRefs.current.delete(tab.id);
-                }
-              }}
-              id={tabId}
-              type="button"
-              role="tab"
-              aria-selected={selected}
-              aria-controls={panelId}
-              tabIndex={selected ? 0 : -1}
-              onClick={() => onTabChange(tab.id)}
-              onKeyDown={(event) => handleKeyDown(event, index)}
-              className={`min-h-11 sm:min-h-9 rounded-full px-4 py-1.5 text-sm font-semibold transition-colors ${
-                selected
-                  ? 'bg-indigo-600 text-white'
-                  : 'bg-white border border-outline text-slate-700 hover:bg-slate-50'
-              }`}
-            >
-              {tab.label}
-            </button>
-          );
-        })}
-      </div>
+      {renderHeader ? renderHeader(tabList) : tabList}
 
       <div>
         {tabs.map((tab) => {

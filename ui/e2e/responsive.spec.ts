@@ -177,7 +177,7 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
           .getByRole('link', { name: /account & api tokens/i })
           .click();
       } else {
-        await page.getByRole('button', { name: /^account menu for casey\.admin$/i }).click();
+        await page.getByRole('button', { name: /^casey\.admin account menu$/i }).click();
         await page
           .getByRole('menu', { name: /^account menu$/i })
           .getByRole('menuitem', { name: /account & api tokens/i })

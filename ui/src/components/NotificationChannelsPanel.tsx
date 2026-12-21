@@ -1,0 +1,913 @@
+import { useRef, useState, type FormEvent } from 'react';
+import {
+  AlertTriangle,
+  Bell,
+  CheckCircle2,
+  Edit3,
+  Globe,
+  Lock,
+  MessageSquare,
+  Plus,
+  RefreshCw,
+  Send,
+  ShieldAlert,
+  Trash2,
+} from 'lucide-react';
+import { errorMessage } from '../api/client';
+import {
+  useCreateNotificationChannel,
+  useDeleteNotificationChannel,
+  useKeys,
+  useNotificationChannels,
+  useNotificationDeliveries,
+  useTestNotificationChannel,
+  useUpdateNotificationChannel,
+} from '../api/hooks';
+import type {
+  NotificationChannel,
+  NotificationChannelKind,
+  NotificationDelivery,
+  NotificationDeliveryStatus,
+  RealtimeEventKind,
+} from '../api/types';
+import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
+import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
+import { QueryErrorBanner } from './QueryErrorBanner';
+import { useSession } from '../context/SessionContext';
+import { formatTimestamp } from '../lib/format';
+
+interface EventOption {
+  kind: RealtimeEventKind;
+  label: string;
+  description: string;
+}
+
+const PRIMARY_EVENT_OPTIONS: readonly EventOption[] = [
+  {
+    kind: 'run_failed',
+    label: 'Run failed',
+    description: 'Terminal partition or pipeline execution failure',
+  },
+  {
+    kind: 'run_aborted',
+    label: 'Run aborted',
+    description: 'Operator-initiated abort of an active pipeline run',
+  },
+  {
+    kind: 'schema_drift_detected',
+    label: 'Schema drift detected',
+    description: 'Source schema changes affecting governed tables or policies',
+  },
+  {
+    kind: 'policy_version_submitted',
+    label: 'Policy version submitted',
+    description: 'New policy version submitted for four-eyes review',
+  },
+];
+
+const ADDITIONAL_EVENT_OPTIONS: readonly EventOption[] = [
+  {
+    kind: 'run_committed',
+    label: 'Run committed',
+    description: 'De-identified run committed with compliance report',
+  },
+  {
+    kind: 'policy_version_approved',
+    label: 'Policy version approved',
+    description: 'Four-eyes approval recorded for a policy version',
+  },
+  {
+    kind: 'policy_version_rejected',
+    label: 'Policy version rejected',
+    description: 'Policy version rejected during four-eyes review',
+  },
+  {
+    kind: 'sample_unmasked',
+    label: 'Sample unmasked',
+    description: 'Audited unmask of a masked column sample',
+  },
+  {
+    kind: 'pqc_keys_rotated',
+    label: 'PQC keys rotated',
+    description: 'ML-KEM-768 or ML-DSA-65 control-plane key rotation',
+  },
+];
+
+const ALL_EVENT_LABELS: ReadonlyMap<RealtimeEventKind, string> = new Map(
+  [...PRIMARY_EVENT_OPTIONS, ...ADDITIONAL_EVENT_OPTIONS].map((opt) => [opt.kind, opt.label]),
+);
+
+function eventKindLabel(kind: RealtimeEventKind): string {
+  return ALL_EVENT_LABELS.get(kind) ?? kind.replaceAll('_', ' ');
+}
+
+function channelKindLabel(kind: NotificationChannelKind): string {
+  return kind === 'slack_webhook' ? 'Slack webhook' : 'Generic HTTPS';
+}
+
+function maskUrlForDisplay(url: string): string {
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname.endsWith('hooks.slack.com') && parsed.pathname.startsWith('/services/')) {
+      const parts = parsed.pathname.split('/').filter(Boolean);
+      if (parts.length >= 4) {
+        return `${parsed.origin}/services/${parts[1]}/${parts[2]}/••••••`;
+      }
+    }
+    return url;
+  } catch {
+    return url;
+  }
+}
+
+function deliveryStatusBadge(delivery: NotificationDelivery): {
+  label: string;
+  className: string;
+  Icon: typeof CheckCircle2;
+} {
+  const status: NotificationDeliveryStatus = delivery.status;
+  if (status === 'delivered') {
+    const code = delivery.http_status ?? 200;
+    return {
+      label: `${code} OK`,
+      className: 'border-emerald-200 bg-emerald-50 text-emerald-800',
+      Icon: CheckCircle2,
+    };
+  }
+  if (status === 'blocked') {
+    return {
+      label: delivery.http_status ? `Blocked (${delivery.http_status})` : 'Blocked (SSRF)',
+      className: 'border-amber-200 bg-amber-50 text-amber-900',
+      Icon: ShieldAlert,
+    };
+  }
+  return {
+    label: delivery.http_status ? `${delivery.http_status} Failed` : 'Failed',
+    className: 'border-rose-200 bg-rose-50 text-rose-800',
+    Icon: AlertTriangle,
+  };
+}
+
+export function NotificationChannelsPanel() {
+  const { hasPermission } = useSession();
+  const canReadKeys = hasPermission('keys:read');
+
+  const channelsQuery = useNotificationChannels(true);
+  const keysQuery = useKeys(canReadKeys);
+  const [deliveryChannelFilter, setDeliveryChannelFilter] = useState('');
+  const deliveriesQuery = useNotificationDeliveries(true, {
+    ...(deliveryChannelFilter ? { channel_id: deliveryChannelFilter } : {}),
+    limit: 50,
+  });
+
+  const createChannel = useCreateNotificationChannel();
+  const updateChannel = useUpdateNotificationChannel();
+  const deleteChannel = useDeleteNotificationChannel();
+  const testChannel = useTestNotificationChannel();
+
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [kind, setKind] = useState<NotificationChannelKind>('slack_webhook');
+  const [name, setName] = useState('');
+  const [url, setUrl] = useState('');
+  const [secretId, setSecretId] = useState('');
+  const [enabled, setEnabled] = useState(true);
+  const [selectedEvents, setSelectedEvents] = useState<RealtimeEventKind[]>([
+    'run_failed',
+    'schema_drift_detected',
+  ]);
+  const [showMoreEvents, setShowMoreEvents] = useState(false);
+
+  const [formFeedback, setFormFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
+    null,
+  );
+  const [channelFeedback, setChannelFeedback] = useState<{
+    kind: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+  const [testingChannelId, setTestingChannelId] = useState<string | null>(null);
+  const [togglingChannelId, setTogglingChannelId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const channels = channelsQuery.data ?? [];
+  const deliveries = deliveriesQuery.data ?? [];
+  const secrets = keysQuery.data ?? [];
+
+  const resetFormToNew = () => {
+    setEditingId(null);
+    setKind('slack_webhook');
+    setName('');
+    setUrl('');
+    setSecretId('');
+    setEnabled(true);
+    setSelectedEvents(['run_failed', 'schema_drift_detected']);
+    setFormFeedback(null);
+    nameInputRef.current?.focus();
+  };
+
+  const loadChannelForEdit = (channel: NotificationChannel) => {
+    setEditingId(channel.id);
+    setKind(channel.kind);
+    setName(channel.name);
+    setUrl(channel.url);
+    setSecretId(channel.secret_id ?? '');
+    setEnabled(channel.enabled);
+    setSelectedEvents([...channel.events]);
+    if (channel.events.some((ev) => ADDITIONAL_EVENT_OPTIONS.some((opt) => opt.kind === ev))) {
+      setShowMoreEvents(true);
+    }
+    setFormFeedback(null);
+    nameInputRef.current?.focus();
+  };
+
+  const toggleEvent = (eventKind: RealtimeEventKind) => {
+    setSelectedEvents((prev) =>
+      prev.includes(eventKind) ? prev.filter((item) => item !== eventKind) : [...prev, eventKind],
+    );
+  };
+
+  const handleSubmit = async (ev: FormEvent) => {
+    ev.preventDefault();
+    setFormFeedback(null);
+
+    const trimmedName = name.trim();
+    const trimmedUrl = url.trim();
+    if (!trimmedName) {
+      setFormFeedback({ kind: 'err', text: 'Channel name is required.' });
+      return;
+    }
+    if (!trimmedUrl.startsWith('https://')) {
+      setFormFeedback({
+        kind: 'err',
+        text: 'Endpoint URL must start with https:// (plain HTTP is blocked in production).',
+      });
+      return;
+    }
+    if (selectedEvents.length === 0) {
+      setFormFeedback({ kind: 'err', text: 'Select at least one subscribed event.' });
+      return;
+    }
+
+    const effectiveSecretId = kind === 'generic_webhook' && secretId ? secretId : null;
+
+    try {
+      if (editingId) {
+        await updateChannel.mutateAsync({
+          id: editingId,
+          body: {
+            name: trimmedName,
+            kind,
+            url: trimmedUrl,
+            events: selectedEvents,
+            enabled,
+            secret_id: effectiveSecretId,
+          },
+        });
+        setFormFeedback({ kind: 'ok', text: `Updated alert channel "${trimmedName}".` });
+        setEditingId(null);
+        setName('');
+        setUrl('');
+        setSecretId('');
+        setSelectedEvents(['run_failed', 'schema_drift_detected']);
+      } else {
+        await createChannel.mutateAsync({
+          name: trimmedName,
+          kind,
+          url: trimmedUrl,
+          events: selectedEvents,
+          enabled,
+          secret_id: effectiveSecretId,
+        });
+        setFormFeedback({ kind: 'ok', text: `Saved alert channel "${trimmedName}".` });
+        setName('');
+        setUrl('');
+        setSecretId('');
+        setSelectedEvents(['run_failed', 'schema_drift_detected']);
+      }
+    } catch (err) {
+      setFormFeedback({ kind: 'err', text: errorMessage(err) });
+    }
+  };
+
+  const handleToggleEnabled = async (channel: NotificationChannel) => {
+    setChannelFeedback(null);
+    setTogglingChannelId(channel.id);
+    try {
+      await updateChannel.mutateAsync({
+        id: channel.id,
+        body: { enabled: !channel.enabled },
+      });
+      setChannelFeedback({
+        kind: 'ok',
+        text: `${channel.name} ${!channel.enabled ? 'enabled' : 'paused'}.`,
+      });
+    } catch (err) {
+      setChannelFeedback({ kind: 'err', text: errorMessage(err) });
+    } finally {
+      setTogglingChannelId(null);
+    }
+  };
+
+  const handleSendTest = async (channel: NotificationChannel) => {
+    setChannelFeedback(null);
+    setTestingChannelId(channel.id);
+    try {
+      const delivery = await testChannel.mutateAsync(channel.id);
+      if (delivery.status === 'delivered') {
+        setChannelFeedback({
+          kind: 'ok',
+          text: `Test notification delivered to "${channel.name}" (HTTP ${delivery.http_status ?? 200}).`,
+        });
+      } else {
+        setChannelFeedback({
+          kind: 'err',
+          text: `Test notification to "${channel.name}" ${delivery.status}${delivery.error_detail ? `: ${delivery.error_detail}` : ''}.`,
+        });
+      }
+    } catch (err) {
+      setChannelFeedback({ kind: 'err', text: errorMessage(err) });
+    } finally {
+      setTestingChannelId(null);
+    }
+  };
+
+  const handleDelete = async (channel: NotificationChannel) => {
+    setChannelFeedback(null);
+    try {
+      await deleteChannel.mutateAsync(channel.id);
+      if (editingId === channel.id) {
+        resetFormToNew();
+      }
+      setConfirmDeleteId(null);
+      setChannelFeedback({ kind: 'ok', text: `Deleted alert channel "${channel.name}".` });
+    } catch (err) {
+      setChannelFeedback({ kind: 'err', text: errorMessage(err) });
+    }
+  };
+
+  const isSaving = createChannel.isPending || updateChannel.isPending;
+
+  return (
+    <div className="space-y-5">
+      {/* Main 12-column configuration split */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        {/* Left 7 columns: Configured Channels */}
+        <section
+          aria-label="Configured alert channels"
+          className="lg:col-span-7 rounded-2xl border border-slate-200 bg-white p-5 space-y-4 shadow-xs"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">Configured Channels</h2>
+              <p className="text-xs text-slate-600 mt-0.5">
+                Outbound Slack and HTTPS webhook targets dispatched even when no browser is open.
+              </p>
+            </div>
+            <OutlinedButton
+              onClick={resetFormToNew}
+              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              Add channel
+            </OutlinedButton>
+          </div>
+
+          <LiveStatusRegion
+            message={channelFeedback?.text ?? null}
+            tone={channelFeedback?.kind === 'err' ? 'error' : 'success'}
+            className="text-xs"
+            onDismiss={() => setChannelFeedback(null)}
+          />
+
+          {channelsQuery.isLoading ? (
+            <LoadingStatus className="text-xs text-slate-600">
+              Loading alert channels…
+            </LoadingStatus>
+          ) : channelsQuery.isError ? (
+            <QueryErrorBanner
+              title="Could not load alert channels"
+              error={channelsQuery.error}
+              onRetry={() => void channelsQuery.refetch()}
+            />
+          ) : channels.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 px-5 py-8 text-center">
+              <Bell className="mx-auto h-6 w-6 text-slate-400" aria-hidden="true" />
+              <p className="mt-2 text-sm font-medium text-slate-800">No alert channels yet</p>
+              <p className="mt-1 text-xs text-slate-500">
+                Add a Slack incoming webhook or HMAC-signed HTTPS endpoint on the right to receive
+                real-time run failure, schema drift, and approval alerts.
+              </p>
+            </div>
+          ) : (
+            <ul className="space-y-3" aria-label="Configured alert channels list">
+              {channels.map((channel) => {
+                const isSlack = channel.kind === 'slack_webhook';
+                const isTesting = testingChannelId === channel.id;
+                const isToggling = togglingChannelId === channel.id;
+                const isEditing = editingId === channel.id;
+                const isConfirmingDelete = confirmDeleteId === channel.id;
+
+                return (
+                  <li
+                    key={channel.id}
+                    className={`rounded-xl border p-4 transition-colors ${
+                      isEditing
+                        ? 'border-indigo-300 bg-indigo-50/30'
+                        : 'border-slate-200 bg-slate-50/40'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white border border-slate-200 text-slate-700">
+                            {isSlack ? (
+                              <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                            ) : (
+                              <Globe className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                          </span>
+                          <span className="text-sm font-semibold text-slate-900 break-words">
+                            {channel.name}
+                          </span>
+                          <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                            {channelKindLabel(channel.kind)}
+                          </span>
+                          {channel.secret_id && (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+                              <Lock className="h-3 w-3" aria-hidden="true" />
+                              HMAC-SHA256 signed
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="font-mono text-xs text-slate-600 break-all">
+                          {maskUrlForDisplay(channel.url)}
+                        </div>
+
+                        <div className="flex flex-wrap gap-1.5 pt-0.5">
+                          {channel.events.map((ev) => (
+                            <span
+                              key={ev}
+                              className="rounded-md bg-white border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-700"
+                            >
+                              {eventKindLabel(ev)}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={channel.enabled}
+                          aria-label={`Enable ${channel.name}`}
+                          disabled={isToggling}
+                          onClick={() => void handleToggleEnabled(channel)}
+                          className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50 ${
+                            channel.enabled ? 'bg-indigo-600' : 'bg-slate-300'
+                          }`}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform ${
+                              channel.enabled ? 'translate-x-5' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/80 pt-3">
+                      <span className="text-[11px] text-slate-500">
+                        {channel.enabled ? 'Active' : 'Paused'} · Updated{' '}
+                        {formatTimestamp(channel.updated_at)}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <OutlinedButton
+                          className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs"
+                          disabled={isTesting}
+                          onClick={() => void handleSendTest(channel)}
+                        >
+                          <Send className="h-3 w-3" aria-hidden="true" />
+                          {isTesting ? 'Sending…' : 'Send test'}
+                        </OutlinedButton>
+                        <OutlinedButton
+                          className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs"
+                          onClick={() => loadChannelForEdit(channel)}
+                        >
+                          <Edit3 className="h-3 w-3" aria-hidden="true" />
+                          Edit
+                        </OutlinedButton>
+                        {isConfirmingDelete ? (
+                          <div className="inline-flex items-center gap-1">
+                            <ActionButton
+                              tone="danger"
+                              className="rounded-lg px-2.5 py-1.5 text-xs"
+                              disabled={deleteChannel.isPending}
+                              onClick={() => void handleDelete(channel)}
+                            >
+                              Confirm delete
+                            </ActionButton>
+                            <OutlinedButton
+                              className="rounded-lg px-2.5 py-1.5 text-xs"
+                              onClick={() => setConfirmDeleteId(null)}
+                            >
+                              Cancel
+                            </OutlinedButton>
+                          </div>
+                        ) : (
+                          <OutlinedButton
+                            className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs"
+                            aria-label={`Delete ${channel.name}`}
+                            onClick={() => setConfirmDeleteId(channel.id)}
+                          >
+                            <Trash2 className="h-3 w-3 text-rose-600" aria-hidden="true" />
+                            Delete
+                          </OutlinedButton>
+                        )}
+                      </div>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+
+        {/* Right 5 columns: New / Edit Alert Channel Form */}
+        <section
+          aria-label={editingId ? 'Edit alert channel' : 'New alert channel'}
+          className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-5 space-y-4 shadow-xs"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">
+                {editingId ? 'Edit Alert Channel' : 'New Alert Channel'}
+              </h2>
+              <p className="text-xs text-slate-600 mt-0.5">
+                HTTPS-only targets with SSRF protection, no redirects, and metadata-only payloads.
+              </p>
+            </div>
+            {editingId && (
+              <OutlinedButton className="px-2.5 py-1 text-xs" onClick={resetFormToNew}>
+                Cancel edit
+              </OutlinedButton>
+            )}
+          </div>
+
+          <form onSubmit={(ev) => void handleSubmit(ev)} className="space-y-4" noValidate>
+            {/* Kind segmented control */}
+            <fieldset className="space-y-1.5">
+              <legend className="text-xs font-semibold text-slate-700">Target type</legend>
+              <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1">
+                <button
+                  type="button"
+                  aria-pressed={kind === 'slack_webhook'}
+                  onClick={() => setKind('slack_webhook')}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    kind === 'slack_webhook'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                  Slack webhook
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={kind === 'generic_webhook'}
+                  onClick={() => setKind('generic_webhook')}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    kind === 'generic_webhook'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Globe className="h-3.5 w-3.5" aria-hidden="true" />
+                  Generic HTTPS
+                </button>
+              </div>
+            </fieldset>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="notif-channel-name"
+                className="block text-xs font-semibold text-slate-700"
+              >
+                Name
+              </label>
+              <TextInput
+                ref={nameInputRef}
+                id="notif-channel-name"
+                value={name}
+                onChange={(ev) => setName(ev.target.value)}
+                className="w-full rounded-lg px-3 py-2 text-xs"
+                placeholder={
+                  kind === 'slack_webhook'
+                    ? 'e.g. Slack #data-platform-ops'
+                    : 'e.g. PagerDuty Security Webhook'
+                }
+                required
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="notif-channel-url"
+                className="block text-xs font-semibold text-slate-700"
+              >
+                Endpoint URL
+              </label>
+              <TextInput
+                id="notif-channel-url"
+                type="url"
+                value={url}
+                onChange={(ev) => setUrl(ev.target.value)}
+                className="w-full rounded-lg px-3 py-2 text-xs"
+                placeholder={
+                  kind === 'slack_webhook'
+                    ? 'https://hooks.slack.com/services/T000/B000/XXX'
+                    : 'https://hooks.example.com/unbak-alerts'
+                }
+                required
+              />
+              <p className="text-[11px] text-slate-500">
+                Must use <code className="font-mono">https://</code>. Loopback, link-local,
+                metadata, and private IPs are blocked by server policy.
+              </p>
+            </div>
+
+            {kind === 'generic_webhook' && (
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="notif-channel-secret"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Signing secret (HMAC-SHA256)
+                </label>
+                {canReadKeys ? (
+                  <Select
+                    id="notif-channel-secret"
+                    value={secretId}
+                    onChange={(ev) => setSecretId(ev.target.value)}
+                    className="w-full rounded-lg px-3 py-2 text-xs"
+                  >
+                    <option value="">None (unsigned)</option>
+                    {secrets.map((sec) => (
+                      <option key={sec.id} value={sec.id}>
+                        {sec.name} ({sec.purpose})
+                      </option>
+                    ))}
+                  </Select>
+                ) : (
+                  <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                    Envelope-encrypted signing secrets require{' '}
+                    <code className="font-mono text-[11px]">keys:read</code> to browse.
+                  </p>
+                )}
+                <p className="text-[11px] text-slate-500">
+                  Adds <code className="font-mono">X-Unbak-Timestamp</code> and{' '}
+                  <code className="font-mono">X-Unbak-Signature-256</code> headers.
+                </p>
+              </div>
+            )}
+
+            <fieldset className="space-y-2">
+              <legend className="text-xs font-semibold text-slate-700">Events</legend>
+              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+                {PRIMARY_EVENT_OPTIONS.map((opt) => {
+                  const inputId = `notif-event-${opt.kind}`;
+                  return (
+                    <div key={opt.kind} className="flex items-start gap-2.5 select-none">
+                      <Checkbox
+                        id={inputId}
+                        checked={selectedEvents.includes(opt.kind)}
+                        onChange={() => toggleEvent(opt.kind)}
+                        className="mt-0.5"
+                      />
+                      <label htmlFor={inputId} className="min-w-0 cursor-pointer">
+                        <span className="block text-xs font-medium text-slate-900">
+                          {opt.label}
+                        </span>
+                        <span className="block text-[11px] text-slate-500">{opt.description}</span>
+                      </label>
+                    </div>
+                  );
+                })}
+
+                {showMoreEvents &&
+                  ADDITIONAL_EVENT_OPTIONS.map((opt) => {
+                    const inputId = `notif-event-${opt.kind}`;
+                    return (
+                      <div key={opt.kind} className="flex items-start gap-2.5 select-none">
+                        <Checkbox
+                          id={inputId}
+                          checked={selectedEvents.includes(opt.kind)}
+                          onChange={() => toggleEvent(opt.kind)}
+                          className="mt-0.5"
+                        />
+                        <label htmlFor={inputId} className="min-w-0 cursor-pointer">
+                          <span className="block text-xs font-medium text-slate-900">
+                            {opt.label}
+                          </span>
+                          <span className="block text-[11px] text-slate-500">
+                            {opt.description}
+                          </span>
+                        </label>
+                      </div>
+                    );
+                  })}
+
+                <button
+                  type="button"
+                  onClick={() => setShowMoreEvents((prev) => !prev)}
+                  className="text-xs font-semibold text-indigo-700 hover:underline pt-1"
+                >
+                  {showMoreEvents ? 'Hide additional events' : 'Show more events…'}
+                </button>
+              </div>
+            </fieldset>
+
+            <label
+              htmlFor="notif-channel-enabled"
+              className="flex items-center gap-2 cursor-pointer select-none"
+            >
+              <Checkbox
+                id="notif-channel-enabled"
+                checked={enabled}
+                onChange={(ev) => setEnabled(ev.target.checked)}
+              />
+              <span className="text-xs font-medium text-slate-700">Enable channel immediately</span>
+            </label>
+
+            <LiveStatusRegion
+              message={formFeedback?.text ?? null}
+              tone={formFeedback?.kind === 'err' ? 'error' : 'success'}
+              className="text-xs"
+              onDismiss={() => setFormFeedback(null)}
+            />
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              {editingId && (
+                <OutlinedButton className="rounded-lg px-3.5 py-2 text-xs" onClick={resetFormToNew}>
+                  Cancel
+                </OutlinedButton>
+              )}
+              <ActionButton
+                type="submit"
+                className="rounded-lg px-4 py-2 text-xs"
+                disabled={isSaving}
+              >
+                {isSaving
+                  ? editingId
+                    ? 'Updating…'
+                    : 'Saving…'
+                  : editingId
+                    ? 'Update channel'
+                    : 'Save channel'}
+              </ActionButton>
+            </div>
+          </form>
+        </section>
+      </div>
+
+      {/* Bottom full-width Recent Deliveries card */}
+      <section
+        aria-label="Recent notification deliveries"
+        className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4 shadow-xs"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">Recent Deliveries</h2>
+            <p className="text-xs text-slate-600 mt-0.5">
+              Bounded delivery audit of recent webhook and Slack dispatches (up to 3 exponential
+              retries on transient errors).
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Select
+              aria-label="Filter deliveries by channel"
+              value={deliveryChannelFilter}
+              onChange={(ev) => setDeliveryChannelFilter(ev.target.value)}
+              className="w-52 rounded-lg px-2.5 py-1.5 text-xs"
+            >
+              <option value="">All channels</option>
+              {channels.map((ch) => (
+                <option key={ch.id} value={ch.id}>
+                  {ch.name}
+                </option>
+              ))}
+            </Select>
+            <OutlinedButton
+              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs"
+              disabled={deliveriesQuery.isFetching}
+              onClick={() => void deliveriesQuery.refetch()}
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${deliveriesQuery.isFetching ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              Refresh
+            </OutlinedButton>
+          </div>
+        </div>
+
+        {deliveriesQuery.isLoading ? (
+          <LoadingStatus className="text-xs text-slate-600">
+            Loading recent deliveries…
+          </LoadingStatus>
+        ) : deliveriesQuery.isError ? (
+          <QueryErrorBanner
+            title="Could not load recent deliveries"
+            error={deliveriesQuery.error}
+            onRetry={() => void deliveriesQuery.refetch()}
+          />
+        ) : deliveries.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 py-8 text-center text-xs text-slate-500">
+            No outbound deliveries recorded yet. Use <strong>Send test</strong> on any channel to
+            verify connectivity.
+          </div>
+        ) : (
+          <div className="overflow-x-auto rounded-xl border border-slate-200">
+            <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+              <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                <tr>
+                  <th scope="col" className="px-4 py-2.5">
+                    Timestamp (UTC)
+                  </th>
+                  <th scope="col" className="px-4 py-2.5">
+                    Channel
+                  </th>
+                  <th scope="col" className="px-4 py-2.5">
+                    Event
+                  </th>
+                  <th scope="col" className="px-4 py-2.5">
+                    HTTP Status
+                  </th>
+                  <th scope="col" className="px-4 py-2.5">
+                    Attempts
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 bg-white">
+                {deliveries.map((delivery) => {
+                  const badge = deliveryStatusBadge(delivery);
+                  const BadgeIcon = badge.Icon;
+                  return (
+                    <tr key={delivery.id} className="hover:bg-slate-50/70">
+                      <td className="px-4 py-3 font-mono text-[11px] text-slate-700 whitespace-nowrap">
+                        {formatTimestamp(delivery.attempted_at)}
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="font-medium text-slate-900">{delivery.channel_name}</div>
+                        <div className="text-[11px] text-slate-500">
+                          {channelKindLabel(delivery.channel_kind)}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
+                          <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-800">
+                            {delivery.event_kind}
+                          </span>
+                          {delivery.is_test && (
+                            <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                              Test
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold whitespace-nowrap ${badge.className}`}
+                        >
+                          <BadgeIcon className="h-3 w-3" aria-hidden="true" />
+                          {badge.label}
+                        </span>
+                        {delivery.error_detail && (
+                          <div className="mt-1 max-w-xs text-[11px] text-slate-500 break-words">
+                            {delivery.error_detail}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-slate-700 whitespace-nowrap">
+                        {delivery.attempts}
+                        {delivery.attempts > 1 && (
+                          <span className="ml-1 font-sans text-[11px] text-slate-500">
+                            ({delivery.attempts - 1}{' '}
+                            {delivery.attempts - 1 === 1 ? 'retry' : 'retries'})
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

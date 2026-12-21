@@ -1,18 +1,21 @@
 import {
   keepPreviousData,
   useMutation,
-  useQueries,
   useQuery,
   useQueryClient,
+  type Query,
 } from '@tanstack/react-query';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import { apiCall, apiDownload } from './client';
 import type {
   AbortRunRequest,
   ApprovalDecisionRequest,
+  ApprovalQueueEntry,
+  ClonePolicyRequest,
   CreateApiTokenRequest,
   CreateClassificationRulePackRequest,
   CreateConnectionRequest,
+  CreateNotificationChannelRequest,
   CreatePipelineRequest,
   CreatePolicyRequest,
   CreateRoleRequest,
@@ -27,6 +30,7 @@ import type {
   PolicyVersionState,
   ResetPasswordRequest,
   ResolveSchemaChangeRequest,
+  RetryFailedPartitionsRequest,
   ReviewClassificationRequest,
   RotatePqcKeysRequest,
   RotateSecretRequest,
@@ -41,8 +45,10 @@ import type {
   UnmaskSampleRequest,
   UpdateClassificationRulePackRequest,
   UpdateConnectionRequest,
+  UpdateNotificationChannelRequest,
   UpdatePipelineRequest,
   UpdatePipelineScheduleRequest,
+  UpdatePolicyRequest,
   UpdateRoleRequest,
   UpdateSinkRequest,
   UpdateUserRequest,
@@ -166,6 +172,27 @@ export function useTestSink() {
 export function useTestSinkById() {
   return useMutation({
     mutationFn: (id: string) => apiCall('post', '/sinks/{id}/test', { path: { id } }),
+  });
+}
+
+/**
+ * Poll a worker-dispatched probe job (`GET /api/probe-jobs/{job_id}`) while it is pending or
+ * leased; stops polling once completed or failed.
+ */
+export function useProbeJob(jobId: string | null) {
+  return useQuery({
+    queryKey: ['probe-jobs', jobId],
+    enabled: Boolean(jobId),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/probe-jobs/{job_id}', {
+        path: { job_id: jobId ?? '' },
+        signal,
+      }),
+    refetchInterval: (query) => {
+      const status = query.state.data?.status;
+      if (status === 'completed' || status === 'failed') return false;
+      return 1000;
+    },
   });
 }
 
@@ -412,11 +439,16 @@ export function useDeleteClassificationRulePack() {
 // Policies and approvals
 // ---------------------------------------------------------------------------------------------
 
-export function usePolicies(enabled = true) {
+export function usePolicies(enabled = true, options?: { includeArchived?: boolean }) {
+  const includeArchived = Boolean(options?.includeArchived);
   return useQuery({
-    queryKey: ['policies'],
+    queryKey: includeArchived ? ['policies', 'include-archived'] : ['policies'],
     enabled,
-    queryFn: ({ signal }) => apiCall('get', '/policies', { signal }),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/policies', {
+        query: includeArchived ? { include_archived: true } : undefined,
+        signal,
+      }),
   });
 }
 
@@ -424,13 +456,74 @@ export function useCreatePolicy() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreatePolicyRequest) => apiCall('post', '/policies', { body }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['policies'] }),
+    onSuccess: () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['policies'], exact: true }),
+        queryClient.invalidateQueries({ queryKey: ['approvals', 'queue'] }),
+      ]),
+  });
+}
+
+const IMMUTABLE_POLICY_VERSION_STATES: ReadonlySet<PolicyVersionState> = new Set([
+  'approved',
+  'rejected',
+  'retired',
+]);
+
+function invalidatePolicyListsAndQueue(queryClient: ReturnType<typeof useQueryClient>) {
+  return Promise.all([
+    queryClient.invalidateQueries({ queryKey: ['policies'], exact: true }),
+    queryClient.invalidateQueries({ queryKey: ['policies', 'include-archived'], exact: true }),
+    queryClient.invalidateQueries({ queryKey: ['approvals', 'queue'] }),
+  ]);
+}
+
+export function useUpdatePolicy(policyId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: UpdatePolicyRequest) =>
+      apiCall('patch', '/policies/{id}', { path: { id: policyId }, body }),
+    onSuccess: () => invalidatePolicyListsAndQueue(queryClient),
+  });
+}
+
+export function useClonePolicy() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ sourcePolicyId, body }: { sourcePolicyId: string; body: ClonePolicyRequest }) =>
+      apiCall('post', '/policies/{id}/clone', { path: { id: sourcePolicyId }, body }),
+    onSuccess: () => invalidatePolicyListsAndQueue(queryClient),
+  });
+}
+
+export function useArchivePolicy() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (policyId: string) =>
+      apiCall('post', '/policies/{id}/archive', { path: { id: policyId } }),
+    onSuccess: () => invalidatePolicyListsAndQueue(queryClient),
+  });
+}
+
+export function useRestorePolicy() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (policyId: string) =>
+      apiCall('post', '/policies/{id}/restore', { path: { id: policyId } }),
+    onSuccess: () => invalidatePolicyListsAndQueue(queryClient),
   });
 }
 
 function policyExportQuery(policyId: string, version: number) {
   return {
-    queryKey: ['policies', policyId, 'versions', version],
+    queryKey: ['policies', policyId, 'versions', version] as const,
+    staleTime: (query: Query<PolicyExport>) => {
+      const state = query.state.data?.version.state;
+      if (state && IMMUTABLE_POLICY_VERSION_STATES.has(state)) {
+        return Infinity;
+      }
+      return CONNECTIONS_HYDRATION_STALE_TIME_MS;
+    },
     // `version` must always be explicit: without it the server returns the latest *approved*
     // version, not the latest one.
     queryFn: ({ signal }: { signal: AbortSignal }) =>
@@ -469,7 +562,16 @@ export function useCreatePolicyVersion(policyId: string) {
   return useMutation({
     mutationFn: (definition: PolicyDefinition) =>
       apiCall('post', '/policies/{id}/versions', { path: { id: policyId }, body: { definition } }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['policies'] }),
+    onSuccess: (created) =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['policies'], exact: true }),
+        queryClient.invalidateQueries({ queryKey: ['policies', policyId, 'versions-list'] }),
+        queryClient.invalidateQueries({
+          queryKey: ['policies', policyId, 'versions', created.version],
+          exact: true,
+        }),
+        queryClient.invalidateQueries({ queryKey: ['approvals', 'queue'] }),
+      ]),
   });
 }
 
@@ -480,7 +582,16 @@ export function useSubmitPolicyVersion(policyId: string) {
       apiCall('post', '/policies/{id}/versions/{v}/submit', {
         path: { id: policyId, v: version },
       }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['policies'] }),
+    onSuccess: (_data, version) =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['policies'], exact: true }),
+        queryClient.invalidateQueries({ queryKey: ['policies', policyId, 'versions-list'] }),
+        queryClient.invalidateQueries({
+          queryKey: ['policies', policyId, 'versions', version],
+          exact: true,
+        }),
+        queryClient.invalidateQueries({ queryKey: ['approvals', 'queue'] }),
+      ]),
   });
 }
 
@@ -500,77 +611,83 @@ export function previewPolicyColumns(
   });
 }
 
-export interface ApprovalQueueEntry {
-  policy: Policy;
-  current: PolicyExport;
-  /** The version before `current`, for the diff; absent for a policy's first version. */
-  previous: PolicyExport | undefined;
+export type { ApprovalQueueEntry };
+
+/**
+ * Resolve the default baseline version for an approval queue diff.
+ * Prefers `policy.latest_approved_version` when it exists and is strictly less than
+ * `policy.latest_version`; otherwise falls back to `latest_version - 1` (or `null` for v1).
+ */
+export function resolveApprovalBaselineVersion(policy: Policy): {
+  version: number | null;
+  isApproved: boolean;
+} {
+  const approved = policy.latest_approved_version;
+  if (approved != null && approved > 0 && approved < policy.latest_version) {
+    return { version: approved, isApproved: true };
+  }
+  if (policy.latest_version > 1) {
+    return { version: policy.latest_version - 1, isApproved: false };
+  }
+  return { version: null, isApproved: false };
 }
 
 export interface UseApprovalQueueOptions {
   showAll?: boolean;
   includePolicyIds?: ReadonlySet<string>;
+  versionId?: string | null;
 }
 
 /**
- * Policy versions for the approvals screen. The server has no approvals list, so the queue is
- * composed from `GET /policies` plus `GET /policies/{id}/export` for each relevant latest version
- * (and the version before it, for the diff). By default only `in_review` policies (plus any
- * explicitly retained `includePolicyIds` or policies whose server omitted or returned `null` for
- * `latest_version_state`) are fetched.
+ * Server-aggregated policy versions for the approvals screen (`GET /api/approvals/queue`).
+ * Hydrates individual `['policies', id, 'versions', v]` cache entries so navigating to
+ * `PolicyEditorScreen` reuses warm exports without refetching.
  */
 export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
-  const { showAll = false, includePolicyIds } = options;
-  const policiesQuery = usePolicies();
-  const policies = (policiesQuery.data ?? []).filter(
-    (p) =>
-      p.latest_version > 0 &&
-      (showAll ||
-        p.latest_version_state === 'in_review' ||
-        p.latest_version_state == null ||
-        Boolean(includePolicyIds?.has(p.id))),
-  );
+  const { showAll = false, includePolicyIds, versionId = null } = options;
+  const queryClient = useQueryClient();
+  const sortedIncludeIds = includePolicyIds ? Array.from(includePolicyIds).sort() : [];
 
-  const versionQueries = useQueries({
-    queries: policies.flatMap((p) => {
-      const queries = [policyExportQuery(p.id, p.latest_version)];
-      if (p.latest_version > 1) queries.push(policyExportQuery(p.id, p.latest_version - 1));
-      return queries;
-    }),
+  const query = useQuery({
+    queryKey: [
+      'approvals',
+      'queue',
+      { showAll, includePolicyIds: sortedIncludeIds, versionId },
+    ] as const,
+    placeholderData: keepPreviousData,
+    queryFn: async ({ signal }) => {
+      const entries = await apiCall('get', '/approvals/queue', {
+        query: {
+          show_all: showAll ? true : undefined,
+          include_policy_id: sortedIncludeIds.length > 0 ? sortedIncludeIds : undefined,
+          version_id: versionId ?? undefined,
+        },
+        signal,
+      });
+      for (const entry of entries) {
+        queryClient.setQueryData(
+          ['policies', entry.policy.id, 'versions', entry.current.version.version],
+          entry.current,
+        );
+        if (entry.previous) {
+          queryClient.setQueryData(
+            ['policies', entry.policy.id, 'versions', entry.previous.version.version],
+            entry.previous,
+          );
+        }
+      }
+      return entries;
+    },
   });
 
-  const byKey = new Map<string, PolicyExport>();
-  for (const q of versionQueries) {
-    if (q.data) byKey.set(`${q.data.policy.id}:${q.data.version.version}`, q.data);
-  }
-
-  const entries: ApprovalQueueEntry[] = [];
-  for (const policy of policies) {
-    const current = byKey.get(`${policy.id}:${policy.latest_version}`);
-    if (!current) continue;
-    entries.push({
-      policy,
-      current,
-      previous: byKey.get(`${policy.id}:${policy.latest_version - 1}`),
-    });
-  }
-
-  const refetch = async () => {
-    const tasks: Promise<unknown>[] = [policiesQuery.refetch()];
-    for (const q of versionQueries) {
-      if (q.error || q.isError) {
-        tasks.push(q.refetch());
-      }
-    }
-    await Promise.all(tasks);
-  };
-
   return {
-    entries,
-    isLoading: policiesQuery.isLoading || versionQueries.some((q) => q.isLoading),
-    isFetching: policiesQuery.isFetching || versionQueries.some((q) => q.isFetching),
-    error: policiesQuery.error ?? versionQueries.find((q) => q.error)?.error ?? null,
-    refetch,
+    entries: query.data ?? [],
+    isLoading: query.isLoading,
+    isFetching: query.isFetching,
+    error: query.error,
+    refetch: async () => {
+      await query.refetch();
+    },
   };
 }
 
@@ -601,6 +718,25 @@ export function usePolicyDecision() {
         queryKey: ['policies', variables.policyId, 'versions', variables.version],
         exact: true,
       });
+      void queryClient.invalidateQueries({
+        queryKey: ['policies', variables.policyId, 'versions-list'],
+      });
+      // Mark all cached approval queue views stale, and only actively refetch views that already
+      // retain the decided policy (`showAll` or `includePolicyIds`). Otherwise `ApprovalsScreen`
+      // switches to a new key including the decided policy on the next render, avoiding a racing
+      // refetch of the old key that would temporarily drop and unmount the card.
+      void queryClient.invalidateQueries({
+        queryKey: ['approvals', 'queue'],
+        refetchType: 'none',
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ['approvals', 'queue'],
+        predicate: (query) => {
+          const params = query.queryKey[2] as
+            { showAll?: boolean; includePolicyIds?: readonly string[] } | undefined;
+          return Boolean(params?.showAll || params?.includePolicyIds?.includes(variables.policyId));
+        },
+      });
     },
   });
 }
@@ -609,9 +745,10 @@ export function usePolicyDecision() {
 // Pipelines and runs
 // ---------------------------------------------------------------------------------------------
 
-export function usePipelines() {
+export function usePipelines(enabled = true) {
   return useQuery({
     queryKey: ['pipelines'],
+    enabled,
     queryFn: ({ signal }) => apiCall('get', '/pipelines', { signal }),
   });
 }
@@ -757,6 +894,18 @@ export function useAbortRun() {
   });
 }
 
+export function useRetryFailedPartitions() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ runId, body }: { runId: string; body?: RetryFailedPartitionsRequest }) =>
+      apiCall('post', '/runs/{id}/retry-failed', { path: { id: runId }, body: body ?? {} }),
+    onSuccess: (run) => {
+      queryClient.setQueryData(['runs', run.id], run);
+      void queryClient.invalidateQueries({ queryKey: ['runs'] });
+    },
+  });
+}
+
 export function useComplianceReport(runId: string | null, enabled: boolean) {
   return useQuery({
     queryKey: ['runs', runId, 'compliance-report'],
@@ -779,22 +928,7 @@ export function useRunLineage(runId: string | null, enabled: boolean) {
 // Post-Quantum Cryptography, Users, Roles, Permissions & Audit Log
 // ---------------------------------------------------------------------------------------------
 
-export interface UsePqcKeysOptions {
-  enabled?: boolean;
-  refetchOnWindowFocus?: boolean;
-}
-
-export function usePqcKeys(options?: UsePqcKeysOptions) {
-  return useQuery({
-    queryKey: ['crypto', 'pqc-keys'],
-    queryFn: ({ signal }) => apiCall('get', '/crypto/pqc-keys', { signal }),
-    enabled: options?.enabled ?? true,
-    staleTime: 60_000,
-    ...(options?.refetchOnWindowFocus !== undefined
-      ? { refetchOnWindowFocus: options.refetchOnWindowFocus }
-      : {}),
-  });
-}
+export { usePqcKeys, type UsePqcKeysOptions } from './pqcKeys';
 
 export function useRotatePqcKeys() {
   const queryClient = useQueryClient();
@@ -977,6 +1111,7 @@ export interface AuditLogFilterParams {
   actor_role?: string;
   action?: string;
   resource_kind?: string;
+  resource_id?: string;
   from?: string;
   to?: string;
 }
@@ -995,6 +1130,7 @@ function compactAuditQuery(params?: AuditLogPageParams): AuditLogPageParams | un
   if (params.actor_role?.trim()) query.actor_role = params.actor_role.trim();
   if (params.action?.trim()) query.action = params.action.trim();
   if (params.resource_kind?.trim()) query.resource_kind = params.resource_kind.trim();
+  if (params.resource_id?.trim()) query.resource_id = params.resource_id.trim();
   if (params.from?.trim()) query.from = params.from.trim();
   if (params.to?.trim()) query.to = params.to.trim();
   return Object.keys(query).length > 0 ? query : undefined;
@@ -1031,6 +1167,7 @@ export function useExportAuditLog() {
           actor_role: compact?.actor_role,
           action: compact?.action,
           resource_kind: compact?.resource_kind,
+          resource_id: compact?.resource_id,
           from: compact?.from,
           to: compact?.to,
         },
@@ -1080,5 +1217,82 @@ export function useRevokeApiToken() {
       void queryClient.invalidateQueries({ queryKey: ['auth', 'tokens'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Outbound notifications (webhook & Slack channels + recent deliveries)
+// ---------------------------------------------------------------------------------------------
+
+export function useNotificationChannels(enabled = true) {
+  return useQuery({
+    queryKey: ['notifications', 'channels'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/notifications/channels', { signal }),
+  });
+}
+
+export function useCreateNotificationChannel() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateNotificationChannelRequest) =>
+      apiCall('post', '/notifications/channels', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notifications', 'channels'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useUpdateNotificationChannel() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: UpdateNotificationChannelRequest }) =>
+      apiCall('patch', '/notifications/channels/{id}', { path: { id }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notifications', 'channels'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useDeleteNotificationChannel() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => apiCall('delete', '/notifications/channels/{id}', { path: { id } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notifications', 'channels'] });
+      void queryClient.invalidateQueries({ queryKey: ['notifications', 'deliveries'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useTestNotificationChannel() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      apiCall('post', '/notifications/channels/{id}/test', { path: { id } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notifications', 'deliveries'] });
+    },
+  });
+}
+
+export function useNotificationDeliveries(
+  enabled = true,
+  params?: { channel_id?: string; limit?: number },
+) {
+  return useQuery({
+    queryKey: ['notifications', 'deliveries', params ?? {}],
+    enabled,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/notifications/deliveries', {
+        query: {
+          ...(params?.channel_id ? { channel_id: params.channel_id } : {}),
+          ...(params?.limit ? { limit: params.limit } : {}),
+        },
+        signal,
+      }),
   });
 }

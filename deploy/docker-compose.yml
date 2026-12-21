@@ -2,7 +2,7 @@
 #
 # Services:
 #   - postgres      : Postgres 19 metadata DB, partition queue, wrapped secrets, and Iceberg SQL catalog
-#   - clickhouse    : ClickHouse 26.7-alpine analytics sink
+#   - clickhouse    : ClickHouse 26.9-alpine analytics sink
 #   - minio         : S3-compatible object store (RustFS) for synthetic backups and Iceberg lake files
 #                     S3 API on 127.0.0.1:9002, web console on 127.0.0.1:9001
 #   - unbak-build   : One-shot cargo build of the server and worker binaries (profile: app)
@@ -20,7 +20,7 @@
 
 services:
   postgres:
-    image: postgres:19-alpine@sha256:5ff02674c0b20dbb699e58729e56619dec69c9f3f691f303b629c0326f552c89
+    image: postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
     restart: unless-stopped
     environment:
       # DEV-ONLY defaults — override via .env; never use in production.
@@ -44,6 +44,7 @@ services:
       - ../migrations/0009_pipeline_schedule_state.up.sql:/docker-entrypoint-initdb.d/0009_pipeline_schedule_state.up.sql:ro
       - ../migrations/0010_schema_changes.up.sql:/docker-entrypoint-initdb.d/0010_schema_changes.up.sql:ro
       - ../migrations/0011_custom_rule_packs.up.sql:/docker-entrypoint-initdb.d/0011_custom_rule_packs.up.sql:ro
+      - ../migrations/0012_policy_archive.up.sql:/docker-entrypoint-initdb.d/0012_policy_archive.up.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${UNBAK_PG_USER:-unbak_dev} -d ${UNBAK_PG_DB:-unbak}"]
       interval: 5s
@@ -51,7 +52,7 @@ services:
       retries: 15
 
   clickhouse:
-    image: clickhouse/clickhouse-server:26.7-alpine@sha256:6bbe0bff74fb1456b8113c30371aea860c5a8c7a84116b5b5508999ff838c474
+    image: clickhouse/clickhouse-server:26.9-alpine@sha256:c1bc487ef2fbadd014ab3e35457538aafc2816522c1b8a501c2a8fc41e34d588
     restart: unless-stopped
     environment:
       # DEV-ONLY defaults — override via .env; never use in production.
@@ -132,6 +133,8 @@ services:
       - ${UNBAK_DEV_APPROVER_USER:-approver}
       - --bootstrap-approver-password-file
       - /run/secrets/approver_password
+      - --allowed-backup-dir
+      - /var/lib/unbak/backups
       # DEV-ONLY: allow synchronous probes to reach bundled RFC 1918 Compose services (postgres, clickhouse, minio).
       - --probe-allow-private-networks
     # The server drains on Ctrl-C (SIGINT); Docker would otherwise send SIGTERM and wait 10 s.
@@ -220,6 +223,8 @@ services:
       - /run/unbak-worker/token
       - --memory-limit-bytes
       - "67108864"
+      - --allowed-backup-dir
+      - /var/lib/unbak/backups
     stop_signal: SIGINT
     environment:
       RUST_LOG: ${RUST_LOG:-unbak_worker=info}
@@ -228,6 +233,8 @@ services:
     volumes:
       - cargo_target:/cargo-target:ro
       - worker_secrets:/run/unbak-worker:ro
+      # DEV-ONLY: read-only local synthetic .bak directory (override via UNBAK_BACKUPS_DIR; never mount real backups).
+      - ${UNBAK_BACKUPS_DIR:-../.dev-backups}:/var/lib/unbak/backups:ro
     depends_on:
       worker-secrets:
         condition: service_completed_successfully
@@ -237,7 +244,7 @@ services:
   # container's Linux build never overwrites a native ui/node_modules on the host.
   ui:
     profiles: ["ui"]
-    image: node:26-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e
+    image: node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33
     working_dir: /workspace/ui
     command: sh -c "npm ci && npm run dev -- --host 0.0.0.0"
     environment:

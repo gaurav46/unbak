@@ -1,7 +1,7 @@
 import { useEffect, useMemo } from 'react';
 import { AlertCircle, RefreshCw } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { latestSnapshot, useConnections, useSnapshots } from '../api/hooks';
+import { latestSnapshot, useCatalog, useConnections, useSnapshots } from '../api/hooks';
 import { OutlinedButton, Select } from './FormControls';
 
 export interface SnapshotSelection {
@@ -9,33 +9,99 @@ export interface SnapshotSelection {
   snapshotId: string | null;
 }
 
+export interface SnapshotChangeOptions {
+  replace?: boolean;
+}
+
 interface SnapshotPickerProps {
   idPrefix: string;
   value: SnapshotSelection;
-  onChange: (next: SnapshotSelection) => void;
+  onChange: (next: SnapshotSelection, options?: SnapshotChangeOptions) => void;
 }
 
 /**
  * Connection → snapshot selector. The server lists snapshots per connection, so the user picks
- * a connection first. Defaults to the first connection and its most recent snapshot.
+ * a connection first. Defaults to the first connection and its most recent snapshot, resolves
+ * snapshot-only deep links via `GET /api/snapshots/{id}/catalog`, and recovers stale connection
+ * IDs cleanly.
  */
 export function SnapshotPicker({ idPrefix, value, onChange }: SnapshotPickerProps) {
   const connectionsQuery = useConnections();
-  const connections = connectionsQuery.data ?? [];
-  const connectionId = value.connectionId ?? connections[0]?.id ?? null;
+  const connections = useMemo(() => connectionsQuery.data ?? [], [connectionsQuery.data]);
+  const hasLoadedConnections = connectionsQuery.isSuccess;
+  const valueConnectionValid =
+    value.connectionId !== null && connections.some((c) => c.id === value.connectionId);
+
+  const needsSnapshotOwner = Boolean(
+    value.snapshotId && (!value.connectionId || (hasLoadedConnections && !valueConnectionValid)),
+  );
+  const snapshotCatalogQuery = useCatalog(needsSnapshotOwner ? value.snapshotId : null);
+  const resolvedOwnerConnectionId = snapshotCatalogQuery.data?.snapshot.connection_id ?? null;
+  const resolvedOwnerValid =
+    resolvedOwnerConnectionId !== null &&
+    connections.some((c) => c.id === resolvedOwnerConnectionId);
+
+  const connectionId = !hasLoadedConnections
+    ? null
+    : needsSnapshotOwner && snapshotCatalogQuery.isLoading
+      ? null
+      : valueConnectionValid
+        ? value.connectionId
+        : needsSnapshotOwner && resolvedOwnerValid
+          ? resolvedOwnerConnectionId
+          : (connections[0]?.id ?? null);
+
   const snapshotsQuery = useSnapshots(connectionId);
   const snapshots = useMemo(() => snapshotsQuery.data ?? [], [snapshotsQuery.data]);
 
   useEffect(() => {
-    if (!connectionId) return;
-    if (value.connectionId !== connectionId) {
-      onChange({ connectionId, snapshotId: null });
+    if (!hasLoadedConnections) return;
+
+    if (needsSnapshotOwner) {
+      if (snapshotCatalogQuery.isLoading) return;
+      if (resolvedOwnerValid && resolvedOwnerConnectionId) {
+        if (value.connectionId !== resolvedOwnerConnectionId) {
+          onChange(
+            { connectionId: resolvedOwnerConnectionId, snapshotId: value.snapshotId },
+            { replace: true },
+          );
+        }
+        return;
+      }
+      const fallbackConnectionId = connections[0]?.id ?? null;
+      if (value.connectionId !== fallbackConnectionId || value.snapshotId !== null) {
+        onChange({ connectionId: fallbackConnectionId, snapshotId: null }, { replace: true });
+      }
       return;
     }
+
+    if (!valueConnectionValid) {
+      const fallbackConnectionId = connections[0]?.id ?? null;
+      if (value.connectionId !== fallbackConnectionId || value.snapshotId !== null) {
+        onChange({ connectionId: fallbackConnectionId, snapshotId: null }, { replace: true });
+      }
+      return;
+    }
+
     if (!snapshotsQuery.isSuccess || snapshots.some((s) => s.id === value.snapshotId)) return;
     const latest = latestSnapshot(snapshots)?.id ?? null;
-    if (latest !== value.snapshotId) onChange({ connectionId, snapshotId: latest });
-  }, [connectionId, snapshots, snapshotsQuery.isSuccess, value, onChange]);
+    if (latest !== value.snapshotId) {
+      onChange({ connectionId: value.connectionId, snapshotId: latest }, { replace: true });
+    }
+  }, [
+    hasLoadedConnections,
+    needsSnapshotOwner,
+    snapshotCatalogQuery.isLoading,
+    resolvedOwnerValid,
+    resolvedOwnerConnectionId,
+    connections,
+    valueConnectionValid,
+    value.connectionId,
+    value.snapshotId,
+    snapshotsQuery.isSuccess,
+    snapshots,
+    onChange,
+  ]);
 
   const pickerError = connectionsQuery.error
     ? {

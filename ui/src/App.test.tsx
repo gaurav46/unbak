@@ -1,10 +1,16 @@
-import { act, render, screen, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import { App } from './App';
 import { setBearerToken } from './api/client';
 import { emitSimulatedRemotePacket } from './lib/realtime/mockRealtimeBus';
-import { CONN_CLAIMS, MOCK_PASSWORD, MOCK_USERS } from './mocks/data';
+import {
+  CONN_CLAIMS,
+  MOCK_PASSWORD,
+  MOCK_USERS,
+  PIPELINE_CLAIMS,
+  SNAP_CLINICAL_FULL,
+} from './mocks/data';
 import { renderAppAs } from './test/renderApp';
 
 /** The connection list (the name also appears as a heading in the snapshot section). */
@@ -44,7 +50,7 @@ describe('sign-in', () => {
     // Simulate an expired or revoked token while navigating to a non-default screen.
     setBearerToken('revoked-token');
     const user = userEvent.setup();
-    await user.click(screen.getByRole('link', { name: /pipelines & runs/i }));
+    await user.click(await screen.findByRole('link', { name: /pipelines & runs/i }));
 
     expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
     expect(
@@ -61,7 +67,9 @@ describe('sign-in', () => {
     expect(
       await screen.findByRole('heading', { name: 'Connections & Snapshots', level: 1 }),
     ).toBeInTheDocument();
-    expect(document.title).toBe('Connections & Snapshots - unbak');
+    await waitFor(() => {
+      expect(document.title).toBe('Connections & Snapshots - unbak');
+    });
     expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
   });
 
@@ -96,7 +104,9 @@ describe('sign-in', () => {
     expect(
       await screen.findByRole('heading', { name: 'Connections & Snapshots', level: 1 }),
     ).toBeInTheDocument();
-    expect(document.title).toBe('Connections & Snapshots - unbak');
+    await waitFor(() => {
+      expect(document.title).toBe('Connections & Snapshots - unbak');
+    });
     expect(screen.queryByText(/administrator permissions required/i)).not.toBeInTheDocument();
     expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
 
@@ -113,7 +123,7 @@ describe('navigation and Connections screen', () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward');
 
-    expect(screen.getByRole('link', { name: /skip to main content/i })).toBeInTheDocument();
+    expect(await screen.findByRole('link', { name: /skip to main content/i })).toBeInTheDocument();
     expect(document.title).toBe('Connections & Snapshots - unbak');
     const nav = screen.getByRole('navigation', { name: /primary navigation/i });
     expect(within(nav).getAllByRole('link')).toHaveLength(9);
@@ -358,7 +368,9 @@ describe('navigation and Connections screen', () => {
 
     // Trigger the UnsavedChangesDialog.
     await user.click(screen.getByRole('link', { name: /approvals/i }));
-    expect(screen.getByRole('dialog', { name: /unsaved policy changes/i })).toBeInTheDocument();
+    expect(
+      await screen.findByRole('dialog', { name: /unsaved policy changes/i }),
+    ).toBeInTheDocument();
 
     // Revoke session while dialog is open.
     const alex = MOCK_USERS.find((u) => u.username === 'alex.steward')!;
@@ -443,7 +455,7 @@ describe('navigation and Connections screen', () => {
     expect(
       screen.queryByRole('dialog', { name: /live activity notifications/i }),
     ).not.toBeInTheDocument();
-    const guardDialog = screen.getByRole('dialog', { name: /unsaved policy changes/i });
+    const guardDialog = await screen.findByRole('dialog', { name: /unsaved policy changes/i });
     await user.click(within(guardDialog).getByRole('button', { name: /^stay$/i }));
 
     // Now trigger navigation from the toast -> toast remains until Discard changes executes, then dismisses.
@@ -451,7 +463,7 @@ describe('navigation and Connections screen', () => {
       name: /live update: morgan\.approver updated approval queue/i,
     });
     await user.click(within(toast).getByRole('button', { name: /view in approvals/i }));
-    const toastGuard = screen.getByRole('dialog', { name: /unsaved policy changes/i });
+    const toastGuard = await screen.findByRole('dialog', { name: /unsaved policy changes/i });
     expect(toast).toBeInTheDocument();
 
     await user.click(within(toastGuard).getByRole('button', { name: /discard changes/i }));
@@ -461,5 +473,141 @@ describe('navigation and Connections screen', () => {
         name: /live update: morgan\.approver updated approval queue/i,
       }),
     ).not.toBeInTheDocument();
+  });
+
+  it('navigates cleanly from CatalogDocUpdated and ClassificationReviewed notifications using route_context', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'connections');
+    await findConnection('clinical-backups-s3');
+    expect(await screen.findByLabelText(/live sync status: connected/i)).toBeInTheDocument();
+
+    const approver = MOCK_USERS.find((u) => u.username === 'morgan.approver')!;
+    const docUuid = '00000000-0000-4000-8fff-00000000d0c1';
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000801',
+          seq: 201,
+          occurred_at: '2026-12-07T16:00:00Z',
+          kind: 'catalog_doc_updated',
+          screen: 'catalog',
+          actor_id: approver.id,
+          actor_username: approver.username,
+          actor_role: 'approver',
+          resource_kind: 'doc',
+          resource_id: docUuid,
+          parent_id: 'dbo.Encounters',
+          route_context: { table: 'dbo.Encounters' },
+          summary: 'morgan.approver updated table documentation for dbo.Encounters',
+          affected_user_ids: null,
+          severity: 'info',
+        },
+      });
+    });
+
+    const docToast = await screen.findByRole('region', {
+      name: /live update: morgan\.approver updated table documentation/i,
+    });
+    await user.click(within(docToast).getByRole('button', { name: /view in catalog/i }));
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Encounters' })).toBeInTheDocument();
+    const catalogParams = new URLSearchParams(window.location.search);
+    expect(window.location.pathname).toBe('/catalog');
+    expect(catalogParams.get('table')).toBe('dbo.Encounters');
+    expect(catalogParams.get('snapshotId')).not.toBe(docUuid);
+
+    // Emit ClassificationReviewed for the clinical snapshot with typed route_context.
+    const clinicalConnId = '00000000-0000-4000-8002-000000000001';
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000802',
+          seq: 202,
+          occurred_at: '2026-12-07T16:01:00Z',
+          kind: 'classification_reviewed',
+          screen: 'classifications',
+          actor_id: approver.id,
+          actor_username: approver.username,
+          actor_role: 'approver',
+          resource_kind: 'classification',
+          resource_id: '00000000-0000-4000-8fff-00000000c151',
+          parent_id: '00000000-0000-4000-8fff-00000000c011',
+          route_context: {
+            connection_id: clinicalConnId,
+            snapshot_id: SNAP_CLINICAL_FULL,
+          },
+          summary: 'morgan.approver accepted classification (phi.direct)',
+          affected_user_ids: null,
+          severity: 'info',
+        },
+      });
+    });
+
+    const reviewToast = await screen.findByRole('region', {
+      name: /live update: morgan\.approver accepted classification/i,
+    });
+    await user.click(within(reviewToast).getByRole('button', { name: /view in classification/i }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'Classification Queue', level: 1 }),
+    ).toBeInTheDocument();
+    const classParams = new URLSearchParams(window.location.search);
+    expect(window.location.pathname).toBe('/classifications');
+    expect(classParams.get('connectionId')).toBe(clinicalConnId);
+    expect(classParams.get('snapshotId')).toBe(SNAP_CLINICAL_FULL);
+  });
+
+  it('recovers stale connectionId on /catalog and syncs table, pipelineId, connectionId, userId, and roleId URL params', async () => {
+    const user = userEvent.setup();
+
+    // 1. Stale connectionId on /catalog recovers cleanly without error banner and syncs table clicks.
+    window.history.replaceState(
+      null,
+      '',
+      '/catalog?connectionId=00000000-0000-4000-8fff-000000009999',
+    );
+    const { unmount } = renderAppAs('casey.admin');
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(new URLSearchParams(window.location.search).get('connectionId')).not.toBe(
+      '00000000-0000-4000-8fff-000000009999',
+    );
+
+    await user.click(screen.getByRole('button', { name: /encounters/i }));
+    expect(await screen.findByRole('heading', { name: 'dbo.Encounters' })).toBeInTheDocument();
+    expect(new URLSearchParams(window.location.search).get('table')).toBe('dbo.Encounters');
+    unmount();
+
+    // 2. Deep-linked /connections?connectionId=<id> highlights the target connection.
+    window.history.replaceState(null, '', `/connections?connectionId=${CONN_CLAIMS}`);
+    const connRender = renderAppAs('casey.admin');
+    const claimsEl = await findConnection('claims-postgres');
+    expect(claimsEl.closest('[data-selected="true"]')).not.toBeNull();
+    connRender.unmount();
+
+    // 3. Deep-linked /pipelines?pipelineId=<id> pre-filters runs and syncs filter changes to URL.
+    window.history.replaceState(null, '', `/pipelines?pipelineId=${PIPELINE_CLAIMS}`);
+    const pipeRender = renderAppAs('casey.admin');
+    const pipelineSelect = await screen.findByLabelText(/filter by pipeline/i);
+    await waitFor(() => expect(pipelineSelect).toHaveValue(PIPELINE_CLAIMS));
+    await user.selectOptions(pipelineSelect, '');
+    expect(new URLSearchParams(window.location.search).get('pipelineId')).toBeNull();
+    pipeRender.unmount();
+
+    // 4. Deep-linked /users?userId=<id> highlights the target user row.
+    const steward = MOCK_USERS.find((u) => u.username === 'alex.steward')!;
+    window.history.replaceState(null, '', `/users?userId=${steward.id}`);
+    const userRender = renderAppAs('casey.admin');
+    const stewardArticle = await screen.findByRole('article', { name: 'User alex.steward' });
+    expect(stewardArticle).toHaveAttribute('data-selected', 'true');
+
+    // Switching to Roles tab and clicking a role syncs roleId to the URL.
+    await user.click(screen.getByRole('tab', { name: /roles & permissions/i }));
+    const approverRoleBtn = await screen.findByRole('button', { name: /approver/i });
+    await user.click(approverRoleBtn);
+    const roleParams = new URLSearchParams(window.location.search);
+    expect(roleParams.get('tab')).toBe('roles');
+    expect(roleParams.get('roleId')).toBeTruthy();
+    userRender.unmount();
   });
 });

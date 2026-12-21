@@ -71,7 +71,8 @@ pub async fn execute_discovery_job(
                 .await
         }
         "postgres" => Err(WorkerError::InvalidConfig(
-            "postgres live discovery requires a configured PostgresBackend driver".to_owned(),
+            "unbak-worker currently discovers local .bak files only; live PostgreSQL discovery is not yet enabled"
+                .to_owned(),
         )),
         other => Err(WorkerError::InvalidConfig(format!(
             "unsupported source kind `{other}` for snapshot discovery"
@@ -380,29 +381,29 @@ fn percent_decode_uri_path(input: &str) -> Result<String> {
         let b = bytes[i];
         if b == b'%' {
             if i + 2 >= bytes.len() {
-                return Err(WorkerError::LocalSourceUnavailable(
+                return Err(WorkerError::InvalidConfig(
                     "malformed percent-encoding in backup URI".to_owned(),
                 ));
             }
             let hi = (bytes[i + 1] as char).to_digit(16);
             let lo = (bytes[i + 2] as char).to_digit(16);
             let (Some(h), Some(l)) = (hi, lo) else {
-                return Err(WorkerError::LocalSourceUnavailable(
+                return Err(WorkerError::InvalidConfig(
                     "invalid hex escape in backup URI".to_owned(),
                 ));
             };
             let decoded = u8::try_from((h << 4) | l).unwrap_or(0);
             if decoded == 0 || decoded < 0x20 || decoded == 0x7f {
-                return Err(WorkerError::LocalSourceUnavailable(
-                    "backup URI contains NUL or control byte".to_owned(),
+                return Err(WorkerError::InvalidConfig(
+                    "backup URI contains invalid control characters".to_owned(),
                 ));
             }
             out.push(decoded);
             i += 3;
         } else {
             if b == 0 || b < 0x20 || b == 0x7f {
-                return Err(WorkerError::LocalSourceUnavailable(
-                    "backup URI contains NUL or control byte".to_owned(),
+                return Err(WorkerError::InvalidConfig(
+                    "backup URI contains invalid control characters".to_owned(),
                 ));
             }
             out.push(b);
@@ -410,26 +411,28 @@ fn percent_decode_uri_path(input: &str) -> Result<String> {
         }
     }
     String::from_utf8(out).map_err(|_| {
-        WorkerError::LocalSourceUnavailable("backup URI is not valid UTF-8".to_owned())
+        WorkerError::InvalidConfig(
+            "backup URI is not valid UTF-8 after percent-decoding".to_owned(),
+        )
     })
 }
 
 /// Parse, validate, canonically confine, and open a local backup regular file inside
 /// `allowed_backup_dir`.
 ///
-/// Fails closed when `allowed_backup_dir` is `None`. Rejects `..` parent-directory components,
-/// NUL/control bytes, backslashes, and non-`file://` URI schemes, then canonicalizes both
-/// `allowed_backup_dir` and the resolved candidate on a blocking thread, verifies
-/// `canonical_candidate.starts_with(&canonical_root)` so symlinks cannot escape the backup root,
-/// and opens the canonical path directly via [`BakReader::open_path_nofollow`] (`O_NONBLOCK |
-/// O_NOFOLLOW` + `fstat` `is_file()` on Unix) to eliminate the symlink-swap TOCTOU window.
+/// Fails closed when `allowed_backup_dir` is `None`. Returns [`WorkerError::InvalidConfig`] when
+/// `allowed_backup_dir` is unset, a non-`file://` URI scheme is used, or the URI is empty or
+/// malformed. Keeps path-confinement escapes, canonicalization, symlink, non-regular file, and
+/// `.bak` decode failures in [`WorkerError::LocalSourceUnavailable`] so
+/// [`sanitize_discovery_error`] collapses them to [`UNIFORM_LOCAL_SOURCE_ERROR`].
 async fn open_confined_local_bak(
     config: &serde_json::Value,
     allowed_backup_dir: Option<&Path>,
 ) -> Result<BakReader> {
     let Some(root_dir) = allowed_backup_dir else {
-        return Err(WorkerError::LocalSourceUnavailable(
-            "worker --allowed-backup-dir is not configured".to_owned(),
+        return Err(WorkerError::InvalidConfig(
+            "local backup discovery is disabled until worker --allowed-backup-dir is configured"
+                .to_owned(),
         ));
     };
 
@@ -440,14 +443,14 @@ async fn open_confined_local_bak(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            WorkerError::LocalSourceUnavailable(
-                "connection config missing non-empty `uri` or `path`".to_owned(),
+            WorkerError::InvalidConfig(
+                "connection config requires a non-empty `uri` or `path`".to_owned(),
             )
         })?;
 
     if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
-        return Err(WorkerError::LocalSourceUnavailable(
-            "backup path contains NUL or control bytes".to_owned(),
+        return Err(WorkerError::InvalidConfig(
+            "backup URI contains invalid control characters".to_owned(),
         ));
     }
 
@@ -460,22 +463,23 @@ async fn open_confined_local_bak(
             .get(5..)
             .is_some_and(|rest| rest.starts_with(b"//"))
     {
-        return Err(WorkerError::LocalSourceUnavailable(
-            "malformed file: URI".to_owned(),
+        return Err(WorkerError::InvalidConfig(
+            "malformed `file:` URI; use `file:///...` or a relative path inside --allowed-backup-dir"
+                .to_owned(),
         ));
     }
 
     let decoded = if let Some(idx) = raw.find("://") {
         let scheme = raw[..idx].to_ascii_lowercase();
         if scheme != "file" {
-            return Err(WorkerError::LocalSourceUnavailable(
-                "unsupported non-file URI scheme for local backup discovery".to_owned(),
-            ));
+            return Err(WorkerError::InvalidConfig(format!(
+                "unbak-worker currently discovers local .bak files only; `{scheme}://` URIs are not supported yet"
+            )));
         }
         let rest = raw[idx + 3..].trim();
         if rest.is_empty() || rest.contains('?') || rest.contains('#') {
-            return Err(WorkerError::LocalSourceUnavailable(
-                "invalid file:// backup URI".to_owned(),
+            return Err(WorkerError::InvalidConfig(
+                "invalid `file://` backup URI; omit query parameters and fragments".to_owned(),
             ));
         }
         let stripped = if rest
@@ -741,11 +745,15 @@ mod tests {
         std::fs::write(&inside_file, b"synthetic").expect("write inside");
         std::fs::write(&outside_file, b"canary").expect("write outside");
 
-        // Fails closed when allowed_backup_dir is None.
+        // Fails closed with InvalidConfig when allowed_backup_dir is None.
         let no_root = open_confined_local_bak(&json!({"uri": "valid.bak"}), None)
             .await
             .expect_err("must fail closed without allowed_backup_dir");
-        assert!(matches!(no_root, WorkerError::LocalSourceUnavailable(_)));
+        assert!(matches!(no_root, WorkerError::InvalidConfig(_)));
+        assert!(
+            sanitize_discovery_error(&no_root).contains("--allowed-backup-dir"),
+            "unset root should produce an actionable InvalidConfig message"
+        );
 
         // Relative path inside allowed root opens cleanly as a BakReader.
         let reader = open_confined_local_bak(&json!({"uri": "valid.bak"}), Some(&backups))
@@ -764,8 +772,29 @@ mod tests {
             .expect("absolute inside backups should open");
         assert_eq!(reader_abs.len(), 9);
 
+        // Configuration errors (non-file schemes, malformed URIs, empty/control bytes) return
+        // InvalidConfig with actionable diagnostics.
+        for bad_config_cfg in [
+            json!({"uri": ""}),
+            json!({}),
+            json!({"uri": "s3://bucket/a.bak"}),
+            json!({"uri": "gs://bucket/a.bak"}),
+            json!({"uri": "valid.bak\0.txt"}),
+            json!({"uri": "FILE:/etc/passwd"}),
+            json!({"uri": "file:///var/lib/unbak/backups/a.bak?foo=bar"}),
+            json!({"uri": "file:///var/lib/unbak/backups/%ZZ.bak"}),
+        ] {
+            let err = open_confined_local_bak(&bad_config_cfg, Some(&backups))
+                .await
+                .expect_err("expected InvalidConfig rejection");
+            assert!(
+                matches!(err, WorkerError::InvalidConfig(_)),
+                "expected InvalidConfig for {bad_config_cfg}, got {err:?}"
+            );
+        }
+
         // Traversal (`..`), percent-encoded traversal, outside absolute path, directories, and
-        // missing files are rejected.
+        // missing files are rejected as LocalSourceUnavailable (uniform anti-oracle error).
         for bad_cfg in [
             json!({"uri": "../outside/canary.txt"}),
             json!({"uri": format!("{}/../outside/canary.txt", backups.display())}),
@@ -773,12 +802,9 @@ mod tests {
             json!({"uri": outside_file.display().to_string()}),
             json!({"uri": "does_not_exist.bak"}),
             json!({"uri": "subdir"}),
-            json!({"uri": "s3://bucket/a.bak"}),
-            json!({"uri": "valid.bak\0.txt"}),
             json!({"uri": "."}),
             json!({"uri": "🔥🔥"}),
             json!({"uri": "file://🔥🔥🔥/a.bak"}),
-            json!({"uri": "FILE:/etc/passwd"}),
         ] {
             let err = open_confined_local_bak(&bad_cfg, Some(&backups))
                 .await
