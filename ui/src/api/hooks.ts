@@ -4,6 +4,7 @@ import {
   useQuery,
   useQueryClient,
   type Query,
+  type QueryClient,
 } from '@tanstack/react-query';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import { apiCall, apiDownload } from './client';
@@ -60,6 +61,10 @@ import type {
 
 export const CONNECTIONS_HYDRATION_STALE_TIME_MS = 30_000;
 
+function invalidateConnectionsList(queryClient: QueryClient) {
+  return queryClient.invalidateQueries({ queryKey: ['connections'], exact: true });
+}
+
 export function useConnections(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: ['connections'],
@@ -98,7 +103,7 @@ export function useCreateConnection() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreateConnectionRequest) => apiCall('post', '/connections', { body }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['connections'], exact: true }),
+    onSuccess: () => invalidateConnectionsList(queryClient),
   });
 }
 
@@ -107,7 +112,7 @@ export function useUpdateConnection() {
   return useMutation({
     mutationFn: ({ id, body }: { id: string; body: UpdateConnectionRequest }) =>
       apiCall('patch', '/connections/{id}', { path: { id }, body }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['connections'] }),
+    onSuccess: () => invalidateConnectionsList(queryClient),
   });
 }
 
@@ -115,7 +120,10 @@ export function useDeleteConnection() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => apiCall('delete', '/connections/{id}', { path: { id } }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['connections'] }),
+    onSuccess: async (_data, deletedId) => {
+      await invalidateConnectionsList(queryClient);
+      queryClient.removeQueries({ queryKey: ['connections', deletedId] });
+    },
   });
 }
 
@@ -768,7 +776,7 @@ export function useUpdatePipeline() {
       apiCall('patch', '/pipelines/{id}', { path: { id: pipelineId }, body }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
-      void queryClient.invalidateQueries({ queryKey: ['connections'] });
+      void invalidateConnectionsList(queryClient);
       void queryClient.invalidateQueries({ queryKey: ['sinks'] });
     },
   });
@@ -781,7 +789,7 @@ export function useDeletePipeline() {
       apiCall('delete', '/pipelines/{id}', { path: { id: pipelineId } }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
-      void queryClient.invalidateQueries({ queryKey: ['connections'] });
+      void invalidateConnectionsList(queryClient);
       void queryClient.invalidateQueries({ queryKey: ['sinks'] });
       void queryClient.invalidateQueries({ queryKey: ['runs'] });
     },
