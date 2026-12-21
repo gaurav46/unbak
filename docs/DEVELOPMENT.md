@@ -412,6 +412,7 @@ Manual benchmarks live in `crates/<crate>/benches/` as zero-dependency `[[bench]
 cargo bench -p source-mssql-bak --bench decode_throughput
 cargo bench -p source-mssql-bak --bench selective_planning
 cargo bench -p source-mssql-bak --bench multi_partition_range_read
+cargo bench -p source-postgres --bench spawn_blocking_decode
 cargo bench -p sink-clickhouse --bench coalescing_throughput
 cargo bench -p unbak-deid --bench deid_batch_throughput
 cargo bench -p unbak-deid --bench deid_throughput_50k
