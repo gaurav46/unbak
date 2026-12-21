@@ -1,7 +1,7 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { API_BASE, apiCall, ApiClientError, getBearerToken } from '../api/client';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -371,5 +371,73 @@ describe('Self-service password change & server-side logout', () => {
     await waitFor(() => {
       expect(reopenedCloseButton).toBeEnabled();
     });
+  });
+
+  it('shows the secure-context blocker banner, disables Update password, and sends zero challenge requests when crypto.subtle is unavailable', async () => {
+    const user = userEvent.setup();
+    let challengeCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/crypto/pqc-keys`, () =>
+        HttpResponse.json({
+          credential_kem: {
+            algorithm: 'ML-KEM-768',
+            key_id: 'kem-2026-01',
+            public_key_b64: 'AAAA',
+            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+          },
+          audit_signature: {
+            algorithm: 'ML-DSA-65',
+            key_id: 'dsa-2026-01',
+            public_key_b64: 'BBBB',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+          },
+        }),
+      ),
+      http.post(`${API_BASE}/crypto/pqc-challenge`, () => {
+        challengeCalls += 1;
+        return HttpResponse.json({ challenge: 'unused', key_id: 'kem-2026-01' });
+      }),
+    );
+
+    vi.stubGlobal('crypto', {
+      getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto),
+      subtle: undefined,
+    });
+    try {
+      renderAppAs('morgan.approver', 'connections');
+      await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+      const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+      await user.click(
+        within(signedInRegion).getByRole('button', { name: /^morgan\.approver account menu$/i }),
+      );
+      await user.click(
+        within(screen.getByRole('menu', { name: /^account menu$/i })).getByRole('menuitem', {
+          name: /change password/i,
+        }),
+      );
+
+      const modal = await screen.findByRole('dialog', { name: /^change password$/i });
+      const statusRegion = within(modal).getByRole('region', {
+        name: /post-quantum transport status/i,
+      });
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(
+        /secure connection required/i,
+      );
+      expect(modal).not.toHaveTextContent(/ml-kem-768 post-quantum encryption active/i);
+
+      await user.type(within(modal).getByLabelText(/^current password$/i), 'demo-password');
+      await user.type(within(modal).getByLabelText(/^new password$/i), 'new-secure-password-1');
+      await user.type(
+        within(modal).getByLabelText(/^confirm new password$/i),
+        'new-secure-password-1',
+      );
+
+      expect(within(modal).getByRole('button', { name: /update password/i })).toBeDisabled();
+      expect(challengeCalls).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

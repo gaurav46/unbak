@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   base64ToBytes,
   bytesToBase64,
+  deriveCredentialAesKey,
+  isWebCryptoAvailable,
   PQC_CREDENTIAL_ENVELOPE_ALGORITHM,
+  requireWebCryptoSubtle,
   sha256Hex,
   shortFingerprint,
 } from './pqcCommon';
@@ -367,6 +370,58 @@ describe('Browser Post-Quantum Cryptography (FIPS 203 ML-KEM-768 + FIPS 204 ML-D
         /Malformed response from audit verification worker/,
       );
       expect(terminateSpy).toHaveBeenCalledTimes(6);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('detects Web Crypto availability and fails closed with actionable errors when crypto.subtle or CSPRNG is missing', async () => {
+    const kp = await generateMlKem768Keypair();
+
+    // Secure context (Node/jsdom default): available.
+    expect(isWebCryptoAvailable()).toBe(true);
+    expect(requireWebCryptoSubtle()).toBe(globalThis.crypto.subtle);
+
+    // Non-secure context: crypto.subtle is undefined.
+    vi.stubGlobal('crypto', {
+      getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto),
+      subtle: undefined,
+    });
+    try {
+      expect(isWebCryptoAvailable()).toBe(false);
+      expect(() => requireWebCryptoSubtle()).toThrow(/Web Crypto API/i);
+
+      await expect(sha256Hex(new Uint8Array([1, 2, 3]))).rejects.toThrow(/Web Crypto API/i);
+      await expect(sha256Hex(new Uint8Array([1, 2, 3]))).rejects.not.toBeInstanceOf(TypeError);
+
+      await expect(
+        deriveCredentialAesKey(
+          new Uint8Array(32),
+          new Uint8Array(32),
+          new Uint8Array([1]),
+          'encrypt',
+        ),
+      ).rejects.toThrow(/Web Crypto API/i);
+
+      await expect(
+        encapsulatePassword(
+          { key_id: 'pqc-kem-v1', public_key_b64: kp.publicKeyB64 },
+          'auth.login:casey.admin',
+          'synthetic-pass',
+        ),
+      ).rejects.toThrow(/Web Crypto API/i);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    // Missing CSPRNG (crypto.getRandomValues undefined).
+    vi.stubGlobal('crypto', {
+      getRandomValues: undefined,
+      subtle: globalThis.crypto.subtle,
+    });
+    try {
+      expect(isWebCryptoAvailable()).toBe(false);
+      expect(() => requireWebCryptoSubtle('to encrypt credentials')).toThrow(/Web Crypto API/i);
     } finally {
       vi.unstubAllGlobals();
     }
