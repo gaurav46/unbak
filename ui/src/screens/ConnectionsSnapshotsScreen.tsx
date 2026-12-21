@@ -1029,7 +1029,7 @@ export function ConnectionsSnapshotsScreen({
                             {conn.kind}
                           </span>
                         </div>
-                        <div className="mt-1 text-xs font-mono text-slate-600 truncate">
+                        <div className="mt-1 text-xs font-mono text-slate-600 whitespace-normal break-words [overflow-wrap:anywhere]">
                           {configSummary(conn.config)}
                         </div>
                         {conn.secret_id && (
@@ -1350,11 +1350,11 @@ export function ConnectionsSnapshotsScreen({
                           </span>
                         </div>
                         {sink.object_store_url && (
-                          <div className="mt-1 text-xs font-mono text-slate-600 truncate">
+                          <div className="mt-1 text-xs font-mono text-slate-600 whitespace-normal break-words [overflow-wrap:anywhere]">
                             {sink.object_store_url}
                           </div>
                         )}
-                        <div className="mt-1 text-xs font-mono text-slate-500 truncate">
+                        <div className="mt-1 text-xs font-mono text-slate-500 whitespace-normal break-words [overflow-wrap:anywhere]">
                           {configSummary(sink.config)}
                         </div>
                         {sink.secret_id && (
