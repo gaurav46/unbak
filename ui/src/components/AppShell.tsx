@@ -406,6 +406,7 @@ export function AppShell({
             <nav
               ref={navRef}
               aria-label="Primary navigation"
+              // eslint-disable-next-line no-restricted-syntax -- Primary navigation contains focusable <a> links for every tab, so keyboard users can scroll items into view without making <nav> itself tabbable.
               className="flex lg:flex-col min-w-0 flex-1 lg:flex-none gap-1 lg:gap-2 overflow-x-auto overscroll-x-contain scroll-px-10 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
             >
               {NAV_ITEMS.map((item) => {

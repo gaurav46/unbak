@@ -19,7 +19,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     expect(within(channelsRegion).getByText('PagerDuty Security Webhook')).toBeInTheDocument();
 
     const deliveriesRegion = screen.getByRole('region', {
-      name: /recent notification deliveries/i,
+      name: /^recent notification deliveries$/i,
     });
     expect(await within(deliveriesRegion).findByText('502 Failed')).toBeInTheDocument();
 
@@ -65,5 +65,21 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       name: /configured alert channels/i,
     });
     expect(await within(channelsRegion).findByText('Slack #data-platform-ops')).toBeInTheDocument();
+  });
+
+  it('renders the Recent Deliveries table inside a keyboard-focusable ScrollableRegion landmark', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    const alertsTab = await screen.findByRole('tab', { name: /alert channels & webhooks/i });
+    await user.click(alertsTab);
+
+    const tableRegion = await screen.findByRole('region', {
+      name: 'Recent notification deliveries table',
+    });
+    expect(tableRegion).toHaveAttribute('role', 'region');
+    expect(tableRegion).toHaveAttribute('tabindex', '0');
+    expect(tableRegion).toHaveClass('overflow-x-auto', 'focus-visible:outline-offset-[-2px]');
+    expect(within(tableRegion).getByRole('table')).toBeInTheDocument();
   });
 });

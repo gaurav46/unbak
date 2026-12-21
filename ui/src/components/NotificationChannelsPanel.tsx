@@ -33,6 +33,7 @@ import type {
 import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
+import { ScrollableRegion } from './ScrollableRegion';
 import { useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
 
@@ -830,7 +831,11 @@ export function NotificationChannelsPanel() {
             verify connectivity.
           </div>
         ) : (
-          <div className="overflow-x-auto rounded-xl border border-slate-200">
+          <ScrollableRegion
+            axis="x"
+            ariaLabel="Recent notification deliveries table"
+            className="rounded-xl border border-slate-200"
+          >
             <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
               <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
                 <tr>
@@ -905,7 +910,7 @@ export function NotificationChannelsPanel() {
                 })}
               </tbody>
             </table>
-          </div>
+          </ScrollableRegion>
         )}
       </section>
     </div>
