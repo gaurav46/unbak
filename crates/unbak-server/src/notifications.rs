@@ -130,7 +130,9 @@ pub async fn resolve_event_scope(
         }
     }
 
-    let mut policy_ids: Vec<Uuid> = Vec::new();
+    let mut event_policy_ids: Vec<Uuid> = Vec::new();
+    let mut lookup_policy_ids: Vec<Uuid> = Vec::new();
+    let mut snapshot_connection_id: Option<Uuid> = None;
     match event.resource_kind.as_str() {
         "pipeline" => {
             if let Ok(pipeline_id) = Uuid::parse_str(&event.resource_id) {
@@ -149,16 +151,18 @@ pub async fn resolve_event_scope(
             if let Some(ref parent_id) = event.parent_id
                 && let Ok(policy_id) = Uuid::parse_str(parent_id)
             {
-                policy_ids.push(policy_id);
+                event_policy_ids.push(policy_id);
+                lookup_policy_ids.push(policy_id);
             }
         }
         "policy" => {
             if let Ok(policy_id) = Uuid::parse_str(&event.resource_id) {
-                policy_ids.push(policy_id);
+                event_policy_ids.push(policy_id);
+                lookup_policy_ids.push(policy_id);
             }
         }
         "snapshot" => {
-            let conn_id = event
+            snapshot_connection_id = event
                 .route_context
                 .as_ref()
                 .and_then(|ctx| ctx.connection_id)
@@ -168,41 +172,47 @@ pub async fn resolve_event_scope(
                         .as_deref()
                         .and_then(|raw| Uuid::parse_str(raw).ok())
                 });
-            if let Some(connection_id) = conn_id
-                && let Ok(pipelines) = store.list_pipelines().await
-            {
-                for pipeline in pipelines {
-                    if pipeline.connection_id == connection_id {
-                        scope.push_pipeline(pipeline.id);
-                        if !policy_ids.contains(&pipeline.policy_id) {
-                            policy_ids.push(pipeline.policy_id);
-                        }
-                    }
-                }
-            }
         }
         _ => {}
     }
 
-    if (!scope.pipeline_ids.is_empty() || !policy_ids.is_empty())
+    if (!scope.pipeline_ids.is_empty()
+        || !event_policy_ids.is_empty()
+        || snapshot_connection_id.is_some())
         && let Ok(pipelines) = store.list_pipelines().await
     {
+        // Pass 1: expand pipelines ONLY when the event itself is connection- or policy-scoped.
+        if let Some(connection_id) = snapshot_connection_id {
+            for pipeline in &pipelines {
+                if pipeline.connection_id == connection_id {
+                    scope.push_pipeline(pipeline.id);
+                }
+            }
+        }
+        if !event_policy_ids.is_empty() {
+            for pipeline in &pipelines {
+                if event_policy_ids.contains(&pipeline.policy_id) {
+                    scope.push_pipeline(pipeline.id);
+                }
+            }
+        }
+
+        // Pass 2: resolve policy IDs for matched pipelines strictly for environment lookup
+        // (never fanning back out to sibling pipelines sharing the same policy).
         for pipeline in &pipelines {
             if scope.pipeline_ids.contains(&pipeline.id)
-                && !policy_ids.contains(&pipeline.policy_id)
+                && !lookup_policy_ids.contains(&pipeline.policy_id)
             {
-                policy_ids.push(pipeline.policy_id);
-            } else if policy_ids.contains(&pipeline.policy_id) {
-                scope.push_pipeline(pipeline.id);
+                lookup_policy_ids.push(pipeline.policy_id);
             }
         }
     }
 
-    if !policy_ids.is_empty()
+    if !lookup_policy_ids.is_empty()
         && let Ok(policies) = store.list_policies(true).await
     {
         for policy in policies {
-            if policy_ids.contains(&policy.id) {
+            if lookup_policy_ids.contains(&policy.id) {
                 scope.push_environment(policy.environment);
             }
         }
@@ -1637,11 +1647,12 @@ mod tests {
     #[tokio::test]
     async fn scoped_dispatcher_isolates_prod_and_lower_env_run_failed_events() {
         let store = Arc::new(InMemoryStore::new());
+        let test_pass = format!("pw-{}", Uuid::new_v4());
         let admin = store
             .create_user(NewUser {
                 username: "admin.scope".to_owned(),
                 display_name: "Admin Scope".to_owned(),
-                password_hash: hash_password(&secret_string("test-pass-123")).expect("hash"),
+                password_hash: hash_password(&secret_string(&test_pass)).expect("hash"),
                 roles: vec![Role::Admin],
             })
             .await
@@ -1753,6 +1764,207 @@ mod tests {
         assert!(
             delivered_channel_ids.contains(&global_ch.id),
             "global wildcard channel must receive lower-env RunFailed event"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_event_scope_isolates_sibling_pipelines_sharing_policy() {
+        let store = InMemoryStore::new();
+        let test_pass = format!("pw-{}", Uuid::new_v4());
+        let admin = AuthUser {
+            profile: store
+                .create_user(NewUser {
+                    username: "admin.sibling".to_owned(),
+                    display_name: "Admin Sibling".to_owned(),
+                    password_hash: hash_password(&secret_string(&test_pass)).expect("hash"),
+                    roles: vec![Role::Admin],
+                })
+                .await
+                .expect("admin"),
+        };
+        let approver = AuthUser {
+            profile: store
+                .create_user(NewUser {
+                    username: "approver.sibling".to_owned(),
+                    display_name: "Approver Sibling".to_owned(),
+                    password_hash: hash_password(&secret_string(&test_pass)).expect("hash"),
+                    roles: vec![Role::Approver],
+                })
+                .await
+                .expect("approver"),
+        };
+
+        let conn_a = store
+            .create_connection(
+                &admin,
+                crate::models::CreateConnectionRequest {
+                    name: "conn-a".to_owned(),
+                    kind: "mssql_bak".to_owned(),
+                    config: json!({ "path": "/data/a.bak" }),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("conn_a");
+        let sink = store
+            .create_sink(
+                &admin,
+                crate::models::CreateSinkRequest {
+                    name: "sink-sibling".to_owned(),
+                    kind: "parquet_local".to_owned(),
+                    object_store_url: None,
+                    config: json!({ "path": "/tmp/out" }),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("sink");
+        let policy = store
+            .create_policy(
+                &admin,
+                crate::models::CreatePolicyRequest {
+                    name: "shared-prod-policy".to_owned(),
+                    description: "shared policy for sibling isolation test".to_owned(),
+                    connection_id: conn_a.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: crate::models::TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("policy");
+        let _ver = store
+            .create_policy_version(
+                &admin,
+                policy.id,
+                crate::models::CreatePolicyVersionRequest {
+                    definition: crate::models::PolicyDefinition {
+                        tables: vec![crate::models::PolicyTableRule {
+                            schema_name: "dbo".to_owned(),
+                            table_name: "orders".to_owned(),
+                            entity_type: None,
+                            entity_key_column: None,
+                            columns: vec![crate::models::PolicyColumnRule {
+                                column: "id".to_owned(),
+                                classification: Some(crate::models::ClassificationLabel::Public),
+                                action: crate::models::ColumnAction::Keep,
+                                entity_type: None,
+                                key_name: None,
+                            }],
+                            rows: Vec::new(),
+                        }],
+                    },
+                },
+            )
+            .await
+            .expect("policy version");
+        store
+            .submit_policy_version(&admin, policy.id, 1)
+            .await
+            .expect("submit");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                1,
+                crate::models::ApprovalDecisionRequest {
+                    comment: "approved".to_owned(),
+                },
+            )
+            .await
+            .expect("approve");
+
+        let pipe_a = store
+            .create_pipeline(
+                &admin,
+                crate::models::CreatePipelineRequest {
+                    name: "pipeline-a".to_owned(),
+                    connection_id: conn_a.id,
+                    sink_id: sink.id,
+                    policy_id: policy.id,
+                    policy_version: 1,
+                    target_mode: crate::models::TargetMode::Lake,
+                    drift_policy: None,
+                    schedule_cron: None,
+                },
+            )
+            .await
+            .expect("pipe_a");
+        let pipe_b = store
+            .create_pipeline(
+                &admin,
+                crate::models::CreatePipelineRequest {
+                    name: "pipeline-b".to_owned(),
+                    connection_id: conn_a.id,
+                    sink_id: sink.id,
+                    policy_id: policy.id,
+                    policy_version: 1,
+                    target_mode: crate::models::TargetMode::Lake,
+                    drift_policy: None,
+                    schedule_cron: None,
+                },
+            )
+            .await
+            .expect("pipe_b");
+
+        let run_a = store
+            .start_run(
+                &admin,
+                pipe_a.id,
+                crate::models::StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                },
+            )
+            .await
+            .expect("run_a");
+
+        // 1. Run-scoped event for pipe_a must NOT leak sibling pipe_b into scope.pipeline_ids.
+        let mut run_event = test_event(RealtimeEventKind::RunFailed);
+        run_event.resource_kind = "run".to_owned();
+        run_event.resource_id = run_a.id.to_string();
+        let run_scope = resolve_event_scope(&store, &run_event).await;
+        assert_eq!(run_scope.pipeline_ids, vec![pipe_a.id]);
+        assert_eq!(
+            run_scope.environments,
+            vec![PolicyEnvironment::ProdAnalytics]
+        );
+
+        let mut pipe_b_channel = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            "https://hooks.example.com/pipe-b".to_owned(),
+            vec![RealtimeEventKind::RunFailed],
+            None,
+        );
+        pipe_b_channel.pipeline_ids = vec![pipe_b.id];
+        assert!(
+            !channel_matches_scope(&pipe_b_channel, &run_scope),
+            "channel scoped to sibling pipe_b must NOT match pipe_a run event"
+        );
+
+        // 2. Pipeline-scoped event for pipe_a must NOT leak sibling pipe_b.
+        let mut pipe_event = test_event(RealtimeEventKind::RunFailed);
+        pipe_event.resource_kind = "pipeline".to_owned();
+        pipe_event.resource_id = pipe_a.id.to_string();
+        let pipe_scope = resolve_event_scope(&store, &pipe_event).await;
+        assert_eq!(pipe_scope.pipeline_ids, vec![pipe_a.id]);
+        assert_eq!(
+            pipe_scope.environments,
+            vec![PolicyEnvironment::ProdAnalytics]
+        );
+
+        // 3. Policy-scoped event MUST fan out to all pipelines referencing the policy.
+        let mut policy_event = test_event(RealtimeEventKind::PolicyVersionSubmitted);
+        policy_event.resource_kind = "policy_version".to_owned();
+        policy_event.resource_id = "1".to_owned();
+        policy_event.parent_id = Some(policy.id.to_string());
+        let policy_scope = resolve_event_scope(&store, &policy_event).await;
+        assert!(policy_scope.pipeline_ids.contains(&pipe_a.id));
+        assert!(policy_scope.pipeline_ids.contains(&pipe_b.id));
+        assert_eq!(policy_scope.pipeline_ids.len(), 2);
+        assert_eq!(
+            policy_scope.environments,
+            vec![PolicyEnvironment::ProdAnalytics]
         );
     }
 }

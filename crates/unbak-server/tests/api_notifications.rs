@@ -74,8 +74,9 @@ async fn login(app: &Router, username: &str, password: &str) -> String {
         .to_owned()
 }
 
-async fn setup_app() -> (Router, Arc<InMemoryStore>, EventHub) {
+async fn setup_app() -> (Router, Arc<InMemoryStore>, EventHub, String) {
     let store = Arc::new(InMemoryStore::new());
+    let password = format!("pw-{}", Uuid::new_v4());
     for (username, role) in [
         ("admin.notif", Role::Admin),
         ("operator.notif", Role::Operator),
@@ -87,7 +88,7 @@ async fn setup_app() -> (Router, Arc<InMemoryStore>, EventHub) {
             .create_user(NewUser {
                 username: username.to_owned(),
                 display_name: username.to_owned(),
-                password_hash: hash_password(&secret_string("test-pass-123")).expect("hash"),
+                password_hash: hash_password(&secret_string(&password)).expect("hash"),
                 roles: vec![role],
             })
             .await
@@ -96,17 +97,17 @@ async fn setup_app() -> (Router, Arc<InMemoryStore>, EventHub) {
     let events = EventHub::new();
     let state =
         AppState::new(Arc::clone(&store) as Arc<dyn MetadataStore>).with_events(events.clone());
-    (build_router(state), store, events)
+    (build_router(state), store, events, password)
 }
 
 #[tokio::test]
 async fn notification_channels_rbac_crud_validation_and_pqc_audit() {
-    let (app, _store, _events) = setup_app().await;
-    let admin_tok = login(&app, "admin.notif", "test-pass-123").await;
-    let op_tok = login(&app, "operator.notif", "test-pass-123").await;
-    let viewer_tok = login(&app, "viewer.notif", "test-pass-123").await;
-    let steward_tok = login(&app, "steward.notif", "test-pass-123").await;
-    let approver_tok = login(&app, "approver.notif", "test-pass-123").await;
+    let (app, _store, _events, pw) = setup_app().await;
+    let admin_tok = login(&app, "admin.notif", &pw).await;
+    let op_tok = login(&app, "operator.notif", &pw).await;
+    let viewer_tok = login(&app, "viewer.notif", &pw).await;
+    let steward_tok = login(&app, "steward.notif", &pw).await;
+    let approver_tok = login(&app, "approver.notif", &pw).await;
 
     // Roles without notifications:manage get 403 Forbidden
     for tok in [&viewer_tok, &steward_tok, &approver_tok] {
@@ -306,14 +307,14 @@ async fn notification_channels_rbac_crud_validation_and_pqc_audit() {
 
 #[tokio::test]
 async fn terminal_partition_failure_emits_run_failed_event() {
-    let (app, _store, events) = setup_app().await;
+    let (app, _store, events, pw) = setup_app().await;
     let mut notif_rx = events
         .take_notification_receiver()
         .expect("notification queue receiver");
 
-    let admin_tok = login(&app, "admin.notif", "test-pass-123").await;
-    let op_tok = login(&app, "operator.notif", "test-pass-123").await;
-    let approver_tok = login(&app, "approver.notif", "test-pass-123").await;
+    let admin_tok = login(&app, "admin.notif", &pw).await;
+    let op_tok = login(&app, "operator.notif", &pw).await;
+    let approver_tok = login(&app, "approver.notif", &pw).await;
 
     // Create minimal source connection, sink, approved policy, and pipeline
     let (st, conn) = send_json(
@@ -479,12 +480,12 @@ async fn terminal_partition_failure_emits_run_failed_event() {
 
 #[tokio::test]
 async fn notification_channel_scoping_diagnostics_and_manual_retry_api() {
-    let (app, _store, _events) = setup_app().await;
-    let admin_tok = login(&app, "admin.notif", "test-pass-123").await;
-    let op_tok = login(&app, "operator.notif", "test-pass-123").await;
-    let viewer_tok = login(&app, "viewer.notif", "test-pass-123").await;
-    let steward_tok = login(&app, "steward.notif", "test-pass-123").await;
-    let approver_tok = login(&app, "approver.notif", "test-pass-123").await;
+    let (app, _store, _events, pw) = setup_app().await;
+    let admin_tok = login(&app, "admin.notif", &pw).await;
+    let op_tok = login(&app, "operator.notif", &pw).await;
+    let viewer_tok = login(&app, "viewer.notif", &pw).await;
+    let steward_tok = login(&app, "steward.notif", &pw).await;
+    let approver_tok = login(&app, "approver.notif", &pw).await;
 
     // Create channel scoped to prod-analytics
     let (st, created) = send_json(

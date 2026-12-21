@@ -2043,14 +2043,15 @@ pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
         while end > 0 && !s.is_char_boundary(end) {
             end -= 1;
         }
-        return s[..end].to_owned();
+        return s.get(..end).unwrap_or("").to_owned();
     }
     let mut end = max_bytes - 3;
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    let mut out = String::with_capacity(end + 3);
-    out.push_str(&s[..end]);
+    let prefix = s.get(..end).unwrap_or("");
+    let mut out = String::with_capacity(prefix.len() + 3);
+    out.push_str(prefix);
     out.push_str("...");
     out
 }
