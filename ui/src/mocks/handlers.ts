@@ -19,9 +19,13 @@ import type {
   ApiTokenStatus,
   ApiTokenSummary,
   ApprovalDecisionRequest,
+  BulkPipelineScheduleError,
+  BulkPipelineScheduleRequest,
+  BulkPipelineScheduleSkipped,
   ChangePasswordRequest,
   ClassificationLabel,
   ClassificationRulePackRecord,
+  ClonePipelineRequest,
   ClonePolicyRequest,
   ColumnAction,
   ColumnPreviewResult,
@@ -45,6 +49,8 @@ import type {
   NotificationDelivery,
   Permission,
   PermissionOverride,
+  Pipeline,
+  PipelineScheduleStatus,
   PolicyColumnRule,
   PolicyEnvironment,
   PolicyPreviewRequest,
@@ -4308,10 +4314,244 @@ export const handlers: HttpHandler[] = [
   }),
 
   // --- pipelines and runs ---------------------------------------------------------------------
-  route('get', '/pipelines', ({ caller }) => {
+  route('get', '/pipelines', ({ request, caller }) => {
     requirePermission(caller, 'catalog:read');
-    return state.pipelines;
+    const url = new URL(request.url);
+    const q = url.searchParams.get('q')?.trim().toLowerCase() ?? '';
+    const scheduleStatus = url.searchParams.get('schedule_status') as PipelineScheduleStatus | null;
+    return state.pipelines.filter((p) => {
+      if (q && !p.name.toLowerCase().includes(q)) return false;
+      if (scheduleStatus === 'active') return Boolean(p.schedule_cron && p.schedule_enabled);
+      if (scheduleStatus === 'paused') return Boolean(p.schedule_cron && !p.schedule_enabled);
+      if (scheduleStatus === 'manual') return !p.schedule_cron;
+      return true;
+    });
   }),
+  route('post', '/pipelines/bulk-schedule', async ({ request, caller }) => {
+    requirePermission(caller, 'pipelines:manage');
+    const body = await jsonBody<BulkPipelineScheduleRequest>(request);
+    if (!Array.isArray(body.pipeline_ids) || body.pipeline_ids.length === 0) {
+      throw validation('pipeline_ids must contain at least one pipeline ID');
+    }
+    const seen = new Set<string>();
+    const uniqueIds: string[] = [];
+    for (const id of body.pipeline_ids) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        uniqueIds.push(id);
+      }
+    }
+
+    const updated: Pipeline[] = [];
+    const skipped: BulkPipelineScheduleSkipped[] = [];
+    const errors: BulkPipelineScheduleError[] = [];
+
+    for (const pipelineId of uniqueIds) {
+      const pipe = state.pipelines.find((p) => p.id === pipelineId);
+      if (!pipe) {
+        errors.push({
+          pipeline_id: pipelineId,
+          code: 'not_found',
+          message: `pipeline \`${pipelineId}\` not found`,
+        });
+        continue;
+      }
+      if (!pipe.schedule_cron) {
+        skipped.push({
+          pipeline_id: pipelineId,
+          reason: 'manual-only pipeline has no cron schedule',
+        });
+        continue;
+      }
+      if (pipe.schedule_enabled === body.schedule_enabled) {
+        skipped.push({
+          pipeline_id: pipelineId,
+          reason: body.schedule_enabled
+            ? 'schedule is already active'
+            : 'schedule is already paused',
+        });
+        continue;
+      }
+      if (body.schedule_enabled) {
+        const boundPolicy = state.policies.find((p) => p.id === pipe.policy_id);
+        if (boundPolicy?.archived_at) {
+          errors.push({
+            pipeline_id: pipelineId,
+            code: 'conflict',
+            message: `cannot resume schedule for pipeline \`${pipe.name}\`: bound policy \`${boundPolicy.name}\` is archived`,
+          });
+          continue;
+        }
+        const validated = validateCronExpression(pipe.schedule_cron);
+        if (!validated.valid) {
+          errors.push({
+            pipeline_id: pipelineId,
+            code: 'bad_request',
+            message: validated.error,
+          });
+          continue;
+        }
+        pipe.schedule_enabled = true;
+        pipe.next_run_at = validated.nextRunIso;
+      } else {
+        pipe.schedule_enabled = false;
+        pipe.next_run_at = null;
+      }
+      updated.push({ ...pipe });
+    }
+
+    if (updated.length > 0) {
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'pipeline.schedule.bulk_update',
+        resource_kind: 'pipeline',
+        resource_id: 'bulk',
+        metadata: {
+          schedule_enabled: body.schedule_enabled,
+          updated_ids: updated.map((p) => p.id),
+          skipped_ids: skipped.map((s) => s.pipeline_id),
+          error_ids: errors.map((e) => e.pipeline_id),
+          updated_count: updated.length,
+          skipped_count: skipped.length,
+          error_count: errors.length,
+        },
+      });
+      for (const pipe of updated) {
+        emitMockEvent(caller, {
+          kind: 'pipeline_updated',
+          resourceKind: 'pipeline',
+          resourceId: pipe.id,
+          summary: `${caller.username} ${body.schedule_enabled ? 'resumed' : 'paused'} schedule on pipeline "${pipe.name}" (bulk)`,
+          severity: 'info',
+        });
+      }
+    }
+
+    return { updated, skipped, errors };
+  }),
+  route(
+    'post',
+    '/pipelines/{id}/clone',
+    async ({ request, params, caller }) => {
+      requirePermission(caller, 'pipelines:manage');
+      const sourceId = params.id ?? '';
+      const source = state.pipelines.find((p) => p.id === sourceId);
+      if (!source) throw notFound('pipeline', sourceId);
+
+      const body = await jsonBody<ClonePipelineRequest>(request);
+      const trimmedName = body.name?.trim() ?? '';
+      if (!trimmedName) throw validation('pipeline name must be non-empty');
+      if (state.pipelines.some((p) => p.name === trimmedName)) {
+        throw conflict(`pipeline \`${trimmedName}\` already exists`);
+      }
+
+      const connectionId = body.connection_id ?? source.connection_id;
+      const sinkId = body.sink_id ?? source.sink_id;
+      const policyId = body.policy_id ?? source.policy_id;
+      const policyVersion = body.policy_version ?? source.policy_version;
+      const targetMode = body.target_mode ?? source.target_mode;
+      const driftPolicy = body.drift_policy ?? source.drift_policy;
+
+      if (!state.connections.some((c) => c.id === connectionId)) {
+        throw notFound('connection', connectionId);
+      }
+      if (!state.sinks.some((s) => s.id === sinkId)) {
+        throw notFound('sink', sinkId);
+      }
+      const policy = findPolicy(policyId);
+      if (policy.archived_at) {
+        throw conflict(`archived policy \`${policy.name}\` cannot be bound to a pipeline`);
+      }
+      const pv = findVersion(policyId, policyVersion);
+      if (pv.state !== 'approved') {
+        throw validation(
+          `pipeline requires an approved policy version (v${pv.version} is ${pv.state})`,
+        );
+      }
+      if (connectionId !== policy.connection_id) {
+        throw validation(
+          `pipeline connection_id \`${connectionId}\` does not match policy \`${policy.id}\` connection_id \`${policy.connection_id}\``,
+        );
+      }
+      if (sinkId !== policy.sink_id) {
+        throw validation(
+          `pipeline sink_id \`${sinkId}\` does not match policy \`${policy.id}\` sink_id \`${policy.sink_id}\``,
+        );
+      }
+      if (targetMode !== policy.target_mode) {
+        throw validation(
+          `pipeline target_mode \`${targetMode}\` does not match policy \`${policy.id}\` target_mode \`${policy.target_mode}\``,
+        );
+      }
+
+      let nextCron = source.schedule_cron;
+      if (Object.prototype.hasOwnProperty.call(body, 'schedule_cron')) {
+        const raw = body.schedule_cron;
+        if (raw === null || raw === undefined || raw.trim() === '') {
+          nextCron = null;
+        } else {
+          const validated = validateCronExpression(raw);
+          if (!validated.valid) throw badRequest(validated.error);
+          nextCron = validated.normalized;
+        }
+      }
+
+      const desiredEnabled = body.schedule_enabled ?? false;
+      if (desiredEnabled && !nextCron) {
+        throw badRequest('cannot enable schedule without a cron expression');
+      }
+      let nextRunAt: string | null = null;
+      if (desiredEnabled && nextCron) {
+        const validated = validateCronExpression(nextCron);
+        if (!validated.valid) throw badRequest(validated.error);
+        nextRunAt = validated.nextRunIso;
+      }
+
+      const cloned: Pipeline = {
+        id: nextMockId(MOCK_ID_KIND.pipeline),
+        name: trimmedName,
+        connection_id: connectionId,
+        sink_id: sinkId,
+        policy_id: policyId,
+        policy_version: policyVersion,
+        target_mode: targetMode,
+        drift_policy: driftPolicy,
+        schedule_cron: nextCron,
+        schedule_enabled: desiredEnabled,
+        next_run_at: nextRunAt,
+        last_scheduled_at: null,
+        created_by: caller.id,
+        created_at: new Date().toISOString(),
+      };
+      state.pipelines.push(cloned);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'pipeline.clone',
+        resource_kind: 'pipeline',
+        resource_id: cloned.id,
+        metadata: {
+          name: cloned.name,
+          source_pipeline_id: sourceId,
+          policy_id: cloned.policy_id,
+          policy_version: cloned.policy_version,
+          drift_policy: cloned.drift_policy,
+          schedule_cron: cloned.schedule_cron,
+          schedule_enabled: cloned.schedule_enabled,
+        },
+      });
+      emitMockEvent(caller, {
+        kind: 'pipeline_created',
+        resourceKind: 'pipeline',
+        resourceId: cloned.id,
+        summary: `${caller.username} cloned pipeline "${cloned.name}"`,
+        severity: 'success',
+      });
+      return cloned;
+    },
+    { status: 201 },
+  ),
   route(
     'post',
     '/pipelines',
