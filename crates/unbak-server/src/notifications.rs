@@ -1930,7 +1930,7 @@ mod tests {
         );
 
         // Policy-scoped event fans out to both pipelines bound to that policy.
-        let mut policy_event = test_event(RealtimeEventKind::PolicyApproved);
+        let mut policy_event = test_event(RealtimeEventKind::PolicyUpdated);
         policy_event.resource_kind = "policy".to_owned();
         policy_event.resource_id = policy.id.to_string();
         let policy_scope = resolve_event_scope(store.as_ref(), &policy_event).await;
