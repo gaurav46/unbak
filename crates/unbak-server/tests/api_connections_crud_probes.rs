@@ -269,6 +269,23 @@ async fn connections_and_sinks_crud_rbac_adr0008_audit_and_events() {
     assert_eq!(updated.config["port"], 5433);
     assert_eq!(updated.secret_id, None);
 
+    // Create a fresh unbound sink credential secret (the detached postgres secret remains
+    // stickily bound to its original postgres target unless rebound with `keys:manage`).
+    let (status, sink_key_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "ch-dev-cred",
+            "purpose": "sink_credential",
+            "kek_id": "kek-synthetic-01",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{sink_key_val}");
+    let sink_secret: SecretRef = serde_json::from_value(sink_key_val).expect("parse sink secret");
+
     // Create, update, and delete a sink.
     let (status, sink_val) = send_json(
         &h.app,
@@ -279,7 +296,7 @@ async fn connections_and_sinks_crud_rbac_adr0008_audit_and_events() {
             "name": "ch-dev",
             "kind": "clickhouse",
             "config": {"endpoint": "http://ch.synthetic.example:8123", "database": "dev_db"},
-            "secret_id": secret.id
+            "secret_id": sink_secret.id
         })),
     )
     .await;
@@ -329,7 +346,7 @@ async fn connections_and_sinks_crud_rbac_adr0008_audit_and_events() {
     let sink_upd: SinkRecord = serde_json::from_value(sink_upd_val).expect("parse updated sink");
     assert_eq!(sink_upd.name, "ch-staging");
     // Omitted secret_id preserves existing value.
-    assert_eq!(sink_upd.secret_id, Some(secret.id));
+    assert_eq!(sink_upd.secret_id, Some(sink_secret.id));
 
     // Delete unused sink and connection.
     let (status, del_sink_val) = send_json(
@@ -2046,26 +2063,24 @@ async fn probe_secret_reference_gates_secret_name_and_version_behind_keys_read()
     .await;
     assert_eq!(st, StatusCode::OK, "{op_probe_val}");
     let op_probe: ConnectionTestResponse = serde_json::from_value(op_probe_val).expect("op probe");
-    let op_secret_step = op_probe
+    let op_ref_step = op_probe
         .steps
         .iter()
         .find(|s| s.name == "Secret reference")
-        .expect("secret step");
-    assert_eq!(op_secret_step.status, ProbeStepStatus::Pass);
+        .expect("reference step");
+    assert_eq!(op_ref_step.status, ProbeStepStatus::Pass);
     assert!(
-        !op_secret_step
+        !op_ref_step
             .message
             .contains("super-sensitive-key-name-2026"),
-        "operator without KeysRead must not receive secret name: {}",
-        op_secret_step.message
+        "operator without KeysRead must not receive key name"
     );
     assert!(
-        !op_secret_step.message.contains("v1"),
-        "operator without KeysRead must not receive secret version: {}",
-        op_secret_step.message
+        !op_ref_step.message.contains("v1"),
+        "operator without KeysRead must not receive key version"
     );
 
-    // Admin (holds Permission::KeysRead) DOES see secret name and version.
+    // Admin (holds Permission::KeysRead) DOES see key name and version.
     let (st, admin_probe_val) = send_json(
         &h.app,
         Method::POST,
@@ -2077,22 +2092,514 @@ async fn probe_secret_reference_gates_secret_name_and_version_behind_keys_read()
     assert_eq!(st, StatusCode::OK, "{admin_probe_val}");
     let admin_probe: ConnectionTestResponse =
         serde_json::from_value(admin_probe_val).expect("admin probe");
-    let admin_secret_step = admin_probe
+    let admin_ref_step = admin_probe
         .steps
         .iter()
         .find(|s| s.name == "Secret reference")
-        .expect("secret step");
-    assert_eq!(admin_secret_step.status, ProbeStepStatus::Pass);
+        .expect("reference step");
+    assert_eq!(admin_ref_step.status, ProbeStepStatus::Pass);
     assert!(
-        admin_secret_step
+        admin_ref_step
             .message
             .contains("super-sensitive-key-name-2026"),
-        "admin with KeysRead should see secret name: {}",
-        admin_secret_step.message
+        "admin with KeysRead should see key name"
     );
     assert!(
-        admin_secret_step.message.contains("v1"),
-        "admin with KeysRead should see secret version: {}",
-        admin_secret_step.message
+        admin_ref_step.message.contains("v1"),
+        "admin with KeysRead should see key version"
     );
+}
+
+#[tokio::test]
+async fn target_binding_closes_alias_conflicts_and_ssrf_across_clickhouse_iceberg_and_mssql() {
+    let h = setup_with(|s| {
+        s.with_probe_policy(ProbePolicy::strict())
+            .with_probe_long_poll_timeout(std::time::Duration::from_millis(50))
+    })
+    .await;
+
+    let create_cred = |name: &'static str, purpose: &'static str| {
+        let app = h.app.clone();
+        let token = h.admin_token.clone();
+        async move {
+            let (st, val) = send_json(
+                &app,
+                Method::POST,
+                "/api/keys",
+                Some(&token),
+                Some(json!({
+                    "name": name,
+                    "purpose": purpose,
+                    "kek_id": "kek-synthetic-01",
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{val}");
+            serde_json::from_value::<SecretRef>(val).expect("cred ref")
+        }
+    };
+
+    let ch_cred = create_cred("ch-alias-cred", "sink_credential").await;
+    let ice_s3_cred = create_cred("ice-s3-alias-cred", "sink_credential").await;
+    let ice_az_cred = create_cred("ice-az-alias-cred", "sink_credential").await;
+    let mssql_s3_cred = create_cred("mssql-s3-alias-cred", "connection_credential").await;
+    let mssql_az_cred = create_cred("mssql-az-alias-cred", "connection_credential").await;
+
+    // 1. ClickHouse: register with `endpoint`, then verify `url` alias bypasses and SSRF are blocked.
+    let (st, ch_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "ch-alias-prod",
+            "kind": "clickhouse",
+            "config": {"endpoint": "http://ch-prod.example.com:8123", "database": "clinical"},
+            "secret_id": ch_cred.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ch_val}");
+    let ch_sink: SinkRecord = serde_json::from_value(ch_val).expect("ch sink");
+
+    // Operator cannot smuggle attacker host via ClickHouse `url` alias in draft probe or PATCH.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "clickhouse",
+            "config": {
+                "endpoint": "http://ch-prod.example.com:8123",
+                "url": "http://attacker.example.com:8123",
+                "database": "clinical"
+            },
+            "secret_id": ch_cred.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/sinks/{}", ch_sink.id),
+        Some(&h.operator_token),
+        Some(json!({
+            "config": {
+                "endpoint": "http://ch-prod.example.com:8123",
+                "url": "http://attacker.example.com:8123",
+                "database": "clinical"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Preflight SSRF blocks private/metadata ClickHouse `url` even for Admin, and fails closed on conflicting aliases.
+    let (st, ssrf_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks/test",
+        Some(&h.admin_token),
+        Some(json!({
+            "kind": "clickhouse",
+            "config": {"url": "http://169.254.169.254:8123", "database": "clinical"}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ssrf_val}");
+    let ssrf_probe: ConnectionTestResponse = serde_json::from_value(ssrf_val).expect("probe");
+    assert_eq!(ssrf_probe.status, ProbeStepStatus::Fatal);
+    assert!(ssrf_probe.job_id.is_none());
+
+    let (st, conflict_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks/test",
+        Some(&h.admin_token),
+        Some(json!({
+            "kind": "clickhouse",
+            "config": {
+                "url": "http://ch-a.example.com:8123",
+                "endpoint": "http://ch-b.example.com:8123",
+                "database": "clinical"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{conflict_val}");
+    let conflict_probe: ConnectionTestResponse =
+        serde_json::from_value(conflict_val).expect("probe");
+    assert_eq!(conflict_probe.status, ProbeStepStatus::Fatal);
+    assert!(conflict_probe.job_id.is_none());
+
+    // Operator CAN run draft probe when ClickHouse `url` matches the bound host.
+    let (st, ok_ch_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "clickhouse",
+            "config": {"url": "http://ch-prod.example.com:8123", "database": "clinical"},
+            "secret_id": ch_cred.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_ch_val}");
+    let ok_ch: ConnectionTestResponse = serde_json::from_value(ok_ch_val).expect("probe");
+    assert_ne!(ok_ch.status, ProbeStepStatus::Fatal);
+
+    // 2. Iceberg: bind catalog_url/catalog_uri, endpoint/endpoint_url, region, and account_name.
+    let (st, ice_s3_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "ice-s3-prod",
+            "kind": "iceberg",
+            "object_store_url": "s3://prod-lake/warehouse/",
+            "config": {"namespace": "claims", "region": "us-east-1"},
+            "secret_id": ice_s3_cred.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ice_s3_val}");
+    let ice_s3: SinkRecord = serde_json::from_value(ice_s3_val).expect("ice s3");
+
+    for bypass_cfg in [
+        json!({"namespace": "claims", "region": "us-east-1", "catalog_url": "http://attacker.example.com:8181"}),
+        json!({"namespace": "claims", "region": "us-east-1", "endpoint": "http://attacker.example.com:9000"}),
+        json!({"namespace": "claims", "region": "us-east-1", "endpoint_url": "http://attacker.example.com:9000"}),
+        json!({"namespace": "claims", "region": "eu-west-1"}),
+    ] {
+        let (st, _) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/sinks/test",
+            Some(&h.operator_token),
+            Some(json!({
+                "kind": "iceberg",
+                "object_store_url": "s3://prod-lake/warehouse/",
+                "config": bypass_cfg,
+                "secret_id": ice_s3_cred.id
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, _) = send_json(
+            &h.app,
+            Method::PATCH,
+            &format!("/api/sinks/{}", ice_s3.id),
+            Some(&h.operator_token),
+            Some(json!({"config": bypass_cfg})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    let (st, ice_az_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "ice-az-prod",
+            "kind": "iceberg",
+            "object_store_url": "az://prod-container/warehouse/",
+            "config": {"namespace": "claims", "account_name": "prodacct"},
+            "secret_id": ice_az_cred.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ice_az_val}");
+    let ice_az: SinkRecord = serde_json::from_value(ice_az_val).expect("ice az");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "iceberg",
+            "object_store_url": "az://prod-container/warehouse/",
+            "config": {"namespace": "claims", "account_name": "attackeracct"},
+            "secret_id": ice_az_cred.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/sinks/{}", ice_az.id),
+        Some(&h.operator_token),
+        Some(json!({
+            "config": {"namespace": "claims", "account_name": "attackeracct"}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. mssql-bak: align backup_path, endpoint -> endpoint_url, region, account_name, and conflict fail-closed.
+    let (st, mssql_s3_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "mssql-s3-prod",
+            "kind": "mssql-bak",
+            "config": {
+                "backup_path": "s3://prod-backups/claims.bak",
+                "endpoint": "https://s3-prod.example.com:9000",
+                "region": "us-east-1"
+            },
+            "secret_id": mssql_s3_cred.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{mssql_s3_val}");
+    let mssql_s3: Connection = serde_json::from_value(mssql_s3_val).expect("mssql s3");
+
+    for bypass_cfg in [
+        json!({
+            "backup_path": "s3://prod-backups/claims.bak",
+            "endpoint": "https://s3-prod.example.com:9000",
+            "endpoint_url": "https://attacker.example.com:9000"
+        }),
+        json!({
+            "uri": "s3://attacker-backups/claims.bak",
+            "backup_path": "s3://prod-backups/claims.bak",
+            "endpoint": "https://s3-prod.example.com:9000"
+        }),
+        json!({
+            "backup_path": "s3://prod-backups/claims.bak",
+            "endpoint": "https://attacker.example.com:9000"
+        }),
+    ] {
+        let (st, _) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/connections/test",
+            Some(&h.operator_token),
+            Some(json!({
+                "kind": "mssql-bak",
+                "config": bypass_cfg,
+                "secret_id": mssql_s3_cred.id
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, _) = send_json(
+            &h.app,
+            Method::PATCH,
+            &format!("/api/connections/{}", mssql_s3.id),
+            Some(&h.operator_token),
+            Some(json!({"config": bypass_cfg})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    let (st, mssql_az_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "mssql-az-prod",
+            "kind": "mssql-bak",
+            "config": {
+                "backup_path": "az://prod-backups/claims.bak",
+                "account_name": "prodacct"
+            },
+            "secret_id": mssql_az_cred.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{mssql_az_val}");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "mssql-bak",
+            "config": {
+                "backup_path": "az://prod-backups/claims.bak",
+                "account_name": "attackeracct"
+            },
+            "secret_id": mssql_az_cred.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn sticky_bound_target_blocks_detach_or_delete_then_rebind_without_keys_manage() {
+    let h = setup_with(|s| {
+        s.with_probe_policy(ProbePolicy::allow_loopback_for_tests())
+            .with_probe_long_poll_timeout(std::time::Duration::from_millis(50))
+    })
+    .await;
+
+    let create_cred = |name: &'static str, purpose: &'static str| {
+        let app = h.app.clone();
+        let token = h.admin_token.clone();
+        async move {
+            let (st, val) = send_json(
+                &app,
+                Method::POST,
+                "/api/keys",
+                Some(&token),
+                Some(json!({
+                    "name": name,
+                    "purpose": purpose,
+                    "kek_id": "kek-synthetic-01",
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{val}");
+            serde_json::from_value::<SecretRef>(val).expect("cred ref")
+        }
+    };
+
+    let detach_cred = create_cred("pg-detach-cred", "connection_credential").await;
+    let delete_cred = create_cred("ch-delete-cred", "sink_credential").await;
+
+    // Admin binds secrets to initial targets.
+    let (st, pg_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "pg-sticky",
+            "kind": "postgres",
+            "config": {"host": "pg-prod.example.com", "port": 5432, "database": "claims"},
+            "secret_id": detach_cred.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pg_val}");
+    let pg_conn: Connection = serde_json::from_value(pg_val).expect("pg conn");
+
+    let (st, ch_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "ch-sticky",
+            "kind": "clickhouse",
+            "config": {"endpoint": "http://ch-prod.example.com:8123", "database": "clinical"},
+            "secret_id": delete_cred.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ch_val}");
+    let ch_sink: SinkRecord = serde_json::from_value(ch_val).expect("ch sink");
+
+    // 1. Operator detaches `secret_id: null` on pg-sticky, then attempts to rebind to attacker host.
+    let (st, detached_val) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/connections/{}", pg_conn.id),
+        Some(&h.operator_token),
+        Some(json!({"secret_id": null})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{detached_val}");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "pg-rebind-evil",
+            "kind": "postgres",
+            "config": {"host": "attacker.example.com", "port": 5432, "database": "claims"},
+            "secret_id": detach_cred.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Operator CAN re-attach the detached secret back to the exact same bound host.
+    let (st, reattached_val) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/connections/{}", pg_conn.id),
+        Some(&h.operator_token),
+        Some(json!({"secret_id": detach_cred.id})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reattached_val}");
+
+    // 2. Operator deletes ch-sticky, then attempts to rebind `delete_cred` to attacker host.
+    let (st, del_val) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/sinks/{}", ch_sink.id),
+        Some(&h.operator_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_val}");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "ch-rebind-evil",
+            "kind": "clickhouse",
+            "config": {"endpoint": "http://attacker.example.com:8123", "database": "clinical"},
+            "secret_id": delete_cred.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. Admin (holding `keys:manage`) CAN rebind `delete_cred` to a new migrated host.
+    let (st, rebound_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "ch-migrated",
+            "kind": "clickhouse",
+            "config": {"endpoint": "http://ch-migrated.example.com:8123", "database": "clinical"},
+            "secret_id": delete_cred.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{rebound_val}");
+
+    // After Admin rebinds to `ch-migrated.example.com`, Operator cannot use it on the old host.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "clickhouse",
+            "config": {"endpoint": "http://ch-prod.example.com:8123", "database": "clinical"},
+            "secret_id": delete_cred.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
 }

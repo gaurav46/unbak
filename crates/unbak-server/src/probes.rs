@@ -111,7 +111,7 @@ pub async fn preflight_connection_probe_for_user(
     can_read_keys: bool,
 ) -> PreflightOutcome {
     let mut steps = Vec::with_capacity(3);
-    let (mut config_step, _discovery_step, target) =
+    let (mut config_step, _discovery_step, targets) =
         validate_connection_config(&req.kind, &req.config, store.allowed_backup_dir());
     config_step.name = "Configuration".to_owned();
     let config_fatal = config_step.status == ProbeStepStatus::Fatal;
@@ -123,21 +123,25 @@ pub async fn preflight_connection_probe_for_user(
     steps.push(secret_step);
 
     let mut ssrf_fatal = false;
-    if !config_fatal
-        && let Some(ProbeTarget::Tcp { host, label, .. }) = target
-        && let Err(rejection) = validate_probe_hostname_classified(&host, policy)
-    {
-        ssrf_fatal = true;
-        steps.push(ProbeStepResult {
-            name: "TLS & Credentials".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: format!(
-                "Target `{label}` is blocked by SSRF policy ({})",
-                rejection.reason
-            ),
-            hint: Some(ssrf_rejection_hint(rejection.kind)),
-            latency_ms: Some(0),
-        });
+    if !config_fatal {
+        for target in targets {
+            if let ProbeTarget::Tcp { host, label, .. } = target
+                && let Err(rejection) = validate_probe_hostname_classified(&host, policy)
+            {
+                ssrf_fatal = true;
+                steps.push(ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!(
+                        "Target `{label}` is blocked by SSRF policy ({})",
+                        rejection.reason
+                    ),
+                    hint: Some(ssrf_rejection_hint(rejection.kind)),
+                    latency_ms: Some(0),
+                });
+                break;
+            }
+        }
     }
 
     PreflightOutcome {
@@ -171,7 +175,7 @@ pub async fn preflight_sink_probe_for_user(
     can_read_keys: bool,
 ) -> PreflightOutcome {
     let mut steps = Vec::with_capacity(3);
-    let (mut config_step, target) =
+    let (mut config_step, targets) =
         validate_sink_config(&req.kind, req.object_store_url.as_deref(), &req.config);
     config_step.name = "Configuration".to_owned();
     let config_fatal = config_step.status == ProbeStepStatus::Fatal;
@@ -183,21 +187,25 @@ pub async fn preflight_sink_probe_for_user(
     steps.push(secret_step);
 
     let mut ssrf_fatal = false;
-    if !config_fatal
-        && let Some(ProbeTarget::Tcp { host, label, .. }) = target
-        && let Err(rejection) = validate_probe_hostname_classified(&host, policy)
-    {
-        ssrf_fatal = true;
-        steps.push(ProbeStepResult {
-            name: "TLS & Credentials".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: format!(
-                "Target `{label}` is blocked by SSRF policy ({})",
-                rejection.reason
-            ),
-            hint: Some(ssrf_rejection_hint(rejection.kind)),
-            latency_ms: Some(0),
-        });
+    if !config_fatal {
+        for target in targets {
+            if let ProbeTarget::Tcp { host, label, .. } = target
+                && let Err(rejection) = validate_probe_hostname_classified(&host, policy)
+            {
+                ssrf_fatal = true;
+                steps.push(ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!(
+                        "Target `{label}` is blocked by SSRF policy ({})",
+                        rejection.reason
+                    ),
+                    hint: Some(ssrf_rejection_hint(rejection.kind)),
+                    latency_ms: Some(0),
+                });
+                break;
+            }
+        }
     }
 
     PreflightOutcome {
@@ -324,9 +332,9 @@ pub async fn probe_sink_with_policy(
         policy,
         SINK_PROBE_MESSAGES,
         || {
-            let (config_step, target) =
+            let (config_step, targets) =
                 validate_sink_config(&req.kind, req.object_store_url.as_deref(), &req.config);
-            (config_step, None, target)
+            (config_step, None, targets)
         },
     )
     .await
@@ -341,18 +349,14 @@ async fn run_probe_with_policy<F>(
     validate_config: F,
 ) -> ConnectionTestResponse
 where
-    F: FnOnce() -> (
-        ProbeStepResult,
-        Option<ProbeStepResult>,
-        Option<ProbeTarget>,
-    ),
+    F: FnOnce() -> (ProbeStepResult, Option<ProbeStepResult>, Vec<ProbeTarget>),
 {
     let started = Instant::now();
     let probe_future = async {
         let mut steps = Vec::with_capacity(4);
 
         // Step 1: Configuration schema + ADR 0008 credential check + lexical backup path confinement
-        let (config_step, discovery_step, target) = validate_config();
+        let (config_step, discovery_step, targets) = validate_config();
         let config_ok = config_step.status != ProbeStepStatus::Fatal;
         steps.push(config_step);
 
@@ -366,6 +370,8 @@ where
         }
 
         // Step 4: Network / storage reachability
+        let mut target_iter = targets.into_iter();
+        let primary_target = target_iter.next();
         let reachability_step = if !config_ok {
             ProbeStepResult {
                 name: "Network reachable".to_owned(),
@@ -375,7 +381,7 @@ where
                 hint: Some(messages.skipped_reachability_hint.to_owned()),
                 latency_ms: Some(0),
             }
-        } else if let Some(target) = target {
+        } else if let Some(target) = primary_target {
             probe_target(target, policy, remaining_budget(started)).await
         } else {
             ProbeStepResult {
@@ -431,15 +437,66 @@ fn is_local_mssql_bak_location(location: &str) -> bool {
     }
 }
 
+fn normalize_probe_host_cmp(host: &str) -> String {
+    host.trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn parse_http_endpoint_aliases(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+    invalid_message: &str,
+    invalid_hint: &str,
+    conflict_message: &str,
+) -> std::result::Result<Vec<(String, u16)>, ProbeStepResult> {
+    let mut parsed = Vec::new();
+    let mut first_norm_host: Option<String> = None;
+    for key in keys {
+        if let Some(raw) = obj
+            .get(*key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let Some((host, port)) = parse_http_host_port(raw) else {
+                return Err(ProbeStepResult {
+                    name: "Configuration valid".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: invalid_message.to_owned(),
+                    hint: Some(invalid_hint.to_owned()),
+                    latency_ms: Some(0),
+                });
+            };
+            let norm = normalize_probe_host_cmp(&host);
+            if let Some(ref expected) = first_norm_host {
+                if expected != &norm {
+                    return Err(ProbeStepResult {
+                        name: "Configuration valid".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: conflict_message.to_owned(),
+                        hint: Some(
+                            "Provide only one endpoint field, or ensure alias fields reference the exact same host."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(0),
+                    });
+                }
+            } else {
+                first_norm_host = Some(norm);
+            }
+            parsed.push((host, port));
+        }
+    }
+    Ok(parsed)
+}
+
 fn validate_connection_config(
     kind: &str,
     config: &serde_json::Value,
     allowed_backup_dir: Option<&Path>,
-) -> (
-    ProbeStepResult,
-    Option<ProbeStepResult>,
-    Option<ProbeTarget>,
-) {
+) -> (ProbeStepResult, Option<ProbeStepResult>, Vec<ProbeTarget>) {
     if let Err(err) = reject_credential_keys_in_config(config) {
         return (
             ProbeStepResult {
@@ -453,7 +510,7 @@ fn validate_connection_config(
                 latency_ms: Some(0),
             },
             None,
-            None,
+            Vec::new(),
         );
     }
 
@@ -469,7 +526,7 @@ fn validate_connection_config(
                 latency_ms: Some(0),
             },
             None,
-            None,
+            Vec::new(),
         );
     };
 
@@ -498,7 +555,7 @@ fn validate_connection_config(
                         latency_ms: Some(0),
                     },
                     None,
-                    None,
+                    Vec::new(),
                 );
             }
             if database.is_empty() {
@@ -514,7 +571,7 @@ fn validate_connection_config(
                         latency_ms: Some(0),
                     },
                     None,
-                    None,
+                    Vec::new(),
                 );
             }
             let port = match parse_optional_port(obj.get("port"), 5432) {
@@ -532,7 +589,7 @@ fn validate_connection_config(
                             latency_ms: Some(0),
                         },
                         None,
-                        None,
+                        Vec::new(),
                     );
                 }
             };
@@ -557,26 +614,45 @@ fn validate_connection_config(
                     ),
                     latency_ms: Some(0),
                 }),
-                Some(ProbeTarget::Tcp {
+                vec![ProbeTarget::Tcp {
                     host: host.to_owned(),
                     port,
                     label: format!("{host}:{port}"),
-                }),
+                }],
             )
         }
         "mssql-bak" => {
-            let uri = obj
-                .get("uri")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("");
-            let path = obj
-                .get("path")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("");
-            let location = if !uri.is_empty() { uri } else { path };
-            if location.is_empty() {
+            let mut location: Option<&str> = None;
+            for key in ["uri", "backup_uri", "backup_path", "path"] {
+                if let Some(raw) = obj
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(existing) = location {
+                        if !existing.eq_ignore_ascii_case(raw) {
+                            return (
+                                ProbeStepResult {
+                                    name: "Configuration valid".to_owned(),
+                                    status: ProbeStepStatus::Fatal,
+                                    message: "SQL Server backup location aliases (`uri`, `backup_uri`, `backup_path`, `path`) must not conflict".to_owned(),
+                                    hint: Some(
+                                        "Specify only one backup location field or ensure alias fields match."
+                                            .to_owned(),
+                                    ),
+                                    latency_ms: Some(0),
+                                },
+                                None,
+                                Vec::new(),
+                            );
+                        }
+                    } else {
+                        location = Some(raw);
+                    }
+                }
+            }
+            let Some(location) = location else {
                 return (
                     ProbeStepResult {
                         name: "Configuration valid".to_owned(),
@@ -590,9 +666,9 @@ fn validate_connection_config(
                         latency_ms: Some(0),
                     },
                     None,
-                    None,
+                    Vec::new(),
                 );
-            }
+            };
             if let Err(err) =
                 validate_store_connection_config("mssql-bak", config, allowed_backup_dir)
             {
@@ -610,42 +686,32 @@ fn validate_connection_config(
                         latency_ms: Some(0),
                     },
                     None,
-                    None,
+                    Vec::new(),
                 );
             }
-            let target = if let Some(endpoint_url) = obj
-                .get("endpoint_url")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                match parse_http_host_port(endpoint_url) {
-                    Some((host, port)) => Some(ProbeTarget::Tcp {
-                        label: format!("{host}:{port}"),
-                        host,
-                        port,
-                    }),
-                    None => {
-                        return (
-                            ProbeStepResult {
-                                name: "Configuration valid".to_owned(),
-                                status: ProbeStepStatus::Fatal,
-                                message: "Custom `endpoint_url` must be a valid http:// or https:// URL"
-                                    .to_owned(),
-                                hint: Some(
-                                    "Specify an endpoint like https://s3.example.com:9000 or leave blank for default cloud endpoints."
-                                        .to_owned(),
-                                ),
-                                latency_ms: Some(0),
-                            },
-                            None,
-                            None,
-                        );
-                    }
-                }
-            } else {
-                parse_uri_probe_target(location)
+            let custom_endpoints = match parse_http_endpoint_aliases(
+                obj,
+                &["endpoint", "endpoint_url"],
+                "Custom `endpoint`/`endpoint_url` must be a valid http:// or https:// URL",
+                "Specify an endpoint like https://s3.example.com:9000 or leave blank for default cloud endpoints.",
+                "SQL Server backup `endpoint` and `endpoint_url` must not reference conflicting hosts",
+            ) {
+                Ok(eps) => eps,
+                Err(step) => return (step, None, Vec::new()),
             };
+            let mut targets = Vec::new();
+            for (host, port) in custom_endpoints {
+                targets.push(ProbeTarget::Tcp {
+                    label: format!("{host}:{port}"),
+                    host,
+                    port,
+                });
+            }
+            if targets.is_empty()
+                && let Some(t) = parse_uri_probe_target(location)
+            {
+                targets.push(t);
+            }
             let is_local = is_local_mssql_bak_location(location);
             let config_message = if is_local {
                 if allowed_backup_dir.is_some() {
@@ -687,7 +753,7 @@ fn validate_connection_config(
                     latency_ms: Some(0),
                 },
                 Some(discovery_step),
-                target,
+                targets,
             )
         }
         other => (
@@ -702,7 +768,7 @@ fn validate_connection_config(
                 latency_ms: Some(0),
             },
             None,
-            None,
+            Vec::new(),
         ),
     }
 }
@@ -711,7 +777,7 @@ fn validate_sink_config(
     kind: &str,
     object_store_url: Option<&str>,
     config: &serde_json::Value,
-) -> (ProbeStepResult, Option<ProbeTarget>) {
+) -> (ProbeStepResult, Vec<ProbeTarget>) {
     if let Err(err) = reject_credential_keys_in_config(config) {
         return (
             ProbeStepResult {
@@ -724,7 +790,7 @@ fn validate_sink_config(
                 ),
                 latency_ms: Some(0),
             },
-            None,
+            Vec::new(),
         );
     }
 
@@ -742,7 +808,7 @@ fn validate_sink_config(
                 ),
                 latency_ms: Some(0),
             },
-            None,
+            Vec::new(),
         );
     }
 
@@ -755,23 +821,23 @@ fn validate_sink_config(
                 hint: Some("Provide structured sink settings as a key-value object.".to_owned()),
                 latency_ms: Some(0),
             },
-            None,
+            Vec::new(),
         );
     };
 
     match kind.trim() {
         "clickhouse" => {
-            let endpoint = obj
-                .get("endpoint")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("");
-            let database = obj
-                .get("database")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("");
-            if endpoint.is_empty() {
+            let endpoints = match parse_http_endpoint_aliases(
+                obj,
+                &["url", "endpoint"],
+                "ClickHouse `endpoint`/`url` must be a valid http:// or https:// URL",
+                "Format the ClickHouse endpoint as http://host:8123 or https://host:8443 without embedded credentials.",
+                "ClickHouse `url` and `endpoint` must not reference conflicting hosts",
+            ) {
+                Ok(eps) => eps,
+                Err(step) => return (step, Vec::new()),
+            };
+            let Some((primary_host, primary_port)) = endpoints.first().cloned() else {
                 return (
                     ProbeStepResult {
                         name: "Configuration valid".to_owned(),
@@ -783,25 +849,14 @@ fn validate_sink_config(
                         ),
                         latency_ms: Some(0),
                     },
-                    None,
-                );
-            }
-            let Some((host, port)) = parse_http_host_port(endpoint) else {
-                return (
-                    ProbeStepResult {
-                        name: "Configuration valid".to_owned(),
-                        status: ProbeStepStatus::Fatal,
-                        message: "ClickHouse `endpoint` must be a valid http:// or https:// URL"
-                            .to_owned(),
-                        hint: Some(
-                            "Format the ClickHouse endpoint as http://host:8123 or https://host:8443 without embedded credentials."
-                                .to_owned(),
-                        ),
-                        latency_ms: Some(0),
-                    },
-                    None,
+                    Vec::new(),
                 );
             };
+            let database = obj
+                .get("database")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
             if database.is_empty() {
                 return (
                     ProbeStepResult {
@@ -814,24 +869,28 @@ fn validate_sink_config(
                         ),
                         latency_ms: Some(0),
                     },
-                    None,
+                    Vec::new(),
                 );
             }
+            let targets = endpoints
+                .into_iter()
+                .map(|(host, port)| ProbeTarget::Tcp {
+                    label: format!("{host}:{port}"),
+                    host,
+                    port,
+                })
+                .collect();
             (
                 ProbeStepResult {
                     name: "Configuration valid".to_owned(),
                     status: ProbeStepStatus::Pass,
                     message: format!(
-                        "Required ClickHouse fields verified (`{host}:{port}/{database}`)"
+                        "Required ClickHouse fields verified (`{primary_host}:{primary_port}/{database}`)"
                     ),
                     hint: None,
                     latency_ms: Some(0),
                 },
-                Some(ProbeTarget::Tcp {
-                    label: format!("{host}:{port}"),
-                    host,
-                    port,
-                }),
+                targets,
             )
         }
         "iceberg" => {
@@ -854,7 +913,7 @@ fn validate_sink_config(
                         ),
                         latency_ms: Some(0),
                     },
-                    None,
+                    Vec::new(),
                 );
             }
             if namespace.is_empty() {
@@ -869,42 +928,49 @@ fn validate_sink_config(
                         ),
                         latency_ms: Some(0),
                     },
-                    None,
+                    Vec::new(),
                 );
             }
-            let target = if let Some(catalog_uri) = obj
-                .get("catalog_uri")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                match parse_http_host_port(catalog_uri) {
-                    Some((host, port)) => Some(ProbeTarget::Tcp {
-                        label: format!("{host}:{port}"),
-                        host,
-                        port,
-                    }),
-                    None => {
-                        return (
-                            ProbeStepResult {
-                                name: "Configuration valid".to_owned(),
-                                status: ProbeStepStatus::Fatal,
-                                message:
-                                    "Iceberg `catalog_uri` must be a valid http:// or https:// URL"
-                                        .to_owned(),
-                                hint: Some(
-                                    "Enter an http:// or https:// catalog URI or leave it blank to use the built-in SQL catalog."
-                                        .to_owned(),
-                                ),
-                                latency_ms: Some(0),
-                            },
-                            None,
-                        );
-                    }
-                }
-            } else {
-                parse_uri_probe_target(warehouse)
+            let catalog_endpoints = match parse_http_endpoint_aliases(
+                obj,
+                &["catalog_url", "catalog_uri"],
+                "Iceberg `catalog_url`/`catalog_uri` must be a valid http:// or https:// URL",
+                "Enter an http:// or https:// catalog URI or leave it blank to use the built-in SQL catalog.",
+                "Iceberg `catalog_url` and `catalog_uri` must not reference conflicting hosts",
+            ) {
+                Ok(eps) => eps,
+                Err(step) => return (step, Vec::new()),
             };
+            let storage_endpoints = match parse_http_endpoint_aliases(
+                obj,
+                &["endpoint", "endpoint_url"],
+                "Iceberg storage `endpoint`/`endpoint_url` must be a valid http:// or https:// URL",
+                "Specify an http:// or https:// storage endpoint or leave blank for default cloud endpoints.",
+                "Iceberg storage `endpoint` and `endpoint_url` must not reference conflicting hosts",
+            ) {
+                Ok(eps) => eps,
+                Err(step) => return (step, Vec::new()),
+            };
+            let mut targets = Vec::new();
+            for (host, port) in catalog_endpoints {
+                targets.push(ProbeTarget::Tcp {
+                    label: format!("{host}:{port}"),
+                    host,
+                    port,
+                });
+            }
+            for (host, port) in storage_endpoints {
+                targets.push(ProbeTarget::Tcp {
+                    label: format!("{host}:{port}"),
+                    host,
+                    port,
+                });
+            }
+            if let Some(warehouse_target) = parse_uri_probe_target(warehouse)
+                && (targets.is_empty() || matches!(warehouse_target, ProbeTarget::Tcp { .. }))
+            {
+                targets.push(warehouse_target);
+            }
             (
                 ProbeStepResult {
                     name: "Configuration valid".to_owned(),
@@ -915,7 +981,7 @@ fn validate_sink_config(
                     hint: None,
                     latency_ms: Some(0),
                 },
-                target,
+                targets,
             )
         }
         other => (
@@ -929,7 +995,7 @@ fn validate_sink_config(
                 ),
                 latency_ms: Some(0),
             },
-            None,
+            Vec::new(),
         ),
     }
 }
@@ -1764,7 +1830,7 @@ mod tests {
                             latency_ms: Some(0),
                         },
                         None,
-                        None,
+                        Vec::new(),
                     )
                 },
             )

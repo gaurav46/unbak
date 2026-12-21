@@ -97,9 +97,11 @@ pub struct SecretTargetBinding {
     pub connector_kind: String,
     /// Primary normalized endpoint host or storage authority.
     pub primary_target: String,
-    /// Optional secondary endpoint host (for example `mssql-bak` `endpoint_url` or Iceberg
-    /// `catalog_uri`).
+    /// Optional secondary endpoint host (for example Iceberg `catalog_url`/`catalog_uri`).
     pub secondary_target: Option<String>,
+    /// Optional effective object-store endpoint host (for example custom `endpoint`/`endpoint_url`,
+    /// or derived S3 `region` / Azure `account_name` / GCS storage host).
+    pub storage_endpoint: Option<String>,
 }
 
 fn normalize_binding_host(host: &str) -> String {
@@ -153,10 +155,111 @@ fn config_trimmed_str<'a>(config: &'a serde_json::Value, key: &str) -> Option<&'
         .filter(|s| !s.is_empty())
 }
 
+/// Resolve an HTTP(S) host across ordered alias keys (matching worker precedence).
+///
+/// Returns:
+/// - `Some(Some(host))` when one or more aliases are set and all normalize to the same host.
+/// - `Some(None)` when none of the aliases are set.
+/// - `None` (fail closed) when any set alias is malformed or multiple aliases resolve to
+///   conflicting hosts.
+fn resolve_unique_http_host_alias(
+    config: &serde_json::Value,
+    keys: &[&str],
+) -> Option<Option<String>> {
+    let mut resolved: Option<String> = None;
+    for key in keys {
+        if let Some(raw) = config_trimmed_str(config, key) {
+            let host = normalize_http_target_host(raw)?;
+            if let Some(ref existing) = resolved {
+                if existing != &host {
+                    return None;
+                }
+            } else {
+                resolved = Some(host);
+            }
+        }
+    }
+    Some(resolved)
+}
+
+/// Resolve a URI/path target across ordered alias keys (matching worker precedence).
+///
+/// Returns `None` (fail closed) if any set alias is malformed or if multiple aliases normalize
+/// to conflicting targets.
+fn resolve_unique_uri_alias<'a>(
+    config: &'a serde_json::Value,
+    keys: &[&str],
+) -> Option<Option<(&'a str, String)>> {
+    let mut resolved: Option<(&'a str, String)> = None;
+    for key in keys {
+        if let Some(raw) = config_trimmed_str(config, key) {
+            let normalized = normalize_uri_target(raw)?;
+            if let Some((_, ref existing)) = resolved {
+                if existing != &normalized {
+                    return None;
+                }
+            } else {
+                resolved = Some((raw, normalized));
+            }
+        }
+    }
+    Some(resolved)
+}
+
+/// Resolve the effective object-store endpoint host for a cloud storage URI and connector config.
+///
+/// Matches worker precedence (`endpoint` -> `endpoint_url`) and fails closed (`None`) if aliases
+/// are malformed or conflict. When no custom endpoint is configured, derives the effective S3
+/// (`region`), Azure Blob (`account_name`), or GCS host so changes to `region` or `account_name`
+/// are bound to the secret.
+fn effective_object_store_endpoint(
+    uri: &str,
+    config: &serde_json::Value,
+) -> Option<Option<String>> {
+    if let Some(custom_host) =
+        resolve_unique_http_host_alias(config, &["endpoint", "endpoint_url"])?
+    {
+        return Some(Some(custom_host));
+    }
+    let Some((scheme, rest)) = uri.trim().split_once("://") else {
+        return Some(None);
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    match scheme.to_ascii_lowercase().as_str() {
+        "s3" | "s3a" => {
+            if authority.is_empty() {
+                return None;
+            }
+            let region = config_trimmed_str(config, "region").unwrap_or("us-east-1");
+            let derived = format!("https://{authority}.s3.{region}.amazonaws.com");
+            let host = normalize_http_target_host(&derived)?;
+            Some(Some(host))
+        }
+        "az" | "abfs" | "abfss" => {
+            if authority.is_empty() {
+                return None;
+            }
+            let account = config_trimmed_str(config, "account_name").unwrap_or("storageaccount");
+            let derived = format!("https://{account}.blob.core.windows.net");
+            let host = normalize_http_target_host(&derived)?;
+            Some(Some(host))
+        }
+        "gs" | "gcs" => {
+            if authority.is_empty() {
+                return None;
+            }
+            Some(Some("storage.googleapis.com".to_owned()))
+        }
+        _ => Some(None),
+    }
+}
+
 /// Extract the canonical [`SecretTargetBinding`] for a connection or sink configuration.
 ///
-/// Returns `None` if the connector kind is unsupported or required target host/URL fields are
-/// missing or malformed, ensuring incomplete or unparseable targets can never match a bound secret.
+/// Returns `None` if the connector kind is unsupported, required target host/URL fields are
+/// missing or malformed, or alias fields (`url`/`endpoint`, `catalog_url`/`catalog_uri`,
+/// `endpoint`/`endpoint_url`, `uri`/`backup_uri`/`backup_path`/`path`) conflict, ensuring
+/// incomplete, ambiguous, or unparseable targets can never match a bound secret.
 #[must_use]
 pub fn extract_secret_target_binding(
     target_kind: ProbeJobTargetKind,
@@ -176,48 +279,43 @@ pub fn extract_secret_target_binding(
                 connector_kind: kind,
                 primary_target: host,
                 secondary_target: None,
+                storage_endpoint: None,
             })
         }
         (ProbeJobTargetKind::Connection, "mssql-bak") => {
-            let location = config_trimmed_str(config, "uri")
-                .or_else(|| config_trimmed_str(config, "backup_uri"))
-                .or_else(|| config_trimmed_str(config, "path"))?;
-            let primary_target = normalize_uri_target(location)?;
-            let secondary_target = match config_trimmed_str(config, "endpoint_url")
-                .or_else(|| config_trimmed_str(config, "endpoint"))
-            {
-                Some(url) => Some(normalize_http_target_host(url)?),
-                None => None,
-            };
-            Some(SecretTargetBinding {
-                target_kind,
-                connector_kind: kind,
-                primary_target,
-                secondary_target,
-            })
-        }
-        (ProbeJobTargetKind::Sink, "clickhouse") => {
-            let endpoint = config_trimmed_str(config, "endpoint")?;
-            let primary_target = normalize_http_target_host(endpoint)?;
+            let (raw_location, primary_target) =
+                resolve_unique_uri_alias(config, &["uri", "backup_uri", "backup_path", "path"])??;
+            let storage_endpoint = effective_object_store_endpoint(raw_location, config)?;
             Some(SecretTargetBinding {
                 target_kind,
                 connector_kind: kind,
                 primary_target,
                 secondary_target: None,
+                storage_endpoint,
+            })
+        }
+        (ProbeJobTargetKind::Sink, "clickhouse") => {
+            let primary_target = resolve_unique_http_host_alias(config, &["url", "endpoint"])??;
+            Some(SecretTargetBinding {
+                target_kind,
+                connector_kind: kind,
+                primary_target,
+                secondary_target: None,
+                storage_endpoint: None,
             })
         }
         (ProbeJobTargetKind::Sink, "iceberg") => {
             let warehouse = object_store_url.map(str::trim).filter(|s| !s.is_empty())?;
             let primary_target = normalize_uri_target(warehouse)?;
-            let secondary_target = match config_trimmed_str(config, "catalog_uri") {
-                Some(url) => Some(normalize_http_target_host(url)?),
-                None => None,
-            };
+            let secondary_target =
+                resolve_unique_http_host_alias(config, &["catalog_url", "catalog_uri"])?;
+            let storage_endpoint = effective_object_store_endpoint(warehouse, config)?;
             Some(SecretTargetBinding {
                 target_kind,
                 connector_kind: kind,
                 primary_target,
                 secondary_target,
+                storage_endpoint,
             })
         }
         _ => None,
@@ -225,8 +323,9 @@ pub fn extract_secret_target_binding(
 }
 
 /// Returns `true` if a connection or sink update changes the connector kind, target host, or any
-/// target URL field (`host`, `endpoint`, `endpoint_url`, `catalog_uri`, `uri`, `backup_uri`,
-/// `path`, `object_store_url`).
+/// target URL/routing field (`host`, `url`, `endpoint`, `endpoint_url`, `catalog_url`,
+/// `catalog_uri`, `uri`, `backup_uri`, `backup_path`, `path`, `account_name`, `region`,
+/// `object_store_url`).
 #[must_use]
 pub fn target_endpoint_changed(
     target_kind: ProbeJobTargetKind,
@@ -245,12 +344,17 @@ pub fn target_endpoint_changed(
     }
     for key in [
         "host",
+        "url",
         "endpoint",
         "endpoint_url",
+        "catalog_url",
         "catalog_uri",
         "uri",
         "backup_uri",
+        "backup_path",
         "path",
+        "account_name",
+        "region",
     ] {
         if config_trimmed_str(existing_config, key) != config_trimmed_str(next_config, key) {
             return true;
@@ -2061,7 +2165,7 @@ pub fn validate_connection_config(
     let Some(obj) = config.as_object() else {
         return Ok(());
     };
-    for key in ["uri", "path"] {
+    for key in ["uri", "backup_uri", "backup_path", "path"] {
         if let Some(val) = obj.get(key) {
             if val.is_null() {
                 continue;

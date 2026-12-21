@@ -113,9 +113,23 @@ fn validate_credential_secret_reference(
     if actor.has_permission(Permission::KeysManage) {
         return Ok(());
     }
+    let Some(binding) = target_binding else {
+        return Err(ServerError::Forbidden(
+            "attaching a secret_id to a connection or sink with an incomplete or ambiguous target requires `keys:manage` permission"
+                .to_owned(),
+        ));
+    };
     if target_changed && existing_secret_id == Some(secret_id) {
         return Err(ServerError::Forbidden(
             "changing a connection or sink target host, URL, or connector kind while retaining an existing secret_id requires `keys:manage` permission or a new secret reference"
+                .to_owned(),
+        ));
+    }
+    if let Some(ref sticky_target) = stored.bound_target
+        && sticky_target != binding
+    {
+        return Err(ServerError::Forbidden(
+            "attaching a secret_id previously bound to another connection or sink target requires `keys:manage` permission"
                 .to_owned(),
         ));
     }
@@ -131,7 +145,7 @@ fn validate_credential_secret_reference(
             None,
             &conn.config,
         );
-        existing_binding.as_ref() != target_binding || target_binding.is_none()
+        existing_binding.as_ref() != Some(binding)
     });
     let bound_to_other_sink = guard.sinks.values().any(|sink| {
         if existing_resource == Some((ProbeJobTargetKind::Sink, sink.id))
@@ -145,7 +159,7 @@ fn validate_credential_secret_reference(
             sink.object_store_url.as_deref(),
             &sink.config,
         );
-        existing_binding.as_ref() != target_binding || target_binding.is_none()
+        existing_binding.as_ref() != Some(binding)
     });
     if bound_to_other_connection || bound_to_other_sink {
         return Err(ServerError::Forbidden(
@@ -154,6 +168,20 @@ fn validate_credential_secret_reference(
         ));
     }
     Ok(())
+}
+
+fn record_secret_target_binding(
+    guard: &mut StoreInner,
+    actor: &AuthUser,
+    secret_id: Uuid,
+    target_binding: Option<SecretTargetBinding>,
+) {
+    if let Some(binding) = target_binding
+        && let Some(stored) = guard.secrets.get_mut(&secret_id)
+        && (actor.has_permission(Permission::KeysManage) || stored.bound_target.is_none())
+    {
+        stored.bound_target = Some(binding);
+    }
 }
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -418,6 +446,10 @@ enum StoredSecretMaterial {
 struct StoredSecret {
     meta: SecretRef,
     material: StoredSecretMaterial,
+    /// Sticky target binding recorded when a credential secret is bound to a connection or sink.
+    /// Survives `secret_id: null` detachment and resource deletion so non-`keys:manage` callers
+    /// cannot detach-then-rebind a secret to an arbitrary host. Rebindable with `keys:manage`.
+    bound_target: Option<SecretTargetBinding>,
 }
 
 /// Ephemeral in-memory [`KekProvider`] backed by the OS CSPRNG for local dev and tests when
@@ -3451,6 +3483,7 @@ impl MetadataStore for InMemoryStore {
                         None,
                         false,
                     )?;
+                    record_secret_target_binding(&mut guard, actor, secret_id, target_binding);
                 }
                 let conn = Connection {
                     id: Uuid::new_v4(),
@@ -3570,6 +3603,7 @@ impl MetadataStore for InMemoryStore {
                         existing.secret_id,
                         target_changed,
                     )?;
+                    record_secret_target_binding(&mut guard, actor, secret_id, target_binding);
                 }
                 let updated = Connection {
                     id: existing.id,
@@ -3735,6 +3769,7 @@ impl MetadataStore for InMemoryStore {
                         None,
                         false,
                     )?;
+                    record_secret_target_binding(&mut guard, actor, secret_id, target_binding);
                 }
                 let sink = SinkRecord {
                     id: Uuid::new_v4(),
@@ -3856,6 +3891,7 @@ impl MetadataStore for InMemoryStore {
                             existing.secret_id,
                             target_changed,
                         )?;
+                        record_secret_target_binding(&mut guard, actor, secret_id, target_binding);
                     }
                     let updated = SinkRecord {
                         id: existing.id,
@@ -4078,6 +4114,7 @@ impl MetadataStore for InMemoryStore {
                     StoredSecret {
                         meta: meta.clone(),
                         material,
+                        bound_target: None,
                     },
                 );
                 let audit_event = AuditEvent {
