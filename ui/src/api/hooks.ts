@@ -830,6 +830,7 @@ export interface RunListFilters {
   status?: RunStatus;
   limit?: number;
   offset?: number;
+  include_partitions?: boolean;
 }
 
 export function useStartRun() {
@@ -875,6 +876,7 @@ export function useRuns(filters: RunListFilters = {}, options?: { enabled?: bool
           status: filters.status,
           limit: filters.limit,
           offset: filters.offset,
+          include_partitions: filters.include_partitions,
         },
         signal,
       }),

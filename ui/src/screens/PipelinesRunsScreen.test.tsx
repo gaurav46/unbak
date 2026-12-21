@@ -573,6 +573,8 @@ describe('PipelinesRunsScreen', () => {
       snapshot_id: null,
       status: 'failed',
       read_mode: 'selective',
+      partitions_total: 2,
+      partitions_completed: 1,
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000301',
@@ -688,6 +690,8 @@ describe('PipelinesRunsScreen', () => {
       snapshot_id: null,
       status: 'failed',
       read_mode: 'selective',
+      partitions_total: 2,
+      partitions_completed: 1,
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000311',
@@ -1842,5 +1846,129 @@ describe('PipelinesRunsScreen', () => {
     await user.click(within(detail).getByRole('button', { name: /^abort run$/i }));
     await user.click(within(detail).getByRole('button', { name: /^confirm abort$/i }));
     await waitFor(() => expect(abortCalls).toBe(1));
+  });
+
+  it('requests include_partitions=false for run history, renders summary counts, and hydrates RunDetail via GET /runs/{id}', async () => {
+    const runId = '9f4a21c8-0000-4000-800c-000000000499';
+    const seenIncludePartitionsParams: (string | null)[] = [];
+    const fullRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'running',
+      read_mode: 'selective',
+      partitions_total: 4,
+      partitions_completed: 3,
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000401',
+          run_id: runId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000402',
+          run_id: runId,
+          partition_id: 'dbo.Patients#1',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000403',
+          run_id: runId,
+          partition_id: 'dbo.Encounters#0',
+          table_schema: 'dbo',
+          table_name: 'Encounters',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000404',
+          run_id: runId,
+          partition_id: 'dbo.Encounters#1',
+          table_schema: 'dbo',
+          table_name: 'Encounters',
+          spec: {},
+          status: 'leased',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-09',
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+      ],
+      rows_in: 75_000,
+      rows_out: 74_880,
+      bytes_written: 7_200_000,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-13T14:02:00Z',
+      finished_at: null,
+      commit_id: null,
+      stage_id: 'stage_include_parts_ui',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, ({ request }) => {
+        const url = new URL(request.url);
+        const raw = url.searchParams.get('include_partitions');
+        seenIncludePartitionsParams.push(raw);
+        return HttpResponse.json([
+          {
+            ...fullRun,
+            partitions: raw === 'false' ? [] : fullRun.partitions,
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(fullRun)),
+    );
+
+    setRunPollIntervalMs(60_000);
+    renderAppAs('riley.operator', 'pipelines');
+
+    // Run history row displays 3 / 4 from summary counts even though list returned partitions: [].
+    const runTable = await screen.findByRole('table', { name: /run history/i });
+    expect(await within(runTable).findByText('3 / 4')).toBeInTheDocument();
+    expect(seenIncludePartitionsParams.length).toBeGreaterThan(0);
+    expect(seenIncludePartitionsParams.every((v) => v === 'false')).toBe(true);
+
+    // RunDetail fetches GET /api/runs/{id} and still renders the full per-partition table.
+    const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+    expect(within(detail).getByText('dbo.Encounters#1')).toBeInTheDocument();
+    expect(within(detail).getByText('worker-09')).toBeInTheDocument();
   });
 });

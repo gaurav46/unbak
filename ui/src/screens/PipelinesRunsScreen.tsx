@@ -251,6 +251,7 @@ export function PipelinesRunsScreen({
     {
       pipeline_id: pipelineFilter || undefined,
       status: statusFilter || undefined,
+      include_partitions: false,
     },
     { enabled: canReadCatalog },
   );
@@ -895,10 +896,8 @@ export function PipelinesRunsScreen({
               <tbody className="divide-y divide-slate-200/80">
                 {visibleRuns.map((run) => {
                   const isSelected = activeRunId === run.id;
-                  const completedParts = run.partitions.filter(
-                    (p) => p.status === 'completed',
-                  ).length;
-                  const totalParts = run.partitions.length;
+                  const completedParts = run.partitions_completed;
+                  const totalParts = run.partitions_total;
                   const isCopied = copiedId === run.id;
 
                   return (
