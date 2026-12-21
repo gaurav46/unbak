@@ -77,7 +77,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `policy_updated`, `policy_archived`, `policy_restored`, `pipeline_updated`,
     `pipeline_deleted`, and `classification_rule_pack_{created,updated,deleted}`, carrying typed
     `route_context` deep-link metadata and routing `key_created` / `key_rotated` to `"keys"` and
-    `pqc_keys_rotated` to `"users"`), never emits sample values or secrets, performs full `ML-DSA-65` verification on
+    `pqc_keys_rotated` to `"security"`), never emits sample values or secrets, performs full `ML-DSA-65` verification on
     initial auth and in-band `Auth` rotations, and re-validates steady-state sessions in O(1) via
     the stored SHA-256 `token_hash` on targeted auth mutations (with `RoleUpdated`/`RoleDeleted`
     scoped to assigned users), `RecvError::Lagged` (before `Resync`), `Ping`, and periodic

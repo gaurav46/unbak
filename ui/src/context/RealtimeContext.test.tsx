@@ -105,12 +105,14 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       }),
     ).not.toBeInTheDocument();
 
-    // Opening the notifications bell marks unread items read and shows the activity entry.
+    // Opening the notifications bell preserves unread state until explicitly marked read.
     await user.click(bell);
     const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
     expect(
       within(dialog).getByText(/morgan\.approver submitted lower-env clinical de-id v4/i),
     ).toBeInTheDocument();
+    expect(within(dialog).getByText('1 unread')).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: /mark all notifications read/i }));
     const readBell = screen.getByRole('button', { name: /^live notifications$/i });
     expect(readBell).toBeInTheDocument();
 
@@ -464,6 +466,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     const { unmount } = render(
       <RealtimeActionsContext.Provider
         value={{
+          markRead: vi.fn(),
           markAllRead: vi.fn(),
           dismissToast: vi.fn(),
           pauseToast: vi.fn(),
@@ -554,8 +557,8 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     ).not.toBeInTheDocument();
     expect(main).toHaveFocus();
 
-    // Re-open dialog and verify Clear activity recovers focus to the Close button.
-    await user.click(screen.getByRole('button', { name: /^live notifications$/i }));
+    // Re-open dialog (1 item remains unread after jumping to the other) and verify Clear activity recovers focus to the Close button.
+    await user.click(screen.getByRole('button', { name: /live notifications \(1 unread\)/i }));
     const reopenedDialog = screen.getByRole('dialog', { name: /live activity notifications/i });
     expect(reopenedDialog).toHaveFocus();
     await user.click(within(reopenedDialog).getByRole('button', { name: /clear live activity/i }));

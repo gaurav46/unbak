@@ -290,7 +290,7 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   role_deleted: 'users',
   key_created: 'keys',
   key_rotated: 'keys',
-  pqc_keys_rotated: 'users',
+  pqc_keys_rotated: 'security',
 };
 
 function emitMockEvent(

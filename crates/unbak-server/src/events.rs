@@ -224,8 +224,8 @@ impl RealtimeEventKind {
             | Self::UserSessionsRevoked
             | Self::RoleCreated
             | Self::RoleUpdated
-            | Self::RoleDeleted
-            | Self::PqcKeysRotated => "users",
+            | Self::RoleDeleted => "users",
+            Self::PqcKeysRotated => "security",
         }
     }
 
@@ -299,7 +299,7 @@ pub struct RealtimeEvent {
     /// Strongly typed mutation event kind.
     pub kind: RealtimeEventKind,
     /// Primary Governance Console screen affected (`connections`, `catalog`, `classifications`,
-    /// `policies`, `approvals`, `pipelines`, `keys`, `users`).
+    /// `policies`, `approvals`, `pipelines`, `keys`, `users`, `security`).
     pub screen: String,
     /// Acting user ID (if user-initiated).
     pub actor_id: Option<Uuid>,
@@ -1633,6 +1633,11 @@ mod tests {
             affected_user_ids: None,
             severity: EventSeverity::Warning,
         });
+        assert_eq!(
+            RealtimeEventKind::PqcKeysRotated.default_screen(),
+            "security"
+        );
+        assert_eq!(pqc_ev.screen, "security");
         assert!(can_receive_event(&viewer, &pqc_ev));
         assert!(can_receive_event(&approver, &pqc_ev));
         assert!(can_receive_event(&admin, &pqc_ev));

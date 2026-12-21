@@ -771,7 +771,7 @@ describe('canUserReceiveEvent RBAC parity', () => {
     const userEvent = makeEvent({ kind: 'user_created', screen: 'users' });
     const unmaskEvent = makeEvent({ kind: 'sample_unmasked', screen: 'classifications' });
     const keyEvent = makeEvent({ kind: 'key_rotated', screen: 'users' });
-    const pqcEvent = makeEvent({ kind: 'pqc_keys_rotated', screen: 'users' });
+    const pqcEvent = makeEvent({ kind: 'pqc_keys_rotated', screen: 'security' });
 
     // Viewer sees standard governance events and global PQC key rotations, never admin/unmask/key events.
     expect(canUserReceiveEvent(viewerPerms, connEvent)).toBe(true);
