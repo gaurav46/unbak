@@ -18,7 +18,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::models::{
-    ConnectionTestResponse, ProbeJobTargetKind, ProbeStepResult, ProbeStepStatus,
+    ConnectionTestResponse, ProbeJob, ProbeJobTargetKind, ProbeStepResult, ProbeStepStatus,
     TestConnectionRequest, TestSinkRequest,
 };
 use crate::store::{
@@ -79,23 +79,24 @@ impl ProbePolicy {
 /// Result of control-plane-only pre-flight checks before dispatching a probe job to a worker.
 #[derive(Debug, Clone)]
 pub struct PreflightOutcome {
-    /// Ordered control-plane pre-flight step results (`Configuration`, `Secret reference`, and
-    /// SSRF policy denial if blocked).
+    /// Ordered control-plane pre-flight step results (`Configuration`, `Secret reference`,
+    /// `Worker discovery` for source connections, and SSRF policy denial if blocked).
     pub steps: Vec<ProbeStepResult>,
     /// `true` when any pre-flight step is [`ProbeStepStatus::Fatal`] (no worker job should be enqueued).
     pub has_fatal: bool,
 }
 
 /// Run control-plane-only pre-flight checks for a source connection (configuration syntax,
-/// ADR 0008 inline-credential rejection, secret reference existence without unwrapping, and
-/// SSRF hostname policy pre-check). Never opens data-plane sockets or reads local filesystems.
+/// ADR 0008 inline-credential rejection, secret reference existence without unwrapping,
+/// worker discovery readiness, and SSRF hostname policy pre-check). Never opens data-plane
+/// sockets or reads local filesystems.
 pub async fn preflight_connection_probe(
     store: &dyn MetadataStore,
     req: &TestConnectionRequest,
     policy: ProbePolicy,
 ) -> PreflightOutcome {
-    let mut steps = Vec::with_capacity(3);
-    let (mut config_step, _discovery_step, target) =
+    let mut steps = Vec::with_capacity(4);
+    let (mut config_step, discovery_step, target) =
         validate_connection_config(&req.kind, &req.config, store.allowed_backup_dir());
     config_step.name = "Configuration".to_owned();
     let config_fatal = config_step.status == ProbeStepStatus::Fatal;
@@ -104,6 +105,10 @@ pub async fn preflight_connection_probe(
     let secret_step = check_secret_reference(store, req.secret_id, req.kind.as_str()).await;
     let secret_fatal = secret_step.status == ProbeStepStatus::Fatal;
     steps.push(secret_step);
+
+    if let Some(step) = discovery_step {
+        steps.push(step);
+    }
 
     let mut ssrf_fatal = false;
     if !config_fatal
@@ -216,6 +221,96 @@ pub fn partial_timeout_response(
         });
     }
     finalize_response_with_meta(preflight_steps, elapsed_ms(started), Some(job_id), None)
+}
+
+/// Build a lease-aware `Partial check` response when the long-poll window expired while an
+/// active worker holds the lease on `job`.
+///
+/// Preserves any intermediate steps already reported by the worker, includes `job.lease_owner`
+/// as `worker_id`, and reports an in-progress message rather than claiming no active worker
+/// leased the probe.
+#[must_use]
+pub fn partial_leased_timeout_response(
+    job: ProbeJob,
+    preflight_steps: Vec<ProbeStepResult>,
+    target_kind: ProbeJobTargetKind,
+    started: Instant,
+) -> ConnectionTestResponse {
+    let elapsed = elapsed_ms(started);
+    let mut steps = if job.steps.is_empty() {
+        preflight_steps
+    } else {
+        job.steps
+    };
+    let owner_label = job.lease_owner.as_deref();
+    let verification_message = match owner_label {
+        Some(owner) => format!(
+            "Worker `{owner}` leased this probe and is still running live verification; updates will appear automatically."
+        ),
+        None => "An active worker leased this probe and is still running live verification; updates will appear automatically."
+            .to_owned(),
+    };
+    steps.push(ProbeStepResult {
+        name: "Worker verification".to_owned(),
+        status: ProbeStepStatus::Warning,
+        message: verification_message,
+        hint: Some(
+            "Live verification continues on the worker in the background, or you can save without waiting for live verification."
+                .to_owned(),
+        ),
+        latency_ms: Some(elapsed),
+    });
+
+    let has_tls = steps.iter().any(|s| s.name == "TLS & Credentials");
+    if !has_tls {
+        let tls_message = match owner_label {
+            Some(owner) => {
+                format!("Worker `{owner}` is verifying TLS handshake and credentials...")
+            }
+            None => "Worker is verifying TLS handshake and credentials...".to_owned(),
+        };
+        steps.push(ProbeStepResult {
+            name: "TLS & Credentials".to_owned(),
+            status: ProbeStepStatus::Skipped,
+            message: tls_message,
+            hint: None,
+            latency_ms: None,
+        });
+    }
+
+    let has_stage2 = steps.iter().any(|s| {
+        matches!(
+            s.name.as_str(),
+            "Read Access"
+                | "Write Access"
+                | "Target Database"
+                | "Warehouse Write Access"
+                | "Data-Plane Access"
+        )
+    });
+    if !has_stage2 {
+        let stage2_name = match target_kind {
+            ProbeJobTargetKind::Connection => "Read Access",
+            ProbeJobTargetKind::Sink => "Write Access",
+        };
+        let stage2_message = if has_tls {
+            match owner_label {
+                Some(owner) => format!("Worker `{owner}` is verifying {stage2_name}..."),
+                None => format!("Worker is verifying {stage2_name}..."),
+            }
+        } else {
+            "Waiting for TLS & Credentials".to_owned()
+        };
+        steps.push(ProbeStepResult {
+            name: stage2_name.to_owned(),
+            status: ProbeStepStatus::Skipped,
+            message: stage2_message,
+            hint: None,
+            latency_ms: None,
+        });
+    }
+
+    finalize_response_with_meta(steps, elapsed, Some(job.id), job.lease_owner)
 }
 
 /// Run a bounded synchronous multi-step test probe for a source connection configuration using the
@@ -1755,5 +1850,146 @@ mod tests {
             Some("Verify sink endpoint reachability and network egress rules.")
         );
         assert_eq!(sink_step.latency_ms, Some(5000));
+    }
+
+    #[tokio::test]
+    async fn preflight_connection_probe_preserves_worker_discovery_step() {
+        let store = InMemoryStore::new();
+
+        // PostgreSQL -> Worker discovery warning
+        let pg_req = TestConnectionRequest {
+            name: None,
+            kind: "postgres".to_owned(),
+            config: json!({
+                "host": "pg.synthetic.example",
+                "port": 5432,
+                "database": "claims"
+            }),
+            secret_id: None,
+        };
+        let pg_pre = preflight_connection_probe(&store, &pg_req, ProbePolicy::strict()).await;
+        assert!(!pg_pre.has_fatal);
+        let pg_disc = pg_pre
+            .steps
+            .iter()
+            .find(|s| s.name == "Worker discovery")
+            .expect("postgres preflight must include Worker discovery step");
+        assert_eq!(pg_disc.status, ProbeStepStatus::Warning);
+        assert!(pg_disc.message.contains("PostgreSQL"));
+
+        // Cloud mssql-bak -> Worker discovery warning
+        let cloud_req = TestConnectionRequest {
+            name: None,
+            kind: "mssql-bak".to_owned(),
+            config: json!({ "uri": "s3://synthetic-backups/sample.bak" }),
+            secret_id: None,
+        };
+        let cloud_pre = preflight_connection_probe(&store, &cloud_req, ProbePolicy::strict()).await;
+        assert!(!cloud_pre.has_fatal);
+        let cloud_disc = cloud_pre
+            .steps
+            .iter()
+            .find(|s| s.name == "Worker discovery")
+            .expect("cloud mssql-bak preflight must include Worker discovery step");
+        assert_eq!(cloud_disc.status, ProbeStepStatus::Warning);
+        assert!(cloud_disc.message.contains("cloud object-store"));
+
+        // Local mssql-bak -> Worker discovery pass
+        let local_req = TestConnectionRequest {
+            name: None,
+            kind: "mssql-bak".to_owned(),
+            config: json!({ "uri": "sample.bak" }),
+            secret_id: None,
+        };
+        let local_pre = preflight_connection_probe(&store, &local_req, ProbePolicy::strict()).await;
+        assert!(!local_pre.has_fatal);
+        let local_disc = local_pre
+            .steps
+            .iter()
+            .find(|s| s.name == "Worker discovery")
+            .expect("local mssql-bak preflight must include Worker discovery step");
+        assert_eq!(local_disc.status, ProbeStepStatus::Pass);
+        assert!(local_disc.message.contains("local .bak"));
+    }
+
+    #[test]
+    fn partial_leased_timeout_response_preserves_lease_owner_and_intermediate_steps() {
+        use crate::models::ProbeJobStatus;
+        use jiff::Timestamp;
+
+        let job_id = Uuid::new_v4();
+        let intermediate_steps = vec![
+            ProbeStepResult {
+                name: "Configuration".to_owned(),
+                status: ProbeStepStatus::Pass,
+                message: "Verified".to_owned(),
+                hint: None,
+                latency_ms: Some(0),
+            },
+            ProbeStepResult {
+                name: "Worker discovery".to_owned(),
+                status: ProbeStepStatus::Warning,
+                message: "Local .bak only".to_owned(),
+                hint: None,
+                latency_ms: Some(0),
+            },
+            ProbeStepResult {
+                name: "TLS & Credentials".to_owned(),
+                status: ProbeStepStatus::Pass,
+                message: "TLS 1.3 handshake succeeded".to_owned(),
+                hint: None,
+                latency_ms: Some(1200),
+            },
+        ];
+        let job = ProbeJob {
+            id: job_id,
+            target_kind: ProbeJobTargetKind::Connection,
+            target_id: None,
+            connector_kind: "postgres".to_owned(),
+            status: ProbeJobStatus::Leased,
+            requested_by: None,
+            lease_owner: Some("worker-local-1".to_owned()),
+            lease_expires_at: None,
+            steps: intermediate_steps.clone(),
+            result: None,
+            error_detail: None,
+            created_at: Timestamp::now(),
+            started_at: Some(Timestamp::now()),
+            finished_at: None,
+        };
+
+        let resp = partial_leased_timeout_response(
+            job,
+            vec![],
+            ProbeJobTargetKind::Connection,
+            Instant::now(),
+        );
+
+        assert!(!resp.ok);
+        assert_eq!(resp.status, ProbeStepStatus::Warning);
+        assert_eq!(resp.job_id, Some(job_id));
+        assert_eq!(resp.worker_id.as_deref(), Some("worker-local-1"));
+        // Must not duplicate TLS & Credentials since worker already reported it.
+        assert_eq!(
+            resp.steps
+                .iter()
+                .filter(|s| s.name == "TLS & Credentials")
+                .count(),
+            1
+        );
+        let verification = resp
+            .steps
+            .iter()
+            .find(|s| s.name == "Worker verification")
+            .expect("Worker verification step");
+        assert!(verification.message.contains("worker-local-1"));
+        assert!(!verification.message.contains("no active worker"));
+        let read_access = resp
+            .steps
+            .iter()
+            .find(|s| s.name == "Read Access")
+            .expect("Read Access placeholder");
+        assert_eq!(read_access.status, ProbeStepStatus::Skipped);
+        assert!(read_access.message.contains("worker-local-1"));
     }
 }

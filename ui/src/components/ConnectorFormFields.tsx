@@ -9,7 +9,15 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { Connection, ConnectionTestResponse, SecretRef, SinkRecord } from '../api/types';
+import type {
+  Connection,
+  ConnectionTestResponse,
+  ProbeJob,
+  ProbeStepResult,
+  SecretRef,
+  SinkRecord,
+} from '../api/types';
+import { useProbeJob } from '../api/hooks';
 import { OutlinedButton, Select, TextArea, TextInput } from './FormControls';
 
 const SOURCE_KINDS = [
@@ -955,6 +963,188 @@ export function SinkStructuredFields({
   );
 }
 
+interface DisplayProbeStep {
+  name: string;
+  status: ProbeStepResult['status'] | 'running';
+  message: string;
+  hint?: string | null;
+  latency_ms?: number | null;
+}
+
+const WORKER_STAGE2_NAMES = new Set([
+  'Read Access',
+  'Write Access',
+  'Target Database',
+  'Warehouse Write Access',
+  'Data-Plane Access',
+]);
+
+function isProbeStillInFlight(result: ConnectionTestResponse): boolean {
+  if (!result.job_id) return false;
+  if (result.ok && result.status === 'pass') return false;
+  if (result.status === 'fatal') return false;
+  if (!result.worker_id) return true;
+  return result.steps.some(
+    (step) => step.name === 'Worker verification' && step.status === 'warning',
+  );
+}
+
+function deriveOverallStatus(steps: readonly ProbeStepResult[]): ProbeStepResult['status'] {
+  if (steps.length === 0) return 'warning';
+  let status: ProbeStepResult['status'] = 'pass';
+  for (const step of steps) {
+    if (step.status === 'fatal') return 'fatal';
+    if (step.status === 'warning' || step.status === 'skipped') {
+      status = 'warning';
+    }
+  }
+  return status;
+}
+
+function resolveProbeDisplay(
+  initial: ConnectionTestResponse,
+  probeJob: ProbeJob | undefined,
+): {
+  effective: ConnectionTestResponse;
+  displaySteps: DisplayProbeStep[];
+  isRunningOnWorker: boolean;
+  isQueuedForWorker: boolean;
+  activeWorkerId: string | null;
+} {
+  if (probeJob?.status === 'completed') {
+    if (probeJob.result) {
+      return {
+        effective: probeJob.result,
+        displaySteps: probeJob.result.steps,
+        isRunningOnWorker: false,
+        isQueuedForWorker: false,
+        activeWorkerId: probeJob.result.worker_id ?? probeJob.lease_owner ?? null,
+      };
+    }
+    const status = deriveOverallStatus(probeJob.steps);
+    const synthesized: ConnectionTestResponse = {
+      ok: status === 'pass',
+      status,
+      total_latency_ms: initial.total_latency_ms,
+      steps: probeJob.steps,
+      job_id: probeJob.id,
+      worker_id: probeJob.lease_owner ?? initial.worker_id ?? null,
+    };
+    return {
+      effective: synthesized,
+      displaySteps: synthesized.steps,
+      isRunningOnWorker: false,
+      isQueuedForWorker: false,
+      activeWorkerId: synthesized.worker_id ?? null,
+    };
+  }
+
+  if (probeJob?.status === 'failed') {
+    if (probeJob.result) {
+      return {
+        effective: probeJob.result,
+        displaySteps: probeJob.result.steps,
+        isRunningOnWorker: false,
+        isQueuedForWorker: false,
+        activeWorkerId: probeJob.result.worker_id ?? probeJob.lease_owner ?? null,
+      };
+    }
+    const steps: ProbeStepResult[] = [...probeJob.steps];
+    if (!steps.some((step) => step.status === 'fatal')) {
+      steps.push({
+        name: 'Worker verification',
+        status: 'fatal',
+        message: probeJob.error_detail ?? 'Worker verification failed.',
+        hint: null,
+        latency_ms: null,
+      });
+    }
+    const synthesized: ConnectionTestResponse = {
+      ok: false,
+      status: 'fatal',
+      total_latency_ms: initial.total_latency_ms,
+      steps,
+      job_id: probeJob.id,
+      worker_id: probeJob.lease_owner ?? initial.worker_id ?? null,
+    };
+    return {
+      effective: synthesized,
+      displaySteps: synthesized.steps,
+      isRunningOnWorker: false,
+      isQueuedForWorker: false,
+      activeWorkerId: synthesized.worker_id ?? null,
+    };
+  }
+
+  const inFlight = isProbeStillInFlight(initial);
+  const activeWorkerId = probeJob?.lease_owner ?? initial.worker_id ?? null;
+  const isRunningOnWorker =
+    probeJob?.status === 'leased' || (inFlight && Boolean(activeWorkerId) && !probeJob);
+
+  if (isRunningOnWorker) {
+    const baseSteps: ProbeStepResult[] =
+      probeJob && probeJob.steps.length > 0
+        ? probeJob.steps
+        : initial.steps.filter(
+            (step) => step.name !== 'Worker verification' && step.status !== 'skipped',
+          );
+    const displaySteps: DisplayProbeStep[] = [...baseSteps];
+    const hasTls = baseSteps.some((step) => step.name === 'TLS & Credentials');
+    if (!hasTls) {
+      displaySteps.push({
+        name: 'TLS & Credentials',
+        status: 'running',
+        message: activeWorkerId
+          ? `Worker ${activeWorkerId} is verifying TLS handshake and credentials...`
+          : 'Worker is verifying TLS handshake and credentials...',
+      });
+    }
+    const hasStage2 = baseSteps.some((step) => WORKER_STAGE2_NAMES.has(step.name));
+    if (!hasStage2) {
+      const stage2Name =
+        probeJob?.target_kind === 'sink' ||
+        initial.steps.some((step) => step.name === 'Write Access')
+          ? 'Write Access'
+          : 'Read Access';
+      if (hasTls) {
+        displaySteps.push({
+          name: stage2Name,
+          status: 'running',
+          message: activeWorkerId
+            ? `Worker ${activeWorkerId} is verifying ${stage2Name}...`
+            : `Worker is verifying ${stage2Name}...`,
+        });
+      } else {
+        displaySteps.push({
+          name: stage2Name,
+          status: 'skipped',
+          message: 'Waiting for TLS & Credentials',
+        });
+      }
+    }
+    return {
+      effective: {
+        ...initial,
+        ok: false,
+        status: 'warning',
+        worker_id: activeWorkerId,
+      },
+      displaySteps,
+      isRunningOnWorker: true,
+      isQueuedForWorker: false,
+      activeWorkerId,
+    };
+  }
+
+  return {
+    effective: initial,
+    displaySteps: initial.steps,
+    isRunningOnWorker: false,
+    isQueuedForWorker: inFlight && !activeWorkerId,
+    activeWorkerId,
+  };
+}
+
 export function TestResultBox({
   result,
   onDismiss,
@@ -971,14 +1161,21 @@ export function TestResultBox({
   savingWithoutLiveVerification?: boolean;
 }) {
   const headingId = useId();
-  const isVerifiedPass = result.ok && result.status === 'pass';
-  const isPartial = !isVerifiedPass && result.status === 'warning';
+  const pollJobId = !retrying && isProbeStillInFlight(result) ? (result.job_id ?? null) : null;
+  const probeJobQuery = useProbeJob(pollJobId);
+  const { effective, displaySteps, isRunningOnWorker, isQueuedForWorker, activeWorkerId } =
+    resolveProbeDisplay(result, probeJobQuery.data);
+
+  const isVerifiedPass = effective.ok && effective.status === 'pass';
+  const isPartial = !isVerifiedPass && effective.status === 'warning';
 
   const statusLabel = isVerifiedPass
     ? 'Verification passed'
-    : isPartial
-      ? 'Partial check'
-      : 'Verification failed';
+    : isRunningOnWorker
+      ? 'Partial check · Running on worker'
+      : isPartial
+        ? 'Partial check'
+        : 'Verification failed';
 
   const pillClass = isVerifiedPass
     ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
@@ -996,20 +1193,28 @@ export function TestResultBox({
         <div className="flex flex-wrap items-center gap-2">
           <span
             id={headingId}
-            className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-semibold ${pillClass}`}
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-semibold ${pillClass}`}
           >
+            {isRunningOnWorker && (
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-hidden="true" />
+            )}
             {statusLabel}
           </span>
-          {result.worker_id ? (
-            <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-600">
-              {result.worker_id}
+          {activeWorkerId ? (
+            <span className="inline-flex items-center gap-1.5 rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700">
+              {isRunningOnWorker && (
+                <Loader2 className="h-3 w-3 animate-spin text-indigo-600" aria-hidden="true" />
+              )}
+              {activeWorkerId}
             </span>
-          ) : result.job_id ? (
+          ) : isQueuedForWorker || effective.job_id ? (
             <span className="rounded bg-amber-50 px-2 py-0.5 font-mono text-[11px] font-medium text-amber-800">
               Queued for worker
             </span>
           ) : null}
-          <span className="font-mono text-[11px] text-slate-500">{result.total_latency_ms} ms</span>
+          <span className="font-mono text-[11px] text-slate-500">
+            {effective.total_latency_ms} ms
+          </span>
         </div>
         {onDismiss && (
           <button
@@ -1024,7 +1229,7 @@ export function TestResultBox({
       </div>
 
       <ul className="space-y-2.5 px-3.5 py-3">
-        {result.steps.map((step, idx) => (
+        {displaySteps.map((step, idx) => (
           <li
             key={`${step.name}-${idx}`}
             className="flex items-start justify-between gap-3 text-xs"
@@ -1041,6 +1246,12 @@ export function TestResultBox({
               )}
               {step.status === 'fatal' && (
                 <XCircle className="h-4 w-4 shrink-0 text-rose-600 mt-0.5" aria-hidden="true" />
+              )}
+              {step.status === 'running' && (
+                <Loader2
+                  className="h-4 w-4 shrink-0 animate-spin text-indigo-600 mt-0.5"
+                  aria-hidden="true"
+                />
               )}
               {step.status === 'skipped' && (
                 <Minus className="h-4 w-4 shrink-0 text-slate-400 mt-0.5" aria-hidden="true" />
@@ -1063,7 +1274,7 @@ export function TestResultBox({
                 {step.hint && <div className="mt-0.5 text-[11px] text-slate-500">{step.hint}</div>}
               </div>
             </div>
-            {step.latency_ms != null && step.status !== 'skipped' && (
+            {step.latency_ms != null && step.status !== 'skipped' && step.status !== 'running' && (
               <span
                 className={`shrink-0 font-mono text-[11px] ${
                   step.status === 'fatal' ? 'text-rose-600' : 'text-slate-400'

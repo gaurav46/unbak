@@ -64,8 +64,8 @@ use crate::models::{
 use crate::notifications::{NotificationDispatcherConfig, send_test_notification};
 use crate::openapi::build_openapi_spec;
 use crate::probes::{
-    ProbePolicy, finalize_response_with_meta, partial_timeout_response, preflight_connection_probe,
-    preflight_sink_probe,
+    ProbePolicy, finalize_response_with_meta, partial_leased_timeout_response,
+    partial_timeout_response, preflight_connection_probe, preflight_sink_probe,
 };
 use crate::store::{
     AuditListParams, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MetadataStore, RunListParams,
@@ -1328,15 +1328,17 @@ async fn dispatch_and_wait_probe(
     );
 
     let deadline = tokio::time::Instant::now() + state.probe_long_poll_timeout;
+    let mut latest_job: Option<ProbeJob> = None;
     loop {
-        if let Ok(current) = state.store.get_probe_job(job_id).await
-            && matches!(
+        if let Ok(current) = state.store.get_probe_job(job_id).await {
+            if matches!(
                 current.status,
                 ProbeJobStatus::Completed | ProbeJobStatus::Failed
-            )
-            && let Some(result) = current.result
-        {
-            return Ok(result);
+            ) && let Some(result) = current.result
+            {
+                return Ok(result);
+            }
+            latest_job = Some(current);
         }
 
         let now = tokio::time::Instant::now();
@@ -1349,6 +1351,25 @@ async fn dispatch_and_wait_probe(
             Ok(Ok(_)) => continue,
             Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
             Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
+        }
+    }
+
+    let current_job = state.store.get_probe_job(job_id).await.ok().or(latest_job);
+    if let Some(current) = current_job {
+        if matches!(
+            current.status,
+            ProbeJobStatus::Completed | ProbeJobStatus::Failed
+        ) && let Some(result) = current.result
+        {
+            return Ok(result);
+        }
+        if current.status == ProbeJobStatus::Leased {
+            return Ok(partial_leased_timeout_response(
+                current,
+                preflight.steps,
+                target.target_kind,
+                started,
+            ));
         }
     }
 

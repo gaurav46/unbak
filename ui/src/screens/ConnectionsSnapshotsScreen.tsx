@@ -343,6 +343,31 @@ export function ConnectionsSnapshotsScreen({
     );
   };
 
+  const handleCreateConnectionWithoutLiveVerification = async () => {
+    const built = validateAndBuildConnectionPayload(addConnForm, {
+      requireName: true,
+      validateUuid: !canReadKeys,
+    });
+    if (built.error) {
+      setAddConnError(built.error);
+      return;
+    }
+    setAddConnError(null);
+    try {
+      await createConnection.mutateAsync({
+        name: built.name,
+        kind: built.kind,
+        config: built.config,
+        secret_id: built.secret_id,
+      });
+      setAddConnForm(emptyConnectionForm());
+      setAddConnProbe(null);
+      setShowConnForm(false);
+    } catch (err) {
+      setAddConnError(errorMessage(err));
+    }
+  };
+
   const handleTestAddConnection = () => {
     const built = validateAndBuildConnectionPayload(addConnForm, {
       requireName: false,
@@ -508,6 +533,32 @@ export function ConnectionsSnapshotsScreen({
         onError: (err) => setAddSinkError(errorMessage(err)),
       },
     );
+  };
+
+  const handleCreateSinkWithoutLiveVerification = async () => {
+    const built = validateAndBuildSinkPayload(addSinkForm, {
+      requireName: true,
+      validateUuid: !canReadKeys,
+    });
+    if (built.error) {
+      setAddSinkError(built.error);
+      return;
+    }
+    setAddSinkError(null);
+    try {
+      await createSink.mutateAsync({
+        name: built.name,
+        kind: built.kind,
+        config: built.config,
+        object_store_url: built.object_store_url,
+        secret_id: built.secret_id,
+      });
+      setAddSinkForm(emptySinkForm());
+      setAddSinkProbe(null);
+      setShowSinkForm(false);
+    } catch (err) {
+      setAddSinkError(errorMessage(err));
+    }
   };
 
   const handleTestAddSink = () => {
@@ -928,6 +979,10 @@ export function ConnectionsSnapshotsScreen({
                           onDismiss={() => setAddConnProbe(null)}
                           onRetry={handleTestAddConnection}
                           retrying={testConnection.isPending}
+                          onSaveWithoutLiveVerification={() =>
+                            void handleCreateConnectionWithoutLiveVerification()
+                          }
+                          savingWithoutLiveVerification={createConnection.isPending}
                         />
                       )}
                       <div className="flex flex-wrap justify-end gap-2">
@@ -1258,6 +1313,10 @@ export function ConnectionsSnapshotsScreen({
                           onDismiss={() => setAddSinkProbe(null)}
                           onRetry={handleTestAddSink}
                           retrying={testSink.isPending}
+                          onSaveWithoutLiveVerification={() =>
+                            void handleCreateSinkWithoutLiveVerification()
+                          }
+                          savingWithoutLiveVerification={createSink.isPending}
                         />
                       )}
                       <div className="flex flex-wrap justify-end gap-2">
