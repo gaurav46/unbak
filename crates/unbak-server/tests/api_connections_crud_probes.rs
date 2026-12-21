@@ -299,11 +299,26 @@ async fn connections_and_sinks_crud_rbac_adr0008_audit_and_events() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
-    let (status, sink_upd_val) = send_json(
+    // Operator without KeysManage cannot change sink endpoint while retaining an existing secret_id.
+    let (status, forbidden_val) = send_json(
         &h.app,
         Method::PATCH,
         &format!("/api/sinks/{}", sink.id),
         Some(&h.operator_token),
+        Some(json!({
+            "name": "ch-staging",
+            "config": {"endpoint": "http://ch-stg.synthetic.example:8123", "database": "stg_db"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{forbidden_val}");
+
+    // Admin (KeysManage) can update endpoint while preserving existing secret_id when omitted.
+    let (status, sink_upd_val) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/sinks/{}", sink.id),
+        Some(&h.admin_token),
         Some(json!({
             "name": "ch-staging",
             "config": {"endpoint": "http://ch-stg.synthetic.example:8123", "database": "stg_db"}
@@ -690,11 +705,12 @@ async fn synchronous_test_probes_validate_config_secrets_and_reachability_within
     });
 
     let started = Instant::now();
+    // Admin (KeysManage) can attach an unbound credential secret to a draft probe.
     let (status, resp_val) = send_json(
         &h.app,
         Method::POST,
         "/api/connections/test",
-        Some(&h.operator_token),
+        Some(&h.admin_token),
         Some(json!({
             "kind": "postgres",
             "config": {"host": "127.0.0.1", "port": 5432, "database": "claims"},
@@ -774,7 +790,7 @@ async fn synchronous_test_probes_validate_config_secrets_and_reachability_within
         &h.app,
         Method::POST,
         "/api/connections/test",
-        Some(&h.operator_token),
+        Some(&h.admin_token),
         Some(json!({
             "kind": "postgres",
             "config": {"database": "claims"},
@@ -803,7 +819,7 @@ async fn synchronous_test_probes_validate_config_secrets_and_reachability_within
         &h.app,
         Method::POST,
         "/api/sinks/test",
-        Some(&h.operator_token),
+        Some(&h.admin_token),
         Some(json!({
             "kind": "clickhouse",
             "config": {"endpoint": "http://127.0.0.1:8123", "database": "clinical"},
@@ -1467,4 +1483,616 @@ async fn patch_trims_name_and_kind_before_uniqueness_check_and_persistence() {
     let s_trimmed: SinkRecord = serde_json::from_value(s_trimmed_val).expect("s_trimmed");
     assert_eq!(s_trimmed.name, "sink-one-trimmed");
     assert_eq!(s_trimmed.kind, "clickhouse");
+}
+
+#[tokio::test]
+async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_probes_and_leasing() {
+    let h = setup_with(|s| {
+        s.with_probe_policy(ProbePolicy::allow_loopback_for_tests())
+            .with_probe_long_poll_timeout(std::time::Duration::from_millis(50))
+    })
+    .await;
+
+    let mut disallowed_ids = Vec::new();
+    for purpose in ["tokenization", "date_shift", "fake_seed", "webhook_signing"] {
+        let (st, val) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/keys",
+            Some(&h.admin_token),
+            Some(json!({
+                "name": format!("non-cred-{purpose}"),
+                "purpose": purpose,
+                "kek_id": "kek-synthetic-01",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "purpose={purpose}: {val}");
+        let sec: SecretRef = serde_json::from_value(val).expect("secret");
+        disallowed_ids.push((purpose, sec.id));
+    }
+
+    // Create a valid saved connection and sink (without secrets initially) to test PATCH rejection.
+    let (st, conn_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "purpose-check-pg",
+            "kind": "postgres",
+            "config": {"host": "pg.example.com", "port": 5432, "database": "claims"}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{conn_val}");
+    let conn: Connection = serde_json::from_value(conn_val).expect("conn");
+
+    let (st, sink_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "purpose-check-ch",
+            "kind": "clickhouse",
+            "config": {"endpoint": "http://ch.example.com:8123", "database": "clinical"}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sink_val}");
+    let sink: SinkRecord = serde_json::from_value(sink_val).expect("sink");
+
+    for (purpose, sid) in &disallowed_ids {
+        // 1. POST /api/connections rejects non-credential purposes even for Admin.
+        let (st, err) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/connections",
+            Some(&h.admin_token),
+            Some(json!({
+                "name": format!("bad-conn-{purpose}"),
+                "kind": "postgres",
+                "config": {"host": "pg.example.com", "port": 5432, "database": "claims"},
+                "secret_id": sid
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "purpose={purpose}: {err}"
+        );
+
+        // 2. PATCH /api/connections/{id} rejects non-credential purposes.
+        let (st, err) = send_json(
+            &h.app,
+            Method::PATCH,
+            &format!("/api/connections/{}", conn.id),
+            Some(&h.admin_token),
+            Some(json!({"secret_id": sid})),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "purpose={purpose}: {err}"
+        );
+
+        // 3. POST /api/sinks rejects non-credential purposes.
+        let (st, err) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/sinks",
+            Some(&h.admin_token),
+            Some(json!({
+                "name": format!("bad-sink-{purpose}"),
+                "kind": "clickhouse",
+                "config": {"endpoint": "http://ch.example.com:8123", "database": "clinical"},
+                "secret_id": sid
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "purpose={purpose}: {err}"
+        );
+
+        // 4. PATCH /api/sinks/{id} rejects non-credential purposes.
+        let (st, err) = send_json(
+            &h.app,
+            Method::PATCH,
+            &format!("/api/sinks/{}", sink.id),
+            Some(&h.admin_token),
+            Some(json!({"secret_id": sid})),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "purpose={purpose}: {err}"
+        );
+
+        // 5. Draft connection and sink probes fail preflight with Fatal and never enqueue a worker job.
+        let (st, probe_val) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/connections/test",
+            Some(&h.admin_token),
+            Some(json!({
+                "kind": "postgres",
+                "config": {"host": "127.0.0.1", "port": 5432, "database": "claims"},
+                "secret_id": sid
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "purpose={purpose}: {probe_val}");
+        let probe: ConnectionTestResponse = serde_json::from_value(probe_val).expect("probe");
+        assert!(!probe.ok);
+        assert_eq!(probe.status, ProbeStepStatus::Fatal);
+        assert!(
+            probe.job_id.is_none(),
+            "must not enqueue worker probe job for {purpose}"
+        );
+
+        let (st, sink_probe_val) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/sinks/test",
+            Some(&h.admin_token),
+            Some(json!({
+                "kind": "clickhouse",
+                "config": {"endpoint": "http://127.0.0.1:8123", "database": "clinical"},
+                "secret_id": sid
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "purpose={purpose}: {sink_probe_val}");
+        let sink_probe: ConnectionTestResponse =
+            serde_json::from_value(sink_probe_val).expect("sink probe");
+        assert!(!sink_probe.ok);
+        assert_eq!(sink_probe.status, ProbeStepStatus::Fatal);
+        assert!(sink_probe.job_id.is_none());
+    }
+
+    // 6. Defense-in-depth: even if a probe job referencing a tokenization secret is enqueued
+    // directly in the store, lease_next_probe_job refuses to attach wrapped_secret.
+    let tok_secret_id = disallowed_ids[0].1;
+    let admin_user = h
+        .store
+        .list_users()
+        .await
+        .expect("list users")
+        .into_iter()
+        .find(|u| u.username == "crud-admin")
+        .expect("admin user");
+    let actor = unbak_server::AuthUser {
+        profile: admin_user,
+    };
+    h.store
+        .enqueue_probe_job(
+            &actor,
+            unbak_server::models::ProbeJobTargetSpec {
+                target_kind: unbak_server::models::ProbeJobTargetKind::Sink,
+                target_id: None,
+                connector_kind: "clickhouse".to_owned(),
+                config: json!({"endpoint": "http://127.0.0.1:8123", "database": "clinical"}),
+                object_store_url: None,
+                secret_id: Some(tok_secret_id),
+            },
+            vec![],
+        )
+        .await
+        .expect("enqueue probe job");
+    let leased = h
+        .store
+        .lease_next_probe_job(
+            unbak_server::models::LeaseProbeJobRequest {
+                worker_id: "worker-purpose-guard".to_owned(),
+                lease_ttl_secs: Some(30),
+            },
+            jiff::Timestamp::now(),
+        )
+        .await
+        .expect("lease")
+        .expect("leased job");
+    assert!(
+        leased.wrapped_secret.is_none(),
+        "lease_next_probe_job must never attach a non-credential wrapped_secret"
+    );
+
+    // 7. Allowed credential purposes (`connection_credential`, `sink_credential`, `backup_cert`) succeed.
+    for purpose in ["connection_credential", "sink_credential", "backup_cert"] {
+        let (st, val) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/keys",
+            Some(&h.admin_token),
+            Some(json!({
+                "name": format!("allowed-cred-{purpose}"),
+                "purpose": purpose,
+                "kek_id": "kek-synthetic-01",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "purpose={purpose}: {val}");
+        let sec: SecretRef = serde_json::from_value(val).expect("secret");
+        let (st, created) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/connections",
+            Some(&h.admin_token),
+            Some(json!({
+                "name": format!("ok-conn-{purpose}"),
+                "kind": "postgres",
+                "config": {"host": "pg.example.com", "port": 5432, "database": "claims"},
+                "secret_id": sec.id
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "purpose={purpose}: {created}");
+    }
+}
+
+#[tokio::test]
+async fn operator_cannot_attach_unbound_or_foreign_secret_to_draft_or_modified_host_probes() {
+    let h = setup_with(|s| {
+        s.with_probe_policy(ProbePolicy::allow_loopback_for_tests())
+            .with_probe_long_poll_timeout(std::time::Duration::from_millis(50))
+    })
+    .await;
+
+    let create_cred = |name: &'static str, purpose: &'static str| {
+        let app = h.app.clone();
+        let token = h.admin_token.clone();
+        async move {
+            let (st, val) = send_json(
+                &app,
+                Method::POST,
+                "/api/keys",
+                Some(&token),
+                Some(json!({
+                    "name": name,
+                    "purpose": purpose,
+                    "kek_id": "kek-synthetic-01",
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{val}");
+            serde_json::from_value::<SecretRef>(val).expect("secret")
+        }
+    };
+
+    let pg_secret = create_cred("pg-prod-cred", "connection_credential").await;
+    let ch_secret = create_cred("ch-prod-cred", "sink_credential").await;
+    let ice_secret = create_cred("ice-prod-cred", "sink_credential").await;
+    let fresh_secret = create_cred("fresh-unbound-cred", "connection_credential").await;
+
+    // Admin registers saved resources bound to their respective secrets.
+    let (st, pg_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "pg-prod",
+            "kind": "postgres",
+            "config": {"host": "pg-prod.example.com", "port": 5432, "database": "claims"},
+            "secret_id": pg_secret.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pg_val}");
+    let pg_conn: Connection = serde_json::from_value(pg_val).expect("pg conn");
+
+    let (st, ch_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "ch-prod",
+            "kind": "clickhouse",
+            "config": {"endpoint": "http://ch-prod.example.com:8123", "database": "clinical"},
+            "secret_id": ch_secret.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ch_val}");
+    let ch_sink: SinkRecord = serde_json::from_value(ch_val).expect("ch sink");
+
+    let (st, ice_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "ice-prod",
+            "kind": "iceberg",
+            "object_store_url": "s3://prod-warehouse/iceberg/",
+            "config": {"namespace": "claims_lake"},
+            "secret_id": ice_secret.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ice_val}");
+    let ice_sink: SinkRecord = serde_json::from_value(ice_val).expect("ice sink");
+
+    // 1. Operator CANNOT attach an unbound secret to a draft connection or sink probe.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "postgres",
+            "config": {"host": "attacker.example.com", "port": 5432, "database": "x"},
+            "secret_id": fresh_secret.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "clickhouse",
+            "config": {"endpoint": "http://attacker.example.com:8123", "database": "x"},
+            "secret_id": fresh_secret.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 2. Operator CANNOT redirect a bound secret to another host, another connector kind, or add catalog_uri.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "postgres",
+            "config": {"host": "attacker.example.com", "port": 5432, "database": "claims"},
+            "secret_id": pg_secret.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "clickhouse",
+            "config": {"endpoint": "http://attacker.example.com:8123", "database": "clinical"},
+            "secret_id": ch_secret.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Cross-kind reuse (sink secret on connection draft probe) is also forbidden.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "postgres",
+            "config": {"host": "ch-prod.example.com", "port": 5432, "database": "clinical"},
+            "secret_id": ch_secret.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Adding an attacker catalog_uri to an Iceberg draft probe reusing ice_secret is forbidden.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "iceberg",
+            "object_store_url": "s3://prod-warehouse/iceberg/",
+            "config": {"namespace": "claims_lake", "catalog_uri": "http://attacker.example.com:8181"},
+            "secret_id": ice_secret.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. Operator CAN run draft probes when the secret is bound to the exact same host & connector kind,
+    //    and CAN run saved probes on unchanged connections/sinks.
+    let (st, ok_draft_pg) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "postgres",
+            "config": {"host": "PG-PROD.EXAMPLE.COM", "port": 5432, "database": "claims_alt"},
+            "secret_id": pg_secret.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_draft_pg}");
+    let ok_draft_pg: ConnectionTestResponse = serde_json::from_value(ok_draft_pg).expect("probe");
+    assert_ne!(ok_draft_pg.status, ProbeStepStatus::Fatal);
+
+    let (st, ok_saved_ch) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/sinks/{}/test", ch_sink.id),
+        Some(&h.operator_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_saved_ch}");
+    let ok_saved_ch: ConnectionTestResponse = serde_json::from_value(ok_saved_ch).expect("probe");
+    assert_ne!(ok_saved_ch.status, ProbeStepStatus::Fatal);
+
+    // 4. Operator CANNOT steal ch_secret by creating a new sink pointing to attacker host,
+    //    nor by PATCHing pg_conn / ch_sink / ice_sink to change host/URL/kind while retaining secret_id.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "evil-sink",
+            "kind": "clickhouse",
+            "config": {"endpoint": "http://attacker.example.com:8123", "database": "x"},
+            "secret_id": ch_secret.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/connections/{}", pg_conn.id),
+        Some(&h.operator_token),
+        Some(json!({
+            "config": {"host": "attacker.example.com", "port": 5432, "database": "claims"}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/sinks/{}", ice_sink.id),
+        Some(&h.operator_token),
+        Some(json!({
+            "config": {"namespace": "claims_lake", "catalog_uri": "http://attacker.example.com:8181"}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 5. Operator CAN change host when supplying a fresh unbound secret_id (new secret reference).
+    let (st, updated_pg) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/connections/{}", pg_conn.id),
+        Some(&h.operator_token),
+        Some(json!({
+            "config": {"host": "pg-new.example.com", "port": 5432, "database": "claims"},
+            "secret_id": fresh_secret.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{updated_pg}");
+    let updated_pg: Connection = serde_json::from_value(updated_pg).expect("updated pg");
+    assert_eq!(updated_pg.secret_id, Some(fresh_secret.id));
+}
+
+#[tokio::test]
+async fn probe_secret_reference_gates_secret_name_and_version_behind_keys_read() {
+    let h = setup_with(|s| {
+        s.with_probe_policy(ProbePolicy::allow_loopback_for_tests())
+            .with_probe_long_poll_timeout(std::time::Duration::from_millis(50))
+    })
+    .await;
+
+    let (st, key_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "super-sensitive-key-name-2026",
+            "purpose": "connection_credential",
+            "kek_id": "kek-synthetic-01",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{key_val}");
+    let secret: SecretRef = serde_json::from_value(key_val).expect("secret");
+
+    let (st, conn_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "metadata-gate-pg",
+            "kind": "postgres",
+            "config": {"host": "127.0.0.1", "port": 5432, "database": "claims"},
+            "secret_id": secret.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{conn_val}");
+    let conn: Connection = serde_json::from_value(conn_val).expect("conn");
+
+    // Operator (lacks Permission::KeysRead) must NOT see secret name or version.
+    let (st, op_probe_val) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/connections/{}/test", conn.id),
+        Some(&h.operator_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{op_probe_val}");
+    let op_probe: ConnectionTestResponse = serde_json::from_value(op_probe_val).expect("op probe");
+    let op_secret_step = op_probe
+        .steps
+        .iter()
+        .find(|s| s.name == "Secret reference")
+        .expect("secret step");
+    assert_eq!(op_secret_step.status, ProbeStepStatus::Pass);
+    assert!(
+        !op_secret_step
+            .message
+            .contains("super-sensitive-key-name-2026"),
+        "operator without KeysRead must not receive secret name: {}",
+        op_secret_step.message
+    );
+    assert!(
+        !op_secret_step.message.contains("v1"),
+        "operator without KeysRead must not receive secret version: {}",
+        op_secret_step.message
+    );
+
+    // Admin (holds Permission::KeysRead) DOES see secret name and version.
+    let (st, admin_probe_val) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/connections/{}/test", conn.id),
+        Some(&h.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{admin_probe_val}");
+    let admin_probe: ConnectionTestResponse =
+        serde_json::from_value(admin_probe_val).expect("admin probe");
+    let admin_secret_step = admin_probe
+        .steps
+        .iter()
+        .find(|s| s.name == "Secret reference")
+        .expect("secret step");
+    assert_eq!(admin_secret_step.status, ProbeStepStatus::Pass);
+    assert!(
+        admin_secret_step
+            .message
+            .contains("super-sensitive-key-name-2026"),
+        "admin with KeysRead should see secret name: {}",
+        admin_secret_step.message
+    );
+    assert!(
+        admin_secret_step.message.contains("v1"),
+        "admin with KeysRead should see secret version: {}",
+        admin_secret_step.message
+    );
 }

@@ -32,7 +32,7 @@ use crate::models::{
     LogoutResponse, NotificationChannel, NotificationDelivery, Permission, PermissionOverride,
     Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
     PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobTargetSpec, ProbeStepResult,
+    PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult,
     ReportProbeProgressRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
     ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
     RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition, RunStatus,
@@ -66,6 +66,201 @@ const FORBIDDEN_CONFIG_CREDENTIAL_TOKENS: &[&str] = &[
     "api_key",
     "connection_string",
 ];
+
+/// Explicit allow-list of secret `purpose` tags permitted for source connections, target sinks,
+/// and worker probe credential unwrapping (ADR 0008).
+///
+/// Non-credential purposes (such as `"tokenization"`, `"date_shift"`, `"fake_seed"`,
+/// `"webhook_signing"`, `"audit_signing"`, `"token_signing"`, and `"credential_kem"`) are strictly
+/// rejected so callers cannot attach de-identification or signing keys to outbound probes.
+pub const ALLOWED_CREDENTIAL_SECRET_PURPOSES: &[&str] = &[
+    "connection_credential",
+    "sink_credential",
+    "backup_cert",
+    "connection_auth",
+];
+
+/// Returns `true` if `purpose` is in [`ALLOWED_CREDENTIAL_SECRET_PURPOSES`].
+#[must_use]
+pub fn is_allowed_credential_secret_purpose(purpose: &str) -> bool {
+    let trimmed = purpose.trim();
+    ALLOWED_CREDENTIAL_SECRET_PURPOSES.contains(&trimmed)
+}
+
+/// Canonical endpoint identity binding a credential secret to an authorized connector target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretTargetBinding {
+    /// Whether the target is a source connection or a target sink.
+    pub target_kind: ProbeJobTargetKind,
+    /// Canonical lowercase connector kind (for example `"postgres"`, `"mssql-bak"`,
+    /// `"clickhouse"`, `"iceberg"`).
+    pub connector_kind: String,
+    /// Primary normalized endpoint host or storage authority.
+    pub primary_target: String,
+    /// Optional secondary endpoint host (for example `mssql-bak` `endpoint_url` or Iceberg
+    /// `catalog_uri`).
+    pub secondary_target: Option<String>,
+}
+
+fn normalize_binding_host(host: &str) -> String {
+    host.trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn normalize_http_target_host(raw: &str) -> Option<String> {
+    let (host, _port) = crate::probes::parse_http_host_port(raw)?;
+    let normalized = normalize_binding_host(&host);
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn normalize_uri_target(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(host) = normalize_http_target_host(trimmed) {
+        return Some(format!("http-host:{host}"));
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let scheme_lower = scheme.to_ascii_lowercase();
+        if scheme_lower == "file" {
+            return Some(format!("file:{}", rest.trim_end_matches('/')));
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+        if authority.is_empty() {
+            return None;
+        }
+        return Some(format!(
+            "{scheme_lower}://{}",
+            authority.to_ascii_lowercase()
+        ));
+    }
+    Some(format!("local:{}", trimmed.trim_end_matches('/')))
+}
+
+fn config_trimmed_str<'a>(config: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    config
+        .as_object()
+        .and_then(|obj| obj.get(key))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Extract the canonical [`SecretTargetBinding`] for a connection or sink configuration.
+///
+/// Returns `None` if the connector kind is unsupported or required target host/URL fields are
+/// missing or malformed, ensuring incomplete or unparseable targets can never match a bound secret.
+#[must_use]
+pub fn extract_secret_target_binding(
+    target_kind: ProbeJobTargetKind,
+    connector_kind: &str,
+    object_store_url: Option<&str>,
+    config: &serde_json::Value,
+) -> Option<SecretTargetBinding> {
+    let kind = connector_kind.trim().to_ascii_lowercase();
+    match (target_kind, kind.as_str()) {
+        (ProbeJobTargetKind::Connection, "postgres") => {
+            let host = config_trimmed_str(config, "host").map(normalize_binding_host)?;
+            if host.is_empty() {
+                return None;
+            }
+            Some(SecretTargetBinding {
+                target_kind,
+                connector_kind: kind,
+                primary_target: host,
+                secondary_target: None,
+            })
+        }
+        (ProbeJobTargetKind::Connection, "mssql-bak") => {
+            let location = config_trimmed_str(config, "uri")
+                .or_else(|| config_trimmed_str(config, "backup_uri"))
+                .or_else(|| config_trimmed_str(config, "path"))?;
+            let primary_target = normalize_uri_target(location)?;
+            let secondary_target = match config_trimmed_str(config, "endpoint_url")
+                .or_else(|| config_trimmed_str(config, "endpoint"))
+            {
+                Some(url) => Some(normalize_http_target_host(url)?),
+                None => None,
+            };
+            Some(SecretTargetBinding {
+                target_kind,
+                connector_kind: kind,
+                primary_target,
+                secondary_target,
+            })
+        }
+        (ProbeJobTargetKind::Sink, "clickhouse") => {
+            let endpoint = config_trimmed_str(config, "endpoint")?;
+            let primary_target = normalize_http_target_host(endpoint)?;
+            Some(SecretTargetBinding {
+                target_kind,
+                connector_kind: kind,
+                primary_target,
+                secondary_target: None,
+            })
+        }
+        (ProbeJobTargetKind::Sink, "iceberg") => {
+            let warehouse = object_store_url.map(str::trim).filter(|s| !s.is_empty())?;
+            let primary_target = normalize_uri_target(warehouse)?;
+            let secondary_target = match config_trimmed_str(config, "catalog_uri") {
+                Some(url) => Some(normalize_http_target_host(url)?),
+                None => None,
+            };
+            Some(SecretTargetBinding {
+                target_kind,
+                connector_kind: kind,
+                primary_target,
+                secondary_target,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` if a connection or sink update changes the connector kind, target host, or any
+/// target URL field (`host`, `endpoint`, `endpoint_url`, `catalog_uri`, `uri`, `backup_uri`,
+/// `path`, `object_store_url`).
+#[must_use]
+pub fn target_endpoint_changed(
+    target_kind: ProbeJobTargetKind,
+    existing_kind: &str,
+    existing_url: Option<&str>,
+    existing_config: &serde_json::Value,
+    next_kind: &str,
+    next_url: Option<&str>,
+    next_config: &serde_json::Value,
+) -> bool {
+    if !existing_kind.trim().eq_ignore_ascii_case(next_kind.trim()) {
+        return true;
+    }
+    if existing_url.map(str::trim) != next_url.map(str::trim) {
+        return true;
+    }
+    for key in [
+        "host",
+        "endpoint",
+        "endpoint_url",
+        "catalog_uri",
+        "uri",
+        "backup_uri",
+        "path",
+    ] {
+        if config_trimmed_str(existing_config, key) != config_trimmed_str(next_config, key) {
+            return true;
+        }
+    }
+    let existing_binding =
+        extract_secret_target_binding(target_kind, existing_kind, existing_url, existing_config);
+    let next_binding = extract_secret_target_binding(target_kind, next_kind, next_url, next_config);
+    existing_binding != next_binding
+}
 
 /// Default number of audit entries returned by `GET /api/audit` when `limit` is omitted.
 pub const DEFAULT_AUDIT_PAGE_LIMIT: usize = 100;

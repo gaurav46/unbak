@@ -22,7 +22,7 @@ use crate::models::{
     TestConnectionRequest, TestSinkRequest,
 };
 use crate::store::{
-    MetadataStore, reject_credential_keys_in_config,
+    MetadataStore, is_allowed_credential_secret_purpose, reject_credential_keys_in_config,
     validate_connection_config as validate_store_connection_config, validate_object_store_url,
 };
 
@@ -87,12 +87,28 @@ pub struct PreflightOutcome {
 }
 
 /// Run control-plane-only pre-flight checks for a source connection (configuration syntax,
-/// ADR 0008 inline-credential rejection, secret reference existence without unwrapping, and
-/// SSRF hostname policy pre-check). Never opens data-plane sockets or reads local filesystems.
+/// ADR 0008 inline-credential rejection, secret reference existence and credential purpose
+/// verification without unwrapping, and SSRF hostname policy pre-check). Never opens data-plane
+/// sockets or reads local filesystems.
+///
+/// Omits secret metadata (`name`, `version`) from step messages (deny-by-default). Call
+/// [`preflight_connection_probe_for_user`] when the authenticated caller's `Permission::KeysRead`
+/// entitlement is known.
 pub async fn preflight_connection_probe(
     store: &dyn MetadataStore,
     req: &TestConnectionRequest,
     policy: ProbePolicy,
+) -> PreflightOutcome {
+    preflight_connection_probe_for_user(store, req, policy, false).await
+}
+
+/// Run control-plane-only pre-flight checks for a source connection, gating secret metadata
+/// (`name`, `version`) disclosure on `can_read_keys` (`Permission::KeysRead`).
+pub async fn preflight_connection_probe_for_user(
+    store: &dyn MetadataStore,
+    req: &TestConnectionRequest,
+    policy: ProbePolicy,
+    can_read_keys: bool,
 ) -> PreflightOutcome {
     let mut steps = Vec::with_capacity(3);
     let (mut config_step, _discovery_step, target) =
@@ -101,7 +117,8 @@ pub async fn preflight_connection_probe(
     let config_fatal = config_step.status == ProbeStepStatus::Fatal;
     steps.push(config_step);
 
-    let secret_step = check_secret_reference(store, req.secret_id, req.kind.as_str()).await;
+    let secret_step =
+        check_secret_reference(store, req.secret_id, req.kind.as_str(), can_read_keys).await;
     let secret_fatal = secret_step.status == ProbeStepStatus::Fatal;
     steps.push(secret_step);
 
@@ -130,12 +147,28 @@ pub async fn preflight_connection_probe(
 }
 
 /// Run control-plane-only pre-flight checks for a target sink (configuration syntax, ADR 0008
-/// inline-credential rejection, secret reference existence without unwrapping, and SSRF hostname
-/// policy pre-check). Never opens data-plane sockets or reads local filesystems.
+/// inline-credential rejection, secret reference existence and credential purpose verification
+/// without unwrapping, and SSRF hostname policy pre-check). Never opens data-plane sockets or
+/// reads local filesystems.
+///
+/// Omits secret metadata (`name`, `version`) from step messages (deny-by-default). Call
+/// [`preflight_sink_probe_for_user`] when the authenticated caller's `Permission::KeysRead`
+/// entitlement is known.
 pub async fn preflight_sink_probe(
     store: &dyn MetadataStore,
     req: &TestSinkRequest,
     policy: ProbePolicy,
+) -> PreflightOutcome {
+    preflight_sink_probe_for_user(store, req, policy, false).await
+}
+
+/// Run control-plane-only pre-flight checks for a target sink, gating secret metadata
+/// (`name`, `version`) disclosure on `can_read_keys` (`Permission::KeysRead`).
+pub async fn preflight_sink_probe_for_user(
+    store: &dyn MetadataStore,
+    req: &TestSinkRequest,
+    policy: ProbePolicy,
+    can_read_keys: bool,
 ) -> PreflightOutcome {
     let mut steps = Vec::with_capacity(3);
     let (mut config_step, target) =
@@ -144,7 +177,8 @@ pub async fn preflight_sink_probe(
     let config_fatal = config_step.status == ProbeStepStatus::Fatal;
     steps.push(config_step);
 
-    let secret_step = check_secret_reference(store, req.secret_id, req.kind.as_str()).await;
+    let secret_step =
+        check_secret_reference(store, req.secret_id, req.kind.as_str(), can_read_keys).await;
     let secret_fatal = secret_step.status == ProbeStepStatus::Fatal;
     steps.push(secret_step);
 
@@ -323,7 +357,7 @@ where
         steps.push(config_step);
 
         // Step 2: Secret reference verification
-        let secret_step = check_secret_reference(store, secret_id, kind).await;
+        let secret_step = check_secret_reference(store, secret_id, kind, false).await;
         steps.push(secret_step);
 
         // Step 3 (when configuration is valid for connections): Worker discovery readiness
@@ -904,19 +938,46 @@ async fn check_secret_reference(
     store: &dyn MetadataStore,
     secret_id: Option<Uuid>,
     kind: &str,
+    can_read_keys: bool,
 ) -> ProbeStepResult {
     let step_start = Instant::now();
     match secret_id {
         Some(id) => match store.list_secrets().await {
             Ok(secrets) => {
                 if let Some(found) = secrets.into_iter().find(|s| s.id == id) {
+                    if !is_allowed_credential_secret_purpose(&found.purpose) {
+                        let message = if can_read_keys {
+                            format!(
+                                "Secret `{}` (v{}) has purpose `{}` which is not permitted for connection or sink credentials",
+                                found.name, found.version, found.purpose
+                            )
+                        } else {
+                            "Referenced secret is not permitted for connection or sink credentials"
+                                .to_owned()
+                        };
+                        return ProbeStepResult {
+                            name: "Secret reference".to_owned(),
+                            status: ProbeStepStatus::Fatal,
+                            message,
+                            hint: Some(
+                                "Attach a credential-purpose secret (`connection_credential`, `sink_credential`, or `backup_cert`) rather than a de-identification or signing key."
+                                    .to_owned(),
+                            ),
+                            latency_ms: Some(elapsed_ms(step_start)),
+                        };
+                    }
+                    let message = if can_read_keys {
+                        format!(
+                            "Envelope-encrypted key `{}` (v{}) verified",
+                            found.name, found.version
+                        )
+                    } else {
+                        "Envelope-encrypted credential key verified".to_owned()
+                    };
                     ProbeStepResult {
                         name: "Secret reference".to_owned(),
                         status: ProbeStepStatus::Pass,
-                        message: format!(
-                            "Envelope-encrypted key `{}` (v{}) verified",
-                            found.name, found.version
-                        ),
+                        message,
                         hint: None,
                         latency_ms: Some(elapsed_ms(step_start)),
                     }
@@ -924,9 +985,9 @@ async fn check_secret_reference(
                     ProbeStepResult {
                         name: "Secret reference".to_owned(),
                         status: ProbeStepStatus::Fatal,
-                        message: format!("Secret reference `{id}` was not found in Keys"),
+                        message: "Secret reference was not found in Keys".to_owned(),
                         hint: Some(
-                            "Select an existing key from the Secret Key dropdown or register one in Keys before saving."
+                            "Select an existing credential key from the Secret Key dropdown or register one in Keys before saving."
                                 .to_owned(),
                         ),
                         latency_ms: Some(elapsed_ms(step_start)),
