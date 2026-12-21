@@ -2,7 +2,7 @@ import { focusManager } from '@tanstack/react-query';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { API_BASE, SERVER_UNREACHABLE_MESSAGE } from '../api/client';
 import { server } from '../mocks/server';
@@ -268,5 +268,73 @@ describe('LoginScreen', () => {
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /^sign in$/i })).toBeEnabled();
     });
+  });
+
+  it('shows the amber secure-context blocker banner, disables Sign in, and sends zero auth/challenge requests when crypto.subtle is unavailable', async () => {
+    const user = userEvent.setup();
+    let challengeCalls = 0;
+    let loginCalls = 0;
+
+    server.use(
+      http.get(PQC_KEYS_URL, () =>
+        HttpResponse.json({
+          credential_kem: {
+            algorithm: 'ML-KEM-768',
+            key_id: 'kem-2026-01',
+            public_key_b64: 'AAAA',
+            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+          },
+          audit_signature: {
+            algorithm: 'ML-DSA-65',
+            key_id: 'dsa-2026-01',
+            public_key_b64: 'BBBB',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+          },
+        }),
+      ),
+      http.post(PQC_CHALLENGE_URL, () => {
+        challengeCalls += 1;
+        return HttpResponse.json({ challenge: 'unused', key_id: 'kem-2026-01' });
+      }),
+      http.post(`${API_BASE}/auth/login`, () => {
+        loginCalls += 1;
+        return HttpResponse.json({}, { status: 401 });
+      }),
+    );
+
+    vi.stubGlobal('crypto', {
+      getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto),
+      subtle: undefined,
+    });
+    try {
+      render(<App />);
+
+      const statusRegion = screen.getByRole('region', { name: /sign-in security status/i });
+      expect(statusRegion).toHaveClass('bg-amber-50');
+      expect(statusRegion).not.toHaveClass('bg-emerald-50');
+      expect(statusRegion).not.toHaveTextContent(/encrypted sign-in active/i);
+
+      const alert = within(statusRegion).getByRole('alert');
+      expect(alert).toHaveTextContent(/secure connection required/i);
+      expect(alert).toHaveTextContent(/open this console over https/i);
+      expect(alert).toHaveTextContent(/http:\/\/localhost:5173/i);
+      expect(alert).toHaveTextContent(/ssh -L 5173:localhost:5173 <host>/i);
+      expect(within(statusRegion).getByRole('button', { name: /^copy$/i })).toBeEnabled();
+
+      await user.type(screen.getByLabelText(/username/i), 'casey.admin');
+      await user.type(screen.getByLabelText(/password/i), 'demo-password');
+
+      const signInBtn = screen.getByRole('button', { name: /^sign in$/i });
+      expect(signInBtn).toBeDisabled();
+
+      // Submitting the form via keyboard Enter also sends zero requests and surfaces no TypeError.
+      await user.keyboard('{Enter}');
+      expect(challengeCalls).toBe(0);
+      expect(loginCalls).toBe(0);
+      const form = screen.getByRole('form', { name: /sign in/i });
+      expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

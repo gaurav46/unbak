@@ -1,14 +1,18 @@
-import { useRef, useState, type FormEvent } from 'react';
+import { Fragment, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   Bell,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Edit3,
+  Filter,
   Globe,
   Lock,
   MessageSquare,
   Plus,
   RefreshCw,
+  RotateCcw,
   Send,
   ShieldAlert,
   Trash2,
@@ -20,6 +24,8 @@ import {
   useKeys,
   useNotificationChannels,
   useNotificationDeliveries,
+  usePipelines,
+  useRetryNotificationDelivery,
   useTestNotificationChannel,
   useUpdateNotificationChannel,
 } from '../api/hooks';
@@ -28,11 +34,13 @@ import type {
   NotificationChannelKind,
   NotificationDelivery,
   NotificationDeliveryStatus,
+  PolicyEnvironment,
   RealtimeEventKind,
 } from '../api/types';
 import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
+import { ScrollableRegion } from './ScrollableRegion';
 import { useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
 
@@ -101,6 +109,39 @@ function eventKindLabel(kind: RealtimeEventKind): string {
   return ALL_EVENT_LABELS.get(kind) ?? kind.replaceAll('_', ' ');
 }
 
+const ENVIRONMENT_OPTIONS: readonly {
+  value: PolicyEnvironment;
+  label: string;
+  description: string;
+}[] = [
+  {
+    value: 'prod-analytics',
+    label: 'Production (prod-analytics)',
+    description: 'Production analytics pipelines and policies',
+  },
+  {
+    value: 'lower-env',
+    label: 'Lower / Staging (lower-env)',
+    description: 'Staging, QA, and development pipelines',
+  },
+];
+
+function environmentLabel(env: PolicyEnvironment): string {
+  return env === 'prod-analytics' ? 'prod-analytics' : 'lower-env';
+}
+
+function formatPayloadPreview(preview: string | null | undefined): string {
+  if (!preview) {
+    return 'No request payload preview recorded.';
+  }
+  try {
+    const parsed: unknown = JSON.parse(preview);
+    return JSON.stringify(parsed, null, 2);
+  } catch {
+    return preview;
+  }
+}
+
 function channelKindLabel(kind: NotificationChannelKind): string {
   return kind === 'slack_webhook' ? 'Slack webhook' : 'Generic HTTPS';
 }
@@ -151,9 +192,11 @@ function deliveryStatusBadge(delivery: NotificationDelivery): {
 export function NotificationChannelsPanel() {
   const { hasPermission } = useSession();
   const canReadKeys = hasPermission('keys:read');
+  const canReadCatalog = hasPermission('catalog:read');
 
   const channelsQuery = useNotificationChannels(true);
   const keysQuery = useKeys(canReadKeys);
+  const pipelinesQuery = usePipelines(canReadCatalog);
   const [deliveryChannelFilter, setDeliveryChannelFilter] = useState('');
   const deliveriesQuery = useNotificationDeliveries(true, {
     ...(deliveryChannelFilter ? { channel_id: deliveryChannelFilter } : {}),
@@ -164,6 +207,7 @@ export function NotificationChannelsPanel() {
   const updateChannel = useUpdateNotificationChannel();
   const deleteChannel = useDeleteNotificationChannel();
   const testChannel = useTestNotificationChannel();
+  const retryDelivery = useRetryNotificationDelivery();
 
   const nameInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -177,6 +221,8 @@ export function NotificationChannelsPanel() {
     'run_failed',
     'schema_drift_detected',
   ]);
+  const [selectedEnvironments, setSelectedEnvironments] = useState<PolicyEnvironment[]>([]);
+  const [selectedPipelineIds, setSelectedPipelineIds] = useState<string[]>([]);
   const [showMoreEvents, setShowMoreEvents] = useState(false);
 
   const [formFeedback, setFormFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
@@ -186,13 +232,24 @@ export function NotificationChannelsPanel() {
     kind: 'ok' | 'err';
     text: string;
   } | null>(null);
+  const [deliveryFeedback, setDeliveryFeedback] = useState<{
+    kind: 'ok' | 'err';
+    text: string;
+  } | null>(null);
   const [testingChannelId, setTestingChannelId] = useState<string | null>(null);
   const [togglingChannelId, setTogglingChannelId] = useState<string | null>(null);
+  const [retryingDeliveryId, setRetryingDeliveryId] = useState<string | null>(null);
+  const [expandedDeliveryId, setExpandedDeliveryId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const channels = channelsQuery.data ?? [];
   const deliveries = deliveriesQuery.data ?? [];
   const secrets = keysQuery.data ?? [];
+  const pipelines = useMemo(() => pipelinesQuery.data ?? [], [pipelinesQuery.data]);
+  const pipelineNameById = useMemo(
+    () => new Map(pipelines.map((pipeline) => [pipeline.id, pipeline.name])),
+    [pipelines],
+  );
 
   const resetFormToNew = () => {
     setEditingId(null);
@@ -202,6 +259,8 @@ export function NotificationChannelsPanel() {
     setSecretId('');
     setEnabled(true);
     setSelectedEvents(['run_failed', 'schema_drift_detected']);
+    setSelectedEnvironments([]);
+    setSelectedPipelineIds([]);
     setFormFeedback(null);
     nameInputRef.current?.focus();
   };
@@ -214,6 +273,8 @@ export function NotificationChannelsPanel() {
     setSecretId(channel.secret_id ?? '');
     setEnabled(channel.enabled);
     setSelectedEvents([...channel.events]);
+    setSelectedEnvironments([...(channel.environments ?? [])]);
+    setSelectedPipelineIds([...(channel.pipeline_ids ?? [])]);
     if (channel.events.some((ev) => ADDITIONAL_EVENT_OPTIONS.some((opt) => opt.kind === ev))) {
       setShowMoreEvents(true);
     }
@@ -224,6 +285,20 @@ export function NotificationChannelsPanel() {
   const toggleEvent = (eventKind: RealtimeEventKind) => {
     setSelectedEvents((prev) =>
       prev.includes(eventKind) ? prev.filter((item) => item !== eventKind) : [...prev, eventKind],
+    );
+  };
+
+  const toggleEnvironment = (env: PolicyEnvironment) => {
+    setSelectedEnvironments((prev) =>
+      prev.includes(env) ? prev.filter((item) => item !== env) : [...prev, env],
+    );
+  };
+
+  const togglePipelineId = (pipelineId: string) => {
+    setSelectedPipelineIds((prev) =>
+      prev.includes(pipelineId)
+        ? prev.filter((item) => item !== pipelineId)
+        : [...prev, pipelineId],
     );
   };
 
@@ -260,6 +335,8 @@ export function NotificationChannelsPanel() {
             kind,
             url: trimmedUrl,
             events: selectedEvents,
+            pipeline_ids: selectedPipelineIds,
+            environments: selectedEnvironments,
             enabled,
             secret_id: effectiveSecretId,
           },
@@ -270,12 +347,16 @@ export function NotificationChannelsPanel() {
         setUrl('');
         setSecretId('');
         setSelectedEvents(['run_failed', 'schema_drift_detected']);
+        setSelectedEnvironments([]);
+        setSelectedPipelineIds([]);
       } else {
         await createChannel.mutateAsync({
           name: trimmedName,
           kind,
           url: trimmedUrl,
           events: selectedEvents,
+          pipeline_ids: selectedPipelineIds,
+          environments: selectedEnvironments,
           enabled,
           secret_id: effectiveSecretId,
         });
@@ -284,6 +365,8 @@ export function NotificationChannelsPanel() {
         setUrl('');
         setSecretId('');
         setSelectedEvents(['run_failed', 'schema_drift_detected']);
+        setSelectedEnvironments([]);
+        setSelectedPipelineIds([]);
       }
     } catch (err) {
       setFormFeedback({ kind: 'err', text: errorMessage(err) });
@@ -343,6 +426,30 @@ export function NotificationChannelsPanel() {
       setChannelFeedback({ kind: 'ok', text: `Deleted alert channel "${channel.name}".` });
     } catch (err) {
       setChannelFeedback({ kind: 'err', text: errorMessage(err) });
+    }
+  };
+
+  const handleRetryDelivery = async (delivery: NotificationDelivery) => {
+    setDeliveryFeedback(null);
+    setRetryingDeliveryId(delivery.id);
+    try {
+      const replayed = await retryDelivery.mutateAsync(delivery.id);
+      if (replayed.status === 'delivered') {
+        setDeliveryFeedback({
+          kind: 'ok',
+          text: `Replayed delivery to "${replayed.channel_name}" (HTTP ${replayed.http_status ?? 200}).`,
+        });
+      } else {
+        setDeliveryFeedback({
+          kind: 'err',
+          text: `Replay to "${replayed.channel_name}" ${replayed.status}${replayed.error_detail ? `: ${replayed.error_detail}` : ''}.`,
+        });
+      }
+      setExpandedDeliveryId(replayed.id);
+    } catch (err) {
+      setDeliveryFeedback({ kind: 'err', text: errorMessage(err) });
+    } finally {
+      setRetryingDeliveryId(null);
     }
   };
 
@@ -454,6 +561,42 @@ export function NotificationChannelsPanel() {
                               {eventKindLabel(ev)}
                             </span>
                           ))}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600">
+                            <Filter className="h-3 w-3" aria-hidden="true" />
+                            Scope:
+                          </span>
+                          {(channel.environments?.length ?? 0) === 0 &&
+                          (channel.pipeline_ids?.length ?? 0) === 0 ? (
+                            <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                              All pipelines &amp; environments
+                            </span>
+                          ) : (
+                            <>
+                              {(channel.environments ?? []).map((env) => (
+                                <span
+                                  key={env}
+                                  className={`rounded-full border px-2 py-0.5 font-mono text-[11px] font-medium ${
+                                    env === 'prod-analytics'
+                                      ? 'border-indigo-200 bg-indigo-50 text-indigo-800'
+                                      : 'border-sky-200 bg-sky-50 text-sky-800'
+                                  }`}
+                                >
+                                  {environmentLabel(env)}
+                                </span>
+                              ))}
+                              {(channel.pipeline_ids ?? []).map((pid) => (
+                                <span
+                                  key={pid}
+                                  className="rounded-full border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-800"
+                                >
+                                  {pipelineNameById.get(pid) ?? `pipeline:${pid.slice(0, 8)}`}
+                                </span>
+                              ))}
+                            </>
+                          )}
                         </div>
                       </div>
 
@@ -730,6 +873,76 @@ export function NotificationChannelsPanel() {
               </div>
             </fieldset>
 
+            <fieldset className="space-y-2">
+              <legend className="text-xs font-semibold text-slate-700">
+                Environments (optional)
+              </legend>
+              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+                {ENVIRONMENT_OPTIONS.map((opt) => {
+                  const inputId = `notif-env-${opt.value}`;
+                  return (
+                    <div key={opt.value} className="flex items-start gap-2.5 select-none">
+                      <Checkbox
+                        id={inputId}
+                        checked={selectedEnvironments.includes(opt.value)}
+                        onChange={() => toggleEnvironment(opt.value)}
+                        className="mt-0.5"
+                      />
+                      <label htmlFor={inputId} className="min-w-0 cursor-pointer">
+                        <span className="block text-xs font-medium text-slate-900">
+                          {opt.label}
+                        </span>
+                        <span className="block text-[11px] text-slate-500">{opt.description}</span>
+                      </label>
+                    </div>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Leave unchecked to deliver matching events across all environments.
+              </p>
+            </fieldset>
+
+            <fieldset className="space-y-2">
+              <legend className="text-xs font-semibold text-slate-700">Pipelines (optional)</legend>
+              {canReadCatalog ? (
+                pipelines.length === 0 ? (
+                  <p className="rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-600">
+                    No pipelines configured yet. Leave empty to match all pipelines.
+                  </p>
+                ) : (
+                  <div className="max-h-36 overflow-y-auto space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+                    {pipelines.map((pipeline) => {
+                      const inputId = `notif-pipeline-${pipeline.id}`;
+                      return (
+                        <div key={pipeline.id} className="flex items-center gap-2.5 select-none">
+                          <Checkbox
+                            id={inputId}
+                            checked={selectedPipelineIds.includes(pipeline.id)}
+                            onChange={() => togglePipelineId(pipeline.id)}
+                          />
+                          <label
+                            htmlFor={inputId}
+                            className="min-w-0 flex-1 cursor-pointer text-xs font-medium text-slate-900 truncate"
+                          >
+                            {pipeline.name}
+                          </label>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )
+              ) : (
+                <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                  Pipeline scope filtering requires{' '}
+                  <code className="font-mono text-[11px]">catalog:read</code> to browse pipelines.
+                </p>
+              )}
+              <p className="text-[11px] text-slate-500">
+                Leave empty to receive matching events from all pipelines.
+              </p>
+            </fieldset>
+
             <label
               htmlFor="notif-channel-enabled"
               className="flex items-center gap-2 cursor-pointer select-none"
@@ -814,6 +1027,13 @@ export function NotificationChannelsPanel() {
           </div>
         </div>
 
+        <LiveStatusRegion
+          message={deliveryFeedback?.text ?? null}
+          tone={deliveryFeedback?.kind === 'err' ? 'error' : 'success'}
+          className="text-xs"
+          onDismiss={() => setDeliveryFeedback(null)}
+        />
+
         {deliveriesQuery.isLoading ? (
           <LoadingStatus className="text-xs text-slate-600">
             Loading recent deliveries…
@@ -830,7 +1050,11 @@ export function NotificationChannelsPanel() {
             verify connectivity.
           </div>
         ) : (
-          <div className="overflow-x-auto rounded-xl border border-slate-200">
+          <ScrollableRegion
+            axis="x"
+            ariaLabel="Delivery log table"
+            className="rounded-xl border border-slate-200"
+          >
             <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
               <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
                 <tr>
@@ -849,63 +1073,177 @@ export function NotificationChannelsPanel() {
                   <th scope="col" className="px-4 py-2.5">
                     Attempts
                   </th>
+                  <th scope="col" className="px-4 py-2.5 text-right">
+                    Actions
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 bg-white">
                 {deliveries.map((delivery) => {
                   const badge = deliveryStatusBadge(delivery);
                   const BadgeIcon = badge.Icon;
+                  const isExpanded = expandedDeliveryId === delivery.id;
+                  const isRetrying = retryingDeliveryId === delivery.id;
+                  const canRetry = delivery.status === 'failed' || delivery.status === 'blocked';
+                  const detailRowId = `delivery-detail-${delivery.id}`;
+
                   return (
-                    <tr key={delivery.id} className="hover:bg-slate-50/70">
-                      <td className="px-4 py-3 font-mono text-[11px] text-slate-700 whitespace-nowrap">
-                        {formatTimestamp(delivery.attempted_at)}
-                      </td>
-                      <td className="px-4 py-3">
-                        <div className="font-medium text-slate-900">{delivery.channel_name}</div>
-                        <div className="text-[11px] text-slate-500">
-                          {channelKindLabel(delivery.channel_kind)}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        <div className="flex items-center gap-1.5">
-                          <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-800">
-                            {delivery.event_kind}
+                    <Fragment key={delivery.id}>
+                      <tr className="hover:bg-slate-50/70">
+                        <td className="px-4 py-3 font-mono text-[11px] text-slate-700 whitespace-nowrap">
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              aria-expanded={isExpanded}
+                              aria-controls={detailRowId}
+                              aria-label={
+                                isExpanded
+                                  ? `Collapse delivery ${delivery.id.slice(0, 8)} details`
+                                  : `Expand delivery ${delivery.id.slice(0, 8)} details`
+                              }
+                              onClick={() =>
+                                setExpandedDeliveryId((prev) =>
+                                  prev === delivery.id ? null : delivery.id,
+                                )
+                              }
+                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-600 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600"
+                            >
+                              {isExpanded ? (
+                                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                              ) : (
+                                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                              )}
+                            </button>
+                            <span>{formatTimestamp(delivery.attempted_at)}</span>
+                          </div>
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="font-medium text-slate-900">{delivery.channel_name}</div>
+                          <div className="text-[11px] text-slate-500">
+                            {channelKindLabel(delivery.channel_kind)}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-800">
+                              {delivery.event_kind}
+                            </span>
+                            {delivery.is_test && (
+                              <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                                Test
+                              </span>
+                            )}
+                            {delivery.replayed_from_delivery_id && (
+                              <span className="rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-800">
+                                Replayed
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3">
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold whitespace-nowrap ${badge.className}`}
+                          >
+                            <BadgeIcon className="h-3 w-3" aria-hidden="true" />
+                            {badge.label}
                           </span>
-                          {delivery.is_test && (
-                            <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
-                              Test
+                          {delivery.error_detail && (
+                            <div className="mt-1 max-w-xs text-[11px] text-slate-500 break-words">
+                              {delivery.error_detail}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 font-mono text-slate-700 whitespace-nowrap">
+                          {delivery.attempts}
+                          {delivery.attempts > 1 && (
+                            <span className="ml-1 font-sans text-[11px] text-slate-500">
+                              ({delivery.attempts - 1}{' '}
+                              {delivery.attempts - 1 === 1 ? 'retry' : 'retries'})
                             </span>
                           )}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3">
-                        <span
-                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold whitespace-nowrap ${badge.className}`}
-                        >
-                          <BadgeIcon className="h-3 w-3" aria-hidden="true" />
-                          {badge.label}
-                        </span>
-                        {delivery.error_detail && (
-                          <div className="mt-1 max-w-xs text-[11px] text-slate-500 break-words">
-                            {delivery.error_detail}
+                        </td>
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <OutlinedButton
+                              className="rounded-lg px-2.5 py-1 text-xs"
+                              aria-expanded={isExpanded}
+                              aria-controls={detailRowId}
+                              onClick={() =>
+                                setExpandedDeliveryId((prev) =>
+                                  prev === delivery.id ? null : delivery.id,
+                                )
+                              }
+                            >
+                              {isExpanded ? 'Hide' : 'Details'}
+                            </OutlinedButton>
+                            {canRetry && (
+                              <OutlinedButton
+                                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs"
+                                disabled={isRetrying}
+                                onClick={() => void handleRetryDelivery(delivery)}
+                              >
+                                <RotateCcw
+                                  className={`h-3 w-3 ${isRetrying ? 'animate-spin' : ''}`}
+                                  aria-hidden="true"
+                                />
+                                {isRetrying ? 'Retrying…' : 'Retry'}
+                              </OutlinedButton>
+                            )}
                           </div>
-                        )}
-                      </td>
-                      <td className="px-4 py-3 font-mono text-slate-700 whitespace-nowrap">
-                        {delivery.attempts}
-                        {delivery.attempts > 1 && (
-                          <span className="ml-1 font-sans text-[11px] text-slate-500">
-                            ({delivery.attempts - 1}{' '}
-                            {delivery.attempts - 1 === 1 ? 'retry' : 'retries'})
-                          </span>
-                        )}
-                      </td>
-                    </tr>
+                        </td>
+                      </tr>
+                      {isExpanded && (
+                        <tr id={detailRowId} className="bg-slate-50/80">
+                          <td colSpan={6} className="px-4 py-3.5">
+                            <div className="space-y-3">
+                              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-600">
+                                <span>
+                                  Delivery ID:{' '}
+                                  <code className="font-mono text-slate-800">{delivery.id}</code>
+                                </span>
+                                <span>
+                                  Event ID:{' '}
+                                  <code className="font-mono text-slate-800">
+                                    {delivery.event_id}
+                                  </code>
+                                </span>
+                                {delivery.replayed_from_delivery_id && (
+                                  <span>
+                                    Replayed from:{' '}
+                                    <code className="font-mono text-slate-800">
+                                      {delivery.replayed_from_delivery_id}
+                                    </code>
+                                  </span>
+                                )}
+                              </div>
+                              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                                <div className="space-y-1">
+                                  <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                                    Request Payload Preview (metadata-only)
+                                  </div>
+                                  <pre className="max-h-56 overflow-auto rounded-lg border border-slate-200 bg-white p-3 font-mono text-[11px] text-slate-800 whitespace-pre-wrap break-words">
+                                    {formatPayloadPreview(delivery.request_payload_preview)}
+                                  </pre>
+                                </div>
+                                <div className="space-y-1">
+                                  <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                                    Receiver Response Snippet
+                                  </div>
+                                  <pre className="max-h-56 overflow-auto rounded-lg border border-slate-200 bg-white p-3 font-mono text-[11px] text-slate-800 whitespace-pre-wrap break-words">
+                                    {delivery.response_body_snippet ?? 'No response body returned.'}
+                                  </pre>
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
                   );
                 })}
               </tbody>
             </table>
-          </div>
+          </ScrollableRegion>
         )}
       </section>
     </div>

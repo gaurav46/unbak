@@ -1,0 +1,75 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { Permission } from '../api/types';
+import {
+  buildDefaultScreenAction,
+  canAccessScreen,
+  resolveDefaultScreen,
+  SCREEN_ACCESS_REGISTRY,
+  SCREEN_LANDING_PRIORITY,
+} from './screenAccess';
+
+describe('screenAccess registry', () => {
+  it('defines access rules for every screen in deterministic landing priority', () => {
+    expect(SCREEN_LANDING_PRIORITY).toEqual([
+      'connections',
+      'catalog',
+      'classifications',
+      'policies',
+      'approvals',
+      'pipelines',
+      'keys',
+      'users',
+      'security',
+      'account',
+    ]);
+    for (const screen of SCREEN_LANDING_PRIORITY) {
+      expect(SCREEN_ACCESS_REGISTRY[screen]).toBeDefined();
+    }
+  });
+
+  it('checks read permissions per screen accurately', () => {
+    const auditorPerms: Permission[] = ['audit:read'];
+    expect(canAccessScreen('connections', auditorPerms)).toBe(false);
+    expect(canAccessScreen('catalog', auditorPerms)).toBe(false);
+    expect(canAccessScreen('classifications', auditorPerms)).toBe(false);
+    expect(canAccessScreen('policies', auditorPerms)).toBe(false);
+    expect(canAccessScreen('approvals', auditorPerms)).toBe(false);
+    expect(canAccessScreen('pipelines', auditorPerms)).toBe(false);
+    expect(canAccessScreen('keys', auditorPerms)).toBe(false);
+    expect(canAccessScreen('users', auditorPerms)).toBe(false);
+    expect(canAccessScreen('security', auditorPerms)).toBe(true);
+    expect(canAccessScreen('account', auditorPerms)).toBe(true);
+
+    expect(canAccessScreen('keys', ['keys:read'])).toBe(true);
+    expect(canAccessScreen('users', ['roles:manage'])).toBe(true);
+    expect(canAccessScreen('security', ['notifications:manage'])).toBe(true);
+    expect(canAccessScreen('account', [])).toBe(true);
+  });
+
+  it('resolves the first permitted screen in priority order and falls back to account', () => {
+    expect(resolveDefaultScreen(['catalog:read', 'audit:read'])).toBe('connections');
+    expect(resolveDefaultScreen(['keys:read', 'audit:read'])).toBe('keys');
+    expect(resolveDefaultScreen(['users:manage', 'audit:read'])).toBe('users');
+    expect(resolveDefaultScreen(['roles:manage'])).toBe('users');
+    expect(resolveDefaultScreen(['audit:read'])).toBe('security');
+    expect(resolveDefaultScreen(['keys:manage'])).toBe('security');
+    expect(resolveDefaultScreen(['notifications:manage'])).toBe('security');
+    expect(resolveDefaultScreen([])).toBe('account');
+  });
+
+  it('builds a primary return action pointing to the default permitted screen', () => {
+    const onNavigate = vi.fn();
+    const auditorAction = buildDefaultScreenAction('connections', ['audit:read'], onNavigate);
+    expect(auditorAction?.label).toBe('Go to Security & Audit');
+    auditorAction?.onClick();
+    expect(onNavigate).toHaveBeenCalledWith('security');
+
+    const zeroPermAction = buildDefaultScreenAction('policies', [], onNavigate);
+    expect(zeroPermAction?.label).toBe('Go to Account Settings');
+    zeroPermAction?.onClick();
+    expect(onNavigate).toHaveBeenCalledWith('account');
+
+    expect(buildDefaultScreenAction('security', ['audit:read'], onNavigate)).toBeUndefined();
+    expect(buildDefaultScreenAction('connections', ['audit:read'])).toBeUndefined();
+  });
+});
