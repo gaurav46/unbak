@@ -644,6 +644,7 @@ const SECRET_MEMBER_TOKEN = mockId(ID.secret, 2);
 const SECRET_S3_CLINICAL = mockId(ID.secret, 3);
 export const SECRET_PG_CLAIMS = mockId(ID.secret, 4);
 export const SECRET_CLICKHOUSE_INGEST = mockId(ID.secret, 5);
+export const SECRET_PAGERDUTY_WEBHOOK = mockId(ID.secret, 6);
 
 function initialSecrets(): SecretRef[] {
   const adminId = mockUserByUsername('casey.admin').id;
@@ -701,6 +702,17 @@ function initialSecrets(): SecretRef[] {
       version: 1,
       created_by: adminId,
       created_at: '2026-11-03T09:00:00Z',
+      rotated_at: null,
+    },
+    {
+      id: SECRET_PAGERDUTY_WEBHOOK,
+      name: 'pagerduty-hmac-secret',
+      purpose: 'webhook_signing',
+      kek_id: 'kek-primary-2026',
+      algorithm: 'AES-256-GCM',
+      version: 1,
+      created_by: adminId,
+      created_at: '2026-11-04T10:15:00Z',
       rotated_at: null,
     },
   ];
@@ -1870,7 +1882,7 @@ export function createInitialMockState(): MockState {
       url: 'https://events.pagerduty.example.com/v2/enqueue',
       events: ['run_failed', 'run_aborted', 'policy_version_submitted'],
       enabled: true,
-      secret_id: seededSecrets[0]?.id ?? null,
+      secret_id: SECRET_PAGERDUTY_WEBHOOK,
       created_at: '2026-12-02T11:30:00Z',
       updated_at: '2026-12-02T11:30:00Z',
     },

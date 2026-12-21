@@ -350,6 +350,28 @@ enum StoredSecretMaterial {
     },
 }
 
+/// Secret purpose tag required for generic HTTPS webhook HMAC-SHA256 signing secrets.
+const WEBHOOK_SIGNING_SECRET_PURPOSE: &str = "webhook_signing";
+
+fn validate_webhook_signing_secret(
+    secrets: &BTreeMap<Uuid, StoredSecret>,
+    secret_id: Uuid,
+) -> Result<()> {
+    let stored = secrets
+        .get(&secret_id)
+        .ok_or_else(|| ServerError::NotFound {
+            resource: "secret",
+            id: secret_id.to_string(),
+        })?;
+    if stored.meta.purpose != WEBHOOK_SIGNING_SECRET_PURPOSE {
+        return Err(ServerError::Validation(format!(
+            "webhook signing requires a `{WEBHOOK_SIGNING_SECRET_PURPOSE}` secret (secret `{secret_id}` has purpose `{}`)",
+            stored.meta.purpose
+        )));
+    }
+    Ok(())
+}
+
 struct StoredSecret {
     meta: SecretRef,
     material: StoredSecretMaterial,
@@ -10142,13 +10164,8 @@ impl MetadataStore for InMemoryStore {
                     "maximum of {MAX_NOTIFICATION_CHANNELS} notification channels reached"
                 )));
             }
-            if let Some(secret_id) = req.secret_id
-                && !guard.secrets.contains_key(&secret_id)
-            {
-                return Err(ServerError::NotFound {
-                    resource: "secret",
-                    id: secret_id.to_string(),
-                });
+            if let Some(secret_id) = req.secret_id {
+                validate_webhook_signing_secret(&guard.secrets, secret_id)?;
             }
             if guard
                 .notification_channels
@@ -10223,13 +10240,8 @@ impl MetadataStore for InMemoryStore {
                     id: channel_id.to_string(),
                 });
             }
-            if let Some(Some(secret_id)) = req.secret_id
-                && !guard.secrets.contains_key(&secret_id)
-            {
-                return Err(ServerError::NotFound {
-                    resource: "secret",
-                    id: secret_id.to_string(),
-                });
+            if let Some(Some(secret_id)) = req.secret_id {
+                validate_webhook_signing_secret(&guard.secrets, secret_id)?;
             }
             if let Some(ref name) = next_name
                 && guard

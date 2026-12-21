@@ -289,4 +289,58 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
     await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
     expect(within(screen.getByRole('dialog')).getByLabelText(/secret value/i)).toHaveValue('');
   });
+
+  it('supports selecting webhook_signing and seals a write-only signing secret', async () => {
+    const user = userEvent.setup();
+    const capturedBodies: Array<Record<string, unknown>> = [];
+
+    server.use(
+      http.get(`${API_BASE}/keys/metadata`, () =>
+        HttpResponse.json({ active_kek_id: 'dev-kek-01' }),
+      ),
+      http.post(`${API_BASE}/keys`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: 'sec-webhook-1',
+            name: String(body.name),
+            purpose: String(body.purpose),
+            kek_id: typeof body.kek_id === 'string' ? body.kek_id : 'dev-kek-01',
+            algorithm: 'AES-256-GCM',
+            version: 1,
+            created_by: 'u-admin',
+            created_at: new Date().toISOString(),
+            rotated_at: null,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    render(<CreateSecretHarness defaultPurpose="webhook_signing" />);
+    await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+
+    const dialog = screen.getByRole('dialog');
+    const purposeSelect = within(dialog).getByLabelText(/purpose/i);
+    expect(purposeSelect).toHaveValue('webhook_signing');
+    expect(
+      within(purposeSelect).getByRole('option', { name: /webhook signing secret/i }),
+    ).toBeInTheDocument();
+
+    // webhook_signing is user-supplied (write-only), not server-generated.
+    const secretInput = within(dialog).getByLabelText(/secret value/i);
+    expect(secretInput).toHaveAttribute('type', 'password');
+    await user.type(within(dialog).getByLabelText(/secret name/i), 'siem-hmac-key');
+    await user.type(secretInput, 'whsec_test_hmac_value_12345');
+    await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(capturedBodies).toHaveLength(1);
+    expect(capturedBodies[0]?.name).toBe('siem-hmac-key');
+    expect(capturedBodies[0]?.purpose).toBe('webhook_signing');
+    expect(capturedBodies[0]?.pqc_encrypted_secret).toBeTruthy();
+  });
 });

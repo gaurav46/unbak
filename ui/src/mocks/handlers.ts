@@ -4838,8 +4838,16 @@ export const handlers: HttpHandler[] = [
       if (state.notificationChannels.some((c) => c.name.toLowerCase() === name.toLowerCase())) {
         throw conflict(`notification channel named \`${name}\` already exists`);
       }
-      if (body.secret_id && !state.secrets.some((s) => s.id === body.secret_id)) {
-        throw notFound('secret', body.secret_id);
+      if (body.secret_id) {
+        const secret = state.secrets.find((s) => s.id === body.secret_id);
+        if (!secret) {
+          throw notFound('secret', body.secret_id);
+        }
+        if (secret.purpose !== 'webhook_signing') {
+          throw validation(
+            `webhook signing requires a \`webhook_signing\` secret (secret \`${secret.id}\` has purpose \`${secret.purpose}\`)`,
+          );
+        }
       }
       const now = new Date().toISOString();
       const channel: NotificationChannel = {
@@ -4895,8 +4903,16 @@ export const handlers: HttpHandler[] = [
       channel.enabled = body.enabled;
     }
     if (body.secret_id !== undefined) {
-      if (body.secret_id !== null && !state.secrets.some((s) => s.id === body.secret_id)) {
-        throw notFound('secret', body.secret_id);
+      if (body.secret_id !== null) {
+        const secret = state.secrets.find((s) => s.id === body.secret_id);
+        if (!secret) {
+          throw notFound('secret', body.secret_id);
+        }
+        if (secret.purpose !== 'webhook_signing') {
+          throw validation(
+            `webhook signing requires a \`webhook_signing\` secret (secret \`${secret.id}\` has purpose \`${secret.purpose}\`)`,
+          );
+        }
       }
       channel.secret_id = body.secret_id;
     }

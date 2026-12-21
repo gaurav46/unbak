@@ -1,6 +1,12 @@
-import { screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { describe, expect, it } from 'vitest';
+import { App } from '../App';
+import { API_BASE } from '../api/client';
+import { SECRET_PAGERDUTY_WEBHOOK } from '../mocks/data';
+import { issueMockSession } from '../mocks/handlers';
+import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
 describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
@@ -56,7 +62,102 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     expect(await within(deliveriesRegion).findByText('Test')).toBeInTheDocument();
   });
 
-  it('defaults Operator directly to Alert Channels & Webhooks when they hold notifications:manage without audit:read', async () => {
+  it('filters signing secret dropdown to webhook_signing, supports inline + New Secret, and preserves legacy secret IDs on edit', async () => {
+    const user = userEvent.setup();
+    const legacySecretId = '00000000-0000-4000-8014-000000000001'; // patient-token-key (tokenization)
+
+    server.use(
+      http.get(`${API_BASE}/notifications/channels`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8020-000000000099',
+            name: 'Legacy Signed Webhook',
+            kind: 'generic_webhook',
+            url: 'https://legacy.example.com/hook',
+            events: ['run_failed'],
+            enabled: true,
+            secret_id: legacySecretId,
+            created_at: '2026-12-01T10:00:00Z',
+            updated_at: '2026-12-01T10:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+
+    const secretSelect = within(formRegion).getByLabelText(/signing secret/i);
+    await waitFor(() => {
+      expect(
+        within(secretSelect).getByRole('option', { name: /pagerduty-hmac-secret/i }),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(secretSelect).queryByRole('option', { name: /patient-token-key/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(secretSelect).queryByRole('option', { name: /s3-clinical-backups-cred/i }),
+    ).not.toBeInTheDocument();
+
+    // Clicking + New Secret opens CreateSecretDialog defaulting to webhook_signing and preselects the new secret.
+    const newSecretBtn = within(formRegion).getByRole('button', { name: /\+ new secret/i });
+    expect(newSecretBtn).toBeEnabled();
+    await user.click(newSecretBtn);
+
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByLabelText(/purpose/i)).toHaveValue('webhook_signing');
+    await user.type(within(dialog).getByLabelText(/secret name/i), 'siem-inline-hmac');
+    await user.type(within(dialog).getByLabelText(/secret value/i), 'whsec_inline_secret_value');
+    await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      const selectedOption = within(secretSelect).getByRole<HTMLOptionElement>('option', {
+        name: /siem-inline-hmac/i,
+      });
+      expect(secretSelect).toHaveValue(selectedOption.value);
+    });
+
+    // Editing a channel with a legacy non-webhook_signing secret preserves the legacy option.
+    const channelsRegion = screen.getByRole('region', { name: /configured alert channels/i });
+    await user.click(within(channelsRegion).getByRole('button', { name: /^edit$/i }));
+    const editForm = screen.getByRole('region', { name: /edit alert channel/i });
+    const editSecretSelect = within(editForm).getByLabelText(/signing secret/i);
+    expect(editSecretSelect).toHaveValue(legacySecretId);
+    expect(
+      within(editSecretSelect).getByRole('option', { name: /patient-token-key \(tokenization\)/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('disables inline + New Secret when user has keys:read but lacks keys:manage', async () => {
+    const user = userEvent.setup();
+    const baseSession = issueMockSession('casey.admin');
+    const limitedSession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        permissions: baseSession.user.permissions.filter((p) => p !== 'keys:manage'),
+      },
+    };
+
+    render(<App initialScreen="security" initialSession={limitedSession} />);
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+
+    const newSecretBtn = within(formRegion).getByRole('button', { name: /\+ new secret/i });
+    expect(newSecretBtn).toBeDisabled();
+  });
+
+  it('defaults Operator directly to Alert Channels & Webhooks and lets them attach and clear a signing secret UUID without keys:read', async () => {
+    const user = userEvent.setup();
     renderAppAs('riley.operator', 'security');
 
     const alertsTab = await screen.findByRole('tab', { name: /alert channels & webhooks/i });
@@ -65,5 +166,52 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       name: /configured alert channels/i,
     });
     expect(await within(channelsRegion).findByText('Slack #data-platform-ops')).toBeInTheDocument();
+
+    // Operator sees Signing secret ID (optional UUID) text input instead of a select dropdown.
+    const formRegion = screen.getByRole('region', { name: /new alert channel/i });
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+    expect(
+      within(formRegion).queryByRole('button', { name: /\+ new secret/i }),
+    ).not.toBeInTheDocument();
+
+    const secretUuidInput = within(formRegion).getByLabelText(
+      /signing secret id \(optional uuid\)/i,
+    );
+    expect(secretUuidInput.tagName).toBe('INPUT');
+
+    await user.type(within(formRegion).getByLabelText(/^name$/i), 'SIEM Incident Webhook');
+    await user.type(
+      within(formRegion).getByLabelText(/endpoint url/i),
+      'https://hooks.example.com/unbak-alerts',
+    );
+    await user.type(secretUuidInput, SECRET_PAGERDUTY_WEBHOOK);
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+
+    expect(
+      await within(formRegion).findByText(/saved alert channel "siem incident webhook"/i),
+    ).toBeInTheDocument();
+
+    // Newly created channel displays HMAC-SHA256 signed badge.
+    const siemHeading = await within(channelsRegion).findByText('SIEM Incident Webhook');
+    const siemCard = siemHeading.closest('li')!;
+    expect(within(siemCard).getByText(/hmac-sha256 signed/i)).toBeInTheDocument();
+
+    // Operator can edit the channel and clear the signing secret UUID via the inline Clear button.
+    await user.click(within(siemCard).getByRole('button', { name: /^edit$/i }));
+    const editForm = screen.getByRole('region', { name: /edit alert channel/i });
+    const editSecretInput = within(editForm).getByLabelText(/signing secret id \(optional uuid\)/i);
+    expect(editSecretInput).toHaveValue(SECRET_PAGERDUTY_WEBHOOK);
+
+    await user.click(within(editForm).getByRole('button', { name: /clear signing secret id/i }));
+    expect(editSecretInput).toHaveValue('');
+    await user.click(within(editForm).getByRole('button', { name: /update channel/i }));
+
+    expect(
+      await within(editForm).findByText(/updated alert channel "siem incident webhook"/i),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      const updatedCard = within(channelsRegion).getByText('SIEM Incident Webhook').closest('li')!;
+      expect(within(updatedCard).queryByText(/hmac-sha256 signed/i)).not.toBeInTheDocument();
+    });
   });
 });

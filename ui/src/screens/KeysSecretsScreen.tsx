@@ -20,6 +20,8 @@ function purposeBadgeClass(purpose: string): string {
       return 'bg-indigo-50 text-indigo-800 border-indigo-200';
     case 'connection_credential':
       return 'bg-emerald-50 text-emerald-800 border-emerald-200';
+    case 'webhook_signing':
+      return 'bg-violet-50 text-violet-800 border-violet-200';
     case 'date_shift':
     case 'fake_seed':
       return 'bg-sky-50 text-sky-800 border-sky-200';
