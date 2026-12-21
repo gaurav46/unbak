@@ -34,5 +34,5 @@ required.
 The workspace `Cargo.toml` enforces `unsafe_code = "forbid"`, so `crates/unbak-keys/src/lib.rs`
 remains 100% safe Rust and does **not** issue per-buffer `mlock` syscalls. Unwrapped key material
 is held in non-reallocating, zeroizing `unbak_core::SecretBytes` (`Zeroizing<Box<[u8]>>`) buffers;
-hardened worker deployments apply process-level memory locking (`mlockall`) and disable core dumps
-at worker startup.
+`unbak-worker` also enforces `#![forbid(unsafe_code)]` and runs no `mlockall` or `setrlimit`
+startup hook, so operators handle swap-off and core-dump limits at the container or OS level.
