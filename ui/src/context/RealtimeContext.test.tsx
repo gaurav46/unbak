@@ -7,6 +7,7 @@ import { API_BASE, setBearerToken } from '../api/client';
 import { useRun } from '../api/hooks';
 import type { RealtimeEvent, RealtimeEventKind } from '../api/types';
 import { RealtimeHeaderControls, RealtimeToastStack } from '../components/RealtimeNotifications';
+import { resolveRealtimeInvalidations } from '../lib/realtime/invalidationCoalescer';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { WS_READY_STATE_OPEN, type WebSocketLike, type WsServerFrame } from '../lib/realtime/types';
 import { MOCK_USERS, PIPELINE_CLINICAL } from '../mocks/data';
@@ -360,6 +361,63 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     expect(
       queryClient.getQueryState(['snapshots', 'snap-2', 'classifications'])?.isInvalidated,
     ).toBe(false);
+  });
+
+  it('emits exact ["connections"] invalidations for connection, drift, and pipeline realtime events without invalidating per-connection child caches', () => {
+    const connIds = Array.from({ length: 5 }, (_, idx) => `conn-${idx + 1}`);
+    const cases: {
+      kind: RealtimeEventKind;
+      expectedOtherKeys: readonly (readonly string[])[];
+    }[] = [
+      { kind: 'connection_updated', expectedOtherKeys: [['audit']] },
+      { kind: 'connection_deleted', expectedOtherKeys: [['audit']] },
+      {
+        kind: 'schema_drift_detected',
+        expectedOtherKeys: [['schema-changes'], ['snapshots'], ['audit']],
+      },
+      { kind: 'pipeline_created', expectedOtherKeys: [['pipelines'], ['sinks'], ['audit']] },
+      { kind: 'pipeline_updated', expectedOtherKeys: [['pipelines'], ['sinks'], ['audit']] },
+      {
+        kind: 'pipeline_deleted',
+        expectedOtherKeys: [['pipelines'], ['sinks'], ['runs', 'list'], ['audit']],
+      },
+    ];
+
+    for (const { kind, expectedOtherKeys } of cases) {
+      const event = remoteEvent({ kind });
+      const targets = resolveRealtimeInvalidations(event);
+
+      // Must emit exact: true for ['connections'] while preserving companion invalidations.
+      expect(targets.map((t) => t.filter)).toContainEqual({
+        queryKey: ['connections'],
+        exact: true,
+      });
+      for (const otherKey of expectedOtherKeys) {
+        expect(targets.map((t) => t.filter.queryKey)).toContainEqual(otherKey);
+      }
+
+      // Applying the event to a cache with N = 5 connections must only invalidate ['connections'].
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      queryClient.setQueryData(['connections'], []);
+      queryClient.setQueryData(['connections', 'overview'], []);
+      for (const id of connIds) {
+        queryClient.setQueryData(['connections', id, 'snapshots'], []);
+        queryClient.setQueryData(['connections', id, 'discovery-jobs'], []);
+      }
+
+      applyRealtimeEventToCache(queryClient, event);
+
+      expect(queryClient.getQueryState(['connections'])?.isInvalidated).toBe(true);
+      expect(queryClient.getQueryState(['connections', 'overview'])?.isInvalidated).toBe(false);
+      for (const id of connIds) {
+        expect(queryClient.getQueryState(['connections', id, 'snapshots'])?.isInvalidated).toBe(
+          false,
+        );
+        expect(
+          queryClient.getQueryState(['connections', id, 'discovery-jobs'])?.isInvalidated,
+        ).toBe(false);
+      }
+    }
   });
 
   it('updates user permissions live on profile_updated without logging out, then signs out immediately on session_revoked', async () => {
