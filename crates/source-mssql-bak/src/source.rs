@@ -37,8 +37,8 @@ use crate::container::{
 use crate::error::{BakError, BakResult};
 use crate::fuzzy::{FuzzyBackupReport, StreamingFuzzyLsnAccumulator};
 use crate::lob::{
-    DEFAULT_MAX_LOB_BYTES, LobPageIndex, LobPageStore, LobStoreRef, MAX_LOB_TREE_DEPTH,
-    ParsedComplexPointer,
+    DEFAULT_MAX_LOB_BYTES, LazyLobPageFetcher, LobAddress, LobPageLocation, LobPageLruCache,
+    LobPageStore, LobStoreRef, MAX_LOB_TREE_DEPTH, ParsedComplexPointer,
 };
 use crate::mtf::{MTF_CARRY_BUFFER_BYTES, MtfStreamParser, iter_mqda_pages_with_offsets};
 use crate::page::{PAGE_SIZE, Page, PageType, is_zeroed_page};
@@ -77,6 +77,9 @@ const DEFAULT_STREAMING_WINDOW_BYTES: usize = 8 * 1024 * 1024;
 /// Upper bound on bytes read in one Streaming uncompressed MTF window (1 MiB, aligned to `PAGE_SIZE`).
 const DEFAULT_UNCOMPRESSED_READ_WINDOW_BYTES: usize = 1024 * 1024;
 
+/// Default maximum memory reserved for the partition-local LRU cache of 8 KiB LOB pages (4 MiB).
+const DEFAULT_LOB_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Configuration parameters for [`MssqlBakSource`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MssqlBakConfig {
@@ -90,6 +93,8 @@ pub struct MssqlBakConfig {
     pub channel_capacity: usize,
     /// Maximum assembled byte length for a single projected row-overflow or LOB value.
     pub max_lob_bytes: usize,
+    /// Upper bound in bytes for the partition-local bounded LRU cache of 8 KiB LOB pages.
+    pub lob_cache_bytes: usize,
     /// Optional explicit read-mode override (`None` selects automatically between `Selective` and
     /// `Streaming` based on IAM extent selectivity).
     pub read_mode: Option<ReadMode>,
@@ -108,6 +113,7 @@ impl Default for MssqlBakConfig {
             chunks_per_partition: DEFAULT_CHUNKS_PER_PARTITION,
             channel_capacity: DEFAULT_STREAM_CHANNEL_CAPACITY,
             max_lob_bytes: DEFAULT_MAX_LOB_BYTES,
+            lob_cache_bytes: DEFAULT_LOB_CACHE_BYTES,
             read_mode: None,
             selective_max_chunk_fraction: DEFAULT_SELECTIVE_MAX_CHUNK_FRACTION,
             extents_per_selective_partition: DEFAULT_EXTENTS_PER_SELECTIVE_PARTITION,
@@ -134,7 +140,21 @@ struct CachedBackupMetadata {
     data_page_offsets_by_au: HashMap<u64, Vec<u64>>,
     /// Fallback mapping from LOB allocation unit ID to `TextMix`/`TextTree` MTF page offsets.
     lob_page_offsets_by_au: HashMap<u64, Vec<u64>>,
+    /// Direct O(1) index from LOB `(file_id, page_id)` to `(au_id, mtf_offset)` for lazy on-demand
+    /// LOB resolution with ADR 0006 cross-table isolation.
+    lob_page_locations: HashMap<(i16, i32), LobPageLocation>,
+    /// Maximum compressed payload length across `ChunkKind::Compressed` v2 chunks (0 for MTF).
+    v2_max_comp_payload: usize,
+    /// Maximum uncompressed output length across all v2 chunks (0 for MTF).
+    v2_max_chunk_uncomp: usize,
     fuzzy_report: FuzzyBackupReport,
+}
+
+impl CachedBackupMetadata {
+    fn v2_lob_decomp_scratch_bytes(&self) -> usize {
+        self.v2_max_comp_payload
+            .saturating_add(self.v2_max_chunk_uncomp)
+    }
 }
 
 /// Clean-room SQL Server `.bak` connector implementing [`unbak_core::Source`].
@@ -568,6 +588,7 @@ impl MssqlBakSource {
 
         let channel_cap = self.config.channel_capacity.max(1);
         let max_lob_bytes = self.config.max_lob_bytes;
+        let lob_cache_bytes = self.config.lob_cache_bytes;
         let max_uncomp = self.config.max_uncompressed_bytes;
         let target_batch_bytes = self.config.target_batch_bytes;
         let budget = Arc::clone(ctx.budget());
@@ -608,6 +629,7 @@ impl MssqlBakSource {
                     target_aus,
                     cd_bit_mask,
                     max_lob_bytes,
+                    lob_cache_bytes,
                     target_batch_bytes,
                     channel_cap,
                     max_rows,
@@ -642,7 +664,7 @@ fn run_dispatched_decode(
         DecodeDispatch::SelectiveV2 {
             extent_range,
             target_chunks,
-            lob_targets,
+            allowed_lob_aus,
             max_uncomp,
         } => {
             let mut source = SelectiveV2Source::new(
@@ -650,7 +672,7 @@ fn run_dispatched_decode(
                 meta,
                 extent_range,
                 &target_chunks,
-                lob_targets,
+                allowed_lob_aus,
                 max_uncomp,
                 decode_ctx,
             )?;
@@ -658,37 +680,43 @@ fn run_dispatched_decode(
         }
         DecodeDispatch::SelectiveUncompressed {
             extent_range,
-            lob_page_offsets,
+            allowed_lob_aus,
         } => {
             let mut source = SelectiveUncompressedSource::new(
                 reader,
                 meta,
                 extent_range,
-                lob_page_offsets,
+                allowed_lob_aus,
                 decode_ctx,
             )?;
             run_decode_loop(&mut source, decode_ctx)
         }
         DecodeDispatch::StreamingV2 {
             bounds,
-            lob_targets,
+            allowed_lob_aus,
             max_uncomp,
         } => {
-            let mut source =
-                StreamingV2Source::new(reader, meta, bounds, lob_targets, max_uncomp, decode_ctx)?;
+            let mut source = StreamingV2Source::new(
+                reader,
+                meta,
+                bounds,
+                allowed_lob_aus,
+                max_uncomp,
+                decode_ctx,
+            )?;
             run_decode_loop(&mut source, decode_ctx)
         }
         DecodeDispatch::StreamingUncompressed {
             start_off,
             end_off,
-            lob_page_offsets,
+            allowed_lob_aus,
         } => {
             let mut source = StreamingUncompressedSource::new(
                 reader,
                 meta,
                 start_off,
                 end_off,
-                lob_page_offsets,
+                allowed_lob_aus,
                 decode_ctx,
             )?;
             run_decode_loop(&mut source, decode_ctx)
@@ -722,11 +750,6 @@ fn run_dispatched_decode(
     }
 }
 
-struct LobTargets {
-    chunks: Vec<usize>,
-    page_offsets: Vec<u64>,
-}
-
 #[derive(Clone, Copy)]
 struct StreamingV2Bounds {
     start_block: usize,
@@ -739,22 +762,22 @@ enum DecodeDispatch {
     SelectiveV2 {
         extent_range: ExtentRange,
         target_chunks: Vec<usize>,
-        lob_targets: LobTargets,
+        allowed_lob_aus: Arc<HashSet<u64>>,
         max_uncomp: usize,
     },
     SelectiveUncompressed {
         extent_range: ExtentRange,
-        lob_page_offsets: Vec<u64>,
+        allowed_lob_aus: Arc<HashSet<u64>>,
     },
     StreamingV2 {
         bounds: StreamingV2Bounds,
-        lob_targets: LobTargets,
+        allowed_lob_aus: Arc<HashSet<u64>>,
         max_uncomp: usize,
     },
     StreamingUncompressed {
         start_off: u64,
         end_off: u64,
-        lob_page_offsets: Vec<u64>,
+        allowed_lob_aus: Arc<HashSet<u64>>,
     },
     SampleIndexedV2 {
         target_pages: Vec<u64>,
@@ -829,21 +852,21 @@ async fn prepare_decode_dispatch(
                     },
                 }
             } else {
-                // Resolve targeted LOB page offsets (and v2 chunk indices) ONLY if at least one
-                // projected column is variable-length (ADR 0006).
-                let lob_targets = resolve_projected_lob_targets_cancellable(
-                    &meta,
-                    layout,
-                    &projected_cols,
-                    Some(&cancel),
-                )?;
+                // Lazy LOB resolution only permits following pointers into this table's own LOB
+                // allocation units, and ONLY when at least one projected column is variable-length
+                // (ADR 0006). Zero LOB pages or chunks are collected or read upfront.
+                let allowed_lob_aus = if has_projected_var_column(&projected_cols) {
+                    Arc::new(layout.lob_allocation_unit_ids.iter().copied().collect())
+                } else {
+                    Arc::new(HashSet::new())
+                };
                 // Dispatch into range-read Selective or Streaming paths reusing cached
                 // `meta.container` (never re-reading the full `.bak` or re-running
                 // `BakContainer::parse`).
                 resolve_decode_dispatch(
                     &meta,
                     spec.as_ref(),
-                    lob_targets,
+                    allowed_lob_aus,
                     max_uncomp,
                     Some(&cancel),
                 )?
@@ -861,7 +884,7 @@ async fn prepare_decode_dispatch(
 fn resolve_decode_dispatch(
     meta: &CachedBackupMetadata,
     spec: Option<&PartitionSpec>,
-    lob_targets: LobTargets,
+    allowed_lob_aus: Arc<HashSet<u64>>,
     max_uncomp: usize,
     cancel: Option<&CancellationToken>,
 ) -> CoreResult<DecodeDispatch> {
@@ -895,13 +918,13 @@ fn resolve_decode_dispatch(
                     Ok(DecodeDispatch::SelectiveV2 {
                         extent_range,
                         target_chunks,
-                        lob_targets,
+                        allowed_lob_aus,
                         max_uncomp,
                     })
                 }
                 ContainerFormat::MtfUncompressed => Ok(DecodeDispatch::SelectiveUncompressed {
                     extent_range,
-                    lob_page_offsets: lob_targets.page_offsets,
+                    allowed_lob_aus,
                 }),
             }
         }
@@ -910,7 +933,7 @@ fn resolve_decode_dispatch(
                 let bounds = resolve_streaming_v2_bounds(&meta.container, spec)?;
                 Ok(DecodeDispatch::StreamingV2 {
                     bounds,
-                    lob_targets,
+                    allowed_lob_aus,
                     max_uncomp,
                 })
             }
@@ -920,7 +943,7 @@ fn resolve_decode_dispatch(
                 Ok(DecodeDispatch::StreamingUncompressed {
                     start_off,
                     end_off,
-                    lob_page_offsets: lob_targets.page_offsets,
+                    allowed_lob_aus,
                 })
             }
         },
@@ -931,30 +954,13 @@ fn resolve_decode_dispatch(
     }
 }
 
-/// Resolve targeted LOB chunk indices (for `MSSQLBAK` v2) and LOB page MTF offsets ONLY when at
-/// least one projected column is variable-length (ADR 0006).
-#[cfg_attr(not(test), allow(dead_code))]
-fn resolve_projected_lob_targets(
-    meta: &CachedBackupMetadata,
-    layout: &TablePhysicalLayout,
-    projected_cols: &[PhysicalColumn],
-) -> LobTargets {
-    resolve_projected_lob_targets_cancellable(meta, layout, projected_cols, None).unwrap_or_else(
-        |_| LobTargets {
-            chunks: Vec::new(),
-            page_offsets: Vec::new(),
-        },
-    )
-}
-
 /// Whether any projected column is variable-length and may therefore hold a LOB pointer.
 fn has_projected_var_column(projected_cols: &[PhysicalColumn]) -> bool {
     projected_cols.iter().any(|c| c.leaf_offset < 0)
 }
 
 /// Sorted, deduplicated MTF offsets of every LOB page owned by `layout`'s own LOB allocation
-/// units. LOB resolution must never follow a row pointer outside this set, so a crafted pointer
-/// cannot read another table's LOB data.
+/// units. Used by indexed sample mode so a crafted pointer cannot read another table's LOB data.
 fn collect_table_lob_page_offsets(
     meta: &CachedBackupMetadata,
     layout: &TablePhysicalLayout,
@@ -986,46 +992,6 @@ fn collect_table_lob_page_offsets(
     offsets.dedup();
 
     Ok(offsets)
-}
-
-/// Cancellable LOB target resolution for blocking dispatch setup.
-fn resolve_projected_lob_targets_cancellable(
-    meta: &CachedBackupMetadata,
-    layout: &TablePhysicalLayout,
-    projected_cols: &[PhysicalColumn],
-    cancel: Option<&CancellationToken>,
-) -> CoreResult<LobTargets> {
-    if cancel.is_some_and(CancellationToken::is_cancelled) {
-        return Err(CoreError::Cancelled);
-    }
-    if !has_projected_var_column(projected_cols) || layout.lob_allocation_unit_ids.is_empty() {
-        return Ok(LobTargets {
-            chunks: Vec::new(),
-            page_offsets: Vec::new(),
-        });
-    }
-
-    let offsets = collect_table_lob_page_offsets(meta, layout, cancel)?;
-
-    let lob_chunks = if matches!(meta.container.format, ContainerFormat::MssqlBakV2 { .. }) {
-        let mut cset = BTreeSet::new();
-        for &off in &offsets {
-            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Err(CoreError::Cancelled);
-            }
-            for c_idx in chunks_overlapping_page(&meta.container, off) {
-                cset.insert(c_idx);
-            }
-        }
-        cset.into_iter().collect()
-    } else {
-        Vec::new()
-    };
-
-    Ok(LobTargets {
-        chunks: lob_chunks,
-        page_offsets: offsets,
-    })
 }
 
 fn compute_effective_batch_bytes(
@@ -1443,6 +1409,7 @@ struct DecodeContext {
     target_aus: HashSet<u64>,
     cd_bit_mask: Vec<bool>,
     max_lob_bytes: usize,
+    lob_cache_bytes: usize,
     target_batch_bytes: usize,
     channel_cap: usize,
     max_rows: Option<usize>,
@@ -1510,7 +1477,7 @@ impl DecodeContext {
     fn process_page(
         &mut self,
         raw_page: &[u8],
-        lob_store: Option<LobStoreRef<'_>>,
+        lob_store: Option<&mut LobStoreRef<'_>>,
         effective_batch_bytes: usize,
         lob_reserved_bytes: usize,
         resume_slot: Option<u16>,
@@ -1554,7 +1521,7 @@ impl DecodeContext {
     fn decode_page_slots(
         &mut self,
         page: &Page<'_>,
-        lob_store: Option<LobStoreRef<'_>>,
+        mut lob_store: Option<&mut LobStoreRef<'_>>,
         effective_batch_bytes: usize,
         lob_reserved_bytes: usize,
         resume_slot: Option<u16>,
@@ -1591,7 +1558,7 @@ impl DecodeContext {
                 self.builder.append_page_cd_record_with_lob_reserve(
                     &cd,
                     ci,
-                    lob_store,
+                    lob_store.as_deref_mut(),
                     self.max_lob_bytes,
                     Some(&self.budget),
                     lob_reserved_bytes,
@@ -1604,7 +1571,7 @@ impl DecodeContext {
                 }
                 self.builder.append_cd_record_with_lob_reserve(
                     &cd,
-                    lob_store,
+                    lob_store.as_deref_mut(),
                     self.max_lob_bytes,
                     Some(&self.budget),
                     lob_reserved_bytes,
@@ -1616,7 +1583,7 @@ impl DecodeContext {
                 }
                 self.builder.append_record_with_lob_reserve(
                     &rec,
-                    lob_store,
+                    lob_store.as_deref_mut(),
                     self.max_lob_bytes,
                     Some(&self.budget),
                     lob_reserved_bytes,
@@ -1752,29 +1719,422 @@ fn run_decode_loop<S: PageWindowSource>(source: &mut S, ctx: &mut DecodeContext)
     Ok(())
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct LazyLobStats {
+    pages_read: usize,
+    cache_hits: usize,
+    chunks_decompressed: usize,
+    bytes_read: u64,
+}
+
+impl LazyLobStats {
+    fn accumulate(&mut self, other: Self) {
+        self.pages_read = self.pages_read.saturating_add(other.pages_read);
+        self.cache_hits = self.cache_hits.saturating_add(other.cache_hits);
+        self.chunks_decompressed = self
+            .chunks_decompressed
+            .saturating_add(other.chunks_decompressed);
+        self.bytes_read = self.bytes_read.saturating_add(other.bytes_read);
+    }
+}
+
+/// Compute `(lob_cache_bytes, lob_decomp_scratch_bytes)` for a partitioned decoder.
+///
+/// Returns `(0, 0)` when the table has no projected variable-length columns or no LOB allocation
+/// units (zero overhead). Otherwise clamps the LRU cache to both `MssqlBakConfig::lob_cache_bytes`
+/// and half of the remaining `ByteBudget` headroom (aligned to `PAGE_SIZE`, minimum 1 page).
+fn compute_lazy_lob_budget(
+    has_lob_capability: bool,
+    is_v2: bool,
+    meta: &CachedBackupMetadata,
+    ctx: &DecodeContext,
+    reserved_window_bytes: usize,
+) -> BakResult<(usize, usize)> {
+    if !has_lob_capability {
+        return Ok((0, 0));
+    }
+    let lob_decomp_scratch = if is_v2 {
+        meta.v2_lob_decomp_scratch_bytes()
+    } else {
+        0
+    };
+    let config_cache_pages = (ctx.lob_cache_bytes / PAGE_SIZE).max(1);
+    let headroom = ctx
+        .budget
+        .capacity()
+        .saturating_sub(reserved_window_bytes)
+        .saturating_sub(lob_decomp_scratch);
+    let budget_cache_pages = ((headroom / 4) / PAGE_SIZE).max(1);
+    let effective_pages = config_cache_pages.min(budget_cache_pages);
+    let lob_cache_bytes = effective_pages
+        .checked_mul(PAGE_SIZE)
+        .ok_or(BakError::Overflow {
+            context: "lob_cache_effective_bytes",
+        })?;
+    Ok((lob_cache_bytes, lob_decomp_scratch))
+}
+
+/// Partition-local on-demand LOB resolver backed by a bounded LRU cache of 8 KiB pages and
+/// pre-reserved `ByteBudget` permits. Never calls `ByteBudget::acquire_cancellable`.
+struct LazyLobResolver<'a> {
+    reader: &'a BakReader,
+    meta: &'a CachedBackupMetadata,
+    allowed_lob_aus: Arc<HashSet<u64>>,
+    cancel: CancellationToken,
+    cache: LobPageLruCache,
+    max_uncomp: usize,
+    comp_scratch: Vec<u8>,
+    uncomp_scratch: Vec<u8>,
+    last_chunk_idx: Option<usize>,
+    xpress_decoder: XpressHuffmanDecoder,
+    zstd_decoder: Option<ZstdChunkDecoder>,
+    permit: BudgetPermit,
+    stats: LazyLobStats,
+}
+
+impl<'a> LazyLobResolver<'a> {
+    fn new(
+        reader: &'a BakReader,
+        meta: &'a CachedBackupMetadata,
+        allowed_lob_aus: Arc<HashSet<u64>>,
+        cancel: CancellationToken,
+        lob_cache_bytes: usize,
+        max_uncomp: usize,
+        permit: BudgetPermit,
+    ) -> Self {
+        let max_pages = (lob_cache_bytes / PAGE_SIZE).max(1);
+        Self {
+            reader,
+            meta,
+            allowed_lob_aus,
+            cancel,
+            cache: LobPageLruCache::new(max_pages),
+            max_uncomp,
+            comp_scratch: Vec::new(),
+            uncomp_scratch: Vec::new(),
+            last_chunk_idx: None,
+            xpress_decoder: XpressHuffmanDecoder::new(),
+            zstd_decoder: None,
+            permit,
+            stats: LazyLobStats::default(),
+        }
+    }
+
+    fn permit_bytes(&self) -> usize {
+        self.permit.bytes()
+    }
+
+    fn stats(&self) -> LazyLobStats {
+        self.stats
+    }
+
+    /// Release temporary v2 chunk decompression buffers between streaming windows so window
+    /// decompression does not double-count `ByteBudget` against LOB decompression scratch.
+    fn clear_decomp_scratch(&mut self) {
+        self.comp_scratch = Vec::new();
+        self.uncomp_scratch = Vec::new();
+        self.last_chunk_idx = None;
+    }
+
+    fn read_v2_lob_page(
+        &mut self,
+        mtf_offset: u64,
+        addr: LobAddress,
+        page_buf: &mut [u8; PAGE_SIZE],
+    ) -> BakResult<()> {
+        let chunks = chunks_overlapping_page(&self.meta.container, mtf_offset);
+        if chunks.is_empty() {
+            return Err(BakError::InvalidLob {
+                file_id: addr.file_id,
+                page_id: addr.page_id,
+                slot: addr.slot,
+                detail: "referenced LOB/TextMix/TextTree page not found in store",
+            });
+        }
+        let page_start = mtf_offset;
+        let page_end = page_start
+            .checked_add(PAGE_SIZE as u64)
+            .ok_or(BakError::Overflow {
+                context: "lazy_lob_page_end",
+            })?;
+        let mut copied = 0usize;
+        for c_idx in chunks {
+            if self.cancel.is_cancelled() {
+                return Err(BakError::Core(CoreError::Cancelled));
+            }
+            if self.last_chunk_idx != Some(c_idx) {
+                let payload_len = self.meta.container.decompress_single_chunk_from_reader(
+                    self.reader,
+                    c_idx,
+                    self.max_uncomp,
+                    &mut self.xpress_decoder,
+                    &mut self.zstd_decoder,
+                    &mut self.comp_scratch,
+                    &mut self.uncomp_scratch,
+                    Some(&self.cancel),
+                )?;
+                self.last_chunk_idx = Some(c_idx);
+                self.stats.chunks_decompressed = self.stats.chunks_decompressed.saturating_add(1);
+                self.stats.bytes_read = self
+                    .stats
+                    .bytes_read
+                    .saturating_add(u64::try_from(payload_len).unwrap_or(0));
+            }
+            let chunk =
+                self.meta
+                    .container
+                    .chunks
+                    .get(c_idx)
+                    .ok_or(BakError::InvalidContainer {
+                        offset: 0,
+                        detail: "lazy LOB chunk index out of bounds",
+                    })?;
+            let n = copy_chunk_overlap_into_page(
+                &self.uncomp_scratch,
+                chunk.uncompressed_offset,
+                chunk.uncompressed_len,
+                page_start,
+                page_end,
+                addr,
+                page_buf,
+            )?;
+            copied = copied.checked_add(n).ok_or(BakError::Overflow {
+                context: "lazy_lob_copied_len",
+            })?;
+        }
+
+        if copied != PAGE_SIZE {
+            return Err(BakError::InvalidLob {
+                file_id: addr.file_id,
+                page_id: addr.page_id,
+                slot: addr.slot,
+                detail: "referenced LOB/TextMix/TextTree page truncated across chunks",
+            });
+        }
+        Ok(())
+    }
+}
+
+fn copy_chunk_overlap_into_page(
+    uncomp_scratch: &[u8],
+    chunk_start: u64,
+    chunk_len: usize,
+    page_start: u64,
+    page_end: u64,
+    addr: LobAddress,
+    page_buf: &mut [u8; PAGE_SIZE],
+) -> BakResult<usize> {
+    let chunk_len_u64 = u64::try_from(chunk_len).map_err(|_| BakError::Overflow {
+        context: "lazy_lob_chunk_len",
+    })?;
+    let chunk_end = chunk_start
+        .checked_add(chunk_len_u64)
+        .ok_or(BakError::Overflow {
+            context: "lazy_lob_chunk_end",
+        })?;
+    let overlap_start = page_start.max(chunk_start);
+    let overlap_end = page_end.min(chunk_end);
+    if overlap_end <= overlap_start {
+        return Ok(0);
+    }
+    let src_start =
+        usize::try_from(overlap_start - chunk_start).map_err(|_| BakError::Overflow {
+            context: "lazy_lob_src_start",
+        })?;
+    let src_end = usize::try_from(overlap_end - chunk_start).map_err(|_| BakError::Overflow {
+        context: "lazy_lob_src_end",
+    })?;
+    let dst_start =
+        usize::try_from(overlap_start - page_start).map_err(|_| BakError::Overflow {
+            context: "lazy_lob_dst_start",
+        })?;
+    let dst_end = usize::try_from(overlap_end - page_start).map_err(|_| BakError::Overflow {
+        context: "lazy_lob_dst_end",
+    })?;
+    let src = uncomp_scratch
+        .get(src_start..src_end)
+        .ok_or(BakError::InvalidLob {
+            file_id: addr.file_id,
+            page_id: addr.page_id,
+            slot: addr.slot,
+            detail: "decompressed LOB chunk slice out of bounds",
+        })?;
+    let dst = page_buf
+        .get_mut(dst_start..dst_end)
+        .ok_or(BakError::InvalidLob {
+            file_id: addr.file_id,
+            page_id: addr.page_id,
+            slot: addr.slot,
+            detail: "target LOB page slice out of bounds",
+        })?;
+    dst.copy_from_slice(src);
+    Ok(src.len())
+}
+
+#[derive(Clone, Copy)]
+enum ActiveWindowSlice<'a> {
+    Runs(&'a [DecompressedChunkRun]),
+    Buffer { base_off: u64, buf: &'a [u8] },
+}
+
+impl<'a> ActiveWindowSlice<'a> {
+    fn slice_page(self, mtf_offset: u64) -> Option<&'a [u8]> {
+        match self {
+            Self::Runs(runs) => slice_page_from_runs(runs, mtf_offset),
+            Self::Buffer { base_off, buf } => {
+                let rel = usize::try_from(mtf_offset.checked_sub(base_off)?).ok()?;
+                let end = rel.checked_add(PAGE_SIZE)?;
+                buf.get(rel..end)
+            }
+        }
+    }
+}
+
+struct WindowBackedLazyLob<'r, 'src, 'w> {
+    resolver: &'r mut LazyLobResolver<'src>,
+    window: ActiveWindowSlice<'w>,
+}
+
+impl LazyLobPageFetcher for WindowBackedLazyLob<'_, '_, '_> {
+    fn fetch_page(&mut self, addr: LobAddress) -> BakResult<&[u8]> {
+        self.resolver
+            .fetch_page_with_window(addr, Some(self.window))
+    }
+}
+
+impl LazyLobResolver<'_> {
+    fn fetch_page_with_window(
+        &mut self,
+        addr: LobAddress,
+        active_window: Option<ActiveWindowSlice<'_>>,
+    ) -> BakResult<&[u8]> {
+        if self.cancel.is_cancelled() {
+            return Err(BakError::Core(CoreError::Cancelled));
+        }
+        let key = (addr.file_id, addr.page_id);
+        if self.cache.contains_key(key) {
+            self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
+            return self.cache.get(key).ok_or(BakError::InvalidLob {
+                file_id: addr.file_id,
+                page_id: addr.page_id,
+                slot: addr.slot,
+                detail: "referenced LOB/TextMix/TextTree page not found in store",
+            });
+        }
+
+        let Some(&loc) = self.meta.lob_page_locations.get(&key) else {
+            return Err(BakError::InvalidLob {
+                file_id: addr.file_id,
+                page_id: addr.page_id,
+                slot: addr.slot,
+                detail: "referenced LOB/TextMix/TextTree page not found in store",
+            });
+        };
+        if !self.allowed_lob_aus.contains(&loc.au_id) {
+            return Err(BakError::InvalidLob {
+                file_id: addr.file_id,
+                page_id: addr.page_id,
+                slot: addr.slot,
+                detail: "referenced LOB/TextMix/TextTree page not found in store",
+            });
+        }
+
+        let mut page_buf = [0u8; PAGE_SIZE];
+        let raw_slice: &[u8] = if let Some(in_win) =
+            active_window.and_then(|w| w.slice_page(loc.mtf_offset))
+        {
+            in_win
+        } else {
+            match self.meta.container.format {
+                ContainerFormat::MtfUncompressed => {
+                    if self.cancel.is_cancelled() {
+                        return Err(BakError::Core(CoreError::Cancelled));
+                    }
+                    self.reader.read_range_checked(
+                        loc.mtf_offset,
+                        &mut page_buf,
+                        "lazy_lob_uncompressed_page",
+                    )?;
+                    self.stats.bytes_read = self.stats.bytes_read.saturating_add(PAGE_SIZE as u64);
+                }
+                ContainerFormat::MssqlBakV2 { .. } => {
+                    self.read_v2_lob_page(loc.mtf_offset, addr, &mut page_buf)?;
+                }
+            }
+            &page_buf
+        };
+
+        if is_zeroed_page(raw_slice) {
+            return Err(BakError::InvalidLob {
+                file_id: addr.file_id,
+                page_id: addr.page_id,
+                slot: addr.slot,
+                detail: "referenced LOB/TextMix/TextTree page is zeroed",
+            });
+        }
+        let page = Page::parse(raw_slice)?;
+        let hdr = page.header();
+        if !matches!(hdr.page_type, PageType::TextMix | PageType::TextTree)
+            || (hdr.file_id, hdr.page_id) != key
+        {
+            return Err(BakError::InvalidLob {
+                file_id: addr.file_id,
+                page_id: addr.page_id,
+                slot: addr.slot,
+                detail: "referenced LOB/TextMix/TextTree page header mismatch",
+            });
+        }
+
+        self.stats.pages_read = self.stats.pages_read.saturating_add(1);
+        Ok(self.cache.insert(key, raw_slice))
+    }
+}
+
+impl LazyLobPageFetcher for LazyLobResolver<'_> {
+    fn fetch_page(&mut self, addr: LobAddress) -> BakResult<&[u8]> {
+        self.fetch_page_with_window(addr, None)
+    }
+}
+
 struct SelectiveV2Plan {
     plan: SelectedChunksPlan,
+    lob_cache_bytes: usize,
+    lob_persistent_bytes: usize,
     lob_scratch_bytes: usize,
     batch_reserve_bytes: usize,
     combined_peak: usize,
 }
 
 fn build_selective_v2_plan(
-    container: &BakContainer,
-    combined_chunks: &[usize],
-    lob_page_count: usize,
+    meta: &CachedBackupMetadata,
+    data_chunks: &[usize],
+    has_lob_capability: bool,
     max_uncomp: usize,
     ctx: &DecodeContext,
 ) -> BakResult<SelectiveV2Plan> {
-    let plan = plan_selected_chunks(container, combined_chunks, max_uncomp)?;
-    let desired_lob_scratch = lob_page_count
-        .saturating_mul(PAGE_SIZE)
-        .min(ctx.max_lob_bytes);
-    let lob_scratch_bytes =
-        desired_lob_scratch.min(ctx.budget.capacity().saturating_sub(plan.total_uncomp));
+    let plan = plan_selected_chunks(&meta.container, data_chunks, max_uncomp)?;
+    let (lob_cache_bytes, lob_decomp_scratch) =
+        compute_lazy_lob_budget(has_lob_capability, true, meta, ctx, plan.total_uncomp)?;
+    let lob_persistent_bytes =
+        lob_cache_bytes
+            .checked_add(lob_decomp_scratch)
+            .ok_or(BakError::Overflow {
+                context: "selective_v2_lob_persistent",
+            })?;
+    let desired_lob_scratch = if has_lob_capability {
+        lob_cache_bytes.min(ctx.max_lob_bytes)
+    } else {
+        0
+    };
+    let post_decomp_headroom = ctx
+        .budget
+        .capacity()
+        .saturating_sub(plan.total_uncomp.saturating_add(lob_persistent_bytes));
+    let lob_scratch_bytes = desired_lob_scratch.min(post_decomp_headroom / 2);
     let base_held = plan
         .total_uncomp
-        .checked_add(lob_scratch_bytes)
+        .checked_add(lob_persistent_bytes)
+        .and_then(|v| v.checked_add(lob_scratch_bytes))
         .ok_or(BakError::Overflow {
             context: "selective_v2_lob_scratch",
         })?;
@@ -1793,6 +2153,50 @@ fn build_selective_v2_plan(
     let combined_peak = plan.peak_bytes()?.max(keep_after_decomp);
     Ok(SelectiveV2Plan {
         plan,
+        lob_cache_bytes,
+        lob_persistent_bytes,
+        lob_scratch_bytes,
+        batch_reserve_bytes,
+        combined_peak,
+    })
+}
+
+fn build_sample_v2_plan(
+    container: &BakContainer,
+    combined_chunks: &[usize],
+    lob_page_count: usize,
+    max_uncomp: usize,
+    ctx: &DecodeContext,
+) -> BakResult<SelectiveV2Plan> {
+    let plan = plan_selected_chunks(container, combined_chunks, max_uncomp)?;
+    let desired_lob_scratch = lob_page_count
+        .saturating_mul(PAGE_SIZE)
+        .min(ctx.max_lob_bytes);
+    let lob_scratch_bytes =
+        desired_lob_scratch.min(ctx.budget.capacity().saturating_sub(plan.total_uncomp));
+    let base_held = plan
+        .total_uncomp
+        .checked_add(lob_scratch_bytes)
+        .ok_or(BakError::Overflow {
+            context: "sample_v2_lob_scratch",
+        })?;
+    let batch_reserve_bytes = compute_batch_reserve_bytes(
+        plan.total_uncomp,
+        ctx.target_batch_bytes,
+        &ctx.budget,
+        base_held,
+    );
+    let keep_after_decomp =
+        base_held
+            .checked_add(batch_reserve_bytes)
+            .ok_or(BakError::Overflow {
+                context: "sample_v2_batch_reserve",
+            })?;
+    let combined_peak = plan.peak_bytes()?.max(keep_after_decomp);
+    Ok(SelectiveV2Plan {
+        plan,
+        lob_cache_bytes: 0,
+        lob_persistent_bytes: 0,
         lob_scratch_bytes,
         batch_reserve_bytes,
         combined_peak,
@@ -1803,13 +2207,13 @@ struct SelectiveV2Source<'a> {
     reader: &'a BakReader,
     meta: &'a CachedBackupMetadata,
     target_pages: Vec<u64>,
-    lob_chunks: Vec<usize>,
-    lob_page_offsets: Vec<u64>,
+    allowed_lob_aus: Arc<HashSet<u64>>,
     max_uncomp: usize,
     plan: Option<SelectiveV2Plan>,
     page_idx: usize,
     resume_slot: Option<u16>,
     last_stats: SelectiveReadStats,
+    lob_stats: LazyLobStats,
 }
 
 impl<'a> SelectiveV2Source<'a> {
@@ -1818,7 +2222,7 @@ impl<'a> SelectiveV2Source<'a> {
         meta: &'a CachedBackupMetadata,
         range: ExtentRange,
         target_chunks: &[usize],
-        lob_targets: LobTargets,
+        allowed_lob_aus: Arc<HashSet<u64>>,
         max_uncomp: usize,
         ctx: &DecodeContext,
     ) -> BakResult<Self> {
@@ -1826,14 +2230,10 @@ impl<'a> SelectiveV2Source<'a> {
         let plan = if target_pages.is_empty() {
             None
         } else {
-            let mut combined_chunks =
-                Vec::with_capacity(target_chunks.len() + lob_targets.chunks.len());
-            combined_chunks.extend_from_slice(target_chunks);
-            combined_chunks.extend_from_slice(&lob_targets.chunks);
             Some(build_selective_v2_plan(
-                &meta.container,
-                &combined_chunks,
-                lob_targets.page_offsets.len(),
+                meta,
+                target_chunks,
+                !allowed_lob_aus.is_empty(),
                 max_uncomp,
                 ctx,
             )?)
@@ -1843,8 +2243,7 @@ impl<'a> SelectiveV2Source<'a> {
             reader,
             meta,
             target_pages,
-            lob_chunks: lob_targets.chunks,
-            lob_page_offsets: lob_targets.page_offsets,
+            allowed_lob_aus,
             max_uncomp,
             plan,
             page_idx: 0,
@@ -1855,6 +2254,7 @@ impl<'a> SelectiveV2Source<'a> {
                 compressed_bytes_read: 0,
                 total_compressed_bytes: 0,
             },
+            lob_stats: LazyLobStats::default(),
         })
     }
 
@@ -1875,31 +2275,22 @@ impl<'a> SelectiveV2Source<'a> {
                 chunk_set.insert(c_idx);
             }
         }
-        for &c_idx in &self.lob_chunks {
-            chunk_set.insert(c_idx);
-        }
-        let combined_chunks: Vec<usize> = chunk_set.into_iter().collect();
+        let data_chunks: Vec<usize> = chunk_set.into_iter().collect();
         Ok(Some(build_selective_v2_plan(
-            &self.meta.container,
-            &combined_chunks,
-            self.lob_page_offsets.len(),
+            self.meta,
+            &data_chunks,
+            !self.allowed_lob_aus.is_empty(),
             self.max_uncomp,
             ctx,
         )?))
     }
-}
-
-impl PageWindowSource for SelectiveV2Source<'_> {
-    fn has_more(&self) -> bool {
-        self.page_idx < self.target_pages.len()
-    }
-
-    fn decode_next_window(&mut self, ctx: &mut DecodeContext) -> BakResult<WindowOutcome> {
+    fn acquire_and_decompress_selective_runs(
+        &mut self,
+        ctx: &DecodeContext,
+    ) -> BakResult<Option<SelectiveV2Window>> {
         let Some(plan) = self.plan.as_ref() else {
-            return Ok(WindowOutcome::Continue);
+            return Ok(None);
         };
-
-        // Acquire working + LOB scratch + batch_reserve permits atomically at 0 held bytes.
         let mut combined_permit = ctx
             .rt_handle
             .block_on(
@@ -1915,35 +2306,77 @@ impl PageWindowSource for SelectiveV2Source<'_> {
             Some(&ctx.cancel),
         )?;
         let keep_permit = plan
-            .lob_scratch_bytes
-            .checked_add(plan.batch_reserve_bytes)
+            .lob_persistent_bytes
+            .checked_add(plan.lob_scratch_bytes)
+            .and_then(|v| v.checked_add(plan.batch_reserve_bytes))
             .ok_or(BakError::Overflow {
                 context: "selective_v2_keep_permit",
             })?;
         if combined_permit.bytes() > keep_permit {
-            let excess = combined_permit.bytes() - keep_permit;
-            combined_permit.release(excess)?;
+            combined_permit.release(combined_permit.bytes() - keep_permit)?;
         }
-        let mut batch_reserve = combined_permit.split(plan.batch_reserve_bytes)?;
+        let lob_persistent_permit = combined_permit.split(plan.lob_persistent_bytes)?;
+        let batch_reserve = combined_permit.split(plan.batch_reserve_bytes)?;
         let lob_scratch_permit = combined_permit;
+        let lob_cache_bytes = plan.lob_cache_bytes;
         self.last_stats = stats;
+        Ok(Some(SelectiveV2Window {
+            runs,
+            lob_cache_bytes,
+            lob_persistent_permit,
+            lob_scratch_permit,
+            batch_reserve,
+        }))
+    }
+}
+
+struct SelectiveV2Window {
+    runs: Vec<DecompressedChunkRun>,
+    lob_cache_bytes: usize,
+    lob_persistent_permit: BudgetPermit,
+    lob_scratch_permit: BudgetPermit,
+    batch_reserve: BudgetPermit,
+}
+
+impl PageWindowSource for SelectiveV2Source<'_> {
+    fn has_more(&self) -> bool {
+        self.page_idx < self.target_pages.len()
+    }
+
+    fn decode_next_window(&mut self, ctx: &mut DecodeContext) -> BakResult<WindowOutcome> {
+        let Some(SelectiveV2Window {
+            runs,
+            lob_cache_bytes,
+            lob_persistent_permit,
+            lob_scratch_permit,
+            mut batch_reserve,
+        }) = self.acquire_and_decompress_selective_runs(ctx)?
+        else {
+            return Ok(WindowOutcome::Continue);
+        };
 
         let held_by_self = runs
             .iter()
             .map(DecompressedChunkRun::permit_bytes)
             .fold(0usize, usize::saturating_add)
+            .saturating_add(lob_persistent_permit.bytes())
             .saturating_add(lob_scratch_permit.bytes())
             .saturating_add(batch_reserve.bytes());
         let effective_batch_bytes = ctx.effective_batch_bytes(held_by_self);
 
-        let mut lob_store = LobPageStore::new();
-        for &mtf_off in &self.lob_page_offsets {
-            if let Some(raw_page) = slice_page_from_runs(&runs, mtf_off) {
-                let _ = lob_store.insert_page(raw_page)?;
-            }
-        }
-        let lob_ref = (lob_store.page_count() > 0).then_some(LobStoreRef::Borrowed(&lob_store));
+        let mut lazy_resolver = (!self.allowed_lob_aus.is_empty()).then(|| {
+            LazyLobResolver::new(
+                self.reader,
+                self.meta,
+                Arc::clone(&self.allowed_lob_aus),
+                ctx.cancel.clone(),
+                lob_cache_bytes,
+                self.max_uncomp,
+                lob_persistent_permit,
+            )
+        });
 
+        let mut outcome = WindowOutcome::Continue;
         while let Some(&mtf_off) = self.target_pages.get(self.page_idx) {
             if ctx.cancel.is_cancelled() {
                 return Err(BakError::Core(CoreError::Cancelled));
@@ -1956,9 +2389,16 @@ impl PageWindowSource for SelectiveV2Source<'_> {
                 self.resume_slot = None;
                 continue;
             };
+            let mut backed = lazy_resolver.as_mut().map(|resolver| WindowBackedLazyLob {
+                resolver,
+                window: ActiveWindowSlice::Runs(&runs),
+            });
+            let mut lob_ref = backed
+                .as_mut()
+                .map(|r| LobStoreRef::Lazy(r as &mut dyn LazyLobPageFetcher));
             match ctx.process_page(
                 raw_page,
-                lob_ref,
+                lob_ref.as_mut(),
                 effective_batch_bytes,
                 lob_scratch_permit.bytes(),
                 self.resume_slot,
@@ -1968,7 +2408,10 @@ impl PageWindowSource for SelectiveV2Source<'_> {
                     self.page_idx += 1;
                     self.resume_slot = None;
                 }
-                PageDecodeOutcome::ReceiverClosed => return Ok(WindowOutcome::ReceiverClosed),
+                PageDecodeOutcome::ReceiverClosed => {
+                    outcome = WindowOutcome::ReceiverClosed;
+                    break;
+                }
                 PageDecodeOutcome::NeedBlockingSend {
                     batch,
                     next_slot,
@@ -1981,12 +2424,16 @@ impl PageWindowSource for SelectiveV2Source<'_> {
                         self.resume_slot = Some(next_slot);
                     }
                     self.plan = self.plan_remaining_suffix(ctx)?;
-                    return Ok(WindowOutcome::NeedBlockingSend(batch));
+                    outcome = WindowOutcome::NeedBlockingSend(batch);
+                    break;
                 }
             }
         }
 
-        Ok(WindowOutcome::Continue)
+        if let Some(r) = lazy_resolver.as_ref() {
+            self.lob_stats.accumulate(r.stats());
+        }
+        Ok(outcome)
     }
 
     fn release_persistent_permits(&mut self) {}
@@ -1997,6 +2444,9 @@ impl PageWindowSource for SelectiveV2Source<'_> {
             mode = "selective",
             chunks_decompressed = self.last_stats.chunks_decompressed,
             total_chunks = self.last_stats.total_chunks,
+            lob_pages_read = self.lob_stats.pages_read,
+            lob_cache_hits = self.lob_stats.cache_hits,
+            lob_chunks_decompressed = self.lob_stats.chunks_decompressed,
             rows = ctx.emitted_rows,
             batches = ctx.batches_sent,
             "decoded SQL Server selective backup partition"
@@ -2005,17 +2455,19 @@ impl PageWindowSource for SelectiveV2Source<'_> {
 }
 
 /// Selective range-read decoder for uncompressed `TAPE` MTF backups: reads ONLY the targeted 8 KiB
-/// page offsets (plus projected LOB page offsets) directly from [`BakReader`].
+/// data pages and fetches off-row LOB pages lazily on demand through a bounded LRU cache.
 struct SelectiveUncompressedSource<'a> {
     reader: &'a BakReader,
+    meta: &'a CachedBackupMetadata,
     target_pages: Vec<u64>,
-    lob_page_offsets: Vec<u64>,
-    lob_bytes: usize,
+    allowed_lob_aus: Arc<HashSet<u64>>,
+    lob_cache_bytes: usize,
     lob_scratch_bytes: usize,
     working_bytes: usize,
     page_idx: usize,
     resume_slot: Option<u16>,
     pages_read: usize,
+    lob_stats: LazyLobStats,
 }
 
 impl<'a> SelectiveUncompressedSource<'a> {
@@ -2023,25 +2475,23 @@ impl<'a> SelectiveUncompressedSource<'a> {
         reader: &'a BakReader,
         meta: &'a CachedBackupMetadata,
         range: ExtentRange,
-        lob_page_offsets: Vec<u64>,
+        allowed_lob_aus: Arc<HashSet<u64>>,
         ctx: &DecodeContext,
     ) -> BakResult<Self> {
         let target_pages = collect_selective_target_pages(&meta.alloc_index, range)?;
-        let (lob_bytes, lob_scratch_bytes, working_bytes) = if target_pages.is_empty() {
+        let (lob_cache_bytes, lob_scratch_bytes, working_bytes) = if target_pages.is_empty() {
             (0, 0, 0)
         } else {
-            let lob_bytes =
-                lob_page_offsets
-                    .len()
-                    .checked_mul(PAGE_SIZE)
-                    .ok_or(BakError::Overflow {
-                        context: "uncompressed_lob_buffer_len",
-                    })?;
+            let has_lob = !allowed_lob_aus.is_empty();
+            let (lob_cache_bytes, _) =
+                compute_lazy_lob_budget(has_lob, false, meta, ctx, PAGE_SIZE)?;
             let base_working_bytes =
-                lob_bytes.checked_add(PAGE_SIZE).ok_or(BakError::Overflow {
-                    context: "selective_uncompressed_working_bytes",
-                })?;
-            let lob_scratch_bytes = lob_bytes
+                lob_cache_bytes
+                    .checked_add(PAGE_SIZE)
+                    .ok_or(BakError::Overflow {
+                        context: "selective_uncompressed_working_bytes",
+                    })?;
+            let lob_scratch_bytes = lob_cache_bytes
                 .min(ctx.max_lob_bytes)
                 .min(ctx.budget.capacity().saturating_sub(base_working_bytes));
             let working_bytes =
@@ -2050,19 +2500,21 @@ impl<'a> SelectiveUncompressedSource<'a> {
                     .ok_or(BakError::Overflow {
                         context: "selective_uncompressed_working_bytes",
                     })?;
-            (lob_bytes, lob_scratch_bytes, working_bytes)
+            (lob_cache_bytes, lob_scratch_bytes, working_bytes)
         };
 
         Ok(Self {
             reader,
+            meta,
             target_pages,
-            lob_page_offsets,
-            lob_bytes,
+            allowed_lob_aus,
+            lob_cache_bytes,
             lob_scratch_bytes,
             working_bytes,
             page_idx: 0,
             resume_slot: None,
             pages_read: 0,
+            lob_stats: LazyLobStats::default(),
         })
     }
 }
@@ -2091,28 +2543,34 @@ impl PageWindowSource for SelectiveUncompressedSource<'_> {
                     context: "selective_uncompressed_acquire_bytes",
                 })?;
 
-        // Acquire `lob_bytes + PAGE_SIZE + lob_scratch_bytes + batch_reserve_bytes` atomically
-        // while holding 0 bytes of ByteBudget.
+        // Acquire `lob_cache_bytes + PAGE_SIZE + lob_scratch_bytes + batch_reserve_bytes`
+        // atomically while holding 0 bytes of ByteBudget.
         let mut working_permit = ctx
             .rt_handle
             .block_on(ctx.budget.acquire_cancellable(acquire_bytes, &ctx.cancel))
             .map_err(BakError::Core)?;
+        let lob_cache_permit = working_permit.split(self.lob_cache_bytes)?;
         let mut batch_reserve = working_permit.split(batch_reserve_bytes)?;
-        let lob_buf = read_uncompressed_lob_pages_into(
-            self.reader,
-            &self.lob_page_offsets,
-            self.lob_bytes,
-            &ctx.cancel,
-        )?;
-        let mut lob_store = LobPageStore::new();
-        for raw_page in lob_buf.as_chunks::<PAGE_SIZE>().0 {
-            let _ = lob_store.insert_page(raw_page.as_slice())?;
-        }
-        let lob_ref = (lob_store.page_count() > 0).then_some(LobStoreRef::Borrowed(&lob_store));
 
-        let effective_batch_bytes =
-            ctx.effective_batch_bytes(working_permit.bytes().saturating_add(batch_reserve.bytes()));
+        let effective_batch_bytes = ctx.effective_batch_bytes(
+            working_permit
+                .bytes()
+                .saturating_add(lob_cache_permit.bytes())
+                .saturating_add(batch_reserve.bytes()),
+        );
+        let mut lazy_resolver = (!self.allowed_lob_aus.is_empty()).then(|| {
+            LazyLobResolver::new(
+                self.reader,
+                self.meta,
+                Arc::clone(&self.allowed_lob_aus),
+                ctx.cancel.clone(),
+                self.lob_cache_bytes,
+                MAX_TOTAL_UNCOMPRESSED_BYTES,
+                lob_cache_permit,
+            )
+        });
         let mut page_buf = [0u8; PAGE_SIZE];
+        let mut outcome = WindowOutcome::Continue;
 
         while let Some(&mtf_off) = self.target_pages.get(self.page_idx) {
             if ctx.cancel.is_cancelled() {
@@ -2128,9 +2586,12 @@ impl PageWindowSource for SelectiveUncompressedSource<'_> {
             )?;
             self.pages_read += 1;
 
+            let mut lob_ref = lazy_resolver
+                .as_mut()
+                .map(|r| LobStoreRef::Lazy(r as &mut dyn LazyLobPageFetcher));
             match ctx.process_page(
                 &page_buf,
-                lob_ref,
+                lob_ref.as_mut(),
                 effective_batch_bytes,
                 self.lob_scratch_bytes,
                 self.resume_slot,
@@ -2140,7 +2601,10 @@ impl PageWindowSource for SelectiveUncompressedSource<'_> {
                     self.page_idx += 1;
                     self.resume_slot = None;
                 }
-                PageDecodeOutcome::ReceiverClosed => return Ok(WindowOutcome::ReceiverClosed),
+                PageDecodeOutcome::ReceiverClosed => {
+                    outcome = WindowOutcome::ReceiverClosed;
+                    break;
+                }
                 PageDecodeOutcome::NeedBlockingSend {
                     batch,
                     next_slot,
@@ -2152,12 +2616,16 @@ impl PageWindowSource for SelectiveUncompressedSource<'_> {
                     } else {
                         self.resume_slot = Some(next_slot);
                     }
-                    return Ok(WindowOutcome::NeedBlockingSend(batch));
+                    outcome = WindowOutcome::NeedBlockingSend(batch);
+                    break;
                 }
             }
         }
 
-        Ok(WindowOutcome::Continue)
+        if let Some(r) = lazy_resolver.as_ref() {
+            self.lob_stats.accumulate(r.stats());
+        }
+        Ok(outcome)
     }
 
     fn release_persistent_permits(&mut self) {}
@@ -2167,6 +2635,8 @@ impl PageWindowSource for SelectiveUncompressedSource<'_> {
             table = %ctx.table_id,
             mode = "selective_uncompressed",
             pages_read = self.pages_read,
+            lob_pages_read = self.lob_stats.pages_read,
+            lob_cache_hits = self.lob_stats.cache_hits,
             rows = ctx.emitted_rows,
             batches = ctx.batches_sent,
             "decoded SQL Server uncompressed selective backup partition"
@@ -2255,7 +2725,7 @@ impl<'a> SampleIndexedV2Source<'a> {
             }
         }
         let combined_chunks: Vec<usize> = chunk_set.into_iter().collect();
-        build_selective_v2_plan(
+        build_sample_v2_plan(
             &self.meta.container,
             &combined_chunks,
             self.required_lob_offsets.len(),
@@ -2410,7 +2880,7 @@ impl PageWindowSource for SampleIndexedV2Source<'_> {
             .saturating_add(lob_scratch_permit.bytes())
             .saturating_add(batch_reserve.bytes());
         let effective_batch_bytes = ctx.effective_batch_bytes(held_by_self);
-        let lob_ref = (lob_store.page_count() > 0).then_some(LobStoreRef::Borrowed(&lob_store));
+        let mut lob_ref = (lob_store.page_count() > 0).then_some(LobStoreRef::Borrowed(&lob_store));
 
         while self.page_idx < window_end {
             if ctx.cancel.is_cancelled() {
@@ -2429,7 +2899,7 @@ impl PageWindowSource for SampleIndexedV2Source<'_> {
             };
             match ctx.process_page(
                 raw_page,
-                lob_ref,
+                lob_ref.as_mut(),
                 effective_batch_bytes,
                 lob_scratch_permit.bytes(),
                 self.resume_slot,
@@ -2632,7 +3102,7 @@ impl PageWindowSource for SampleIndexedUncompressedSource<'_> {
         for raw_page in lob_buf.as_chunks::<PAGE_SIZE>().0 {
             let _ = lob_store.insert_page(raw_page.as_slice())?;
         }
-        let lob_ref = (lob_store.page_count() > 0).then_some(LobStoreRef::Borrowed(&lob_store));
+        let mut lob_ref = (lob_store.page_count() > 0).then_some(LobStoreRef::Borrowed(&lob_store));
         let effective_batch_bytes =
             ctx.effective_batch_bytes(working_permit.bytes().saturating_add(batch_reserve.bytes()));
         let mut page_buf = [0u8; PAGE_SIZE];
@@ -2660,7 +3130,7 @@ impl PageWindowSource for SampleIndexedUncompressedSource<'_> {
 
             match ctx.process_page(
                 &page_buf,
-                lob_ref,
+                lob_ref.as_mut(),
                 effective_batch_bytes,
                 lob_scratch_bytes,
                 self.resume_slot,
@@ -2795,8 +3265,8 @@ fn narrow_active_v2_window(
 }
 
 /// Streaming range-read decoder for `MSSQLBAK` v2 backups: reads and decompresses ONLY chunks in
-/// `[start_block..end_block)` (plus any boundary-straddling trailing chunk and projected LOB
-/// chunks) in bounded chunk windows that fit inside `budget`.
+/// `[start_block..end_block)` (plus any boundary-straddling trailing chunk) in bounded chunk
+/// windows that fit inside `budget`, resolving off-row LOB pages lazily via a bounded LRU cache.
 struct StreamingV2Source<'a> {
     reader: &'a BakReader,
     meta: &'a CachedBackupMetadata,
@@ -2804,13 +3274,11 @@ struct StreamingV2Source<'a> {
     end_block: usize,
     start_off: u64,
     end_off: u64,
-    lob_page_offsets: Vec<u64>,
-    lob_plan: SelectedChunksPlan,
-    lob_uncomp: usize,
-    lob_peak: usize,
-    lob_runs: Vec<DecompressedChunkRun>,
-    lob_index: Option<LobPageIndex>,
-    lob_headers_parsed: usize,
+    allowed_lob_aus: Arc<HashSet<u64>>,
+    lob_cache_bytes: usize,
+    lob_decomp_scratch: usize,
+    lob_resolver: Option<LazyLobResolver<'a>>,
+    lob_stats: LazyLobStats,
     max_uncomp: usize,
     avail_for_windows: usize,
     window_target: usize,
@@ -2825,15 +3293,15 @@ impl<'a> StreamingV2Source<'a> {
         reader: &'a BakReader,
         meta: &'a CachedBackupMetadata,
         bounds: StreamingV2Bounds,
-        lob_targets: LobTargets,
+        allowed_lob_aus: Arc<HashSet<u64>>,
         max_uncomp: usize,
         ctx: &DecodeContext,
     ) -> BakResult<Self> {
-        // Pre-plan projected LOB chunk budget requirements without performing I/O (ADR 0006).
-        let lob_plan = plan_selected_chunks(&meta.container, &lob_targets.chunks, max_uncomp)?;
-        let lob_uncomp = lob_plan.total_uncomp;
-        let lob_peak = lob_plan.peak_bytes()?;
-        let avail_for_windows = ctx.budget.capacity().saturating_sub(lob_uncomp);
+        let has_lob = !allowed_lob_aus.is_empty();
+        let min_window = meta.v2_max_chunk_uncomp.max(PAGE_SIZE);
+        let (lob_cache_bytes, lob_decomp_scratch) =
+            compute_lazy_lob_budget(has_lob, true, meta, ctx, min_window)?;
+        let avail_for_windows = ctx.budget.capacity().saturating_sub(lob_cache_bytes);
         let window_target = (avail_for_windows / 2).clamp(1, DEFAULT_STREAMING_WINDOW_BYTES);
 
         Ok(Self {
@@ -2843,13 +3311,11 @@ impl<'a> StreamingV2Source<'a> {
             end_block: bounds.end_block,
             start_off: bounds.start_off,
             end_off: bounds.end_off,
-            lob_page_offsets: lob_targets.page_offsets,
-            lob_plan,
-            lob_uncomp,
-            lob_peak,
-            lob_runs: Vec::new(),
-            lob_index: None,
-            lob_headers_parsed: 0,
+            allowed_lob_aus,
+            lob_cache_bytes,
+            lob_decomp_scratch,
+            lob_resolver: None,
+            lob_stats: LazyLobStats::default(),
             max_uncomp,
             avail_for_windows,
             window_target,
@@ -2937,60 +3403,54 @@ impl<'a> StreamingV2Source<'a> {
     }
 
     /// Acquire `window_permit` without hold-and-wait on `ByteBudget`:
-    /// - If LOBs are already loaded, try non-blocking `try_acquire` first (zero re-read).
-    /// - On contention, drop `lob_runs` (reaching 0 held bytes) and acquire the combined peak
-    ///   (`max(lob_peak, lob_uncomp + win_peak)`) in a single atomic cooperative
-    ///   `acquire_cancellable` call.
+    /// - If the lazy LOB resolver is already active, try non-blocking `try_acquire` first so the
+    ///   LRU cache stays warm across windows with zero re-reads.
+    /// - On contention or cold start, drop `lob_resolver` (reaching 0 held bytes) and acquire
+    ///   `lob_persistent_bytes + win_peak` in a single atomic cooperative `acquire_cancellable`.
     fn acquire_window_permit(
         &mut self,
         win_peak: usize,
         ctx: &DecodeContext,
     ) -> BakResult<BudgetPermit> {
-        if self.lob_plan.runs.is_empty() {
+        if let Some(resolver) = self.lob_resolver.as_mut() {
+            resolver.clear_decomp_scratch();
+        }
+        if self.lob_cache_bytes == 0 {
             return ctx
                 .rt_handle
                 .block_on(ctx.budget.acquire_cancellable(win_peak, &ctx.cancel))
                 .map_err(BakError::Core);
         }
-        let fast_permit = if self.lob_runs.is_empty() {
-            None
-        } else {
+        let fast_permit = if self.lob_resolver.is_some() {
             ctx.budget.try_acquire(win_peak).map_err(BakError::Core)?
+        } else {
+            None
         };
         if let Some(p) = fast_permit {
             return Ok(p);
         }
         // Release held LOB permits before waiting so we never hold-and-wait.
-        self.lob_runs.clear();
-        self.lob_index = None;
-        let lob_plus_win = self
-            .lob_uncomp
-            .checked_add(win_peak)
-            .ok_or(BakError::Overflow {
-                context: "streaming_lob_plus_window",
-            })?;
-        let combined_peak = self.lob_peak.max(lob_plus_win);
+        self.release_persistent_permits();
+        let combined_bytes =
+            self.lob_cache_bytes
+                .checked_add(win_peak)
+                .ok_or(BakError::Overflow {
+                    context: "streaming_lob_plus_window",
+                })?;
         let mut combined = ctx
             .rt_handle
-            .block_on(ctx.budget.acquire_cancellable(combined_peak, &ctx.cancel))
+            .block_on(ctx.budget.acquire_cancellable(combined_bytes, &ctx.cancel))
             .map_err(BakError::Core)?;
-        let (runs, _lob_stats) = decompress_selected_chunks_with_permit(
+        let lob_permit = combined.split(self.lob_cache_bytes)?;
+        self.lob_resolver = Some(LazyLobResolver::new(
             self.reader,
-            &self.meta.container,
-            &self.lob_plan,
-            Some(&mut combined),
-            Some(&ctx.cancel),
-        )?;
-        let index = LobPageIndex::from_runs(&runs, &self.lob_page_offsets)?;
-        self.lob_headers_parsed = self
-            .lob_headers_parsed
-            .saturating_add(index.headers_parsed());
-        self.lob_runs = runs;
-        self.lob_index = Some(index);
-        if combined.bytes() > win_peak {
-            let excess = combined.bytes() - win_peak;
-            combined.release(excess)?;
-        }
+            self.meta,
+            Arc::clone(&self.allowed_lob_aus),
+            ctx.cancel.clone(),
+            self.lob_cache_bytes,
+            self.max_uncomp,
+            lob_permit,
+        ));
         Ok(combined)
     }
 
@@ -3011,20 +3471,14 @@ impl<'a> StreamingV2Source<'a> {
         let max_chunk_uncomp = active.plan.max_chunk_uncomp;
         let total_ws = active.plan.total_window_and_scratch;
 
-        let desired_lob_scratch = self
-            .lob_page_offsets
-            .len()
-            .saturating_mul(PAGE_SIZE)
-            .min(ctx.max_lob_bytes);
-        let post_decomp_headroom = ctx
-            .budget
-            .capacity()
-            .saturating_sub(self.lob_uncomp.saturating_add(decomp_uncomp));
-        let lob_scratch_bytes = desired_lob_scratch.min(post_decomp_headroom);
-        let base_held = self
-            .lob_uncomp
+        let desired_lob_scratch = self.lob_cache_bytes.min(ctx.max_lob_bytes);
+        let post_decomp_base = self
+            .lob_cache_bytes
             .saturating_add(decomp_uncomp)
-            .saturating_add(lob_scratch_bytes);
+            .saturating_add(self.lob_decomp_scratch);
+        let post_decomp_headroom = ctx.budget.capacity().saturating_sub(post_decomp_base);
+        let lob_scratch_bytes = desired_lob_scratch.min(post_decomp_headroom / 2);
+        let base_held = post_decomp_base.saturating_add(lob_scratch_bytes);
         let batch_reserve_bytes = compute_batch_reserve_bytes(
             decomp_uncomp,
             ctx.target_batch_bytes,
@@ -3032,7 +3486,8 @@ impl<'a> StreamingV2Source<'a> {
             base_held,
         );
         let keep_after_decomp = decomp_uncomp
-            .checked_add(lob_scratch_bytes)
+            .checked_add(self.lob_decomp_scratch)
+            .and_then(|v| v.checked_add(lob_scratch_bytes))
             .and_then(|v| v.checked_add(batch_reserve_bytes))
             .ok_or(BakError::Overflow {
                 context: "streaming_window_plus_lob_and_batch_reserve",
@@ -3101,28 +3556,33 @@ impl PageWindowSource for StreamingV2Source<'_> {
         };
 
         let lob_held = self
-            .lob_runs
-            .iter()
-            .map(DecompressedChunkRun::permit_bytes)
-            .fold(0usize, usize::saturating_add);
+            .lob_resolver
+            .as_ref()
+            .map_or(0, LazyLobResolver::permit_bytes);
         let effective_batch_bytes = ctx.effective_batch_bytes(
             lob_held
                 .saturating_add(window_permit.bytes())
                 .saturating_add(batch_reserve.bytes()),
         );
 
-        let lob_ref = self
-            .lob_index
-            .as_ref()
-            .filter(|idx| idx.page_count() > 0)
-            .map(|index| LobStoreRef::Runs {
-                runs: &self.lob_runs,
-                index,
-            });
-
         let Some(active) = self.active_window.as_mut() else {
             return Ok(WindowOutcome::Continue);
         };
+        let buf_base_off = active.plan.buf_base_off;
+        let mut backed = self
+            .lob_resolver
+            .as_mut()
+            .map(|resolver| WindowBackedLazyLob {
+                resolver,
+                window: ActiveWindowSlice::Buffer {
+                    base_off: buf_base_off,
+                    buf: &window_buf,
+                },
+            });
+        let mut lob_ref = backed
+            .as_mut()
+            .map(|r| LobStoreRef::Lazy(r as &mut dyn LazyLobPageFetcher));
+
         while let Some(&page_mtf_offset) = active.plan.page_offsets.get(active.page_idx) {
             if ctx.cancel.is_cancelled() {
                 return Err(BakError::Core(CoreError::Cancelled));
@@ -3139,7 +3599,7 @@ impl PageWindowSource for StreamingV2Source<'_> {
             };
             match ctx.process_page(
                 raw_page,
-                lob_ref,
+                lob_ref.as_mut(),
                 effective_batch_bytes,
                 lob_scratch_bytes,
                 active.resume_slot,
@@ -3174,8 +3634,9 @@ impl PageWindowSource for StreamingV2Source<'_> {
     }
 
     fn release_persistent_permits(&mut self) {
-        self.lob_runs.clear();
-        self.lob_index = None;
+        if let Some(resolver) = self.lob_resolver.take() {
+            self.lob_stats.accumulate(resolver.stats());
+        }
     }
 
     fn log_summary(&self, ctx: &DecodeContext) {
@@ -3184,7 +3645,9 @@ impl PageWindowSource for StreamingV2Source<'_> {
             mode = "streaming_v2",
             start_block = self.start_block,
             end_block = self.end_block,
-            lob_headers_parsed = self.lob_headers_parsed,
+            lob_pages_read = self.lob_stats.pages_read,
+            lob_cache_hits = self.lob_stats.cache_hits,
+            lob_chunks_decompressed = self.lob_stats.chunks_decompressed,
             rows = ctx.emitted_rows,
             batches = ctx.batches_sent,
             "decoded SQL Server streaming backup partition"
@@ -3211,25 +3674,21 @@ fn slice_window_page(
     Ok(window_buf.get(rel_start..rel_end))
 }
 
-struct LoadedUncompressedLob {
-    buf: Vec<u8>,
-    permit: BudgetPermit,
-    index: LobPageIndex,
-}
-
 /// Streaming range-read decoder for uncompressed `TAPE` MTF backups: reads `MQDA` pages in
-/// `[start_off, end_off)` in bounded `ByteBudget`-accounted windows, stopping immediately at
-/// `end_off`, `max_rows`, or when the receiver closes.
+/// `[start_off, end_off)` in bounded `ByteBudget`-accounted windows, resolving off-row LOB pages
+/// lazily via a bounded LRU cache and stopping immediately at `end_off`, `max_rows`, or when the
+/// receiver closes.
 struct StreamingUncompressedSource<'a> {
     reader: &'a BakReader,
+    meta: &'a CachedBackupMetadata,
     mqda_spans: &'a [(u64, u64)],
     start_off: u64,
     end_off: u64,
-    lob_page_offsets: Vec<u64>,
-    lob_bytes: usize,
+    allowed_lob_aus: Arc<HashSet<u64>>,
+    lob_cache_bytes: usize,
     max_window_pages: usize,
-    lob_state: Option<LoadedUncompressedLob>,
-    lob_headers_parsed: usize,
+    lob_resolver: Option<LazyLobResolver<'a>>,
+    lob_stats: LazyLobStats,
     span_idx: usize,
     active_span: Option<(u64, u64)>,
     resume_slot: Option<u16>,
@@ -3241,20 +3700,15 @@ impl<'a> StreamingUncompressedSource<'a> {
         meta: &'a CachedBackupMetadata,
         start_off: u64,
         end_off: u64,
-        lob_page_offsets: Vec<u64>,
+        allowed_lob_aus: Arc<HashSet<u64>>,
         ctx: &DecodeContext,
     ) -> BakResult<Self> {
-        let lob_bytes =
-            lob_page_offsets
-                .len()
-                .checked_mul(PAGE_SIZE)
-                .ok_or(BakError::Overflow {
-                    context: "uncompressed_lob_buffer_len",
-                })?;
-        let avail = ctx.budget.capacity().saturating_sub(lob_bytes);
+        let has_lob = !allowed_lob_aus.is_empty();
+        let (lob_cache_bytes, _) = compute_lazy_lob_budget(has_lob, false, meta, ctx, PAGE_SIZE)?;
+        let avail = ctx.budget.capacity().saturating_sub(lob_cache_bytes);
         if avail < PAGE_SIZE {
             return Err(BakError::Core(CoreError::BudgetExceeded {
-                requested: lob_bytes.saturating_add(PAGE_SIZE),
+                requested: lob_cache_bytes.saturating_add(PAGE_SIZE),
                 capacity: ctx.budget.capacity(),
             }));
         }
@@ -3265,14 +3719,15 @@ impl<'a> StreamingUncompressedSource<'a> {
 
         let mut source = Self {
             reader,
+            meta,
             mqda_spans: &meta.mqda_spans,
             start_off,
             end_off,
-            lob_page_offsets,
-            lob_bytes,
+            allowed_lob_aus,
+            lob_cache_bytes,
             max_window_pages,
-            lob_state: None,
-            lob_headers_parsed: 0,
+            lob_resolver: None,
+            lob_stats: LazyLobStats::default(),
             span_idx: 0,
             active_span: None,
             resume_slot: None,
@@ -3310,21 +3765,21 @@ impl<'a> StreamingUncompressedSource<'a> {
     }
 
     /// Acquire `win_permit` (including `lob_scratch_bytes`) without hold-and-wait on `ByteBudget`:
-    /// - Fast path: reuse loaded LOBs via `try_acquire(win_and_scratch)`.
-    /// - Contention path: drop LOB permit (0 held bytes) and acquire `lob_bytes + win_and_scratch`
-    ///   in a single atomic cooperative `acquire_cancellable`.
+    /// - Fast path: reuse warm `lob_resolver` via `try_acquire(win_and_scratch)`.
+    /// - Contention path: drop `lob_resolver` (0 held bytes) and acquire
+    ///   `lob_cache_bytes + win_and_scratch` in a single atomic cooperative `acquire_cancellable`.
     fn acquire_window_permit(
         &mut self,
         win_and_scratch: usize,
         ctx: &DecodeContext,
     ) -> BakResult<BudgetPermit> {
-        if self.lob_bytes == 0 {
+        if self.lob_cache_bytes == 0 {
             return ctx
                 .rt_handle
                 .block_on(ctx.budget.acquire_cancellable(win_and_scratch, &ctx.cancel))
                 .map_err(BakError::Core);
         }
-        let fast_permit = if self.lob_state.is_some() {
+        let fast_permit = if self.lob_resolver.is_some() {
             ctx.budget
                 .try_acquire(win_and_scratch)
                 .map_err(BakError::Core)?
@@ -3334,9 +3789,9 @@ impl<'a> StreamingUncompressedSource<'a> {
         if let Some(p) = fast_permit {
             return Ok(p);
         }
-        drop(self.lob_state.take());
+        self.release_persistent_permits();
         let combined_bytes =
-            self.lob_bytes
+            self.lob_cache_bytes
                 .checked_add(win_and_scratch)
                 .ok_or(BakError::Overflow {
                     context: "streaming_uncompressed_lob_plus_win",
@@ -3345,22 +3800,16 @@ impl<'a> StreamingUncompressedSource<'a> {
             .rt_handle
             .block_on(ctx.budget.acquire_cancellable(combined_bytes, &ctx.cancel))
             .map_err(BakError::Core)?;
-        let lp = combined.split(self.lob_bytes)?;
-        let lb = read_uncompressed_lob_pages_into(
+        let lp = combined.split(self.lob_cache_bytes)?;
+        self.lob_resolver = Some(LazyLobResolver::new(
             self.reader,
-            &self.lob_page_offsets,
-            self.lob_bytes,
-            &ctx.cancel,
-        )?;
-        let index = LobPageIndex::from_flat_buf(&lb)?;
-        self.lob_headers_parsed = self
-            .lob_headers_parsed
-            .saturating_add(index.headers_parsed());
-        self.lob_state = Some(LoadedUncompressedLob {
-            buf: lb,
-            permit: lp,
-            index,
-        });
+            self.meta,
+            Arc::clone(&self.allowed_lob_aus),
+            ctx.cancel.clone(),
+            self.lob_cache_bytes,
+            MAX_TOTAL_UNCOMPRESSED_BYTES,
+            lp,
+        ));
         Ok(combined)
     }
 
@@ -3411,13 +3860,13 @@ impl PageWindowSource for StreamingUncompressedSource<'_> {
                 context: "streaming_uncompressed_read_bytes",
             })?;
 
-        let lob_scratch_bytes = self.lob_bytes.min(ctx.max_lob_bytes).min(
+        let lob_scratch_bytes = self.lob_cache_bytes.min(ctx.max_lob_bytes).min(
             ctx.budget
                 .capacity()
-                .saturating_sub(self.lob_bytes.saturating_add(read_bytes)),
+                .saturating_sub(self.lob_cache_bytes.saturating_add(read_bytes)),
         );
         let base_held = self
-            .lob_bytes
+            .lob_cache_bytes
             .saturating_add(read_bytes)
             .saturating_add(lob_scratch_bytes);
         let batch_reserve_bytes =
@@ -3436,21 +3885,20 @@ impl PageWindowSource for StreamingUncompressedSource<'_> {
         self.reader
             .read_range_checked(cur_off, &mut win_buf, "streaming_uncompressed_window")?;
 
-        let lob_held = self.lob_state.as_ref().map_or(0, |s| s.permit.bytes());
+        let lob_held = self
+            .lob_resolver
+            .as_ref()
+            .map_or(0, LazyLobResolver::permit_bytes);
         let effective_batch_bytes = ctx.effective_batch_bytes(
             lob_held
                 .saturating_add(win_permit.bytes())
                 .saturating_add(batch_reserve.bytes()),
         );
 
-        let lob_ref = self
-            .lob_state
-            .as_ref()
-            .filter(|s| s.index.page_count() > 0)
-            .map(|s| LobStoreRef::Flat {
-                buf: &s.buf,
-                index: &s.index,
-            });
+        let mut lob_ref = self
+            .lob_resolver
+            .as_mut()
+            .map(|r| LobStoreRef::Lazy(r as &mut dyn LazyLobPageFetcher));
 
         for (page_i, raw_page_arr) in win_buf.as_chunks::<PAGE_SIZE>().0.iter().enumerate() {
             if ctx.reached_max_rows() {
@@ -3458,7 +3906,7 @@ impl PageWindowSource for StreamingUncompressedSource<'_> {
             }
             match ctx.process_page(
                 raw_page_arr.as_slice(),
-                lob_ref,
+                lob_ref.as_mut(),
                 effective_batch_bytes,
                 lob_scratch_bytes,
                 self.resume_slot,
@@ -3473,9 +3921,6 @@ impl PageWindowSource for StreamingUncompressedSource<'_> {
                     next_slot,
                     page_done,
                 } => {
-                    // Advance `cur_off` to the next unprocessed page (skipping the current page if
-                    // we flushed on its final slot); lexical scope drops `win_buf`, `win_permit`,
-                    // and `batch_reserve` before `run_decode_loop` releases `lob_state`.
                     let advance_pages =
                         page_i
                             .checked_add(usize::from(page_done))
@@ -3504,14 +3949,17 @@ impl PageWindowSource for StreamingUncompressedSource<'_> {
     }
 
     fn release_persistent_permits(&mut self) {
-        self.lob_state = None;
+        if let Some(resolver) = self.lob_resolver.take() {
+            self.lob_stats.accumulate(resolver.stats());
+        }
     }
 
     fn log_summary(&self, ctx: &DecodeContext) {
         tracing::debug!(
             table = %ctx.table_id,
             mode = "streaming_uncompressed",
-            lob_headers_parsed = self.lob_headers_parsed,
+            lob_pages_read = self.lob_stats.pages_read,
+            lob_cache_hits = self.lob_stats.cache_hits,
             rows = ctx.emitted_rows,
             batches = ctx.batches_sent,
             "decoded SQL Server uncompressed streaming backup partition"
@@ -3693,6 +4141,7 @@ struct MetadataScanAccumulator {
     mqda_spans: Vec<(u64, u64)>,
     data_page_offsets_by_au: HashMap<u64, Vec<u64>>,
     lob_page_offsets_by_au: HashMap<u64, Vec<u64>>,
+    lob_page_locations: HashMap<(i16, i32), LobPageLocation>,
 }
 
 impl MetadataScanAccumulator {
@@ -3704,6 +4153,7 @@ impl MetadataScanAccumulator {
             mqda_spans: Vec::new(),
             data_page_offsets_by_au: HashMap::new(),
             lob_page_offsets_by_au: HashMap::new(),
+            lob_page_locations: HashMap::new(),
         }
     }
 
@@ -3736,8 +4186,18 @@ impl MetadataScanAccumulator {
                 .or_default()
                 .push(off);
         } else if matches!(hdr.page_type, PageType::TextMix | PageType::TextTree) {
+            let au_id = hdr.allocation_unit_id();
+            if hdr.file_id > 0 && hdr.page_id >= 0 {
+                self.lob_page_locations.insert(
+                    (hdr.file_id, hdr.page_id),
+                    LobPageLocation {
+                        au_id,
+                        mtf_offset: off,
+                    },
+                );
+            }
             self.lob_page_offsets_by_au
-                .entry(hdr.allocation_unit_id())
+                .entry(au_id)
                 .or_default()
                 .push(off);
         }
@@ -3763,7 +4223,24 @@ impl MetadataScanAccumulator {
             .retain(|au, _| relevant_aus.contains(au));
         self.lob_page_offsets_by_au
             .retain(|au, _| relevant_aus.contains(au));
+        self.lob_page_locations
+            .retain(|_, loc| relevant_aus.contains(&loc.au_id));
         let alloc_index = self.alloc_index.finish(Some(&relevant_aus));
+
+        let (v2_max_comp_payload, v2_max_chunk_uncomp) = match container.format {
+            ContainerFormat::MssqlBakV2 { .. } => {
+                let mut max_comp = 0usize;
+                let mut max_uncomp = 0usize;
+                for chunk in &container.chunks {
+                    if chunk.kind == ChunkKind::Compressed {
+                        max_comp = max_comp.max(chunk.payload_len);
+                    }
+                    max_uncomp = max_uncomp.max(chunk.uncompressed_len);
+                }
+                (max_comp, max_uncomp)
+            }
+            ContainerFormat::MtfUncompressed => (0, 0),
+        };
 
         Ok(CachedBackupMetadata {
             container,
@@ -3772,6 +4249,9 @@ impl MetadataScanAccumulator {
             mqda_spans: self.mqda_spans,
             data_page_offsets_by_au: self.data_page_offsets_by_au,
             lob_page_offsets_by_au: self.lob_page_offsets_by_au,
+            lob_page_locations: self.lob_page_locations,
+            v2_max_comp_payload,
+            v2_max_chunk_uncomp,
             fuzzy_report,
         })
     }
@@ -5484,11 +5964,12 @@ mod tests {
                     let unique: HashSet<(u64, usize)> = reads.iter().copied().collect();
                     unique.len()
                 }
-                // SelectiveUncompressed reads 1 LOB page + 2 data pages = 3 reads;
-                // StreamingV2 reads 1 LOB chunk + 2 partition window chunks = 3 reads (zero re-reads).
-                "selective_uncompressed" | "streaming_v2" => 3,
+                // SelectiveUncompressed reads 1 LOB page + 2 data pages = 3 reads.
+                "selective_uncompressed" => 3,
+                // StreamingV2 reads only the 2 partition window chunks (co-located LOB page
+                // is served from the active decompressed window with zero extra disk I/O);
                 // StreamingUncompressed reads 1 LOB page + 1 data window = 2 reads.
-                "streaming_uncompressed" => 2,
+                "streaming_v2" | "streaming_uncompressed" => 2,
                 _ => unreachable!(),
             };
             assert_eq!(
@@ -5671,8 +6152,24 @@ mod tests {
         );
     }
 
+    fn drive_test_windows(src: &mut impl PageWindowSource, ctx: &mut DecodeContext) -> usize {
+        let mut windows = 0usize;
+        while src.has_more() {
+            windows += 1;
+            if let WindowOutcome::NeedBlockingSend(batch) =
+                src.decode_next_window(ctx).expect("window")
+            {
+                src.release_persistent_permits();
+                ctx.send_batch_blocking(batch).expect("send batch");
+            }
+        }
+        src.release_persistent_permits();
+        ctx.flush_final_batch().expect("flush");
+        windows
+    }
+
     #[tokio::test]
-    async fn multi_window_streaming_v2_parses_lob_headers_once_and_skips_unprojected() {
+    async fn multi_window_streaming_v2_caches_lob_pages_across_windows_and_skips_unprojected() {
         let fixture = build_spaced_lob_fixture(4, 2, 8, 48);
         let projected_lob_sel = Selection::new(
             fixture.table_id.clone(),
@@ -5699,13 +6196,19 @@ mod tests {
             .expect("table");
         let v2_cols =
             resolve_projected_columns(v2_layout, &projected_lob_sel.projection).expect("cols");
-        let v2_lob_targets = resolve_projected_lob_targets(&v2_meta, v2_layout, &v2_cols);
+        let v2_allowed_lob_aus = Arc::new(
+            v2_layout
+                .lob_allocation_unit_ids
+                .iter()
+                .copied()
+                .collect::<HashSet<u64>>(),
+        );
         let v2_schema = v2_table
             .projected_arrow_schema(&projected_lob_sel.projection)
             .expect("schema");
 
-        // Budget = 256 KiB => 1 chunk per window across 6+ chunks (multiple windows).
-        let v2_budget = Arc::new(ByteBudget::new(256 * 1024).expect("budget"));
+        // Budget = 384 KiB => multiple windows with warm persistent LRU cache.
+        let v2_budget = Arc::new(ByteBudget::new(384 * 1024).expect("budget"));
         let (tx, mut rx) = mpsc::channel(64);
         let rt_handle = tokio::runtime::Handle::current();
         let meta_for_task = Arc::clone(&v2_meta);
@@ -5715,11 +6218,12 @@ mod tests {
         let target_aus: HashSet<u64> = v2_layout.allocation_unit_ids.iter().copied().collect();
         let cd_bit_mask = v2_layout.cd_bit_column_mask();
 
-        let (v2_windows, lob_headers_parsed) = tokio::task::spawn_blocking(move || {
+        let v2_task = tokio::task::spawn_blocking(move || {
             let mut ctx = DecodeContext {
                 target_aus,
                 cd_bit_mask,
                 max_lob_bytes: DEFAULT_MAX_LOB_BYTES,
+                lob_cache_bytes: DEFAULT_LOB_CACHE_BYTES,
                 target_batch_bytes: DEFAULT_TARGET_BATCH_BYTES,
                 channel_cap: 64,
                 max_rows: None,
@@ -5739,42 +6243,38 @@ mod tests {
                 &v2_reader,
                 &meta_for_task,
                 bounds,
-                v2_lob_targets,
+                v2_allowed_lob_aus,
                 MAX_TOTAL_UNCOMPRESSED_BYTES,
                 &ctx,
             )
             .expect("StreamingV2Source");
-            let mut windows = 0usize;
-            while s_v2.has_more() {
-                windows += 1;
-                let _ = s_v2.decode_next_window(&mut ctx).expect("v2 window");
-            }
-            s_v2.release_persistent_permits();
-            ctx.flush_final_batch().expect("flush");
-            (windows, s_v2.lob_headers_parsed)
-        })
-        .await
-        .expect("v2 task");
+            let windows = drive_test_windows(&mut s_v2, &mut ctx);
+            (windows, s_v2.lob_stats)
+        });
 
-        assert!(v2_windows >= 3, "expected >=3 V2 windows, got {v2_windows}");
-        assert_eq!(lob_headers_parsed, 1, "LOB headers must be parsed once");
         let mut v2_batches = Vec::new();
         while let Some(item) = rx.recv().await {
             v2_batches.push(item.expect("batch").0);
         }
+        let (v2_windows, lob_stats) = v2_task.await.expect("v2 task");
+
+        assert!(v2_windows >= 3, "expected >=3 V2 windows, got {v2_windows}");
+        assert_eq!(lob_stats.pages_read, 1, "LOB page must be fetched once");
+        assert!(
+            lob_stats.cache_hits >= 1,
+            "subsequent rows must hit the persistent LRU cache"
+        );
         assert_eq!(collect_id_note_rows(&v2_batches), fixture.expected);
         assert_eq!(v2_budget.stats().in_use, 0);
 
-        // Unselected LOB column projection records zero LOB targets (ADR 0006).
+        // Unselected LOB column projection disables lazy LOB resolution (ADR 0006).
         let id_only_cols =
             resolve_projected_columns(v2_layout, &unprojected_lob_sel.projection).expect("cols");
-        let unproj_lob = resolve_projected_lob_targets(&v2_meta, v2_layout, &id_only_cols);
-        assert_eq!(unproj_lob.chunks, [] as [usize; 0]);
-        assert_eq!(unproj_lob.page_offsets, [] as [u64; 0]);
+        assert!(!has_projected_var_column(&id_only_cols));
     }
 
     #[tokio::test]
-    async fn multi_window_streaming_uncompressed_parses_lob_headers_once() {
+    async fn multi_window_streaming_uncompressed_caches_lob_pages_across_windows() {
         let fixture = build_spaced_lob_fixture(4, 2, 8, 48);
         let projected_lob_sel = Selection::new(
             fixture.table_id.clone(),
@@ -5800,12 +6300,18 @@ mod tests {
             .expect("table");
         let mtf_cols =
             resolve_projected_columns(mtf_layout, &projected_lob_sel.projection).expect("cols");
-        let mtf_lob_targets = resolve_projected_lob_targets(&mtf_meta, mtf_layout, &mtf_cols);
+        let mtf_allowed_lob_aus = Arc::new(
+            mtf_layout
+                .lob_allocation_unit_ids
+                .iter()
+                .copied()
+                .collect::<HashSet<u64>>(),
+        );
         let mtf_schema = mtf_table
             .projected_arrow_schema(&projected_lob_sel.projection)
             .expect("schema");
 
-        // Budget = 64 KiB => lob_bytes=8 KiB, max_window_pages=3 => 10+ windows.
+        // Budget = 64 KiB => multiple windows with warm persistent LRU cache.
         let mtf_budget = Arc::new(ByteBudget::new(64 * 1024).expect("budget"));
         let (tx, mut rx) = mpsc::channel(64);
         let rt_handle = tokio::runtime::Handle::current();
@@ -5816,11 +6322,12 @@ mod tests {
         let target_aus: HashSet<u64> = mtf_layout.allocation_unit_ids.iter().copied().collect();
         let cd_bit_mask = mtf_layout.cd_bit_column_mask();
 
-        let (mtf_windows, lob_headers_parsed) = tokio::task::spawn_blocking(move || {
+        let mtf_task = tokio::task::spawn_blocking(move || {
             let mut ctx = DecodeContext {
                 target_aus,
                 cd_bit_mask,
                 max_lob_bytes: DEFAULT_MAX_LOB_BYTES,
+                lob_cache_bytes: DEFAULT_LOB_CACHE_BYTES,
                 target_batch_bytes: DEFAULT_TARGET_BATCH_BYTES,
                 channel_cap: 64,
                 max_rows: None,
@@ -5840,31 +6347,29 @@ mod tests {
                 &meta_for_task,
                 0,
                 meta_for_task.container.total_uncompressed_bytes,
-                mtf_lob_targets.page_offsets,
+                mtf_allowed_lob_aus,
                 &ctx,
             )
             .expect("StreamingUncompressedSource");
-            let mut windows = 0usize;
-            while s_mtf.has_more() {
-                windows += 1;
-                let _ = s_mtf.decode_next_window(&mut ctx).expect("mtf window");
-            }
-            s_mtf.release_persistent_permits();
-            ctx.flush_final_batch().expect("flush");
-            (windows, s_mtf.lob_headers_parsed)
-        })
-        .await
-        .expect("mtf task");
+            let windows = drive_test_windows(&mut s_mtf, &mut ctx);
+            (windows, s_mtf.lob_stats)
+        });
+
+        let mut mtf_batches = Vec::new();
+        while let Some(item) = rx.recv().await {
+            mtf_batches.push(item.expect("batch").0);
+        }
+        let (mtf_windows, lob_stats) = mtf_task.await.expect("mtf task");
 
         assert!(
             mtf_windows >= 3,
             "expected >=3 MTF windows, got {mtf_windows}"
         );
-        assert_eq!(lob_headers_parsed, 1, "LOB headers must be parsed once");
-        let mut mtf_batches = Vec::new();
-        while let Some(item) = rx.recv().await {
-            mtf_batches.push(item.expect("batch").0);
-        }
+        assert_eq!(lob_stats.pages_read, 1, "LOB page must be fetched once");
+        assert!(
+            lob_stats.cache_hits >= 1,
+            "subsequent rows must hit the persistent LRU cache"
+        );
         assert_eq!(collect_id_note_rows(&mtf_batches), fixture.expected);
         assert_eq!(mtf_budget.stats().in_use, 0);
     }

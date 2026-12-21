@@ -23,7 +23,7 @@ use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
 
 use crate::error::{BakError, BakResult};
 use crate::page::{PAGE_SIZE, Page, PageType, is_zeroed_page};
-use crate::selective::{DecompressedChunkRun, PageId, locate_page_in_runs};
+use crate::selective::PageId;
 
 /// Fixed byte length of a SQL Server 24-byte `RowOverflowPointer` (`type == 0x02`).
 pub const ROW_OVERFLOW_POINTER_SIZE: usize = 24;
@@ -683,169 +683,178 @@ fn push_lob_node_children(
     Ok(())
 }
 
-/// Persistent, lifetime-free offset index of `TextMix` (`3`) and `TextTree` (`4`) pages backed by
-/// either `Vec<DecompressedChunkRun>` or a contiguous flat `Vec<u8>`.
-///
-/// Built once when LOB runs or buffers are loaded so streaming decoders never re-parse LOB page
-/// headers on every window while preserving `#![forbid(unsafe_code)]`.
-#[derive(Debug, Default)]
-pub(crate) struct LobPageIndex {
-    pages: HashMap<(i16, i32), (usize, usize)>,
-    headers_parsed: usize,
-    fetches: AtomicU64,
+/// Indexed physical location of a `TextMix` (`3`) or `TextTree` (`4`) LOB page inside the
+/// uncompressed MTF stream, paired with its owning allocation unit ID for ADR 0006 cross-table
+/// isolation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LobPageLocation {
+    pub(crate) au_id: u64,
+    pub(crate) mtf_offset: u64,
 }
 
-impl LobPageIndex {
-    /// Index projected LOB pages located inside `runs` at `lob_page_offsets`, parsing each
-    /// non-zero page header once.
-    pub(crate) fn from_runs(
-        runs: &[DecompressedChunkRun],
-        lob_page_offsets: &[u64],
-    ) -> BakResult<Self> {
-        let mut index = Self::default();
-        for &mtf_off in lob_page_offsets {
-            let Some((run_idx, byte_offset)) = locate_page_in_runs(runs, mtf_off) else {
-                continue;
-            };
-            let end = byte_offset
-                .checked_add(PAGE_SIZE)
-                .ok_or(BakError::Overflow {
-                    context: "lob_index_run_page_end",
-                })?;
-            let Some(raw) = runs
-                .get(run_idx)
-                .and_then(|r| r.bytes.get(byte_offset..end))
-            else {
-                continue;
-            };
-            index.insert_indexed_page(raw, run_idx, byte_offset)?;
-        }
-        Ok(index)
-    }
+#[derive(Debug)]
+struct LruEntry {
+    key: (i16, i32),
+    page: Vec<u8>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
 
-    /// Index projected LOB pages stored contiguously in `buf`, parsing each non-zero page header
-    /// once.
-    pub(crate) fn from_flat_buf(buf: &[u8]) -> BakResult<Self> {
-        let mut index = Self::default();
-        for (page_i, raw) in buf.as_chunks::<PAGE_SIZE>().0.iter().enumerate() {
-            let byte_offset = page_i.checked_mul(PAGE_SIZE).ok_or(BakError::Overflow {
-                context: "lob_index_flat_page_offset",
-            })?;
-            index.insert_indexed_page(raw.as_slice(), 0, byte_offset)?;
-        }
-        Ok(index)
-    }
+/// Partition-local bounded O(1) LRU cache of 8 KiB LOB pages backed by `#![forbid(unsafe_code)]`
+/// index links. Reuses evicted `PAGE_SIZE` buffers in place to avoid heap churn.
+#[derive(Debug)]
+pub(crate) struct LobPageLruCache {
+    max_pages: usize,
+    map: HashMap<(i16, i32), usize>,
+    entries: Vec<LruEntry>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
 
-    fn insert_indexed_page(
-        &mut self,
-        raw: &[u8],
-        run_idx: usize,
-        byte_offset: usize,
-    ) -> BakResult<()> {
-        if raw.len() != PAGE_SIZE || is_zeroed_page(raw) {
-            return Ok(());
-        }
-        self.headers_parsed = self.headers_parsed.saturating_add(1);
-        let page = Page::parse(raw)?;
-        let hdr = page.header();
-        if matches!(hdr.page_type, PageType::TextMix | PageType::TextTree) {
-            self.pages
-                .insert((hdr.file_id, hdr.page_id), (run_idx, byte_offset));
-        }
-        Ok(())
-    }
-
+impl LobPageLruCache {
+    /// Construct an empty LRU cache capped at `max_pages` 8 KiB pages (`>= 1`).
     #[must_use]
-    pub(crate) fn page_count(&self) -> usize {
-        self.pages.len()
+    pub(crate) fn new(max_pages: usize) -> Self {
+        let cap = max_pages.max(1);
+        Self {
+            max_pages: cap,
+            map: HashMap::new(),
+            entries: Vec::new(),
+            head: None,
+            tail: None,
+        }
     }
 
+    /// Returns `true` if `key` is currently cached.
     #[must_use]
-    pub(crate) fn headers_parsed(&self) -> usize {
-        self.headers_parsed
+    pub(crate) fn contains_key(&self, key: (i16, i32)) -> bool {
+        self.map.contains_key(&key)
     }
 
-    #[must_use]
+    /// Look up `key` in O(1), promoting it to the MRU head on hit.
+    pub(crate) fn get(&mut self, key: (i16, i32)) -> Option<&[u8]> {
+        let idx = *self.map.get(&key)?;
+        self.move_to_front(idx);
+        self.entries.get(idx).map(|e| e.page.as_slice())
+    }
+
+    /// Insert `page_bytes` (length `PAGE_SIZE`) for `key`, evicting the LRU tail and reusing its
+    /// buffer in place when at capacity. Returns the stored page slice.
+    pub(crate) fn insert(&mut self, key: (i16, i32), page_bytes: &[u8]) -> &[u8] {
+        if let Some(&idx) = self.map.get(&key) {
+            if let Some(entry) = self.entries.get_mut(idx) {
+                entry.page.clear();
+                entry.page.extend_from_slice(page_bytes);
+            }
+            self.move_to_front(idx);
+            return self.entries[idx].page.as_slice();
+        }
+
+        let idx = if self.entries.len() < self.max_pages {
+            let new_idx = self.entries.len();
+            self.entries.push(LruEntry {
+                key,
+                page: page_bytes.to_vec(),
+                prev: None,
+                next: None,
+            });
+            self.push_front(new_idx);
+            new_idx
+        } else if let Some(evict_idx) = self.tail {
+            let old_key = self.entries[evict_idx].key;
+            self.map.remove(&old_key);
+            self.detach(evict_idx);
+            let entry = &mut self.entries[evict_idx];
+            entry.key = key;
+            entry.page.clear();
+            entry.page.extend_from_slice(page_bytes);
+            self.push_front(evict_idx);
+            evict_idx
+        } else {
+            return &[];
+        };
+
+        self.map.insert(key, idx);
+        self.entries[idx].page.as_slice()
+    }
+
     #[cfg(test)]
-    pub(crate) fn fetch_count(&self) -> u64 {
-        self.fetches.load(Ordering::Relaxed)
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let prev = self.entries[idx].prev;
+        let next = self.entries[idx].next;
+        if let Some(p) = prev {
+            self.entries[p].next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            self.entries[n].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.entries[idx].prev = None;
+        self.entries[idx].next = None;
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        self.entries[idx].prev = None;
+        self.entries[idx].next = self.head;
+        if let Some(old_head) = self.head {
+            self.entries[old_head].prev = Some(idx);
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.push_front(idx);
     }
 }
 
-/// Zero-allocation handle to either a stack-scoped [`LobPageStore`] or a persistent
-/// [`LobPageIndex`] paired with its backing slice(s).
-#[derive(Clone, Copy)]
+/// On-demand LOB page fetcher backed by a bounded LRU cache and pre-reserved `ByteBudget` permits.
+pub(crate) trait LazyLobPageFetcher {
+    /// Fetch the raw 8 KiB `TextMix`/`TextTree` page for `addr`, checking cancellation and
+    /// enforcing table-level LOB AU isolation (ADR 0006).
+    fn fetch_page(&mut self, addr: LobAddress) -> BakResult<&[u8]>;
+}
+
+/// Zero-allocation handle to either a stack-scoped [`LobPageStore`] or an on-demand
+/// [`LazyLobPageFetcher`] backed by a bounded LRU cache.
 pub(crate) enum LobStoreRef<'a> {
     Borrowed(&'a LobPageStore<'a>),
-    Runs {
-        runs: &'a [DecompressedChunkRun],
-        index: &'a LobPageIndex,
-    },
-    Flat {
-        buf: &'a [u8],
-        index: &'a LobPageIndex,
-    },
+    Lazy(&'a mut dyn LazyLobPageFetcher),
 }
 
-impl<'a> LobStoreRef<'a> {
-    fn fetch_page(&self, addr: LobAddress) -> BakResult<&'a [u8]> {
+impl LobStoreRef<'_> {
+    fn with_page<R>(
+        &mut self,
+        addr: LobAddress,
+        f: impl FnOnce(&[u8]) -> BakResult<R>,
+    ) -> BakResult<R> {
         match self {
-            Self::Borrowed(store) => store.fetch_page(addr),
-            Self::Runs { runs, index } => {
-                index.fetches.fetch_add(1, Ordering::Relaxed);
-                let &(run_idx, byte_offset) = index
-                    .pages
-                    .get(&(addr.file_id, addr.page_id))
-                    .ok_or(BakError::InvalidLob {
-                        file_id: addr.file_id,
-                        page_id: addr.page_id,
-                        slot: addr.slot,
-                        detail: "referenced LOB/TextMix/TextTree page not found in store",
-                    })?;
-                let end = byte_offset
-                    .checked_add(PAGE_SIZE)
-                    .ok_or(BakError::Overflow {
-                        context: "lob_run_page_end",
-                    })?;
-                runs.get(run_idx)
-                    .and_then(|r| r.bytes.get(byte_offset..end))
-                    .ok_or(BakError::InvalidLob {
-                        file_id: addr.file_id,
-                        page_id: addr.page_id,
-                        slot: addr.slot,
-                        detail: "indexed LOB run page slice out of bounds",
-                    })
+            Self::Borrowed(store) => {
+                let raw_page = store.fetch_page(addr)?;
+                f(raw_page)
             }
-            Self::Flat { buf, index } => {
-                index.fetches.fetch_add(1, Ordering::Relaxed);
-                let &(_, byte_offset) =
-                    index
-                        .pages
-                        .get(&(addr.file_id, addr.page_id))
-                        .ok_or(BakError::InvalidLob {
-                            file_id: addr.file_id,
-                            page_id: addr.page_id,
-                            slot: addr.slot,
-                            detail: "referenced LOB/TextMix/TextTree page not found in store",
-                        })?;
-                let end = byte_offset
-                    .checked_add(PAGE_SIZE)
-                    .ok_or(BakError::Overflow {
-                        context: "lob_flat_page_end",
-                    })?;
-                buf.get(byte_offset..end).ok_or(BakError::InvalidLob {
-                    file_id: addr.file_id,
-                    page_id: addr.page_id,
-                    slot: addr.slot,
-                    detail: "indexed LOB flat page slice out of bounds",
-                })
+            Self::Lazy(fetcher) => {
+                let raw_page = fetcher.fetch_page(addr)?;
+                f(raw_page)
             }
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn resolve_complex_column_with_reserve(
-        &self,
+        &mut self,
         raw_pointer: &[u8],
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
@@ -911,178 +920,29 @@ impl<'a> LobStoreRef<'a> {
                 });
             }
 
-            let raw_page = self.fetch_page(addr)?;
-            let page = Page::parse(raw_page)?;
-            let rec_slice = page.record_slice(addr.slot)?.ok_or(BakError::InvalidLob {
-                file_id: addr.file_id,
-                page_id: addr.page_id,
-                slot: addr.slot,
-                detail: "target LOB slot is unused or deleted",
+            self.with_page(addr, |raw_page| {
+                let (blob_type, body) = parse_lob_fragment(raw_page, addr)?;
+                match blob_type {
+                    BlobFragmentType::Data | BlobFragmentType::SmallRoot => append_lob_leaf_body(
+                        body,
+                        max_lob_bytes,
+                        budget,
+                        reserved_bytes,
+                        &mut out,
+                        &mut permits,
+                    ),
+                    BlobFragmentType::LargeRoot | BlobFragmentType::Internal => {
+                        push_lob_node_children(
+                            blob_type,
+                            body,
+                            addr,
+                            depth,
+                            nodes_visited,
+                            &mut stack,
+                        )
+                    }
+                }
             })?;
-
-            let hdr = rec_slice
-                .get(0..BLOB_FRAGMENT_HEADER_SIZE)
-                .ok_or(BakError::InvalidLob {
-                    file_id: addr.file_id,
-                    page_id: addr.page_id,
-                    slot: addr.slot,
-                    detail: "LOB fragment shorter than 14-byte header",
-                })?;
-
-            let frag_len = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));
-            if frag_len < BLOB_FRAGMENT_HEADER_SIZE || frag_len > rec_slice.len() {
-                return Err(BakError::InvalidLob {
-                    file_id: addr.file_id,
-                    page_id: addr.page_id,
-                    slot: addr.slot,
-                    detail: "LOB fragment length out of slot bounds",
-                });
-            }
-
-            let blob_type_raw = u16::from_le_bytes([hdr[12], hdr[13]]);
-            let blob_type = BlobFragmentType::from_raw(blob_type_raw, addr)?;
-            let body =
-                rec_slice
-                    .get(BLOB_FRAGMENT_HEADER_SIZE..frag_len)
-                    .ok_or(BakError::InvalidLob {
-                        file_id: addr.file_id,
-                        page_id: addr.page_id,
-                        slot: addr.slot,
-                        detail: "LOB fragment body out of bounds",
-                    })?;
-
-            match blob_type {
-                BlobFragmentType::Data | BlobFragmentType::SmallRoot => {
-                    let new_len = out
-                        .len()
-                        .checked_add(body.len())
-                        .ok_or(BakError::Overflow {
-                            context: "lob_reassembled_len",
-                        })?;
-                    if new_len > max_lob_bytes {
-                        return Err(BakError::DecompressionBomb {
-                            context: "lob_reassembled_bytes",
-                            actual: new_len,
-                            limit: max_lob_bytes,
-                        });
-                    }
-                    if let Some(b) = budget
-                        && !body.is_empty()
-                    {
-                        let prev_uncovered = out.len().saturating_sub(reserved_bytes);
-                        let new_uncovered = new_len.saturating_sub(reserved_bytes);
-                        let need_acquire = new_uncovered.saturating_sub(prev_uncovered);
-                        if need_acquire > 0 {
-                            let permit =
-                                b.try_acquire(need_acquire)?
-                                    .ok_or(CoreError::BudgetExceeded {
-                                        requested: need_acquire,
-                                        capacity: b.capacity(),
-                                    })?;
-                            permits.push(permit);
-                        }
-                    }
-                    out.extend_from_slice(body);
-                }
-                BlobFragmentType::LargeRoot => {
-                    // LargeRoot body: max_links(2), cur_links(2), level(2), followed by cur_links * 12-byte links.
-                    let root_hdr = body.get(0..6).ok_or(BakError::InvalidLob {
-                        file_id: addr.file_id,
-                        page_id: addr.page_id,
-                        slot: addr.slot,
-                        detail: "LargeRoot fragment shorter than 6-byte root header",
-                    })?;
-                    let cur_links = usize::from(u16::from_le_bytes([root_hdr[2], root_hdr[3]]));
-                    let next_depth = depth.checked_add(1).ok_or(BakError::Overflow {
-                        context: "lob_depth_inc",
-                    })?;
-                    if next_depth > MAX_LOB_TREE_DEPTH {
-                        return Err(BakError::DecompressionBomb {
-                            context: "lob_tree_depth",
-                            actual: next_depth,
-                            limit: MAX_LOB_TREE_DEPTH,
-                        });
-                    }
-                    let projected_nodes = nodes_visited
-                        .saturating_add(stack.len())
-                        .saturating_add(cur_links);
-                    if projected_nodes > MAX_LOB_CHAIN_NODES {
-                        return Err(BakError::DecompressionBomb {
-                            context: "lob_chain_nodes",
-                            actual: projected_nodes,
-                            limit: MAX_LOB_CHAIN_NODES,
-                        });
-                    }
-                    let links_bytes =
-                        cur_links
-                            .checked_mul(LOB_CHILD_LINK_SIZE)
-                            .ok_or(BakError::Overflow {
-                                context: "lob_large_root_links_bytes",
-                            })?;
-                    let links_end = 6usize.checked_add(links_bytes).ok_or(BakError::Overflow {
-                        context: "lob_large_root_links_end",
-                    })?;
-                    let links_slice = body.get(6..links_end).ok_or(BakError::InvalidLob {
-                        file_id: addr.file_id,
-                        page_id: addr.page_id,
-                        slot: addr.slot,
-                        detail: "LargeRoot child link array truncated",
-                    })?;
-                    let links = parse_child_links(links_slice);
-                    for link in links.iter().rev() {
-                        stack.push((link.target, next_depth));
-                    }
-                }
-                BlobFragmentType::Internal => {
-                    // Internal node body: cur_links(2), level(2), followed by cur_links * 12-byte links.
-                    let int_hdr = body.get(0..4).ok_or(BakError::InvalidLob {
-                        file_id: addr.file_id,
-                        page_id: addr.page_id,
-                        slot: addr.slot,
-                        detail: "Internal LOB fragment shorter than 4-byte header",
-                    })?;
-                    let cur_links = usize::from(u16::from_le_bytes([int_hdr[0], int_hdr[1]]));
-                    let next_depth = depth.checked_add(1).ok_or(BakError::Overflow {
-                        context: "lob_internal_depth_inc",
-                    })?;
-                    if next_depth > MAX_LOB_TREE_DEPTH {
-                        return Err(BakError::DecompressionBomb {
-                            context: "lob_tree_depth",
-                            actual: next_depth,
-                            limit: MAX_LOB_TREE_DEPTH,
-                        });
-                    }
-                    let projected_nodes = nodes_visited
-                        .saturating_add(stack.len())
-                        .saturating_add(cur_links);
-                    if projected_nodes > MAX_LOB_CHAIN_NODES {
-                        return Err(BakError::DecompressionBomb {
-                            context: "lob_chain_nodes",
-                            actual: projected_nodes,
-                            limit: MAX_LOB_CHAIN_NODES,
-                        });
-                    }
-                    let links_bytes =
-                        cur_links
-                            .checked_mul(LOB_CHILD_LINK_SIZE)
-                            .ok_or(BakError::Overflow {
-                                context: "lob_internal_links_bytes",
-                            })?;
-                    let links_end = 4usize.checked_add(links_bytes).ok_or(BakError::Overflow {
-                        context: "lob_internal_links_end",
-                    })?;
-                    let links_slice = body.get(4..links_end).ok_or(BakError::InvalidLob {
-                        file_id: addr.file_id,
-                        page_id: addr.page_id,
-                        slot: addr.slot,
-                        detail: "Internal LOB child link array truncated",
-                    })?;
-                    let links = parse_child_links(links_slice);
-                    for link in links.iter().rev() {
-                        stack.push((link.target, next_depth));
-                    }
-                }
-            }
         }
 
         if let Some(declared) = expected_len
@@ -1101,6 +961,47 @@ impl<'a> LobStoreRef<'a> {
             _permits: permits,
         })
     }
+}
+
+fn append_lob_leaf_body(
+    body: &[u8],
+    max_lob_bytes: usize,
+    budget: Option<&ByteBudget>,
+    reserved_bytes: usize,
+    out: &mut Vec<u8>,
+    permits: &mut Vec<BudgetPermit>,
+) -> BakResult<()> {
+    let new_len = out
+        .len()
+        .checked_add(body.len())
+        .ok_or(BakError::Overflow {
+            context: "lob_reassembled_len",
+        })?;
+    if new_len > max_lob_bytes {
+        return Err(BakError::DecompressionBomb {
+            context: "lob_reassembled_bytes",
+            actual: new_len,
+            limit: max_lob_bytes,
+        });
+    }
+    if let Some(b) = budget
+        && !body.is_empty()
+    {
+        let prev_uncovered = out.len().saturating_sub(reserved_bytes);
+        let new_uncovered = new_len.saturating_sub(reserved_bytes);
+        let need_acquire = new_uncovered.saturating_sub(prev_uncovered);
+        if need_acquire > 0 {
+            let permit = b
+                .try_acquire(need_acquire)?
+                .ok_or(CoreError::BudgetExceeded {
+                    requested: need_acquire,
+                    capacity: b.capacity(),
+                })?;
+            permits.push(permit);
+        }
+    }
+    out.extend_from_slice(body);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1321,40 +1222,121 @@ mod tests {
     }
 
     #[test]
-    fn lob_page_index_parses_headers_once_and_tracks_fetches() {
-        let payload = b"indexed-lob-payload";
-        let frag = craft_data_fragment(42, payload);
-        let lob_page = build_lob_page(3, 1, 800, &[frag]);
-        let mut flat = Vec::with_capacity(PAGE_SIZE * 2);
-        flat.extend_from_slice(&[0u8; PAGE_SIZE]);
-        flat.extend_from_slice(&lob_page);
+    fn lob_page_lru_cache_evicts_least_recently_used_and_reuses_slots() {
+        let mut cache = LobPageLruCache::new(2);
+        let p1 = vec![0x11u8; PAGE_SIZE];
+        let p2 = vec![0x22u8; PAGE_SIZE];
+        let p3 = vec![0x33u8; PAGE_SIZE];
 
-        let index = LobPageIndex::from_flat_buf(&flat).expect("build flat index");
-        assert_eq!(index.page_count(), 1);
-        assert_eq!(index.headers_parsed(), 1);
-        assert_eq!(index.fetch_count(), 0);
+        assert_eq!(cache.insert((1, 10), &p1)[0], 0x11);
+        assert_eq!(cache.insert((1, 20), &p2)[0], 0x22);
+        assert_eq!(cache.len(), 2);
 
-        let store_ref = LobStoreRef::Flat {
-            buf: &flat,
-            index: &index,
+        // Touch (1, 10) so (1, 20) becomes the LRU tail.
+        assert_eq!(cache.get((1, 10)).expect("hit p1")[0], 0x11);
+
+        // Inserting (1, 30) must evict (1, 20), keeping (1, 10) and (1, 30).
+        assert_eq!(cache.insert((1, 30), &p3)[0], 0x33);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get((1, 20)).is_none());
+        assert_eq!(cache.get((1, 10)).expect("p1 retained")[0], 0x11);
+        assert_eq!(cache.get((1, 30)).expect("p3 retained")[0], 0x33);
+    }
+
+    #[test]
+    fn lazy_lob_store_ref_resolves_multi_page_chain_with_one_page_cache() {
+        struct MockLazyFetcher {
+            backing: HashMap<(i16, i32), Vec<u8>>,
+            cache: LobPageLruCache,
+            misses: usize,
+        }
+
+        impl LazyLobPageFetcher for MockLazyFetcher {
+            fn fetch_page(&mut self, addr: LobAddress) -> BakResult<&[u8]> {
+                let key = (addr.file_id, addr.page_id);
+                if self.cache.get(key).is_some() {
+                    return Ok(self.cache.get(key).expect("just hit"));
+                }
+                self.misses += 1;
+                let raw = self.backing.get(&key).ok_or(BakError::InvalidLob {
+                    file_id: addr.file_id,
+                    page_id: addr.page_id,
+                    slot: addr.slot,
+                    detail: "referenced LOB/TextMix/TextTree page not found in store",
+                })?;
+                Ok(self.cache.insert(key, raw))
+            }
+        }
+
+        let part_a = b"chunk-alpha-";
+        let part_b = b"chunk-beta-";
+        let part_c = b"chunk-gamma";
+        let total_len =
+            u32::try_from(part_a.len() + part_b.len() + part_c.len()).expect("total_len");
+        let page_a = build_lob_page(3, 1, 900, &[craft_data_fragment(1, part_a)]);
+        let page_b = build_lob_page(3, 1, 901, &[craft_data_fragment(2, part_b)]);
+        let page_c = build_lob_page(3, 1, 902, &[craft_data_fragment(3, part_c)]);
+        let root_page = build_lob_page(
+            4,
+            1,
+            903,
+            &[craft_large_root_fragment(
+                4,
+                &[
+                    (
+                        u32::try_from(part_a.len()).expect("u32"),
+                        LobAddress {
+                            file_id: 1,
+                            page_id: 900,
+                            slot: 0,
+                        },
+                    ),
+                    (
+                        u32::try_from(part_b.len()).expect("u32"),
+                        LobAddress {
+                            file_id: 1,
+                            page_id: 901,
+                            slot: 0,
+                        },
+                    ),
+                    (
+                        u32::try_from(part_c.len()).expect("u32"),
+                        LobAddress {
+                            file_id: 1,
+                            page_id: 902,
+                            slot: 0,
+                        },
+                    ),
+                ],
+            )],
+        );
+
+        let mut backing = HashMap::new();
+        backing.insert((1, 900), page_a.to_vec());
+        backing.insert((1, 901), page_b.to_vec());
+        backing.insert((1, 902), page_c.to_vec());
+        backing.insert((1, 903), root_page.to_vec());
+
+        let mut fetcher = MockLazyFetcher {
+            backing,
+            cache: LobPageLruCache::new(1),
+            misses: 0,
         };
         let ptr = craft_row_overflow_pointer(
-            u32::try_from(payload.len()).expect("u32"),
+            total_len,
             LobAddress {
                 file_id: 1,
-                page_id: 800,
+                page_id: 903,
                 slot: 0,
             },
         );
-        let first = store_ref
+
+        let mut store_ref = LobStoreRef::Lazy(&mut fetcher);
+        let assembled = store_ref
             .resolve_complex_column_with_reserve(&ptr, DEFAULT_MAX_LOB_BYTES, None, 0)
-            .expect("first resolve");
-        let second = store_ref
-            .resolve_complex_column_with_reserve(&ptr, DEFAULT_MAX_LOB_BYTES, None, 0)
-            .expect("second resolve");
-        assert_eq!(first.as_bytes(), payload);
-        assert_eq!(second.as_bytes(), payload);
-        assert_eq!(index.headers_parsed(), 1);
-        assert_eq!(index.fetch_count(), 2);
+            .expect("resolve with 1-page cache");
+        assert_eq!(assembled.as_bytes(), b"chunk-alpha-chunk-beta-chunk-gamma");
+        assert_eq!(fetcher.misses, 4);
+        assert_eq!(fetcher.cache.len(), 1);
     }
 }

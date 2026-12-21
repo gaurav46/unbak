@@ -178,19 +178,14 @@ impl ProjectedBatchBuilder {
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
     ) -> BakResult<()> {
-        self.append_record_with_lob_reserve(
-            record,
-            lob_store.map(LobStoreRef::Borrowed),
-            max_lob_bytes,
-            budget,
-            0,
-        )
+        let mut store_ref = lob_store.map(LobStoreRef::Borrowed);
+        self.append_record_with_lob_reserve(record, store_ref.as_mut(), max_lob_bytes, budget, 0)
     }
 
     pub(crate) fn append_record_with_lob_reserve(
         &mut self,
         record: &ParsedRecord<'_>,
-        lob_store: Option<LobStoreRef<'_>>,
+        mut lob_store: Option<&mut LobStoreRef<'_>>,
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
         lob_reserved_bytes: usize,
@@ -236,7 +231,7 @@ impl ProjectedBatchBuilder {
                 })?;
                 let var_slice = record.var_slice(var_idx)?;
                 if var_slice.is_complex {
-                    let store = lob_store.ok_or(BakError::UnsupportedFeature {
+                    let store = lob_store.as_deref_mut().ok_or(BakError::UnsupportedFeature {
                         detail: "complex row-overflow/LOB column encountered without LobPageStore",
                     })?;
                     let reassembled = store.resolve_complex_column_with_reserve(
@@ -393,19 +388,14 @@ impl ProjectedBatchBuilder {
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
     ) -> BakResult<()> {
-        self.append_cd_record_with_lob_reserve(
-            record,
-            lob_store.map(LobStoreRef::Borrowed),
-            max_lob_bytes,
-            budget,
-            0,
-        )
+        let mut store_ref = lob_store.map(LobStoreRef::Borrowed);
+        self.append_cd_record_with_lob_reserve(record, store_ref.as_mut(), max_lob_bytes, budget, 0)
     }
 
     pub(crate) fn append_cd_record_with_lob_reserve(
         &mut self,
         record: &ParsedCdRecord<'_>,
-        lob_store: Option<LobStoreRef<'_>>,
+        mut lob_store: Option<&mut LobStoreRef<'_>>,
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
         lob_reserved_bytes: usize,
@@ -463,7 +453,7 @@ impl ProjectedBatchBuilder {
                         });
                     }
                     if var_slice.is_complex {
-                        let store = lob_store.ok_or(BakError::UnsupportedFeature {
+                        let store = lob_store.as_deref_mut().ok_or(BakError::UnsupportedFeature {
                             detail: "complex CD row-overflow/LOB column encountered without LobPageStore",
                         })?;
                         let reassembled = store.resolve_complex_column_with_reserve(
@@ -528,10 +518,11 @@ impl ProjectedBatchBuilder {
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
     ) -> BakResult<()> {
+        let mut store_ref = lob_store.map(LobStoreRef::Borrowed);
         self.append_page_cd_record_with_lob_reserve(
             record,
             ci,
-            lob_store.map(LobStoreRef::Borrowed),
+            store_ref.as_mut(),
             max_lob_bytes,
             budget,
             0,
@@ -542,7 +533,7 @@ impl ProjectedBatchBuilder {
         &mut self,
         record: &ParsedCdRecord<'_>,
         ci: &PageCompressionInfo<'_>,
-        lob_store: Option<LobStoreRef<'_>>,
+        mut lob_store: Option<&mut LobStoreRef<'_>>,
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
         lob_reserved_bytes: usize,
@@ -604,7 +595,7 @@ impl ProjectedBatchBuilder {
                             detail: "PAGE CD complex column is invalid for bit column",
                         });
                     }
-                    let store = lob_store.ok_or(BakError::UnsupportedFeature {
+                    let store = lob_store.as_deref_mut().ok_or(BakError::UnsupportedFeature {
                         detail: "complex PAGE CD row-overflow/LOB column encountered without LobPageStore",
                     })?;
                     let reassembled = store.resolve_complex_column_with_reserve(
