@@ -282,12 +282,16 @@ Instead of running the server, worker and UI natively (§5.2 to §5.4), you can 
 as well. The `app` profile builds and runs the server and a sandboxed worker, and the `ui` profile
 adds the Vite dev server with the mocks off, proxying `/api` to that server. `ui` needs `app`.
 
-They need three **dev-only** files in `.dev-secrets/`: the KEK keyring `kek.json` (§5.6), the
+They need three **dev-only** files in `.dev-secrets/` — the KEK keyring `kek.json` (§5.6), the
 bootstrap admin password `admin-password`, and the bootstrap approver password `approver-password`
-(both password files as in §5.2). Create all three as shown in
-[deploy/README.md §1](../deploy/README.md#1-local-development-stack-docker-compose), then:
+(both password files as in §5.2) — plus the local `.dev-backups/` directory (git-ignored,
+overridable via `UNBAK_BACKUPS_DIR`; mounted read-only into `unbak-worker` as in §5.3). Create them
+as shown in [deploy/README.md §1](../deploy/README.md#1-local-development-stack-docker-compose) (at
+minimum `mkdir -p .dev-backups` before first startup so Docker does not auto-create it as `root`),
+then:
 
 ```bash
+mkdir -p .dev-backups
 docker compose -f deploy/docker-compose.yml --profile app --profile ui up
 ```
 
