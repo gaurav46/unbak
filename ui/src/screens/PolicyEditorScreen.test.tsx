@@ -1344,7 +1344,7 @@ describe('PolicyEditorScreen', () => {
     );
 
     // Click Submit v4 for Approval -> opens pre-submit diff dialog comparing against v2 (Last approved).
-    await user.click(screen.getByRole('button', { name: /submit v4 for approval/i }));
+    await user.click(await screen.findByRole('button', { name: /submit v4 for approval/i }));
     const dialog = await screen.findByRole('dialog', {
       name: /review changes before submitting v4/i,
     });
