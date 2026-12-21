@@ -1,13 +1,14 @@
-//! Bounded synchronous connection and sink test probes.
+//! Control-plane pre-flight validation, SSRF policy, and probe helpers for connection and sink tests.
 //!
-//! Each probe executes up to three fast, non-destructive steps capped at [`PROBE_TOTAL_TIMEOUT`]
-//! (5 seconds total) so synchronous test requests never exhaust server worker threads:
+//! HTTP `/test` routes execute control-plane-only pre-flight checks
+//! ([`preflight_connection_probe`] and [`preflight_sink_probe`]) before dispatching live
+//! authenticated data-plane probes to `unbak-worker`:
 //! 1. **Configuration schema & ADR 0008 check** — validates required connector fields and ensures
 //!    no plaintext credentials or embedded URL credentials appear in `config` / `object_store_url`.
 //! 2. **Secret reference verification** — verifies that `secret_id` (if provided) exists in the
 //!    metadata key store without ever unwrapping or returning secret plaintext.
-//! 3. **Network / storage reachability** — performs a bounded TCP handshake (or local path / URI
-//!    verification for object-store URIs) within the remaining timeout budget.
+//! 3. **SSRF hostname policy pre-check** — enforces [`ProbePolicy`] against configured hosts
+//!    without opening data-plane sockets or reading local filesystems on the control plane.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
@@ -26,13 +27,14 @@ use crate::store::{
     validate_connection_config as validate_store_connection_config, validate_object_store_url,
 };
 
-/// Hard upper bound on total wall-clock execution time for any synchronous test probe (5 seconds).
+/// Hard upper bound on total wall-clock execution time for bounded direct probe helpers (5 seconds).
 pub const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum duration allocated to DNS resolution + TCP connect attempts within a probe.
 const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Network policy governing synchronous probe targets (SSRF and DNS-rebinding defense).
+/// Network policy governing control-plane pre-flight hostname checks and probe targets (SSRF and
+/// DNS-rebinding defense).
 ///
 /// By default, all loopback, link-local, cloud metadata, unspecified, multicast, broadcast,
 /// reserved, and private/internal network addresses (RFC 1918, CGNAT `100.64.0.0/10`, IPv6 ULA

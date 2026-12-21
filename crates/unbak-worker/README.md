@@ -28,13 +28,29 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   blocking. Confinement, I/O open, non-regular file, and decode failures collapse into
   [`UNIFORM_LOCAL_SOURCE_ERROR`] so `DiscoveryJob.error_detail` cannot act as a file-existence
   oracle.
-- **Asynchronous snapshot discovery loop:** [`WorkerRunner::run_lease_loop_with_discovery`] polls
-  both discovery jobs (`POST /api/worker/discovery/lease`, which also dispatches enabled
-  `custom_rule_packs`) and run partitions with bounded backoff on transient control-plane HTTP
-  errors. During discovery, `unbak-worker` reads local sources (`source-mssql-bak`), samples rows
-  under [`unbak_core::ByteBudget`] permits, runs `unbak-classify` + `SampleMasker` (with
+- **Asynchronous discovery and probe lease loop:** [`WorkerRunner::run_lease_loop_with_discovery`]
+  polls probe jobs (`POST /api/worker/probes/lease`), discovery jobs
+  (`POST /api/worker/discovery/lease`, which also dispatches enabled `custom_rule_packs`), and run
+  partitions with bounded backoff on transient control-plane HTTP errors. During discovery,
+  `unbak-worker` reads local sources (`source-mssql-bak`), samples rows under
+  [`unbak_core::ByteBudget`] permits, runs `unbak-classify` + `SampleMasker` (with
   `execute_discovery_job` and `discover_and_classify_source` loading dispatched
   `custom_rule_packs` alongside `RulePack::hipaa_18()` and `RulePack::secrets()`), periodically
   renews leases via `POST /api/worker/discovery/{job_id}/heartbeat`, releases leases cleanly on
   graceful shutdown without marking jobs failed, and posts only catalog metadata and masked sample
   previews back to `unbak-server`.
+- **Authenticated worker-side connection and sink probes (`probes.rs`):** `WorkerProbeRuntime`
+  executes live data-plane connectivity, TLS, authentication, and non-destructive checks for
+  `postgres` and `mssql-bak` source connections as well as `clickhouse` and `iceberg` target sinks.
+  Workers coordinate with the control plane through `ProbeLeaseClient` over
+  `/api/worker/probes/lease`, `/api/worker/probes/{job_id}/progress`,
+  `/api/worker/probes/{job_id}/complete`, and `/api/worker/probes/{job_id}/fail`. KEK-wrapped
+  `WrappedSecret` envelopes delivered by `unbak-server` are unwrapped locally via `--kek-file` (or
+  the `UNBAK_KEK_FILE` environment fallback) into zeroizing `SecretBytes` buffers and dropped
+  immediately on completion. Each probe enforces a hard `WORKER_PROBE_TIMEOUT` (`15 s`) wall-clock
+  cap and per-worker concurrency limit (`DEFAULT_MAX_CONCURRENT_PROBES = 4`), applies SSRF and
+  DNS-rebinding defenses (blocking RFC 1918, CGNAT, and IPv6 ULA private networks by default unless
+  `--allow-private-probe-networks` is explicitly passed, while always blocking loopback,
+  link-local, and cloud metadata addresses), and confines local `file://` backup and warehouse
+  probes to `--allowed-backup-dir` (collapsing confinement and I/O failures into
+  `UNIFORM_LOCAL_PROBE_ERROR` to prevent filesystem existence oracles).

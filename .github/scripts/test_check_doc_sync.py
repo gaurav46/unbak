@@ -163,6 +163,13 @@ def _create_valid_fixture(root: Path) -> None:
         "# unbak-worker\n\n"
         "Supports `--memory-limit-bytes` and `--poll-interval-ms`.\n",
     )
+    _write(
+        root,
+        "docs/api/openapi.json",
+        '{\n  "paths": {\n    "/api/connections/test": {\n'
+        '      "post": { "summary": "Run a worker-dispatched test probe" }\n'
+        "    }\n  }\n}\n",
+    )
 
 
 class CheckDocSyncTest(unittest.TestCase):
@@ -461,6 +468,55 @@ struct SampleArgs {
             self.assertFalse(
                 any("docs/adr/" in err for err in errors),
                 msg=f"expected docs/adr/ to be excluded, got {errors}",
+            )
+
+    def test_stale_synchronous_probe_wording_in_docs_compose_and_openapi_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "crates/unbak-server/README.md",
+                "# unbak-server\n\n"
+                "- **SSRF-hardened synchronous test probes:** runs directly on the server.\n",
+            )
+            _write(
+                root,
+                "deploy/README.md",
+                "# Deploy\n\n"
+                "Enables synchronous connection and sink test probes in local dev.\n",
+            )
+            _write(
+                root,
+                "deploy/docker-compose.yml",
+                "# DEV-ONLY: allow synchronous probes to reach bundled services.\n",
+            )
+            _write(
+                root,
+                "docs/api/openapi.json",
+                '{\n  "summary": "Run a bounded synchronous test probe for a draft source connection",\n'
+                '  "description": "Synchronous test probe concurrency limit reached; retry shortly"\n}\n',
+            )
+            _, errors = check_doc_sync.check_stale_probe_docs(root)
+            self.assertTrue(
+                any("crates/unbak-server/README.md:3" in err for err in errors),
+                msg=f"expected server README stale probe error, got {errors}",
+            )
+            self.assertTrue(
+                any("deploy/README.md:3" in err for err in errors),
+                msg=f"expected deploy README stale probe error, got {errors}",
+            )
+            self.assertTrue(
+                any("deploy/docker-compose.yml:1" in err for err in errors),
+                msg=f"expected docker-compose stale probe error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/api/openapi.json:2" in err for err in errors),
+                msg=f"expected openapi summary stale probe error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/api/openapi.json:3" in err for err in errors),
+                msg=f"expected openapi 429 stale probe error, got {errors}",
             )
 
 

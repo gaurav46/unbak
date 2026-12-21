@@ -289,7 +289,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Run a bounded synchronous test probe for a draft source connection (connections:manage) */
+        /** Run a worker-dispatched test probe for a draft source connection (connections:manage) */
         post: operations["testConnectionDraft"];
         delete?: never;
         options?: never;
@@ -375,7 +375,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Run a bounded synchronous test probe for a registered source connection (connections:manage) */
+        /** Run a worker-dispatched test probe for a registered source connection (connections:manage) */
         post: operations["testConnection"];
         delete?: never;
         options?: never;
@@ -1150,7 +1150,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Run a bounded synchronous test probe for a draft target sink (connections:manage) */
+        /** Run a worker-dispatched test probe for a draft target sink (connections:manage) */
         post: operations["testSinkDraft"];
         delete?: never;
         options?: never;
@@ -4464,7 +4464,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Synchronous test probe concurrency limit reached; retry shortly */
+            /** @description Test probe concurrency limit reached; retry shortly */
             429: {
                 headers: {
                     [name: string]: unknown;
@@ -4936,7 +4936,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Synchronous test probe concurrency limit reached; retry shortly */
+            /** @description Test probe concurrency limit reached; retry shortly */
             429: {
                 headers: {
                     [name: string]: unknown;
@@ -9134,7 +9134,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Synchronous test probe concurrency limit reached; retry shortly */
+            /** @description Test probe concurrency limit reached; retry shortly */
             429: {
                 headers: {
                     [name: string]: unknown;

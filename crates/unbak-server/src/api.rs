@@ -202,15 +202,16 @@ impl AppState {
         self
     }
 
-    /// Override the SSRF network policy applied to synchronous connection/sink test probes.
+    /// Override the SSRF network policy applied to control-plane pre-flight checks for
+    /// connection and sink test probes.
     #[must_use]
     pub fn with_probe_policy(mut self, policy: ProbePolicy) -> Self {
         self.probe_policy = policy;
         self
     }
 
-    /// Override the maximum number of simultaneous in-flight synchronous test probes allowed
-    /// before excess requests are rejected with HTTP 429 (`too_many_requests`).
+    /// Override the maximum number of simultaneous in-flight worker-dispatched test probe requests
+    /// allowed before excess requests are rejected with HTTP 429 (`too_many_requests`).
     #[must_use]
     pub fn with_probe_concurrency_limit(mut self, limit: usize) -> Self {
         let cap = limit.max(1);
@@ -219,7 +220,7 @@ impl AppState {
         self
     }
 
-    /// Access the synchronous test probe concurrency semaphore (for diagnostics and tests).
+    /// Access the test probe concurrency semaphore (for diagnostics and tests).
     #[must_use]
     pub fn probe_semaphore(&self) -> Arc<Semaphore> {
         Arc::clone(&self.probe_semaphore)

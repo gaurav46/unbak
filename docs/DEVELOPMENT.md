@@ -178,9 +178,10 @@ separation of duties), `--bootstrap-worker-user` + `--bootstrap-worker-password-
 provisions a worker account with the built-in `operator` role: `catalog:read`, `connections:manage`,
 `pipelines:manage`, `pipelines:dry_run`, `runs:execute`, and `notifications:manage`), `--allowed-backup-dir`
 (explicit allowed directory prefix for absolute local `mssql-bak` connection paths), and
-`--probe-allow-private-networks` (allows synchronous connection/sink test probes to reach RFC 1918,
-CGNAT, and IPv6 ULA private networks while keeping loopback, link-local, and cloud metadata
-addresses blocked). Passing only one flag from any bootstrap pair returns a CLI argument error.
+`--probe-allow-private-networks` (allows control-plane pre-flight hostname checks and outbound
+notification webhooks to target RFC 1918, CGNAT, and IPv6 ULA private networks while keeping
+loopback, link-local, and cloud metadata addresses blocked; live data-plane probes are governed
+independently by `unbak-worker --allow-private-probe-networks`). Passing only one flag from any bootstrap pair returns a CLI argument error.
 Omitting all bootstrap flags starts `InMemoryStore` with zero users and logs a startup warning.
 `unbak-server` loads `UNBAK_KEK_FILE` via `InMemoryStore::try_from_env()` /
 `FileKekProvider::from_env()`, falling back to `EphemeralKekProvider` only when `UNBAK_KEK_FILE` is

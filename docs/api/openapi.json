@@ -7194,7 +7194,7 @@
                 }
               }
             },
-            "description": "Synchronous test probe concurrency limit reached; retry shortly"
+            "description": "Test probe concurrency limit reached; retry shortly"
           }
         },
         "security": [
@@ -7202,7 +7202,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Run a bounded synchronous test probe for a draft source connection (connections:manage)",
+        "summary": "Run a worker-dispatched test probe for a draft source connection (connections:manage)",
         "tags": [
           "connections"
         ]
@@ -7768,7 +7768,7 @@
                 }
               }
             },
-            "description": "Synchronous test probe concurrency limit reached; retry shortly"
+            "description": "Test probe concurrency limit reached; retry shortly"
           }
         },
         "security": [
@@ -7776,7 +7776,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Run a bounded synchronous test probe for a registered source connection (connections:manage)",
+        "summary": "Run a worker-dispatched test probe for a registered source connection (connections:manage)",
         "tags": [
           "connections"
         ]
@@ -12898,7 +12898,7 @@
                 }
               }
             },
-            "description": "Synchronous test probe concurrency limit reached; retry shortly"
+            "description": "Test probe concurrency limit reached; retry shortly"
           }
         },
         "security": [
@@ -12906,7 +12906,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Run a bounded synchronous test probe for a draft target sink (connections:manage)",
+        "summary": "Run a worker-dispatched test probe for a draft target sink (connections:manage)",
         "tags": [
           "sinks"
         ]

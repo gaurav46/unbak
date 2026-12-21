@@ -52,6 +52,14 @@ BANNED_ENGINE_TERMS: tuple[tuple[re.Pattern[str], str], ...] = (
         "custom recursive-descent Apache Arrow predicate evaluator",
     ),
 )
+STALE_PROBE_DOC_PATHS = CORE_CLI_DOC_PATHS + (
+    "deploy/docker-compose.yml",
+    "docs/api/openapi.json",
+)
+STALE_SYNCHRONOUS_PROBE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bsynchronous\b[^.\n]{0,60}\btest\s+probes?\b", re.IGNORECASE),
+    re.compile(r"\bsynchronous\s+probes?\b", re.IGNORECASE),
+)
 BACKTICK_FLAG_RE = re.compile(r"`(--[a-z][a-z0-9-]*)`")
 RAW_FLAG_RE = re.compile(r"(?:^|\s)(--[a-z][a-z0-9-]*)(?:=|\s|$)")
 CARGO_RUN_BIN_RE = re.compile(
@@ -654,6 +662,31 @@ def check_cli_flags(repo_root: Path) -> tuple[int, int, list[str]]:
     return len(server_flags), len(worker_flags), errors
 
 
+def check_stale_probe_docs(repo_root: Path) -> tuple[int, list[str]]:
+    """Reject stale synchronous test probe wording in core Markdown docs, Compose, and OpenAPI."""
+    errors: list[str] = []
+    scanned = 0
+
+    for rel_path in STALE_PROBE_DOC_PATHS:
+        path = repo_root / rel_path
+        if not path.is_file():
+            continue
+        scanned += 1
+        for lineno, line in enumerate(
+            path.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            for pattern in STALE_SYNCHRONOUS_PROBE_PATTERNS:
+                match = pattern.search(line)
+                if match:
+                    errors.append(
+                        f"{rel_path}:{lineno}: stale synchronous probe phrasing '{match.group(0)}' "
+                        "(describe control-plane pre-flight and worker-dispatched probes instead)"
+                    )
+                    break
+
+    return scanned, errors
+
+
 def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
     """Run all doc-sync contract checks against repo_root. Returns (stats, errors)."""
     errors: list[str] = []
@@ -670,6 +703,9 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
     banned_term_docs, banned_term_errors = check_banned_terms(repo_root)
     errors.extend(banned_term_errors)
 
+    stale_probe_docs, stale_probe_errors = check_stale_probe_docs(repo_root)
+    errors.extend(stale_probe_errors)
+
     server_flags, worker_flags, cli_errors = check_cli_flags(repo_root)
     errors.extend(cli_errors)
 
@@ -678,6 +714,7 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
         "ui_screens": ui_screens,
         "classification_labels": classification_labels,
         "banned_term_docs": banned_term_docs,
+        "stale_probe_docs": stale_probe_docs,
         "server_flags": server_flags,
         "worker_flags": worker_flags,
     }
@@ -709,6 +746,7 @@ def main(argv: list[str] | None = None) -> int:
         f"{stats['ui_screens']} UI screen(s), "
         f"{stats['classification_labels']} classification label(s), "
         f"{stats['banned_term_docs']} doc file(s) scanned for legacy engine terms, "
+        f"{stats['stale_probe_docs']} file(s) scanned for stale synchronous probe wording, "
         f"{stats['server_flags']} server flag(s), "
         f"{stats['worker_flags']} worker flag(s) verified."
     )
