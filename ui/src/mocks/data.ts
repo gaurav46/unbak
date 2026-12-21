@@ -1357,6 +1357,30 @@ export function validatePolicyDefinition(
       }
     }
   }
+
+  if (definition.subsetting) {
+    const sub = definition.subsetting;
+    if (
+      !Number.isInteger(sub.sample_percent) ||
+      sub.sample_percent < 1 ||
+      sub.sample_percent > 100
+    ) {
+      return `subsetting sample_percent must be between 1 and 100 (got ${sub.sample_percent})`;
+    }
+    if (!sub.seed_ref.trim()) {
+      return 'subsetting seed_ref must be non-empty';
+    }
+    const targetKey = `${sub.target_schema}.${sub.target_table}`;
+    const targetRule = definition.tables.find(
+      (t) => t.schema_name === sub.target_schema && t.table_name === sub.target_table,
+    );
+    if (!targetRule) {
+      return `subsetting target table \`${targetKey}\` must be selected in the policy`;
+    }
+    if ((targetRule.mode ?? 'de_identify') === 'truncate') {
+      return `subsetting target table \`${targetKey}\` cannot use \`truncate\` mode`;
+    }
+  }
   return null;
 }
 

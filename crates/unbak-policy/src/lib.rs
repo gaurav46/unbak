@@ -8,6 +8,7 @@ pub mod compiler;
 pub mod error;
 pub mod model;
 pub mod predicate;
+pub mod subset;
 
 pub use compiler::{
     CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan,
@@ -15,10 +16,15 @@ pub use compiler::{
 };
 pub use error::{PolicyError, Result};
 pub use model::{
-    ClassificationLabel, ColumnPolicy, ColumnRule, EntityBinding, EntityType, EnvironmentTag,
-    FakeKind, GeneralizeMode, PolicySpec, PolicyState, RowRule, TablePolicy,
+    ClassificationLabel, ColumnPolicy, ColumnRule, CycleBreakEdge, EntityBinding, EntityType,
+    EnvironmentTag, FakeKind, GeneralizeMode, LookupTableMode, PolicySpec, PolicyState, RowRule,
+    SubsettingConfig, TableMode, TablePolicy,
 };
 pub use predicate::{
     CompareOp, CompiledRegex, Literal, MAX_PREDICATE_BYTES, MAX_PREDICATE_DEPTH,
     MAX_PREDICATE_TOKENS, MAX_RLIKE_REGEX_BYTES, PredicateExpr, RowPredicate,
+};
+pub use subset::{
+    CompiledPolicyPlan, ExecutionWave, ForeignKeyFilter, KeySetExport, KeySetId, SubsetTableRole,
+    TableExecutionStep,
 };

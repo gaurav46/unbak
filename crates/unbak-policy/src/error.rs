@@ -142,6 +142,24 @@ pub enum PolicyError {
         reason: String,
     },
 
+    /// Subsetting configuration is invalid (for example invalid percentage, missing target table,
+    /// or empty seed reference).
+    #[error("invalid subsetting configuration: {reason}")]
+    InvalidSubsetting {
+        /// Value-free validation detail.
+        reason: String,
+    },
+
+    /// Active tables form an unresolved foreign-key cycle that blocks topological subsetting.
+    #[error(
+        "unresolved foreign-key cycle detected ({path}); mark a cycle-breaking edge or set one table to truncate",
+        path = .cycle.join(" -> ")
+    )]
+    ForeignKeyCycle {
+        /// Ordered sequence of schema-qualified table names forming the cycle.
+        cycle: Vec<String>,
+    },
+
     /// JSON or YAML policy import/export failed.
     #[error("policy {format} serialization error: {reason}")]
     Serialization {

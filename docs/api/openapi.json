@@ -2413,6 +2413,13 @@
         ],
         "type": "object"
       },
+      "LookupTableMode": {
+        "enum": [
+          "full",
+          "referenced_only"
+        ],
+        "type": "string"
+      },
       "NotificationChannel": {
         "properties": {
           "created_at": {
@@ -2876,6 +2883,25 @@
         ],
         "type": "object"
       },
+      "PolicyCycleBreakEdge": {
+        "properties": {
+          "constraint_name": {
+            "type": "string"
+          },
+          "from_schema": {
+            "type": "string"
+          },
+          "from_table": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "from_schema",
+          "from_table",
+          "constraint_name"
+        ],
+        "type": "object"
+      },
       "PolicyDecisionResponse": {
         "properties": {
           "approval": {
@@ -2893,6 +2919,16 @@
       },
       "PolicyDefinition": {
         "properties": {
+          "subsetting": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicySubsettingConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "tables": {
             "items": {
               "$ref": "#/components/schemas/PolicyTableRule"
@@ -3037,6 +3073,46 @@
         },
         "type": "object"
       },
+      "PolicySubsettingConfig": {
+        "properties": {
+          "cycle_break_edges": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyCycleBreakEdge"
+            },
+            "type": "array"
+          },
+          "lookup_mode": {
+            "$ref": "#/components/schemas/LookupTableMode"
+          },
+          "root_predicate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sample_percent": {
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "seed_ref": {
+            "type": "string"
+          },
+          "target_schema": {
+            "type": "string"
+          },
+          "target_table": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_schema",
+          "target_table",
+          "sample_percent",
+          "seed_ref"
+        ],
+        "type": "object"
+      },
       "PolicyTableRule": {
         "properties": {
           "columns": {
@@ -3056,6 +3132,9 @@
               "string",
               "null"
             ]
+          },
+          "mode": {
+            "$ref": "#/components/schemas/TableMode"
           },
           "rows": {
             "items": {
@@ -4553,6 +4632,13 @@
           "accepted",
           "rejected",
           "overridden"
+        ],
+        "type": "string"
+      },
+      "TableMode": {
+        "enum": [
+          "de_identify",
+          "truncate"
         ],
         "type": "string"
       },

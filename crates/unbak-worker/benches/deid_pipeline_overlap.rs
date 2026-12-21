@@ -332,11 +332,13 @@ async fn build_deid_transform() -> Arc<dyn Transform> {
     let table_id = table_meta.id.clone();
 
     let policy = PolicySpec {
+        subsetting: None,
         id: "pol-bench-deid".to_owned(),
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: table_id.clone(),
             columns: vec![
                 ColumnPolicy::new(

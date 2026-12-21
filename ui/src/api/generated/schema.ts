@@ -2126,6 +2126,8 @@ export interface components {
         LogoutResponse: {
             logged_out: boolean;
         };
+        /** @enum {string} */
+        LookupTableMode: "full" | "referenced_only";
         NotificationChannel: {
             /** Format: date-time */
             created_at: string;
@@ -2245,11 +2247,17 @@ export interface components {
             entity_type?: string | null;
             key_name?: string | null;
         };
+        PolicyCycleBreakEdge: {
+            constraint_name: string;
+            from_schema: string;
+            from_table: string;
+        };
         PolicyDecisionResponse: {
             approval: components["schemas"]["ApprovalRecord"];
             policy_version: components["schemas"]["PolicyVersion"];
         };
         PolicyDefinition: {
+            subsetting?: components["schemas"]["PolicySubsettingConfig"] | null;
             tables: components["schemas"]["PolicyTableRule"][];
         };
         /** @enum {string} */
@@ -2286,10 +2294,20 @@ export interface components {
             exclude_when?: string | null;
             when?: string | null;
         };
+        PolicySubsettingConfig: {
+            cycle_break_edges?: components["schemas"]["PolicyCycleBreakEdge"][];
+            lookup_mode?: components["schemas"]["LookupTableMode"];
+            root_predicate?: string | null;
+            sample_percent: number;
+            seed_ref: string;
+            target_schema: string;
+            target_table: string;
+        };
         PolicyTableRule: {
             columns: components["schemas"]["PolicyColumnRule"][];
             entity_key_column?: string | null;
             entity_type?: string | null;
+            mode?: components["schemas"]["TableMode"];
             rows?: components["schemas"]["PolicyRowRule"][];
             schema_name: string;
             table_name: string;
@@ -2657,6 +2675,8 @@ export interface components {
         };
         /** @enum {string} */
         SuggestionStatus: "pending" | "accepted" | "rejected" | "overridden";
+        /** @enum {string} */
+        TableMode: "de_identify" | "truncate";
         /** @enum {string} */
         TargetMode: "raw" | "lake";
         TestConnectionRequest: {

@@ -755,11 +755,13 @@ async fn deid_transform_covers_null_cast_empty_batch_conditional_entity_and_erro
     ]);
 
     let policy = PolicySpec {
+        subsetting: None,
         id: "events-pol".to_owned(),
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: table.id.clone(),
             columns: vec![
                 ColumnPolicy::new("tag", ColumnRule::Keep),
