@@ -610,7 +610,7 @@ export function ConnectionsSnapshotsScreen({
           )}
           renderRowExtra={(sink) =>
             sink.object_store_url ? (
-              <div className="mt-1 text-xs font-mono text-slate-600 truncate">
+              <div className="mt-1 text-xs font-mono text-slate-600 whitespace-normal break-words [overflow-wrap:anywhere]">
                 {sink.object_store_url}
               </div>
             ) : null

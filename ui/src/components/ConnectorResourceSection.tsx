@@ -273,7 +273,9 @@ export function ConnectorResourceSection<
                       </span>
                     </div>
                     {renderRowExtra?.(item)}
-                    <div className={`mt-1 text-xs font-mono truncate ${configSummaryClassName}`}>
+                    <div
+                      className={`mt-1 text-xs font-mono whitespace-normal break-words [overflow-wrap:anywhere] ${configSummaryClassName}`}
+                    >
                       {configSummary(item.config)}
                     </div>
                     {item.secret_id && (
