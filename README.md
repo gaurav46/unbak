@@ -141,12 +141,12 @@ Open `http://localhost:5173` and sign in with any synthetic mock account (`pat.v
 
 ### 4. Run the Full Local Stack (Docker Compose)
 
-Generate throwaway dev secrets (never reuse in staging/production — `.dev-secrets/` is git-ignored) and launch Postgres, ClickHouse, S3 object storage, `unbak-server`, sandboxed `unbak-worker`, and the UI wired to the live server:
+Generate throwaway dev secrets (never reuse in staging/production — `.dev-secrets/` is git-ignored), create the local `.dev-backups/` folder (also git-ignored; holds factory-generated synthetic `.bak` files for local discovery and can be overridden via `UNBAK_BACKUPS_DIR`), and launch Postgres, ClickHouse, S3 object storage, `unbak-server`, sandboxed `unbak-worker`, and the UI wired to the live server:
 
 > **Note:** In the current runtime, `unbak-server` stores state in memory via `InMemoryStore` (state resets on restart rather than persisting to Postgres), and `unbak-worker` executes a no-op lease handler that acknowledges leased partitions with `noop-<id>` manifests and zero rows. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for details.
 
 ```bash
-mkdir -p .dev-secrets
+mkdir -p .dev-secrets .dev-backups
 if [ ! -f .dev-secrets/kek.json ]; then
   DEV_KEK_B64="$(openssl rand -base64 32)"
   printf '{"active_kek_id":"dev-kek-01","keys":{"dev-kek-01":"%s"}}\n' "$DEV_KEK_B64" > .dev-secrets/kek.json
