@@ -64,12 +64,12 @@ use crate::models::{
 use crate::notifications::{NotificationDispatcherConfig, send_test_notification};
 use crate::openapi::build_openapi_spec;
 use crate::probes::{
-    ProbePolicy, finalize_response_with_meta, partial_timeout_response, preflight_connection_probe,
-    preflight_sink_probe,
+    ProbePolicy, finalize_response_with_meta, partial_timeout_response,
+    preflight_connection_probe_for_user, preflight_sink_probe_for_user,
 };
 use crate::store::{
     AuditListParams, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MetadataStore, RunListParams,
-    SchemaChangeListParams, validate_password_strength,
+    SchemaChangeListParams, extract_secret_target_binding, validate_password_strength,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -202,15 +202,16 @@ impl AppState {
         self
     }
 
-    /// Override the SSRF network policy applied to synchronous connection/sink test probes.
+    /// Override the SSRF network policy applied to control-plane pre-flight checks for
+    /// connection and sink test probes.
     #[must_use]
     pub fn with_probe_policy(mut self, policy: ProbePolicy) -> Self {
         self.probe_policy = policy;
         self
     }
 
-    /// Override the maximum number of simultaneous in-flight synchronous test probes allowed
-    /// before excess requests are rejected with HTTP 429 (`too_many_requests`).
+    /// Override the maximum number of simultaneous in-flight worker-dispatched test probe requests
+    /// allowed before excess requests are rejected with HTTP 429 (`too_many_requests`).
     #[must_use]
     pub fn with_probe_concurrency_limit(mut self, limit: usize) -> Self {
         let cap = limit.max(1);
@@ -219,7 +220,7 @@ impl AppState {
         self
     }
 
-    /// Access the synchronous test probe concurrency semaphore (for diagnostics and tests).
+    /// Access the test probe concurrency semaphore (for diagnostics and tests).
     #[must_use]
     pub fn probe_semaphore(&self) -> Arc<Semaphore> {
         Arc::clone(&self.probe_semaphore)
@@ -1366,6 +1367,36 @@ async fn test_connection_draft(
     ApiJson(req): ApiJson<TestConnectionRequest>,
 ) -> Result<Json<ConnectionTestResponse>> {
     user.require_permission(Permission::ConnectionsManage)?;
+    if let Some(secret_id) = req.secret_id
+        && !user.has_permission(Permission::KeysManage)
+    {
+        let draft_binding = extract_secret_target_binding(
+            ProbeJobTargetKind::Connection,
+            &req.kind,
+            None,
+            &req.config,
+        );
+        let connections = state.store.list_connections().await?;
+        let is_bound = draft_binding.as_ref().is_some_and(|expected| {
+            connections.iter().any(|conn| {
+                conn.secret_id == Some(secret_id)
+                    && extract_secret_target_binding(
+                        ProbeJobTargetKind::Connection,
+                        &conn.kind,
+                        None,
+                        &conn.config,
+                    )
+                    .as_ref()
+                        == Some(expected)
+            })
+        });
+        if !is_bound {
+            return Err(ServerError::Forbidden(
+                "attaching a secret to a draft connection probe requires `keys:manage` permission unless the secret is already bound to a saved connection with the same kind and target host"
+                    .to_owned(),
+            ));
+        }
+    }
     let _permit = state
         .probe_semaphore
         .clone()
@@ -1376,8 +1407,13 @@ async fn test_connection_draft(
             )
         })?;
     let started = Instant::now();
-    let preflight =
-        preflight_connection_probe(state.store.as_ref(), &req, state.probe_policy).await;
+    let preflight = preflight_connection_probe_for_user(
+        state.store.as_ref(),
+        &req,
+        state.probe_policy,
+        user.has_permission(Permission::KeysRead),
+    )
+    .await;
     let target = ProbeJobTargetSpec {
         target_kind: ProbeJobTargetKind::Connection,
         target_id: None,
@@ -1414,8 +1450,13 @@ async fn test_connection_by_id(
         config: conn.config.clone(),
         secret_id: conn.secret_id,
     };
-    let preflight =
-        preflight_connection_probe(state.store.as_ref(), &req, state.probe_policy).await;
+    let preflight = preflight_connection_probe_for_user(
+        state.store.as_ref(),
+        &req,
+        state.probe_policy,
+        user.has_permission(Permission::KeysRead),
+    )
+    .await;
     let target = ProbeJobTargetSpec {
         target_kind: ProbeJobTargetKind::Connection,
         target_id: Some(connection_id),
@@ -1513,6 +1554,36 @@ async fn test_sink_draft(
     ApiJson(req): ApiJson<TestSinkRequest>,
 ) -> Result<Json<ConnectionTestResponse>> {
     user.require_permission(Permission::ConnectionsManage)?;
+    if let Some(secret_id) = req.secret_id
+        && !user.has_permission(Permission::KeysManage)
+    {
+        let draft_binding = extract_secret_target_binding(
+            ProbeJobTargetKind::Sink,
+            &req.kind,
+            req.object_store_url.as_deref(),
+            &req.config,
+        );
+        let sinks = state.store.list_sinks().await?;
+        let is_bound = draft_binding.as_ref().is_some_and(|expected| {
+            sinks.iter().any(|sink| {
+                sink.secret_id == Some(secret_id)
+                    && extract_secret_target_binding(
+                        ProbeJobTargetKind::Sink,
+                        &sink.kind,
+                        sink.object_store_url.as_deref(),
+                        &sink.config,
+                    )
+                    .as_ref()
+                        == Some(expected)
+            })
+        });
+        if !is_bound {
+            return Err(ServerError::Forbidden(
+                "attaching a secret to a draft sink probe requires `keys:manage` permission unless the secret is already bound to a saved sink with the same kind and target host"
+                    .to_owned(),
+            ));
+        }
+    }
     let _permit = state
         .probe_semaphore
         .clone()
@@ -1523,7 +1594,13 @@ async fn test_sink_draft(
             )
         })?;
     let started = Instant::now();
-    let preflight = preflight_sink_probe(state.store.as_ref(), &req, state.probe_policy).await;
+    let preflight = preflight_sink_probe_for_user(
+        state.store.as_ref(),
+        &req,
+        state.probe_policy,
+        user.has_permission(Permission::KeysRead),
+    )
+    .await;
     let target = ProbeJobTargetSpec {
         target_kind: ProbeJobTargetKind::Sink,
         target_id: None,
@@ -1561,7 +1638,13 @@ async fn test_sink_by_id(
         config: sink.config.clone(),
         secret_id: sink.secret_id,
     };
-    let preflight = preflight_sink_probe(state.store.as_ref(), &req, state.probe_policy).await;
+    let preflight = preflight_sink_probe_for_user(
+        state.store.as_ref(),
+        &req,
+        state.probe_policy,
+        user.has_permission(Permission::KeysRead),
+    )
+    .await;
     let target = ProbeJobTargetSpec {
         target_kind: ProbeJobTargetKind::Sink,
         target_id: Some(sink_id),

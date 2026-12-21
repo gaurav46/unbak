@@ -61,17 +61,17 @@ use crate::models::{
     PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode,
     Policy, PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion,
     PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetSpec, ProbeStepResult,
-    ProbeStepStatus, ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
-    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, RulePack, Run, RunPartition, RunStatus, ScheduledTickOutcome,
-    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest,
-    UserProfile,
+    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
+    ProbeStepResult, ProbeStepStatus, ReportProbeProgressRequest, ReportedLineageEdge,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition, RunStatus,
+    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
     ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
@@ -80,16 +80,105 @@ use crate::store::{
     MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_NOTIFICATION_CHANNELS,
     MAX_NOTIFICATION_DELIVERIES, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUNS_PAGE_LIMIT,
     MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser,
-    PasswordChangeRevocations, RunListParams, SchemaChangeListParams,
-    builtin_classification_rule_packs, compute_schema_drift, format_schema_drift_warning,
-    has_full_admin_permissions, hash_policy_definition, is_builtin_rule_pack_id,
+    PasswordChangeRevocations, RunListParams, SchemaChangeListParams, SecretTargetBinding,
+    builtin_classification_rule_packs, compute_schema_drift, extract_secret_target_binding,
+    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
+    is_allowed_credential_secret_purpose, is_builtin_rule_pack_id,
     policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
-    sanitize_error_detail, validate_api_token_request, validate_connection_config,
-    validate_custom_rule_pack, validate_notification_channel_name, validate_notification_events,
-    validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
-    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
-    validate_username,
+    sanitize_error_detail, target_endpoint_changed, validate_api_token_request,
+    validate_connection_config, validate_custom_rule_pack, validate_notification_channel_name,
+    validate_notification_events, validate_notification_webhook_url, validate_object_store_url,
+    validate_password_strength, validate_policy_definition, validate_policy_definition_with_lookup,
+    validate_role_slug, validate_username,
 };
+
+fn validate_credential_secret_reference(
+    guard: &StoreInner,
+    actor: &AuthUser,
+    secret_id: Uuid,
+    target_binding: Option<&SecretTargetBinding>,
+    existing_resource: Option<(ProbeJobTargetKind, Uuid)>,
+    existing_secret_id: Option<Uuid>,
+    target_changed: bool,
+) -> Result<()> {
+    let stored = guard.secrets.get(&secret_id).ok_or_else(|| {
+        ServerError::Validation("secret_id does not reference an existing key in Keys".to_owned())
+    })?;
+    if !is_allowed_credential_secret_purpose(&stored.meta.purpose) {
+        return Err(ServerError::Validation(
+            "secret_id references a secret whose purpose is not permitted for connection or sink credentials; use a credential-purpose secret (`connection_credential`, `sink_credential`, or `backup_cert`)"
+                .to_owned(),
+        ));
+    }
+    if actor.has_permission(Permission::KeysManage) {
+        return Ok(());
+    }
+    let Some(expected_binding) = target_binding else {
+        return Err(ServerError::Forbidden(
+            "attaching a secret_id requires a valid, unambiguous connector target unless holding `keys:manage` permission"
+                .to_owned(),
+        ));
+    };
+    if target_changed && existing_secret_id == Some(secret_id) {
+        return Err(ServerError::Forbidden(
+            "changing a connection or sink target host, URL, or connector kind while retaining an existing secret_id requires `keys:manage` permission or a new secret reference"
+                .to_owned(),
+        ));
+    }
+    if let Some(ref locked_binding) = stored.bound_target
+        && locked_binding != expected_binding
+    {
+        return Err(ServerError::Forbidden(
+            "attaching a secret_id already bound to another connection or sink target requires `keys:manage` permission"
+                .to_owned(),
+        ));
+    }
+    let bound_to_other_connection = guard.connections.values().any(|conn| {
+        if existing_resource == Some((ProbeJobTargetKind::Connection, conn.id))
+            || conn.secret_id != Some(secret_id)
+        {
+            return false;
+        }
+        let existing_binding = extract_secret_target_binding(
+            ProbeJobTargetKind::Connection,
+            &conn.kind,
+            None,
+            &conn.config,
+        );
+        existing_binding.as_ref() != Some(expected_binding)
+    });
+    let bound_to_other_sink = guard.sinks.values().any(|sink| {
+        if existing_resource == Some((ProbeJobTargetKind::Sink, sink.id))
+            || sink.secret_id != Some(secret_id)
+        {
+            return false;
+        }
+        let existing_binding = extract_secret_target_binding(
+            ProbeJobTargetKind::Sink,
+            &sink.kind,
+            sink.object_store_url.as_deref(),
+            &sink.config,
+        );
+        existing_binding.as_ref() != Some(expected_binding)
+    });
+    if bound_to_other_connection || bound_to_other_sink {
+        return Err(ServerError::Forbidden(
+            "attaching a secret_id already bound to another connection or sink target requires `keys:manage` permission"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn record_secret_target_binding(
+    guard: &mut StoreInner,
+    secret_id: Uuid,
+    target_binding: Option<SecretTargetBinding>,
+) {
+    if let (Some(stored), Some(binding)) = (guard.secrets.get_mut(&secret_id), target_binding) {
+        stored.bound_target = Some(binding);
+    }
+}
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
 const MIN_LEASE_TTL_SECS: i64 = 5;
@@ -353,6 +442,7 @@ enum StoredSecretMaterial {
 struct StoredSecret {
     meta: SecretRef,
     material: StoredSecretMaterial,
+    bound_target: Option<SecretTargetBinding>,
 }
 
 /// Ephemeral in-memory [`KekProvider`] backed by the OS CSPRNG for local dev and tests when
@@ -3370,12 +3460,23 @@ impl MetadataStore for InMemoryStore {
                         req.name
                     )));
                 }
-                if let Some(secret_id) = req.secret_id
-                    && !guard.secrets.contains_key(&secret_id)
-                {
-                    return Err(ServerError::Validation(format!(
-                        "secret_id `{secret_id}` does not reference an existing key in Keys"
-                    )));
+                if let Some(secret_id) = req.secret_id {
+                    let target_binding = extract_secret_target_binding(
+                        ProbeJobTargetKind::Connection,
+                        &req.kind,
+                        None,
+                        &req.config,
+                    );
+                    validate_credential_secret_reference(
+                        &guard,
+                        actor,
+                        secret_id,
+                        target_binding.as_ref(),
+                        None,
+                        None,
+                        false,
+                    )?;
+                    record_secret_target_binding(&mut guard, secret_id, target_binding);
                 }
                 let conn = Connection {
                     id: Uuid::new_v4(),
@@ -3470,12 +3571,32 @@ impl MetadataStore for InMemoryStore {
                         "connection `{next_name}` already exists"
                     )));
                 }
-                if let Some(secret_id) = next_secret_id
-                    && !guard.secrets.contains_key(&secret_id)
-                {
-                    return Err(ServerError::Validation(format!(
-                        "secret_id `{secret_id}` does not reference an existing key in Keys"
-                    )));
+                if let Some(secret_id) = next_secret_id {
+                    let target_changed = target_endpoint_changed(
+                        ProbeJobTargetKind::Connection,
+                        &existing.kind,
+                        None,
+                        &existing.config,
+                        &next_kind,
+                        None,
+                        &next_config,
+                    );
+                    let target_binding = extract_secret_target_binding(
+                        ProbeJobTargetKind::Connection,
+                        &next_kind,
+                        None,
+                        &next_config,
+                    );
+                    validate_credential_secret_reference(
+                        &guard,
+                        actor,
+                        secret_id,
+                        target_binding.as_ref(),
+                        Some((ProbeJobTargetKind::Connection, connection_id)),
+                        existing.secret_id,
+                        target_changed,
+                    )?;
+                    record_secret_target_binding(&mut guard, secret_id, target_binding);
                 }
                 let updated = Connection {
                     id: existing.id,
@@ -3625,12 +3746,23 @@ impl MetadataStore for InMemoryStore {
                         req.name
                     )));
                 }
-                if let Some(secret_id) = req.secret_id
-                    && !guard.secrets.contains_key(&secret_id)
-                {
-                    return Err(ServerError::Validation(format!(
-                        "secret_id `{secret_id}` does not reference an existing key in Keys"
-                    )));
+                if let Some(secret_id) = req.secret_id {
+                    let target_binding = extract_secret_target_binding(
+                        ProbeJobTargetKind::Sink,
+                        &req.kind,
+                        req.object_store_url.as_deref(),
+                        &req.config,
+                    );
+                    validate_credential_secret_reference(
+                        &guard,
+                        actor,
+                        secret_id,
+                        target_binding.as_ref(),
+                        None,
+                        None,
+                        false,
+                    )?;
+                    record_secret_target_binding(&mut guard, secret_id, target_binding);
                 }
                 let sink = SinkRecord {
                     id: Uuid::new_v4(),
@@ -3727,12 +3859,32 @@ impl MetadataStore for InMemoryStore {
                             "sink `{next_name}` already exists"
                         )));
                     }
-                    if let Some(secret_id) = next_secret_id
-                        && !guard.secrets.contains_key(&secret_id)
-                    {
-                        return Err(ServerError::Validation(format!(
-                            "secret_id `{secret_id}` does not reference an existing key in Keys"
-                        )));
+                    if let Some(secret_id) = next_secret_id {
+                        let target_changed = target_endpoint_changed(
+                            ProbeJobTargetKind::Sink,
+                            &existing.kind,
+                            existing.object_store_url.as_deref(),
+                            &existing.config,
+                            &next_kind,
+                            next_object_store_url.as_deref(),
+                            &next_config,
+                        );
+                        let target_binding = extract_secret_target_binding(
+                            ProbeJobTargetKind::Sink,
+                            &next_kind,
+                            next_object_store_url.as_deref(),
+                            &next_config,
+                        );
+                        validate_credential_secret_reference(
+                            &guard,
+                            actor,
+                            secret_id,
+                            target_binding.as_ref(),
+                            Some((ProbeJobTargetKind::Sink, sink_id)),
+                            existing.secret_id,
+                            target_changed,
+                        )?;
+                        record_secret_target_binding(&mut guard, secret_id, target_binding);
                     }
                     let updated = SinkRecord {
                         id: existing.id,
@@ -3955,6 +4107,7 @@ impl MetadataStore for InMemoryStore {
                     StoredSecret {
                         meta: meta.clone(),
                         material,
+                        bound_target: None,
                     },
                 );
                 let audit_event = AuditEvent {
@@ -4568,16 +4721,24 @@ impl MetadataStore for InMemoryStore {
         }
         guard.probe_lease_expiries.insert((new_exp, job_id));
 
-        // Deliver ONLY the KEK-wrapped envelope payload required for this probe job (never plaintext).
+        // Deliver ONLY the KEK-wrapped envelope payload required for this probe job (never plaintext),
+        // and only when the secret's purpose is in the credential allow-list.
         let wrapped_secret = target.secret_id.and_then(|sid| {
             guard
                 .secrets
                 .get(&sid)
+                .filter(|stored| is_allowed_credential_secret_purpose(&stored.meta.purpose))
                 .and_then(|stored| match &stored.material {
-                    StoredSecretMaterial::Envelope(wrapped) => {
+                    StoredSecretMaterial::Envelope(wrapped)
+                        if is_allowed_credential_secret_purpose(
+                            &wrapped.expose_secret().purpose,
+                        ) =>
+                    {
                         Some(wrapped.expose_secret().clone())
                     }
-                    StoredSecretMaterial::PreWrapped { .. } => None,
+                    StoredSecretMaterial::Envelope(_) | StoredSecretMaterial::PreWrapped { .. } => {
+                        None
+                    }
                 })
         });
 

@@ -468,6 +468,20 @@ async fn unwrap_lease_credentials(
     let started = Instant::now();
     match (&lease.wrapped_secret, lease.target.secret_id) {
         (Some(wrapped), _) => {
+            if !unbak_server::store::is_allowed_credential_secret_purpose(&wrapped.purpose) {
+                return Err(ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message:
+                        "Attached secret envelope purpose is not permitted for connection or sink probes"
+                            .to_owned(),
+                    hint: Some(
+                        "Attach a credential-purpose secret (`connection_credential`, `sink_credential`, or `backup_cert`) rather than a de-identification or signing key."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(started)),
+                });
+            }
             let Some(kek) = runtime.kek_provider.as_ref() else {
                 return Err(ProbeStepResult {
                     name: "TLS & Credentials".to_owned(),

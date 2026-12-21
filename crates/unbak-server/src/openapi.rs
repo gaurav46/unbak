@@ -453,8 +453,8 @@ fn build_paths() -> Value {
         "/api/connections/test",
         json!({
             "post": with_429_response(
-                op("testConnectionDraft", "connections", "Run a bounded synchronous test probe for a draft source connection (connections:manage)", true, json!([]), Some(req_body("TestConnectionRequest")), "200", ref_schema("ConnectionTestResponse")),
-                "Synchronous test probe concurrency limit reached; retry shortly"
+                op("testConnectionDraft", "connections", "Run a worker-dispatched test probe for a draft source connection (connections:manage)", true, json!([]), Some(req_body("TestConnectionRequest")), "200", ref_schema("ConnectionTestResponse")),
+                "Test probe concurrency limit reached; retry shortly"
             )
         }),
     );
@@ -469,8 +469,8 @@ fn build_paths() -> Value {
         "/api/connections/{id}/test",
         json!({
             "post": with_429_response(
-                op("testConnection", "connections", "Run a bounded synchronous test probe for a registered source connection (connections:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("ConnectionTestResponse")),
-                "Synchronous test probe concurrency limit reached; retry shortly"
+                op("testConnection", "connections", "Run a worker-dispatched test probe for a registered source connection (connections:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("ConnectionTestResponse")),
+                "Test probe concurrency limit reached; retry shortly"
             )
         }),
     );
@@ -485,8 +485,8 @@ fn build_paths() -> Value {
         "/api/sinks/test",
         json!({
             "post": with_429_response(
-                op("testSinkDraft", "sinks", "Run a bounded synchronous test probe for a draft target sink (connections:manage)", true, json!([]), Some(req_body("TestSinkRequest")), "200", ref_schema("ConnectionTestResponse")),
-                "Synchronous test probe concurrency limit reached; retry shortly"
+                op("testSinkDraft", "sinks", "Run a worker-dispatched test probe for a draft target sink (connections:manage)", true, json!([]), Some(req_body("TestSinkRequest")), "200", ref_schema("ConnectionTestResponse")),
+                "Test probe concurrency limit reached; retry shortly"
             )
         }),
     );
