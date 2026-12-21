@@ -72,11 +72,12 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     exceeding the authenticated or per-user cap receive a `too_many_requests` error frame and close
     with RFC 6455 code `1013` (`WS_CLOSE_TRY_AGAIN_LATER`).
   - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
-    (`tokio::sync::broadcast`) filters all 38 event kinds per subscriber's effective permissions
-    (including `discovery_job_updated`, `schema_drift_detected`, `pipeline_updated`,
-    `pipeline_deleted`, and `classification_rule_pack_{created,updated,deleted}`, routing
-    `key_created` and `key_rotated` to the `"keys"` console screen and `pqc_keys_rotated` to
-    `"users"`), never emits sample values or secrets, performs full `ML-DSA-65` verification on
+    (`tokio::sync::broadcast`) filters all 43 event kinds per subscriber's effective permissions
+    (including `discovery_job_updated`, `probe_job_updated`, `schema_drift_detected`,
+    `policy_updated`, `policy_archived`, `policy_restored`, `pipeline_updated`,
+    `pipeline_deleted`, and `classification_rule_pack_{created,updated,deleted}`, carrying typed
+    `route_context` deep-link metadata and routing `key_created` / `key_rotated` to `"keys"` and
+    `pqc_keys_rotated` to `"users"`), never emits sample values or secrets, performs full `ML-DSA-65` verification on
     initial auth and in-band `Auth` rotations, and re-validates steady-state sessions in O(1) via
     the stored SHA-256 `token_hash` on targeted auth mutations (with `RoleUpdated`/`RoleDeleted`
     scoped to assigned users), `RecvError::Lagged` (before `Resync`), `Ping`, and periodic
