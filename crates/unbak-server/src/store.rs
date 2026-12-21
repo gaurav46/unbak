@@ -15,9 +15,10 @@ use crate::auth::{Argon2Limiter, AuthUser, ZeroizingSecret};
 use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, AffectedPolicyRef, ApiTokenSummary, ApprovalDecisionRequest,
-    ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse, CatalogColumnDto,
-    CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
-    ClassificationRulePackRecord, ClassificationSuggestion, ClonePolicyRequest, ColumnAction,
+    ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse,
+    BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, CatalogColumnDto, CatalogResponse,
+    CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
+    ClassificationSuggestion, ClonePipelineRequest, ClonePolicyRequest, ColumnAction,
     CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
     CompletePartitionRequest, CompleteProbeJobRequest, ComplianceReport, Connection,
     ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
@@ -30,18 +31,18 @@ use crate::models::{
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob, LeasedProbeJob, LineageEdge,
     LogoutResponse, NotificationChannel, NotificationDelivery, Permission, PermissionOverride,
-    Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
-    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult,
-    ReportProbeProgressRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition, RunStatus,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest,
-    UserProfile,
+    Pipeline, PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyDefinition,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
+    ProbeStepResult, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
+    Run, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
@@ -393,6 +394,15 @@ pub const MAX_NOTIFICATION_CHANNEL_NAME_LEN: usize = 80;
 /// Maximum character length of a notification webhook URL.
 pub const MAX_NOTIFICATION_URL_LEN: usize = 2048;
 
+/// Maximum number of explicit pipeline IDs allowed in a notification channel scope filter.
+pub const MAX_NOTIFICATION_SCOPE_PIPELINES: usize = 200;
+
+/// Maximum UTF-8 byte length persisted for a redacted notification request payload preview (4 KiB).
+pub const MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES: usize = 4096;
+
+/// Maximum UTF-8 byte length persisted for a sanitized notification receiver response snippet (1 KiB).
+pub const MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES: usize = 1024;
+
 /// Validate and normalize a notification channel name.
 ///
 /// # Errors
@@ -482,6 +492,44 @@ pub fn validate_notification_events(
         }
     }
     Ok(deduped)
+}
+
+/// Validate and deduplicate a notification channel's optional `pipeline_ids` scope filter.
+///
+/// An empty list is valid and represents a workspace-wide wildcard.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if more than [`MAX_NOTIFICATION_SCOPE_PIPELINES`] unique
+/// pipeline IDs are supplied.
+pub fn validate_notification_pipeline_ids(pipeline_ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    let mut deduped = Vec::with_capacity(pipeline_ids.len());
+    for &id in pipeline_ids {
+        if !deduped.contains(&id) {
+            deduped.push(id);
+        }
+    }
+    if deduped.len() > MAX_NOTIFICATION_SCOPE_PIPELINES {
+        return Err(ServerError::Validation(format!(
+            "notification channel pipeline scope must have at most {MAX_NOTIFICATION_SCOPE_PIPELINES} pipelines"
+        )));
+    }
+    Ok(deduped)
+}
+
+/// Deduplicate a notification channel's optional `environments` scope filter, preserving order.
+///
+/// An empty list represents a workspace-wide wildcard.
+#[must_use]
+pub fn validate_notification_environments(
+    environments: &[PolicyEnvironment],
+) -> Vec<PolicyEnvironment> {
+    let mut deduped = Vec::with_capacity(environments.len());
+    for &env in environments {
+        if !deduped.contains(&env) {
+            deduped.push(env);
+        }
+    }
+    deduped
 }
 
 /// Validate and normalize a [`CreateApiTokenRequest`] name and expiration duration.
@@ -589,6 +637,15 @@ pub const DEFAULT_RUNS_PAGE_LIMIT: usize = 50;
 /// Maximum number of runs returned by a single `GET /api/runs` page request.
 pub const MAX_RUNS_PAGE_LIMIT: usize = 500;
 
+/// Filter parameters for [`MetadataStore::list_pipelines_filtered`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PipelineListParams {
+    /// Optional case-insensitive substring filter on pipeline name.
+    pub q: Option<String>,
+    /// Optional schedule status filter (`active`, `paused`, or `manual`).
+    pub schedule_status: Option<PipelineScheduleStatus>,
+}
+
 /// Filter and pagination parameters for [`MetadataStore::list_runs`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RunListParams {
@@ -600,6 +657,8 @@ pub struct RunListParams {
     pub limit: Option<usize>,
     /// Zero-based starting offset into the `started_at DESC` run history.
     pub offset: Option<usize>,
+    /// Whether to hydrate full [`RunPartition`] rows on each returned run (default: `true`).
+    pub include_partitions: Option<bool>,
 }
 
 /// Default number of schema changes returned by `GET /api/schema-changes` when `limit` is omitted.
@@ -1062,11 +1121,22 @@ pub trait MetadataStore: Send + Sync {
     /// List all pipelines.
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>>;
 
+    /// List pipelines filtered by optional name substring and schedule status.
+    async fn list_pipelines_filtered(&self, params: PipelineListParams) -> Result<Vec<Pipeline>>;
+
     /// Create a pipeline referencing an approved policy version and append an audit entry.
     async fn create_pipeline(
         &self,
         actor: &AuthUser,
         req: CreatePipelineRequest,
+    ) -> Result<Pipeline>;
+
+    /// Clone an existing pipeline with optional overrides and append an audit entry.
+    async fn clone_pipeline(
+        &self,
+        actor: &AuthUser,
+        source_pipeline_id: Uuid,
+        req: ClonePipelineRequest,
     ) -> Result<Pipeline>;
 
     /// Update an existing pipeline when no active run exists and append an audit entry.
@@ -1091,6 +1161,13 @@ pub trait MetadataStore: Send + Sync {
         pipeline_id: Uuid,
         req: UpdatePipelineScheduleRequest,
     ) -> Result<Pipeline>;
+
+    /// Bulk pause or resume scheduled pipelines and append an audit entry for updated records.
+    async fn bulk_update_pipeline_schedule(
+        &self,
+        actor: &AuthUser,
+        req: BulkPipelineScheduleRequest,
+    ) -> Result<BulkPipelineScheduleResponse>;
 
     /// Evaluate all due scheduled pipelines at `now`, enforcing approved-policy governance,
     /// schema-drift gates, and single-active-run overlap protection, and return the recorded
@@ -1469,6 +1546,9 @@ pub trait MetadataStore: Send + Sync {
 
     /// Record a completed outbound notification delivery attempt in the bounded recent delivery log.
     async fn record_notification_delivery(&self, delivery: NotificationDelivery) -> Result<()>;
+
+    /// Look up a single recent outbound notification delivery by ID.
+    async fn get_notification_delivery(&self, delivery_id: Uuid) -> Result<NotificationDelivery>;
 
     /// List recent outbound notification deliveries ordered newest-first, optionally filtered by
     /// `channel_id` and bounded by `limit`.
@@ -2235,6 +2315,44 @@ pub fn sanitize_error_detail(raw: &str) -> String {
     let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
     let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
     truncate_error_detail(&scrubbed_kv, MAX_ERROR_DETAIL_CHARS)
+}
+
+/// Sanitize arbitrary diagnostic text (such as a webhook response body snippet or redacted
+/// payload preview) by stripping control characters, scrubbing credentials/tokens/signatures,
+/// and truncating safely at a UTF-8 character boundary to at most `max_bytes` bytes.
+#[must_use]
+pub fn sanitize_text_bounded_bytes(raw: &str, max_bytes: usize) -> String {
+    let normalized = strip_control_chars(raw);
+    let scrubbed_uris = scrub_uri_credentials(&normalized);
+    let scrubbed_unbak = scrub_unbak_tokens(&scrubbed_uris);
+    let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
+    let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
+    truncate_utf8_bytes(&scrubbed_kv, max_bytes)
+}
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes without splitting a multi-byte character.
+///
+/// When truncation occurs and `max_bytes >= 3`, appends `"..."` within the `max_bytes` budget.
+#[must_use]
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    if max_bytes < 3 {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        return s.get(..end).unwrap_or("").to_owned();
+    }
+    let mut end = max_bytes - 3;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + 3);
+    out.push_str(s.get(..end).unwrap_or(""));
+    out.push_str("...");
+    out
 }
 
 fn strip_control_chars(raw: &str) -> String {

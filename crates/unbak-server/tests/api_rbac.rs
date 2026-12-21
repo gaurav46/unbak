@@ -3301,6 +3301,66 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
     assert!(sanitized_detail.contains("postgres://<redacted>@db.example.invalid:5432/app"));
     assert!(sanitized_detail.contains("Bearer <redacted>"));
     assert!(sanitized_detail.contains("password=<redacted>"));
+
+    // include_partitions=false omits full partition rows while preserving accurate summary counts.
+    let (st, slim_runs) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?include_partitions=false",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let slim_arr = slim_runs.as_array().expect("slim runs array");
+    assert!(!slim_arr.is_empty());
+    for run in slim_arr {
+        assert_eq!(
+            run["partitions"].as_array().map(Vec::len),
+            Some(0),
+            "include_partitions=false must return empty partitions array"
+        );
+        assert!(
+            run["partitions_total"].as_u64().unwrap_or(0) >= 1,
+            "include_partitions=false must report partitions_total"
+        );
+        assert!(
+            run["partitions_completed"].is_u64(),
+            "include_partitions=false must report partitions_completed"
+        );
+    }
+
+    // Explicit include_partitions=true hydrates partitions alongside accurate summary counts.
+    let (st, full_runs) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?include_partitions=true",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let full_arr = full_runs.as_array().expect("full runs array");
+    assert_eq!(full_arr.len(), slim_arr.len());
+    for run in full_arr {
+        let total = run["partitions_total"].as_u64().expect("partitions_total");
+        assert_eq!(
+            run["partitions"].as_array().map(|p| p.len() as u64),
+            Some(total),
+            "include_partitions=true must hydrate all partitions"
+        );
+    }
+
+    // Invalid boolean query value must fail via ApiQuery with 422 Unprocessable Entity.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?include_partitions=notabool",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]

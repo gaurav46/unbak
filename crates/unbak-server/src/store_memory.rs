@@ -44,11 +44,13 @@ use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, ApiTokenStatus, ApiTokenSummary, ApprovalDecision, ApprovalDecisionRequest,
     ApprovalQueueEntry, ApprovalRecord, AuditEntry, AuditListResponse, AuditVerifyResponse,
-    CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
-    ClassificationRulePackRecord, ClassificationSuggestion, ClonePolicyRequest, ColumnAction,
-    CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
-    CompletePartitionRequest, CompleteProbeJobRequest, ComplianceColumnSummary, ComplianceReport,
-    Connection, ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
+    BulkPipelineScheduleError, BulkPipelineScheduleRequest, BulkPipelineScheduleResponse,
+    BulkPipelineScheduleSkipped, CatalogResponse, CatalogTableDto, ClassificationLabel,
+    ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion,
+    ClonePipelineRequest, ClonePolicyRequest, ColumnAction, CommitRunRequest,
+    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
+    CompleteProbeJobRequest, ComplianceColumnSummary, ComplianceReport, Connection,
+    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
     CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
     CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
     CreateSecretRequest, CreateSinkRequest, DeleteClassificationRulePackResponse,
@@ -58,38 +60,42 @@ use crate::models::{
     FailPartitionRequest, FailProbeJobRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
     LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob,
     LeasedProbeJob, LineageEdge, LogoutResponse, NotificationChannel, NotificationDelivery,
-    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode,
-    Policy, PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion,
-    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepResult, ProbeStepStatus, ReportProbeProgressRequest, ReportedLineageEdge,
-    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
-    ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition, RunStatus,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest,
-    UpdateUserRequest, UpsertDocRequest, UserProfile,
+    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline,
+    PipelineScheduleStatus, PlannedReadMode, Policy, PolicyDecisionResponse, PolicyEnvironment,
+    PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus,
+    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
+    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, RulePack, Run, RunPartition, RunStatus, ScheduledTickOutcome,
+    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest,
+    UserProfile,
 };
 use crate::store::{
     ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
     DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
     DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
     MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_NOTIFICATION_CHANNELS,
-    MAX_NOTIFICATION_DELIVERIES, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUNS_PAGE_LIMIT,
-    MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser,
-    PasswordChangeRevocations, RunListParams, SchemaChangeListParams, SecretTargetBinding,
-    builtin_classification_rule_packs, compute_schema_drift, extract_secret_target_binding,
-    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
-    is_allowed_credential_secret_purpose, is_builtin_rule_pack_id,
+    MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
+    MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
+    MAX_RUNS_PAGE_LIMIT, MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion,
+    NewUser, PasswordChangeRevocations, PipelineListParams, RunListParams, SchemaChangeListParams,
+    SecretTargetBinding, builtin_classification_rule_packs, compute_schema_drift,
+    extract_secret_target_binding, format_schema_drift_warning, has_full_admin_permissions,
+    hash_policy_definition, is_allowed_credential_secret_purpose, is_builtin_rule_pack_id,
     policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
-    sanitize_error_detail, target_endpoint_changed, validate_api_token_request,
-    validate_connection_config, validate_custom_rule_pack, validate_notification_channel_name,
-    validate_notification_events, validate_notification_webhook_url, validate_object_store_url,
-    validate_password_strength, validate_policy_definition, validate_policy_definition_with_lookup,
-    validate_role_slug, validate_username,
+    sanitize_error_detail, sanitize_text_bounded_bytes, target_endpoint_changed,
+    validate_api_token_request, validate_connection_config, validate_custom_rule_pack,
+    validate_notification_channel_name, validate_notification_environments,
+    validate_notification_events, validate_notification_pipeline_ids,
+    validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
+    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
+    validate_username,
 };
 
 fn validate_credential_secret_reference(
@@ -2538,6 +2544,23 @@ impl InMemoryStore {
     /// fail closed on startup.
     pub fn new() -> Self {
         Self::with_argon2_limiter(Argon2Limiter::default())
+    }
+
+    /// Seed a historical [`Run`] and its partitions into the in-memory store for benchmarks.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Internal`] if the store lock is poisoned.
+    #[doc(hidden)]
+    pub fn seed_historical_run_for_bench(&self, run: Run) -> Result<()> {
+        let mut guard = self.write()?;
+        let mut by_run = BTreeSet::new();
+        for part in &run.partitions {
+            by_run.insert((part.partition_id.clone(), part.id));
+            guard.partitions.insert(part.id, part.clone());
+        }
+        guard.partitions_by_run.insert(run.id, by_run);
+        guard.insert_run(run);
+        Ok(())
     }
 
     /// Create a fresh empty store resolving the ADR 0008 [`KekProvider`] from `UNBAK_KEK_FILE`.
@@ -5468,6 +5491,7 @@ impl MetadataStore for InMemoryStore {
             snapshot_id: Some(suggestion.snapshot_id),
             table: None,
             column: None,
+            ..Default::default()
         }))
     }
 
@@ -6986,8 +7010,40 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>> {
+        self.list_pipelines_filtered(PipelineListParams::default())
+            .await
+    }
+
+    async fn list_pipelines_filtered(&self, params: PipelineListParams) -> Result<Vec<Pipeline>> {
+        let query = params
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_lowercase);
         let guard = self.read()?;
-        Ok(guard.pipelines.values().cloned().collect())
+        Ok(guard
+            .pipelines
+            .values()
+            .filter(|p| {
+                if let Some(ref needle) = query
+                    && !p.name.to_lowercase().contains(needle)
+                {
+                    return false;
+                }
+                match params.schedule_status {
+                    None => true,
+                    Some(PipelineScheduleStatus::Active) => {
+                        p.schedule_cron.is_some() && p.schedule_enabled
+                    }
+                    Some(PipelineScheduleStatus::Paused) => {
+                        p.schedule_cron.is_some() && !p.schedule_enabled
+                    }
+                    Some(PipelineScheduleStatus::Manual) => p.schedule_cron.is_none(),
+                }
+            })
+            .cloned()
+            .collect())
     }
 
     async fn create_pipeline(
@@ -7100,6 +7156,175 @@ impl MetadataStore for InMemoryStore {
                     resource_id: pipeline.id.to_string(),
                     metadata: json!({
                         "name": pipeline.name,
+                        "policy_id": pipeline.policy_id,
+                        "policy_version": pipeline.policy_version,
+                        "drift_policy": pipeline.drift_policy.as_str(),
+                        "schedule_cron": pipeline.schedule_cron,
+                        "schedule_enabled": pipeline.schedule_enabled,
+                        "next_run_at": pipeline.next_run_at,
+                    }),
+                };
+                (pipeline, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn clone_pipeline(
+        &self,
+        actor: &AuthUser,
+        source_pipeline_id: Uuid,
+        req: ClonePipelineRequest,
+    ) -> Result<Pipeline> {
+        let trimmed_name = req.name.trim().to_owned();
+        if trimmed_name.is_empty() {
+            return Err(ServerError::Validation(
+                "pipeline name must be non-empty".to_owned(),
+            ));
+        }
+        let parsed_incoming_cron = parse_incoming_schedule_cron(req.schedule_cron)?;
+        let now = Timestamp::now();
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let source = guard.pipelines.get(&source_pipeline_id).cloned().ok_or(
+                    ServerError::NotFound {
+                        resource: "pipeline",
+                        id: source_pipeline_id.to_string(),
+                    },
+                )?;
+
+                let connection_id = req.connection_id.unwrap_or(source.connection_id);
+                let sink_id = req.sink_id.unwrap_or(source.sink_id);
+                let policy_id = req.policy_id.unwrap_or(source.policy_id);
+                let policy_version = req.policy_version.unwrap_or(source.policy_version);
+                let target_mode = req.target_mode.unwrap_or(source.target_mode);
+                let drift_policy = req.drift_policy.unwrap_or(source.drift_policy);
+
+                if !guard.connections.contains_key(&connection_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "connection",
+                        id: connection_id.to_string(),
+                    });
+                }
+                if !guard.sinks.contains_key(&sink_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "sink",
+                        id: sink_id.to_string(),
+                    });
+                }
+                let policy = guard
+                    .policies
+                    .get(&policy_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "policy",
+                        id: policy_id.to_string(),
+                    })?;
+                if policy.archived_at.is_some() {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be bound to a pipeline",
+                        policy.name
+                    )));
+                }
+                let pv = guard
+                    .policy_versions
+                    .get(&(policy_id, policy_version))
+                    .ok_or(ServerError::NotFound {
+                        resource: "policy_version",
+                        id: format!("{policy_id}:v{policy_version}"),
+                    })?;
+                if pv.state != PolicyVersionState::Approved {
+                    return Err(ServerError::Validation(format!(
+                        "pipeline requires an approved policy version (v{policy_version} is {:?})",
+                        pv.state
+                    )));
+                }
+                validate_policy_bindings(policy, connection_id, sink_id, target_mode)?;
+                if guard.pipelines.values().any(|p| p.name == trimmed_name) {
+                    return Err(ServerError::Conflict(format!(
+                        "pipeline `{trimmed_name}` already exists"
+                    )));
+                }
+
+                // Default schedule_enabled to false on clones unless explicitly enabled.
+                let desired_enabled = req.schedule_enabled.unwrap_or(false);
+                let (schedule_cron, schedule_enabled, next_run_at) = match parsed_incoming_cron {
+                    Some(None) => {
+                        if desired_enabled {
+                            return Err(ServerError::BadRequest(
+                                "cannot enable schedule without a cron expression".to_owned(),
+                            ));
+                        }
+                        (None, false, None)
+                    }
+                    Some(Some(parsed)) => {
+                        let next = if desired_enabled {
+                            Some(
+                                parsed
+                                    .next_run_after(now)
+                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+                            )
+                        } else {
+                            None
+                        };
+                        (Some(parsed.expression().to_owned()), desired_enabled, next)
+                    }
+                    None => match source.schedule_cron.as_deref() {
+                        Some(existing_cron) => {
+                            let next = if desired_enabled {
+                                let parsed = CronSchedule::parse(existing_cron)
+                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+                                Some(
+                                    parsed
+                                        .next_run_after(now)
+                                        .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+                                )
+                            } else {
+                                None
+                            };
+                            (Some(existing_cron.to_owned()), desired_enabled, next)
+                        }
+                        None => {
+                            if desired_enabled {
+                                return Err(ServerError::BadRequest(
+                                    "cannot enable schedule without a cron expression".to_owned(),
+                                ));
+                            }
+                            (None, false, None)
+                        }
+                    },
+                };
+
+                let pipeline = Pipeline {
+                    id: Uuid::new_v4(),
+                    name: trimmed_name,
+                    connection_id,
+                    sink_id,
+                    policy_id,
+                    policy_version,
+                    target_mode,
+                    drift_policy,
+                    schedule_cron,
+                    schedule_enabled,
+                    next_run_at,
+                    last_scheduled_at: None,
+                    created_by: actor.id(),
+                    created_at: now,
+                };
+                guard.pipelines.insert(pipeline.id, pipeline.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "pipeline.clone".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: pipeline.id.to_string(),
+                    metadata: json!({
+                        "name": pipeline.name,
+                        "source_pipeline_id": source_pipeline_id,
                         "policy_id": pipeline.policy_id,
                         "policy_version": pipeline.policy_version,
                         "drift_policy": pipeline.drift_policy.as_str(),
@@ -7453,6 +7678,160 @@ impl MetadataStore for InMemoryStore {
         Ok(result)
     }
 
+    async fn bulk_update_pipeline_schedule(
+        &self,
+        actor: &AuthUser,
+        req: BulkPipelineScheduleRequest,
+    ) -> Result<BulkPipelineScheduleResponse> {
+        const MAX_BULK_SCHEDULE_IDS: usize = 500;
+        if req.pipeline_ids.is_empty() {
+            return Err(ServerError::Validation(
+                "pipeline_ids must contain at least one pipeline ID".to_owned(),
+            ));
+        }
+        if req.pipeline_ids.len() > MAX_BULK_SCHEDULE_IDS {
+            return Err(ServerError::Validation(format!(
+                "pipeline_ids exceeds maximum batch size of {MAX_BULK_SCHEDULE_IDS}"
+            )));
+        }
+
+        let mut unique_ids = Vec::with_capacity(req.pipeline_ids.len());
+        let mut seen = BTreeSet::new();
+        for id in req.pipeline_ids {
+            if seen.insert(id) {
+                unique_ids.push(id);
+            }
+        }
+
+        let now = Timestamp::now();
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (response, audit_rx) = {
+            let mut guard = self.write()?;
+            let mut updated = Vec::new();
+            let mut skipped = Vec::new();
+            let mut errors = Vec::new();
+
+            for pipeline_id in unique_ids {
+                let (policy_id, has_cron, currently_enabled) =
+                    match guard.pipelines.get(&pipeline_id) {
+                        Some(p) => (p.policy_id, p.schedule_cron.is_some(), p.schedule_enabled),
+                        None => {
+                            errors.push(BulkPipelineScheduleError {
+                                pipeline_id,
+                                code: "not_found".to_owned(),
+                                message: format!("pipeline `{pipeline_id}` not found"),
+                            });
+                            continue;
+                        }
+                    };
+
+                if !has_cron {
+                    skipped.push(BulkPipelineScheduleSkipped {
+                        pipeline_id,
+                        reason: "manual-only pipeline has no cron schedule".to_owned(),
+                    });
+                    continue;
+                }
+
+                if currently_enabled == req.schedule_enabled {
+                    skipped.push(BulkPipelineScheduleSkipped {
+                        pipeline_id,
+                        reason: if req.schedule_enabled {
+                            "schedule is already active".to_owned()
+                        } else {
+                            "schedule is already paused".to_owned()
+                        },
+                    });
+                    continue;
+                }
+
+                if req.schedule_enabled
+                    && let Some(policy) = guard.policies.get(&policy_id)
+                    && policy.archived_at.is_some()
+                {
+                    errors.push(BulkPipelineScheduleError {
+                        pipeline_id,
+                        code: "conflict".to_owned(),
+                        message: format!(
+                            "archived policy `{}` cannot have its pipeline schedule enabled",
+                            policy.name
+                        ),
+                    });
+                    continue;
+                }
+
+                let Some(pipeline) = guard.pipelines.get_mut(&pipeline_id) else {
+                    continue;
+                };
+
+                if req.schedule_enabled {
+                    let Some(existing_cron) = pipeline.schedule_cron.as_deref() else {
+                        continue;
+                    };
+                    match CronSchedule::parse(existing_cron)
+                        .and_then(|parsed| parsed.next_run_after(now))
+                    {
+                        Ok(next_run_at) => {
+                            pipeline.schedule_enabled = true;
+                            pipeline.next_run_at = Some(next_run_at);
+                            updated.push(pipeline.clone());
+                        }
+                        Err(err) => {
+                            errors.push(BulkPipelineScheduleError {
+                                pipeline_id,
+                                code: "bad_request".to_owned(),
+                                message: err.to_string(),
+                            });
+                        }
+                    }
+                } else {
+                    pipeline.schedule_enabled = false;
+                    pipeline.next_run_at = None;
+                    updated.push(pipeline.clone());
+                }
+            }
+
+            let audit_rx = if !updated.is_empty() {
+                let updated_ids: Vec<Uuid> = updated.iter().map(|p| p.id).collect();
+                let skipped_ids: Vec<Uuid> = skipped.iter().map(|s| s.pipeline_id).collect();
+                let error_ids: Vec<Uuid> = errors.iter().map(|e| e.pipeline_id).collect();
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "pipeline.schedule.bulk_update".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: "bulk".to_owned(),
+                    metadata: json!({
+                        "schedule_enabled": req.schedule_enabled,
+                        "updated_ids": updated_ids,
+                        "skipped_ids": skipped_ids,
+                        "error_ids": error_ids,
+                        "updated_count": updated.len(),
+                        "skipped_count": skipped.len(),
+                        "error_count": errors.len(),
+                    }),
+                };
+                Some(audit_permit.enqueue(audit_event))
+            } else {
+                drop(audit_permit);
+                None
+            };
+
+            (
+                BulkPipelineScheduleResponse {
+                    updated,
+                    skipped,
+                    errors,
+                },
+                audit_rx,
+            )
+        };
+        if let Some(rx) = audit_rx {
+            await_audit_entry(rx).await?;
+        }
+        Ok(response)
+    }
+
     async fn evaluate_scheduled_pipelines(
         &self,
         now: Timestamp,
@@ -7582,6 +7961,8 @@ impl MetadataStore for InMemoryStore {
                             let planned =
                                 guard.plan_and_index_run_partitions(run_id, &conn.kind, &pv, 4)?;
 
+                            let partitions_total =
+                                u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
                             let run = Run {
                                 id: run_id,
                                 pipeline_id: Some(pipeline_id),
@@ -7599,6 +7980,8 @@ impl MetadataStore for InMemoryStore {
                                 triggered_by: pipeline_snapshot.created_by,
                                 started_at: now,
                                 finished_at: None,
+                                partitions_total,
+                                partitions_completed: 0,
                                 partitions: planned.partitions,
                             };
                             guard.insert_run(run.clone());
@@ -7756,6 +8139,7 @@ impl MetadataStore for InMemoryStore {
                     req.partition_count.unwrap_or(4),
                 )?;
 
+                let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
                 let mut run = Run {
                     id: run_id,
                     pipeline_id: Some(pipeline_id),
@@ -7773,6 +8157,8 @@ impl MetadataStore for InMemoryStore {
                     triggered_by: actor.id(),
                     started_at: Timestamp::now(),
                     finished_at: None,
+                    partitions_total,
+                    partitions_completed: 0,
                     partitions: Vec::new(),
                 };
                 guard.insert_run(run.clone());
@@ -7812,6 +8198,7 @@ impl MetadataStore for InMemoryStore {
         let Some(index) = index else {
             return Ok(Vec::new());
         };
+        let include_partitions = params.include_partitions.unwrap_or(true);
         let mut page: Vec<Run> = index
             .iter()
             .rev()
@@ -7821,8 +8208,10 @@ impl MetadataStore for InMemoryStore {
             .take(limit)
             .cloned()
             .collect();
-        for run in &mut page {
-            run.partitions = guard.run_partitions_for(run.id);
+        if include_partitions {
+            for run in &mut page {
+                run.partitions = guard.run_partitions_for(run.id);
+            }
         }
         Ok(page)
     }
@@ -8556,6 +8945,7 @@ impl MetadataStore for InMemoryStore {
                 run.bytes_written = run
                     .bytes_written
                     .saturating_add(req.write_manifest.bytes_written);
+                run.partitions_completed = run.partitions_completed.saturating_add(1);
                 Some(run.policy_version_id)
             } else {
                 None
@@ -10294,6 +10684,8 @@ impl MetadataStore for InMemoryStore {
         let name = validate_notification_channel_name(&req.name)?;
         let url = validate_notification_webhook_url(&req.url)?;
         let events = validate_notification_events(&req.events)?;
+        let pipeline_ids = validate_notification_pipeline_ids(&req.pipeline_ids)?;
+        let environments = validate_notification_environments(&req.environments);
 
         let audit_permit = self.reserve_audit_slot().await?;
         let (channel, audit_rx) = {
@@ -10311,6 +10703,14 @@ impl MetadataStore for InMemoryStore {
                     id: secret_id.to_string(),
                 });
             }
+            for &pipeline_id in &pipeline_ids {
+                if !guard.pipelines.contains_key(&pipeline_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "pipeline",
+                        id: pipeline_id.to_string(),
+                    });
+                }
+            }
             if guard
                 .notification_channels
                 .values()
@@ -10327,6 +10727,8 @@ impl MetadataStore for InMemoryStore {
                 kind: req.kind,
                 url,
                 events,
+                pipeline_ids,
+                environments,
                 enabled: req.enabled,
                 secret_id: req.secret_id,
                 created_at: now,
@@ -10346,6 +10748,8 @@ impl MetadataStore for InMemoryStore {
                     "kind": channel.kind,
                     "enabled": channel.enabled,
                     "events_count": channel.events.len(),
+                    "pipeline_ids_count": channel.pipeline_ids.len(),
+                    "environments": channel.environments,
                     "signed": channel.secret_id.is_some(),
                 }),
             };
@@ -10374,6 +10778,14 @@ impl MetadataStore for InMemoryStore {
             Some(ref evs) => Some(validate_notification_events(evs)?),
             None => None,
         };
+        let next_pipeline_ids = match req.pipeline_ids {
+            Some(ref ids) => Some(validate_notification_pipeline_ids(ids)?),
+            None => None,
+        };
+        let next_environments = req
+            .environments
+            .as_deref()
+            .map(validate_notification_environments);
 
         let audit_permit = self.reserve_audit_slot().await?;
         let (channel, audit_rx) = {
@@ -10391,6 +10803,16 @@ impl MetadataStore for InMemoryStore {
                     resource: "secret",
                     id: secret_id.to_string(),
                 });
+            }
+            if let Some(ref pipeline_ids) = next_pipeline_ids {
+                for &pipeline_id in pipeline_ids {
+                    if !guard.pipelines.contains_key(&pipeline_id) {
+                        return Err(ServerError::NotFound {
+                            resource: "pipeline",
+                            id: pipeline_id.to_string(),
+                        });
+                    }
+                }
             }
             if let Some(ref name) = next_name
                 && guard
@@ -10422,6 +10844,12 @@ impl MetadataStore for InMemoryStore {
                 if let Some(events) = next_events {
                     entry.events = events;
                 }
+                if let Some(pipeline_ids) = next_pipeline_ids {
+                    entry.pipeline_ids = pipeline_ids;
+                }
+                if let Some(environments) = next_environments {
+                    entry.environments = environments;
+                }
                 if let Some(enabled) = req.enabled {
                     entry.enabled = enabled;
                 }
@@ -10442,6 +10870,8 @@ impl MetadataStore for InMemoryStore {
                     "kind": updated.kind,
                     "enabled": updated.enabled,
                     "events_count": updated.events.len(),
+                    "pipeline_ids_count": updated.pipeline_ids.len(),
+                    "environments": updated.environments,
                     "signed": updated.secret_id.is_some(),
                 }),
             };
@@ -10496,6 +10926,14 @@ impl MetadataStore for InMemoryStore {
             .error_detail
             .map(|raw| sanitize_error_detail(&raw))
             .filter(|s| !s.is_empty());
+        delivery.request_payload_preview = delivery
+            .request_payload_preview
+            .map(|raw| sanitize_text_bounded_bytes(&raw, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES))
+            .filter(|s| !s.is_empty());
+        delivery.response_body_snippet = delivery
+            .response_body_snippet
+            .map(|raw| sanitize_text_bounded_bytes(&raw, MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES))
+            .filter(|s| !s.is_empty());
         let mut queue = self
             .notification_deliveries
             .lock()
@@ -10505,6 +10943,22 @@ impl MetadataStore for InMemoryStore {
         }
         queue.push_back(delivery);
         Ok(())
+    }
+
+    async fn get_notification_delivery(&self, delivery_id: Uuid) -> Result<NotificationDelivery> {
+        let queue = self
+            .notification_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue
+            .iter()
+            .rev()
+            .find(|d| d.id == delivery_id)
+            .cloned()
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "notification_delivery",
+                id: delivery_id.to_string(),
+            })
     }
 
     async fn list_notification_deliveries(
@@ -14223,6 +14677,8 @@ mod tests {
                     triggered_by: op.id(),
                     started_at: t0,
                     finished_at: Some(t0),
+                    partitions_total: 1024,
+                    partitions_completed: 1024,
                     partitions: Vec::new(),
                 });
             }
@@ -15046,133 +15502,136 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "manual timing harness; no wall-clock assertions"]
-    async fn list_runs_latency_harness_500_runs_256_partitions() {
+    async fn list_runs_include_partitions_false_skips_hydration_and_tracks_counts_idempotently() {
         let store = InMemoryStore::new();
         let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
 
-        let sample_run = store
+        let started = store
             .start_run(
                 &op,
                 pipeline.id,
                 StartRunRequest {
                     snapshot_id: None,
-                    partition_count: Some(1),
+                    partition_count: Some(3),
                 },
             )
             .await
-            .expect("start sample_run");
-        let template_spec = sample_run.partitions[0].spec.clone();
-        let base_ts = Timestamp::now();
-        let other_pipeline_id = Uuid::new_v4();
+            .expect("start_run");
+        assert_eq!(started.partitions.len(), 3);
+        assert_eq!(started.partitions_total, 3);
+        assert_eq!(started.partitions_completed, 0);
 
-        {
-            let mut guard = store.write().expect("write");
-            for run_idx in 0..500u32 {
-                let hist_run_id = Uuid::new_v4();
-                let mut by_run = BTreeSet::new();
-                let mut stored_parts = Vec::with_capacity(256);
-                for part_idx in 0..256u32 {
-                    let part_id = Uuid::new_v4();
-                    let partition_id = format!("dbo.events:p{part_idx:04}");
-                    let part = RunPartition {
-                        id: part_id,
-                        run_id: hist_run_id,
-                        partition_id: partition_id.clone(),
-                        table_schema: "dbo".to_owned(),
-                        table_name: "events".to_owned(),
-                        spec: template_spec.clone(),
-                        status: PartitionStatus::Completed,
-                        lease_owner: None,
-                        lease_expires_at: None,
-                        attempts: 1,
-                        max_attempts: DEFAULT_MAX_ATTEMPTS,
-                        checkpoint: None,
-                        write_manifest: None,
-                        error_kind: None,
-                        error_detail: None,
-                    };
-                    by_run.insert((partition_id, part_id));
-                    guard.partitions.insert(part_id, part.clone());
-                    stored_parts.push(part);
-                }
-                guard.partitions_by_run.insert(hist_run_id, by_run);
-                let run_ts = base_ts + SignedDuration::from_secs(i64::from(run_idx));
-                let pipe_id = if run_idx % 5 == 0 {
-                    other_pipeline_id
-                } else {
-                    pipeline.id
-                };
-                guard.insert_run(Run {
-                    id: hist_run_id,
-                    pipeline_id: Some(pipe_id),
-                    pipeline_name: Some(pipeline.name.clone()),
-                    snapshot_id: None,
-                    policy_version_id: sample_run.policy_version_id,
-                    status: RunStatus::Committed,
-                    read_mode: sample_run.read_mode,
-                    stage_id: Some(format!("stage_hist_{run_idx}")),
-                    commit_id: Some(format!("commit_hist_{run_idx}")),
-                    key_versions: BTreeMap::new(),
-                    rows_in: 256,
-                    rows_out: 256,
-                    bytes_written: 4_096,
-                    triggered_by: op.id(),
-                    started_at: run_ts,
-                    finished_at: Some(run_ts),
-                    partitions: stored_parts,
-                });
-            }
-        }
+        // Lease and complete one partition, then send an idempotent retry of the same completion.
+        let leased = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-counts".to_owned(),
+                    run_id: Some(started.id),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease_next_partition")
+            .expect("leased partition");
+        let manifest = crate::models::PartitionWriteManifest {
+            partition_id: leased.partition_id.clone(),
+            rows_in: 100,
+            rows_out: 95,
+            bytes_written: 2_048,
+            artifact_ids: vec!["art-1".to_owned()],
+        };
+        let complete_req = CompletePartitionRequest {
+            worker_id: "worker-counts".to_owned(),
+            write_manifest: manifest,
+            lineage_edges: Vec::new(),
+        };
+        store
+            .complete_partition(leased.id, complete_req.clone())
+            .await
+            .expect("first complete_partition");
+        store
+            .complete_partition(leased.id, complete_req)
+            .await
+            .expect("idempotent retry complete_partition");
 
-        // Warmup
-        let warm = store
+        // include_partitions = false returns empty partitions with accurate counts.
+        let slim = store
             .list_runs(RunListParams {
-                limit: Some(50),
-                offset: Some(0),
+                pipeline_id: Some(pipeline.id),
+                include_partitions: Some(false),
                 ..Default::default()
             })
             .await
-            .expect("warmup");
-        assert_eq!(warm.len(), 50);
+            .expect("list_runs include_partitions=false");
+        assert_eq!(slim.len(), 1);
+        assert!(slim[0].partitions.is_empty());
+        assert_eq!(slim[0].partitions_total, 3);
+        assert_eq!(slim[0].partitions_completed, 1);
 
-        let iterations = 50u32;
-        let t_unfiltered = std::time::Instant::now();
-        for _ in 0..iterations {
-            let page = store
+        // Default (None) and Some(true) hydrate partitions and return matching counts.
+        for flag in [None, Some(true)] {
+            let full = store
                 .list_runs(RunListParams {
-                    limit: Some(50),
-                    offset: Some(0),
+                    pipeline_id: Some(pipeline.id),
+                    include_partitions: flag,
                     ..Default::default()
                 })
                 .await
-                .expect("list_runs unfiltered");
-            assert_eq!(page.len(), 50);
-            assert_eq!(page[0].partitions.len(), 256);
+                .expect("list_runs full");
+            assert_eq!(full.len(), 1);
+            assert_eq!(full[0].partitions.len(), 3);
+            assert_eq!(full[0].partitions_total, 3);
+            assert_eq!(full[0].partitions_completed, 1);
         }
-        let unfiltered_elapsed = t_unfiltered.elapsed();
 
-        let t_pipeline = std::time::Instant::now();
-        for _ in 0..iterations {
-            let page = store
-                .list_runs(RunListParams {
-                    pipeline_id: Some(other_pipeline_id),
-                    limit: Some(50),
-                    offset: Some(0),
-                    ..Default::default()
-                })
-                .await
-                .expect("list_runs pipeline");
-            assert_eq!(page.len(), 50);
-            assert_eq!(page[0].partitions.len(), 256);
+        // get_run still hydrates full partitions with matching counts.
+        let detail = store.get_run(started.id).await.expect("get_run");
+        assert_eq!(detail.partitions.len(), 3);
+        assert_eq!(detail.partitions_total, 3);
+        assert_eq!(detail.partitions_completed, 1);
+    }
+
+    #[tokio::test]
+    async fn bulk_schedule_rejects_resuming_pipeline_bound_to_archived_policy() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        store
+            .update_pipeline_schedule(
+                &op,
+                pipeline.id,
+                UpdatePipelineScheduleRequest {
+                    schedule_cron: Some(Some("0 2 * * *".to_owned())),
+                    schedule_enabled: Some(false),
+                },
+            )
+            .await
+            .expect("set paused schedule");
+
+        // Simulate a pipeline whose bound policy is archived (e.g. imported/migrated state).
+        {
+            let mut guard = store.write().expect("write");
+            let policy = guard.policies.get_mut(&pipeline.policy_id).expect("policy");
+            policy.archived_at = Some(Timestamp::now());
         }
-        let pipeline_elapsed = t_pipeline.elapsed();
 
-        eprintln!(
-            "list_runs_harness (500 runs x 256 parts, limit=50, {iterations} iters): unfiltered_avg={:.3}ms, pipeline_filtered_avg={:.3}ms",
-            unfiltered_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
-            pipeline_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
-        );
+        let res = store
+            .bulk_update_pipeline_schedule(
+                &op,
+                BulkPipelineScheduleRequest {
+                    pipeline_ids: vec![pipeline.id],
+                    schedule_enabled: true,
+                },
+            )
+            .await
+            .expect("bulk_update_pipeline_schedule");
+        assert!(res.updated.is_empty());
+        assert!(res.skipped.is_empty());
+        assert_eq!(res.errors.len(), 1);
+        assert_eq!(res.errors[0].pipeline_id, pipeline.id);
+        assert_eq!(res.errors[0].code, "conflict");
+        assert!(res.errors[0].message.contains("archived policy"));
     }
 
     #[tokio::test]
@@ -15387,6 +15846,8 @@ mod tests {
                     triggered_by: op.id(),
                     started_at: ts,
                     finished_at: None,
+                    partitions_total: 1,
+                    partitions_completed: 1,
                     partitions: vec![part],
                 });
             }
@@ -15448,6 +15909,7 @@ mod tests {
                             status,
                             limit: Some(limit),
                             offset: Some(offset),
+                            include_partitions: None,
                         })
                         .await
                         .expect("list_runs");
@@ -15565,6 +16027,8 @@ mod tests {
                     triggered_by: op.id(),
                     started_at: ts,
                     finished_at: Some(ts),
+                    partitions_total: 1_024,
+                    partitions_completed: 1_024,
                     partitions: stale_parts,
                 });
                 expected_newest_first.push(hist_run_id);
