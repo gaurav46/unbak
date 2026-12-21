@@ -241,7 +241,11 @@ npm run dev
 ```
 
 Open <http://localhost:5173> (open a second tab signed in as another mock persona to watch live
-cross-tab sync & notifications over `BroadcastChannel`). To use a running `unbak-server` instead,
+cross-tab sync & notifications over `BroadcastChannel`). Browser sign-in and password management
+require a secure context (HTTPS or `localhost`) because `ML-KEM-768` credential encryption relies
+on the browser Web Crypto API (`crypto.subtle`); if Vite is running on a remote host, forward the
+port with `ssh -L 5173:localhost:5173 <host>` and open <http://localhost:5173>, or terminate TLS in
+front of the console. To use a running `unbak-server` instead,
 turn the mocks off. Vite proxies `/api` (including WebSocket upgrades to `/api/events/ws`) to
 `VITE_API_PROXY_TARGET` (default `http://localhost:8080`):
 
@@ -300,7 +304,9 @@ container, into a Docker volume rather than your `target/`. The server bootstrap
 `approver` users from `admin-password` and `approver-password`. A one-shot `worker-secrets` container then logs in as `admin` and hands the
 worker its bearer token and a copy of the KEK, so there is no token to create by hand. The worker
 runs the built binary as a non-root user with a read-only filesystem and no capabilities. The UI
-is on <http://localhost:5173>.
+is on <http://localhost:5173> (for remote hosts, use HTTPS or forward the port with
+`ssh -L 5173:localhost:5173 <host>` and open <http://localhost:5173>, since browsers disable
+`crypto.subtle` on non-localhost HTTP).
 
 The server keeps its state in memory, so a restart logs the worker out and the worker exits. After
 changing Rust code, or when the worker has stopped, rebuild and restart the app services, which

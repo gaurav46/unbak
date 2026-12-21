@@ -42,7 +42,9 @@ import {
 import { InlineDisclosure } from '../../components/InlineDisclosure';
 import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
+import { SecureContextBanner } from '../../components/SecureContextBanner';
 import { formatRoleLabel } from '../../context/SessionContext';
+import { isWebCryptoAvailable } from '../../lib/pqcCommon';
 import { formatTimestamp } from '../../lib/format';
 import {
   DELEGABLE_APPROVER_PERMISSIONS,
@@ -965,6 +967,7 @@ function CreateUserForm({
   const [overrides, setOverrides] = useState<PermissionOverride[]>([]);
   const [highRiskConfirmed, setHighRiskConfirmed] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const webCryptoAvailable = isWebCryptoAvailable();
 
   const effectiveMap = useMemo(
     () => computeLocalEffectivePermissions(selectedRoles, overrides, roles),
@@ -998,6 +1001,7 @@ function CreateUserForm({
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setError(null);
+    if (!webCryptoAvailable) return;
     if (!pqcKeys) {
       setError(
         pqcKeysError
@@ -1054,13 +1058,17 @@ function CreateUserForm({
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-base font-semibold text-slate-900">Create local user account</h3>
-        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
-          <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
-          Encrypted transport
-        </span>
+        {webCryptoAvailable && (
+          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
+            <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+            Encrypted transport
+          </span>
+        )}
       </div>
 
-      {pqcKeysError ? (
+      {!webCryptoAvailable ? (
+        <SecureContextBanner ariaLabel="Post-quantum transport status" />
+      ) : pqcKeysError ? (
         <QueryErrorBanner
           error={pqcKeysError}
           title="Unable to load encryption key."
@@ -1210,6 +1218,7 @@ function CreateUserForm({
           tone="primary"
           pending={pending}
           pendingLabel="Creating user…"
+          disabled={!webCryptoAvailable}
           icon={<UserPlus className="h-4 w-4" aria-hidden="true" />}
           className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
         >
@@ -1519,6 +1528,7 @@ function ResetPasswordPanel({
   const [newPassword, setNewPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const inputRef: RefObject<HTMLInputElement | null> = useRef(null);
+  const webCryptoAvailable = isWebCryptoAvailable();
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -1527,6 +1537,7 @@ function ResetPasswordPanel({
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setError(null);
+    if (!webCryptoAvailable) return;
     if (newPassword.length < 8) {
       setError('Password must be at least 8 characters.');
       return;
@@ -1554,7 +1565,11 @@ function ResetPasswordPanel({
       aria-label={`Reset password for ${user.username}`}
       className="border-t border-slate-200 pt-3 flex flex-wrap items-end gap-3"
     >
-      {pqcKeysError ? (
+      {!webCryptoAvailable ? (
+        <div className="w-full">
+          <SecureContextBanner ariaLabel="Post-quantum transport status" />
+        </div>
+      ) : pqcKeysError ? (
         <div className="w-full">
           <QueryErrorBanner
             error={pqcKeysError}
@@ -1594,7 +1609,7 @@ function ResetPasswordPanel({
           tone="primary"
           pending={pending}
           pendingLabel="Setting password…"
-          disabled={!pqcKeys}
+          disabled={!webCryptoAvailable || !pqcKeys}
           className="min-h-9 rounded-full px-4 py-1.5 text-xs font-semibold"
         >
           Set password
