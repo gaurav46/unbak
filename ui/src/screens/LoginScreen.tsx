@@ -9,8 +9,8 @@ import {
   Shield,
 } from 'lucide-react';
 import { ApiClientError, errorMessage } from '../api/client';
-import { usePqcKeys } from '../api/hooks';
-import { OutlinedButton } from '../components/FormControls';
+import { usePqcKeys } from '../api/pqcKeys';
+import { ActionButton, OutlinedButton, TextInput } from '../components/FormControls';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useSession } from '../context/SessionContext';
 import { shortFingerprint } from '../lib/pqcCommon';
@@ -92,7 +92,7 @@ export function LoginScreen() {
       </div>
       <div className="w-full max-w-sm space-y-4">
         <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-primary-container text-on-primary-container">
+          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary-container text-on-primary-container">
             <Shield className="h-5 w-5" aria-hidden="true" />
           </div>
           <div>
@@ -198,34 +198,34 @@ export function LoginScreen() {
         <form
           onSubmit={(e) => void handleSubmit(e)}
           aria-label="Sign in"
-          className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4"
+          className="rounded-xl border border-slate-200 bg-white p-6 space-y-4"
         >
           <div>
             <label htmlFor="login-username" className="block text-xs font-medium text-slate-700">
               Username
             </label>
-            <input
+            <TextInput
               id="login-username"
               type="text"
               autoComplete="username"
               required
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              className="mt-1 w-full rounded-md border border-slate-400 px-3 py-2.5 text-sm"
+              className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
             />
           </div>
           <div>
             <label htmlFor="login-password" className="block text-xs font-medium text-slate-700">
               Password
             </label>
-            <input
+            <TextInput
               id="login-password"
               type="password"
               autoComplete="current-password"
               required
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              className="mt-1 w-full rounded-md border border-slate-400 px-3 py-2.5 text-sm"
+              className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
             />
           </div>
 
@@ -238,14 +238,17 @@ export function LoginScreen() {
             </div>
           )}
 
-          <button
+          <ActionButton
             type="submit"
-            disabled={pending || !canSubmit}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-indigo-600 px-3 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+            tone="primary"
+            pending={pending}
+            pendingLabel="Signing in…"
+            disabled={!canSubmit}
+            icon={<LogIn className="h-4 w-4" aria-hidden="true" />}
+            className="w-full rounded-full px-3 py-2 text-sm font-semibold"
           >
-            <LogIn className="h-4 w-4" aria-hidden="true" />
-            {pending ? 'Signing in…' : 'Sign in'}
-          </button>
+            Sign in
+          </ActionButton>
         </form>
 
         {MOCK_LOGIN_HINT && (

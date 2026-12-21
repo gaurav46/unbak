@@ -1,4 +1,4 @@
-import { useId, useState, type RefObject } from 'react';
+import { useId, useState } from 'react';
 import { AlertTriangle, Lock } from 'lucide-react';
 import type {
   Permission,
@@ -254,29 +254,6 @@ export function HighRiskConfirmationBanner({
   );
 }
 
-export interface TabFeedbackBannerProps {
-  feedback: FeedbackMessage | null;
-  bannerRef?: RefObject<HTMLDivElement | null>;
-}
-
-export function TabFeedbackBanner({ feedback, bannerRef }: TabFeedbackBannerProps) {
-  if (!feedback) return null;
-  return (
-    <div
-      ref={bannerRef}
-      tabIndex={-1}
-      role={feedback.kind === 'err' ? 'alert' : 'status'}
-      className={`rounded-xl border px-4 py-3 text-sm ${
-        feedback.kind === 'err'
-          ? 'border-rose-200 bg-rose-50 text-rose-900'
-          : 'border-emerald-200 bg-emerald-50 text-emerald-900'
-      }`}
-    >
-      {feedback.text}
-    </div>
-  );
-}
-
 export function InlineErrorAlert({ error }: { error: string | null }) {
   if (!error) return null;
   return (
@@ -369,7 +346,7 @@ export function PermissionMatrixGrid({
 
 export function KpiCard({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-2xl border border-slate-200 bg-white px-4 py-3">
+    <div className="rounded-xl border border-slate-200 bg-white px-4 py-3">
       <div className="text-xs text-slate-500">{label}</div>
       <div className="mt-1 text-xl font-semibold text-slate-900">{value}</div>
     </div>

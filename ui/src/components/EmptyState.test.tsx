@@ -195,4 +195,18 @@ describe('EmptyState', () => {
     headingRef.current?.focus();
     expect(document.activeElement).toBe(headingRef.current);
   });
+
+  it('renders optional static role="note" guidance below description without using role="alert"', () => {
+    render(
+      <EmptyState
+        title="No snapshots discovered yet"
+        description="No snapshots have been discovered for this source yet."
+        note="Requires Operator or Admin role to run discovery scans."
+      />,
+    );
+
+    const note = screen.getByRole('note');
+    expect(note).toHaveTextContent('Requires Operator or Admin role to run discovery scans.');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
 });

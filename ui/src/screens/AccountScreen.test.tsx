@@ -1,10 +1,16 @@
-import { screen, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
+import {
+  buildCurlExampleSnippet,
+  buildTokenFileSnippet,
+  formatExpiry,
+  validateServerUrl,
+} from './AccountScreen';
 
 describe('AccountScreen', () => {
   afterEach(() => {
@@ -25,7 +31,7 @@ describe('AccountScreen', () => {
     // Open desktop account menu and navigate to /account.
     const signedInRegion = screen.getByRole('region', { name: /signed-in user/i });
     await user.click(
-      within(signedInRegion).getByRole('button', { name: /^account menu for riley\.operator$/i }),
+      within(signedInRegion).getByRole('button', { name: /^riley\.operator account menu$/i }),
     );
     const accountMenu = screen.getByRole('menu', { name: /^account menu$/i });
     const accountLink = within(accountMenu).getByRole('menuitem', {
@@ -37,9 +43,16 @@ describe('AccountScreen', () => {
     expect(
       await screen.findByRole('heading', { name: 'Account Settings', level: 1 }),
     ).toBeVisible();
+    expect(
+      screen.getByText(
+        /personal profile and ml-dsa-65 api tokens for workers and rest api clients/i,
+      ),
+    ).toBeInTheDocument();
     expect(await screen.findByText(/tokens inherit your/i)).toHaveTextContent(
       /tokens inherit your \d+ effective permissions/i,
     );
+    expect(screen.getByText(/worker eligible \(runs:execute\)/i)).toBeInTheDocument();
+    expect(screen.queryByText(/cli scripts|cli automation/i)).not.toBeInTheDocument();
 
     // Seeded operator tokens are listed.
     expect(await screen.findByText('nightly-iceberg-ci')).toBeInTheDocument();
@@ -55,18 +68,31 @@ describe('AccountScreen', () => {
     await user.selectOptions(within(dialog).getByLabelText(/expiration/i), '90');
     await user.click(within(dialog).getByRole('button', { name: /^create token$/i }));
 
-    // One-time reveal banner displays unbak_pqt_ secret and copy controls.
+    // One-time reveal banner displays unbak_pqt_ secret, prefilled Server URL, and copy controls.
     const banner = await screen.findByTestId('one-time-token-banner');
     expect(banner).toHaveTextContent(/token created: worker-local-1/i);
     const revealedValue = within(banner).getByTestId('revealed-token-value').textContent ?? '';
     expect(revealedValue).toMatch(/^unbak_pqt_/);
 
+    const serverUrlInput = within(banner).getByLabelText(/server url/i);
+    expect(serverUrlInput).toHaveValue(window.location.origin);
+
     await user.click(within(banner).getByRole('button', { name: /^copy token$/i }));
     expect(writeText).toHaveBeenCalledWith(revealedValue);
 
-    await user.click(within(banner).getByRole('button', { name: /copy --token-file snippet/i }));
+    await user.click(within(banner).getByRole('button', { name: /^copy worker snippet$/i }));
     expect(writeText).toHaveBeenLastCalledWith(
-      expect.stringContaining(`unbak-worker --token-file ~/.unbak-token`),
+      buildTokenFileSnippet(revealedValue, window.location.origin),
+    );
+    expect(writeText).toHaveBeenLastCalledWith(
+      expect.stringContaining(
+        `unbak-worker --server-url '${window.location.origin}' --token-file ~/.unbak-token`,
+      ),
+    );
+
+    await user.click(within(banner).getByRole('button', { name: /^copy curl example$/i }));
+    expect(writeText).toHaveBeenLastCalledWith(
+      buildCurlExampleSnippet(revealedValue, window.location.origin),
     );
 
     // Dismiss banner — secret is no longer shown.
@@ -90,6 +116,109 @@ describe('AccountScreen', () => {
     expect(within(ciRow!).getByRole('button', { name: /^revoke$/i })).toBeInTheDocument();
   });
 
+  it('updates copied worker and curl snippets on custom Server URL and disables copy on invalid URLs', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    renderAppAs('casey.admin', 'account');
+    await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
+    expect(screen.getByText(/worker eligible \(runs:execute\)/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
+    await user.type(within(dialog).getByLabelText(/token name/i), 'worker-prod-1');
+    await user.click(within(dialog).getByRole('button', { name: /^create token$/i }));
+
+    const banner = await screen.findByTestId('one-time-token-banner');
+    const revealedValue = within(banner).getByTestId('revealed-token-value').textContent ?? '';
+    const serverUrlInput = within(banner).getByLabelText(/server url/i);
+
+    // Override with trailing slashes — stripped in copied snippets.
+    await user.clear(serverUrlInput);
+    await user.type(serverUrlInput, 'https://unbak.example.com:8443///');
+
+    await user.click(within(banner).getByRole('button', { name: /^copy worker snippet$/i }));
+    expect(writeText).toHaveBeenLastCalledWith(
+      expect.stringContaining(
+        `unbak-worker --server-url 'https://unbak.example.com:8443' --token-file ~/.unbak-token`,
+      ),
+    );
+
+    await user.click(within(banner).getByRole('button', { name: /^copy curl example$/i }));
+    expect(writeText).toHaveBeenLastCalledWith(
+      `curl -fsS -H 'Authorization: Bearer ${revealedValue}' 'https://unbak.example.com:8443/api/auth/me'`,
+    );
+
+    // Invalid URL disables snippet copy buttons and renders inline validation error, while Copy token stays enabled.
+    await user.clear(serverUrlInput);
+    await user.type(serverUrlInput, "https://unbak.example.com' && id");
+
+    expect(serverUrlInput).toHaveAttribute('aria-invalid', 'true');
+    expect(within(banner).getByRole('alert')).toHaveTextContent(/must not contain quotes/i);
+    expect(within(banner).getByRole('button', { name: /^copy worker snippet$/i })).toBeDisabled();
+    expect(within(banner).getByRole('button', { name: /^copy curl example$/i })).toBeDisabled();
+    expect(within(banner).getByRole('button', { name: /^copy token$/i })).toBeEnabled();
+
+    // Non-http(s) protocol is rejected.
+    await user.clear(serverUrlInput);
+    await user.type(serverUrlInput, 'ftp://unbak.example.com');
+    expect(within(banner).getByRole('alert')).toHaveTextContent(/http:\/\/ or https:\/\//i);
+    expect(within(banner).getByRole('button', { name: /^copy worker snippet$/i })).toBeDisabled();
+    expect(within(banner).getByRole('button', { name: /^copy curl example$/i })).toBeDisabled();
+  });
+
+  it.each([
+    ['morgan.approver', 'Approver'],
+    ['alex.steward', 'Data Steward'],
+    ['pat.viewer', 'Viewer'],
+  ])(
+    'hides worker snippet and shows runs:execute notice and curl example for non-worker role %s (%s)',
+    async (username) => {
+      const user = userEvent.setup();
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText },
+      });
+
+      renderAppAs(username, 'account');
+      await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
+      expect(screen.getByText(/rest api only \(no runs:execute\)/i)).toBeInTheDocument();
+      expect(screen.queryByText(/worker eligible/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/cli scripts|cli automation/i)).not.toBeInTheDocument();
+
+      await user.click(screen.getAllByRole('button', { name: /create api token/i })[0]!);
+      const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
+      await user.type(within(dialog).getByLabelText(/token name/i), 'rest-client-1');
+      await user.click(within(dialog).getByRole('button', { name: /^create token$/i }));
+
+      const banner = await screen.findByTestId('one-time-token-banner');
+      const revealedValue = within(banner).getByTestId('revealed-token-value').textContent ?? '';
+
+      expect(
+        within(banner).queryByRole('button', { name: /copy worker snippet/i }),
+      ).not.toBeInTheDocument();
+      const notice = within(banner).getByTestId('worker-permission-notice');
+      expect(notice).toHaveTextContent(/unbak-worker/i);
+      expect(notice).toHaveTextContent(/runs:execute/i);
+      expect(notice).toHaveTextContent(/operator or admin/i);
+
+      await user.click(within(banner).getByRole('button', { name: /^copy token$/i }));
+      expect(writeText).toHaveBeenLastCalledWith(revealedValue);
+
+      const serverUrlInput = within(banner).getByLabelText(/server url/i);
+      expect(serverUrlInput).toHaveValue(window.location.origin);
+      await user.click(within(banner).getByRole('button', { name: /^copy curl example$/i }));
+      expect(writeText).toHaveBeenLastCalledWith(
+        `curl -fsS -H 'Authorization: Bearer ${revealedValue}' '${window.location.origin}/api/auth/me'`,
+      );
+    },
+  );
+
   it('lets a viewer open /account directly and shows the empty state when they have no tokens', async () => {
     renderAppAs('pat.viewer', 'account');
 
@@ -97,6 +226,10 @@ describe('AccountScreen', () => {
       await screen.findByRole('heading', { name: 'Account Settings', level: 1 }),
     ).toBeVisible();
     expect(await screen.findByText(/no personal api tokens yet/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/authenticate unbak-worker \(requires runs:execute\) or rest api clients/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/cli automation/i)).not.toBeInTheDocument();
   });
 
   it('provides an Account & API Tokens link inside the mobile user menu', async () => {
@@ -120,6 +253,191 @@ describe('AccountScreen', () => {
     expect(
       screen.queryByRole('dialog', { name: /account and theme menu/i }),
     ).not.toBeInTheDocument();
+  });
+
+  it('shows an error alert, selects the fallback secret, and keeps the banner open when clipboard write rejects', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockRejectedValue(new DOMException('Denied', 'NotAllowedError'));
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    renderAppAs('riley.operator', 'account');
+    await screen.findByText('nightly-iceberg-ci');
+
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
+    await user.type(within(dialog).getByLabelText(/token name/i), 'worker-restricted');
+    await user.click(within(dialog).getByRole('button', { name: /^create token$/i }));
+
+    const banner = await screen.findByTestId('one-time-token-banner');
+    const revealedValue = within(banner).getByTestId('revealed-token-value').textContent ?? '';
+    expect(revealedValue).toMatch(/^unbak_pqt_/);
+
+    await user.click(within(banner).getByRole('button', { name: /^copy token$/i }));
+    expect(writeText).toHaveBeenCalledWith(revealedValue);
+
+    const alert = await within(banner).findByRole('alert');
+    expect(alert).toHaveTextContent(/clipboard unavailable/i);
+    expect(within(banner).queryByRole('button', { name: /^copied$/i })).not.toBeInTheDocument();
+    expect(within(banner).getByRole('button', { name: /^copy token$/i })).toBeInTheDocument();
+    expect(window.getSelection()?.toString()).toBe(revealedValue);
+    expect(screen.getByTestId('one-time-token-banner')).toBeInTheDocument();
+  });
+
+  it('requires confirmation before dismissing an uncopied token banner, but closes immediately after a verified copy', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    renderAppAs('riley.operator', 'account');
+    await screen.findByText('nightly-iceberg-ci');
+
+    // Create first token and attempt to dismiss without copying.
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const dialog1 = screen.getByRole('dialog', { name: /create personal api token/i });
+    await user.type(within(dialog1).getByLabelText(/token name/i), 'worker-uncopied');
+    await user.click(within(dialog1).getByRole('button', { name: /^create token$/i }));
+
+    const banner1 = await screen.findByTestId('one-time-token-banner');
+    // Creating a token moves focus to Copy token on the next frame; let that settle first.
+    await waitFor(() =>
+      expect(within(banner1).getByRole('button', { name: /^copy token$/i })).toHaveFocus(),
+    );
+    await user.click(within(banner1).getByRole('button', { name: /dismiss new token banner/i }));
+
+    const confirmGroup = within(banner1).getByRole('group', {
+      name: /confirm dismissing uncopied token/i,
+    });
+    expect(confirmGroup).toBeVisible();
+    expect(within(confirmGroup).getByRole('button', { name: /^keep open$/i })).toHaveFocus();
+
+    // Canceling keeps the banner open.
+    await user.click(within(confirmGroup).getByRole('button', { name: /^keep open$/i }));
+    expect(
+      within(banner1).queryByRole('group', { name: /confirm dismissing uncopied token/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId('one-time-token-banner')).toBeInTheDocument();
+
+    // Confirming dismissal closes the banner.
+    await user.click(within(banner1).getByRole('button', { name: /dismiss new token banner/i }));
+    await user.click(within(banner1).getByRole('button', { name: /^dismiss anyway$/i }));
+    expect(screen.queryByTestId('one-time-token-banner')).not.toBeInTheDocument();
+
+    // Create second token, copy successfully, and verify immediate dismissal.
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const dialog2 = screen.getByRole('dialog', { name: /create personal api token/i });
+    await user.type(within(dialog2).getByLabelText(/token name/i), 'worker-copied');
+    await user.click(within(dialog2).getByRole('button', { name: /^create token$/i }));
+
+    const banner2 = await screen.findByTestId('one-time-token-banner');
+    // Creating a token moves focus to Copy token on the next frame; let that settle first.
+    await waitFor(() =>
+      expect(within(banner2).getByRole('button', { name: /^copy token$/i })).toHaveFocus(),
+    );
+    await user.click(within(banner2).getByRole('button', { name: /^copy token$/i }));
+    await within(banner2).findByRole('button', { name: /^copied$/i });
+
+    await user.click(within(banner2).getByRole('button', { name: /dismiss new token banner/i }));
+    expect(screen.queryByTestId('one-time-token-banner')).not.toBeInTheDocument();
+  });
+
+  it('computes remaining expiry days from Date.now() and highlights tokens expiring within 14 days', async () => {
+    const fixedNow = Date.parse('2026-12-15T01:00:00Z');
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+
+    // Direct helper checks including <24h remaining.
+    expect(
+      formatExpiry(
+        {
+          id: 'tok-under-day',
+          name: 'under-day',
+          pqc_key_id: 'pqc-token-v1',
+          created_at: '2026-12-01T00:00:00Z',
+          expires_at: '2026-12-15T12:00:00Z',
+          revoked_at: null,
+          status: 'active',
+        },
+        fixedNow,
+      ),
+    ).toBe('Dec 15, 2026 (<1d left)');
+
+    expect(
+      formatExpiry(
+        {
+          id: 'tok-long',
+          name: 'long-lived',
+          pqc_key_id: 'pqc-token-v1',
+          created_at: '2026-11-01T00:00:00Z',
+          expires_at: '2027-01-15T01:00:00Z',
+          revoked_at: null,
+          status: 'active',
+        },
+        fixedNow,
+      ),
+    ).toBe('Jan 15, 2027 (31d left)');
+
+    renderAppAs('riley.operator', 'account');
+
+    const table = await screen.findByRole('table');
+    const ciRow = within(table).getByText('nightly-iceberg-ci').closest('tr');
+    expect(ciRow).not.toBeNull();
+    expect(ciRow).toHaveTextContent('Dec 28, 2026 (13d left)');
+    expect(within(ciRow!).getByText('Expiring soon')).toBeVisible();
+
+    const revokedRow = within(table).getByText('dev-laptop-old').closest('tr');
+    expect(revokedRow).not.toBeNull();
+    expect(revokedRow).toHaveTextContent('Oct 09, 2026');
+    expect(within(revokedRow!).queryByText('Expiring soon')).not.toBeInTheDocument();
+  });
+
+  it('reveals all effective permissions when toggling the profile permissions disclosure', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'account');
+
+    const profileCard = await screen.findByRole('region', { name: /account profile/i });
+    const toggle = within(profileCard).getByRole('button', {
+      name: /tokens inherit your 6 effective permissions/i,
+    });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(within(profileCard).queryByText('catalog:read')).not.toBeInTheDocument();
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+
+    const permList = within(profileCard).getByRole('list', { name: /effective permissions/i });
+    for (const perm of [
+      'catalog:read',
+      'connections:manage',
+      'notifications:manage',
+      'pipelines:manage',
+      'pipelines:dry_run',
+      'runs:execute',
+    ]) {
+      expect(within(permList).getByText(perm)).toBeVisible();
+    }
+  });
+
+  it('leaves Change password to the account menu instead of duplicating it on the profile card', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'account');
+
+    const profileCard = await screen.findByRole('region', { name: /account profile/i });
+    expect(
+      within(profileCard).queryByRole('button', { name: /change password/i }),
+    ).not.toBeInTheDocument();
+
+    const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+    await user.click(
+      within(signedInRegion).getByRole('button', { name: /^riley\.operator account menu$/i }),
+    );
+    const menu = screen.getByRole('menu', { name: /^account menu$/i });
+    await user.click(within(menu).getByRole('menuitem', { name: /change password/i }));
+    expect(await screen.findByRole('dialog', { name: /^change password$/i })).toBeVisible();
   });
 
   it('exposes LoadingStatus with role="status" while personal API tokens are loading', async () => {
@@ -168,5 +486,52 @@ describe('AccountScreen', () => {
     expect(revealedCode.textContent).toMatch(/^unbak_pqt_/);
     expect(revealedCode).not.toHaveClass('overflow-x-auto');
     expect(revealedCode).toHaveClass('select-all');
+  });
+
+  it('validates server URLs strictly against control characters, quotes, credentials, and non-origin paths', () => {
+    expect(validateServerUrl('https://unbak.example.com/')).toEqual({
+      ok: true,
+      url: 'https://unbak.example.com',
+    });
+    expect(validateServerUrl('http://127.0.0.1:8080///')).toEqual({
+      ok: true,
+      url: 'http://127.0.0.1:8080',
+    });
+    expect(validateServerUrl('')).toMatchObject({ ok: false });
+    expect(validateServerUrl('http://127.0.0.1:8080\nrm -rf /')).toMatchObject({ ok: false });
+    expect(validateServerUrl("https://unbak.example.com'")).toMatchObject({ ok: false });
+    expect(validateServerUrl('https://user:pass@unbak.example.com')).toMatchObject({ ok: false });
+    expect(validateServerUrl('https://unbak.example.com/api')).toMatchObject({ ok: false });
+    expect(validateServerUrl('javascript:alert(1)')).toMatchObject({ ok: false });
+  });
+
+  it('allows plain http:// only for loopback servers so tokens never cross the network unencrypted', () => {
+    for (const loopback of [
+      'http://localhost:8080',
+      'http://LOCALHOST',
+      'http://console.localhost:5173',
+      'http://127.0.0.1:8080',
+      'http://127.1.2.3',
+      'http://[::1]:8080',
+    ]) {
+      expect(validateServerUrl(loopback)).toMatchObject({ ok: true });
+    }
+    for (const remote of [
+      'http://unbak.example.com',
+      'http://10.0.0.5:8080',
+      'http://192.168.1.20',
+      'http://localhost.example.com',
+      'http://127.0.0.1.example.com',
+      'http://[::ffff:7f00:1]',
+      'http://0.0.0.0:8080',
+    ]) {
+      const result = validateServerUrl(remote);
+      expect(result).toMatchObject({ ok: false });
+      expect(result.ok ? '' : result.error).toMatch(/https:\/\//);
+    }
+    expect(validateServerUrl('https://10.0.0.5:8443')).toEqual({
+      ok: true,
+      url: 'https://10.0.0.5:8443',
+    });
   });
 });

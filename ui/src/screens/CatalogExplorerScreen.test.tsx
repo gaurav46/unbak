@@ -433,4 +433,79 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     expect(columnsLoading).toHaveAttribute('aria-atomic', 'true');
     expect(columnsLoading.parentElement).toHaveAttribute('role', 'cell');
   });
+
+  it('supports keyboard navigation, roving tabIndex, ARIA tabpanel wiring, and unresolved count badge on Catalog view tabs', async () => {
+    const user = userEvent.setup();
+    const { unmount } = renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    const tablist = screen.getByRole('tablist', { name: 'Catalog view' });
+    const treeTab = within(tablist).getByRole('tab', { name: 'Catalog Tree' });
+    const changesTab = within(tablist).getByRole('tab', { name: /schema changes/i });
+
+    const countBadge = await within(changesTab).findByTestId('schema-changes-tab-count');
+    expect(countBadge).toHaveTextContent('3');
+
+    expect(treeTab).toHaveAttribute('aria-selected', 'true');
+    expect(treeTab).toHaveAttribute('tabindex', '0');
+    expect(changesTab).toHaveAttribute('aria-selected', 'false');
+    expect(changesTab).toHaveAttribute('tabindex', '-1');
+
+    const treePanelId = treeTab.getAttribute('aria-controls');
+    const changesPanelId = changesTab.getAttribute('aria-controls');
+    expect(treePanelId).toBeTruthy();
+    expect(changesPanelId).toBeTruthy();
+
+    const treePanel = document.getElementById(treePanelId!);
+    const changesPanel = document.getElementById(changesPanelId!);
+    expect(treePanel).toHaveAttribute('role', 'tabpanel');
+    expect(treePanel).toHaveAttribute('aria-labelledby', treeTab.id);
+    expect(treePanel).toHaveAttribute('tabindex', '0');
+    expect(treePanel).not.toHaveAttribute('hidden');
+    expect(changesPanel).toHaveAttribute('role', 'tabpanel');
+    expect(changesPanel).toHaveAttribute('aria-labelledby', changesTab.id);
+    expect(changesPanel).toHaveAttribute('hidden');
+
+    // ArrowRight moves focus and selection to Schema Changes.
+    treeTab.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(changesTab).toHaveFocus();
+    expect(changesTab).toHaveAttribute('aria-selected', 'true');
+    expect(changesTab).toHaveAttribute('tabindex', '0');
+    expect(treeTab).toHaveAttribute('tabindex', '-1');
+    expect(await screen.findByRole('heading', { name: /schema changes/i })).toBeInTheDocument();
+    expect(changesPanel).not.toHaveAttribute('hidden');
+    expect(treePanel).toHaveAttribute('hidden');
+
+    // ArrowLeft returns to Catalog Tree.
+    await user.keyboard('{ArrowLeft}');
+    expect(treeTab).toHaveFocus();
+    expect(treeTab).toHaveAttribute('aria-selected', 'true');
+    expect(treeTab).toHaveAttribute('tabindex', '0');
+    expect(changesTab).toHaveAttribute('tabindex', '-1');
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    // End jumps to Schema Changes; Home jumps back to Catalog Tree.
+    await user.keyboard('{End}');
+    expect(changesTab).toHaveFocus();
+    expect(changesTab).toHaveAttribute('aria-selected', 'true');
+    expect(await screen.findByRole('heading', { name: /schema changes/i })).toBeInTheDocument();
+
+    await user.keyboard('{Home}');
+    expect(treeTab).toHaveFocus();
+    expect(treeTab).toHaveAttribute('aria-selected', 'true');
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    unmount();
+
+    // When unresolvedChangeCount is 0, omit the badge so schema-changes-tab-count is not rendered.
+    server.use(http.get(`${API_BASE}/schema-changes`, () => HttpResponse.json([])));
+    renderAppAs('alex.steward', 'catalog');
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+    const zeroChangesTab = screen.getByRole('tab', { name: 'Schema Changes' });
+    expect(
+      within(zeroChangesTab).queryByTestId('schema-changes-tab-count'),
+    ).not.toBeInTheDocument();
+  });
 });

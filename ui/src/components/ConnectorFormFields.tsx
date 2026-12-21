@@ -1,5 +1,14 @@
 import { useId, useState } from 'react';
-import { AlertTriangle, Check, ChevronDown, ChevronRight, X, XCircle } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Loader2,
+  Minus,
+  X,
+  XCircle,
+} from 'lucide-react';
 import type { Connection, ConnectionTestResponse, SecretRef, SinkRecord } from '../api/types';
 import { OutlinedButton, Select, TextArea, TextInput } from './FormControls';
 
@@ -16,8 +25,19 @@ const SINK_KINDS = [
 const PG_SSL_MODES = ['require', 'verify-full', 'verify-ca', 'prefer', 'disable'] as const;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const STORAGE_SCHEME_RE = /^(s3|gs|az|abfss|file):\/\//;
+const STORAGE_SCHEME_RE = /^(s3|s3a|gs|gcs|az|abfs|abfss|file):\/\//i;
 const HTTP_SCHEME_RE = /^https?:\/\//;
+
+function hasParentDirTraversal(input: string): boolean {
+  if (input.includes('\\')) return true;
+  if (/(^|\/)\.\.(\/|$)/.test(input)) return true;
+  try {
+    const decoded = decodeURIComponent(input);
+    return decoded.includes('\\') || /(^|\/)\.\.(\/|$)/.test(decoded);
+  } catch {
+    return true;
+  }
+}
 
 export interface ConnectionFormState {
   name: string;
@@ -184,9 +204,20 @@ export function validateAndBuildConnectionPayload(
         secret_id: secretId,
       };
     }
-    if (!STORAGE_SCHEME_RE.test(uri)) {
+    const hasScheme = uri.includes('://') || /^file:/i.test(uri);
+    if (hasScheme && !STORAGE_SCHEME_RE.test(uri)) {
       return {
-        error: 'Backup URI must start with s3://, gs://, az://, abfss://, or file://.',
+        error:
+          'Backup URI must start with s3://, gs://, az://, abfss://, or file://, or be a relative local .bak path.',
+        name,
+        kind: form.kind,
+        config: {},
+        secret_id: secretId,
+      };
+    }
+    if (hasParentDirTraversal(uri)) {
+      return {
+        error: 'Backup URI must not contain ".." parent-directory traversal or backslashes.',
         name,
         kind: form.kind,
         config: {},
@@ -565,7 +596,7 @@ export function ConnectionStructuredFields({
             required
             value={value.name}
             onChange={(e) => onChange({ ...value, name: e.target.value })}
-            placeholder="e.g. clinical-gcs-archive"
+            placeholder="e.g. local-clinical-bak"
             className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
           />
         </div>
@@ -600,9 +631,14 @@ export function ConnectionStructuredFields({
               required
               value={value.uri}
               onChange={(e) => onChange({ ...value, uri: e.target.value })}
-              placeholder="s3://synthetic-backups/mssql/clinical/"
+              placeholder="sample.bak or file:///var/lib/unbak/backups/sample.bak"
+              aria-describedby={`${idPrefix}-uri-help`}
               className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
             />
+            <p id={`${idPrefix}-uri-help`} className="mt-1 text-[11px] text-slate-500">
+              Enter a relative path (e.g. sample.bak) or a file:/// URI inside the configured backup
+              directory. Cloud URIs and PostgreSQL discovery are not yet enabled on workers.
+            </p>
           </div>
           <div className="sm:col-span-2">
             <label
@@ -726,6 +762,11 @@ export function ConnectionStructuredFields({
               ))}
             </Select>
           </div>
+          <p className="sm:col-span-2 text-[11px] text-slate-500">
+            Note: unbak-worker currently discovers local .bak files only. PostgreSQL sources can be
+            registered and tested, but live PostgreSQL snapshot discovery is not yet enabled on
+            workers.
+          </p>
         </div>
       )}
 
@@ -917,67 +958,150 @@ export function SinkStructuredFields({
 export function TestResultBox({
   result,
   onDismiss,
+  onRetry,
+  retrying = false,
+  onSaveWithoutLiveVerification,
+  savingWithoutLiveVerification = false,
 }: {
   result: ConnectionTestResponse;
   onDismiss?: () => void;
+  onRetry?: () => void;
+  retrying?: boolean;
+  onSaveWithoutLiveVerification?: () => void;
+  savingWithoutLiveVerification?: boolean;
 }) {
   const headingId = useId();
+  const isVerifiedPass = result.ok && result.status === 'pass';
+  const isPartial = !isVerifiedPass && result.status === 'warning';
+
+  const statusLabel = isVerifiedPass
+    ? 'Verification passed'
+    : isPartial
+      ? 'Partial check'
+      : 'Verification failed';
+
+  const pillClass = isVerifiedPass
+    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+    : isPartial
+      ? 'border-amber-200 bg-amber-50 text-amber-800'
+      : 'border-rose-200 bg-rose-50 text-rose-700';
+
   return (
     <div
-      role={result.ok ? 'status' : 'alert'}
+      role={isVerifiedPass ? 'status' : 'alert'}
       aria-labelledby={headingId}
-      className="rounded-lg border border-slate-200 bg-white p-3.5 space-y-2"
+      className="overflow-hidden rounded-lg border border-slate-200 bg-white shadow-xs"
     >
-      <div className="flex items-center justify-between gap-2">
-        <span id={headingId} className="sr-only">
-          {result.ok ? 'Connection test passed' : 'Connection test failed'}
-        </span>
-        <span className="text-[11px] font-medium text-slate-500">
-          {result.ok ? 'Probe passed' : 'Probe failed'} · {result.total_latency_ms} ms
-        </span>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-3.5 py-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            id={headingId}
+            className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-semibold ${pillClass}`}
+          >
+            {statusLabel}
+          </span>
+          {result.worker_id ? (
+            <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-600">
+              {result.worker_id}
+            </span>
+          ) : result.job_id ? (
+            <span className="rounded bg-amber-50 px-2 py-0.5 font-mono text-[11px] font-medium text-amber-800">
+              Queued for worker
+            </span>
+          ) : null}
+          <span className="font-mono text-[11px] text-slate-500">{result.total_latency_ms} ms</span>
+        </div>
         {onDismiss && (
           <button
             type="button"
             onClick={onDismiss}
             aria-label="Dismiss test result"
-            className="rounded p-0.5 text-slate-500 hover:bg-slate-100 hover:text-slate-700"
+            className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
           >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         )}
       </div>
-      <ul className="space-y-2">
+
+      <ul className="space-y-2.5 px-3.5 py-3">
         {result.steps.map((step, idx) => (
-          <li key={`${step.name}-${idx}`} className="flex items-start gap-2 text-xs">
-            {step.status === 'pass' && (
-              <Check className="h-4 w-4 shrink-0 text-emerald-700 mt-0.5" aria-hidden="true" />
-            )}
-            {step.status === 'warning' && (
-              <AlertTriangle
-                className="h-4 w-4 shrink-0 text-amber-700 mt-0.5"
-                aria-hidden="true"
-              />
-            )}
-            {step.status === 'fatal' && (
-              <XCircle className="h-4 w-4 shrink-0 text-rose-700 mt-0.5" aria-hidden="true" />
-            )}
-            <div className="min-w-0">
-              <div
-                className={
-                  step.status === 'warning'
-                    ? 'text-amber-900'
-                    : step.status === 'fatal'
-                      ? 'text-rose-800'
-                      : 'text-slate-700'
-                }
-              >
-                <strong className="font-semibold">{step.name}</strong> — {step.message}
+          <li
+            key={`${step.name}-${idx}`}
+            className="flex items-start justify-between gap-3 text-xs"
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              {step.status === 'pass' && (
+                <Check className="h-4 w-4 shrink-0 text-emerald-700 mt-0.5" aria-hidden="true" />
+              )}
+              {step.status === 'warning' && (
+                <AlertTriangle
+                  className="h-4 w-4 shrink-0 text-amber-600 mt-0.5"
+                  aria-hidden="true"
+                />
+              )}
+              {step.status === 'fatal' && (
+                <XCircle className="h-4 w-4 shrink-0 text-rose-600 mt-0.5" aria-hidden="true" />
+              )}
+              {step.status === 'skipped' && (
+                <Minus className="h-4 w-4 shrink-0 text-slate-400 mt-0.5" aria-hidden="true" />
+              )}
+              <div className="min-w-0">
+                <div
+                  className={
+                    step.status === 'warning'
+                      ? 'text-amber-900'
+                      : step.status === 'fatal'
+                        ? 'text-rose-800'
+                        : step.status === 'skipped'
+                          ? 'text-slate-500'
+                          : 'text-slate-700'
+                  }
+                >
+                  <strong className="font-semibold text-slate-900">{step.name}</strong> —{' '}
+                  {step.message}
+                </div>
+                {step.hint && <div className="mt-0.5 text-[11px] text-slate-500">{step.hint}</div>}
               </div>
-              {step.hint && <div className="mt-0.5 text-[11px] text-slate-600">{step.hint}</div>}
             </div>
+            {step.latency_ms != null && step.status !== 'skipped' && (
+              <span
+                className={`shrink-0 font-mono text-[11px] ${
+                  step.status === 'fatal' ? 'text-rose-600' : 'text-slate-400'
+                }`}
+              >
+                {step.latency_ms} ms
+              </span>
+            )}
           </li>
         ))}
       </ul>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/70 px-3.5 py-2">
+        <span className="text-[11px] text-slate-500">
+          Credentials unwrapped on worker only (ADR 0008)
+        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          {isPartial && onSaveWithoutLiveVerification && (
+            <OutlinedButton
+              onClick={onSaveWithoutLiveVerification}
+              disabled={retrying || savingWithoutLiveVerification}
+              className="rounded-md px-2.5 py-1 text-xs font-medium"
+            >
+              {savingWithoutLiveVerification ? 'Saving…' : 'Save without live verification'}
+            </OutlinedButton>
+          )}
+          {onRetry && (
+            <OutlinedButton
+              onClick={onRetry}
+              disabled={retrying}
+              className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold text-slate-800"
+            >
+              {retrying && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
+              Retry on Worker
+            </OutlinedButton>
+          )}
+        </div>
+      </div>
     </div>
   );
 }

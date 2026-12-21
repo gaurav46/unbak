@@ -41,6 +41,11 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
       /saved as draft v4/i,
     );
     await stewardPage.getByRole('button', { name: /submit v4 for approval/i }).click();
+    const submitDialog = stewardPage.getByRole('dialog', {
+      name: /review changes before submitting v4/i,
+    });
+    await expect(submitDialog).toBeVisible();
+    await submitDialog.getByRole('button', { name: /confirm & submit v4/i }).click();
     await expect(stewardPage.getByRole('main').getByTestId('policy-status-region')).toContainText(
       /v4 submitted for approval/i,
     );
@@ -61,6 +66,7 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
 
     // Approver approves v4 in Tab 2 -> Tab 1 receives live approval notification toast!
     await v4Card.getByRole('button', { name: /approve policy v4/i }).click();
+    await v4Card.getByRole('button', { name: /confirm approve v4/i }).click();
     await expect(v4Card.getByText('Approved', { exact: true })).toBeVisible();
     await expect(
       stewardPage.getByRole('region', {

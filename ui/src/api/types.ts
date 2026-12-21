@@ -23,6 +23,9 @@ export type UpdateSinkRequest = Schemas['UpdateSinkRequest'];
 export type TestSinkRequest = Schemas['TestSinkRequest'];
 export type ProbeStepResult = Schemas['ProbeStepResult'];
 export type ConnectionTestResponse = Schemas['ConnectionTestResponse'];
+export type ProbeJobTargetKind = Schemas['ProbeJobTargetKind'];
+export type ProbeJobStatus = Schemas['ProbeJobStatus'];
+export type ProbeJob = Schemas['ProbeJob'];
 export type SourceSnapshot = Schemas['SourceSnapshot'];
 export type DiscoveryJob = Schemas['DiscoveryJob'];
 
@@ -51,6 +54,8 @@ export type UnmaskSampleResponse = Schemas['UnmaskSampleResponse'];
 
 export type Policy = Schemas['Policy'];
 export type CreatePolicyRequest = Schemas['CreatePolicyRequest'];
+export type UpdatePolicyRequest = Schemas['UpdatePolicyRequest'];
+export type ClonePolicyRequest = Schemas['ClonePolicyRequest'];
 export type PolicyEnvironment = Schemas['PolicyEnvironment'];
 export type TargetMode = Schemas['TargetMode'];
 export type PolicyVersion = Schemas['PolicyVersion'];
@@ -62,6 +67,7 @@ export type PolicyColumnRule = Schemas['PolicyColumnRule'];
 export type PolicyRowRule = Schemas['PolicyRowRule'];
 export type ColumnAction = Schemas['ColumnAction'];
 export type PolicyExport = Schemas['PolicyExport'];
+export type ApprovalQueueEntry = Schemas['ApprovalQueueEntry'];
 export type PreviewSampleSource = Schemas['PreviewSampleSource'];
 export type PolicyPreviewRequest = Schemas['PolicyPreviewRequest'];
 export type PreviewSamplePair = Schemas['PreviewSamplePair'];
@@ -77,6 +83,7 @@ export type UpdatePipelineScheduleRequest = Schemas['UpdatePipelineScheduleReque
 export type DryRunResponse = Schemas['DryRunResponse'];
 export type StartRunRequest = Schemas['StartRunRequest'];
 export type AbortRunRequest = Schemas['AbortRunRequest'];
+export type RetryFailedPartitionsRequest = Schemas['RetryFailedPartitionsRequest'];
 export type Run = Schemas['Run'];
 export type RunStatus = Schemas['RunStatus'];
 export type RunPartition = Schemas['RunPartition'];
@@ -108,6 +115,15 @@ export type RotateSecretRequest = Schemas['RotateSecretRequest'];
 
 export type AuditEntry = Schemas['AuditEntry'];
 
+export type NotificationChannelKind = Schemas['NotificationChannelKind'];
+export type NotificationChannel = Schemas['NotificationChannel'];
+export type CreateNotificationChannelRequest = Schemas['CreateNotificationChannelRequest'];
+export type UpdateNotificationChannelRequest = Schemas['UpdateNotificationChannelRequest'];
+export type DeleteNotificationChannelResponse = Schemas['DeleteNotificationChannelResponse'];
+export type NotificationDeliveryStatus = Schemas['NotificationDeliveryStatus'];
+export type NotificationDelivery = Schemas['NotificationDelivery'];
+
 export type RealtimeEventKind = Schemas['RealtimeEventKind'];
 export type EventSeverity = Schemas['EventSeverity'];
+export type RealtimeEventRouteContext = Schemas['RealtimeEventRouteContext'];
 export type RealtimeEvent = Schemas['RealtimeEvent'];

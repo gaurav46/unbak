@@ -75,6 +75,8 @@ describe('AppShell', () => {
     const menuButton = within(signedInRegion).getByRole('button', {
       name: /account and theme menu for casey\.admin/i,
     });
+    expect(menuButton).not.toHaveAttribute('aria-label');
+    expect(menuButton).toHaveAccessibleName('Account and theme menu for casey.admin');
     expect(menuButton).toHaveAttribute('aria-expanded', 'false');
     expect(
       screen.queryByRole('dialog', { name: /account and theme menu/i }),
@@ -112,8 +114,10 @@ describe('AppShell', () => {
 
     const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
     const desktopMenuButton = within(signedInRegion).getByRole('button', {
-      name: /^account menu for casey\.admin$/i,
+      name: /^casey\.admin account menu$/i,
     });
+    expect(desktopMenuButton).not.toHaveAttribute('aria-label');
+    expect(desktopMenuButton).toHaveAccessibleName('casey.admin account menu');
     expect(desktopMenuButton).toHaveAttribute('aria-expanded', 'false');
 
     await user.click(desktopMenuButton);
@@ -139,7 +143,7 @@ describe('AppShell', () => {
 
     const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
     const desktopMenuButton = within(signedInRegion).getByRole('button', {
-      name: /^account menu for casey\.admin$/i,
+      name: /^casey\.admin account menu$/i,
     });
 
     // ArrowDown on trigger opens the menu on the first menuitem.
@@ -236,7 +240,7 @@ describe('AppShell', () => {
 
     // Moving focus to another control outside the dialog (even within Signed-in user) dismisses it.
     const desktopMenuButton = within(signedInRegion).getByRole('button', {
-      name: /^account menu for casey\.admin$/i,
+      name: /^casey\.admin account menu$/i,
     });
     act(() => {
       desktopMenuButton.focus();
@@ -288,6 +292,15 @@ describe('AppShell', () => {
       screen.queryByRole('button', { name: /scroll navigation right/i }),
     ).not.toBeInTheDocument();
   });
+
+  it('derives Catalog Explorer accessible name from native content without aria-label override or duplicate badge counts', async () => {
+    renderAppAs('alex.steward', 'connections');
+    await screen.findByTestId('catalog-drift-badge');
+
+    const catalogLink = screen.getByRole('link', { name: /catalog explorer/i });
+    expect(catalogLink).not.toHaveAttribute('aria-label');
+    expect(catalogLink).toHaveAccessibleName('Catalog Explorer 3 unresolved schema changes');
+  });
 });
 
 describe('AppShell sticky header offset', () => {
@@ -297,7 +310,7 @@ describe('AppShell sticky header offset', () => {
     document.documentElement.style.removeProperty('--app-header-offset');
   });
 
-  it('tracks sticky header height via ResizeObserver and resets on unmount', () => {
+  it('tracks sticky header height via ResizeObserver and resets on unmount', async () => {
     let observedHeight = 73;
     let resizeCallback: ResizeObserverCallback | null = null;
     const disconnect = vi.fn();
@@ -352,6 +365,7 @@ describe('AppShell sticky header offset', () => {
     });
 
     const { unmount } = renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('banner');
 
     expect(document.documentElement.style.getPropertyValue('--app-header-offset')).toBe('73px');
 
@@ -368,7 +382,7 @@ describe('AppShell sticky header offset', () => {
     expect(document.documentElement.style.getPropertyValue('--app-header-offset')).toBe('');
   });
 
-  it('sets --app-header-offset to 0px when header position is not sticky', () => {
+  it('sets --app-header-offset to 0px when header position is not sticky', async () => {
     const originalGetComputedStyle = window.getComputedStyle.bind(window);
     vi.spyOn(window, 'getComputedStyle').mockImplementation((el: Element) => {
       const style = originalGetComputedStyle(el);
@@ -379,6 +393,7 @@ describe('AppShell sticky header offset', () => {
     });
 
     const { unmount } = renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('banner');
 
     expect(document.documentElement.style.getPropertyValue('--app-header-offset')).toBe('0px');
 

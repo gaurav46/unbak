@@ -23,10 +23,16 @@ export interface InlineConfirmActionProps {
   triggerDisabled?: boolean;
   /** Label of the destructive confirm button. Defaults to "Confirm delete". */
   confirmLabel?: string;
+  /** Optional label shown on the confirm button while pending/submitting. */
+  confirmPendingLabel?: string;
   /** Label of the cancel button. Defaults to "Cancel". */
   cancelLabel?: string;
   /** Accessible group label for the inline confirmation controls. */
   confirmGroupLabel?: string;
+  /** Optional contextual warning or impact summary rendered inside the confirmation strip. */
+  confirmSummary?: ReactNode;
+  /** Optional guard invoked before opening confirmation; return false to block opening. */
+  onBeforeOpen?: () => boolean;
   /** Disables the confirm button while the deletion mutation is pending. */
   pending?: boolean;
   /** Invoked when the user confirms the destructive action. */
@@ -39,6 +45,8 @@ export interface InlineConfirmActionProps {
   triggerClassName?: string;
   confirmClassName?: string;
   cancelClassName?: string;
+  confirmGroupClassName?: string;
+  confirmActionsClassName?: string;
 }
 
 /**
@@ -57,14 +65,19 @@ export function InlineConfirmAction({
   triggerTitle,
   triggerDisabled = false,
   confirmLabel = 'Confirm delete',
+  confirmPendingLabel,
   cancelLabel = 'Cancel',
   confirmGroupLabel,
+  confirmSummary,
+  onBeforeOpen,
   pending = false,
   onConfirm,
   fallbackFocusRef,
   triggerClassName = 'inline-flex min-h-9 items-center gap-1 rounded-full border border-rose-600 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-40',
   confirmClassName = 'min-h-9 rounded-full bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50',
   cancelClassName = 'min-h-9 rounded-full border border-outline px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50',
+  confirmGroupClassName = 'inline-flex items-center gap-1.5',
+  confirmActionsClassName = 'inline-flex items-center gap-1.5 shrink-0',
 }: InlineConfirmActionProps) {
   const [uncontrolledConfirming, setUncontrolledConfirming] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -213,7 +226,12 @@ export function InlineConfirmAction({
         type="button"
         disabled={triggerDisabled}
         title={triggerTitle}
-        onClick={() => setConfirming(true)}
+        onClick={() => {
+          if (onBeforeOpen && !onBeforeOpen()) {
+            return;
+          }
+          setConfirming(true);
+        }}
         className={triggerClassName}
       >
         {triggerIcon}
@@ -222,26 +240,22 @@ export function InlineConfirmAction({
     );
   }
 
-  return (
-    // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
-    <div
-      ref={groupRef}
-      role="group"
-      aria-label={confirmGroupLabel ?? `Confirm ${triggerLabel.toLowerCase()}`}
-      onKeyDown={handleGroupKeyDown}
-      className="inline-flex items-center gap-1.5"
-    >
+  const isBusy = pending || isSubmitting;
+  const actionButtons = (
+    <>
       <button
         type="button"
-        disabled={pending || isSubmitting}
+        disabled={isBusy}
+        aria-busy={isBusy || undefined}
         onClick={handleConfirmClick}
         className={confirmClassName}
       >
-        {confirmLabel}
+        {isBusy && confirmPendingLabel ? confirmPendingLabel : confirmLabel}
       </button>
       <button
         ref={cancelRef}
         type="button"
+        disabled={isBusy}
         onClick={() => {
           confirmedRef.current = false;
           setConfirming(false);
@@ -250,6 +264,26 @@ export function InlineConfirmAction({
       >
         {cancelLabel}
       </button>
+    </>
+  );
+
+  return (
+    // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
+    <div
+      ref={groupRef}
+      role="group"
+      aria-label={confirmGroupLabel ?? `Confirm ${triggerLabel.toLowerCase()}`}
+      onKeyDown={handleGroupKeyDown}
+      className={confirmGroupClassName}
+    >
+      {confirmSummary ? (
+        <>
+          {confirmSummary}
+          <div className={confirmActionsClassName}>{actionButtons}</div>
+        </>
+      ) : (
+        actionButtons
+      )}
     </div>
   );
 }

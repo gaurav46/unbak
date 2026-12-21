@@ -35,9 +35,7 @@ test.describe('Self-service password change & server-side logout', () => {
 
     // 1st click: open desktop account menu.
     const signedInRegion = page.getByRole('region', { name: /signed-in user/i });
-    await signedInRegion
-      .getByRole('button', { name: /^account menu for morgan\.approver$/i })
-      .click();
+    await signedInRegion.getByRole('button', { name: /^morgan\.approver account menu$/i }).click();
     const accountMenu = page.getByRole('menu', { name: /^account menu$/i });
     await expect(accountMenu).toBeVisible();
 
@@ -81,9 +79,7 @@ test.describe('Self-service password change & server-side logout', () => {
     expect(curEnv?.challenge).not.toBe(newEnv?.challenge);
 
     // Sign out via account menu triggers POST /api/auth/logout.
-    await signedInRegion
-      .getByRole('button', { name: /^account menu for morgan\.approver$/i })
-      .click();
+    await signedInRegion.getByRole('button', { name: /^morgan\.approver account menu$/i }).click();
     await page
       .getByRole('menu', { name: /^account menu$/i })
       .getByRole('menuitem', { name: /sign out/i })

@@ -1,5 +1,15 @@
-import { Check, CheckCircle2, Copy, KeyRound, Plus, Terminal, X } from 'lucide-react';
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  Copy,
+  KeyRound,
+  Plus,
+  Terminal,
+  X,
+} from 'lucide-react';
+import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { errorMessage } from '../api/client';
 import { useApiTokens, useCreateApiToken, useRevokeApiToken } from '../api/hooks';
 import type { ApiTokenStatus, ApiTokenSummary, CreateApiTokenResponse } from '../api/types';
@@ -11,7 +21,7 @@ import { ModalDialog } from '../components/ModalDialog';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
-import { formatRoleLabel, useCurrentUser } from '../context/SessionContext';
+import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 
 const TTL_PRESETS = [
   { days: 7, label: '7 days' },
@@ -22,6 +32,8 @@ const TTL_PRESETS = [
 ] as const;
 
 const MAX_ACTIVE_TOKENS = 25;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const EXPIRING_SOON_DAYS = 14;
 
 function initials(name: string): string {
   return name
@@ -43,14 +55,33 @@ function formatDate(iso: string): string {
   });
 }
 
-function formatExpiry(tok: ApiTokenSummary): string {
+interface ExpiryInfo {
+  label: string;
+  expiringSoon: boolean;
+}
+
+function getExpiryInfo(tok: ApiTokenSummary, nowMs = Date.now()): ExpiryInfo {
   const formatted = formatDate(tok.expires_at);
-  if (tok.status !== 'active') return formatted;
-  const createdMs = Date.parse(tok.created_at);
+  if (tok.status !== 'active') {
+    return { label: formatted, expiringSoon: false };
+  }
   const expiresMs = Date.parse(tok.expires_at);
-  if (Number.isNaN(createdMs) || Number.isNaN(expiresMs)) return formatted;
-  const days = Math.max(1, Math.round((expiresMs - createdMs) / (24 * 3600 * 1000)));
-  return `${formatted} (${days}d)`;
+  if (Number.isNaN(expiresMs)) {
+    return { label: formatted, expiringSoon: false };
+  }
+  const remainingMs = expiresMs - nowMs;
+  if (remainingMs < MS_PER_DAY) {
+    return { label: `${formatted} (<1d left)`, expiringSoon: true };
+  }
+  const remainingDays = Math.floor(remainingMs / MS_PER_DAY);
+  return {
+    label: `${formatted} (${remainingDays}d left)`,
+    expiringSoon: remainingDays <= EXPIRING_SOON_DAYS,
+  };
+}
+
+export function formatExpiry(tok: ApiTokenSummary, nowMs = Date.now()): string {
+  return getExpiryInfo(tok, nowMs).label;
 }
 
 function TokenStatusBadge({ status }: { status: ApiTokenStatus }) {
@@ -75,12 +106,110 @@ function TokenStatusBadge({ status }: { status: ApiTokenStatus }) {
   );
 }
 
-function buildTokenFileSnippet(accessToken: string): string {
-  return `printf '%s\\n' '${accessToken}' > ~/.unbak-token && chmod 600 ~/.unbak-token && unbak-worker --token-file ~/.unbak-token`;
+const FALLBACK_SERVER_URL = 'http://127.0.0.1:8080';
+
+function defaultServerUrl(): string {
+  if (
+    typeof window !== 'undefined' &&
+    window.location?.origin &&
+    window.location.origin !== 'null'
+  ) {
+    return window.location.origin;
+  }
+  return FALLBACK_SERVER_URL;
+}
+
+type ServerUrlValidation = { ok: true; url: string } | { ok: false; error: string };
+
+function hasControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Loopback hosts never leave this machine, so a token sent to them over plain HTTP is not exposed
+ * on the network. `hostname` comes from a parsed URL, which already lowercases names and normalises
+ * IPv4 shorthand (`127.1`) and IPv6 (`[::1]`).
+ */
+function isLoopbackHostname(hostname: string): boolean {
+  if (hostname === 'localhost' || hostname.endsWith('.localhost')) return true;
+  if (hostname === '[::1]') return true;
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname);
+}
+
+const PLAIN_HTTP_REMOTE_ERROR =
+  'Use https:// for remote servers: plain http:// would send your API token unencrypted. ' +
+  'http:// is only allowed for localhost and 127.0.0.1.';
+
+export function validateServerUrl(raw: string): ServerUrlValidation {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Enter a server URL starting with https://.' };
+  }
+  if (hasControlCharacters(trimmed) || /[\s'"`\\]/.test(trimmed)) {
+    return {
+      ok: false,
+      error: 'Server URL must not contain quotes, whitespace, or control characters.',
+    };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      error: 'Enter a valid http:// or https:// origin (for example https://unbak.example.com).',
+    };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      ok: false,
+      error: 'Server URL must use http:// or https://.',
+    };
+  }
+  if (parsed.origin === 'null' || !parsed.hostname) {
+    return {
+      ok: false,
+      error: 'Enter a valid http:// or https:// origin (for example https://unbak.example.com).',
+    };
+  }
+  if (parsed.protocol === 'http:' && !isLoopbackHostname(parsed.hostname)) {
+    return { ok: false, error: PLAIN_HTTP_REMOTE_ERROR };
+  }
+  if (parsed.username || parsed.password) {
+    return {
+      ok: false,
+      error: 'Server URL must not include embedded credentials.',
+    };
+  }
+  if ((parsed.pathname && !/^\/+$/.test(parsed.pathname)) || parsed.search || parsed.hash) {
+    return {
+      ok: false,
+      error: 'Enter an origin URL without a path, query string, or fragment.',
+    };
+  }
+  return { ok: true, url: parsed.origin.replace(/\/+$/, '') };
+}
+
+export function buildTokenFileSnippet(accessToken: string, serverUrl: string): string {
+  const normalizedUrl = serverUrl.replace(/\/+$/, '');
+  return `printf '%s\\n' '${accessToken}' > ~/.unbak-token && chmod 600 ~/.unbak-token && unbak-worker --server-url '${normalizedUrl}' --token-file ~/.unbak-token`;
+}
+
+export function buildCurlExampleSnippet(accessToken: string, serverUrl: string): string {
+  const normalizedUrl = serverUrl.replace(/\/+$/, '');
+  return `curl -fsS -H 'Authorization: Bearer ${accessToken}' '${normalizedUrl}/api/auth/me'`;
 }
 
 export function AccountScreen() {
   const user = useCurrentUser();
+  const { hasPermission } = useSession();
+  const canExecuteRuns = hasPermission('runs:execute');
   const announce = useLiveAnnounce();
   const tokensQuery = useApiTokens();
   const createToken = useCreateApiToken();
@@ -91,14 +220,27 @@ export function AccountScreen() {
   const [expiresInDays, setExpiresInDays] = useState<(typeof TTL_PRESETS)[number]['days']>(90);
   const [formError, setFormError] = useState<string | null>(null);
   const [revealedToken, setRevealedToken] = useState<CreateApiTokenResponse | null>(null);
-  const [copiedMode, setCopiedMode] = useState<'token' | 'snippet' | null>(null);
+  const [serverUrl, setServerUrl] = useState<string>(defaultServerUrl);
+  const [copiedMode, setCopiedMode] = useState<'token' | 'worker' | 'curl' | null>(null);
+  const [hasCopied, setHasCopied] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
+  const [confirmingDismiss, setConfirmingDismiss] = useState(false);
+  const [permissionsExpanded, setPermissionsExpanded] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
 
   const modalTitleId = useId();
   const modalDescId = useId();
+  const serverUrlInputId = useId();
+  const serverUrlHintId = useId();
+  const serverUrlErrorId = useId();
+  const serverUrlValidation = validateServerUrl(serverUrl);
+  const permissionsListId = useId();
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const copyButtonRef = useRef<HTMLButtonElement | null>(null);
+  const revealedTokenRef = useRef<HTMLElement | null>(null);
+  const dismissButtonRef = useRef<HTMLButtonElement | null>(null);
+  const keepOpenButtonRef = useRef<HTMLButtonElement | null>(null);
   const tokensHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const restoreModalFocusRef = useRef(true);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -114,10 +256,39 @@ export function AccountScreen() {
     };
   }, []);
 
+  useEffect(() => {
+    if (confirmingDismiss) {
+      keepOpenButtonRef.current?.focus();
+    }
+  }, [confirmingDismiss]);
+
   const tokens = tokensQuery.data ?? [];
   const activeCount = tokens.filter((t) => t.status === 'active').length;
   const atLimit = activeCount >= MAX_ACTIVE_TOKENS;
   const permCount = user.permissions.length;
+
+  function clearRevealedToken() {
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setRevealedToken(null);
+    setCopiedMode(null);
+    setHasCopied(false);
+    setCopyError(null);
+    setConfirmingDismiss(false);
+  }
+
+  function selectRevealedTokenText() {
+    const el = revealedTokenRef.current;
+    if (!el || typeof window === 'undefined' || typeof document === 'undefined') return;
+    const selection = window.getSelection();
+    if (!selection) return;
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
 
   function openCreateDialog() {
     setFormError(null);
@@ -154,8 +325,16 @@ export function AccountScreen() {
           if (!mountedRef.current) return;
           restoreModalFocusRef.current = false;
           setCreateOpen(false);
+          if (copyTimerRef.current !== null) {
+            clearTimeout(copyTimerRef.current);
+            copyTimerRef.current = null;
+          }
           setRevealedToken(created);
+          setServerUrl(defaultServerUrl());
           setCopiedMode(null);
+          setHasCopied(false);
+          setCopyError(null);
+          setConfirmingDismiss(false);
           announce(`Personal API token ${created.token.name} created. Copy it now.`);
           window.requestAnimationFrame(() => {
             if (mountedRef.current) {
@@ -171,29 +350,100 @@ export function AccountScreen() {
     );
   }
 
-  function handleCopy(mode: 'token' | 'snippet') {
+  async function handleCopy(mode: 'token' | 'worker' | 'curl') {
     if (!revealedToken) return;
-    const text =
-      mode === 'snippet'
-        ? buildTokenFileSnippet(revealedToken.access_token)
-        : revealedToken.access_token;
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(text).catch(() => {});
+    let text: string;
+    let label: string;
+    if (mode === 'token') {
+      text = revealedToken.access_token;
+      label = 'API token copied to clipboard.';
+    } else {
+      if (!serverUrlValidation.ok) return;
+      if (mode === 'worker') {
+        if (!canExecuteRuns) return;
+        text = buildTokenFileSnippet(revealedToken.access_token, serverUrlValidation.url);
+        label = 'Worker snippet copied to clipboard.';
+      } else {
+        text = buildCurlExampleSnippet(revealedToken.access_token, serverUrlValidation.url);
+        label = 'REST API curl example copied to clipboard.';
+      }
     }
-    setCopiedMode(mode);
-    const label =
-      mode === 'snippet'
-        ? 'Worker --token-file snippet copied to clipboard.'
-        : 'API token copied to clipboard.';
-    announce(label);
+
     if (copyTimerRef.current !== null) {
       clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
     }
+
+    const writeText =
+      typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function'
+        ? navigator.clipboard.writeText.bind(navigator.clipboard)
+        : null;
+
+    if (!writeText) {
+      setCopiedMode(null);
+      const failureMsg =
+        'Clipboard unavailable. Select and copy the token below before dismissing.';
+      setCopyError(failureMsg);
+      selectRevealedTokenText();
+      announce(failureMsg);
+      return;
+    }
+
+    try {
+      await writeText(text);
+    } catch {
+      if (!mountedRef.current) return;
+      setCopiedMode(null);
+      const failureMsg =
+        'Clipboard unavailable. Select and copy the token below before dismissing.';
+      setCopyError(failureMsg);
+      selectRevealedTokenText();
+      announce(failureMsg);
+      return;
+    }
+
+    if (!mountedRef.current) return;
+    setCopyError(null);
+    setHasCopied(true);
+    setConfirmingDismiss(false);
+    setCopiedMode(mode);
+    announce(label);
     copyTimerRef.current = setTimeout(() => {
       if (mountedRef.current) {
         setCopiedMode(null);
       }
     }, 1800);
+  }
+
+  function handleDismissBanner() {
+    if (hasCopied) {
+      clearRevealedToken();
+      tokensHeadingRef.current?.focus();
+      return;
+    }
+    setConfirmingDismiss(true);
+  }
+
+  function handleCancelDismiss() {
+    setConfirmingDismiss(false);
+    window.requestAnimationFrame(() => {
+      if (mountedRef.current) {
+        dismissButtonRef.current?.focus();
+      }
+    });
+  }
+
+  function handleConfirmDismiss() {
+    clearRevealedToken();
+    tokensHeadingRef.current?.focus();
+  }
+
+  function handleDismissGroupKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key === 'Escape' && !event.defaultPrevented) {
+      event.preventDefault();
+      event.stopPropagation();
+      handleCancelDismiss();
+    }
   }
 
   async function handleRevoke(tok: ApiTokenSummary) {
@@ -203,7 +453,7 @@ export function AccountScreen() {
       await revokeToken.mutateAsync(tok.id);
       if (!mountedRef.current) return;
       if (revealedToken?.token.id === tok.id) {
-        setRevealedToken(null);
+        clearRevealedToken();
       }
       const msg = `Revoked API token "${tok.name}".`;
       announce(msg);
@@ -222,33 +472,87 @@ export function AccountScreen() {
       {/* User identity card */}
       <section
         aria-label="Account profile"
-        className="rounded-2xl border border-outline-variant bg-surface px-6 py-4 shadow-sm flex flex-wrap items-center justify-between gap-4"
+        className="rounded-2xl border border-outline-variant bg-surface px-6 py-5 shadow-sm space-y-4"
       >
-        <div className="flex items-center gap-3.5 min-w-0">
-          <div
-            aria-hidden="true"
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-sky-50 text-sky-800 font-semibold text-sm border border-sky-200"
-          >
-            {initials(user.username)}
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div
+              aria-hidden="true"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-sky-50 text-sky-800 font-semibold text-sm border border-sky-200"
+            >
+              {initials(user.username)}
+            </div>
+            <div className="flex items-center gap-2.5 flex-wrap min-w-0">
+              <span className="text-sm font-semibold text-on-surface truncate">
+                {user.username}
+              </span>
+              <ul aria-label="Assigned roles" className="flex flex-wrap items-center gap-1.5">
+                {user.roles.map((role) => (
+                  <li
+                    key={role}
+                    className="rounded-full border border-outline-variant bg-surface-container-low px-2.5 py-0.5 text-xs font-medium text-on-surface-variant"
+                  >
+                    {formatRoleLabel(role)}
+                  </li>
+                ))}
+              </ul>
+            </div>
           </div>
-          <div className="flex items-center gap-2.5 flex-wrap min-w-0">
-            <span className="text-sm font-semibold text-on-surface truncate">{user.username}</span>
-            <ul aria-label="Assigned roles" className="flex flex-wrap items-center gap-1.5">
-              {user.roles.map((role) => (
-                <li
-                  key={role}
-                  className="rounded-full border border-outline-variant bg-surface-container-low px-2.5 py-0.5 text-xs font-medium text-on-surface-variant"
-                >
-                  {formatRoleLabel(role)}
-                </li>
-              ))}
-            </ul>
-          </div>
+          {canExecuteRuns ? (
+            <span className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-100 px-2.5 py-0.5 text-xs font-medium text-emerald-900">
+              Worker eligible (runs:execute)
+            </span>
+          ) : (
+            <span className="inline-flex items-center rounded-full border border-outline-variant bg-surface-container-low px-2.5 py-0.5 text-xs font-medium text-on-surface-variant">
+              REST API only (no runs:execute)
+            </span>
+          )}
         </div>
-        <p className="text-xs text-on-surface-variant">
-          Tokens inherit your {permCount} effective {permCount === 1 ? 'permission' : 'permissions'}{' '}
-          (ML-DSA-65 signed)
-        </p>
+
+        <div className="border-t border-outline-variant pt-4">
+          <button
+            type="button"
+            aria-expanded={permissionsExpanded}
+            aria-controls={permissionsListId}
+            onClick={() => setPermissionsExpanded((open) => !open)}
+            className="w-full flex items-center justify-between gap-2 text-left text-xs font-medium text-on-surface-variant hover:text-on-surface transition-colors"
+          >
+            <span>
+              Tokens inherit your {permCount} effective{' '}
+              {permCount === 1 ? 'permission' : 'permissions'} (ML-DSA-65 signed)
+            </span>
+            <ChevronDown
+              className={`h-4 w-4 shrink-0 text-on-surface-variant transition-transform ${
+                permissionsExpanded ? 'rotate-180' : ''
+              }`}
+              aria-hidden="true"
+            />
+          </button>
+
+          {permissionsExpanded && (
+            <div id={permissionsListId} className="mt-3">
+              {user.permissions.length > 0 ? (
+                <ul
+                  aria-label="Effective permissions"
+                  className="flex flex-wrap items-center gap-2"
+                >
+                  {user.permissions.map((permission) => (
+                    <li
+                      key={permission}
+                      className="rounded-md border border-outline-variant bg-surface-container px-2.5 py-1 font-mono text-xs text-on-surface-variant"
+                    >
+                      {permission}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-xs text-on-surface-variant">
+                  No effective permissions assigned.
+                </p>
+              )}
+            </div>
+          )}
+        </div>
       </section>
 
       {/* Personal API Tokens card */}
@@ -267,8 +571,8 @@ export function AccountScreen() {
               Personal API Tokens
             </h2>
             <p className="text-xs text-on-surface-variant mt-0.5">
-              Create named bearer tokens for unbak-worker and CLI scripts ({activeCount}/
-              {MAX_ACTIVE_TOKENS} active)
+              Create named bearer tokens for unbak-worker (requires runs:execute) and REST API
+              clients ({activeCount}/{MAX_ACTIVE_TOKENS} active)
             </p>
           </div>
           <ActionButton
@@ -301,31 +605,61 @@ export function AccountScreen() {
           {revealedToken && (
             <div
               data-testid="one-time-token-banner"
-              className="rounded-xl border border-emerald-300 bg-emerald-50 p-4 space-y-3"
+              className={`rounded-xl border p-4 space-y-3 ${
+                copyError ? 'border-amber-300 bg-amber-50' : 'border-emerald-300 bg-emerald-50'
+              }`}
             >
               <div className="flex items-start justify-between gap-3">
-                <div className="flex items-center gap-2 text-xs font-semibold text-emerald-900">
-                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+                <div
+                  className={`flex items-center gap-2 text-xs font-semibold ${
+                    copyError ? 'text-amber-950' : 'text-emerald-900'
+                  }`}
+                >
+                  {copyError ? (
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-800" aria-hidden="true" />
+                  ) : (
+                    <CheckCircle2
+                      className="h-4 w-4 shrink-0 text-emerald-700"
+                      aria-hidden="true"
+                    />
+                  )}
                   <span>
-                    Token created: {revealedToken.token.name} · Copy now, it will not be shown again
+                    Token created: <span className="font-mono">{revealedToken.token.name}</span> ·
+                    Copy now, it will not be shown again
                   </span>
                 </div>
                 <button
+                  ref={dismissButtonRef}
                   type="button"
                   aria-label="Dismiss new token banner"
-                  onClick={() => setRevealedToken(null)}
-                  className="rounded-md p-1 text-emerald-900 hover:bg-emerald-100"
+                  onClick={handleDismissBanner}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors ${
+                    copyError
+                      ? 'text-amber-900 hover:bg-amber-100'
+                      : 'text-emerald-900 hover:bg-emerald-100'
+                  }`}
                 >
-                  <X className="h-4 w-4" aria-hidden="true" />
+                  <span>Dismiss</span>
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
               </div>
+
+              {copyError && (
+                <p role="alert" className="text-xs font-medium text-amber-900">
+                  {copyError}
+                </p>
+              )}
+
               <div className="flex flex-wrap items-center gap-2.5">
                 <ScrollableRegion
                   axis="x"
                   ariaLabel="New personal API token value"
-                  className="flex-1 min-w-[min(240px,100%)] max-w-full rounded-lg border border-emerald-200 bg-white px-3 py-2"
+                  className={`flex-1 min-w-[min(240px,100%)] max-w-full rounded-lg border bg-white px-3 py-2 ${
+                    copyError ? 'border-amber-300' : 'border-emerald-200'
+                  }`}
                 >
                   <code
+                    ref={revealedTokenRef}
                     data-testid="revealed-token-value"
                     className="block whitespace-nowrap text-xs font-mono text-slate-900 select-all"
                   >
@@ -334,8 +668,8 @@ export function AccountScreen() {
                 </ScrollableRegion>
                 <OutlinedButton
                   ref={copyButtonRef}
-                  onClick={() => handleCopy('token')}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium"
+                  onClick={() => void handleCopy('token')}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium whitespace-nowrap"
                 >
                   {copiedMode === 'token' ? (
                     <>
@@ -349,23 +683,140 @@ export function AccountScreen() {
                     </>
                   )}
                 </OutlinedButton>
-                <OutlinedButton
-                  onClick={() => handleCopy('snippet')}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium"
-                >
-                  {copiedMode === 'snippet' ? (
-                    <>
-                      <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
-                      Copied
-                    </>
-                  ) : (
-                    <>
-                      <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
-                      Copy --token-file snippet
-                    </>
-                  )}
-                </OutlinedButton>
               </div>
+
+              <div
+                className={`border-t pt-3 flex flex-wrap items-start gap-2.5 ${
+                  copyError ? 'border-amber-200' : 'border-emerald-200'
+                }`}
+              >
+                <div className="flex-1 min-w-[240px]">
+                  <label
+                    htmlFor={serverUrlInputId}
+                    className={`block text-xs font-medium mb-1 ${
+                      copyError ? 'text-amber-950' : 'text-emerald-900'
+                    }`}
+                  >
+                    Server URL
+                  </label>
+                  <TextInput
+                    id={serverUrlInputId}
+                    type="url"
+                    value={serverUrl}
+                    onChange={(e) => {
+                      setServerUrl(e.target.value);
+                      if (copiedMode === 'worker' || copiedMode === 'curl') {
+                        setCopiedMode(null);
+                      }
+                    }}
+                    aria-invalid={!serverUrlValidation.ok}
+                    aria-describedby={serverUrlValidation.ok ? serverUrlHintId : serverUrlErrorId}
+                    className={`w-full rounded-lg px-3 py-1.5 text-xs font-mono ${
+                      serverUrlValidation.ok ? '' : 'border-rose-600'
+                    }`}
+                  />
+                  {serverUrlValidation.ok ? (
+                    <p
+                      id={serverUrlHintId}
+                      className={`mt-1 text-[11px] ${
+                        copyError ? 'text-amber-900' : 'text-emerald-800'
+                      }`}
+                    >
+                      {canExecuteRuns
+                        ? 'Included as --server-url in copied snippets; edit if workers reach a different host.'
+                        : 'Used as the base URL in copied curl examples; edit if clients reach a different host.'}
+                    </p>
+                  ) : (
+                    <p
+                      id={serverUrlErrorId}
+                      role="alert"
+                      className="mt-1 text-[11px] font-medium text-rose-800"
+                    >
+                      {serverUrlValidation.error}
+                    </p>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2 sm:pt-5">
+                  {canExecuteRuns && (
+                    <OutlinedButton
+                      onClick={() => void handleCopy('worker')}
+                      disabled={!serverUrlValidation.ok}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium whitespace-nowrap"
+                    >
+                      {copiedMode === 'worker' ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
+                          Copy worker snippet
+                        </>
+                      )}
+                    </OutlinedButton>
+                  )}
+                  <OutlinedButton
+                    onClick={() => void handleCopy('curl')}
+                    disabled={!serverUrlValidation.ok}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium whitespace-nowrap"
+                  >
+                    {copiedMode === 'curl' ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                        Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                        Copy curl example
+                      </>
+                    )}
+                  </OutlinedButton>
+                </div>
+              </div>
+
+              {!canExecuteRuns && (
+                <p
+                  data-testid="worker-permission-notice"
+                  className="rounded-lg border border-emerald-200 bg-white px-3 py-2 text-xs text-on-surface-variant"
+                >
+                  Running <code className="font-mono text-[11px]">unbak-worker</code> requires the{' '}
+                  <code className="font-mono text-[11px]">runs:execute</code> permission (Operator
+                  or Admin role). This token can still authenticate REST API requests permitted by
+                  your role.
+                </p>
+              )}
+
+              {confirmingDismiss && (
+                // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
+                <div
+                  role="group"
+                  aria-label="Confirm dismissing uncopied token"
+                  onKeyDown={handleDismissGroupKeyDown}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-100/60 px-3 py-2.5 text-xs text-amber-950"
+                >
+                  <p className="font-medium">
+                    You have not copied this token yet. Once dismissed, it cannot be viewed again.
+                  </p>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <OutlinedButton
+                      ref={keepOpenButtonRef}
+                      onClick={handleCancelDismiss}
+                      className="h-8 rounded-full px-3 text-xs font-medium"
+                    >
+                      Keep open
+                    </OutlinedButton>
+                    <button
+                      type="button"
+                      onClick={handleConfirmDismiss}
+                      className="h-8 rounded-full bg-rose-600 px-3 text-xs font-semibold text-white hover:bg-rose-700 transition-colors"
+                    >
+                      Dismiss anyway
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -384,7 +835,7 @@ export function AccountScreen() {
             <EmptyState
               icon={KeyRound}
               title="No personal API tokens yet"
-              description="Create a named ML-DSA-65 token to authenticate unbak-worker or CLI automation without re-logging in every 12 hours."
+              description="Create a named ML-DSA-65 token to authenticate unbak-worker (requires runs:execute) or REST API clients without re-logging in every 12 hours."
               action={
                 <ActionButton
                   type="button"
@@ -424,6 +875,7 @@ export function AccountScreen() {
                 <tbody className="divide-y divide-outline-variant text-sm">
                   {tokens.map((tok) => {
                     const isInactive = tok.status !== 'active';
+                    const expiry = getExpiryInfo(tok);
                     return (
                       <tr
                         key={tok.id}
@@ -444,7 +896,18 @@ export function AccountScreen() {
                           {tok.pqc_key_id ?? '—'}
                         </td>
                         <td className="py-4 px-4 text-slate-500">{formatDate(tok.created_at)}</td>
-                        <td className="py-4 px-4 text-slate-500">{formatExpiry(tok)}</td>
+                        <td className="py-4 px-4">
+                          {expiry.expiringSoon ? (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-medium text-amber-700">{expiry.label}</span>
+                              <span className="inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                                Expiring soon
+                              </span>
+                            </div>
+                          ) : (
+                            <span className="text-slate-500">{expiry.label}</span>
+                          )}
+                        </td>
                         <td className="py-4 px-4">
                           <TokenStatusBadge status={tok.status} />
                         </td>

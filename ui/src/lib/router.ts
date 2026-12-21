@@ -1,9 +1,10 @@
 import type { RealtimeEvent } from '../api/types';
-import type { ScreenId } from '../components/AppShell';
+import type { ScreenId } from './screenMeta';
 
 export type AccessTab = 'users' | 'roles';
 export type CatalogView = 'tree' | 'changes';
 export type ClassificationTab = 'queue' | 'rules';
+export type SecurityTab = 'audit' | 'pqc' | 'notifications';
 
 const MAX_ROUTE_PARAM_LENGTH = 256;
 
@@ -18,7 +19,7 @@ interface RouteParams {
   pipelineId?: string;
   userId?: string;
   roleId?: string;
-  tab?: AccessTab | ClassificationTab;
+  tab?: AccessTab | ClassificationTab | SecurityTab;
   view?: CatalogView;
 }
 
@@ -60,10 +61,10 @@ const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]>
   classifications: ['tab', 'connectionId', 'snapshotId', 'table', 'column'],
   policies: ['policyId', 'table'],
   approvals: ['policyId', 'versionId'],
-  pipelines: ['runId', 'pipelineId'],
+  pipelines: ['runId', 'pipelineId', 'policyId'],
   keys: [],
   users: ['tab', 'userId', 'roleId'],
-  security: [],
+  security: ['tab'],
   account: [],
 };
 
@@ -82,6 +83,7 @@ const VALID_SCREENS = new Set<ScreenId>([
 
 const VALID_ACCESS_TABS = new Set<AccessTab>(['users', 'roles']);
 const VALID_CLASSIFICATION_TABS = new Set<ClassificationTab>(['queue', 'rules']);
+const VALID_SECURITY_TABS = new Set<SecurityTab>(['audit', 'pqc', 'notifications']);
 const VALID_CATALOG_VIEWS = new Set<CatalogView>(['tree', 'changes']);
 
 export function isScreenId(value: string): value is ScreenId {
@@ -141,6 +143,8 @@ export function parseRoute(
         VALID_CLASSIFICATION_TABS.has(raw as ClassificationTab)
       ) {
         params.tab = raw as ClassificationTab;
+      } else if (screen === 'security' && VALID_SECURITY_TABS.has(raw as SecurityTab)) {
+        params.tab = raw as SecurityTab;
       }
     } else if (key === 'view') {
       if (VALID_CATALOG_VIEWS.has(raw as CatalogView)) {
@@ -220,17 +224,26 @@ export function isModifiedClick(event: {
 }
 
 /**
- * Build a deep-link {@link AppRoute} from a server-pushed {@link RealtimeEvent}, preserving
- * `event.screen`, `event.resource_id`, and `event.parent_id`.
+ * Build a deep-link {@link AppRoute} from a server-pushed {@link RealtimeEvent}, preferring typed
+ * `event.route_context` metadata before falling back to safe legacy `resource_id`/`parent_id`
+ * mappings.
  */
 export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
   if (!isScreenId(event.screen)) return null;
   const screen = event.screen;
   const resourceId = cleanParam(event.resource_id);
   const parentId = cleanParam(event.parent_id);
+  const ctx = event.route_context ?? undefined;
+  const ctxConnectionId = cleanParam(ctx?.connection_id);
+  const ctxSnapshotId = cleanParam(ctx?.snapshot_id);
+  const ctxTable = cleanParam(ctx?.table);
+  const ctxColumn = cleanParam(ctx?.column);
 
   switch (screen) {
     case 'connections':
+      if (ctxConnectionId) {
+        return { screen: 'connections', params: { connectionId: ctxConnectionId } };
+      }
       if (
         (event.kind === 'snapshot_discovered' || event.kind === 'discovery_job_updated') &&
         parentId
@@ -242,15 +255,32 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
       }
       return { screen: 'connections', params: {} };
 
-    case 'catalog':
+    case 'catalog': {
+      if (event.kind === 'catalog_doc_updated' || event.resource_kind === 'doc') {
+        const table = ctxTable ?? parentId;
+        return {
+          screen: 'catalog',
+          params: {
+            ...(ctxConnectionId ? { connectionId: ctxConnectionId } : {}),
+            ...(ctxSnapshotId ? { snapshotId: ctxSnapshotId } : {}),
+            ...(table ? { table } : {}),
+          },
+        };
+      }
+      const isSnapshotEvent =
+        event.kind === 'schema_drift_detected' || event.resource_kind === 'snapshot';
+      const connectionId = ctxConnectionId ?? (isSnapshotEvent ? parentId : undefined);
+      const snapshotId = ctxSnapshotId ?? (isSnapshotEvent ? resourceId : undefined);
       return {
         screen: 'catalog',
         params: {
-          ...(parentId ? { connectionId: parentId } : {}),
-          ...(resourceId ? { snapshotId: resourceId } : {}),
+          ...(connectionId ? { connectionId } : {}),
+          ...(snapshotId ? { snapshotId } : {}),
+          ...(ctxTable ? { table: ctxTable } : {}),
           ...(event.kind === 'schema_drift_detected' ? { view: 'changes' as const } : {}),
         },
       };
+    }
 
     case 'classifications':
       if (
@@ -267,13 +297,20 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
       return {
         screen: 'classifications',
         params: {
-          ...(parentId ? { snapshotId: parentId } : {}),
+          ...(ctxConnectionId ? { connectionId: ctxConnectionId } : {}),
+          ...(ctxSnapshotId ? { snapshotId: ctxSnapshotId } : {}),
+          ...(ctxTable ? { table: ctxTable } : {}),
+          ...(ctxColumn ? { column: ctxColumn } : {}),
         },
       };
 
     case 'policies': {
       const policyId =
-        event.kind === 'policy_created' || event.resource_kind === 'policy'
+        event.kind === 'policy_created' ||
+        event.kind === 'policy_updated' ||
+        event.kind === 'policy_archived' ||
+        event.kind === 'policy_restored' ||
+        event.resource_kind === 'policy'
           ? resourceId
           : (parentId ?? resourceId);
       return {

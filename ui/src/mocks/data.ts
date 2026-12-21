@@ -15,6 +15,8 @@ import type {
   Connection,
   DiscoveryJob,
   LineageEdge,
+  NotificationChannel,
+  NotificationDelivery,
   Permission,
   PermissionInfo,
   PermissionOverride,
@@ -75,6 +77,8 @@ const ID = {
   schemaChange: 21,
   apiToken: 22,
   rulePack: 23,
+  notificationChannel: 24,
+  notificationDelivery: 25,
 } as const;
 export { ID as MOCK_ID_KIND };
 
@@ -211,6 +215,14 @@ export const PERMISSION_CATALOG: readonly PermissionInfo[] = [
       'Create, edit, and delete custom roles and customize granular permission matrices.',
     high_risk: true,
   },
+  {
+    permission: 'notifications:manage',
+    category: 'Administration',
+    label: 'Manage Alert Channels & Webhooks',
+    description:
+      'Configure outbound Slack and HTTPS webhook alert channels, send test notifications, and inspect delivery logs.',
+    high_risk: false,
+  },
 ];
 
 const PERMISSION_ORDER = new Map<Permission, number>(
@@ -243,6 +255,7 @@ function createInitialRoles(): RoleRecord[] {
         'audit:read',
         'users:manage',
         'roles:manage',
+        'notifications:manage',
       ],
       user_count: 1,
       created_at: created,
@@ -301,6 +314,7 @@ function createInitialRoles(): RoleRecord[] {
         'pipelines:manage',
         'pipelines:dry_run',
         'runs:execute',
+        'notifications:manage',
       ],
       user_count: 1,
       created_at: created,
@@ -618,9 +632,9 @@ const OPERATOR = mockUserByUsername('riley.operator').id;
 // Connections, sinks, snapshots
 // ---------------------------------------------------------------------------------------------
 
-const CONN_CLINICAL = mockId(ID.connection, 1);
+export const CONN_CLINICAL = mockId(ID.connection, 1);
 export const CONN_CLAIMS = mockId(ID.connection, 2);
-const SINK_CLICKHOUSE = mockId(ID.sink, 1);
+export const SINK_CLICKHOUSE = mockId(ID.sink, 1);
 export const SINK_ICEBERG = mockId(ID.sink, 2);
 export const SNAP_CLINICAL_FULL = mockId(ID.snapshot, 1);
 const SNAP_CLINICAL_DIFF = mockId(ID.snapshot, 2);
@@ -1057,6 +1071,8 @@ export interface MockState {
   runs: Run[];
   reports: ComplianceReport[];
   lineage: LineageEdge[];
+  notificationChannels: NotificationChannel[];
+  notificationDeliveries: NotificationDelivery[];
   auditCount: number;
 }
 
@@ -1526,8 +1542,11 @@ export function createInitialMockState(): MockState {
       sink_id: SINK_CLICKHOUSE,
       latest_version: 3,
       latest_version_state: 'in_review',
+      latest_approved_version: 2,
       created_by: STEWARD,
       created_at: '2026-11-10T09:00:00Z',
+      archived_at: null,
+      archived_by: null,
     },
     {
       id: POLICY_CLAIMS,
@@ -1539,8 +1558,11 @@ export function createInitialMockState(): MockState {
       sink_id: SINK_ICEBERG,
       latest_version: 2,
       latest_version_state: 'in_review',
+      latest_approved_version: 1,
       created_by: MORGAN,
       created_at: '2026-11-12T09:00:00Z',
+      archived_at: null,
+      archived_by: null,
     },
     {
       id: POLICY_PROD,
@@ -1552,8 +1574,26 @@ export function createInitialMockState(): MockState {
       sink_id: SINK_CLICKHOUSE,
       latest_version: 1,
       latest_version_state: 'draft',
+      latest_approved_version: null,
       created_by: STEWARD,
       created_at: '2026-11-20T09:00:00Z',
+      archived_at: null,
+      archived_by: null,
+    },
+    {
+      id: '44444444-4444-4444-4444-444444444404',
+      name: 'Legacy Billing Masking',
+      description: 'Retired billing mask retained for historical compliance audit',
+      environment: 'lower-env',
+      target_mode: 'raw',
+      connection_id: CONN_CLINICAL,
+      sink_id: SINK_CLICKHOUSE,
+      latest_version: 1,
+      latest_version_state: 'approved',
+      created_by: STEWARD,
+      created_at: '2026-10-01T09:00:00Z',
+      archived_at: '2026-11-25T16:30:00Z',
+      archived_by: STEWARD,
     },
   ];
 
@@ -1572,6 +1612,15 @@ export function createInitialMockState(): MockState {
     version(4, POLICY_CLAIMS, 1, CLAIMS_V1, 'approved', STEWARD, '2026-11-12T10:00:00Z'),
     version(5, POLICY_CLAIMS, 2, CLAIMS_V2, 'in_review', MORGAN, '2026-12-04T10:00:00Z'),
     version(6, POLICY_PROD, 1, PROD_V1, 'draft', STEWARD, '2026-11-20T09:30:00Z'),
+    version(
+      7,
+      '44444444-4444-4444-4444-444444444404',
+      1,
+      CLINICAL_V2,
+      'approved',
+      STEWARD,
+      '2026-10-02T10:00:00Z',
+    ),
   ];
 
   const approvals: ApprovalRecord[] = [
@@ -1799,6 +1848,78 @@ export function createInitialMockState(): MockState {
     }
   }
 
+  const seededSecrets = initialSecrets();
+  const slackChannelId = mockId(ID.notificationChannel, 1);
+  const webhookChannelId = mockId(ID.notificationChannel, 2);
+  const notificationChannels: NotificationChannel[] = [
+    {
+      id: slackChannelId,
+      name: 'Slack #data-platform-ops',
+      kind: 'slack_webhook',
+      url: 'https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXX',
+      events: ['run_failed', 'schema_drift_detected'],
+      enabled: true,
+      secret_id: null,
+      created_at: '2026-12-01T10:00:00Z',
+      updated_at: '2026-12-01T10:00:00Z',
+    },
+    {
+      id: webhookChannelId,
+      name: 'PagerDuty Security Webhook',
+      kind: 'generic_webhook',
+      url: 'https://events.pagerduty.example.com/v2/enqueue',
+      events: ['run_failed', 'run_aborted', 'policy_version_submitted'],
+      enabled: true,
+      secret_id: seededSecrets[0]?.id ?? null,
+      created_at: '2026-12-02T11:30:00Z',
+      updated_at: '2026-12-02T11:30:00Z',
+    },
+  ];
+  const notificationDeliveries: NotificationDelivery[] = [
+    {
+      id: mockId(ID.notificationDelivery, 1),
+      channel_id: slackChannelId,
+      channel_name: 'Slack #data-platform-ops',
+      channel_kind: 'slack_webhook',
+      event_id: '00000000-0000-4000-80ff-000000000001',
+      event_kind: 'run_failed',
+      status: 'delivered',
+      http_status: 200,
+      attempts: 1,
+      error_detail: null,
+      is_test: false,
+      attempted_at: '2026-12-08T14:22:08Z',
+    },
+    {
+      id: mockId(ID.notificationDelivery, 2),
+      channel_id: webhookChannelId,
+      channel_name: 'PagerDuty Security Webhook',
+      channel_kind: 'generic_webhook',
+      event_id: '00000000-0000-4000-80ff-000000000002',
+      event_kind: 'schema_drift_detected',
+      status: 'failed',
+      http_status: 502,
+      attempts: 4,
+      error_detail: 'upstream returned HTTP 502 Bad Gateway',
+      is_test: false,
+      attempted_at: '2026-12-08T14:15:30Z',
+    },
+    {
+      id: mockId(ID.notificationDelivery, 3),
+      channel_id: slackChannelId,
+      channel_name: 'Slack #data-platform-ops',
+      channel_kind: 'slack_webhook',
+      event_id: '00000000-0000-4000-80ff-000000000003',
+      event_kind: 'policy_version_submitted',
+      status: 'delivered',
+      http_status: 200,
+      attempts: 1,
+      error_detail: null,
+      is_test: false,
+      attempted_at: '2026-12-08T13:40:12Z',
+    },
+  ];
+
   return {
     users: MOCK_USERS.map((u) => ({
       ...u,
@@ -1811,7 +1932,7 @@ export function createInitialMockState(): MockState {
     pqc: null,
     pqcInit: null,
     auditEntries: [],
-    secrets: initialSecrets(),
+    secrets: seededSecrets,
     connections: initialConnections(),
     sinks: initialSinks(),
     snapshots,
@@ -1828,6 +1949,8 @@ export function createInitialMockState(): MockState {
     runs: [],
     reports: [],
     lineage: [],
+    notificationChannels,
+    notificationDeliveries,
     auditCount: 0,
   };
 }

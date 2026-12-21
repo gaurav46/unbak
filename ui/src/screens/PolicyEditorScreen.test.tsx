@@ -4,6 +4,7 @@ import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import type { PolicyExport } from '../api/types';
+import { loadPolicyDraft } from '../lib/policyDraftStorage';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { CONN_CLAIMS, MOCK_USERS, SINK_ICEBERG } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
@@ -11,23 +12,83 @@ import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
 describe('PolicyEditorScreen', () => {
-  it('creates a new policy and reports missing connection/sink or server conflicts', async () => {
+  it('disables empty selects and renders static role="note" prerequisite guidance in CreatePolicyForm', async () => {
     const user = userEvent.setup();
     server.use(
       http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
     );
-    renderAppAs('alex.steward', 'policies');
 
+    // Data Steward lacks connections:manage -> sees disabled selects, static role="note" with role guidance, and disabled submit.
+    const stewardView = renderAppAs('alex.steward', 'policies');
     await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
     await user.click(screen.getByRole('button', { name: /new policy/i }));
 
-    const form = screen.getByRole('form', { name: /create policy/i });
-    await user.type(within(form).getByLabelText(/^name$/i), 'Empty Infra Policy');
-    await user.click(within(form).getByRole('button', { name: /^create policy$/i }));
-    expect(await within(form).findByRole('alert')).toHaveTextContent(
-      /register a source connection and a sink first/i,
+    const stewardForm = screen.getByRole('form', { name: /create policy/i });
+    const sourceSelect = within(stewardForm).getByLabelText(/source connection/i);
+    const sinkSelect = within(stewardForm).getByLabelText(/^sink$/i);
+    await waitFor(() => expect(sourceSelect).toBeDisabled());
+    expect(sinkSelect).toBeDisabled();
+    expect(
+      within(sourceSelect).getByRole('option', { name: /no source connections available/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(sinkSelect).getByRole('option', { name: /no target sinks available/i }),
+    ).toBeInTheDocument();
+
+    const stewardNote = within(stewardForm).getByRole('note');
+    expect(stewardNote).toHaveTextContent(
+      /register a source connection and a target sink before creating a policy/i,
     );
+    expect(stewardNote).toHaveTextContent(
+      /requires operator or admin role to register sources and sinks/i,
+    );
+    expect(within(stewardForm).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(stewardForm).getByRole('button', { name: /^create policy$/i })).toBeDisabled();
+    stewardView.unmount();
+
+    // Admin holds connections:manage -> gets Go to Connections & Snapshots link inside the role="note" banner.
+    renderAppAs('casey.admin', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await user.click(screen.getByRole('button', { name: /new policy/i }));
+    const adminForm = screen.getByRole('form', { name: /create policy/i });
+    const adminNote = await within(adminForm).findByRole('note');
+    await user.click(
+      within(adminNote).getByRole('button', { name: /go to connections & snapshots/i }),
+    );
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /connections & snapshots/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('shows role-appropriate empty states and disabled New Policy guidance for Viewer and Operator', async () => {
+    server.use(http.get(`${API_BASE}/policies`, () => HttpResponse.json([])));
+
+    for (const username of ['pat.viewer', 'riley.operator'] as const) {
+      const { unmount } = renderAppAs(username, 'policies');
+      expect(await screen.findByRole('heading', { name: /no policies yet/i })).toBeInTheDocument();
+
+      const newPolicyBtn = screen.getByRole('button', { name: /new policy/i });
+      expect(newPolicyBtn).toBeDisabled();
+      expect(newPolicyBtn).toHaveAttribute(
+        'title',
+        'Creating policies requires the Data Steward or Admin role.',
+      );
+      expect(newPolicyBtn).toHaveAccessibleDescription(
+        'Creating policies requires the Data Steward or Admin role.',
+      );
+
+      expect(screen.queryByText(/use new policy above to create one/i)).not.toBeInTheDocument();
+      const notes = screen.getAllByRole('note');
+      expect(
+        notes.some((n) =>
+          /requires data steward or admin role to create or edit policies/i.test(
+            n.textContent ?? '',
+          ),
+        ),
+      ).toBe(true);
+      unmount();
+    }
   });
 
   it('creates a new policy with chosen options and handles duplicate name errors', async () => {
@@ -179,7 +240,13 @@ describe('PolicyEditorScreen', () => {
     );
 
     await user.click(await screen.findByRole('button', { name: /submit v4 for approval/i }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(/submit temporarily blocked/i);
+    const confirmDialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v4/i,
+    });
+    await user.click(within(confirmDialog).getByRole('button', { name: /confirm & submit v4/i }));
+    expect(await within(confirmDialog).findByRole('alert')).toHaveTextContent(
+      /submit temporarily blocked/i,
+    );
   });
 
   it('shows empty state and query error alerts cleanly', async () => {
@@ -818,7 +885,7 @@ describe('PolicyEditorScreen', () => {
 
     // Valid reason runs audited unmasked preview and displays audit entry ID.
     await user.type(
-      within(unmaskSection).getByLabelText(/unmasked preview reason/i),
+      within(unmaskSection).getByLabelText(/business reason/i),
       'Approver verification of MRN tokenization format',
     );
     await user.click(within(unmaskSection).getByRole('button', { name: /run audited preview/i }));
@@ -853,12 +920,10 @@ describe('PolicyEditorScreen', () => {
     // Open inline unmask form, press Escape -> form dismisses but drawer stays open.
     const unmaskSection = within(drawer).getByRole('region', { name: /audited unmasked preview/i });
     await user.click(within(unmaskSection).getByRole('button', { name: /preview unmasked/i }));
-    expect(within(unmaskSection).getByLabelText(/unmasked preview reason/i)).toBeInTheDocument();
+    expect(within(unmaskSection).getByLabelText(/business reason/i)).toBeInTheDocument();
 
     await user.keyboard('{Escape}');
-    expect(
-      within(unmaskSection).queryByLabelText(/unmasked preview reason/i),
-    ).not.toBeInTheDocument();
+    expect(within(unmaskSection).queryByLabelText(/business reason/i)).not.toBeInTheDocument();
     expect(screen.getByRole('complementary', { name: /column preview/i })).toBeInTheDocument();
 
     // Second Escape closes drawer and restores focus to the Preview mrn button.
@@ -886,7 +951,7 @@ describe('PolicyEditorScreen', () => {
     });
     await user.click(within(reopenedUnmask).getByRole('button', { name: /preview unmasked/i }));
     await user.type(
-      within(reopenedUnmask).getByLabelText(/unmasked preview reason/i),
+      within(reopenedUnmask).getByLabelText(/business reason/i),
       'Triggering error state check',
     );
     await user.click(within(reopenedUnmask).getByRole('button', { name: /run audited preview/i }));
@@ -946,8 +1011,14 @@ describe('PolicyEditorScreen', () => {
     await user.click(within(policiesAside).getByRole('button', { name: /analytics prod export/i }));
     const submitBtn = await screen.findByRole('button', { name: /submit v1 for approval/i });
     await user.click(submitBtn);
+    const confirmDialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v1/i,
+    });
+    await user.click(within(confirmDialog).getByRole('button', { name: /confirm & submit v1/i }));
 
-    const submittingBtn = await screen.findByRole('button', { name: /submitting…/i });
+    const submittingBtn = await within(confirmDialog).findByRole('button', {
+      name: /submitting…/i,
+    });
     expect(submittingBtn).toBeDisabled();
     expect(submittingBtn).toHaveAttribute('aria-busy', 'true');
 
@@ -1120,6 +1191,508 @@ describe('PolicyEditorScreen', () => {
     await screen.findByText('v3');
 
     expect(screen.getByRole('button', { name: /export json/i })).toBeEnabled();
+    const importBtn = screen.getByRole('button', { name: /import json/i });
+    expect(importBtn).toBeDisabled();
+    expect(importBtn).toHaveAccessibleDescription(
+      'Importing policy JSON requires the Data Steward or Admin role.',
+    );
+    expect(screen.queryByRole('button', { name: /edit details/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^clone$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^archive$/i })).not.toBeInTheDocument();
+
+    const sidebar = screen.getByRole('complementary', { name: /^policies$/i });
+    expect(within(sidebar).getByRole('note')).toHaveTextContent(/read-only policy view/i);
+
+    const newPolicyBtn = within(sidebar).getByRole('button', { name: /new policy/i });
+    expect(newPolicyBtn).toBeDisabled();
+    expect(newPolicyBtn).toHaveAttribute(
+      'title',
+      'Creating policies requires the Data Steward or Admin role.',
+    );
+    expect(newPolicyBtn).toHaveAccessibleDescription(
+      'Creating policies requires the Data Steward or Admin role.',
+    );
+
+    const submitBtn = screen.getByRole('button', { name: /submit v3 for approval/i });
+    expect(submitBtn).toBeDisabled();
+    expect(submitBtn).toHaveAccessibleDescription(
+      'Submitting policy versions for approval requires the Data Steward or Admin role.',
+    );
+    expect(screen.getByTestId('policy-workflow-helper')).toHaveTextContent(
+      /editing requires the data steward or admin role\./i,
+    );
+  });
+
+  it('shows prioritized inline helper text for non-draft and dirty states and clears it once a draft is saved', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    // Initial latest version v3 is in_review -> non-draft helper text shown.
+    await screen.findByText('v3');
+    expect(screen.getByTestId('policy-workflow-helper')).toHaveTextContent(
+      /only draft versions can be submitted for approval\./i,
+    );
+    const submitV3 = screen.getByRole('button', { name: /submit v3 for approval/i });
+    expect(submitV3).toBeDisabled();
+    expect(submitV3).toHaveAccessibleDescription(
+      'Only draft versions can be submitted for approval.',
+    );
+
+    // Edit entity type -> unsaved edits take priority over non-draft state.
+    const entityInput = await screen.findByLabelText(/entity type/i);
+    await user.clear(entityInput);
+    await user.type(entityInput, 'patient_v4');
+
+    expect(screen.getByTestId('policy-workflow-helper')).toHaveTextContent(
+      /save or discard draft changes before submitting for approval\./i,
+    );
+    expect(submitV3).toBeDisabled();
+    expect(submitV3).toHaveAccessibleDescription(
+      'Save or discard draft changes before submitting for approval.',
+    );
+
+    // Save draft v4 -> Submit v4 enables and inline helper text clears.
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+    const submitV4 = await screen.findByRole('button', { name: /submit v4 for approval/i });
+    await waitFor(() => expect(submitV4).toBeEnabled());
+    expect(screen.queryByTestId('policy-workflow-helper')).not.toBeInTheDocument();
+  });
+
+  it('browses version history, filters by state, inspects diff without overwriting unsaved edits, and restores an older version as a draft', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    // Make an unsaved edit first to verify browsing history does not overwrite it until Restore is clicked.
+    const entityType = await screen.findByLabelText(/entity type/i);
+    await user.clear(entityType);
+    await user.type(entityType, 'unsaved_local_entity');
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    // Open Version History drawer.
+    await user.click(screen.getByRole('button', { name: /version history/i }));
+    const drawer = await screen.findByRole('dialog', { name: /version history/i });
+
+    // All 3 versions appear in the list.
+    expect(await within(drawer).findByTestId('version-history-item-v3')).toBeInTheDocument();
+    expect(within(drawer).getByTestId('version-history-item-v2')).toBeInTheDocument();
+    expect(within(drawer).getByTestId('version-history-item-v1')).toBeInTheDocument();
+
+    // Default selection is the active approved baseline (v2) showing Diff v2 -> v3 (Latest).
+    expect(within(drawer).getByText(/diff v2 → v3 \(latest\)/i)).toBeInTheDocument();
+    expect(within(drawer).getByTestId('version-history-diff-table')).toBeInTheDocument();
+
+    // Filter by Approved -> only v2 remains.
+    await user.click(within(drawer).getByRole('button', { name: /^approved$/i }));
+    expect(within(drawer).getByTestId('version-history-item-v2')).toBeInTheDocument();
+    expect(within(drawer).queryByTestId('version-history-item-v3')).not.toBeInTheDocument();
+    expect(within(drawer).queryByTestId('version-history-item-v1')).not.toBeInTheDocument();
+
+    // Switch back to All and select v1.
+    await user.click(within(drawer).getByRole('button', { name: /^all$/i }));
+    await user.click(within(drawer).getByTestId('version-history-item-v1'));
+    expect(within(drawer).getByText(/diff v1 → v3 \(latest\)/i)).toBeInTheDocument();
+
+    // Closing drawer without restoring preserves the unsaved edit.
+    await user.click(within(drawer).getByRole('button', { name: /close version history/i }));
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('unsaved_local_entity');
+
+    // Reopen drawer, select v2, and click Restore v2 as draft.
+    await user.click(screen.getByRole('button', { name: /version history/i }));
+    const reopened = await screen.findByRole('dialog', { name: /version history/i });
+    await within(reopened).findByTestId('version-history-item-v2');
+    await user.click(within(reopened).getByRole('button', { name: /restore v2 as draft/i }));
+
+    // Restoring loads v2 into unsaved draft state and lets steward save as v4.
+    expect(screen.queryByRole('dialog', { name: /version history/i })).not.toBeInTheDocument();
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('patient');
+
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
+      /saved as draft v4/i,
+    );
+  });
+
+  it('allows read-only viewers to inspect version history and diffs without restore controls', async () => {
+    const user = userEvent.setup();
+    renderAppAs('pat.viewer', 'policies');
+    await screen.findByText('v3');
+
+    await user.click(screen.getByRole('button', { name: /version history/i }));
+    const drawer = await screen.findByRole('dialog', { name: /version history/i });
+    expect(await within(drawer).findByTestId('version-history-item-v2')).toBeInTheDocument();
+    expect(within(drawer).getByText(/diff v2 → v3 \(latest\)/i)).toBeInTheDocument();
+    expect(within(drawer).queryByRole('button', { name: /restore/i })).not.toBeInTheDocument();
+    expect(
+      within(drawer).getByText(/restoring a version requires the data steward or admin role/i),
+    ).toBeInTheDocument();
+  });
+
+  it('opens a pre-submit diff dialog against the last approved version before submitting a draft', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    // Save a new draft v4 with an entity type change so Submit v4 for Approval is enabled.
+    const entityType = await screen.findByLabelText(/entity type/i);
+    await user.clear(entityType);
+    await user.type(entityType, 'clinical_patient');
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
+      /saved as draft v4/i,
+    );
+
+    // Click Submit v4 for Approval -> opens pre-submit diff dialog comparing against v2 (Last approved).
+    await user.click(screen.getByRole('button', { name: /submit v4 for approval/i }));
+    const dialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v4/i,
+    });
+    expect(
+      within(dialog).getByText(/comparing v4 against v2 \(last approved\)/i),
+    ).toBeInTheDocument();
+    expect(await within(dialog).findByTestId('pre-submit-diff-table')).toBeInTheDocument();
+
+    // Confirm submission inside the dialog.
+    await user.click(within(dialog).getByRole('button', { name: /confirm & submit v4/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /review changes before submitting v4/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
+      /v4 submitted for approval/i,
+    );
+  });
+
+  it('switches to a historical version in read-only mode while preserving unsaved local edits and returning to latest', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+
+    // Make an unsaved local edit on latest v3.
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'KEEP_DRAFT'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+    expect(screen.getByText(/exclude when facility_code = 'KEEP_DRAFT'/i)).toBeInTheDocument();
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    // Select historical approved v2 in the version selector.
+    const versionSelect = await screen.findByLabelText(/policy version/i);
+    await user.selectOptions(versionSelect, '2');
+
+    // Historical notice banner and recorded approval decision banner appear.
+    const historyBanner = await screen.findByTestId('historical-version-banner');
+    expect(historyBanner).toHaveTextContent(/viewing historical version v2 in read-only mode/i);
+    expect(historyBanner).toHaveTextContent(/your unsaved local edits on v3 are preserved/i);
+
+    const decisionBanner = await screen.findByTestId('policy-decision-banner');
+    expect(decisionBanner).toHaveTextContent(/approved/i);
+    expect(decisionBanner).toHaveTextContent(/Morgan Patel/i);
+    expect(decisionBanner).toHaveTextContent(
+      /Verified tokenization keys and date-shift entity binding\./i,
+    );
+    expect(decisionBanner).toHaveTextContent(/2026-11-19 08:00:00 UTC/i);
+
+    // Save/submit/import actions are hidden and editing controls are disabled in read-only mode.
+    expect(screen.queryByRole('button', { name: /save as v4/i })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /submit v3 for approval/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /import json/i })).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/entity type/i)).toBeDisabled();
+
+    // Return to latest restores editing and the unsaved local draft.
+    await user.click(
+      within(historyBanner).getByRole('button', { name: /return to latest \(v3\)/i }),
+    );
+    expect(screen.queryByTestId('historical-version-banner')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /save as v4 \(draft\)/i })).toBeEnabled();
+    expect(screen.getByText(/exclude when facility_code = 'KEEP_DRAFT'/i)).toBeInTheDocument();
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+  });
+
+  it('displays an inline rejection banner with reviewer, comment, and timestamp above the table list', async () => {
+    const stewardSession = issueMockSession('alex.steward');
+    const policyId = '00000000-0000-4000-8008-000000000001';
+    const exportRes = await fetch(`${API_BASE}/policies/${policyId}/export?version=3`, {
+      headers: { Authorization: `Bearer ${stewardSession.accessToken}` },
+    });
+    const exportBody = (await exportRes.json()) as PolicyExport;
+    exportBody.version.state = 'rejected';
+    exportBody.approvals = [
+      {
+        id: '00000000-0000-4000-800a-000000000099',
+        policy_version_id: exportBody.version.id,
+        approver_id: '00000000-0000-4000-8001-000000000003',
+        approver_display_name: 'Morgan Patel',
+        approver_username: 'morgan.approver',
+        decision: 'rejected',
+        comment: 'Mask zip_code before resubmitting.',
+        created_at: '2026-12-04T15:30:00Z',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/policies/:id/export`, ({ params }) => {
+        if (params.id === policyId) {
+          return HttpResponse.json(exportBody);
+        }
+        return undefined;
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+
+    const banner = await screen.findByTestId('policy-decision-banner');
+    expect(banner).toHaveTextContent(/rejected/i);
+    expect(banner).toHaveTextContent(/Morgan Patel/i);
+    expect(banner).toHaveTextContent(/Mask zip_code before resubmitting\./i);
+    expect(banner).toHaveTextContent(/2026-12-04 15:30:00 UTC/i);
+  });
+
+  it('expands the approved-baseline comparison panel and labels Initial version when no approved version exists', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+
+    // Open comparison panel against approved v2.
+    const compareBtn = await screen.findByRole('button', { name: /compare vs approved v2/i });
+    expect(compareBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(compareBtn);
+    expect(compareBtn).toHaveAttribute('aria-expanded', 'true');
+
+    const diffPanel = screen.getByTestId('policy-baseline-diff');
+    expect(diffPanel).toHaveTextContent(/diff approved v2 -> v3/i);
+    expect(diffPanel).toHaveTextContent(/column zip_code/i);
+
+    // Switch to Analytics Prod Export (v1 draft, no approved version) -> Initial version baseline.
+    const policiesAside = screen.getByRole('complementary', { name: /^policies$/i });
+    await user.click(within(policiesAside).getByRole('button', { name: /analytics prod export/i }));
+    await screen.findByRole('heading', { name: 'Analytics Prod Export' });
+
+    const initialCompareBtn = await screen.findByRole('button', {
+      name: /compare vs initial version/i,
+    });
+    await user.click(initialCompareBtn);
+    const initialDiffPanel = screen.getByTestId('policy-baseline-diff');
+    expect(initialDiffPanel).toHaveTextContent(/initial version/i);
+    expect(initialDiffPanel).toHaveTextContent(/Added/);
+  });
+
+  it('restores discarded drafts and deleted row rules via the 10-second inline undo banner and clears on dismiss or new edit', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+
+    // 1. Add a draft row rule, then discard draft -> undo restores exact draft in UI and sessionStorage.
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'UNDO01'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+    expect(screen.getByText(/exclude when facility_code = 'UNDO01'/i)).toBeInTheDocument();
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    const userId = '00000000-0000-4000-8001-000000000002';
+    const policyId = '00000000-0000-4000-8008-000000000001';
+    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('UNDO01');
+
+    await user.click(screen.getByRole('button', { name: /discard draft/i }));
+    expect(screen.queryByText(/exclude when facility_code = 'UNDO01'/i)).not.toBeInTheDocument();
+    expect(loadPolicyDraft(userId, policyId)).toBeNull();
+
+    const discardUndoBanner = screen.getByTestId('policy-undo-banner');
+    expect(discardUndoBanner).toHaveTextContent(/unsaved draft discarded/i);
+    await user.click(within(discardUndoBanner).getByRole('button', { name: /^undo$/i }));
+
+    expect(screen.getByText(/exclude when facility_code = 'UNDO01'/i)).toBeInTheDocument();
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('UNDO01');
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+
+    // 2. Delete a row rule -> undo restores the exact row rule.
+    await user.click(
+      within(rowRulesSection).getByRole('button', {
+        name: /delete row rule exclude when facility_code = 'UNDO01'/i,
+      }),
+    );
+    expect(
+      within(rowRulesSection).queryByText(/exclude when facility_code = 'UNDO01'/i),
+    ).not.toBeInTheDocument();
+    const rowRuleUndoBanner = screen.getByTestId('policy-undo-banner');
+    expect(rowRuleUndoBanner).toHaveTextContent(/removed row rule/i);
+
+    await user.click(within(rowRuleUndoBanner).getByRole('button', { name: /^undo$/i }));
+    expect(
+      within(rowRulesSection).getByText(/exclude when facility_code = 'UNDO01'/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+
+    // 3. Dismiss clears the undo banner.
+    await user.click(
+      within(rowRulesSection).getByRole('button', {
+        name: /delete row rule exclude when facility_code = 'UNDO01'/i,
+      }),
+    );
+    const dismissBanner = screen.getByTestId('policy-undo-banner');
+    await user.click(within(dismissBanner).getByRole('button', { name: /^dismiss$/i }));
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+
+    // 4. Making a new edit clears any pending undo banner.
+    await user.click(screen.getByRole('button', { name: /discard draft/i }));
+    expect(screen.getByTestId('policy-undo-banner')).toBeInTheDocument();
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'NEXT02'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+  });
+
+  it('expires the inline undo banner automatically after 10 seconds', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'TIMEOUT01'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await user.click(screen.getByRole('button', { name: /discard draft/i }));
+      expect(screen.getByTestId('policy-undo-banner')).toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_100);
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('clones a policy with rules as draft v1 and selects the new clone', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await user.click(screen.getByRole('button', { name: /^clone$/i }));
+
+    const form = screen.getByRole('form', { name: /clone policy/i });
+    const nameInput = within(form).getByLabelText(/^new policy name$/i);
+    expect(nameInput).toHaveValue('Lower-Env Clinical De-ID (Copy)');
+
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Clinical De-ID Analytics Clone');
+    await user.selectOptions(within(form).getByLabelText(/^environment$/i), 'prod-analytics');
+    await user.click(within(form).getByRole('button', { name: /^create clone$/i }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'Clinical De-ID Analytics Clone' }),
+    ).toBeInTheDocument();
+    // Clone starts as draft v1 (not approved) with copied rules.
+    expect(await screen.findByText('v1')).toBeInTheDocument();
+    expect(screen.getByText(/^draft$/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /submit v1 for approval/i })).toBeEnabled();
+  });
+
+  it('edits policy metadata inline and hides structural bindings when versions exist', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await user.click(screen.getByRole('button', { name: /edit details/i }));
+
+    const form = screen.getByRole('form', { name: /edit policy details/i });
+    // Structural bindings are hidden because v3 exists.
+    expect(within(form).queryByLabelText(/^source connection$/i)).not.toBeInTheDocument();
+    expect(within(form).queryByLabelText(/^sink$/i)).not.toBeInTheDocument();
+
+    const nameInput = within(form).getByLabelText(/^policy name$/i);
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Lower-Env Clinical De-ID (Renamed)');
+    const descInput = within(form).getByLabelText(/^description$/i);
+    await user.clear(descInput);
+    await user.type(descInput, 'Updated governance summary');
+
+    await user.click(within(form).getByRole('button', { name: /save details/i }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID (Renamed)' }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText(/updated policy "Lower-Env Clinical De-ID \(Renamed\)"/i),
+    ).toBeInTheDocument();
+    // Re-open Edit details to verify updated description persisted.
+    await user.click(screen.getByRole('button', { name: /edit details/i }));
+    const reopened = screen.getByRole('form', { name: /edit policy details/i });
+    expect(within(reopened).getByLabelText(/^description$/i)).toHaveValue(
+      'Updated governance summary',
+    );
+  });
+
+  it('blocks archiving a bound policy with 409 and allows archiving/restoring an unbound policy', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    // 1. Lower-Env Clinical De-ID is bound to clinical-lowerenv-to-clickhouse -> 409 error.
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await user.click(screen.getByRole('button', { name: /^archive$/i }));
+    const confirmRegion = screen.getByRole('region', { name: /archive policy confirmation/i });
+    await user.click(within(confirmRegion).getByRole('button', { name: /confirm archive/i }));
+
+    expect(await within(confirmRegion).findByRole('alert')).toHaveTextContent(
+      /clinical-lowerenv-to-clickhouse/i,
+    );
+
+    // 2. Switch to Analytics Prod Export (unbound) and archive it.
+    const sidebar = screen.getByRole('complementary', { name: /^policies$/i });
+    await user.click(within(sidebar).getByRole('button', { name: /analytics prod export/i }));
+    await screen.findByRole('heading', { name: 'Analytics Prod Export' });
+
+    await user.click(screen.getByRole('button', { name: /^archive$/i }));
+    const confirm2 = screen.getByRole('region', { name: /archive policy confirmation/i });
+    await user.click(within(confirm2).getByRole('button', { name: /confirm archive/i }));
+
+    await waitFor(() => {
+      expect(
+        within(sidebar).queryByRole('button', { name: /analytics prod export/i }),
+      ).not.toBeInTheDocument();
+    });
+
+    // 3. Toggle "Show archived" to reveal Legacy Billing Masking and Analytics Prod Export.
+    await user.click(within(sidebar).getByRole('switch', { name: /show archived/i }));
+    const legacyBtn = await within(sidebar).findByRole('button', {
+      name: /legacy billing masking/i,
+    });
+    await user.click(legacyBtn);
+
+    expect(
+      await screen.findByRole('heading', { name: 'Legacy Billing Masking' }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/this policy is archived and read-only/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /import json/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /save as v2 \(draft\)/i })).toBeDisabled();
+
+    // 4. Restore Legacy Billing Masking.
+    await user.click(screen.getByRole('button', { name: /^restore$/i }));
+    expect(
+      await screen.findByText(/restored policy "Legacy Billing Masking"/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/this policy is archived and read-only/i)).not.toBeInTheDocument();
   });
 });
