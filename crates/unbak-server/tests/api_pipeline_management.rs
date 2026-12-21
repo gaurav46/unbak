@@ -64,10 +64,10 @@ async fn create_and_login(
     app: &Router,
     store: &InMemoryStore,
     username: &str,
-    password: &str,
     roles: Vec<Role>,
 ) -> String {
-    let hash = hash_password_async(secret_string(password))
+    let password = Uuid::new_v4().to_string();
+    let hash = hash_password_async(secret_string(&password))
         .await
         .expect("hash password");
     store
@@ -113,7 +113,6 @@ async fn setup_fixture() -> TestFixture {
         &app,
         &store,
         "operator.mgmt",
-        "SyntheticPass!1234",
         vec![Role::Operator, Role::DataSteward],
     )
     .await;
@@ -121,18 +120,10 @@ async fn setup_fixture() -> TestFixture {
         &app,
         &store,
         "approver.mgmt",
-        "SyntheticPass!5678",
         vec![Role::Approver, Role::Admin],
     )
     .await;
-    let viewer_tok = create_and_login(
-        &app,
-        &store,
-        "viewer.mgmt",
-        "SyntheticPass!9012",
-        vec![Role::Viewer],
-    )
-    .await;
+    let viewer_tok = create_and_login(&app, &store, "viewer.mgmt", vec![Role::Viewer]).await;
 
     let (st, conn) = send_json(
         &app,

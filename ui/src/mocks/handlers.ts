@@ -4371,6 +4371,15 @@ export const handlers: HttpHandler[] = [
         continue;
       }
       if (body.schedule_enabled) {
+        const boundPolicy = state.policies.find((p) => p.id === pipe.policy_id);
+        if (boundPolicy?.archived_at) {
+          errors.push({
+            pipeline_id: pipelineId,
+            code: 'conflict',
+            message: `cannot resume schedule for pipeline \`${pipe.name}\`: bound policy \`${boundPolicy.name}\` is archived`,
+          });
+          continue;
+        }
         const validated = validateCronExpression(pipe.schedule_cron);
         if (!validated.valid) {
           errors.push({

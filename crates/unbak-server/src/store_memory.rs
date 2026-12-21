@@ -7524,12 +7524,13 @@ impl MetadataStore for InMemoryStore {
         let audit_permit = self.reserve_audit_slot().await?;
         let (response, audit_rx) = {
             let mut guard = self.write()?;
+            let inner = &mut *guard;
             let mut updated = Vec::new();
             let mut skipped = Vec::new();
             let mut errors = Vec::new();
 
             for pipeline_id in unique_ids {
-                let Some(pipeline) = guard.pipelines.get_mut(&pipeline_id) else {
+                let Some(pipeline) = inner.pipelines.get_mut(&pipeline_id) else {
                     errors.push(BulkPipelineScheduleError {
                         pipeline_id,
                         code: "not_found".to_owned(),
@@ -7559,6 +7560,19 @@ impl MetadataStore for InMemoryStore {
                 }
 
                 if req.schedule_enabled {
+                    if let Some(policy) = inner.policies.get(&pipeline.policy_id)
+                        && policy.archived_at.is_some()
+                    {
+                        errors.push(BulkPipelineScheduleError {
+                            pipeline_id,
+                            code: "conflict".to_owned(),
+                            message: format!(
+                                "cannot resume schedule for pipeline `{}`: bound policy `{}` is archived",
+                                pipeline.name, policy.name
+                            ),
+                        });
+                        continue;
+                    }
                     match CronSchedule::parse(existing_cron)
                         .and_then(|parsed| parsed.next_run_after(now))
                     {
@@ -18867,5 +18881,214 @@ mod tests {
             sanitized[1].hint.as_deref(),
             Some("Verify the Iceberg catalog authentication token and endpoint URL.")
         );
+    }
+
+    #[tokio::test]
+    async fn bulk_update_pipeline_schedule_blocks_resume_for_archived_policy_but_allows_pause() {
+        let store = InMemoryStore::new();
+        let op = mk_user(&store, "op-bulk-arch", vec![Role::Operator]).await;
+        let steward = mk_user(&store, "steward-bulk-arch", vec![Role::DataSteward]).await;
+        let approver = mk_user(&store, "approver-bulk-arch", vec![Role::Approver]).await;
+
+        let conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "src-bulk-arch".to_owned(),
+                    kind: "mssql_bak".to_owned(),
+                    config: json!({ "backup_path": "/tmp/synthetic.bak" }),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("conn");
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "sink-bulk-arch".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({ "url": "http://127.0.0.1:8123", "database": "synth_db" }),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("sink");
+
+        let mk_approved_policy = |name: &'static str| {
+            let store = &store;
+            let steward = &steward;
+            let approver = &approver;
+            async move {
+                let pol = store
+                    .create_policy(
+                        steward,
+                        CreatePolicyRequest {
+                            name: name.to_owned(),
+                            description: "Synthetic policy".to_owned(),
+                            connection_id: conn.id,
+                            sink_id: sink.id,
+                            environment: PolicyEnvironment::LowerEnv,
+                            target_mode: TargetMode::Raw,
+                        },
+                    )
+                    .await
+                    .expect("policy");
+                let pv = store
+                    .create_policy_version(
+                        steward,
+                        pol.id,
+                        CreatePolicyVersionRequest {
+                            definition: PolicyDefinition {
+                                tables: vec![PolicyTableRule {
+                                    schema_name: "dbo".to_owned(),
+                                    table_name: "Patients".to_owned(),
+                                    entity_type: None,
+                                    entity_key_column: None,
+                                    columns: vec![PolicyColumnRule {
+                                        column: "PatientId".to_owned(),
+                                        classification: Some(ClassificationLabel::Public),
+                                        action: ColumnAction::Keep,
+                                        entity_type: None,
+                                        key_name: None,
+                                    }],
+                                    rows: vec![],
+                                }],
+                            },
+                        },
+                    )
+                    .await
+                    .expect("pv");
+                store
+                    .submit_policy_version(steward, pol.id, pv.version)
+                    .await
+                    .expect("submit");
+                store
+                    .approve_policy_version(
+                        approver,
+                        pol.id,
+                        pv.version,
+                        ApprovalDecisionRequest {
+                            comment: "approved".to_owned(),
+                        },
+                    )
+                    .await
+                    .expect("approve");
+                (pol.id, pv.version)
+            }
+        };
+
+        let (active_pol_id, active_pv) = mk_approved_policy("active-bulk-policy").await;
+        let (archived_pol_id, archived_pv) = mk_approved_policy("archived-bulk-policy").await;
+
+        let active_pipe = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "pipe-active-pol".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id: active_pol_id,
+                    policy_version: active_pv,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    schedule_cron: Some("0 2 * * *".to_owned()),
+                },
+            )
+            .await
+            .expect("active pipe");
+        store
+            .update_pipeline_schedule(
+                &op,
+                active_pipe.id,
+                UpdatePipelineScheduleRequest {
+                    schedule_cron: None,
+                    schedule_enabled: Some(false),
+                },
+            )
+            .await
+            .expect("pause active pipe");
+        let archived_pipe = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "pipe-archived-pol".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id: archived_pol_id,
+                    policy_version: archived_pv,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    schedule_cron: Some("0 3 * * *".to_owned()),
+                },
+            )
+            .await
+            .expect("archived pipe");
+
+        // Simulate a pipeline whose bound policy is archived in storage.
+        {
+            let mut guard = store.write().expect("write lock");
+            let pol = guard
+                .policies
+                .get_mut(&archived_pol_id)
+                .expect("policy exists");
+            pol.archived_at = Some(Timestamp::now());
+            pol.archived_by = Some(steward.id());
+        }
+
+        // Bulk pause must still be permitted even when the bound policy is archived.
+        let pause_resp = store
+            .bulk_update_pipeline_schedule(
+                &op,
+                BulkPipelineScheduleRequest {
+                    pipeline_ids: vec![archived_pipe.id],
+                    schedule_enabled: false,
+                },
+            )
+            .await
+            .expect("bulk pause");
+        assert_eq!(pause_resp.updated.len(), 1);
+        assert_eq!(pause_resp.updated[0].id, archived_pipe.id);
+        assert!(!pause_resp.updated[0].schedule_enabled);
+        assert!(pause_resp.updated[0].next_run_at.is_none());
+        assert!(pause_resp.skipped.is_empty());
+        assert!(pause_resp.errors.is_empty());
+
+        // Bulk resume must reject the archived-policy pipeline with a per-pipeline `conflict`
+        // error while still resuming the healthy pipeline in the same batch.
+        let resume_resp = store
+            .bulk_update_pipeline_schedule(
+                &op,
+                BulkPipelineScheduleRequest {
+                    pipeline_ids: vec![archived_pipe.id, active_pipe.id],
+                    schedule_enabled: true,
+                },
+            )
+            .await
+            .expect("bulk resume");
+        assert_eq!(resume_resp.updated.len(), 1);
+        assert_eq!(resume_resp.updated[0].id, active_pipe.id);
+        assert!(resume_resp.updated[0].schedule_enabled);
+        assert!(resume_resp.updated[0].next_run_at.is_some());
+        assert!(resume_resp.skipped.is_empty());
+        assert_eq!(resume_resp.errors.len(), 1);
+        assert_eq!(resume_resp.errors[0].pipeline_id, archived_pipe.id);
+        assert_eq!(resume_resp.errors[0].code, "conflict");
+        assert!(
+            resume_resp.errors[0].message.contains("archived"),
+            "unexpected conflict message: {}",
+            resume_resp.errors[0].message
+        );
+
+        let persisted = store
+            .list_pipelines()
+            .await
+            .expect("list pipelines")
+            .into_iter()
+            .find(|p| p.id == archived_pipe.id)
+            .expect("archived pipe persisted");
+        assert!(!persisted.schedule_enabled);
+        assert!(persisted.next_run_at.is_none());
     }
 }

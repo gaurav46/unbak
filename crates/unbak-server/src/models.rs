@@ -2457,7 +2457,7 @@ pub struct BulkPipelineScheduleSkipped {
 pub struct BulkPipelineScheduleError {
     /// Failed pipeline UUID.
     pub pipeline_id: Uuid,
-    /// Machine-readable error code (e.g. `not_found`, `bad_request`).
+    /// Machine-readable error code (e.g. `not_found`, `bad_request`, `conflict`).
     pub code: String,
     /// Human-readable error message.
     pub message: String,
