@@ -60,6 +60,9 @@ pub const MAX_LOB_TREE_DEPTH: usize = 16;
 /// Default maximum assembled byte length for a single LOB / row-overflow column value (16 MiB).
 pub const DEFAULT_MAX_LOB_BYTES: usize = 16 * 1024 * 1024;
 
+/// Shared `BakError::InvalidLob` detail string when a referenced LOB page is absent from a store.
+const LOB_PAGE_NOT_FOUND_DETAIL: &str = "referenced LOB/TextMix/TextTree page not found in store";
+
 /// Physical address `(file_id, page_id, slot)` of a LOB / row-overflow fragment on a
 /// `PageType::TextMix` (`m_type == 3`) or `PageType::TextTree` (`m_type == 4`) page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -483,7 +486,7 @@ impl<'a> LobPageStore<'a> {
                 file_id: addr.file_id,
                 page_id: addr.page_id,
                 slot: addr.slot,
-                detail: "referenced LOB/TextMix/TextTree page not found in store",
+                detail: LOB_PAGE_NOT_FOUND_DETAIL,
             })
     }
 
@@ -515,28 +518,7 @@ impl<'a> LobPageStore<'a> {
             let mut nodes_visited = 0usize;
 
             while let Some((addr, depth)) = stack.pop() {
-                if depth > MAX_LOB_TREE_DEPTH {
-                    return Err(BakError::DecompressionBomb {
-                        context: "lob_tree_depth",
-                        actual: depth,
-                        limit: MAX_LOB_TREE_DEPTH,
-                    });
-                }
-                if !visited.insert(addr) {
-                    return Err(BakError::LobCycle {
-                        file_id: addr.file_id,
-                        page_id: addr.page_id,
-                        slot: addr.slot,
-                    });
-                }
-                nodes_visited += 1;
-                if nodes_visited > MAX_LOB_CHAIN_NODES {
-                    return Err(BakError::DecompressionBomb {
-                        context: "lob_chain_nodes",
-                        actual: nodes_visited,
-                        limit: MAX_LOB_CHAIN_NODES,
-                    });
-                }
+                check_lob_visit(addr, depth, &mut visited, &mut nodes_visited)?;
 
                 let Some(&raw_page) = self.pages.get(&(addr.file_id, addr.page_id)) else {
                     if let Some(&mtf_off) =
@@ -565,6 +547,37 @@ impl<'a> LobPageStore<'a> {
         }
         Ok(())
     }
+}
+
+fn check_lob_visit(
+    addr: LobAddress,
+    depth: usize,
+    visited: &mut HashSet<LobAddress>,
+    nodes_visited: &mut usize,
+) -> BakResult<()> {
+    if depth > MAX_LOB_TREE_DEPTH {
+        return Err(BakError::DecompressionBomb {
+            context: "lob_tree_depth",
+            actual: depth,
+            limit: MAX_LOB_TREE_DEPTH,
+        });
+    }
+    if !visited.insert(addr) {
+        return Err(BakError::LobCycle {
+            file_id: addr.file_id,
+            page_id: addr.page_id,
+            slot: addr.slot,
+        });
+    }
+    *nodes_visited += 1;
+    if *nodes_visited > MAX_LOB_CHAIN_NODES {
+        return Err(BakError::DecompressionBomb {
+            context: "lob_chain_nodes",
+            actual: *nodes_visited,
+            limit: MAX_LOB_CHAIN_NODES,
+        });
+    }
+    Ok(())
 }
 
 fn parse_lob_fragment(raw_page: &[u8], addr: LobAddress) -> BakResult<(BlobFragmentType, &[u8])> {
@@ -608,6 +621,16 @@ fn parse_lob_fragment(raw_page: &[u8], addr: LobAddress) -> BakResult<(BlobFragm
     Ok((blob_type, body))
 }
 
+struct LobNodeLayout {
+    hdr_len: usize,
+    cur_links_off: usize,
+    short_detail: &'static str,
+    trunc_detail: &'static str,
+    depth_overflow_ctx: &'static str,
+    links_bytes_overflow_ctx: &'static str,
+    links_end_overflow_ctx: &'static str,
+}
+
 fn push_lob_node_children(
     blob_type: BlobFragmentType,
     body: &[u8],
@@ -616,34 +639,40 @@ fn push_lob_node_children(
     nodes_visited: usize,
     stack: &mut Vec<(LobAddress, usize)>,
 ) -> BakResult<()> {
-    let (hdr_len, cur_links_off, short_detail, trunc_detail) = match blob_type {
-        BlobFragmentType::LargeRoot => (
-            6usize,
-            2usize,
-            "LargeRoot fragment shorter than 6-byte root header",
-            "LargeRoot child link array truncated",
-        ),
-        BlobFragmentType::Internal => (
-            4usize,
-            0usize,
-            "Internal LOB fragment shorter than 4-byte header",
-            "Internal LOB child link array truncated",
-        ),
+    let layout = match blob_type {
+        BlobFragmentType::LargeRoot => LobNodeLayout {
+            hdr_len: 6,
+            cur_links_off: 2,
+            short_detail: "LargeRoot fragment shorter than 6-byte root header",
+            trunc_detail: "LargeRoot child link array truncated",
+            depth_overflow_ctx: "lob_depth_inc",
+            links_bytes_overflow_ctx: "lob_large_root_links_bytes",
+            links_end_overflow_ctx: "lob_large_root_links_end",
+        },
+        BlobFragmentType::Internal => LobNodeLayout {
+            hdr_len: 4,
+            cur_links_off: 0,
+            short_detail: "Internal LOB fragment shorter than 4-byte header",
+            trunc_detail: "Internal LOB child link array truncated",
+            depth_overflow_ctx: "lob_internal_depth_inc",
+            links_bytes_overflow_ctx: "lob_internal_links_bytes",
+            links_end_overflow_ctx: "lob_internal_links_end",
+        },
         BlobFragmentType::Data | BlobFragmentType::SmallRoot => return Ok(()),
     };
 
-    let node_hdr = body.get(0..hdr_len).ok_or(BakError::InvalidLob {
+    let node_hdr = body.get(0..layout.hdr_len).ok_or(BakError::InvalidLob {
         file_id: addr.file_id,
         page_id: addr.page_id,
         slot: addr.slot,
-        detail: short_detail,
+        detail: layout.short_detail,
     })?;
     let cur_links = usize::from(u16::from_le_bytes([
-        node_hdr[cur_links_off],
-        node_hdr[cur_links_off + 1],
+        node_hdr[layout.cur_links_off],
+        node_hdr[layout.cur_links_off + 1],
     ]));
     let next_depth = depth.checked_add(1).ok_or(BakError::Overflow {
-        context: "lob_depth_inc",
+        context: layout.depth_overflow_ctx,
     })?;
     if next_depth > MAX_LOB_TREE_DEPTH {
         return Err(BakError::DecompressionBomb {
@@ -665,17 +694,22 @@ fn push_lob_node_children(
     let links_bytes = cur_links
         .checked_mul(LOB_CHILD_LINK_SIZE)
         .ok_or(BakError::Overflow {
-            context: "lob_node_links_bytes",
+            context: layout.links_bytes_overflow_ctx,
         })?;
-    let links_end = hdr_len.checked_add(links_bytes).ok_or(BakError::Overflow {
-        context: "lob_node_links_end",
-    })?;
-    let links_slice = body.get(hdr_len..links_end).ok_or(BakError::InvalidLob {
-        file_id: addr.file_id,
-        page_id: addr.page_id,
-        slot: addr.slot,
-        detail: trunc_detail,
-    })?;
+    let links_end = layout
+        .hdr_len
+        .checked_add(links_bytes)
+        .ok_or(BakError::Overflow {
+            context: layout.links_end_overflow_ctx,
+        })?;
+    let links_slice = body
+        .get(layout.hdr_len..links_end)
+        .ok_or(BakError::InvalidLob {
+            file_id: addr.file_id,
+            page_id: addr.page_id,
+            slot: addr.slot,
+            detail: layout.trunc_detail,
+        })?;
     let links = parse_child_links(links_slice);
     for link in links.iter().rev() {
         stack.push((link.target, next_depth));
@@ -755,6 +789,29 @@ impl LobPageIndex {
         Ok(())
     }
 
+    fn lookup_page_range(
+        &self,
+        addr: LobAddress,
+        overflow_context: &'static str,
+    ) -> BakResult<(usize, std::ops::Range<usize>)> {
+        self.fetches.fetch_add(1, Ordering::Relaxed);
+        let &(run_idx, byte_offset) =
+            self.pages
+                .get(&(addr.file_id, addr.page_id))
+                .ok_or(BakError::InvalidLob {
+                    file_id: addr.file_id,
+                    page_id: addr.page_id,
+                    slot: addr.slot,
+                    detail: LOB_PAGE_NOT_FOUND_DETAIL,
+                })?;
+        let end = byte_offset
+            .checked_add(PAGE_SIZE)
+            .ok_or(BakError::Overflow {
+                context: overflow_context,
+            })?;
+        Ok((run_idx, byte_offset..end))
+    }
+
     #[must_use]
     pub(crate) fn page_count(&self) -> usize {
         self.pages.len()
@@ -792,23 +849,9 @@ impl<'a> LobStoreRef<'a> {
         match self {
             Self::Borrowed(store) => store.fetch_page(addr),
             Self::Runs { runs, index } => {
-                index.fetches.fetch_add(1, Ordering::Relaxed);
-                let &(run_idx, byte_offset) = index
-                    .pages
-                    .get(&(addr.file_id, addr.page_id))
-                    .ok_or(BakError::InvalidLob {
-                        file_id: addr.file_id,
-                        page_id: addr.page_id,
-                        slot: addr.slot,
-                        detail: "referenced LOB/TextMix/TextTree page not found in store",
-                    })?;
-                let end = byte_offset
-                    .checked_add(PAGE_SIZE)
-                    .ok_or(BakError::Overflow {
-                        context: "lob_run_page_end",
-                    })?;
+                let (run_idx, range) = index.lookup_page_range(addr, "lob_run_page_end")?;
                 runs.get(run_idx)
-                    .and_then(|r| r.bytes.get(byte_offset..end))
+                    .and_then(|r| r.bytes.get(range))
                     .ok_or(BakError::InvalidLob {
                         file_id: addr.file_id,
                         page_id: addr.page_id,
@@ -817,23 +860,8 @@ impl<'a> LobStoreRef<'a> {
                     })
             }
             Self::Flat { buf, index } => {
-                index.fetches.fetch_add(1, Ordering::Relaxed);
-                let &(_, byte_offset) =
-                    index
-                        .pages
-                        .get(&(addr.file_id, addr.page_id))
-                        .ok_or(BakError::InvalidLob {
-                            file_id: addr.file_id,
-                            page_id: addr.page_id,
-                            slot: addr.slot,
-                            detail: "referenced LOB/TextMix/TextTree page not found in store",
-                        })?;
-                let end = byte_offset
-                    .checked_add(PAGE_SIZE)
-                    .ok_or(BakError::Overflow {
-                        context: "lob_flat_page_end",
-                    })?;
-                buf.get(byte_offset..end).ok_or(BakError::InvalidLob {
+                let (_, range) = index.lookup_page_range(addr, "lob_flat_page_end")?;
+                buf.get(range).ok_or(BakError::InvalidLob {
                     file_id: addr.file_id,
                     page_id: addr.page_id,
                     slot: addr.slot,
@@ -843,7 +871,6 @@ impl<'a> LobStoreRef<'a> {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn resolve_complex_column_with_reserve(
         &self,
         raw_pointer: &[u8],
@@ -888,68 +915,10 @@ impl<'a> LobStoreRef<'a> {
         let mut permits: Vec<BudgetPermit> = Vec::new();
 
         while let Some((addr, depth)) = stack.pop() {
-            if depth > MAX_LOB_TREE_DEPTH {
-                return Err(BakError::DecompressionBomb {
-                    context: "lob_tree_depth",
-                    actual: depth,
-                    limit: MAX_LOB_TREE_DEPTH,
-                });
-            }
-            if !visited.insert(addr) {
-                return Err(BakError::LobCycle {
-                    file_id: addr.file_id,
-                    page_id: addr.page_id,
-                    slot: addr.slot,
-                });
-            }
-            nodes_visited += 1;
-            if nodes_visited > MAX_LOB_CHAIN_NODES {
-                return Err(BakError::DecompressionBomb {
-                    context: "lob_chain_nodes",
-                    actual: nodes_visited,
-                    limit: MAX_LOB_CHAIN_NODES,
-                });
-            }
+            check_lob_visit(addr, depth, &mut visited, &mut nodes_visited)?;
 
             let raw_page = self.fetch_page(addr)?;
-            let page = Page::parse(raw_page)?;
-            let rec_slice = page.record_slice(addr.slot)?.ok_or(BakError::InvalidLob {
-                file_id: addr.file_id,
-                page_id: addr.page_id,
-                slot: addr.slot,
-                detail: "target LOB slot is unused or deleted",
-            })?;
-
-            let hdr = rec_slice
-                .get(0..BLOB_FRAGMENT_HEADER_SIZE)
-                .ok_or(BakError::InvalidLob {
-                    file_id: addr.file_id,
-                    page_id: addr.page_id,
-                    slot: addr.slot,
-                    detail: "LOB fragment shorter than 14-byte header",
-                })?;
-
-            let frag_len = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));
-            if frag_len < BLOB_FRAGMENT_HEADER_SIZE || frag_len > rec_slice.len() {
-                return Err(BakError::InvalidLob {
-                    file_id: addr.file_id,
-                    page_id: addr.page_id,
-                    slot: addr.slot,
-                    detail: "LOB fragment length out of slot bounds",
-                });
-            }
-
-            let blob_type_raw = u16::from_le_bytes([hdr[12], hdr[13]]);
-            let blob_type = BlobFragmentType::from_raw(blob_type_raw, addr)?;
-            let body =
-                rec_slice
-                    .get(BLOB_FRAGMENT_HEADER_SIZE..frag_len)
-                    .ok_or(BakError::InvalidLob {
-                        file_id: addr.file_id,
-                        page_id: addr.page_id,
-                        slot: addr.slot,
-                        detail: "LOB fragment body out of bounds",
-                    })?;
+            let (blob_type, body) = parse_lob_fragment(raw_page, addr)?;
 
             match blob_type {
                 BlobFragmentType::Data | BlobFragmentType::SmallRoot => {
@@ -984,103 +953,15 @@ impl<'a> LobStoreRef<'a> {
                     }
                     out.extend_from_slice(body);
                 }
-                BlobFragmentType::LargeRoot => {
-                    // LargeRoot body: max_links(2), cur_links(2), level(2), followed by cur_links * 12-byte links.
-                    let root_hdr = body.get(0..6).ok_or(BakError::InvalidLob {
-                        file_id: addr.file_id,
-                        page_id: addr.page_id,
-                        slot: addr.slot,
-                        detail: "LargeRoot fragment shorter than 6-byte root header",
-                    })?;
-                    let cur_links = usize::from(u16::from_le_bytes([root_hdr[2], root_hdr[3]]));
-                    let next_depth = depth.checked_add(1).ok_or(BakError::Overflow {
-                        context: "lob_depth_inc",
-                    })?;
-                    if next_depth > MAX_LOB_TREE_DEPTH {
-                        return Err(BakError::DecompressionBomb {
-                            context: "lob_tree_depth",
-                            actual: next_depth,
-                            limit: MAX_LOB_TREE_DEPTH,
-                        });
-                    }
-                    let projected_nodes = nodes_visited
-                        .saturating_add(stack.len())
-                        .saturating_add(cur_links);
-                    if projected_nodes > MAX_LOB_CHAIN_NODES {
-                        return Err(BakError::DecompressionBomb {
-                            context: "lob_chain_nodes",
-                            actual: projected_nodes,
-                            limit: MAX_LOB_CHAIN_NODES,
-                        });
-                    }
-                    let links_bytes =
-                        cur_links
-                            .checked_mul(LOB_CHILD_LINK_SIZE)
-                            .ok_or(BakError::Overflow {
-                                context: "lob_large_root_links_bytes",
-                            })?;
-                    let links_end = 6usize.checked_add(links_bytes).ok_or(BakError::Overflow {
-                        context: "lob_large_root_links_end",
-                    })?;
-                    let links_slice = body.get(6..links_end).ok_or(BakError::InvalidLob {
-                        file_id: addr.file_id,
-                        page_id: addr.page_id,
-                        slot: addr.slot,
-                        detail: "LargeRoot child link array truncated",
-                    })?;
-                    let links = parse_child_links(links_slice);
-                    for link in links.iter().rev() {
-                        stack.push((link.target, next_depth));
-                    }
-                }
-                BlobFragmentType::Internal => {
-                    // Internal node body: cur_links(2), level(2), followed by cur_links * 12-byte links.
-                    let int_hdr = body.get(0..4).ok_or(BakError::InvalidLob {
-                        file_id: addr.file_id,
-                        page_id: addr.page_id,
-                        slot: addr.slot,
-                        detail: "Internal LOB fragment shorter than 4-byte header",
-                    })?;
-                    let cur_links = usize::from(u16::from_le_bytes([int_hdr[0], int_hdr[1]]));
-                    let next_depth = depth.checked_add(1).ok_or(BakError::Overflow {
-                        context: "lob_internal_depth_inc",
-                    })?;
-                    if next_depth > MAX_LOB_TREE_DEPTH {
-                        return Err(BakError::DecompressionBomb {
-                            context: "lob_tree_depth",
-                            actual: next_depth,
-                            limit: MAX_LOB_TREE_DEPTH,
-                        });
-                    }
-                    let projected_nodes = nodes_visited
-                        .saturating_add(stack.len())
-                        .saturating_add(cur_links);
-                    if projected_nodes > MAX_LOB_CHAIN_NODES {
-                        return Err(BakError::DecompressionBomb {
-                            context: "lob_chain_nodes",
-                            actual: projected_nodes,
-                            limit: MAX_LOB_CHAIN_NODES,
-                        });
-                    }
-                    let links_bytes =
-                        cur_links
-                            .checked_mul(LOB_CHILD_LINK_SIZE)
-                            .ok_or(BakError::Overflow {
-                                context: "lob_internal_links_bytes",
-                            })?;
-                    let links_end = 4usize.checked_add(links_bytes).ok_or(BakError::Overflow {
-                        context: "lob_internal_links_end",
-                    })?;
-                    let links_slice = body.get(4..links_end).ok_or(BakError::InvalidLob {
-                        file_id: addr.file_id,
-                        page_id: addr.page_id,
-                        slot: addr.slot,
-                        detail: "Internal LOB child link array truncated",
-                    })?;
-                    let links = parse_child_links(links_slice);
-                    for link in links.iter().rev() {
-                        stack.push((link.target, next_depth));
-                    }
+                BlobFragmentType::LargeRoot | BlobFragmentType::Internal => {
+                    push_lob_node_children(
+                        blob_type,
+                        body,
+                        addr,
+                        depth,
+                        nodes_visited,
+                        &mut stack,
+                    )?;
                 }
             }
         }
@@ -1162,6 +1043,39 @@ mod tests {
             buf.extend_from_slice(&addr.file_id.to_le_bytes());
             buf.extend_from_slice(&addr.slot.to_le_bytes());
         }
+        buf
+    }
+
+    fn craft_internal_fragment(blob_id: u64, links: &[(u32, LobAddress)]) -> Vec<u8> {
+        let body_len = 4 + links.len() * LOB_CHILD_LINK_SIZE;
+        let total_len = u16::try_from(BLOB_FRAGMENT_HEADER_SIZE + body_len).expect("len");
+        let mut buf = Vec::with_capacity(usize::from(total_len));
+        buf.push(0x08);
+        buf.push(0x00);
+        buf.extend_from_slice(&total_len.to_le_bytes());
+        buf.extend_from_slice(&blob_id.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes()); // BlobFragmentType::Internal
+        let cnt = u16::try_from(links.len()).expect("links");
+        buf.extend_from_slice(&cnt.to_le_bytes()); // cur_links
+        buf.extend_from_slice(&1u16.to_le_bytes()); // level
+        for &(size, addr) in links {
+            buf.extend_from_slice(&size.to_le_bytes());
+            buf.extend_from_slice(&addr.page_id.to_le_bytes());
+            buf.extend_from_slice(&addr.file_id.to_le_bytes());
+            buf.extend_from_slice(&addr.slot.to_le_bytes());
+        }
+        buf
+    }
+
+    fn craft_raw_fragment(blob_id: u64, blob_type: u16, body: &[u8]) -> Vec<u8> {
+        let total_len = u16::try_from(BLOB_FRAGMENT_HEADER_SIZE + body.len()).expect("len");
+        let mut buf = Vec::with_capacity(usize::from(total_len));
+        buf.push(0x08);
+        buf.push(0x00);
+        buf.extend_from_slice(&total_len.to_le_bytes());
+        buf.extend_from_slice(&blob_id.to_le_bytes());
+        buf.extend_from_slice(&blob_type.to_le_bytes());
+        buf.extend_from_slice(body);
         buf
     }
 
@@ -1356,5 +1270,377 @@ mod tests {
         assert_eq!(second.as_bytes(), payload);
         assert_eq!(index.headers_parsed(), 1);
         assert_eq!(index.fetch_count(), 2);
+    }
+
+    fn lob_addr(page_id: i32, slot: u16) -> LobAddress {
+        LobAddress {
+            file_id: 1,
+            page_id,
+            slot,
+        }
+    }
+
+    #[test]
+    fn reassembles_large_root_through_internal_to_data_in_order() {
+        let chunks: [&[u8]; 4] = [b"chunk-0:", b"chunk-1:", b"chunk-2:", b"chunk-3"];
+        let expected: Vec<u8> = chunks.concat();
+
+        let p900 = build_lob_page(3, 1, 900, &[craft_data_fragment(7, chunks[0])]);
+        let p901 = build_lob_page(3, 1, 901, &[craft_data_fragment(7, chunks[1])]);
+        let p902 = build_lob_page(3, 1, 902, &[craft_data_fragment(7, chunks[2])]);
+        let p903 = build_lob_page(3, 1, 903, &[craft_data_fragment(7, chunks[3])]);
+
+        let int_left = craft_internal_fragment(7, &[(8, lob_addr(900, 0)), (16, lob_addr(901, 0))]);
+        let int_right =
+            craft_internal_fragment(7, &[(24, lob_addr(902, 0)), (31, lob_addr(903, 0))]);
+        let p904 = build_lob_page(4, 1, 904, &[int_left, int_right]);
+
+        let root = craft_large_root_fragment(7, &[(16, lob_addr(904, 0)), (31, lob_addr(904, 1))]);
+        let p905 = build_lob_page(4, 1, 905, &[root]);
+
+        let store =
+            LobPageStore::from_pages(&[&p900, &p901, &p902, &p903, &p904, &p905]).expect("store");
+        let ptr = craft_row_overflow_pointer(
+            u32::try_from(expected.len()).expect("u32"),
+            lob_addr(905, 0),
+        );
+        let lob = store
+            .resolve_complex_column(&ptr, DEFAULT_MAX_LOB_BYTES, None)
+            .expect("reassemble 3-level tree");
+        assert_eq!(lob.as_bytes(), expected.as_slice());
+        assert_eq!(store.fetch_count(), 7);
+
+        // Also verify collect_missing_lob_pages descends LargeRoot -> Internal to find missing leaves.
+        let partial_store = LobPageStore::from_pages(&[&p904, &p905]).expect("partial store");
+        let parsed = parse_complex_pointer(&ptr).expect("parse ptr");
+        let page_mtf_offsets = BTreeMap::from([
+            (PageId::new(1, 900), 0x1000),
+            (PageId::new(1, 901), 0x3000),
+            (PageId::new(1, 902), 0x5000),
+            (PageId::new(1, 903), 0x7000),
+        ]);
+        let mut missing = BTreeSet::new();
+        partial_store
+            .collect_missing_lob_pages(&[parsed], &page_mtf_offsets, &mut missing)
+            .expect("collect missing");
+        assert_eq!(missing, BTreeSet::from([0x1000, 0x3000, 0x5000, 0x7000]));
+    }
+
+    #[test]
+    fn rejects_short_headers_and_truncated_links_for_large_root_and_internal() {
+        let cases: &[(&str, u16, &[u8], &str)] = &[
+            (
+                "short large root header",
+                5,
+                &[0u8; 5],
+                "LargeRoot fragment shorter than 6-byte root header",
+            ),
+            (
+                "truncated large root links",
+                5,
+                &[
+                    1, 0, // max_links = 1
+                    1, 0, // cur_links = 1
+                    1, 0, // level = 1
+                    0, 0, 0, 0, // only 4 of 12 link bytes
+                ],
+                "LargeRoot child link array truncated",
+            ),
+            (
+                "short internal header",
+                2,
+                &[0u8; 3],
+                "Internal LOB fragment shorter than 4-byte header",
+            ),
+            (
+                "truncated internal links",
+                2,
+                &[
+                    1, 0, // cur_links = 1
+                    1, 0, // level = 1
+                    0, 0, 0, 0, // only 4 of 12 link bytes
+                ],
+                "Internal LOB child link array truncated",
+            ),
+        ];
+
+        for &(label, blob_type, body, expected_detail) in cases {
+            let frag = craft_raw_fragment(1, blob_type, body);
+            let page = build_lob_page(4, 1, 950, &[frag]);
+            let store = LobPageStore::from_pages(&[&page]).expect("store");
+            let ptr = craft_row_overflow_pointer(
+                4,
+                LobAddress {
+                    file_id: 1,
+                    page_id: 950,
+                    slot: 0,
+                },
+            );
+            let err = store
+                .resolve_complex_column(&ptr, DEFAULT_MAX_LOB_BYTES, None)
+                .expect_err(label);
+            assert!(
+                matches!(
+                    err,
+                    BakError::InvalidLob {
+                        file_id: 1,
+                        page_id: 950,
+                        slot: 0,
+                        detail,
+                    } if detail == expected_detail
+                ),
+                "{label}: expected detail {expected_detail:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_lob_tree_depth_and_node_count_caps() {
+        // Depth cap: chain of MAX_LOB_TREE_DEPTH + 1 Internal nodes reaches depth MAX_LOB_TREE_DEPTH + 1.
+        let mut depth_pages = Vec::new();
+        for level in 0..=MAX_LOB_TREE_DEPTH {
+            let page_id = 1000 + i32::try_from(level).expect("i32");
+            let next_addr = LobAddress {
+                file_id: 1,
+                page_id: page_id + 1,
+                slot: 0,
+            };
+            let frag = craft_internal_fragment(1, &[(4, next_addr)]);
+            depth_pages.push(build_lob_page(4, 1, page_id, &[frag]));
+        }
+        let depth_refs: Vec<&[u8]> = depth_pages
+            .iter()
+            .map(<[u8; PAGE_SIZE]>::as_slice)
+            .collect();
+        let depth_store = LobPageStore::from_pages(&depth_refs).expect("depth store");
+        let depth_ptr = craft_row_overflow_pointer(
+            4,
+            LobAddress {
+                file_id: 1,
+                page_id: 1000,
+                slot: 0,
+            },
+        );
+        let depth_err = depth_store
+            .resolve_complex_column(&depth_ptr, DEFAULT_MAX_LOB_BYTES, None)
+            .expect_err("depth cap must trigger");
+        assert!(
+            matches!(
+                depth_err,
+                BakError::DecompressionBomb {
+                    context: "lob_tree_depth",
+                    limit: MAX_LOB_TREE_DEPTH,
+                    ..
+                }
+            ),
+            "expected lob_tree_depth bomb, got {depth_err:?}"
+        );
+
+        // Node cap: an Internal node declaring MAX_LOB_CHAIN_NODES children exceeds MAX_LOB_CHAIN_NODES
+        // once the root node itself is counted (projected_nodes = 1 + MAX_LOB_CHAIN_NODES).
+        let mut excess_body = Vec::from(
+            u16::try_from(MAX_LOB_CHAIN_NODES)
+                .expect("u16")
+                .to_le_bytes(),
+        );
+        excess_body.extend_from_slice(&1u16.to_le_bytes()); // level
+        let excess_frag = craft_raw_fragment(1, 2, &excess_body);
+        let excess_page = build_lob_page(4, 1, 1200, &[excess_frag]);
+        let node_store = LobPageStore::from_pages(&[&excess_page]).expect("node store");
+        let node_ptr = craft_row_overflow_pointer(
+            4,
+            LobAddress {
+                file_id: 1,
+                page_id: 1200,
+                slot: 0,
+            },
+        );
+        let node_err = node_store
+            .resolve_complex_column(&node_ptr, DEFAULT_MAX_LOB_BYTES, None)
+            .expect_err("node cap must trigger");
+        assert!(
+            matches!(
+                node_err,
+                BakError::DecompressionBomb {
+                    context: "lob_chain_nodes",
+                    limit: MAX_LOB_CHAIN_NODES,
+                    ..
+                }
+            ),
+            "expected lob_chain_nodes bomb, got {node_err:?}"
+        );
+
+        // Also verify check_lob_visit node cap via collect_missing_lob_pages with an InRowLobRoot
+        // exceeding MAX_LOB_CHAIN_NODES directly through the DFS guard.
+        let mut visited = HashSet::new();
+        let mut nodes_visited = MAX_LOB_CHAIN_NODES;
+        let visit_err = check_lob_visit(
+            LobAddress {
+                file_id: 1,
+                page_id: 1201,
+                slot: 0,
+            },
+            0,
+            &mut visited,
+            &mut nodes_visited,
+        )
+        .expect_err("check_lob_visit must enforce MAX_LOB_CHAIN_NODES");
+        assert!(matches!(
+            visit_err,
+            BakError::DecompressionBomb {
+                context: "lob_chain_nodes",
+                actual,
+                limit: MAX_LOB_CHAIN_NODES,
+            } if actual == MAX_LOB_CHAIN_NODES + 1
+        ));
+    }
+
+    fn build_two_run_lob_fixture(
+        chunk0: &[u8],
+        chunk1: &[u8],
+    ) -> (Vec<DecompressedChunkRun>, LobPageIndex, [u8; 24]) {
+        use crate::container::{
+            BakContainer, ChunkKind, CompressedChunkDesc, CompressionAlgorithm, ContainerFormat,
+        };
+        use crate::selective::decompress_selected_chunks;
+
+        let total_len = chunk0.len() + chunk1.len();
+        let p1300 = build_lob_page(3, 1, 1300, &[craft_data_fragment(55, chunk0)]);
+        let p1301 = build_lob_page(3, 1, 1301, &[craft_data_fragment(55, chunk1)]);
+        let root_frag = craft_large_root_fragment(
+            55,
+            &[
+                (u32::try_from(chunk0.len()).expect("u32"), lob_addr(1300, 0)),
+                (u32::try_from(total_len).expect("u32"), lob_addr(1301, 0)),
+            ],
+        );
+        let p1302 = build_lob_page(4, 1, 1302, &[root_frag]);
+
+        // Place p1300 + p1302 in chunk 0 (offset 0) and p1301 in chunk 2 (offset PAGE_SIZE * 3),
+        // leaving a gap at chunk 1 so decompress_selected_chunks([0, 2]) yields two distinct runs.
+        let mut raw_bak = Vec::with_capacity(PAGE_SIZE * 4);
+        raw_bak.extend_from_slice(&p1300);
+        raw_bak.extend_from_slice(&p1302);
+        raw_bak.extend_from_slice(&[0u8; PAGE_SIZE]);
+        raw_bak.extend_from_slice(&p1301);
+
+        let container = BakContainer {
+            format: ContainerFormat::MssqlBakV2 {
+                version: 2,
+                algorithm: CompressionAlgorithm::Xpress,
+            },
+            chunks: vec![
+                CompressedChunkDesc {
+                    index: 0,
+                    kind: ChunkKind::Uncompressed,
+                    payload_offset: 0,
+                    payload_len: PAGE_SIZE * 2,
+                    uncompressed_offset: 0,
+                    uncompressed_len: PAGE_SIZE * 2,
+                },
+                CompressedChunkDesc {
+                    index: 1,
+                    kind: ChunkKind::Uncompressed,
+                    payload_offset: PAGE_SIZE * 2,
+                    payload_len: PAGE_SIZE,
+                    uncompressed_offset: u64::try_from(PAGE_SIZE * 2).expect("u64"),
+                    uncompressed_len: PAGE_SIZE,
+                },
+                CompressedChunkDesc {
+                    index: 2,
+                    kind: ChunkKind::Uncompressed,
+                    payload_offset: PAGE_SIZE * 3,
+                    payload_len: PAGE_SIZE,
+                    uncompressed_offset: u64::try_from(PAGE_SIZE * 3).expect("u64"),
+                    uncompressed_len: PAGE_SIZE,
+                },
+            ],
+            seek_index: Vec::new(),
+            total_uncompressed_bytes: u64::try_from(raw_bak.len()).expect("u64"),
+        };
+
+        let (runs, _stats) =
+            decompress_selected_chunks(&raw_bak, &container, &[0, 2], raw_bak.len(), None)
+                .expect("decompress runs");
+        assert_eq!(runs.len(), 2);
+
+        let lob_offsets = [
+            0u64,
+            u64::try_from(PAGE_SIZE).expect("u64"),
+            u64::try_from(PAGE_SIZE * 3).expect("u64"),
+        ];
+        let index = LobPageIndex::from_runs(&runs, &lob_offsets).expect("build runs index");
+        let ptr =
+            craft_row_overflow_pointer(u32::try_from(total_len).expect("u32"), lob_addr(1302, 0));
+        (runs, index, ptr)
+    }
+
+    #[test]
+    fn lob_store_ref_runs_resolves_pages_tracks_fetches_and_reports_errors() {
+        let chunk0 = b"run0-payload|";
+        let chunk1 = b"run1-payload!";
+        let expected: Vec<u8> = [chunk0.as_slice(), chunk1.as_slice()].concat();
+
+        let (runs, index, ptr) = build_two_run_lob_fixture(chunk0, chunk1);
+        assert_eq!(index.page_count(), 3);
+        assert_eq!(index.headers_parsed(), 3);
+        assert_eq!(index.fetch_count(), 0);
+
+        let store_ref = LobStoreRef::Runs {
+            runs: &runs,
+            index: &index,
+        };
+        let lob = store_ref
+            .resolve_complex_column_with_reserve(&ptr, DEFAULT_MAX_LOB_BYTES, None, 0)
+            .expect("resolve from runs");
+        assert_eq!(lob.as_bytes(), expected.as_slice());
+        assert_eq!(index.fetch_count(), 3);
+
+        // Missing page increments fetch_count before returning InvalidLob with shared detail.
+        let missing_ptr = craft_row_overflow_pointer(4, lob_addr(9999, 0));
+        let missing_err = store_ref
+            .resolve_complex_column_with_reserve(&missing_ptr, DEFAULT_MAX_LOB_BYTES, None, 0)
+            .expect_err("missing page must fail");
+        assert_eq!(index.fetch_count(), 4);
+        assert!(matches!(
+            missing_err,
+            BakError::InvalidLob {
+                file_id: 1,
+                page_id: 9999,
+                slot: 0,
+                detail: LOB_PAGE_NOT_FOUND_DETAIL,
+            }
+        ));
+
+        // Out-of-bounds backing slice preserves variant-specific error detail strings.
+        let oob_runs = LobStoreRef::Runs {
+            runs: &[],
+            index: &index,
+        };
+        let oob_runs_err = oob_runs
+            .resolve_complex_column_with_reserve(&ptr, DEFAULT_MAX_LOB_BYTES, None, 0)
+            .expect_err("empty runs slice must fail");
+        assert!(matches!(
+            oob_runs_err,
+            BakError::InvalidLob {
+                detail: "indexed LOB run page slice out of bounds",
+                ..
+            }
+        ));
+
+        let oob_flat = LobStoreRef::Flat {
+            buf: &[],
+            index: &index,
+        };
+        let oob_flat_err = oob_flat
+            .resolve_complex_column_with_reserve(&ptr, DEFAULT_MAX_LOB_BYTES, None, 0)
+            .expect_err("empty flat slice must fail");
+        assert!(matches!(
+            oob_flat_err,
+            BakError::InvalidLob {
+                detail: "indexed LOB flat page slice out of bounds",
+                ..
+            }
+        ));
     }
 }
