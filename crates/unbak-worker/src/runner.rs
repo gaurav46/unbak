@@ -472,6 +472,40 @@ async fn wait_for_backoff_poll(
     should_continue
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn handle_poll_error(
+    worker_id: &str,
+    fallback_operation: &'static str,
+    phase_label: &str,
+    err: WorkerError,
+    idle_polls: &mut usize,
+    max_idle_polls: Option<usize>,
+    backoff: &mut Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<bool> {
+    if err.is_fatal_auth() {
+        tracing::error!(
+            worker_id = %worker_id,
+            operation = err.operation_context().unwrap_or(fallback_operation),
+            status = err.http_status(),
+            error_kind = err.kind_label(),
+            error = %err,
+            "fatal control-plane auth error during {phase_label}; exiting"
+        );
+        return Err(err);
+    }
+    tracing::warn!(
+        worker_id = %worker_id,
+        operation = err.operation_context().unwrap_or(fallback_operation),
+        status = err.http_status(),
+        detail = err.detail_label(),
+        error_kind = err.kind_label(),
+        error = %err,
+        "transient {phase_label} error; backing off"
+    );
+    Ok(wait_for_backoff_poll(idle_polls, max_idle_polls, backoff, cancel).await)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LeaseErrorPolicy {
     Strict,
@@ -857,28 +891,17 @@ impl WorkerRunner {
                 }
                 Ok(false) => {}
                 Err(err) => {
-                    if err.is_fatal_auth() {
-                        tracing::error!(
-                            worker_id = %self.config.worker_id,
-                            operation = err.operation_context().unwrap_or("lease_next_probe"),
-                            status = err.http_status(),
-                            error_kind = err.kind_label(),
-                            error = %err,
-                            "fatal control-plane auth error during probe poll; exiting"
-                        );
-                        return Err(err);
-                    }
-                    tracing::warn!(
-                        worker_id = %self.config.worker_id,
-                        operation = err.operation_context().unwrap_or("lease_next_probe"),
-                        status = err.http_status(),
-                        detail = err.detail_label(),
-                        error_kind = err.kind_label(),
-                        error = %err,
-                        "transient probe poll error; backing off"
-                    );
-                    if !wait_for_backoff_poll(&mut idle_polls, max_idle_polls, &mut backoff, cancel)
-                        .await
+                    if !handle_poll_error(
+                        &self.config.worker_id,
+                        "lease_next_probe",
+                        "probe poll",
+                        err,
+                        &mut idle_polls,
+                        max_idle_polls,
+                        &mut backoff,
+                        cancel,
+                    )
+                    .await?
                     {
                         break;
                     }
@@ -904,28 +927,17 @@ impl WorkerRunner {
                 }
                 Ok(false) => {}
                 Err(err) => {
-                    if err.is_fatal_auth() {
-                        tracing::error!(
-                            worker_id = %self.config.worker_id,
-                            operation = err.operation_context().unwrap_or("lease_next_discovery"),
-                            status = err.http_status(),
-                            error_kind = err.kind_label(),
-                            error = %err,
-                            "fatal control-plane auth error during discovery poll; exiting"
-                        );
-                        return Err(err);
-                    }
-                    tracing::warn!(
-                        worker_id = %self.config.worker_id,
-                        operation = err.operation_context().unwrap_or("lease_next_discovery"),
-                        status = err.http_status(),
-                        detail = err.detail_label(),
-                        error_kind = err.kind_label(),
-                        error = %err,
-                        "transient discovery poll error; backing off"
-                    );
-                    if !wait_for_backoff_poll(&mut idle_polls, max_idle_polls, &mut backoff, cancel)
-                        .await
+                    if !handle_poll_error(
+                        &self.config.worker_id,
+                        "lease_next_discovery",
+                        "discovery poll",
+                        err,
+                        &mut idle_polls,
+                        max_idle_polls,
+                        &mut backoff,
+                        cancel,
+                    )
+                    .await?
                     {
                         break;
                     }
@@ -956,28 +968,17 @@ impl WorkerRunner {
                     continue;
                 }
                 Err(err) => {
-                    if err.is_fatal_auth() {
-                        tracing::error!(
-                            worker_id = %self.config.worker_id,
-                            operation = err.operation_context().unwrap_or("lease_next"),
-                            status = err.http_status(),
-                            error_kind = err.kind_label(),
-                            error = %err,
-                            "fatal control-plane auth error during partition lease; exiting"
-                        );
-                        return Err(err);
-                    }
-                    tracing::warn!(
-                        worker_id = %self.config.worker_id,
-                        operation = err.operation_context().unwrap_or("lease_next"),
-                        status = err.http_status(),
-                        detail = err.detail_label(),
-                        error_kind = err.kind_label(),
-                        error = %err,
-                        "transient partition lease error; backing off"
-                    );
-                    if !wait_for_backoff_poll(&mut idle_polls, max_idle_polls, &mut backoff, cancel)
-                        .await
+                    if !handle_poll_error(
+                        &self.config.worker_id,
+                        "lease_next",
+                        "partition lease",
+                        err,
+                        &mut idle_polls,
+                        max_idle_polls,
+                        &mut backoff,
+                        cancel,
+                    )
+                    .await?
                     {
                         break;
                     }
