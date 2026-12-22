@@ -739,6 +739,7 @@ export function ConnectionsSnapshotsScreen({
       <CreateSecretDialog
         open={secretDialogTarget !== null}
         defaultPurpose="connection_credential"
+        allowedPurposes={['connection_credential', 'backup_cert']}
         title="New Credential Secret"
         onClose={() => setSecretDialogTarget(null)}
         onCreated={(created) => {

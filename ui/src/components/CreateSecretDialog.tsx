@@ -4,7 +4,7 @@ import { apiCall, errorMessage } from '../api/client';
 import { useCreateKey, useKeyMetadata } from '../api/hooks';
 import type { PqcEncryptedEnvelope, SecretRef } from '../api/types';
 import { sealSecretForUpload } from '../lib/secretEnvelope';
-import { OutlinedButton, Select, TextInput } from './FormControls';
+import { OutlinedButton, Select, TextArea, TextInput } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
 const SECRET_PURPOSES = [
@@ -40,6 +40,7 @@ export type SecretPurposeValue = (typeof SECRET_PURPOSES)[number]['value'];
 export interface CreateSecretDialogProps {
   open: boolean;
   defaultPurpose?: SecretPurposeValue;
+  allowedPurposes?: readonly SecretPurposeValue[];
   title?: string;
   onClose: () => void;
   onCreated: (secret: SecretRef) => void;
@@ -53,16 +54,25 @@ export interface CreateSecretDialogProps {
 export function CreateSecretDialog({
   open,
   defaultPurpose = 'connection_credential',
+  allowedPurposes,
   title = 'New Envelope-Encrypted Secret',
   onClose,
   onCreated,
 }: CreateSecretDialogProps) {
+  const availablePurposes =
+    allowedPurposes && allowedPurposes.length > 0
+      ? SECRET_PURPOSES.filter((p) => allowedPurposes.includes(p.value))
+      : SECRET_PURPOSES;
+  const effectiveDefaultPurpose = availablePurposes.some((p) => p.value === defaultPurpose)
+    ? defaultPurpose
+    : (availablePurposes[0]?.value ?? defaultPurpose);
+
   const createKey = useCreateKey();
   const keyMetadata = useKeyMetadata(open);
   const activeKekId = keyMetadata.data?.active_kek_id ?? '';
   const [name, setName] = useState('');
-  const [purpose, setPurpose] = useState<string>(defaultPurpose);
-  const [prevSyncKey, setPrevSyncKey] = useState<string>(`${open}:${defaultPurpose}`);
+  const [purpose, setPurpose] = useState<string>(effectiveDefaultPurpose);
+  const [prevSyncKey, setPrevSyncKey] = useState<string>(`${open}:${effectiveDefaultPurpose}`);
   const [kekId, setKekId] = useState('');
   const [kekIdTouched, setKekIdTouched] = useState(false);
   const [secretValue, setSecretValue] = useState('');
@@ -70,25 +80,30 @@ export function CreateSecretDialog({
   const [error, setError] = useState<string | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
 
-  const syncKey = `${open}:${defaultPurpose}`;
+  const syncKey = `${open}:${effectiveDefaultPurpose}`;
   if (syncKey !== prevSyncKey) {
     setPrevSyncKey(syncKey);
     if (open) {
-      setPurpose(defaultPurpose);
+      setName('');
+      setPurpose(effectiveDefaultPurpose);
       setKekId('');
       setKekIdTouched(false);
+      setSecretValue('');
       setError(null);
     } else {
+      setName('');
       setSecretValue('');
     }
   }
 
   const displayedKekId = kekIdTouched ? kekId : activeKekId;
   const isSubmitting = createKey.isPending || sealing;
-  const selectedMeta = SECRET_PURPOSES.find((p) => p.value === purpose);
+  const selectedMeta = availablePurposes.find((p) => p.value === purpose);
   const isServerGenerated = selectedMeta?.serverGenerated ?? false;
+  const isMultiLineCertificate = purpose === 'backup_cert';
 
   const handleClose = () => {
+    setName('');
     setSecretValue('');
     onClose();
   };
@@ -215,7 +230,7 @@ export function CreateSecretDialog({
             }}
             className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
           >
-            {SECRET_PURPOSES.map((p) => (
+            {availablePurposes.map((p) => (
               <option key={p.value} value={p.value}>
                 {p.label}
               </option>
@@ -263,16 +278,29 @@ export function CreateSecretDialog({
             <label htmlFor="secret-value" className="block text-xs font-medium text-slate-700">
               Secret Value (write-only)
             </label>
-            <TextInput
-              id="secret-value"
-              type="password"
-              autoComplete="new-password"
-              required
-              value={secretValue}
-              onChange={(e) => setSecretValue(e.target.value)}
-              placeholder="Password, access key, or certificate secret"
-              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-            />
+            {isMultiLineCertificate ? (
+              <TextArea
+                id="secret-value"
+                rows={5}
+                required
+                spellCheck={false}
+                value={secretValue}
+                onChange={(e) => setSecretValue(e.target.value)}
+                placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs font-mono"
+              />
+            ) : (
+              <TextInput
+                id="secret-value"
+                type="password"
+                autoComplete="new-password"
+                required
+                value={secretValue}
+                onChange={(e) => setSecretValue(e.target.value)}
+                placeholder="Password, access key, or certificate secret"
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+              />
+            )}
             <p className="mt-1 flex items-center gap-1 text-[11px] text-slate-500">
               <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
               Envelope-encrypted before storage (ADR 0008); plaintext is never shown again.

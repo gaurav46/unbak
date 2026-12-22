@@ -149,7 +149,9 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(secretSelect).toHaveValue('');
     await waitFor(() => {
       expect(
-        within(secretSelect).getByRole('option', { name: /clickhouse-ingest-key \(v1\)/i }),
+        within(secretSelect).getByRole('option', {
+          name: /clickhouse-ingest-key \(connection credential · v1\)/i,
+        }),
       ).toBeInTheDocument();
     });
     await user.type(within(sinkForm).getByLabelText(/sink name/i), 'auth-clickhouse-sink');
@@ -1614,5 +1616,268 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(
       queryClient.getQueryState(['connections', deletedConnId, 'discovery-jobs']),
     ).toBeUndefined();
+  });
+
+  it('clears stale row probes and row errors on save, clears form probes on edit or failed re-test, and allows dismissing form probes', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+
+    const connectionsSection = screen.getByRole('region', { name: /source connections/i });
+    await within(connectionsSection).findByText('claims-postgres');
+
+    // 1. Trigger a row-level Test probe on claims-postgres -> displays row TestResultBox.
+    await user.click(
+      within(connectionsSection).getByRole('button', { name: /^test claims-postgres$/i }),
+    );
+    expect(await within(connectionsSection).findByRole('alert')).toHaveTextContent(
+      /partial check/i,
+    );
+
+    // 2. Open Edit mode -> run Test Connection -> edit a field -> form probe clears immediately.
+    await user.click(
+      within(connectionsSection).getByRole('button', { name: /^edit claims-postgres$/i }),
+    );
+    const editForm = within(connectionsSection).getByRole('form', {
+      name: /edit source connection claims-postgres/i,
+    });
+    await user.click(within(editForm).getByRole('button', { name: /test connection/i }));
+    const editProbeAlert = await within(editForm).findByRole('alert');
+    expect(editProbeAlert).toHaveTextContent(/partial check/i);
+
+    // Dismiss button on form TestResultBox dismisses the probe.
+    await user.click(within(editProbeAlert).getByRole('button', { name: /dismiss test result/i }));
+    expect(within(editForm).queryByRole('alert')).not.toBeInTheDocument();
+
+    // Run Test Connection again, then edit Host -> stale form probe clears on change.
+    await user.click(within(editForm).getByRole('button', { name: /test connection/i }));
+    expect(await within(editForm).findByRole('alert')).toHaveTextContent(/partial check/i);
+
+    const hostInput = within(editForm).getByLabelText(/^host$/i);
+    await user.type(hostInput, '.updated');
+    expect(within(editForm).queryByRole('alert')).not.toBeInTheDocument();
+
+    // 3. Save Changes closes edit mode and clears the pre-edit row TestResultBox!
+    await user.click(within(editForm).getByRole('button', { name: /save changes/i }));
+    await waitFor(() => {
+      expect(
+        within(connectionsSection).queryByRole('form', {
+          name: /edit source connection claims-postgres/i,
+        }),
+      ).not.toBeInTheDocument();
+    });
+    expect(within(connectionsSection).queryByRole('alert')).not.toBeInTheDocument();
+
+    // 4. Same stale-row-probe cleanup for Target Sinks (including row probe error).
+    const sinksSection = screen.getByRole('region', { name: /target sinks/i });
+    await within(sinksSection).findByText('clickhouse-lower-env');
+
+    server.use(
+      http.post(`${API_BASE}/sinks/:id/test`, () =>
+        HttpResponse.json(
+          { error: { code: 'internal', message: 'sink probe transport error' } },
+          { status: 500 },
+        ),
+      ),
+    );
+    await user.click(
+      within(sinksSection).getByRole('button', { name: /^test clickhouse-lower-env$/i }),
+    );
+    expect(await within(sinksSection).findByRole('alert')).toHaveTextContent(
+      /sink probe transport error/i,
+    );
+
+    server.resetHandlers();
+    await user.click(
+      within(sinksSection).getByRole('button', { name: /^edit clickhouse-lower-env$/i }),
+    );
+    const editSinkForm = within(sinksSection).getByRole('form', {
+      name: /edit target sink clickhouse-lower-env/i,
+    });
+    await user.click(within(editSinkForm).getByRole('button', { name: /save changes/i }));
+    await waitFor(() => {
+      expect(
+        within(sinksSection).queryByRole('form', {
+          name: /edit target sink clickhouse-lower-env/i,
+        }),
+      ).not.toBeInTheDocument();
+    });
+    expect(within(sinksSection).queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('expands Advanced JSON by default when custom keys exist and removes deleted keys from saved payload', async () => {
+    const user = userEvent.setup();
+    const capturedPatches: Array<Record<string, unknown>> = [];
+    const customConnId = '00000000-0000-4000-8002-000000000777';
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: customConnId,
+              name: 'custom-json-s3',
+              kind: 'mssql-bak',
+              config: {
+                uri: 's3://synthetic-backups/mssql/custom/',
+                connect_timeout_secs: 15,
+                legacy_flag: true,
+              },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000005',
+              created_at: '2026-12-10T09:00:00Z',
+            },
+            snapshots: [],
+            discovery_jobs: [],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: customConnId,
+            name: 'custom-json-s3',
+            kind: 'mssql-bak',
+            config: {
+              uri: 's3://synthetic-backups/mssql/custom/',
+              connect_timeout_secs: 15,
+              legacy_flag: true,
+            },
+            secret_id: null,
+            created_by: '00000000-0000-4000-8001-000000000005',
+            created_at: '2026-12-10T09:00:00Z',
+          },
+        ]),
+      ),
+      http.patch(`${API_BASE}/connections/:id`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedPatches.push(body);
+        return HttpResponse.json({
+          id: customConnId,
+          name: typeof body.name === 'string' ? body.name : 'custom-json-s3',
+          kind: typeof body.kind === 'string' ? body.kind : 'mssql-bak',
+          config: body.config ?? {},
+          secret_id: body.secret_id ?? null,
+          created_by: '00000000-0000-4000-8001-000000000005',
+          created_at: '2026-12-10T09:00:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+    await within(sourcesSection).findByText('custom-json-s3');
+
+    await user.click(
+      within(sourcesSection).getByRole('button', { name: /^edit custom-json-s3$/i }),
+    );
+    const editForm = within(sourcesSection).getByRole('form', {
+      name: /edit source connection custom-json-s3/i,
+    });
+
+    // Advanced JSON is expanded by default and displays the custom key count hint.
+    const toggleBtn = within(editForm).getByRole('button', {
+      name: /advanced json \(optional, no secrets\)/i,
+    });
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(within(editForm).getByText('2 custom keys')).toBeInTheDocument();
+
+    const jsonInput = within(editForm).getByLabelText(/advanced json \(optional, no secrets\)/i);
+    await user.clear(jsonInput);
+    await user.click(jsonInput);
+    await user.paste('{"connect_timeout_secs": 30}');
+    expect(within(editForm).getByText('1 custom key')).toBeInTheDocument();
+
+    await user.click(within(editForm).getByRole('button', { name: /save changes/i }));
+    await waitFor(() => {
+      expect(capturedPatches).toHaveLength(1);
+    });
+
+    // Deleted key `legacy_flag` must NOT be resurrected in the saved config payload.
+    const savedConfig = capturedPatches[0]?.config as Record<string, unknown>;
+    expect(savedConfig.connect_timeout_secs).toBe(30);
+    expect('legacy_flag' in savedConfig).toBe(false);
+  });
+
+  it('filters SecretKeyField to credential purposes, warns on legacy masking key, and scopes inline CreateSecretDialog', async () => {
+    const user = userEvent.setup();
+    const legacyMaskingKeyId = '00000000-0000-4000-8014-000000000001'; // patient-token-key (tokenization)
+    const legacyConnId = '00000000-0000-4000-8002-000000000888';
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: legacyConnId,
+              name: 'legacy-masked-conn',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/mssql/legacy/' },
+              secret_id: legacyMaskingKeyId,
+              created_by: '00000000-0000-4000-8001-000000000005',
+              created_at: '2026-12-10T09:00:00Z',
+            },
+            snapshots: [],
+            discovery_jobs: [],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: legacyConnId,
+            name: 'legacy-masked-conn',
+            kind: 'mssql-bak',
+            config: { uri: 's3://synthetic-backups/mssql/legacy/' },
+            secret_id: legacyMaskingKeyId,
+            created_by: '00000000-0000-4000-8001-000000000005',
+            created_at: '2026-12-10T09:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+    await within(sourcesSection).findByText('legacy-masked-conn');
+
+    // 1. Add Source dropdown hides tokenization/date_shift/fake_seed keys.
+    await user.click(within(sourcesSection).getByRole('button', { name: /add source/i }));
+    const addForm = within(sourcesSection).getByRole('form', {
+      name: /register source connection/i,
+    });
+    const addSecretSelect = await within(addForm).findByLabelText(/^secret key$/i);
+    await within(addSecretSelect).findByRole('option', {
+      name: /s3-clinical-backups-cred \(connection credential · v1\)/i,
+    });
+    expect(
+      within(addSecretSelect).queryByRole('option', { name: /patient-token-key/i }),
+    ).not.toBeInTheDocument();
+
+    // 2. "+ New Secret" opened from /connections only lists connection_credential and backup_cert.
+    await user.click(within(addForm).getByRole('button', { name: /\+ new secret/i }));
+    const secretDialog = await screen.findByRole('dialog');
+    const purposeOptions = within(within(secretDialog).getByLabelText(/^purpose$/i))
+      .getAllByRole('option')
+      .map((opt) => (opt as HTMLOptionElement).value);
+    expect(purposeOptions).toEqual(['connection_credential', 'backup_cert']);
+    await user.click(within(secretDialog).getByRole('button', { name: /^cancel$/i }));
+
+    // 3. Edit mode on a legacy connection with a bound tokenization key shows a warning option + alert.
+    await user.click(
+      within(sourcesSection).getByRole('button', { name: /^edit legacy-masked-conn$/i }),
+    );
+    const editForm = within(sourcesSection).getByRole('form', {
+      name: /edit source connection legacy-masked-conn/i,
+    });
+    const editSecretSelect = within(editForm).getByLabelText(/^secret key$/i);
+    expect(editSecretSelect).toHaveValue(legacyMaskingKeyId);
+    expect(
+      within(editSecretSelect).getByRole('option', {
+        name: /patient-token-key \(tokenization · v1 — not allowed for connectors\)/i,
+      }),
+    ).toBeInTheDocument();
+    expect(within(editForm).getByRole('alert')).toHaveTextContent(
+      /has purpose tokenization and cannot be used as a connector credential/i,
+    );
   });
 });

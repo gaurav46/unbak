@@ -10,8 +10,10 @@ import { CreateSecretDialog, type SecretPurposeValue } from './CreateSecretDialo
 
 function CreateSecretHarness({
   defaultPurpose = 'tokenization',
+  allowedPurposes,
 }: {
   defaultPurpose?: SecretPurposeValue;
+  allowedPurposes?: readonly SecretPurposeValue[];
 }) {
   const [open, setOpen] = useState(false);
   const [queryClient] = useState(
@@ -30,6 +32,7 @@ function CreateSecretHarness({
       <CreateSecretDialog
         open={open}
         defaultPurpose={defaultPurpose}
+        allowedPurposes={allowedPurposes}
         title="Create Envelope-Encrypted Key or Secret"
         onClose={() => setOpen(false)}
         onCreated={() => setOpen(false)}
@@ -288,5 +291,106 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
 
     await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
     expect(within(screen.getByRole('dialog')).getByLabelText(/secret value/i)).toHaveValue('');
+  });
+
+  it('scopes Purpose options when allowedPurposes is passed, keeps all five by default, and resets Secret Name on cancel/reopen', async () => {
+    const user = userEvent.setup();
+    const { unmount } = render(
+      <CreateSecretHarness
+        defaultPurpose="connection_credential"
+        allowedPurposes={['connection_credential', 'backup_cert']}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+    const scopedDialog = screen.getByRole('dialog');
+    const scopedPurposeSelect = within(scopedDialog).getByLabelText(/^purpose$/i);
+    const scopedValues = within(scopedPurposeSelect)
+      .getAllByRole('option')
+      .map((opt) => (opt as HTMLOptionElement).value);
+    expect(scopedValues).toEqual(['connection_credential', 'backup_cert']);
+
+    // Typing a Secret Name, canceling, and reopening must reset Secret Name.
+    const nameInput = within(scopedDialog).getByLabelText(/secret name/i);
+    await user.type(nameInput, 'stale-cert-name');
+    expect(nameInput).toHaveValue('stale-cert-name');
+    await user.click(within(scopedDialog).getByRole('button', { name: /^cancel$/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+    expect(within(screen.getByRole('dialog')).getByLabelText(/secret name/i)).toHaveValue('');
+    unmount();
+
+    // Omitting allowedPurposes (e.g. KeysSecretsScreen) preserves all five purposes.
+    render(<CreateSecretHarness defaultPurpose="tokenization" />);
+    await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+    const allValues = within(within(screen.getByRole('dialog')).getByLabelText(/^purpose$/i))
+      .getAllByRole('option')
+      .map((opt) => (opt as HTMLOptionElement).value);
+    expect(allValues).toEqual([
+      'tokenization',
+      'date_shift',
+      'fake_seed',
+      'connection_credential',
+      'backup_cert',
+    ]);
+  });
+
+  it('renders a multi-line monospace textarea for backup_cert and preserves PEM newlines', async () => {
+    const user = userEvent.setup();
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    server.use(
+      http.post(`${API_BASE}/keys`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: 'sec-cert-pem-1',
+            name: String(body.name),
+            purpose: String(body.purpose),
+            kek_id: 'kek-primary-2026',
+            algorithm: 'AES-256-GCM',
+            version: 1,
+            created_by: 'u-admin',
+            created_at: new Date().toISOString(),
+            rotated_at: null,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    render(
+      <CreateSecretHarness
+        defaultPurpose="connection_credential"
+        allowedPurposes={['connection_credential', 'backup_cert']}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+    const dialog = screen.getByRole('dialog');
+
+    // Default connection_credential uses a password <input>.
+    expect(within(dialog).getByLabelText(/secret value/i).tagName).toBe('INPUT');
+
+    // Switching to backup_cert switches to a multi-line <textarea> preserving newlines.
+    await user.selectOptions(within(dialog).getByLabelText(/^purpose$/i), 'backup_cert');
+    const certArea = within(dialog).getByLabelText(/secret value/i);
+    expect(certArea.tagName).toBe('TEXTAREA');
+
+    const multiLinePem =
+      '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----';
+    await user.type(within(dialog).getByLabelText(/secret name/i), 'tde-backup-cert');
+    await user.click(certArea);
+    await user.paste(multiLinePem);
+    expect(certArea).toHaveValue(multiLinePem);
+    expect((certArea as HTMLTextAreaElement).value.split('\n')).toHaveLength(3);
+
+    await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(capturedBodies).toHaveLength(1);
+    expect(capturedBodies[0]?.purpose).toBe('backup_cert');
+    expect(capturedBodies[0]?.pqc_encrypted_secret).toBeTruthy();
   });
 });
