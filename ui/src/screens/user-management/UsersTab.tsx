@@ -48,6 +48,7 @@ import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { SecureContextBanner } from '../../components/SecureContextBanner';
 import { formatRoleLabel } from '../../context/SessionContext';
 import { sealChallengedPassword } from '../../lib/pqcChallenge';
+import { useMenuButton } from '../../lib/useMenuButton';
 import { isWebCryptoAvailable } from '../../lib/pqcCommon';
 import {
   sameStringSet,
@@ -684,113 +685,31 @@ function UserRowActionMenu({
   onDelete,
 }: UserRowActionMenuProps) {
   const menuId = useId();
-  const [open, setOpen] = useState(false);
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const localTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const menuRef = useRef<HTMLDivElement | null>(null);
-  const focusTargetOnOpenRef = useRef<'first' | 'last'>('first');
-
-  const setTriggerRefs = useCallback(
-    (el: HTMLButtonElement | null) => {
-      localTriggerRef.current = el;
-      triggerRef(el);
-    },
-    [triggerRef],
-  );
-
-  const getEnabledItems = useCallback((): HTMLButtonElement[] => {
-    const menu = menuRef.current;
-    if (!menu) return [];
-    return Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'));
-  }, []);
-
-  useEffect(() => {
-    if (!open) return;
-
-    const items = getEnabledItems();
-    if (items.length > 0) {
-      const target = focusTargetOnOpenRef.current === 'last' ? items[items.length - 1] : items[0];
-      target?.focus();
-    }
-
-    const handlePointerDown = (event: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        setOpen(false);
-      }
-    };
-
-    document.addEventListener('mousedown', handlePointerDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-    };
-  }, [open, getEnabledItems]);
-
-  const handleTriggerKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
-    if (event.key === 'ArrowDown') {
-      event.preventDefault();
-      focusTargetOnOpenRef.current = 'first';
-      setOpen(true);
-    } else if (event.key === 'ArrowUp') {
-      event.preventDefault();
-      focusTargetOnOpenRef.current = 'last';
-      setOpen(true);
-    } else if (event.key === 'Escape' && open) {
-      event.preventDefault();
-      setOpen(false);
-    }
-  };
-
-  const handleMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      setOpen(false);
-      localTriggerRef.current?.focus();
-      return;
-    }
-    if (event.key === 'Tab') {
-      setOpen(false);
-      return;
-    }
-
-    const items = getEnabledItems();
-    if (items.length === 0) return;
-    const currentIndex = items.findIndex((item) => item === document.activeElement);
-
-    if (event.key === 'ArrowDown') {
-      event.preventDefault();
-      const next = items[(currentIndex + 1 + items.length) % items.length];
-      next?.focus();
-    } else if (event.key === 'ArrowUp') {
-      event.preventDefault();
-      const prev = items[(currentIndex - 1 + items.length) % items.length];
-      prev?.focus();
-    } else if (event.key === 'Home') {
-      event.preventDefault();
-      items[0]?.focus();
-    } else if (event.key === 'End') {
-      event.preventDefault();
-      items[items.length - 1]?.focus();
-    }
-  };
+  const {
+    open,
+    close,
+    containerRef,
+    setTriggerRef,
+    menuRef,
+    handleTriggerClick,
+    handleTriggerKeyDown,
+    handleMenuKeyDown,
+  } = useMenuButton({ onTriggerRef: triggerRef });
 
   const runItem = (action: () => void) => {
-    setOpen(false);
+    close();
     action();
   };
 
   return (
     <div ref={containerRef} className="relative">
       <OutlinedButton
-        ref={setTriggerRefs}
+        ref={setTriggerRef}
         aria-label={`More actions for ${user.username}`}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
-        onClick={() => {
-          focusTargetOnOpenRef.current = 'first';
-          setOpen((prev) => !prev);
-        }}
+        onClick={handleTriggerClick}
         onKeyDown={handleTriggerKeyDown}
         className={`inline-flex min-h-9 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold ${
           open ? 'bg-slate-100!' : ''

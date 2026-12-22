@@ -24,7 +24,6 @@ import {
   useLayoutEffect,
   useRef,
   useState,
-  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from 'react';
 import { useSchemaChanges } from '../api/hooks';
@@ -39,6 +38,7 @@ import { canAccessScreen } from '../lib/screenAccess';
 import { getScreenMeta, NAV_SCREEN_META, type ScreenId } from '../lib/screenMeta';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
+import { useMenuButton } from '../lib/useMenuButton';
 
 const ChangePasswordDialog = lazyWithRetry(
   () => import('./ChangePasswordDialog').then((m) => ({ default: m.ChangePasswordDialog })),
@@ -119,21 +119,16 @@ export function AppShell({
     canScrollRight: false,
   });
 
-  const [desktopMenuOpen, setDesktopMenuOpen] = useState(false);
-  const desktopMenuContainerRef = useRef<HTMLDivElement | null>(null);
-  const desktopMenuButtonRef = useRef<HTMLButtonElement | null>(null);
-  const desktopMenuPanelRef = useRef<HTMLDivElement | null>(null);
-  const desktopFocusTargetRef = useRef<'first' | 'last'>('first');
-
-  const getDesktopMenuItems = useCallback((): HTMLElement[] => {
-    const menu = desktopMenuPanelRef.current;
-    if (!menu) return [];
-    return Array.from(
-      menu.querySelectorAll<HTMLElement>(
-        '[role="menuitem"]:not([disabled]):not([aria-disabled="true"])',
-      ),
-    );
-  }, []);
+  const {
+    open: desktopMenuOpen,
+    close: closeDesktopMenu,
+    containerRef: desktopMenuContainerRef,
+    triggerRef: desktopMenuButtonRef,
+    menuRef: desktopMenuPanelRef,
+    handleTriggerClick: handleDesktopTriggerClick,
+    handleTriggerKeyDown: handleDesktopTriggerKeyDown,
+    handleMenuKeyDown: handleDesktopMenuKeyDown,
+  } = useMenuButton();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const mobileMenuContainerRef = useRef<HTMLDivElement | null>(null);
@@ -161,81 +156,6 @@ export function AppShell({
     const timer = setTimeout(() => setPasswordNotice(null), 6000);
     return () => clearTimeout(timer);
   }, [passwordNotice]);
-
-  useDismissiblePopover({
-    open: desktopMenuOpen,
-    onDismiss: () => setDesktopMenuOpen(false),
-    containerRef: desktopMenuContainerRef,
-    triggerRef: desktopMenuButtonRef,
-    onOpenFocus: () => {
-      const items = getDesktopMenuItems();
-      if (items.length > 0) {
-        const target =
-          desktopFocusTargetRef.current === 'last' ? items[items.length - 1] : items[0];
-        target?.focus();
-      } else {
-        desktopMenuPanelRef.current?.focus();
-      }
-    },
-  });
-
-  const handleDesktopTriggerKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
-    if (event.key === 'ArrowDown') {
-      event.preventDefault();
-      desktopFocusTargetRef.current = 'first';
-      if (desktopMenuOpen) {
-        getDesktopMenuItems()[0]?.focus();
-      } else {
-        setDesktopMenuOpen(true);
-      }
-    } else if (event.key === 'ArrowUp') {
-      event.preventDefault();
-      desktopFocusTargetRef.current = 'last';
-      if (desktopMenuOpen) {
-        const items = getDesktopMenuItems();
-        items[items.length - 1]?.focus();
-      } else {
-        setDesktopMenuOpen(true);
-      }
-    } else if (event.key === 'Escape' && desktopMenuOpen) {
-      event.preventDefault();
-      setDesktopMenuOpen(false);
-    }
-  };
-
-  const handleDesktopMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      setDesktopMenuOpen(false);
-      desktopMenuButtonRef.current?.focus();
-      return;
-    }
-    if (event.key === 'Tab') {
-      setDesktopMenuOpen(false);
-      return;
-    }
-
-    const items = getDesktopMenuItems();
-    if (items.length === 0) return;
-    const currentIndex = items.findIndex((item) => item === document.activeElement);
-
-    if (event.key === 'ArrowDown') {
-      event.preventDefault();
-      const next = items[(currentIndex + 1 + items.length) % items.length];
-      next?.focus();
-    } else if (event.key === 'ArrowUp') {
-      event.preventDefault();
-      const prev = currentIndex <= 0 ? items[items.length - 1] : items[currentIndex - 1];
-      prev?.focus();
-    } else if (event.key === 'Home') {
-      event.preventDefault();
-      items[0]?.focus();
-    } else if (event.key === 'End') {
-      event.preventDefault();
-      items[items.length - 1]?.focus();
-    }
-  };
 
   const updateNavScrollCue = useCallback(() => {
     const nav = navRef.current;
@@ -525,10 +445,7 @@ export function AppShell({
                       aria-expanded={desktopMenuOpen}
                       aria-haspopup="menu"
                       aria-controls="desktop-user-menu"
-                      onClick={() => {
-                        desktopFocusTargetRef.current = 'first';
-                        setDesktopMenuOpen((open) => !open);
-                      }}
+                      onClick={handleDesktopTriggerClick}
                       onKeyDown={handleDesktopTriggerKeyDown}
                       className={`relative inline-flex items-center gap-2 rounded-full border pl-1 pr-2 py-1 text-sm text-on-surface transition-colors ${
                         activeScreen === 'account'
@@ -562,7 +479,7 @@ export function AppShell({
                           onClick={(event) => {
                             if (isModifiedClick(event)) return;
                             event.preventDefault();
-                            setDesktopMenuOpen(false);
+                            closeDesktopMenu();
                             onSelectScreen('account');
                           }}
                           className={`w-full inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
@@ -581,7 +498,7 @@ export function AppShell({
                           type="button"
                           role="menuitem"
                           onClick={() => {
-                            setDesktopMenuOpen(false);
+                            closeDesktopMenu();
                             setChangePasswordOrigin('desktop');
                             setChangePasswordOpen(true);
                           }}
@@ -597,7 +514,7 @@ export function AppShell({
                           type="button"
                           role="menuitem"
                           onClick={() => {
-                            setDesktopMenuOpen(false);
+                            closeDesktopMenu();
                             logout();
                           }}
                           className="w-full inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-semibold text-primary hover:bg-indigo-50 whitespace-nowrap"
