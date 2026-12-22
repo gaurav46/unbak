@@ -35,7 +35,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::error::{Result, ServerError};
-use crate::events::{EventSeverity, RealtimeEvent, RealtimeEventKind};
+use crate::events::{
+    EventHub, EventSeverity, RealtimeEvent, RealtimeEventDraft, RealtimeEventKind,
+};
 use crate::models::{
     NotificationChannel, NotificationChannelKind, NotificationDelivery, NotificationDeliveryStatus,
     PolicyEnvironment,
@@ -845,13 +847,56 @@ pub async fn send_test_notification(
     .await
 }
 
+/// Publish a metadata-only [`RealtimeEventKind::NotificationDeliveryRecorded`] event after a
+/// notification delivery attempt has been persisted.
+///
+/// Security invariant: never includes webhook URLs, signing secrets, response bodies, or PHI.
+pub fn publish_delivery_recorded_event(
+    events: &EventHub,
+    delivery: &NotificationDelivery,
+    actor_id: Option<Uuid>,
+    actor_username: String,
+    actor_role: String,
+) {
+    let status_label = match delivery.status {
+        NotificationDeliveryStatus::Delivered => "delivered",
+        NotificationDeliveryStatus::Blocked => "blocked",
+        NotificationDeliveryStatus::Failed => "failed",
+    };
+    let severity = match delivery.status {
+        NotificationDeliveryStatus::Delivered => EventSeverity::Success,
+        NotificationDeliveryStatus::Blocked | NotificationDeliveryStatus::Failed => {
+            EventSeverity::Warning
+        }
+    };
+    events.publish(RealtimeEventDraft {
+        kind: RealtimeEventKind::NotificationDeliveryRecorded,
+        actor_id,
+        actor_username,
+        actor_role,
+        resource_kind: "notification_delivery".to_owned(),
+        resource_id: delivery.id.to_string(),
+        parent_id: Some(delivery.channel_id.to_string()),
+        route_context: None,
+        summary: format!(
+            "Notification delivery {} ({status_label}) recorded for channel {}",
+            delivery.id, delivery.channel_id
+        ),
+        affected_user_ids: None,
+        severity,
+    });
+}
+
 /// Spawn the background Tokio notification dispatcher loop.
 ///
 /// Consumes every [`RealtimeEvent`] forwarded by [`crate::events::EventHub::publish`] (even when
 /// zero WebSocket browser clients are connected), fans out to matching enabled
-/// [`NotificationChannel`]s with bounded concurrency, and exits cleanly when `shutdown` cancels.
+/// [`NotificationChannel`]s with bounded concurrency, publishes
+/// [`RealtimeEventKind::NotificationDeliveryRecorded`] after each delivery completes, and exits
+/// cleanly when `shutdown` cancels.
 pub fn spawn_notification_dispatcher(
     store: Arc<dyn MetadataStore>,
+    events: EventHub,
     mut rx: mpsc::Receiver<RealtimeEvent>,
     shutdown: CancellationToken,
     config: NotificationDispatcherConfig,
@@ -915,6 +960,7 @@ pub fn spawn_notification_dispatcher(
                             }
                         };
                         let store_clone = Arc::clone(&store);
+                        let events_clone = events.clone();
                         let event_clone = event.clone();
                         let shutdown_clone = shutdown.clone();
                         tokio::spawn(async move {
@@ -928,6 +974,13 @@ pub fn spawn_notification_dispatcher(
                                 &shutdown_clone,
                             )
                             .await;
+                            publish_delivery_recorded_event(
+                                &events_clone,
+                                &delivery,
+                                event_clone.actor_id,
+                                event_clone.actor_username.clone(),
+                                event_clone.actor_role.clone(),
+                            );
                             if delivery.status != NotificationDeliveryStatus::Delivered {
                                 tracing::warn!(
                                     channel_id = %channel.id,
@@ -1624,6 +1677,7 @@ mod tests {
         cfg.max_retries = 0;
         let dispatcher = spawn_notification_dispatcher(
             Arc::clone(&store) as Arc<dyn MetadataStore>,
+            hub.clone(),
             rx,
             shutdown.clone(),
             cfg,
@@ -1752,9 +1806,11 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: PolicyDefinition {
+                        subsetting: None,
                         tables: vec![PolicyTableRule {
                             schema_name: "dbo".to_owned(),
                             table_name: "items".to_owned(),
+                            mode: crate::models::TableMode::DeIdentify,
                             entity_type: None,
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
@@ -1858,9 +1914,11 @@ mod tests {
         use unbak_core::ClassificationLabel;
 
         PolicyDefinition {
+            subsetting: None,
             tables: vec![PolicyTableRule {
                 schema_name: "dbo".to_owned(),
                 table_name: "items".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {

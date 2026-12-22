@@ -20,6 +20,7 @@ import {
   ScanSearch,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   X,
 } from 'lucide-react';
@@ -42,6 +43,7 @@ import {
   useRunLineage,
   useRuns,
   useSinks,
+  useSnapshots,
   useStartRun,
   useUpdatePipeline,
   useUpdatePipelineSchedule,
@@ -54,6 +56,7 @@ import type {
   PipelineScheduleStatus,
   Run,
   RunStatus,
+  StartRunRequest,
   TargetMode,
 } from '../api/types';
 import type { ScreenId } from '../components/AppShell';
@@ -111,6 +114,8 @@ const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
   'failed',
   'aborted',
 ];
+
+const RUNS_PAGE_SIZE = 50;
 
 function formatRunDuration(run: Pick<Run, 'started_at' | 'finished_at'>): string {
   if (!run.finished_at) return 'In progress';
@@ -221,6 +226,7 @@ export function PipelinesRunsScreen({
     () => new Set(),
   );
   const [cloneSource, setCloneSource] = useState<Pipeline | null>(null);
+  const [runOptionsPipeline, setRunOptionsPipeline] = useState<Pipeline | null>(null);
   const [pendingBulkAction, setPendingBulkAction] = useState<'pause' | 'resume' | null>(null);
   const [bulkScheduleResult, setBulkScheduleResult] = useState<{
     action: 'pause' | 'resume';
@@ -274,7 +280,16 @@ export function PipelinesRunsScreen({
   const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
   const [localPipelineFilter, setLocalPipelineFilter] = useState(routePipelineId ?? '');
   const pipelineFilter = onSelectPipeline ? (routePipelineId ?? '') : localPipelineFilter;
+  const [runsOffset, setRunsOffset] = useState(0);
+  const [trackedRoutePipelineId, setTrackedRoutePipelineId] = useState<string | null>(
+    routePipelineId,
+  );
+  if (trackedRoutePipelineId !== routePipelineId) {
+    setTrackedRoutePipelineId(routePipelineId);
+    setRunsOffset(0);
+  }
   const updatePipelineFilter = (next: string) => {
+    setRunsOffset(0);
     if (onSelectPipeline) {
       onSelectPipeline(next || null);
     } else {
@@ -282,26 +297,54 @@ export function PipelinesRunsScreen({
     }
   };
   const [statusFilter, setStatusFilter] = useState<RunStatus | ''>('');
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
   const [lookupId, setLookupId] = useState('');
   const [localSelectedRunId, setLocalSelectedRunId] = useState<string | null>(null);
   const [pinnedRunId, setPinnedRunId] = useState<string | null>(null);
+
+  const dateRangeInvalid = Boolean(startDate && endDate && startDate > endDate);
 
   const runsQuery = useRuns(
     {
       pipeline_id: pipelineFilter || undefined,
       status: statusFilter || undefined,
+      from: startDate ? `${startDate}T00:00:00Z` : undefined,
+      to: endDate ? `${endDate}T23:59:59.999Z` : undefined,
+      limit: RUNS_PAGE_SIZE,
+      offset: runsOffset,
       include_partitions: false,
     },
-    { enabled: canReadCatalog },
+    { enabled: canReadCatalog && !dateRangeInvalid },
   );
 
   const normalizedSearch = lookupId.trim().toLowerCase();
-  const allFetchedRuns = runsQuery.data ?? [];
+  const runsPage = runsQuery.data;
+  const allFetchedRuns = dateRangeInvalid ? [] : (runsPage?.runs ?? []);
+  const totalRuns = dateRangeInvalid ? 0 : (runsPage?.total ?? allFetchedRuns.length);
+  const effectiveRunsLimit = runsPage?.limit ?? RUNS_PAGE_SIZE;
+  const effectiveRunsOffset = runsPage?.offset ?? runsOffset;
+  const hasMoreRuns = runsPage?.has_more ?? effectiveRunsOffset + allFetchedRuns.length < totalRuns;
+  const currentRunsPage = Math.floor(effectiveRunsOffset / effectiveRunsLimit) + 1;
+  const totalRunsPages = Math.max(1, Math.ceil(totalRuns / effectiveRunsLimit));
+  const runsRangeStart = totalRuns === 0 ? 0 : effectiveRunsOffset + 1;
+  const runsRangeEnd = Math.min(effectiveRunsOffset + allFetchedRuns.length, totalRuns);
   const visibleRuns = normalizedSearch
     ? allFetchedRuns.filter((run) => run.id.toLowerCase().includes(normalizedSearch))
     : allFetchedRuns;
 
-  const hasActiveFilters = Boolean(pipelineFilter || statusFilter || normalizedSearch);
+  const hasActiveFilters = Boolean(
+    pipelineFilter || statusFilter || startDate || endDate || normalizedSearch,
+  );
+  const resetRunsFilters = () => {
+    setPinnedRunId(null);
+    updatePipelineFilter('');
+    setStatusFilter('');
+    setStartDate('');
+    setEndDate('');
+    setLookupId('');
+    setRunsOffset(0);
+  };
   const effectiveSelectedRunId = onSelectRun ? routeRunId : localSelectedRunId;
 
   // Preserve active run selection across filter changes when it still matches; fall back to
@@ -331,6 +374,7 @@ export function PipelinesRunsScreen({
         setDeleteTarget(null);
         setDeleteError(null);
         setEditingPipelineId((current) => (current === targetId ? null : current));
+        setRunOptionsPipeline((current) => (current?.id === targetId ? null : current));
         setSelectedPipelineIds((prev) => {
           if (!prev.has(targetId)) return prev;
           const next = new Set(prev);
@@ -380,16 +424,30 @@ export function PipelinesRunsScreen({
     });
   };
 
-  const handleStart = (pipeline: Pipeline) => {
-    setActionError(null);
+  const handleStart = (
+    pipeline: Pipeline,
+    body: StartRunRequest = {},
+    callbacks?: { onSuccess?: (run: Run) => void; onError?: (message: string) => void },
+  ) => {
+    if (!callbacks?.onError) {
+      setActionError(null);
+    }
     setPendingStartIds((prev) => new Set(prev).add(pipeline.id));
     startRun.mutate(
-      { pipelineId: pipeline.id, body: {} },
+      { pipelineId: pipeline.id, body },
       {
         onSuccess: (run) => {
           selectNewRun(run.id);
+          callbacks?.onSuccess?.(run);
         },
-        onError: (err) => setActionError(errorMessage(err)),
+        onError: (err) => {
+          const message = errorMessage(err);
+          if (callbacks?.onError) {
+            callbacks.onError(message);
+          } else {
+            setActionError(message);
+          }
+        },
         onSettled: () => {
           setPendingStartIds((prev) => {
             const next = new Set(prev);
@@ -991,6 +1049,23 @@ export function PipelinesRunsScreen({
                             >
                               Start Run
                             </ActionButton>
+                            <OutlinedButton
+                              disabled={!canStart || isStarting}
+                              disabledReason={
+                                !canStart
+                                  ? 'Starting a run requires the Operator or Admin role.'
+                                  : 'A run is already starting for this pipeline.'
+                              }
+                              onClick={() => {
+                                setActionError(null);
+                                setRunOptionsPipeline(pipe);
+                              }}
+                              aria-label={`Run with options ${pipe.name}`}
+                              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+                            >
+                              <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                              Run with Options
+                            </OutlinedButton>
                             {canCreate && pipe.schedule_cron && (
                               <>
                                 <ActionButton
@@ -1094,6 +1169,36 @@ export function PipelinesRunsScreen({
             Runs
           </h2>
           <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            <label htmlFor="runs-filter-start-date" className="sr-only">
+              Start date
+            </label>
+            <TextInput
+              id="runs-filter-start-date"
+              type="date"
+              aria-label="Start date"
+              value={startDate}
+              onChange={(e) => {
+                setPinnedRunId(null);
+                setStartDate(e.target.value);
+                setRunsOffset(0);
+              }}
+              className="h-8 rounded-lg px-2.5 text-xs"
+            />
+            <label htmlFor="runs-filter-end-date" className="sr-only">
+              End date
+            </label>
+            <TextInput
+              id="runs-filter-end-date"
+              type="date"
+              aria-label="End date"
+              value={endDate}
+              onChange={(e) => {
+                setPinnedRunId(null);
+                setEndDate(e.target.value);
+                setRunsOffset(0);
+              }}
+              className="h-8 rounded-lg px-2.5 text-xs"
+            />
             <Select
               aria-label="Filter by pipeline"
               value={pipelineFilter}
@@ -1116,6 +1221,7 @@ export function PipelinesRunsScreen({
               onChange={(e) => {
                 setPinnedRunId(null);
                 setStatusFilter(e.target.value as RunStatus | '');
+                setRunsOffset(0);
               }}
               className="h-8 rounded-lg px-2.5 text-xs"
             >
@@ -1156,132 +1262,181 @@ export function PipelinesRunsScreen({
                 Open
               </OutlinedButton>
             </form>
+            <button
+              type="button"
+              disabled={!hasActiveFilters}
+              onClick={resetRunsFilters}
+              className="h-8 rounded-lg px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-40 transition-colors"
+            >
+              Reset filters
+            </button>
           </div>
         </div>
 
-        <AsyncSection
-          isLoading={runsQuery.isLoading}
-          error={runsQuery.error}
-          isEmpty={visibleRuns.length === 0}
-          onRetry={() => void runsQuery.refetch()}
-          isRetrying={runsQuery.isFetching}
-          loadingLabel="Loading runs…"
-          errorTitle="Unable to load runs."
-          empty={
-            <EmptyState
-              icon={<Activity className="h-5 w-5" />}
-              title={hasActiveFilters ? 'No runs match the current filters' : 'No run selected yet'}
-              description={
-                hasActiveFilters
-                  ? 'Clear or adjust the pipeline, status, or run ID filters above to view runs.'
-                  : canStart
-                    ? 'Start a pipeline run above or enter a run ID to inspect partition progress, compliance reports, and column lineage.'
-                    : 'Enter a run ID above to inspect partition progress, compliance reports, and column lineage. Starting a run requires the Operator or Admin role.'
-              }
-            />
-          }
-        >
-          <ScrollableRegion
-            ariaLabel="Run history table"
-            className="rounded-xl border border-slate-200 bg-white shadow-xs print:hidden"
+        {dateRangeInvalid && (
+          <div
+            role="alert"
+            className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2 print:hidden"
           >
-            <table className="min-w-full text-left text-xs" aria-label="Run history">
-              <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
-                <tr>
-                  <th scope="col" className="px-4 py-2.5">
-                    Run ID
-                  </th>
-                  <th scope="col" className="px-4 py-2.5">
-                    Pipeline
-                  </th>
-                  <th scope="col" className="px-4 py-2.5">
-                    Status
-                  </th>
-                  <th scope="col" className="px-4 py-2.5">
-                    Partitions
-                  </th>
-                  <th scope="col" className="px-4 py-2.5">
-                    Rows / Bytes
-                  </th>
-                  <th scope="col" className="px-4 py-2.5">
-                    Started
-                  </th>
-                  <th scope="col" className="px-4 py-2.5">
-                    Duration
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200/80">
-                {visibleRuns.map((run) => {
-                  const isSelected = activeRunId === run.id;
-                  const completedParts = run.partitions_completed;
-                  const totalParts = run.partitions_total;
-                  const isCopied = copiedId === run.id;
+            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
+            <span>Start date must be on or before end date.</span>
+          </div>
+        )}
 
-                  return (
-                    <tr
-                      key={run.id}
-                      data-selected={isSelected ? 'true' : undefined}
-                      className={
-                        isSelected
-                          ? 'bg-indigo-50/70 transition-colors'
-                          : 'hover:bg-slate-50/80 transition-colors'
-                      }
-                    >
-                      <td className="px-4 py-2.5 whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            aria-pressed={isSelected}
-                            onClick={() => selectRunFromTable(run.id)}
-                            title={run.id}
-                            className={`font-mono text-xs text-left underline-offset-2 hover:underline ${
-                              isSelected
-                                ? 'font-bold text-indigo-900'
-                                : 'font-semibold text-slate-900'
-                            }`}
-                          >
-                            {formatShortRunId(run.id)}
-                          </button>
-                          <OutlinedButton
-                            onClick={() => copyRunId(run.id)}
-                            aria-label={`Copy run ID ${run.id}`}
-                            title={isCopied ? 'Copied run ID' : `Copy ${run.id}`}
-                            className="inline-flex items-center justify-center rounded-md p-1 text-slate-600"
-                          >
-                            {isCopied ? (
-                              <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
-                            ) : (
-                              <Copy className="h-3 w-3" aria-hidden="true" />
-                            )}
-                          </OutlinedButton>
-                        </div>
-                      </td>
-                      <td className="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">
-                        {pipelineNameForRun(run)}
-                      </td>
-                      <td className="px-4 py-2.5 whitespace-nowrap">
-                        <RunStatusBadge status={run.status} />
-                      </td>
-                      <td className="px-4 py-2.5 tabular-nums text-slate-700 whitespace-nowrap">
-                        {completedParts} / {totalParts}
-                      </td>
-                      <td className="px-4 py-2.5 text-slate-700 whitespace-nowrap">
-                        {formatNumber(run.rows_out)} rows · {formatBytes(run.bytes_written)}
-                      </td>
-                      <td className="px-4 py-2.5 text-slate-600 whitespace-nowrap">
-                        {formatTimestamp(run.started_at)}
-                      </td>
-                      <td className="px-4 py-2.5 tabular-nums text-slate-600 whitespace-nowrap">
-                        {formatRunDuration(run)}
-                      </td>
+        {!dateRangeInvalid && (
+          <AsyncSection
+            isLoading={runsQuery.isLoading}
+            error={runsQuery.error}
+            isEmpty={visibleRuns.length === 0}
+            onRetry={() => void runsQuery.refetch()}
+            isRetrying={runsQuery.isFetching}
+            loadingLabel="Loading runs…"
+            errorTitle="Unable to load runs."
+            empty={
+              <EmptyState
+                icon={<Activity className="h-5 w-5" />}
+                title={
+                  hasActiveFilters ? 'No runs match the current filters' : 'No run selected yet'
+                }
+                description={
+                  hasActiveFilters
+                    ? 'Clear or adjust the date range, pipeline, status, or run ID filters above to view runs.'
+                    : canStart
+                      ? 'Start a pipeline run above or enter a run ID to inspect partition progress, compliance reports, and column lineage.'
+                      : 'Enter a run ID above to inspect partition progress, compliance reports, and column lineage. Starting a run requires the Operator or Admin role.'
+                }
+              />
+            }
+          >
+            <div className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden print:hidden">
+              <ScrollableRegion ariaLabel="Run history table">
+                <table className="min-w-full text-left text-xs" aria-label="Run history">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                    <tr>
+                      <th scope="col" className="px-4 py-2.5">
+                        Run ID
+                      </th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Pipeline
+                      </th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Status
+                      </th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Partitions
+                      </th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Rows / Bytes
+                      </th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Started
+                      </th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Duration
+                      </th>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </ScrollableRegion>
-        </AsyncSection>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/80">
+                    {visibleRuns.map((run) => {
+                      const isSelected = activeRunId === run.id;
+                      const completedParts = run.partitions_completed;
+                      const totalParts = run.partitions_total;
+                      const isCopied = copiedId === run.id;
+
+                      return (
+                        <tr
+                          key={run.id}
+                          data-selected={isSelected ? 'true' : undefined}
+                          className={
+                            isSelected
+                              ? 'bg-indigo-50/70 transition-colors'
+                              : 'hover:bg-slate-50/80 transition-colors'
+                          }
+                        >
+                          <td className="px-4 py-2.5 whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                aria-pressed={isSelected}
+                                onClick={() => selectRunFromTable(run.id)}
+                                title={run.id}
+                                className={`font-mono text-xs text-left underline-offset-2 hover:underline ${
+                                  isSelected
+                                    ? 'font-bold text-indigo-900'
+                                    : 'font-semibold text-slate-900'
+                                }`}
+                              >
+                                {formatShortRunId(run.id)}
+                              </button>
+                              <OutlinedButton
+                                onClick={() => copyRunId(run.id)}
+                                aria-label={`Copy run ID ${run.id}`}
+                                title={isCopied ? 'Copied run ID' : `Copy ${run.id}`}
+                                className="inline-flex items-center justify-center rounded-md p-1 text-slate-600"
+                              >
+                                {isCopied ? (
+                                  <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
+                                ) : (
+                                  <Copy className="h-3 w-3" aria-hidden="true" />
+                                )}
+                              </OutlinedButton>
+                            </div>
+                          </td>
+                          <td className="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">
+                            {pipelineNameForRun(run)}
+                          </td>
+                          <td className="px-4 py-2.5 whitespace-nowrap">
+                            <RunStatusBadge status={run.status} />
+                          </td>
+                          <td className="px-4 py-2.5 tabular-nums text-slate-700 whitespace-nowrap">
+                            {completedParts} / {totalParts}
+                          </td>
+                          <td className="px-4 py-2.5 text-slate-700 whitespace-nowrap">
+                            {formatNumber(run.rows_out)} rows · {formatBytes(run.bytes_written)}
+                          </td>
+                          <td className="px-4 py-2.5 text-slate-600 whitespace-nowrap">
+                            {formatTimestamp(run.started_at)}
+                          </td>
+                          <td className="px-4 py-2.5 tabular-nums text-slate-600 whitespace-nowrap">
+                            {formatRunDuration(run)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </ScrollableRegion>
+              <nav
+                aria-label="Run history pagination"
+                className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-white px-4 py-3 text-xs text-slate-600"
+              >
+                <span>
+                  Page <strong>{currentRunsPage}</strong> of <strong>{totalRunsPages}</strong> ·
+                  Showing {runsRangeStart}–{runsRangeEnd} of {totalRuns}{' '}
+                  {totalRuns === 1 ? 'run' : 'runs'}
+                </span>
+                <div className="flex items-center gap-2">
+                  <OutlinedButton
+                    disabled={effectiveRunsOffset === 0}
+                    onClick={() =>
+                      setRunsOffset(Math.max(0, effectiveRunsOffset - effectiveRunsLimit))
+                    }
+                    className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                  >
+                    Previous
+                  </OutlinedButton>
+                  <OutlinedButton
+                    disabled={!hasMoreRuns}
+                    onClick={() => setRunsOffset(effectiveRunsOffset + effectiveRunsLimit)}
+                    className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                  >
+                    Next
+                  </OutlinedButton>
+                </div>
+              </nav>
+            </div>
+          </AsyncSection>
+        )}
 
         {activeRunId && (
           <RunDetail
@@ -1329,7 +1484,255 @@ export function PipelinesRunsScreen({
           announce(`Cloned pipeline "${created.name}".`);
         }}
       />
+
+      <RunOptionsModal
+        key={runOptionsPipeline ? `run-options-${runOptionsPipeline.id}` : 'run-options-closed'}
+        pipeline={runOptionsPipeline}
+        isSubmitting={runOptionsPipeline !== null && pendingStartIds.has(runOptionsPipeline.id)}
+        onClose={() => setRunOptionsPipeline(null)}
+        onSubmit={(pipeline, body, onError) => {
+          handleStart(pipeline, body, {
+            onSuccess: () => {
+              setRunOptionsPipeline(null);
+            },
+            onError,
+          });
+        }}
+      />
     </div>
+  );
+}
+
+const DEFAULT_PARTITION_COUNT = 4;
+const MIN_PARTITION_COUNT = 1;
+const MAX_PARTITION_COUNT = 1024;
+
+function validatePartitionCountInput(raw: string): {
+  valid: boolean;
+  value?: number;
+  error?: string;
+} {
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    return { valid: true };
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return {
+      valid: false,
+      error: `Partition count must be an integer between ${MIN_PARTITION_COUNT} and ${MAX_PARTITION_COUNT}.`,
+    };
+  }
+  const parsed = Number(trimmed);
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < MIN_PARTITION_COUNT ||
+    parsed > MAX_PARTITION_COUNT
+  ) {
+    return {
+      valid: false,
+      error: `Partition count must be an integer between ${MIN_PARTITION_COUNT} and ${MAX_PARTITION_COUNT}.`,
+    };
+  }
+  return { valid: true, value: parsed };
+}
+
+function RunOptionsModal({
+  pipeline,
+  isSubmitting,
+  onClose,
+  onSubmit,
+}: {
+  pipeline: Pipeline | null;
+  isSubmitting: boolean;
+  onClose: () => void;
+  onSubmit: (pipeline: Pipeline, body: StartRunRequest, onError: (message: string) => void) => void;
+}) {
+  const snapshotsQuery = useSnapshots(pipeline?.connection_id ?? null);
+  const snapshots = snapshotsQuery.data ?? [];
+
+  const [snapshotId, setSnapshotId] = useState('');
+  const [partitionCount, setPartitionCount] = useState(String(DEFAULT_PARTITION_COUNT));
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  if (!pipeline) return null;
+
+  const partitionValidation = validatePartitionCountInput(partitionCount);
+  const hasSnapshots = snapshots.length > 0;
+  const snapshotSelectDisabled = snapshotsQuery.isLoading || !hasSnapshots;
+
+  const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!partitionValidation.valid || isSubmitting) return;
+    setSubmitError(null);
+
+    const body: StartRunRequest = {};
+    if (snapshotId && hasSnapshots) {
+      body.snapshot_id = snapshotId;
+    }
+    if (
+      partitionValidation.value !== undefined &&
+      partitionValidation.value !== DEFAULT_PARTITION_COUNT
+    ) {
+      body.partition_count = partitionValidation.value;
+    }
+
+    onSubmit(pipeline, body, setSubmitError);
+  };
+
+  return (
+    <ModalDialog
+      open={pipeline !== null}
+      onClose={onClose}
+      labelledBy="run-options-title"
+      preventClose={isSubmitting}
+      className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl"
+    >
+      <form noValidate onSubmit={handleSubmit} className="p-5 space-y-4 text-xs">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 id="run-options-title" className="text-base font-semibold text-slate-900">
+              Run with Options
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-600">
+              Configure optional run overrides for{' '}
+              <span className="font-mono font-semibold">{pipeline.name}</span>.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={isSubmitting}
+            onClick={onClose}
+            aria-label="Close run options dialog"
+            className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <label htmlFor="run-options-snapshot" className="block font-medium text-slate-700">
+              Source snapshot
+            </label>
+            <Select
+              id="run-options-snapshot"
+              value={hasSnapshots ? snapshotId : ''}
+              disabled={snapshotSelectDisabled || isSubmitting}
+              onChange={(e) => {
+                setSnapshotId(e.target.value);
+                setSubmitError(null);
+              }}
+              className="w-full rounded-md px-2.5 py-1.5"
+            >
+              <option value="">Latest snapshot (default)</option>
+              {snapshots.map((snap) => (
+                <option key={snap.id} value={snap.id}>
+                  {snap.snapshot_key} ({formatTimestamp(snap.discovered_at)})
+                </option>
+              ))}
+            </Select>
+            {snapshotsQuery.isLoading && (
+              <p className="text-[11px] text-slate-500">Loading snapshots…</p>
+            )}
+            {!snapshotsQuery.isLoading && !snapshotsQuery.isError && !hasSnapshots && (
+              <p className="text-[11px] text-slate-500">
+                No discovered snapshots yet. The run will use the latest available snapshot.
+              </p>
+            )}
+            {snapshotsQuery.isError && (
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900"
+              >
+                <span>
+                  Unable to load snapshots: {errorMessage(snapshotsQuery.error)}. You can still
+                  start a run using the default latest snapshot.
+                </span>
+                <OutlinedButton
+                  type="button"
+                  disabled={snapshotsQuery.isFetching || isSubmitting}
+                  onClick={() => void snapshotsQuery.refetch()}
+                  className="shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold"
+                >
+                  Retry
+                </OutlinedButton>
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-1">
+            <label htmlFor="run-options-partitions" className="block font-medium text-slate-700">
+              Partition count
+            </label>
+            <TextInput
+              id="run-options-partitions"
+              type="number"
+              inputMode="numeric"
+              min={MIN_PARTITION_COUNT}
+              max={MAX_PARTITION_COUNT}
+              step={1}
+              value={partitionCount}
+              disabled={isSubmitting}
+              aria-invalid={!partitionValidation.valid}
+              aria-describedby={
+                !partitionValidation.valid
+                  ? 'run-options-partitions-error'
+                  : 'run-options-partitions-help'
+              }
+              onChange={(e) => {
+                setPartitionCount(e.target.value);
+                setSubmitError(null);
+              }}
+              className="w-full rounded-md px-2.5 py-1.5"
+            />
+            {!partitionValidation.valid ? (
+              <p
+                id="run-options-partitions-error"
+                role="alert"
+                className="text-[11px] text-rose-700"
+              >
+                {partitionValidation.error}
+              </p>
+            ) : (
+              <p id="run-options-partitions-help" className="text-[11px] text-slate-500">
+                Integer from {MIN_PARTITION_COUNT} to {MAX_PARTITION_COUNT} (defaults to{' '}
+                {DEFAULT_PARTITION_COUNT} if left empty or unchanged).
+              </p>
+            )}
+          </div>
+        </div>
+
+        {submitError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-600 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+          >
+            {submitError}
+          </div>
+        )}
+
+        <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
+          <OutlinedButton
+            type="button"
+            disabled={isSubmitting}
+            onClick={onClose}
+            className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+          >
+            Cancel
+          </OutlinedButton>
+          <ActionButton
+            type="submit"
+            disabled={!partitionValidation.valid}
+            pending={isSubmitting}
+            pendingLabel="Starting…"
+            icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
+            className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+          >
+            Start Run
+          </ActionButton>
+        </div>
+      </form>
+    </ModalDialog>
   );
 }
 
@@ -2274,7 +2677,14 @@ function RunDetail({
   );
   const writtenRows = partitionRowsWritten > 0 ? partitionRowsWritten : run.rows_out;
   const failedPartitions = run.partitions.filter((p) => p.status === 'failed');
-  const canRetryFailed = run.status === 'failed' && failedPartitions.length > 0;
+  const canRetryStatus = run.status === 'failed' || run.status === 'running';
+  const canRetryFailed = canRetryStatus && failedPartitions.length > 0;
+  const hasActiveStage = Boolean(run.stage_id?.trim());
+  const retryDisabledReason = !hasActiveStage
+    ? 'Cannot retry because this run has no active stage.'
+    : !canExecute
+      ? 'Retrying failed partitions requires the Operator or Admin role.'
+      : undefined;
   const total = run.partitions.length;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
   const report = reportQuery.data;
@@ -2419,14 +2829,12 @@ function RunDetail({
             {canRetryFailed && (
               <ActionButton
                 tone="primary"
-                disabled={!canExecute || !run.stage_id || retryFailed.isPending}
+                disabled={!canExecute || !hasActiveStage || retryFailed.isPending}
+                disabledReason={retryDisabledReason}
                 pending={retryFailed.isPending && retryingPartitionId === null}
                 pendingLabel="Retrying…"
                 onClick={handleRetryAllFailed}
                 aria-label={`Retry Failed Partitions (${failedPartitions.length})`}
-                title={
-                  !run.stage_id ? 'Cannot retry because this run has no active stage.' : undefined
-                }
                 icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
                 className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
               >
@@ -2435,6 +2843,24 @@ function RunDetail({
             )}
           </div>
         </div>
+
+        {run.status === 'running' && failedPartitions.length > 0 && (
+          <div
+            role="status"
+            className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-900"
+          >
+            <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" aria-hidden="true" />
+            <span>
+              Partial recovery in progress:{' '}
+              {activePartitions > 0
+                ? `${activePartitions} ${activePartitions === 1 ? 'partition is' : 'partitions are'} running and `
+                : ''}
+              {failedPartitions.length} failed{' '}
+              {failedPartitions.length === 1 ? 'partition still needs' : 'partitions still need'}{' '}
+              retry. You can retry remaining failed partitions now.
+            </span>
+          </div>
+        )}
 
         {(rerunError || retryError) && (
           <div
@@ -2495,7 +2921,7 @@ function RunDetail({
             <tbody className="divide-y divide-slate-100">
               {run.partitions.map((p) => {
                 const isFailed = p.status === 'failed';
-                const canRetryRow = isFailed && run.status === 'failed';
+                const canRetryRow = isFailed && canRetryStatus;
                 return (
                   <tr key={p.id} className={isFailed ? 'bg-rose-50/70' : undefined}>
                     <td className="px-3 py-2 font-mono">{p.partition_id}</td>
@@ -2533,16 +2959,12 @@ function RunDetail({
                       {canRetryRow ? (
                         <ActionButton
                           tone="outlined-primary"
-                          disabled={!canExecute || !run.stage_id || retryFailed.isPending}
+                          disabled={!canExecute || !hasActiveStage || retryFailed.isPending}
+                          disabledReason={retryDisabledReason}
                           pending={retryFailed.isPending && retryingPartitionId === p.partition_id}
                           pendingLabel="Retrying…"
                           onClick={() => handleRetryPartition(p.partition_id)}
                           aria-label={`Retry partition ${p.partition_id}`}
-                          title={
-                            !run.stage_id
-                              ? 'Cannot retry because this run has no active stage.'
-                              : undefined
-                          }
                           className="rounded-full px-2.5 py-1 text-xs font-semibold"
                         >
                           Retry

@@ -3111,7 +3111,11 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
     let (st, all_runs) =
         send_json(&h.app, Method::GET, "/api/runs", Some(&h.viewer_tok), None).await;
     assert_eq!(st, StatusCode::OK);
-    let runs_arr = all_runs.as_array().expect("runs array");
+    assert_eq!(all_runs["total"].as_u64(), Some(2));
+    assert_eq!(all_runs["limit"].as_u64(), Some(50));
+    assert_eq!(all_runs["offset"].as_u64(), Some(0));
+    assert_eq!(all_runs["has_more"].as_bool(), Some(false));
+    let runs_arr = all_runs["runs"].as_array().expect("runs array");
     assert_eq!(runs_arr.len(), 2);
     // Newest first (run_2 was started after run_1).
     let ids: Vec<&str> = runs_arr
@@ -3137,7 +3141,9 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let pipe_a_arr = pipe_a_runs.as_array().expect("pipe_a runs");
+    assert_eq!(pipe_a_runs["total"].as_u64(), Some(1));
+    assert_eq!(pipe_a_runs["has_more"].as_bool(), Some(false));
+    let pipe_a_arr = pipe_a_runs["runs"].as_array().expect("pipe_a runs");
     assert_eq!(pipe_a_arr.len(), 1);
     assert_eq!(pipe_a_arr[0]["id"].as_str(), Some(run_1_id.as_str()));
 
@@ -3151,7 +3157,9 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let failed_arr = failed_runs.as_array().expect("failed runs");
+    assert_eq!(failed_runs["total"].as_u64(), Some(1));
+    assert_eq!(failed_runs["has_more"].as_bool(), Some(false));
+    let failed_arr = failed_runs["runs"].as_array().expect("failed runs");
     assert_eq!(failed_arr.len(), 1);
     assert_eq!(failed_arr[0]["id"].as_str(), Some(run_2_id.as_str()));
     assert_eq!(
@@ -3163,7 +3171,8 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
         Some("sink write timeout after 30s")
     );
 
-    // Pagination: limit=1 & offset=1 returns the second item.
+    // Pagination: limit=1 & offset=0 reports has_more=true; offset=1 reports has_more=false;
+    // out-of-range offset returns empty runs with has_more=false and accurate total.
     let (st, page_1) = send_json(
         &h.app,
         Method::GET,
@@ -3182,13 +3191,114 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
     )
     .await;
     assert_eq!(st2, StatusCode::OK);
-    assert_eq!(page_1.as_array().expect("page 1").len(), 1);
-    assert_eq!(page_2.as_array().expect("page 2").len(), 1);
+    assert_eq!(page_1["total"].as_u64(), Some(2));
+    assert_eq!(page_1["limit"].as_u64(), Some(1));
+    assert_eq!(page_1["offset"].as_u64(), Some(0));
+    assert_eq!(page_1["has_more"].as_bool(), Some(true));
+    assert_eq!(page_1["runs"].as_array().expect("page 1").len(), 1);
+
+    assert_eq!(page_2["total"].as_u64(), Some(2));
+    assert_eq!(page_2["limit"].as_u64(), Some(1));
+    assert_eq!(page_2["offset"].as_u64(), Some(1));
+    assert_eq!(page_2["has_more"].as_bool(), Some(false));
+    assert_eq!(page_2["runs"].as_array().expect("page 2").len(), 1);
     assert_ne!(
-        page_1[0]["id"].as_str(),
-        page_2[0]["id"].as_str(),
+        page_1["runs"][0]["id"].as_str(),
+        page_2["runs"][0]["id"].as_str(),
         "offset=1 must return the next run"
     );
+
+    let (st_oob, page_oob) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?limit=1&offset=99",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_oob, StatusCode::OK);
+    assert_eq!(page_oob["total"].as_u64(), Some(2));
+    assert_eq!(page_oob["offset"].as_u64(), Some(99));
+    assert_eq!(page_oob["has_more"].as_bool(), Some(false));
+    assert_eq!(page_oob["runs"].as_array().expect("oob runs").len(), 0);
+
+    // Inclusive UTC date-range filters (`from` / `to`) on `started_at`.
+    let (st, inclusive_all) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs?from={started_1}&to={started_0}"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(inclusive_all["total"].as_u64(), Some(2));
+    assert_eq!(inclusive_all["runs"].as_array().map(Vec::len), Some(2));
+
+    let (st, future_only) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?from=2099-01-01T00:00:00Z",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(future_only["total"].as_u64(), Some(0));
+    assert_eq!(future_only["has_more"].as_bool(), Some(false));
+    assert_eq!(future_only["runs"].as_array().map(Vec::len), Some(0));
+
+    let (st, past_only) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?to=2000-01-01T00:00:00Z",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(past_only["total"].as_u64(), Some(0));
+    assert_eq!(past_only["runs"].as_array().map(Vec::len), Some(0));
+
+    // Inverted date range (`from > to`) must fail with 400 Bad Request, even for an unknown pipeline.
+    let (st, bad_range) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?from=2026-12-15T00:00:00Z&to=2026-12-01T00:00:00Z",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(
+        bad_range["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("from")),
+        "400 error should mention from/to constraint: {bad_range}"
+    );
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        &format!(
+            "/api/runs?pipeline_id={}&from=2026-12-15T00:00:00Z&to=2026-12-01T00:00:00Z",
+            Uuid::new_v4()
+        ),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Malformed RFC 3339 timestamp must fail with 422 Unprocessable Entity.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?from=not-a-timestamp",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
 
     // Viewer cannot re-run a failed pipeline (403); operator can re-run and original run stays immutable.
     let (st, _) = send_json(
@@ -3268,7 +3378,7 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let rerun_entry = runs_after_hostile
+    let rerun_entry = runs_after_hostile["runs"]
         .as_array()
         .expect("failed runs array")
         .iter()
@@ -3312,8 +3422,9 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let slim_arr = slim_runs.as_array().expect("slim runs array");
+    let slim_arr = slim_runs["runs"].as_array().expect("slim runs array");
     assert!(!slim_arr.is_empty());
+    assert_eq!(slim_runs["total"].as_u64(), Some(slim_arr.len() as u64));
     for run in slim_arr {
         assert_eq!(
             run["partitions"].as_array().map(Vec::len),
@@ -3340,7 +3451,7 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let full_arr = full_runs.as_array().expect("full runs array");
+    let full_arr = full_runs["runs"].as_array().expect("full runs array");
     assert_eq!(full_arr.len(), slim_arr.len());
     for run in full_arr {
         let total = run["partitions_total"].as_u64().expect("partitions_total");
@@ -4964,4 +5075,409 @@ async fn approvals_queue_enforces_rbac_and_filters_by_query_params() {
             .iter()
             .any(|e| e["current"]["version"]["id"] == p_review_v1_id)
     );
+}
+
+#[tokio::test]
+async fn connection_credential_keys_endpoint_enforces_rbac_and_filters_by_purpose() {
+    let h = setup_harness().await;
+
+    // Seed secrets with multiple purposes via Admin.
+    for (name, purpose) in [
+        ("pg-readonly-cred", "connection_credential"),
+        ("ch-ingest-cred", "sink_credential"),
+        ("tde-backup-cert", "backup_cert"),
+        ("legacy-conn-auth", "connection_auth"),
+        ("patient-tok-key", "tokenization"),
+        ("dob-shift-key", "date_shift"),
+        ("synth-fake-seed", "fake_seed"),
+        ("siem-webhook-hmac", "webhook_signing"),
+    ] {
+        let (st, val) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/keys",
+            Some(&h.admin_tok),
+            Some(json!({
+                "name": name,
+                "purpose": purpose,
+                "kek_id": "kek-primary-2026",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "seed {name}: {val}");
+    }
+
+    // Unauthenticated -> 401.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/connections/credential-keys",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Viewer and DataSteward lack both `connections:manage` and `keys:read` -> 403.
+    for (label, tok) in [("viewer", &h.viewer_tok), ("data_steward", &h.steward_tok)] {
+        let (st, _) = send_json(
+            &h.app,
+            Method::GET,
+            "/api/connections/credential-keys",
+            Some(tok),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{label} must be forbidden from GET /api/connections/credential-keys"
+        );
+    }
+
+    // Operator (connections:manage without keys:read), Approver (keys:read), and Admin -> 200
+    // with ONLY connector credential metadata entries and zero plaintext/ciphertext fields.
+    for (label, tok) in [
+        ("operator", &h.operator_tok),
+        ("approver", &h.approver_tok),
+        ("admin", &h.admin_tok),
+    ] {
+        let (st, val) = send_json(
+            &h.app,
+            Method::GET,
+            "/api/connections/credential-keys",
+            Some(tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{label}: {val}");
+        let items = val.as_array().expect("credential-keys array");
+        assert!(
+            items.len() >= 4,
+            "{label} should see seeded connector credential keys: {val}"
+        );
+        assert!(
+            items.iter().all(|item| {
+                item["purpose"]
+                    .as_str()
+                    .is_some_and(unbak_server::is_allowed_credential_secret_purpose)
+            }),
+            "{label} must only receive allowed connector credential entries: {val}"
+        );
+        for item in items {
+            let obj = item.as_object().expect("SecretRef object");
+            assert!(!obj.contains_key("ciphertext"));
+            assert!(!obj.contains_key("ciphertext_hex"));
+            assert!(!obj.contains_key("wrapped_dek"));
+            assert!(!obj.contains_key("wrapped_dek_hex"));
+            assert!(!obj.contains_key("plaintext"));
+        }
+        assert!(items.iter().any(|item| item["name"] == "pg-readonly-cred"));
+        assert!(items.iter().any(|item| item["name"] == "ch-ingest-cred"));
+        assert!(items.iter().any(|item| item["name"] == "tde-backup-cert"));
+        assert!(items.iter().any(|item| item["name"] == "legacy-conn-auth"));
+        assert!(!items.iter().any(|item| item["name"] == "patient-tok-key"));
+        assert!(!items.iter().any(|item| item["name"] == "dob-shift-key"));
+        assert!(!items.iter().any(|item| item["name"] == "synth-fake-seed"));
+        assert!(!items.iter().any(|item| item["name"] == "siem-webhook-hmac"));
+    }
+
+    // Separation of duties (ADR 0012): Operator still cannot call GET /api/keys.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/keys",
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn secrets_usage_refs_in_place_pqc_update_replay_rejection_and_safe_delete() {
+    use base64::Engine as _;
+
+    let h = setup_harness().await;
+
+    // Fetch active ML-KEM-768 public key.
+    let (st, pqc_keys) = send_json(&h.app, Method::GET, "/api/crypto/pqc-keys", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let kem_key_id = pqc_keys["credential_kem"]["key_id"]
+        .as_str()
+        .expect("kem key_id");
+    let kem_pk_bytes = base64::engine::general_purpose::STANDARD
+        .decode(
+            pqc_keys["credential_kem"]["public_key_b64"]
+                .as_str()
+                .expect("kem public_key_b64"),
+        )
+        .expect("decode kem pk");
+
+    // 1. Create a connection_credential secret and a tokenization key.
+    let (st, ch1) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/crypto/pqc-challenge",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let challenge_1 = ch1["challenge"].as_str().expect("ch1");
+    let mut create_env = unbak_keys::encapsulate_seal(
+        &kem_pk_bytes,
+        kem_key_id,
+        format!("keys.create:pg-claims-cred:connection_credential:{challenge_1}").as_bytes(),
+        b"synthetic-initial-db-secret-01",
+    )
+    .expect("seal create");
+    create_env.challenge = Some(challenge_1.to_owned());
+
+    let (st, cred_secret) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "pg-claims-cred",
+            "purpose": "connection_credential",
+            "kek_id": "kek-primary-2026",
+            "pqc_encrypted_secret": create_env,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let cred_id = cred_secret["id"].as_str().expect("cred id");
+    assert_eq!(cred_secret["used_by"], json!([]));
+
+    let (st, token_secret) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "member-token-key",
+            "purpose": "tokenization",
+            "kek_id": "kek-primary-2026",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let token_id = token_secret["id"].as_str().expect("token id");
+
+    // 2. Attach cred_id to a connection and a sink; verify GET /api/keys returns both in used_by.
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "pg-claims-prod",
+            "kind": "postgres",
+            "config": { "host": "pg.example.invalid", "port": 5432, "database": "claims" },
+            "secret_id": cred_id,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id = conn["id"].as_str().expect("conn id");
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "clickhouse-analytics",
+            "kind": "clickhouse",
+            "config": { "url": "http://clickhouse.example.invalid:8123", "database": "analytics" },
+            "secret_id": cred_id,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id = sink["id"].as_str().expect("sink id");
+
+    let (st, keys_list) =
+        send_json(&h.app, Method::GET, "/api/keys", Some(&h.admin_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let keys_arr = keys_list.as_array().expect("keys array");
+    let cred_item = keys_arr
+        .iter()
+        .find(|k| k["id"] == cred_id)
+        .expect("cred in list");
+    assert_eq!(
+        cred_item["used_by"],
+        json!([
+            { "resource_kind": "connection", "resource_id": conn_id, "resource_name": "pg-claims-prod" },
+            { "resource_kind": "sink", "resource_id": sink_id, "resource_name": "clickhouse-analytics" }
+        ])
+    );
+    let token_item = keys_arr
+        .iter()
+        .find(|k| k["id"] == token_id)
+        .expect("token in list");
+    assert_eq!(token_item["used_by"], json!([]));
+
+    // 3. RBAC: Approver (keys:read only) cannot PATCH or DELETE /api/keys/{id}.
+    let (st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/keys/{cred_id}"),
+        Some(&h.approver_tok),
+        Some(json!({ "name": "forbidden-rename", "reason": "attempt" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/keys/{token_id}"),
+        Some(&h.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 4. PATCH /api/keys/{id} with valid ML-KEM-768 envelope updates value, increments version, sets rotated_at, logs key.update.
+    let updated_plaintext = "synthetic-rotated-db-secret-02";
+    let (st, ch2) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/crypto/pqc-challenge",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let challenge_2 = ch2["challenge"].as_str().expect("ch2");
+    let mut update_env = unbak_keys::encapsulate_seal(
+        &kem_pk_bytes,
+        kem_key_id,
+        format!("keys.update:{cred_id}:connection_credential:{challenge_2}").as_bytes(),
+        updated_plaintext.as_bytes(),
+    )
+    .expect("seal update");
+    update_env.challenge = Some(challenge_2.to_owned());
+
+    let (st, updated_cred) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/keys/{cred_id}"),
+        Some(&h.admin_tok),
+        Some(json!({
+            "pqc_encrypted_secret": update_env,
+            "reason": "Quarterly password rotation",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "patch failed: {updated_cred}");
+    assert_eq!(updated_cred["version"], 2);
+    assert!(updated_cred["rotated_at"].is_string());
+    assert!(!updated_cred.to_string().contains(updated_plaintext));
+    assert_eq!(updated_cred["used_by"].as_array().unwrap().len(), 2);
+
+    // 5. Replaying the exact same single-use PQC challenge must fail (422).
+    let (st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/keys/{cred_id}"),
+        Some(&h.admin_tok),
+        Some(json!({
+            "pqc_encrypted_secret": update_env,
+            "reason": "Replay attempt",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 6. Reject pqc_encrypted_secret on server-generated purpose (tokenization), but allow logical rename.
+    let (st, ch3) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/crypto/pqc-challenge",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let challenge_3 = ch3["challenge"].as_str().expect("ch3");
+    let mut forbidden_env = unbak_keys::encapsulate_seal(
+        &kem_pk_bytes,
+        kem_key_id,
+        format!("keys.update:{token_id}:tokenization:{challenge_3}").as_bytes(),
+        b"should-be-rejected",
+    )
+    .expect("seal token");
+    forbidden_env.challenge = Some(challenge_3.to_owned());
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/keys/{token_id}"),
+        Some(&h.admin_tok),
+        Some(json!({
+            "pqc_encrypted_secret": forbidden_env,
+            "reason": "Attempt upload on tokenization key",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st, renamed_token) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/keys/{token_id}"),
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "member-token-key-renamed",
+            "reason": "Standardize key naming",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(renamed_token["name"], "member-token-key-renamed");
+    assert_eq!(renamed_token["version"], 1);
+
+    // 7. DELETE /api/keys/{id} returns 409 Conflict with dependent resource names when referenced.
+    let (st, conflict_body) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/keys/{cred_id}"),
+        Some(&h.admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let conflict_msg = conflict_body["error"]["message"]
+        .as_str()
+        .expect("conflict message");
+    assert!(conflict_msg.contains("pg-claims-prod"), "{conflict_msg}");
+    assert!(
+        conflict_msg.contains("clickhouse-analytics"),
+        "{conflict_msg}"
+    );
+
+    // 8. DELETE /api/keys/{id} succeeds for unreferenced secret and records key.delete audit event.
+    let (st, deleted_body) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/keys/{token_id}"),
+        Some(&h.admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(deleted_body["secret_id"], token_id);
+    assert_eq!(deleted_body["deleted"], true);
+
+    // Verify audit log contains signed key.update and key.delete events and zero plaintext.
+    let (st, audit) = send_json(&h.app, Method::GET, "/api/audit", Some(&h.admin_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let audit_str = audit.to_string();
+    assert!(!audit_str.contains(updated_plaintext));
+    let entries = audit["entries"].as_array().expect("audit entries");
+    assert!(entries.iter().any(|e| e["action"] == "key.update"));
+    assert!(entries.iter().any(|e| e["action"] == "key.delete"));
 }

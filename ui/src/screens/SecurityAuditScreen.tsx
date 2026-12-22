@@ -32,6 +32,7 @@ import {
   useRotatePqcKeys,
   useUsers,
   useVerifyAuditLog,
+  type AuditSortOrder,
 } from '../api/hooks';
 import type { AuditEntry, PqcKeySummary, UserProfile } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
@@ -54,6 +55,7 @@ import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { Tabs, type TabItem } from '../components/Tabs';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { triggerBlobDownload } from '../lib/export';
@@ -65,6 +67,14 @@ import type { SecurityTab } from '../lib/router';
 const AUDIT_PAGE_SIZE = 100;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function formatActorLabel(actorId: string, username: string | null): string {
+  if (username) return username;
+  if (UUID_PATTERN.test(actorId)) {
+    return `${actorId.slice(0, 8)}…${actorId.slice(-4)}`;
+  }
+  return actorId;
+}
 
 const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'audit.export',
@@ -258,6 +268,7 @@ export function SecurityAuditScreen({
   const rolesQuery = useRoles(canReadRoles);
   const usersQuery = useUsers(canReadUsers);
   const [auditOffset, setAuditOffset] = useState(0);
+  const [sortOrder, setSortOrder] = useState<AuditSortOrder>('desc');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [actionFilter, setActionFilter] = useState('');
@@ -308,6 +319,7 @@ export function SecurityAuditScreen({
   const auditQuery = useAuditLog(canReadAudit && !dateRangeInvalid && !actorIdInvalid, {
     limit: AUDIT_PAGE_SIZE,
     offset: auditOffset,
+    order: sortOrder,
     ...activeFilters,
   });
   const exportAudit = useExportAuditLog();
@@ -350,6 +362,7 @@ export function SecurityAuditScreen({
   const goToAuditOffset = (nextOffset: number) => {
     abortClientVerify();
     setAuditOffset(Math.max(0, nextOffset));
+    setSelectedEntry(null);
     setClientVerifyResult(null);
     setClientVerifyError(null);
   };
@@ -363,7 +376,9 @@ export function SecurityAuditScreen({
     setActorRoleFilter('');
     setActorIdFilter('');
     setResourceIdFilter('');
+    setSortOrder('desc');
     setAuditOffset(0);
+    setSelectedEntry(null);
     setClientVerifyResult(null);
     setClientVerifyError(null);
     setExportError(null);
@@ -374,16 +389,27 @@ export function SecurityAuditScreen({
     abortClientVerify();
     setter(value);
     setAuditOffset(0);
+    setSelectedEntry(null);
     setClientVerifyResult(null);
     setClientVerifyError(null);
     setExportError(null);
     setExportTruncatedNotice(null);
   };
 
+  const handleSortOrderChange = (nextOrder: AuditSortOrder) => {
+    abortClientVerify();
+    setSortOrder(nextOrder);
+    setAuditOffset(0);
+    setSelectedEntry(null);
+    setClientVerifyResult(null);
+    setClientVerifyError(null);
+  };
+
   const handleFilterByActor = useCallback((actorId: string) => {
     abortClientVerify();
     setActorIdFilter(actorId);
     setAuditOffset(0);
+    setSelectedEntry(null);
     setClientVerifyResult(null);
     setClientVerifyError(null);
     setExportError(null);
@@ -395,6 +421,7 @@ export function SecurityAuditScreen({
     setResourceFilter(resourceKind);
     setResourceIdFilter(resourceId);
     setAuditOffset(0);
+    setSelectedEntry(null);
     setClientVerifyResult(null);
     setClientVerifyError(null);
     setExportError(null);
@@ -574,7 +601,6 @@ export function SecurityAuditScreen({
     }
     return Array.from(seen).sort((a, b) => a.localeCompare(b));
   }, [rolesQuery.data, entries]);
-  const reversedEntries = useMemo(() => [...entries].reverse(), [entries]);
   const totalEntries = auditQuery.data?.total ?? entries.length;
   const effectiveOffset = auditQuery.data?.offset ?? auditOffset;
   const effectiveLimit = auditQuery.data?.limit ?? AUDIT_PAGE_SIZE;
@@ -1078,9 +1104,9 @@ export function SecurityAuditScreen({
                         </div>
                       </div>
 
-                      {/* Row 2: Actor, Actor role, Resource ID, Reset filters */}
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
-                        <div>
+                      {/* Row 2: Actor, Actor role, Resource ID, Sort order, Reset filters */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end">
+                        <div className="lg:col-span-3">
                           <label
                             htmlFor="audit-filter-actor"
                             className="block text-[11px] font-medium text-slate-600 mb-1"
@@ -1129,7 +1155,7 @@ export function SecurityAuditScreen({
                             </>
                           )}
                         </div>
-                        <div>
+                        <div className="lg:col-span-3">
                           <label
                             htmlFor="audit-filter-actor-role"
                             className="block text-[11px] font-medium text-slate-600 mb-1"
@@ -1150,7 +1176,7 @@ export function SecurityAuditScreen({
                             ))}
                           </Select>
                         </div>
-                        <div>
+                        <div className="lg:col-span-3">
                           <label
                             htmlFor="audit-filter-resource-id"
                             className="block text-[11px] font-medium text-slate-600 mb-1"
@@ -1166,12 +1192,33 @@ export function SecurityAuditScreen({
                             className="h-9 w-full rounded-lg px-2.5 py-1 text-xs font-mono"
                           />
                         </div>
-                        <div className="flex justify-end pb-1.5">
+                        <div className="lg:col-span-2">
+                          <label
+                            htmlFor="audit-filter-sort-order"
+                            className="block text-[11px] font-medium text-slate-600 mb-1"
+                          >
+                            Sort order
+                          </label>
+                          <Select
+                            id="audit-filter-sort-order"
+                            value={sortOrder}
+                            onChange={(e) =>
+                              handleSortOrderChange(e.target.value as AuditSortOrder)
+                            }
+                            className="h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+                          >
+                            <option value="desc">Newest first</option>
+                            <option value="asc">Oldest first</option>
+                          </Select>
+                        </div>
+                        <div className="lg:col-span-1 flex justify-end pb-1.5">
                           <button
                             type="button"
                             onClick={resetAuditFilters}
-                            disabled={!hasActiveFilters && auditOffset === 0}
-                            className="text-xs font-medium text-slate-600 hover:text-indigo-700 hover:underline disabled:opacity-50"
+                            disabled={
+                              !hasActiveFilters && auditOffset === 0 && sortOrder === 'desc'
+                            }
+                            className="text-xs font-medium text-slate-600 hover:text-indigo-700 hover:underline disabled:opacity-50 whitespace-nowrap"
                           >
                             Reset filters
                           </button>
@@ -1313,9 +1360,7 @@ export function SecurityAuditScreen({
                       <AsyncSection
                         isLoading={auditQuery.isLoading}
                         error={auditQuery.error}
-                        isEmpty={
-                          !dateRangeInvalid && !actorIdInvalid && reversedEntries.length === 0
-                        }
+                        isEmpty={!dateRangeInvalid && !actorIdInvalid && entries.length === 0}
                         onRetry={() => void auditQuery.refetch()}
                         isRetrying={auditQuery.isFetching}
                         loadingLabel="Loading audit log…"
@@ -1352,7 +1397,8 @@ export function SecurityAuditScreen({
                         {!dateRangeInvalid && !actorIdInvalid && (
                           <div className="space-y-3">
                             <AuditEntriesList
-                              entries={reversedEntries}
+                              entries={entries}
+                              usersById={usersById}
                               verifiedBySeq={clientVerifyResult?.bySeq}
                               selectedEntryId={selectedEntry?.id ?? null}
                               onSelectEntry={handleSelectEntry}
@@ -1365,8 +1411,9 @@ export function SecurityAuditScreen({
                               >
                                 <span>
                                   Page <strong>{currentPage}</strong> of{' '}
-                                  <strong>{totalPages}</strong> · Showing {rangeStart}–{rangeEnd} of{' '}
-                                  {totalEntries} entries
+                                  <strong>{totalPages}</strong> · Showing{' '}
+                                  {sortOrder === 'desc' ? 'newest' : 'oldest'} {rangeStart}–
+                                  {rangeEnd} of {totalEntries} entries
                                 </span>
                                 <div className="flex flex-wrap items-center gap-1.5">
                                   <OutlinedButton
@@ -1374,7 +1421,7 @@ export function SecurityAuditScreen({
                                     onClick={() => goToAuditOffset(0)}
                                     className="min-h-9 rounded-full px-3 py-1 font-semibold"
                                   >
-                                    First
+                                    {sortOrder === 'desc' ? 'Newest' : 'Oldest'}
                                   </OutlinedButton>
                                   <OutlinedButton
                                     disabled={effectiveOffset === 0}
@@ -1383,7 +1430,7 @@ export function SecurityAuditScreen({
                                     }
                                     className="min-h-9 rounded-full px-3 py-1 font-semibold"
                                   >
-                                    Previous
+                                    {sortOrder === 'desc' ? 'Newer' : 'Previous'}
                                   </OutlinedButton>
                                   <OutlinedButton
                                     disabled={!hasMore}
@@ -1392,14 +1439,14 @@ export function SecurityAuditScreen({
                                     }
                                     className="min-h-9 rounded-full px-3 py-1 font-semibold"
                                   >
-                                    Next
+                                    {sortOrder === 'desc' ? 'Older' : 'Next'}
                                   </OutlinedButton>
                                   <OutlinedButton
                                     disabled={!hasMore}
                                     onClick={() => goToAuditOffset(lastPageOffset)}
                                     className="min-h-9 rounded-full px-3 py-1 font-semibold"
                                   >
-                                    Latest
+                                    {sortOrder === 'desc' ? 'Oldest' : 'Newest'}
                                   </OutlinedButton>
                                 </div>
                               </nav>
@@ -1412,6 +1459,7 @@ export function SecurityAuditScreen({
                     {selectedEntry && (
                       <div className="lg:col-span-5 lg:sticky lg:top-4">
                         <AuditEventDetailDrawer
+                          key={selectedEntry.id}
                           entry={selectedEntry}
                           actorUsername={
                             selectedEntry.actor_id
@@ -1439,11 +1487,13 @@ const AUDIT_VIRTUALIZE_THRESHOLD = 40;
 
 const AuditEntriesList = memo(function AuditEntriesList({
   entries,
+  usersById,
   verifiedBySeq,
   selectedEntryId,
   onSelectEntry,
 }: {
   entries: readonly AuditEntry[];
+  usersById: ReadonlyMap<string, Pick<UserProfile, 'id' | 'username' | 'display_name' | 'roles'>>;
   verifiedBySeq: ReadonlyMap<number, boolean> | undefined;
   selectedEntryId: string | null;
   onSelectEntry: (entry: AuditEntry, trigger: HTMLButtonElement) => void;
@@ -1452,6 +1502,7 @@ const AuditEntriesList = memo(function AuditEntriesList({
     return (
       <VirtualizedAuditEntriesList
         entries={entries}
+        usersById={usersById}
         verifiedBySeq={verifiedBySeq}
         selectedEntryId={selectedEntryId}
         onSelectEntry={onSelectEntry}
@@ -1465,6 +1516,7 @@ const AuditEntriesList = memo(function AuditEntriesList({
         <AuditEntryRow
           key={entry.id}
           entry={entry}
+          actorUsername={entry.actor_id ? (usersById.get(entry.actor_id)?.username ?? null) : null}
           verifiedLocally={verifiedBySeq?.get(entry.seq)}
           selected={selectedEntryId === entry.id}
           onSelect={onSelectEntry}
@@ -1476,11 +1528,13 @@ const AuditEntriesList = memo(function AuditEntriesList({
 
 const VirtualizedAuditEntriesList = memo(function VirtualizedAuditEntriesList({
   entries,
+  usersById,
   verifiedBySeq,
   selectedEntryId,
   onSelectEntry,
 }: {
   entries: readonly AuditEntry[];
+  usersById: ReadonlyMap<string, Pick<UserProfile, 'id' | 'username' | 'display_name' | 'roles'>>;
   verifiedBySeq: ReadonlyMap<number, boolean> | undefined;
   selectedEntryId: string | null;
   onSelectEntry: (entry: AuditEntry, trigger: HTMLButtonElement) => void;
@@ -1523,6 +1577,9 @@ const VirtualizedAuditEntriesList = memo(function VirtualizedAuditEntriesList({
           >
             <AuditEntryRow
               entry={entry}
+              actorUsername={
+                entry.actor_id ? (usersById.get(entry.actor_id)?.username ?? null) : null
+              }
               verifiedLocally={verifiedBySeq?.get(entry.seq)}
               selected={selectedEntryId === entry.id}
               onSelect={onSelectEntry}
@@ -1536,11 +1593,13 @@ const VirtualizedAuditEntriesList = memo(function VirtualizedAuditEntriesList({
 
 const AuditEntryRow = memo(function AuditEntryRow({
   entry,
+  actorUsername,
   verifiedLocally,
   selected,
   onSelect,
 }: {
   entry: AuditEntry;
+  actorUsername: string | null;
   verifiedLocally: boolean | undefined;
   selected: boolean;
   onSelect: (entry: AuditEntry, trigger: HTMLButtonElement) => void;
@@ -1586,7 +1645,7 @@ const AuditEntryRow = memo(function AuditEntryRow({
                 className="font-mono text-slate-800 truncate max-w-[180px]"
                 title={entry.actor_id}
               >
-                {entry.actor_id}
+                {formatActorLabel(entry.actor_id, actorUsername)}
               </span>
             </span>
           )}
@@ -1717,9 +1776,12 @@ function AuditEventDetailDrawer({
   onFilterByActor: (actorId: string) => void;
   onFilterByResource: (resourceKind: string, resourceId: string) => void;
 }) {
+  const announce = useLiveAnnounce();
   const drawerRef = useRef<HTMLElement>(null);
   const [copiedField, setCopiedField] = useState<'json' | 'actor_id' | 'resource_id' | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
     drawerRef.current?.focus();
@@ -1736,7 +1798,9 @@ function AuditEventDetailDrawer({
   }, [onClose]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
@@ -1744,19 +1808,48 @@ function AuditEventDetailDrawer({
   }, []);
 
   const copyText = async (field: 'json' | 'actor_id' | 'resource_id', value: string) => {
+    const fieldLabel =
+      field === 'json' ? 'Audit event JSON' : field === 'actor_id' ? 'Actor ID' : 'Resource ID';
+    const failureMsg = `Clipboard unavailable. Select and copy the ${fieldLabel.toLowerCase()} manually from the details below.`;
+    const successMsg = `${fieldLabel} copied to clipboard.`;
+
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+
+    const writeText =
+      typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function'
+        ? navigator.clipboard.writeText.bind(navigator.clipboard)
+        : null;
+
+    if (!writeText) {
+      setCopiedField(null);
+      setCopyError(failureMsg);
+      announce(failureMsg);
+      return;
+    }
+
     try {
-      await navigator.clipboard.writeText(value);
-      setCopiedField(field);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = window.setTimeout(() => {
+      await writeText(value);
+    } catch {
+      if (!mountedRef.current) return;
+      setCopiedField(null);
+      setCopyError(failureMsg);
+      announce(failureMsg);
+      return;
+    }
+
+    if (!mountedRef.current) return;
+    setCopyError(null);
+    setCopiedField(field);
+    announce(successMsg);
+    copyTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) {
         setCopiedField(null);
         copyTimerRef.current = null;
-      }, 2000);
-    } catch {
-      // Clipboard API may be unavailable in restricted contexts.
-    }
+      }
+    }, 2000);
   };
 
   const hasMetadata =
@@ -1808,6 +1901,15 @@ function AuditEventDetailDrawer({
 
       {/* Drawer Body */}
       <div className="p-4 space-y-4 text-xs">
+        {copyError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 flex items-start gap-2"
+          >
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
+            <span>{copyError}</span>
+          </div>
+        )}
         <div className="space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="font-mono font-bold text-slate-900">

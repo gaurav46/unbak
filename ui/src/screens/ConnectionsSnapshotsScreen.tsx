@@ -21,6 +21,7 @@ import {
   useConnectionsOverview,
   useCreateConnection,
   useCreateSink,
+  useCredentialKeys,
   useDeleteConnection,
   useDeleteSink,
   useDiscoveryJobs,
@@ -94,9 +95,10 @@ export function ConnectionsSnapshotsScreen({
   onRequestNavigation,
 }: ConnectionsSnapshotsScreenProps) {
   const { user, hasPermission } = useSession();
-  // Mirrors the server's granular RBAC for /connections, /sinks, and /keys.
+  // Mirrors the server's granular RBAC for /connections, /sinks, /keys, and /connections/credential-keys.
   const canRegister = hasPermission('connections:manage');
   const canReadKeys = hasPermission('keys:read');
+  const canReadCredentialKeys = canRegister || canReadKeys;
   const canManageKeys = hasPermission('keys:manage');
   const canReadCatalog = hasPermission('catalog:read');
   const canAuthorPolicies = hasPermission('policies:author');
@@ -110,6 +112,11 @@ export function ConnectionsSnapshotsScreen({
   const policiesQuery = usePolicies(canReadCatalog);
   const pipelinesQuery = usePipelines(canReadCatalog);
   const keysQuery = useKeys(canReadCatalog && canReadKeys);
+  const credentialKeysQuery = useCredentialKeys(canReadCatalog && canRegister && !canReadKeys);
+  const connectorKeys = useMemo(
+    () => (canReadKeys ? (keysQuery.data ?? []) : (credentialKeysQuery.data ?? [])),
+    [canReadKeys, keysQuery.data, credentialKeysQuery.data],
+  );
 
   const createConnection = useCreateConnection();
   const updateConnection = useUpdateConnection();
@@ -249,11 +256,11 @@ export function ConnectionsSnapshotsScreen({
 
   const keysById = useMemo(() => {
     const map = new Map<string, SecretRef>();
-    for (const key of keysQuery.data ?? []) {
+    for (const key of connectorKeys) {
       map.set(key.id, key);
     }
     return map;
-  }, [keysQuery.data]);
+  }, [connectorKeys]);
 
   const connCrud = useConnectorResourceCrud({
     idPrefix: 'conn',
@@ -286,7 +293,7 @@ export function ConnectionsSnapshotsScreen({
         },
       };
     },
-    canReadKeys,
+    canReadKeys: canReadCredentialKeys,
     createMutation: createConnection,
     updateMutation: updateConnection,
     testMutation: testConnection,
@@ -327,7 +334,7 @@ export function ConnectionsSnapshotsScreen({
         },
       };
     },
-    canReadKeys,
+    canReadKeys: canReadCredentialKeys,
     createMutation: createSink,
     updateMutation: updateSink,
     testMutation: testSink,
@@ -695,9 +702,9 @@ export function ConnectionsSnapshotsScreen({
               value={value}
               onChange={onChange}
               fieldErrors={fieldErrors}
-              canReadKeys={canReadKeys}
+              canReadKeys={canReadCredentialKeys}
               canManageKeys={canManageKeys}
-              keys={keysQuery.data ?? []}
+              keys={connectorKeys}
               onCreateSecret={onCreateSecret}
             />
           )}
@@ -749,9 +756,9 @@ export function ConnectionsSnapshotsScreen({
               value={value}
               onChange={onChange}
               fieldErrors={fieldErrors}
-              canReadKeys={canReadKeys}
+              canReadKeys={canReadCredentialKeys}
               canManageKeys={canManageKeys}
-              keys={keysQuery.data ?? []}
+              keys={connectorKeys}
               onCreateSecret={onCreateSecret}
             />
           )}
