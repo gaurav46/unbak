@@ -54,3 +54,7 @@ tokio-tungstenite.workspace = true
 [[bench]]
 name = "list_runs_latency"
 harness = false
+
+[[bench]]
+name = "lease_partition_contention"
+harness = false

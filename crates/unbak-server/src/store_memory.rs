@@ -2159,6 +2159,48 @@ impl StoreInner {
                 .is_some_and(|&(exp, _)| exp <= now)
     }
 
+    fn has_leaseable_partition(&self, run_id: Option<Uuid>, now: Timestamp) -> bool {
+        match run_id {
+            Some(rid) => {
+                if !self.is_run_active(rid) {
+                    return false;
+                }
+                if self
+                    .pending_by_run
+                    .get(&rid)
+                    .is_some_and(|set| !set.is_empty())
+                {
+                    return true;
+                }
+                if !self
+                    .lease_expiries
+                    .first()
+                    .is_some_and(|&(exp, _)| exp <= now)
+                {
+                    return false;
+                }
+                self.lease_expiries
+                    .range(..=(now, Uuid::max()))
+                    .any(|&(_, part_row_id)| {
+                        self.partitions.get(&part_row_id).is_some_and(|part| {
+                            part.run_id == rid
+                                && self.is_run_active(part.run_id)
+                                && part.status == PartitionStatus::Leased
+                                && part.lease_expires_at.is_some_and(|exp| exp <= now)
+                                && part.attempts < part.max_attempts
+                        })
+                    })
+            }
+            None => {
+                !self.pending_partitions.is_empty()
+                    || self
+                        .lease_expiries
+                        .first()
+                        .is_some_and(|&(exp, _)| exp <= now)
+            }
+        }
+    }
+
     fn insert_pending_discovery_job(&mut self, job: DiscoveryJob) {
         let key = (job.created_at, job.id);
         let connection_id = job.connection_id;
@@ -8897,6 +8939,16 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         let ttl_secs = clamp_lease_ttl(req.lease_ttl_secs);
+
+        // Shared read-lock fast path for idle worker polls: avoid write-lock acquisition
+        // when no pending partitions exist and no active lease has expired.
+        {
+            let guard = self.read()?;
+            if !guard.has_leaseable_partition(req.run_id, now) {
+                return Ok(None);
+            }
+        }
+
         let mut guard = self.write()?;
 
         // Pick deterministic earliest leaseable partition (pending OR expired lease) for active run.
@@ -16763,6 +16815,165 @@ mod tests {
         assert_eq!(reclaimed.job.id, job.id);
         assert_eq!(reclaimed.job.lease_owner.as_deref(), Some("worker-2"));
         assert_discovery_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn partition_idle_lease_poll_uses_shared_read_lock_fast_path() {
+        let store = std::sync::Arc::new(InMemoryStore::new());
+        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+        let t0 = Timestamp::now();
+
+        // Hold a shared `store.read()` lock on a separate OS thread while `lease_next_partition`
+        // runs. If the idle poll attempted `self.write()`, it would deadlock waiting on the
+        // reader thread blocked on `release_rx`.
+        async fn assert_idle_poll_succeeds_under_shared_read_lock(
+            store: &std::sync::Arc<InMemoryStore>,
+            run_id: Option<Uuid>,
+            now: Timestamp,
+        ) {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let reader_store = std::sync::Arc::clone(store);
+            let handle = std::thread::spawn(move || {
+                let _guard = reader_store.read().expect("acquire shared read lock");
+                ready_tx.send(()).expect("signal reader ready");
+                release_rx.recv().expect("wait for release signal");
+            });
+            ready_rx.recv().expect("reader lock acquired");
+
+            let polled = store
+                .lease_next_partition(
+                    LeasePartitionRequest {
+                        worker_id: "idle-worker".to_owned(),
+                        run_id,
+                        lease_ttl_secs: Some(60),
+                    },
+                    now,
+                )
+                .await
+                .expect("idle partition poll must succeed under shared read lock");
+            assert!(polled.is_none());
+
+            release_tx.send(()).expect("release reader lock");
+            handle.join().expect("join reader thread");
+        }
+
+        // Case 1: Empty partition queue (unfiltered and run-filtered).
+        assert_idle_poll_succeeds_under_shared_read_lock(&store, None, t0).await;
+        assert_idle_poll_succeeds_under_shared_read_lock(&store, Some(Uuid::new_v4()), t0).await;
+
+        // Case 2: Active lease whose lease has not yet expired.
+        let run1 = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                },
+            )
+            .await
+            .expect("start run1");
+        let leased1 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-1".to_owned(),
+                    run_id: Some(run1.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease run1")
+            .expect("run1 partition");
+        assert_eq!(leased1.attempts, 1);
+
+        let t_mid = t0 + SignedDuration::from_secs(30);
+        assert_idle_poll_succeeds_under_shared_read_lock(&store, None, t_mid).await;
+        assert_idle_poll_succeeds_under_shared_read_lock(&store, Some(run1.id), t_mid).await;
+
+        // Case 3: Another active run has no leaseable partitions even when run1's lease expires.
+        let run2 = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                },
+            )
+            .await
+            .expect("start run2");
+        let leased2 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-2".to_owned(),
+                    run_id: Some(run2.id),
+                    lease_ttl_secs: Some(120),
+                },
+                t0,
+            )
+            .await
+            .expect("lease run2")
+            .expect("run2 partition");
+        assert_eq!(leased2.attempts, 1);
+
+        // At t1 = t0 + 60s, run1's lease has expired, while run2's lease is still active.
+        let t1 = t0 + SignedDuration::from_secs(60);
+        assert_idle_poll_succeeds_under_shared_read_lock(&store, Some(run2.id), t1).await;
+
+        // Case 4: Expired lease on run1 still reclaims once no reader lock blocks writes.
+        let reclaimed = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-3".to_owned(),
+                    run_id: Some(run1.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t1,
+            )
+            .await
+            .expect("reclaim run1")
+            .expect("reclaimed run1 partition");
+        assert_eq!(reclaimed.id, leased1.id);
+        assert_eq!(reclaimed.attempts, 2);
+        assert_eq!(reclaimed.lease_owner.as_deref(), Some("worker-3"));
+
+        // Case 5: Aborted/cancelled run uses shared read-lock fast path even past lease expiry.
+        store
+            .abort_run(
+                &op,
+                run2.id,
+                AbortRunRequest {
+                    reason: "cancelled for read-lock fast path test".to_owned(),
+                },
+            )
+            .await
+            .expect("abort run2");
+        let t_after_run2_exp = t0 + SignedDuration::from_secs(180);
+        assert_idle_poll_succeeds_under_shared_read_lock(&store, Some(run2.id), t_after_run2_exp)
+            .await;
+
+        // Case 6: Lease at max_attempts (3) uses shared read-lock fast path even after expiry.
+        let t2 = t1 + SignedDuration::from_secs(60);
+        let final_attempt = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-4".to_owned(),
+                    run_id: Some(run1.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t2,
+            )
+            .await
+            .expect("lease final attempt")
+            .expect("final attempt partition");
+        assert_eq!(final_attempt.id, leased1.id);
+        assert_eq!(final_attempt.attempts, DEFAULT_MAX_ATTEMPTS);
+
+        let t3 = t2 + SignedDuration::from_secs(120);
+        assert_idle_poll_succeeds_under_shared_read_lock(&store, None, t3).await;
+        assert_idle_poll_succeeds_under_shared_read_lock(&store, Some(run1.id), t3).await;
     }
 
     fn assert_snapshot_and_suggestion_indexes_consistent(store: &InMemoryStore) {
