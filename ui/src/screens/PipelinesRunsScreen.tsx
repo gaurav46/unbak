@@ -60,7 +60,13 @@ import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import { EmptyState } from '../components/EmptyState';
-import { ActionButton, OutlinedButton, Select, TextInput } from '../components/FormControls';
+import {
+  ActionButton,
+  OutlinedButton,
+  Select,
+  Switch,
+  TextInput,
+} from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
@@ -1785,24 +1791,13 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         <span id={`schedule-active-label-${pipeline.id}`} className="font-medium text-slate-700">
           Schedule active
         </span>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={effectiveEnabled}
+        <Switch
+          size="sm"
+          checked={effectiveEnabled}
           aria-labelledby={`schedule-active-label-${pipeline.id}`}
           disabled={trimmedCron === ''}
           onClick={() => setEnabled((prev) => !prev)}
-          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-40 ${
-            effectiveEnabled ? 'bg-indigo-600' : 'bg-slate-300'
-          }`}
-        >
-          <span
-            aria-hidden="true"
-            className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
-              effectiveEnabled ? 'translate-x-4.5' : 'translate-x-1'
-            }`}
-          />
-        </button>
+        />
       </div>
 
       {error && (

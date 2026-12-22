@@ -7,6 +7,7 @@ import {
   Checkbox,
   OutlinedButton,
   Select,
+  Switch,
   TextArea,
   TextInput,
 } from './FormControls';
@@ -268,5 +269,87 @@ describe('FormControls', () => {
     expect(enabledRotate).toBeEnabled();
     expect(enabledRotate).not.toHaveAttribute('title');
     expect(enabledRotate).not.toHaveAttribute('aria-describedby');
+  });
+
+  it('renders Switch with role="switch", aria-checked, Material 3 tokens, sizes, disabledReason, and ref forwarding', () => {
+    const switchRef = createRef<HTMLButtonElement>();
+    const onClick = vi.fn();
+
+    const { rerender } = render(
+      <Switch
+        ref={switchRef}
+        checked={false}
+        aria-label="Enable custom rule pack"
+        onClick={onClick}
+      />,
+    );
+
+    const toggle = screen.getByRole('switch', { name: 'Enable custom rule pack' });
+    expect(switchRef.current).toBe(toggle);
+    expect(toggle.tagName).toBe('BUTTON');
+    expect(toggle).toHaveAttribute('type', 'button');
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+    expect(toggle).toHaveClass(
+      'h-6',
+      'w-11',
+      'border-2',
+      'border-outline',
+      'bg-surface-container-high',
+    );
+    expect(toggle.firstElementChild).toHaveClass('h-4', 'w-4', 'bg-outline', 'translate-x-0.5');
+
+    fireEvent.click(toggle);
+    expect(onClick).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <Switch
+        ref={switchRef}
+        checked={true}
+        size="sm"
+        aria-label="Enable custom rule pack"
+        onClick={onClick}
+      />,
+    );
+
+    const checkedToggle = screen.getByRole('switch', { name: 'Enable custom rule pack' });
+    expect(checkedToggle).toHaveAttribute('aria-checked', 'true');
+    expect(checkedToggle).toHaveClass('h-5', 'w-9', 'border-2', 'border-primary', 'bg-primary');
+    expect(checkedToggle.firstElementChild).toHaveClass(
+      'h-3',
+      'w-3',
+      'bg-on-primary',
+      'translate-x-4.5',
+    );
+
+    rerender(
+      <Switch
+        checked={false}
+        disabled
+        disabledReason="Managing custom rule packs requires the Data Steward or Admin role."
+        aria-label="Enable custom rule pack"
+      />,
+    );
+
+    const disabledToggle = screen.getByRole('switch', { name: 'Enable custom rule pack' });
+    expect(disabledToggle).toBeDisabled();
+    expect(disabledToggle).toHaveAttribute(
+      'title',
+      'Managing custom rule packs requires the Data Steward or Admin role.',
+    );
+    expect(disabledToggle).toHaveAccessibleDescription(
+      'Managing custom rule packs requires the Data Steward or Admin role.',
+    );
+
+    rerender(
+      <Switch
+        checked={false}
+        disabledReason="Managing custom rule packs requires the Data Steward or Admin role."
+        aria-label="Enable custom rule pack"
+      />,
+    );
+    const reenabledToggle = screen.getByRole('switch', { name: 'Enable custom rule pack' });
+    expect(reenabledToggle).toBeEnabled();
+    expect(reenabledToggle).not.toHaveAttribute('title');
+    expect(reenabledToggle).not.toHaveAttribute('aria-describedby');
   });
 });
