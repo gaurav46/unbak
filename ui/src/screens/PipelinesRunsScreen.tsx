@@ -1,4 +1,4 @@
-import { useState, type SubmitEvent } from 'react';
+import { useEffect, useRef, useState, type SubmitEvent } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -79,7 +79,7 @@ import {
 } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
-import { LoadingStatus } from '../components/LiveStatusRegion';
+import { LoadingStatus, restoreFocusOrFallback } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PermissionNotice } from '../components/PermissionNotice';
@@ -538,7 +538,27 @@ export function PipelinesRunsScreen({
     });
   };
 
+  const pipelineSearchRef = useRef<HTMLInputElement | null>(null);
+  const isBulkScheduleBarVisible = canCreate && selectedPipelineIds.size > 0;
+  const wasBulkScheduleBarVisibleRef = useRef(isBulkScheduleBarVisible);
+  const pendingBulkFocusRestoreRef = useRef(false);
+
+  useEffect(() => {
+    const wasVisible = wasBulkScheduleBarVisibleRef.current;
+    wasBulkScheduleBarVisibleRef.current = isBulkScheduleBarVisible;
+
+    if (wasVisible && !isBulkScheduleBarVisible) {
+      const shouldRestore = pendingBulkFocusRestoreRef.current;
+      pendingBulkFocusRestoreRef.current = false;
+      const active = document.activeElement;
+      if (shouldRestore && (active === null || active === document.body)) {
+        restoreFocusOrFallback(pipelineSearchRef);
+      }
+    }
+  }, [isBulkScheduleBarVisible]);
+
   const handleClearSelection = () => {
+    pendingBulkFocusRestoreRef.current = true;
     setSelectedPipelineIds(new Set());
   };
 
@@ -556,6 +576,7 @@ export function PipelinesRunsScreen({
       {
         onSuccess: (response) => {
           setBulkScheduleResult({ action, response });
+          pendingBulkFocusRestoreRef.current = true;
           setSelectedPipelineIds(new Set());
           const verb = scheduleEnabled ? 'Resumed' : 'Paused';
           const parts = [
@@ -637,6 +658,7 @@ export function PipelinesRunsScreen({
                       aria-hidden="true"
                     />
                     <TextInput
+                      ref={pipelineSearchRef}
                       type="search"
                       value={pipelineSearch}
                       onChange={(e) => setPipelineSearch(e.target.value)}
@@ -671,7 +693,7 @@ export function PipelinesRunsScreen({
                 </div>
               </div>
 
-              {canCreate && selectedPipelineIds.size > 0 && (
+              {isBulkScheduleBarVisible && (
                 <div
                   role="region"
                   aria-label="Bulk schedule actions"
