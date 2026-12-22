@@ -531,6 +531,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
           resumeToast: vi.fn(),
           setPersistToasts: vi.fn(),
           clearFeed: vi.fn(),
+          retryConnection: vi.fn(),
         }}
       >
         <RealtimeConnectionContext.Provider
