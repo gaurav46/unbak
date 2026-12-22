@@ -75,6 +75,7 @@ import {
   Checkbox,
   OutlinedButton,
   Select,
+  Switch,
   TextInput,
 } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
@@ -326,26 +327,15 @@ export function PolicyEditorScreen({
             <span id="show-archived-policies-label" className="text-xs font-medium text-slate-600">
               Show archived
             </span>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={showArchived}
+            <Switch
+              size="sm"
+              checked={showArchived}
               aria-labelledby="show-archived-policies-label"
               onClick={() => {
                 setScreenMessage(null);
                 setShowArchived((prev) => !prev);
               }}
-              className={`relative inline-flex h-4 w-7 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
-                showArchived ? 'bg-indigo-600' : 'bg-slate-200'
-              }`}
-            >
-              <span
-                aria-hidden="true"
-                className={`pointer-events-none inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${
-                  showArchived ? 'translate-x-3' : 'translate-x-0'
-                }`}
-              />
-            </button>
+            />
           </div>
           {!canAuthor && (
             <div className="border-b border-slate-200 p-3">

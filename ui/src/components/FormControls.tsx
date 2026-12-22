@@ -220,3 +220,94 @@ export function ActionButton({
     </>
   );
 }
+
+export type SwitchSize = 'sm' | 'md';
+
+export interface SwitchProps extends Omit<
+  ComponentPropsWithRef<'button'>,
+  'type' | 'role' | 'aria-checked' | 'children'
+> {
+  /** Current toggle state, reflected in `aria-checked` and track/thumb styling. */
+  checked: boolean;
+  /** Visual size preset: `'sm'` (`h-5 w-9`) or `'md'` (`h-6 w-11`). Defaults to `'md'`. */
+  size?: SwitchSize;
+  /** Plain-language explanation surfaced via `title` and `aria-describedby` when disabled. */
+  disabledReason?: string;
+}
+
+const SWITCH_SIZES: Record<
+  SwitchSize,
+  { track: string; thumb: string; thumbChecked: string; thumbUnchecked: string }
+> = {
+  sm: {
+    track: 'h-5 w-9',
+    thumb: 'h-3 w-3',
+    thumbChecked: 'translate-x-4.5',
+    thumbUnchecked: 'translate-x-0.5',
+  },
+  md: {
+    track: 'h-6 w-11',
+    thumb: 'h-4 w-4',
+    thumbChecked: 'translate-x-5.5',
+    thumbUnchecked: 'translate-x-0.5',
+  },
+};
+
+/**
+ * Shared Material 3 toggle switch (`<button type="button" role="switch">`) with >= 3:1
+ * non-text contrast for both track boundaries and thumb indicators in light and dark themes
+ * (WCAG 2.2 SC 1.4.11, Technique G209). Preserves the global 2px `--md-primary` `:focus-visible` ring.
+ */
+export function Switch({
+  checked,
+  size = 'md',
+  disabled,
+  disabledReason,
+  title,
+  'aria-describedby': ariaDescribedBy,
+  className,
+  ...props
+}: SwitchProps) {
+  const reasonId = useId();
+  const showReason = Boolean(disabled && disabledReason);
+  const describedBy = showReason
+    ? [ariaDescribedBy, reasonId].filter(Boolean).join(' ')
+    : ariaDescribedBy;
+  const sizeStyles = SWITCH_SIZES[size];
+
+  return (
+    <>
+      <button
+        {...props}
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        disabled={disabled}
+        title={showReason ? (title ?? disabledReason) : title}
+        aria-describedby={describedBy}
+        className={cx(
+          'relative inline-flex shrink-0 cursor-pointer items-center rounded-full border-2 transition-colors disabled:cursor-not-allowed disabled:opacity-50',
+          sizeStyles.track,
+          checked ? 'border-primary bg-primary' : 'border-outline bg-surface-container-high',
+          className,
+        )}
+      >
+        <span
+          aria-hidden="true"
+          className={cx(
+            'pointer-events-none inline-block transform rounded-full transition-transform',
+            sizeStyles.thumb,
+            checked
+              ? cx('bg-on-primary', sizeStyles.thumbChecked)
+              : cx('bg-outline', sizeStyles.thumbUnchecked),
+          )}
+        />
+      </button>
+      {showReason && (
+        <span id={reasonId} className="sr-only">
+          {disabledReason}
+        </span>
+      )}
+    </>
+  );
+}

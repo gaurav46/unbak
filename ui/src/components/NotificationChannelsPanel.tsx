@@ -37,7 +37,7 @@ import type {
   PolicyEnvironment,
   RealtimeEventKind,
 } from '../api/types';
-import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
+import { ActionButton, Checkbox, OutlinedButton, Select, Switch, TextInput } from './FormControls';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -601,24 +601,13 @@ export function NotificationChannelsPanel() {
                       </div>
 
                       <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={channel.enabled}
+                        <Switch
+                          size="md"
+                          checked={channel.enabled}
                           aria-label={`Enable ${channel.name}`}
                           disabled={isToggling}
                           onClick={() => void handleToggleEnabled(channel)}
-                          className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50 ${
-                            channel.enabled ? 'bg-indigo-600' : 'bg-slate-300'
-                          }`}
-                        >
-                          <span
-                            aria-hidden="true"
-                            className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform ${
-                              channel.enabled ? 'translate-x-5' : 'translate-x-0'
-                            }`}
-                          />
-                        </button>
+                        />
                       </div>
                     </div>
 

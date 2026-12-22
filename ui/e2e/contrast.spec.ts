@@ -5,7 +5,13 @@ const PASSWORD = 'demo-password';
 const MIN_NON_TEXT_CONTRAST = 3.0;
 
 interface ContrastFailure {
-  kind: 'form-control' | 'outlined-button' | 'progressbar-track' | 'progressbar-fill';
+  kind:
+    | 'form-control'
+    | 'outlined-button'
+    | 'progressbar-track'
+    | 'progressbar-fill'
+    | 'switch-track'
+    | 'switch-thumb';
   descriptor: string;
   ratio: number;
   foreground: string;
@@ -16,6 +22,7 @@ interface AuditSummary {
   checkedControls: number;
   checkedButtons: number;
   checkedProgressBars: number;
+  checkedSwitches: number;
   failures: ContrastFailure[];
 }
 
@@ -71,6 +78,7 @@ async function expectZeroContrastViolations(page: Page, context: string) {
  * - Every visible, enabled `<input>`, `<select>`, and `<textarea>` (including checkboxes)
  * - Every visible, enabled outlined `<button>` (white/transparent fill relying on a border)
  * - Every visible `[role="progressbar"]` track border and fill bar
+ * - Every visible, enabled `[role="switch"]` track border/fill and thumb
  */
 async function auditScreenContrast(page: Page, context: string): Promise<AuditSummary> {
   const result = await page.evaluate((minRatio) => {
@@ -159,13 +167,20 @@ async function auditScreenContrast(page: Page, context: string): Promise<AuditSu
 
     const main = document.getElementById('main-content');
     if (!main) {
-      return { checkedControls: 0, checkedButtons: 0, checkedProgressBars: 0, failures: [] };
+      return {
+        checkedControls: 0,
+        checkedButtons: 0,
+        checkedProgressBars: 0,
+        checkedSwitches: 0,
+        failures: [],
+      };
     }
 
     const failures: ContrastFailure[] = [];
     let checkedControls = 0;
     let checkedButtons = 0;
     let checkedProgressBars = 0;
+    let checkedSwitches = 0;
 
     // 1. Active form controls: <input>, <select>, <textarea>
     for (const el of main.querySelectorAll('input, select, textarea')) {
@@ -215,6 +230,7 @@ async function auditScreenContrast(page: Page, context: string): Promise<AuditSu
     for (const el of main.querySelectorAll('button')) {
       if (!isVisible(el)) continue;
       if (el.disabled) continue;
+      if (el.getAttribute('role') === 'switch') continue;
       const style = getComputedStyle(el);
       const borderWidth = Number.parseFloat(style.borderTopWidth);
       if (borderWidth < 1) continue;
@@ -277,7 +293,51 @@ async function auditScreenContrast(page: Page, context: string): Promise<AuditSu
       }
     }
 
-    return { checkedControls, checkedButtons, checkedProgressBars, failures };
+    // 4. Switches: track border or fill vs ancestor bg AND thumb vs track bg
+    for (const sw of main.querySelectorAll('[role="switch"]')) {
+      if (!isVisible(sw)) continue;
+      if ((sw as HTMLButtonElement).disabled) continue;
+      checkedSwitches += 1;
+      const trackStyle = getComputedStyle(sw);
+      const ancestorBg = effectiveBackground(sw.parentElement);
+      const trackBg = composite(parseColor(trackStyle.backgroundColor), ancestorBg);
+      const trackBorderWidth = Number.parseFloat(trackStyle.borderTopWidth);
+      const trackBorder = composite(parseColor(trackStyle.borderTopColor), ancestorBg);
+      const borderRatio = trackBorderWidth >= 1 ? contrastRatio(trackBorder, ancestorBg) : 1;
+      const fillRatio = contrastRatio(trackBg, ancestorBg);
+      const trackRatio = Math.max(borderRatio, fillRatio);
+
+      if (trackRatio < minRatio) {
+        failures.push({
+          kind: 'switch-track',
+          descriptor: describeElement(sw),
+          ratio: Number(trackRatio.toFixed(2)),
+          foreground:
+            borderRatio >= fillRatio
+              ? `border ${trackStyle.borderTopColor}`
+              : `bg ${trackStyle.backgroundColor}`,
+          background: `rgb(${ancestorBg.slice(0, 3).map(Math.round).join(', ')})`,
+        });
+      }
+
+      const thumb = sw.firstElementChild;
+      if (thumb) {
+        const thumbStyle = getComputedStyle(thumb);
+        const thumbBg = composite(parseColor(thumbStyle.backgroundColor), trackBg);
+        const thumbRatio = contrastRatio(thumbBg, trackBg);
+        if (thumbRatio < minRatio) {
+          failures.push({
+            kind: 'switch-thumb',
+            descriptor: describeElement(sw),
+            ratio: Number(thumbRatio.toFixed(2)),
+            foreground: thumbStyle.backgroundColor,
+            background: trackStyle.backgroundColor,
+          });
+        }
+      }
+    }
+
+    return { checkedControls, checkedButtons, checkedProgressBars, checkedSwitches, failures };
   }, MIN_NON_TEXT_CONTRAST);
 
   expect(
@@ -346,12 +406,49 @@ test.describe('WCAG 2.2 SC 1.4.11 non-text contrast across all 7 screens', () =>
       expect(focusMetrics.outlineStyle).toBe('solid');
       expect(focusMetrics.outlineWidth).toBeGreaterThanOrEqual(2);
 
-      // 4. Policy Editor (open New Policy form too)
+      // 3b. Classification Queue -> Custom Rules tab (rule pack Switch controls)
+      await page.getByRole('tab', { name: /custom rules/i }).click();
+      const firstRuleSwitch = page.getByRole('switch').first();
+      await expect(firstRuleSwitch).toBeVisible();
+      const classRulesAudit = await auditScreenContrast(
+        page,
+        `${theme} / Classification Queue (Custom Rules)`,
+      );
+      expect(classRulesAudit.checkedSwitches).toBeGreaterThanOrEqual(1);
+
+      // Verify 2px --md-primary :focus-visible outline on Switch via keyboard navigation
+      await firstRuleSwitch.focus();
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Shift+Tab');
+      const switchFocusMetrics = await firstRuleSwitch.evaluate((el) => {
+        const style = getComputedStyle(el);
+        return {
+          matchesFocusVisible: el.matches(':focus-visible'),
+          outlineStyle: style.outlineStyle,
+          outlineWidth: Number.parseFloat(style.outlineWidth),
+        };
+      });
+      expect(switchFocusMetrics.matchesFocusVisible).toBe(true);
+      expect(switchFocusMetrics.outlineStyle).toBe('solid');
+      expect(switchFocusMetrics.outlineWidth).toBeGreaterThanOrEqual(2);
+
+      // 4. Policy Editor (open New Policy form too; includes Show archived Switch)
       await page.getByRole('link', { name: /policy editor/i }).click();
       await expect(page.getByRole('heading', { name: 'Policy Editor', level: 1 })).toBeVisible();
       await page.getByRole('button', { name: /new policy/i }).click();
       const policyAudit = await auditScreenContrast(page, `${theme} / Policy Editor`);
       expect(policyAudit.checkedControls).toBeGreaterThanOrEqual(8);
+      expect(policyAudit.checkedSwitches).toBeGreaterThanOrEqual(1);
+
+      // Also verify checked state contrast on Show archived Switch
+      const showArchivedSwitch = page.getByRole('switch', { name: /show archived/i });
+      await showArchivedSwitch.click();
+      await expect(showArchivedSwitch).toHaveAttribute('aria-checked', 'true');
+      const policyCheckedAudit = await auditScreenContrast(
+        page,
+        `${theme} / Policy Editor (Show archived on)`,
+      );
+      expect(policyCheckedAudit.checkedSwitches).toBeGreaterThanOrEqual(1);
 
       // 5. Approvals (Four-Eyes)
       await page.getByRole('link', { name: /approvals/i }).click();
@@ -362,10 +459,15 @@ test.describe('WCAG 2.2 SC 1.4.11 non-text contrast across all 7 screens', () =>
       const approvalsAudit = await auditScreenContrast(page, `${theme} / Approvals`);
       expect(approvalsAudit.checkedControls).toBeGreaterThanOrEqual(1);
 
-      // 6. Pipelines & Runs (open create form and start a run so the partition ProgressBar renders)
+      // 6. Pipelines & Runs (open create form, schedule editor, and start a run so the partition ProgressBar renders)
       await page.getByRole('link', { name: /pipelines & runs/i }).click();
       await expect(page.getByRole('heading', { name: 'Pipelines & Runs', level: 1 })).toBeVisible();
       await page.getByRole('button', { name: /new pipeline/i }).click();
+      await page
+        .getByRole('button', { name: /edit schedule/i })
+        .first()
+        .click();
+      await expect(page.getByRole('switch', { name: /schedule active/i })).toBeVisible();
       await page.getByRole('button', { name: /start run claims-to-iceberg-lake/i }).click();
       await expect(page.getByRole('progressbar', { name: /partitions completed/i })).toBeVisible({
         timeout: 15_000,
@@ -374,6 +476,7 @@ test.describe('WCAG 2.2 SC 1.4.11 non-text contrast across all 7 screens', () =>
       expect(pipelinesAudit.checkedControls).toBeGreaterThanOrEqual(6);
       expect(pipelinesAudit.checkedButtons).toBeGreaterThanOrEqual(2);
       expect(pipelinesAudit.checkedProgressBars).toBeGreaterThanOrEqual(1);
+      expect(pipelinesAudit.checkedSwitches).toBeGreaterThanOrEqual(1);
 
       // 7. Users & Access (check Users tab + New user form, Roles tab, and PQC tab)
       await page.getByRole('link', { name: /users & access/i }).click();
@@ -406,6 +509,14 @@ test.describe('WCAG 2.2 SC 1.4.11 non-text contrast across all 7 screens', () =>
       );
       expect(securityPqc.checkedControls).toBeGreaterThanOrEqual(3);
       expect(securityPqc.checkedButtons).toBeGreaterThanOrEqual(1);
+
+      await page.getByRole('tab', { name: /alert channels/i }).click();
+      await expect(page.getByRole('switch').first()).toBeVisible();
+      const securityAlerts = await auditScreenContrast(
+        page,
+        `${theme} / Security & Audit (Alert Channels)`,
+      );
+      expect(securityAlerts.checkedSwitches).toBeGreaterThanOrEqual(1);
 
       // 8. Sign in as Approver to verify enabled Approvals textarea
       await signOut(page);
