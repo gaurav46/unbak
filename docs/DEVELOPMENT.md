@@ -15,7 +15,7 @@ propose* a change read [CONTRIBUTING.md](../CONTRIBUTING.md).
 | Git | 2.42 or newer (any version with SHA-256 repository support) | Cloning. This repository uses **SHA-256 object IDs** |
 | [rustup](https://rustup.rs) | any | Installs the pinned Rust toolchain from `rust-toolchain.toml` (Rust `1.100.1`, edition 2024, with `rustfmt` and `clippy`) |
 | `cargo-deny` | 0.22.x | Licence and advisory checks (`cargo deny check`) |
-| Node.js | 26 (with npm; CI and the compose `ui` service use 26, and 22 LTS also works) | `ui/` (`npm run format:check`, `lint`, `typecheck`, `test`, `build`, `test:e2e`) |
+| Node.js | 26 (with npm; CI and the compose `ui` service use 26, and 22 LTS also works) | `ui/` (`npm run format:check`, `lint`, `check:unused`, `typecheck`, `test`, `build`, `test:e2e`) |
 | Playwright Chromium | installed via `cd ui && npx playwright install --with-deps chromium` | Running the CI-enforced Playwright E2E suite (`npm run test:e2e`) locally |
 | Docker | recent, with Compose v2 | Local Postgres/ClickHouse/object store, the backup factory and `smoke_*` integration tests |
 | Python | 3.10 or newer (standard library for factory/deck; PyYAML / `python3-yaml` for Helm & workflow checks) | The backup factory (`testdata/factory/generate.py`), deck build, `deploy/helm/verify_render.py`, and `.github/scripts/` |
@@ -399,7 +399,7 @@ cargo test -p source-mssql-bak --test v1_features -- some_test_name
 For quick UI iteration before running the full CI UI suite (which also runs `npm run test:e2e`):
 
 ```bash
-cd ui && npm run format:check && npm run lint && npm run typecheck && npm test && npm run build
+cd ui && npm run format:check && npm run lint && npm run check:unused && npm run typecheck && npm test && npm run build
 ```
 
 ### 6.2 Synthetic backups (the factory)
@@ -473,7 +473,7 @@ If you edited `docs/deck/source/`, rebuild the deck and commit the result (CI ch
 python3 docs/deck/build.py
 ```
 
-Check doc-sync contracts (`.github/CODEOWNERS` paths, UI screen inventory and screen counts in `ui/README.md`, plan docs, and deck slides, classification labels, RBAC permissions, realtime event kinds, superseded engine/crate terms, deploy toolchain pins, stale probe wording, and documented `unbak-server` / `unbak-worker` CLI flags) the way CI does:
+Check doc-sync contracts (`.github/CODEOWNERS` paths, UI screen inventory and screen counts in `ui/README.md`, plan docs, and deck slides, classification labels, RBAC permissions, realtime event kinds, superseded engine/crate terms, deploy toolchain pins, stale probe wording, documented `unbak-server` / `unbak-worker` CLI flags, and UI CI commands across `.github/workflows/ci.yml`, `ui/package.json`, `docs/ci.md`, and `ui/README.md`) the way CI does:
 
 ```bash
 python3 .github/scripts/check_doc_sync.py
@@ -510,7 +510,7 @@ The hooks run automatically during normal Git workflows:
 
 Run the canonical CI-enforced checks in [AGENTS.md](../AGENTS.md#checks-before-every-pr) and
 [ci.md#pre-pr-verification-commands](ci.md#pre-pr-verification-commands) (Rust fmt/clippy/test/doc,
-`cargo deny`, UI `gen:api:check`/`format:check`/`lint`/`typecheck`/`test`/`build`/`test:e2e`,
+`cargo deny`, UI `gen:api:check`/`format:check`/`lint`/`check:unused`/`typecheck`/`test`/`build`/`test:e2e`,
 `docs/deck/build.py`, `python3 .github/scripts/check_doc_sync.py`,
 `lychee --offline --no-progress './**/*.md'`, `python3 deploy/helm/verify_render.py`, and
 `python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`), sign off
