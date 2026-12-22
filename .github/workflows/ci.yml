@@ -242,6 +242,7 @@ jobs:
             || { echo "::error::ui/src/api/generated/schema.ts is stale. Run: (cd ui && npm run gen:api)"; exit 1; }
       - run: npm run format:check
       - run: npm run lint
+      - run: npm run check:unused
       - run: npm run typecheck
       - run: npm test
       - run: npm run build

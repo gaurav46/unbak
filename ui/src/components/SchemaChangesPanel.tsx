@@ -68,7 +68,7 @@ function utf8ByteLength(text: string): number {
   return new TextEncoder().encode(text).length;
 }
 
-export function formatDriftPolicyLabel(policy: DriftPolicy): string {
+function formatDriftPolicyLabel(policy: DriftPolicy): string {
   switch (policy) {
     case 'block_all':
       return 'Block all';

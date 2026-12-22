@@ -10,7 +10,7 @@ import {
 export const MAX_LAZY_RETRIES = 2;
 
 /** Default initial exponential backoff delay in milliseconds (250ms, then 500ms). */
-export const DEFAULT_LAZY_RETRY_BASE_DELAY_MS = 250;
+const DEFAULT_LAZY_RETRY_BASE_DELAY_MS = 250;
 
 const MAX_LAZY_RETRY_DELAY_MS = 1000;
 
@@ -18,7 +18,7 @@ let lazyRetryBaseDelayMs = DEFAULT_LAZY_RETRY_BASE_DELAY_MS;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type AnyLazyComponent = ComponentType<any>;
-export type LazyModule<T extends AnyLazyComponent> = { default: T };
+type LazyModule<T extends AnyLazyComponent> = { default: T };
 export type LazyImporter<T extends AnyLazyComponent> = () => Promise<LazyModule<T>>;
 
 type LazyImportInterceptor = (

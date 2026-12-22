@@ -37,7 +37,7 @@ import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionC
 import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 import { canAccessScreen } from '../lib/screenAccess';
-import { getScreenMeta, NAV_SCREEN_META, type ScreenId, type ScreenMeta } from '../lib/screenMeta';
+import { getScreenMeta, NAV_SCREEN_META, type ScreenId } from '../lib/screenMeta';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 
 const ChangePasswordDialog = lazyWithRetry(
@@ -45,7 +45,7 @@ const ChangePasswordDialog = lazyWithRetry(
   { id: 'change-password-dialog' },
 );
 
-export { getScreenMeta, type ScreenId, type ScreenMeta };
+export { type ScreenId };
 
 interface NavItem {
   id: ScreenId;

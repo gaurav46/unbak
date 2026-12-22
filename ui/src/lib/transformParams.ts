@@ -44,17 +44,6 @@ export function actionSupportsKeyName(action: ColumnAction): boolean {
   return action === 'tokenize' || action === 'fake' || action === 'date_shift';
 }
 
-export function actionHasConfigurableParams(action: ColumnAction): boolean {
-  return (
-    action === 'redact' ||
-    action === 'tokenize' ||
-    action === 'fake' ||
-    action === 'date_shift' ||
-    action === 'generalize' ||
-    action === 'cast'
-  );
-}
-
 export function formatFakeKind(kind: FakeKind): string {
   switch (kind) {
     case 'first_name':
@@ -78,13 +67,13 @@ export function formatFakeKind(kind: FakeKind): string {
   }
 }
 
-export function formatGeneralizeMode(mode: GeneralizeMode): string {
+function formatGeneralizeMode(mode: GeneralizeMode): string {
   if (mode === 'zip3_safe_harbor') return 'ZIP3 Safe Harbor';
   if (mode === 'year_only') return 'Year only';
   return `Bucket(${mode.bucket})`;
 }
 
-export function formatLogicalTypeParam(target: LogicalTypeParam): string {
+function formatLogicalTypeParam(target: LogicalTypeParam): string {
   if (typeof target === 'string') return target;
   if ('decimal' in target) {
     return `decimal(${target.decimal.precision},${target.decimal.scale})`;

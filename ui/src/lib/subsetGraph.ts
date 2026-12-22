@@ -9,7 +9,7 @@ import type {
 
 export type SubsetPreviewRole = 'root' | 'downstream' | 'upstream_lookup' | 'full' | 'truncate';
 
-export interface SubsetPreviewEdge {
+interface SubsetPreviewEdge {
   fromTable: string;
   toTable: string;
   constraintName: string;
@@ -18,7 +18,7 @@ export interface SubsetPreviewEdge {
   direction: 'parent_to_child' | 'child_to_lookup';
 }
 
-export interface SubsetPreviewStep {
+interface SubsetPreviewStep {
   table: string;
   mode: TableMode;
   role: SubsetPreviewRole;
@@ -26,12 +26,12 @@ export interface SubsetPreviewStep {
   incomingEdges: SubsetPreviewEdge[];
 }
 
-export interface SubsetPreviewWave {
+interface SubsetPreviewWave {
   index: number;
   steps: SubsetPreviewStep[];
 }
 
-export interface SubsetCycleEdgeCandidate {
+interface SubsetCycleEdgeCandidate {
   fromSchema: string;
   fromTable: string;
   toTable: string;
