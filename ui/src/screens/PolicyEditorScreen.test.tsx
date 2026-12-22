@@ -2173,4 +2173,205 @@ describe('PolicyEditorScreen', () => {
       filterRowsSpy.mockRestore();
     }
   });
+
+  it('filters the Policy Editor table sidebar case-insensitively while preserving checkboxes and drift badges', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    await within(tableList).findByRole('checkbox', {
+      name: /include table registry\.WideClinicalRegistry/i,
+    });
+
+    const tableSearch = within(tableList).getByLabelText(/filter tables/i);
+    const matchCount = within(tableList).getByTestId('policy-table-match-count');
+    expect(matchCount).toHaveTextContent(/showing 4 of 4 tables/i);
+
+    // Filter by schema name case-insensitively.
+    await user.type(tableSearch, 'REGISTRY');
+    expect(matchCount).toHaveTextContent(/showing 1 of 4 tables/i);
+    expect(
+      within(tableList).getByRole('checkbox', {
+        name: /include table registry\.WideClinicalRegistry/i,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(tableList).queryByRole('button', { name: 'dbo.Patients' }),
+    ).not.toBeInTheDocument();
+
+    // Filter by table name preserving checked state and drift badge on dbo.Patients.
+    await user.clear(tableSearch);
+    await user.type(tableSearch, 'patients');
+    expect(matchCount).toHaveTextContent(/showing 1 of 4 tables/i);
+    const patientsCb = within(tableList).getByRole('checkbox', {
+      name: /include table dbo\.Patients/i,
+    });
+    expect(patientsCb).toBeChecked();
+    expect(within(tableList).getByTitle(/unresolved schema change/i)).toBeInTheDocument();
+
+    // Non-matching query shows empty message.
+    await user.clear(tableSearch);
+    await user.type(tableSearch, 'nonexistent_table');
+    expect(matchCount).toHaveTextContent(/showing 0 of 4 tables/i);
+    expect(within(tableList).getByText(/no tables match/i)).toBeInTheDocument();
+  });
+
+  it('supports All Columns cross-table bulk actions, multi-table undo, selection pruning, and single-request save', async () => {
+    const user = userEvent.setup();
+    const savedBodies: unknown[] = [];
+    server.use(
+      http.post(`${API_BASE}/policies/:id/versions`, async ({ request }) => {
+        const body = await request.json();
+        savedBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000999',
+            policy_id: '00000000-0000-4000-8008-000000000001',
+            version: 4,
+            state: 'draft',
+            definition: body,
+            created_by: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-12-21T12:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    await within(tableList).findByRole('checkbox', { name: /include table dbo\.Encounters/i });
+
+    // Switch to All Columns mode.
+    const allColumnsBtn = within(tableList).getByRole('button', { name: /^all columns$/i });
+    await user.click(allColumnsBtn);
+    expect(allColumnsBtn).toHaveAttribute('aria-pressed', 'true');
+
+    const grid = screen.getByTestId('policy-all-columns-grid');
+    expect(within(grid).getByRole('columnheader', { name: 'Table' })).toBeInTheDocument();
+    expect(within(grid).getByRole('columnheader', { name: 'Column' })).toBeInTheDocument();
+    expect(within(grid).getByRole('columnheader', { name: 'Classification' })).toBeInTheDocument();
+    expect(within(grid).getByRole('columnheader', { name: 'Action' })).toBeInTheDocument();
+    expect(within(grid).getByRole('columnheader', { name: 'Key name' })).toBeInTheDocument();
+
+    // Filter by column name "patient_id" and Included tables only.
+    const colFilter = screen.getByLabelText(/^filter columns$/i);
+    await user.type(colFilter, 'patient_id');
+    await user.click(screen.getByLabelText(/included tables only/i));
+
+    expect(screen.getByTestId('policy-all-columns-match-count')).toHaveTextContent(
+      /showing 2 matching columns/i,
+    );
+
+    // Select all visible (dbo.Patients.patient_id and dbo.Encounters.patient_id).
+    const selectAllCb = within(grid).getByRole('checkbox', { name: /select all visible columns/i });
+    await user.click(selectAllCb);
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    expect(within(bulkBar).getByText('2 selected')).toBeInTheDocument();
+
+    // Filter by table name narrows visible rows and prunes hidden selection.
+    const tableFilter = screen.getByLabelText(/filter by table name/i);
+    await user.type(tableFilter, 'Encounters');
+    expect(within(bulkBar).getByText('1 selected')).toBeInTheDocument();
+    await user.clear(tableFilter);
+    // Re-select both visible rows across dbo.Patients and dbo.Encounters.
+    await user.click(selectAllCb);
+    expect(within(bulkBar).getByText('2 selected')).toBeInTheDocument();
+
+    // Apply bulk action = redact across both tables in one mutation.
+    await user.selectOptions(within(bulkBar).getByLabelText(/bulk action/i), 'redact');
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+
+    // Both rows update to redact and multi-table Undo banner appears.
+    expect(within(grid).getByLabelText('Action for dbo.Patients.patient_id')).toHaveValue('redact');
+    expect(within(grid).getByLabelText('Action for dbo.Encounters.patient_id')).toHaveValue(
+      'redact',
+    );
+    const undoBanner = screen.getByTestId('policy-undo-banner');
+    expect(undoBanner).toHaveTextContent(/updated 2 columns across 2 tables/i);
+
+    // Clicking Undo reverts both tables cleanly.
+    await user.click(within(undoBanner).getByRole('button', { name: /^undo$/i }));
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+    expect(within(grid).getByLabelText('Action for dbo.Patients.patient_id')).not.toHaveValue(
+      'redact',
+    );
+    expect(within(grid).getByLabelText('Action for dbo.Encounters.patient_id')).not.toHaveValue(
+      'redact',
+    );
+
+    // Apply bulk action = tokenize + key name across both tables and save in one POST request.
+    await user.selectOptions(within(bulkBar).getByLabelText(/bulk action/i), 'tokenize');
+    await user.type(within(bulkBar).getByLabelText(/bulk key name/i), 'shared-patient-key');
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+    expect(within(grid).getByLabelText('Action for dbo.Patients.patient_id')).toHaveValue(
+      'tokenize',
+    );
+    expect(within(grid).getByLabelText('Action for dbo.Encounters.patient_id')).toHaveValue(
+      'tokenize',
+    );
+
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+    expect(await screen.findByText(/saved as draft v4\./i)).toBeInTheDocument();
+
+    expect(savedBodies).toHaveLength(1);
+    const savedPayload = savedBodies[0] as {
+      definition: {
+        tables: Array<{
+          schema_name: string;
+          table_name: string;
+          columns: Array<{ column: string; action: string; key_name?: string | null }>;
+        }>;
+      };
+    };
+    const savedPatients = savedPayload.definition.tables.find(
+      (t) => t.schema_name === 'dbo' && t.table_name === 'Patients',
+    );
+    const savedEncounters = savedPayload.definition.tables.find(
+      (t) => t.schema_name === 'dbo' && t.table_name === 'Encounters',
+    );
+    expect(savedPatients?.columns.find((c) => c.column === 'patient_id')).toMatchObject({
+      action: 'tokenize',
+      key_name: 'shared-patient-key',
+    });
+    expect(savedEncounters?.columns.find((c) => c.column === 'patient_id')).toMatchObject({
+      action: 'tokenize',
+      key_name: 'shared-patient-key',
+    });
+  });
+
+  it('keeps excluded tables out of scope by default in All Columns bulk actions unless Auto-include is enabled', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    const featureKeysCb = await within(tableList).findByRole('checkbox', {
+      name: /include table dbo\.FeatureKeys/i,
+    });
+    expect(featureKeysCb).not.toBeChecked();
+
+    await user.click(within(tableList).getByRole('button', { name: /^all columns$/i }));
+    const grid = screen.getByTestId('policy-all-columns-grid');
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+
+    // Filter to the excluded table dbo.FeatureKeys.
+    await user.type(screen.getByLabelText(/filter by table name/i), 'FeatureKeys');
+    await user.click(within(grid).getByRole('checkbox', { name: /select all visible columns/i }));
+
+    // Guardrail note warns that excluded-table columns will be skipped by default.
+    expect(screen.getByTestId('excluded-tables-guardrail-note')).toBeInTheDocument();
+
+    // Clicking Bulk Allow without Auto-include leaves dbo.FeatureKeys excluded.
+    await user.click(within(bulkBar).getByRole('button', { name: /^allow$/i }));
+    expect(featureKeysCb).not.toBeChecked();
+
+    // Enabling Auto-include excluded tables allows Bulk Allow to include the table and its columns.
+    await user.click(within(bulkBar).getByLabelText(/auto-include excluded tables/i));
+    expect(screen.queryByTestId('excluded-tables-guardrail-note')).not.toBeInTheDocument();
+    await user.click(within(bulkBar).getByRole('button', { name: /^allow$/i }));
+    expect(featureKeysCb).toBeChecked();
+  });
 });

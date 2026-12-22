@@ -17,6 +17,8 @@ export interface ColumnRowView {
   name: string;
   catalogLabel: string | null;
   rule: PolicyColumnRule | undefined;
+  tableKey?: string;
+  tableIncluded?: boolean;
 }
 
 export function asLabel(value: string | null | undefined): ClassificationLabel | null {
@@ -43,15 +45,20 @@ export function buildColumnRows(
   }));
 }
 
-export function filterColumnRows(
-  candidateRows: readonly ColumnRowView[],
+export function filterColumnRows<T extends ColumnRowView>(
+  candidateRows: readonly T[],
   nameQuery: string,
   clsFilter: ClassificationFilterValue,
   allowFilter: AllowStateFilter,
   actFilter: ActionFilterValue,
-): ColumnRowView[] {
+  tableQuery = '',
+  includedTablesOnly = false,
+): T[] {
   const term = nameQuery.trim().toLowerCase();
+  const tableTerm = tableQuery.trim().toLowerCase();
   return candidateRows.filter((r) => {
+    if (includedTablesOnly && r.tableIncluded === false) return false;
+    if (tableTerm && !(r.tableKey ?? '').toLowerCase().includes(tableTerm)) return false;
     if (term && !r.name.toLowerCase().includes(term)) return false;
 
     if (allowFilter === 'allowed' && !r.rule) return false;
