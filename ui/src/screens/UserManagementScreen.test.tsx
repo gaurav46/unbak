@@ -912,4 +912,186 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('guards unsaved role edits across role switch, tab switch, route switch, and popstate while gating Save and Discard', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    await user.click(await screen.findByRole('tab', { name: /roles & permissions/i }));
+    const editForm = await screen.findByRole('form', { name: /edit role admin/i });
+    const saveBtn = within(editForm).getByRole('button', { name: /save role permissions/i });
+    expect(saveBtn).toBeDisabled();
+    expect(screen.queryByTestId('role-unsaved-changes-badge')).not.toBeInTheDocument();
+    expect(
+      within(editForm).queryByRole('button', { name: /discard edits/i }),
+    ).not.toBeInTheDocument();
+
+    // Edit description -> enables Save, shows Unsaved changes badge and Discard edits.
+    const descInput = within(editForm).getByLabelText(/description/i);
+    await user.type(descInput, ' updated');
+    expect(saveBtn).toBeEnabled();
+    expect(screen.getByTestId('role-unsaved-changes-badge')).toHaveTextContent('Unsaved changes');
+    const discardEditsBtn = within(editForm).getByRole('button', { name: /discard edits/i });
+    expect(discardEditsBtn).toBeEnabled();
+
+    // Discard edits restores clean state.
+    await user.click(discardEditsBtn);
+    expect(saveBtn).toBeDisabled();
+    expect(screen.queryByTestId('role-unsaved-changes-badge')).not.toBeInTheDocument();
+
+    // Edit again and click another role -> opens UnsavedChangesDialog; Stay preserves edits.
+    await user.type(descInput, ' (draft)');
+    const roleList = screen.getByRole('group', { name: /role list/i });
+    await user.click(within(roleList).getByRole('button', { name: /approver/i }));
+    const roleDialog = await screen.findByRole('dialog', { name: /unsaved role changes/i });
+    expect(roleDialog).toHaveTextContent(/administrator/i);
+    await user.click(within(roleDialog).getByRole('button', { name: /^stay$/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(descInput).toHaveValue(`${descInput.getAttribute('value')}`);
+
+    // Browser popstate while dirty also opens UnsavedChangesDialog.
+    window.history.pushState(null, '', '/connections');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    const popstateDialog = await screen.findByRole('dialog', { name: /unsaved role changes/i });
+    await user.click(within(popstateDialog).getByRole('button', { name: /^stay$/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Click another role and choose Discard changes -> switches to Approver.
+    await user.click(within(roleList).getByRole('button', { name: /approver/i }));
+    const discardDialog = await screen.findByRole('dialog', { name: /unsaved role changes/i });
+    await user.click(within(discardDialog).getByRole('button', { name: /discard changes/i }));
+    const approverForm = await screen.findByRole('form', { name: /edit role approver/i });
+
+    // Adding an unconfirmed high-risk permission disables Save & continue in the dialog.
+    await user.click(within(approverForm).getByLabelText(/manage users/i));
+    await user.click(screen.getByRole('tab', { name: /^users$/i }));
+    const highRiskDialog = await screen.findByRole('dialog', { name: /unsaved role changes/i });
+    expect(within(highRiskDialog).getByRole('button', { name: /save & continue/i })).toBeDisabled();
+    expect(within(highRiskDialog).getByRole('button', { name: /^stay$/i })).toBeEnabled();
+    expect(within(highRiskDialog).getByRole('button', { name: /discard changes/i })).toBeEnabled();
+    await user.click(within(highRiskDialog).getByRole('button', { name: /^stay$/i }));
+
+    // Confirm high-risk permission -> Save & continue succeeds and switches to Users tab.
+    await user.click(
+      within(approverForm).getByLabelText(/i confirm adding elevated high-risk permissions/i),
+    );
+    await user.click(screen.getByRole('tab', { name: /^users$/i }));
+    const saveAndContinueDialog = await screen.findByRole('dialog', {
+      name: /unsaved role changes/i,
+    });
+    const saveAndContinueBtn = within(saveAndContinueDialog).getByRole('button', {
+      name: /save & continue/i,
+    });
+    expect(saveAndContinueBtn).toBeEnabled();
+    await user.click(saveAndContinueBtn);
+    expect(await screen.findByRole('article', { name: /user casey\.admin/i })).toBeInTheDocument();
+  });
+
+  it('guards closing InlineDisclosure or switching users when EditUserAccessPanel is dirty', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
+    const alexCard = screen.getByRole('article', { name: /user alex\.steward/i });
+    const patCard = screen.getByRole('article', { name: /user pat\.viewer/i });
+
+    await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
+    const alexForm = within(alexCard).getByRole('form', {
+      name: /edit access for alex\.steward/i,
+    });
+    const displayNameInput = within(alexForm).getByLabelText(/display name/i);
+    await user.type(displayNameInput, ' Jr.');
+
+    // Closing InlineDisclosure via Close editor opens UnsavedChangesDialog.
+    await user.click(within(alexCard).getByRole('button', { name: /close editor/i }));
+    const closeDialog = await screen.findByRole('dialog', {
+      name: /unsaved user access changes/i,
+    });
+    await user.click(within(closeDialog).getByRole('button', { name: /^stay$/i }));
+    expect(
+      within(alexCard).getByRole('form', { name: /edit access for alex\.steward/i }),
+    ).toBeInTheDocument();
+
+    // Clicking Edit access on another user opens UnsavedChangesDialog; Discard switches users.
+    await user.click(within(patCard).getByRole('button', { name: /edit access/i }));
+    const switchDialog = await screen.findByRole('dialog', {
+      name: /unsaved user access changes/i,
+    });
+    await user.click(within(switchDialog).getByRole('button', { name: /discard changes/i }));
+    expect(
+      within(patCard).getByRole('form', { name: /edit access for pat\.viewer/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(alexCard).queryByRole('form', { name: /edit access for alex\.steward/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('blocks silent drop of uncommitted permission overrides in CreateUserForm and EditUserAccessPanel with Apply & save and Clear draft', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+    expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
+
+    // 1. CreateUserForm: fill override without clicking Add override, then submit.
+    await user.click(screen.getByRole('button', { name: /new user/i }));
+    const createForm = screen.getByRole('form', { name: /create user/i });
+    await user.type(within(createForm).getByLabelText(/^username$/i), 'jordan.analyst');
+    await user.type(within(createForm).getByLabelText(/display name/i), 'Jordan Analyst');
+    await user.type(within(createForm).getByLabelText(/initial password/i), 'synthetic-pqc-pass-9');
+    await user.selectOptions(
+      within(createForm).getByLabelText(/override permission/i),
+      'audit:read',
+    );
+    await user.selectOptions(within(createForm).getByLabelText(/override effect/i), 'grant');
+    await user.type(within(createForm).getByLabelText(/override reason/i), 'Quarterly review');
+
+    await user.click(within(createForm).getByRole('button', { name: /^create user$/i }));
+    expect(
+      await within(createForm).findByText(/uncommitted permission override/i),
+    ).toBeInTheDocument();
+
+    // Clear draft dismisses the warning and clears the reason without creating the user yet.
+    await user.click(within(createForm).getByRole('button', { name: /clear draft/i }));
+    expect(
+      within(createForm).queryByText(/uncommitted permission override/i),
+    ).not.toBeInTheDocument();
+    expect(within(createForm).getByLabelText(/override reason/i)).toHaveValue('');
+
+    // Re-fill override and use one-click Apply & save -> creates user with the override applied.
+    await user.selectOptions(
+      within(createForm).getByLabelText(/override permission/i),
+      'audit:read',
+    );
+    await user.selectOptions(within(createForm).getByLabelText(/override effect/i), 'grant');
+    await user.type(within(createForm).getByLabelText(/override reason/i), 'Audit trail access');
+    await user.click(within(createForm).getByRole('button', { name: /^create user$/i }));
+    expect(
+      await within(createForm).findByText(/uncommitted permission override/i),
+    ).toBeInTheDocument();
+    await user.click(within(createForm).getByRole('button', { name: /apply & save/i }));
+
+    expect(await screen.findByText(/created user jordan\.analyst\./i)).toBeInTheDocument();
+    const jordanCard = screen.getByRole('article', { name: /user jordan\.analyst/i });
+    expect(within(jordanCard).getByText('+audit:read')).toBeInTheDocument();
+
+    // 2. EditUserAccessPanel: fill a Deny override without clicking Apply override, then submit.
+    await user.click(within(jordanCard).getByRole('button', { name: /edit access/i }));
+    const editForm = within(jordanCard).getByRole('form', {
+      name: /edit access for jordan\.analyst/i,
+    });
+    await user.selectOptions(
+      within(editForm).getByLabelText(/edit override permission/i),
+      'samples:unmask',
+    );
+    await user.selectOptions(within(editForm).getByLabelText(/edit override effect/i), 'deny');
+    await user.type(within(editForm).getByLabelText(/edit override reason/i), 'No raw samples');
+
+    await user.click(within(editForm).getByRole('button', { name: /save user access/i }));
+    expect(
+      await within(editForm).findByText(/uncommitted permission override/i),
+    ).toBeInTheDocument();
+
+    await user.click(within(editForm).getByRole('button', { name: /apply & save/i }));
+    expect(await screen.findByText(/updated access for jordan\.analyst/i)).toBeInTheDocument();
+    expect(within(jordanCard).getByText('−samples:unmask')).toBeInTheDocument();
+  });
 });

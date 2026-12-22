@@ -50,7 +50,8 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   immediately on completion. Each probe enforces a hard `WORKER_PROBE_TIMEOUT` (`15 s`) wall-clock
   cap and per-worker concurrency limit (`DEFAULT_MAX_CONCURRENT_PROBES = 4`), applies SSRF and
   DNS-rebinding defenses (blocking RFC 1918, CGNAT, and IPv6 ULA private networks by default unless
-  `--allow-private-probe-networks` is explicitly passed, while always blocking loopback,
-  link-local, and cloud metadata addresses), and confines local `file://` backup and warehouse
+  `--allow-private-probe-networks` is explicitly passed, blocking loopback by default unless
+  dev-only `--allow-loopback-probes` is explicitly passed, and always blocking link-local and cloud
+  metadata addresses), and confines local `file://` backup and warehouse
   probes to `--allowed-backup-dir` (collapsing confinement and I/O failures into
   `UNIFORM_LOCAL_PROBE_ERROR` to prevent filesystem existence oracles).

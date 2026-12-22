@@ -204,11 +204,13 @@ proptest! {
             (col_name.clone(), ClassificationLabel::PhiDirect),
         ]);
         let policy = PolicySpec {
+            subsetting: None,
             id: "lower-env-strict".to_owned(),
             version: 1,
             state: PolicyState::Approved,
             environment: EnvironmentTag::LowerEnv,
             tables: vec![TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
                 table: table.id.clone(),
                 columns: vec![
                     ColumnPolicy::new("id", ColumnRule::Keep),
@@ -277,12 +279,14 @@ async fn date_shift_supports_patient_member_link_inheritance_and_dob_over_89_buc
     };
 
     let policy = PolicySpec {
+        subsetting: None,
         id: "linked-shift".to_owned(),
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![
             TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
                 table: patient_table.id.clone(),
                 columns: vec![
                     ColumnPolicy::new(
@@ -314,6 +318,7 @@ async fn date_shift_supports_patient_member_link_inheritance_and_dob_over_89_buc
                 extra_entity_keys: BTreeMap::new(),
             },
             TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
                 table: member_table.id.clone(),
                 columns: vec![ColumnPolicy::new(
                     "service_date",
@@ -449,11 +454,13 @@ async fn row_exclusion_and_conditional_column_rules_work_end_to_end() {
     };
 
     let policy = PolicySpec {
+        subsetting: None,
         id: "feature-keys-lower".to_owned(),
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: table.id.clone(),
             columns: vec![
                 ColumnPolicy::new("key_name", ColumnRule::Keep),
@@ -602,11 +609,13 @@ async fn p0_synthetic_patients_end_to_end_zero_canaries_and_fk_joins_preserved()
     ]);
 
     let policy = PolicySpec {
+        subsetting: None,
         id: "p0-lowerenv-safe-harbor".to_owned(),
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: table_id.clone(),
             columns: vec![
                 ColumnPolicy::new(
@@ -768,11 +777,13 @@ async fn p0_synthetic_patients_end_to_end_zero_canaries_and_fk_joins_preserved()
         estimated_bytes: None,
     };
     let enc_policy = PolicySpec {
+        subsetting: None,
         id: "p0-encounters-lower".to_owned(),
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: enc_table_id,
             columns: vec![
                 ColumnPolicy::new("encounter_id", ColumnRule::Keep),

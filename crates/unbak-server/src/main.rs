@@ -83,6 +83,13 @@ struct ServerArgs {
     /// `unbak-worker --allow-private-probe-networks`.
     #[arg(long, default_value_t = false)]
     probe_allow_private_networks: bool,
+
+    /// DEV-ONLY: allow control-plane pre-flight hostname checks and outbound notification webhooks
+    /// to target loopback addresses (`127.0.0.0/8`, `::1`, `localhost`). Never enable in
+    /// production; link-local and cloud metadata addresses remain unconditionally blocked. Live
+    /// data-plane probes are governed independently by `unbak-worker --allow-loopback-probes`.
+    #[arg(long, default_value_t = false)]
+    probe_allow_loopback: bool,
 }
 
 async fn bootstrap_account(
@@ -238,8 +245,13 @@ where
     let store_dyn: Arc<dyn MetadataStore> = store;
     let probe_policy = ProbePolicy {
         allow_private_networks: args.probe_allow_private_networks,
-        allow_loopback: false,
+        allow_loopback: args.probe_allow_loopback,
     };
+    if args.probe_allow_loopback {
+        tracing::warn!(
+            "DEV-ONLY: --probe-allow-loopback is enabled; control-plane pre-flight checks and outbound notification webhooks may target loopback addresses (127.0.0.0/8, ::1, localhost). Never enable this flag in production."
+        );
+    }
     let router = build_router(
         AppState::new(Arc::clone(&store_dyn))
             .with_argon2_limiter(argon2_limiter)
@@ -390,6 +402,7 @@ async fn main() -> anyhow::Result<()> {
     let notification_handle = notification_rx.map(|rx| {
         spawn_notification_dispatcher(
             Arc::clone(&built.store),
+            built.events.clone(),
             rx,
             shutdown_token.clone(),
             NotificationDispatcherConfig::production(built.probe_policy),
@@ -567,6 +580,7 @@ mod tests {
             bootstrap_worker_password_file: None,
             allowed_backup_dir: None,
             probe_allow_private_networks: false,
+            probe_allow_loopback: false,
         };
 
         let cases = [
@@ -583,6 +597,7 @@ mod tests {
                     bootstrap_worker_password_file: None,
                     allowed_backup_dir: None,
                     probe_allow_private_networks: false,
+                    probe_allow_loopback: false,
                 }
             },
             ServerArgs {
@@ -598,6 +613,7 @@ mod tests {
                     bootstrap_worker_password_file: None,
                     allowed_backup_dir: None,
                     probe_allow_private_networks: false,
+                    probe_allow_loopback: false,
                 }
             },
             ServerArgs {
@@ -613,6 +629,7 @@ mod tests {
                     bootstrap_worker_password_file: None,
                     allowed_backup_dir: None,
                     probe_allow_private_networks: false,
+                    probe_allow_loopback: false,
                 }
             },
             ServerArgs {
@@ -630,6 +647,7 @@ mod tests {
                     bootstrap_worker_password_file: None,
                     allowed_backup_dir: None,
                     probe_allow_private_networks: false,
+                    probe_allow_loopback: false,
                 }
             },
             ServerArgs {
@@ -645,6 +663,7 @@ mod tests {
                     bootstrap_worker_password_file: None,
                     allowed_backup_dir: None,
                     probe_allow_private_networks: false,
+                    probe_allow_loopback: false,
                 }
             },
             ServerArgs {
@@ -660,6 +679,7 @@ mod tests {
                     bootstrap_worker_password_file: None,
                     allowed_backup_dir: None,
                     probe_allow_private_networks: false,
+                    probe_allow_loopback: false,
                 }
             },
         ];
@@ -1207,5 +1227,42 @@ mod tests {
         assert_eq!(resp.status(), http::StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn server_probe_policy_flags_default_deny_and_wire_explicit_opt_ins() {
+        let default_args = ServerArgs::try_parse_from(["unbak-server"]).expect("parse defaults");
+        assert!(!default_args.probe_allow_private_networks);
+        assert!(!default_args.probe_allow_loopback);
+        let default_built =
+            build_app_components_with_store_init(&default_args, CancellationToken::new(), || {
+                Ok(InMemoryStore::new())
+            })
+            .await
+            .expect("build default app");
+        assert_eq!(default_built.probe_policy, ProbePolicy::strict());
+
+        let private_args =
+            ServerArgs::try_parse_from(["unbak-server", "--probe-allow-private-networks"])
+                .expect("parse private flag");
+        let private_built =
+            build_app_components_with_store_init(&private_args, CancellationToken::new(), || {
+                Ok(InMemoryStore::new())
+            })
+            .await
+            .expect("build private app");
+        assert!(private_built.probe_policy.allow_private_networks);
+        assert!(!private_built.probe_policy.allow_loopback);
+
+        let loopback_args = ServerArgs::try_parse_from(["unbak-server", "--probe-allow-loopback"])
+            .expect("parse loopback flag");
+        let loopback_built =
+            build_app_components_with_store_init(&loopback_args, CancellationToken::new(), || {
+                Ok(InMemoryStore::new())
+            })
+            .await
+            .expect("build loopback app");
+        assert!(!loopback_built.probe_policy.allow_private_networks);
+        assert!(loopback_built.probe_policy.allow_loopback);
     }
 }

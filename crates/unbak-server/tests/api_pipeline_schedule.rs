@@ -24,7 +24,8 @@ use unbak_server::models::{
     AuditListResponse, AuditVerifyResponse, DEFAULT_FAILURE_AUTO_DISABLE_COUNT,
     DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS, DEFAULT_FAILURE_WARNING_COUNT,
     DEFAULT_FAILURE_WARNING_WINDOW_HOURS, FailPartitionRequest, LeasePartitionRequest,
-    LoginResponse, Pipeline, PipelineFailureAlert, Role, Run, RunStatus, ScheduledTickOutcome,
+    LoginResponse, Pipeline, PipelineFailureAlert, Role, Run, RunListResponse, RunStatus,
+    ScheduledTickOutcome,
 };
 use unbak_server::{
     AppState, EventHub, InMemoryStore, MetadataStore, NewUser, RealtimeEventKind, build_router,
@@ -501,8 +502,10 @@ async fn scheduler_starts_due_runs_skips_overlaps_writes_signed_audit_and_emits_
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let runs: Vec<Run> = serde_json::from_value(runs_body).expect("runs");
-    assert_eq!(runs.len(), 2);
+    let runs: RunListResponse = serde_json::from_value(runs_body).expect("runs");
+    assert_eq!(runs.runs.len(), 2);
+    assert_eq!(runs.total, 2);
+    assert!(!runs.has_more);
 
     // Verify hash-chained ML-DSA-65 audit log integrity and presence of scheduled start + skip entries.
     let verify: AuditVerifyResponse = fx.store.verify_audit_log().await.expect("verify audit");
@@ -1169,4 +1172,26 @@ async fn failure_thresholds_validation_explicit_disable_and_http_events() {
         kinds_after.contains(&RealtimeEventKind::PipelineAutoDisabled),
         "expected PipelineAutoDisabled event, got {kinds_after:?}"
     );
+
+    // Clearing schedule_cron to manual-only via PATCH /api/pipelines/{id} must also clear
+    // auto_disabled_at and auto_disable_reason (matching PATCH /api/pipelines/{id}/schedule).
+    let (st, cleared_body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "schedule_cron": null })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "PATCH /api/pipelines/{{id}}: {cleared_body}"
+    );
+    let cleared: Pipeline = serde_json::from_value(cleared_body).expect("pipeline");
+    assert_eq!(cleared.schedule_cron, None);
+    assert!(!cleared.schedule_enabled);
+    assert_eq!(cleared.next_run_at, None);
+    assert_eq!(cleared.auto_disabled_at, None);
+    assert_eq!(cleared.auto_disable_reason, None);
 }

@@ -41,6 +41,7 @@ import {
   Checkbox,
   OutlinedButton,
   Select,
+  Switch,
   TextInput,
 } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
@@ -797,9 +798,21 @@ export function ClassificationQueueScreen({
     [runReviews],
   );
 
+  const hasSensitiveSuggestions = useMemo(
+    () =>
+      suggestions.some((s) => {
+        const effectiveLabel = s.approved_classification?.label ?? s.suggested_label;
+        return s.status !== 'rejected' && effectiveLabel !== 'public';
+      }),
+    [suggestions],
+  );
+
   const openPolicyEditor = () => {
     if (onNavigate) {
-      onNavigate({ screen: 'policies', params: {} });
+      onNavigate({
+        screen: 'policies',
+        params: hasSensitiveSuggestions ? { panel: 'recommendations' } : {},
+      });
     } else {
       onSelectScreen?.('policies');
     }
@@ -1373,11 +1386,19 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
     });
   };
 
+  const rulePacksHeadingRef = useRef<HTMLHeadingElement | null>(null);
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-bold text-slate-900">Custom Sensitivity Rule Packs</h2>
+          <h2
+            ref={rulePacksHeadingRef}
+            tabIndex={-1}
+            className="text-lg font-bold text-slate-900 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+          >
+            Custom Sensitivity Rule Packs
+          </h2>
           <p className="mt-0.5 text-sm text-slate-600">
             Extend built-in HIPAA-18 and secrets detectors with organization-specific column name
             rules.
@@ -1409,6 +1430,7 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
         message={statusMessage}
         tone={statusTone}
         testId="rule-packs-status-region"
+        returnFocusRef={rulePacksHeadingRef}
         onDismiss={() => setStatusMessage(null)}
       />
 
@@ -1541,29 +1563,18 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
 
                       <div className="flex flex-wrap items-center gap-3">
                         <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            role="switch"
-                            aria-checked={pack.enabled}
+                          <Switch
+                            size="md"
+                            checked={pack.enabled}
                             aria-label={`Enable ${pack.name}`}
                             disabled={!canManageRules || isToggling}
-                            title={
+                            disabledReason={
                               !canManageRules
                                 ? 'Managing custom rule packs requires the Data Steward or Admin role.'
                                 : undefined
                             }
                             onClick={() => handleToggleEnabled(pack)}
-                            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                              pack.enabled ? 'bg-indigo-600' : 'bg-slate-300'
-                            }`}
-                          >
-                            <span
-                              aria-hidden="true"
-                              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
-                                pack.enabled ? 'translate-x-6' : 'translate-x-1'
-                              }`}
-                            />
-                          </button>
+                          />
                           <span className="w-16 text-xs font-medium text-slate-700">
                             {pack.enabled ? 'Enabled' : 'Disabled'}
                           </span>

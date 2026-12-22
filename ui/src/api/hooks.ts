@@ -31,6 +31,7 @@ import type {
   PolicyExport,
   PolicyPreviewRequest,
   PolicyPreviewResponse,
+  PolicyPrivacySummaryRequest,
   PolicyVersionState,
   ResetPasswordRequest,
   ResolveSchemaChangeRequest,
@@ -54,6 +55,7 @@ import type {
   UpdatePipelineScheduleRequest,
   UpdatePolicyRequest,
   UpdateRoleRequest,
+  UpdateSecretRequest,
   UpdateSinkRequest,
   UpdateUserRequest,
 } from './types';
@@ -622,6 +624,29 @@ export function previewPolicyColumns(
   });
 }
 
+/**
+ * Compute server-authoritative Privacy Hub protection coverage counts, per-table risk counts,
+ * and grouped recommended column rules for a saved policy version or unsaved draft definition.
+ */
+export function usePolicyPrivacySummary(
+  policyId: string | null,
+  body: PolicyPrivacySummaryRequest,
+  options?: { enabled?: boolean },
+) {
+  const key = JSON.stringify(body);
+  return useQuery({
+    queryKey: ['policies', policyId, 'privacy-summary', key],
+    enabled: Boolean(policyId) && (options?.enabled ?? true),
+    placeholderData: keepPreviousData,
+    queryFn: ({ signal }) =>
+      apiCall('post', '/policies/{id}/privacy-summary', {
+        path: { id: policyId! },
+        body,
+        signal,
+      }),
+  });
+}
+
 export type { ApprovalQueueEntry };
 
 /**
@@ -875,6 +900,8 @@ export interface RunListFilters {
   limit?: number;
   offset?: number;
   include_partitions?: boolean;
+  from?: string;
+  to?: string;
 }
 
 export function useStartRun() {
@@ -921,13 +948,15 @@ export function useRuns(filters: RunListFilters = {}, options?: { enabled?: bool
           limit: filters.limit,
           offset: filters.offset,
           include_partitions: filters.include_partitions,
+          from: filters.from,
+          to: filters.to,
         },
         signal,
       }),
     refetchInterval:
       connectionState === 'connected'
         ? false
-        : (query) => (query.state.data?.some(isRunActive) ? runPollIntervalMs : false),
+        : (query) => (query.state.data?.runs.some(isRunActive) ? runPollIntervalMs : false),
   });
 }
 
@@ -1017,6 +1046,14 @@ export function useKeys(enabled = true) {
   });
 }
 
+export function useCredentialKeys(enabled = true) {
+  return useQuery({
+    queryKey: ['connections', 'credential-keys'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/connections/credential-keys', { signal }),
+  });
+}
+
 export function useKeyMetadata(enabled = true) {
   return useQuery({
     queryKey: ['keys', 'metadata'],
@@ -1031,6 +1068,30 @@ export function useCreateKey() {
     mutationFn: (body: CreateSecretRequest) => apiCall('post', '/keys', { body }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['keys'] });
+      void queryClient.invalidateQueries({ queryKey: ['connections', 'credential-keys'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useUpdateKey() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ secretId, body }: { secretId: string; body: UpdateSecretRequest }) =>
+      apiCall('patch', '/keys/{id}', { path: { id: secretId }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['keys'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useDeleteKey() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (secretId: string) => apiCall('delete', '/keys/{id}', { path: { id: secretId } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['keys'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
   });
@@ -1043,6 +1104,7 @@ export function useRotateKey() {
       apiCall('post', '/keys/{id}/rotate', { path: { id: secretId }, body }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['keys'] });
+      void queryClient.invalidateQueries({ queryKey: ['connections', 'credential-keys'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
   });
@@ -1179,9 +1241,12 @@ export interface AuditLogFilterParams {
   to?: string;
 }
 
+export type AuditSortOrder = 'asc' | 'desc';
+
 export interface AuditLogPageParams extends AuditLogFilterParams {
   limit?: number;
   offset?: number;
+  order?: AuditSortOrder;
 }
 
 function compactAuditQuery(params?: AuditLogPageParams): AuditLogPageParams | undefined {
@@ -1189,6 +1254,7 @@ function compactAuditQuery(params?: AuditLogPageParams): AuditLogPageParams | un
   const query: AuditLogPageParams = {};
   if (params.limit !== undefined) query.limit = params.limit;
   if (params.offset !== undefined) query.offset = params.offset;
+  if (params.order !== undefined) query.order = params.order;
   if (params.actor_id?.trim()) query.actor_id = params.actor_id.trim();
   if (params.actor_role?.trim()) query.actor_role = params.actor_role.trim();
   if (params.action?.trim()) query.action = params.action.trim();

@@ -136,16 +136,29 @@ and `lake views`. Run any of them with `--help` for its options.
 The server currently keeps its state **in memory** (`InMemoryStore`); the Postgres-backed store is
 still to come, so data is lost on restart and no database is needed to run it.
 
-Create throwaway bootstrap admin and approver passwords in files (never pass passwords on the command line):
+Create a dev-only shared KEK keyring (mode `0400`; rerunning preserves an existing key file) and throwaway bootstrap admin and approver passwords in files (never pass passwords on the command line):
 
 ```bash
-mkdir -p .dev-secrets && openssl rand -base64 18 > .dev-secrets/admin-password && chmod 0600 .dev-secrets/admin-password && openssl rand -base64 18 > .dev-secrets/approver-password && chmod 0600 .dev-secrets/approver-password
+mkdir -p .dev-secrets
+if [ ! -f .dev-secrets/kek.json ]; then
+  DEV_KEK_B64="$(openssl rand -base64 32)"
+  cat > .dev-secrets/kek.json <<EOF
+{
+  "active_kek_id": "dev-kek-01",
+  "keys": {
+    "dev-kek-01": "${DEV_KEK_B64}"
+  }
+}
+EOF
+fi
+chmod 0400 .dev-secrets/kek.json
+openssl rand -base64 18 > .dev-secrets/admin-password && chmod 0600 .dev-secrets/admin-password && openssl rand -base64 18 > .dev-secrets/approver-password && chmod 0600 .dev-secrets/approver-password
 ```
 
-`.dev-secrets/` is git-ignored. Start the server with both `Bootstrap Administrator` and `Bootstrap Approver` provisioned for four-eyes policy approval:
+`.dev-secrets/` is git-ignored. Start the server with `UNBAK_KEK_FILE=.dev-secrets/kek.json` (shared with `unbak-worker` for secret-backed probes) and both `Bootstrap Administrator` and `Bootstrap Approver` provisioned for four-eyes policy approval:
 
 ```bash
-RUST_LOG=unbak_server=info cargo run -p unbak-server -- --bind 127.0.0.1:8080 --bootstrap-admin-user admin --bootstrap-admin-password-file .dev-secrets/admin-password --bootstrap-approver-user approver --bootstrap-approver-password-file .dev-secrets/approver-password --cors-origin http://localhost:5173
+UNBAK_KEK_FILE=.dev-secrets/kek.json RUST_LOG=unbak_server=info cargo run -p unbak-server -- --bind 127.0.0.1:8080 --bootstrap-admin-user admin --bootstrap-admin-password-file .dev-secrets/admin-password --bootstrap-approver-user approver --bootstrap-approver-password-file .dev-secrets/approver-password --cors-origin http://localhost:5173 --cors-origin http://127.0.0.1:5173
 ```
 
 Check it from another terminal:
@@ -181,7 +194,10 @@ provisions a worker account with the built-in `operator` role: `catalog:read`, `
 `--probe-allow-private-networks` (allows control-plane pre-flight hostname checks and outbound
 notification webhooks to target RFC 1918, CGNAT, and IPv6 ULA private networks while keeping
 loopback, link-local, and cloud metadata addresses blocked; live data-plane probes are governed
-independently by `unbak-worker --allow-private-probe-networks`). Passing only one flag from any bootstrap pair returns a CLI argument error.
+independently by `unbak-worker --allow-private-probe-networks`), and `--probe-allow-loopback`
+(dev-only: allows control-plane pre-flight checks and outbound notification webhooks to target
+`127.0.0.0/8`, `::1`, and `localhost` when running natively against local services; pair with
+`unbak-worker --allow-loopback-probes` and never enable in production). Passing only one flag from any bootstrap pair returns a CLI argument error.
 Omitting all bootstrap flags starts `InMemoryStore` with zero users and logs a startup warning.
 `unbak-server` loads `UNBAK_KEK_FILE` via `InMemoryStore::try_from_env()` /
 `FileKekProvider::from_env()`, falling back to `EphemeralKekProvider` only when `UNBAK_KEK_FILE` is
@@ -209,7 +225,7 @@ Pass `--server-url` explicitly whenever the control-plane server is not running 
 
 ```bash
 mkdir -p .dev-backups
-RUST_LOG=unbak_worker=info cargo run -p unbak-worker -- --server-url http://127.0.0.1:8080 --worker-id worker-local-1 --token-file .dev-secrets/worker-token --memory-limit-bytes 67108864 --allowed-backup-dir "$(pwd)/.dev-backups"
+RUST_LOG=unbak_worker=info cargo run -p unbak-worker -- --server-url http://127.0.0.1:8080 --worker-id worker-local-1 --token-file .dev-secrets/worker-token --memory-limit-bytes 67108864 --allowed-backup-dir "$(pwd)/.dev-backups" --kek-file .dev-secrets/kek.json
 ```
 
 Pass the same `--allowed-backup-dir` path to `unbak-server` if you register absolute `file:///` backup URIs (relative paths such as `sample.bak` are always resolved inside the worker's `--allowed-backup-dir`). In the Docker Compose dev stack (`deploy/docker-compose.yml`), `.dev-backups/` (overridable via `UNBAK_BACKUPS_DIR`) is mounted read-only at `/var/lib/unbak/backups` into `unbak-worker` only, and both `unbak-server` and `unbak-worker` are started with `--allowed-backup-dir /var/lib/unbak/backups`.
@@ -221,9 +237,11 @@ mutually exclusive with `--token-file`), `--memory-limit-bytes` (the worker's `B
 `--poll-interval-ms` (default 500; how often an idle worker polls), `--allowed-backup-dir`
 (allowed root directory for local `mssql-bak` backup files; fails closed if omitted), `--kek-file`
 (KEK file path for unwrapping KEK-protected credentials during worker-side probes; falls back to
-`UNBAK_KEK_FILE` when unset), and `--allow-private-probe-networks` (allows worker-side probes to
+`UNBAK_KEK_FILE` when unset), `--allow-private-probe-networks` (allows worker-side probes to
 reach RFC 1918, CGNAT, and IPv6 ULA private networks while keeping loopback, link-local, and cloud
-metadata addresses blocked). `unbak-worker` defaults logging to `unbak_worker=info,warn`
+metadata addresses blocked), and `--allow-loopback-probes` (dev-only: allows worker-side probes to
+reach `127.0.0.0/8`, `::1`, and `localhost` when running natively against local services; pair with
+`unbak-server --probe-allow-loopback` and never enable in production). `unbak-worker` defaults logging to `unbak_worker=info,warn`
 (overridable via `RUST_LOG`). Workers never open an inbound port. The
 standalone binary's partition handler is still a no-op (it acknowledges leased partitions without
 writing data); the real decode → de-id → sink path is exercised by the end-to-end tests in
@@ -248,7 +266,11 @@ on the browser Web Crypto API (`crypto.subtle`); if Vite is running on a remote 
 port with `ssh -L 5173:localhost:5173 <host>` and open <http://localhost:5173>, or terminate TLS in
 front of the console. To use a running `unbak-server` instead,
 turn the mocks off. Vite proxies `/api` (including WebSocket upgrades to `/api/events/ws`) to
-`VITE_API_PROXY_TARGET` (default `http://localhost:8080`):
+`VITE_API_PROXY_TARGET` (default `http://localhost:8080`) while preserving the browser `Host` header
+by default (`changeOrigin: false`) so `unbak-server`'s same-origin WebSocket check passes for
+`http://localhost:5173`, `http://127.0.0.1:5173`, and custom local ports. Set
+`VITE_API_PROXY_CHANGE_ORIGIN=true` only when proxying to a remote HTTPS target that requires `Host`
+rewriting:
 
 ```bash
 VITE_USE_MOCKS=false VITE_API_PROXY_TARGET=http://127.0.0.1:8080 npm run dev
@@ -274,6 +296,8 @@ docker compose -f deploy/docker-compose.yml up -d
 | Postgres | `127.0.0.1:5432`, db `unbak` (mounted `migrations/*.up.sql` files applied on first start; recreate `postgres_data` with `down -v` after new migrations or a Postgres major upgrade, see [deploy/README.md](../deploy/README.md)) | `unbak_dev` / `dev_only_change_me` |
 | ClickHouse | HTTP `127.0.0.1:8123`, native `127.0.0.1:9000` | `unbak_dev` / `dev_only_change_me` |
 | Object store (RustFS, service `minio`) | S3 API `127.0.0.1:9002` (path-style), console `http://127.0.0.1:9001/rustfs/console/` | `unbak_dev_minio` / `dev_only_minio_change_me` |
+
+> **Native Test Connection / Test Sink against `127.0.0.1`:** Because both binaries block loopback probes by default, if you run `unbak-server` and `unbak-worker` natively (§5.2–§5.3) and want to test the Compose services above on `127.0.0.1`, start `unbak-server --probe-allow-loopback` and `unbak-worker --allow-loopback-probes` (dev-only; both log a startup warning and still block link-local and cloud metadata addresses). When running the whole stack in containers (`--profile app`), use the Compose service hostnames (`postgres`, `clickhouse`, `minio`) instead.
 
 Stop the stack, and add `-v` to also delete its volumes:
 

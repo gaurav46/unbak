@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use clap::{ArgGroup, Parser};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 use unbak_core::{Sensitive, Zeroizing};
-use unbak_keys::FileKekProvider;
+use unbak_keys::{FileKekProvider, KekProvider};
 use unbak_server::models::PartitionWriteManifest;
 use unbak_server::probes::ProbePolicy;
 use unbak_worker::{HttpLeaseClient, LoginRetryPolicy, WorkerConfig, WorkerRunner};
@@ -67,6 +67,21 @@ struct WorkerArgs {
     /// Allow worker-side probes to connect to RFC 1918 / CGNAT / IPv6 ULA private networks.
     #[arg(long, default_value_t = false)]
     allow_private_probe_networks: bool,
+
+    /// DEV-ONLY: allow worker-side probes to connect to loopback addresses (`127.0.0.0/8`, `::1`,
+    /// `localhost`). Never enable in production; link-local and cloud metadata addresses remain
+    /// unconditionally blocked.
+    #[arg(long, default_value_t = false)]
+    allow_loopback_probes: bool,
+}
+
+impl WorkerArgs {
+    const fn probe_policy(&self) -> ProbePolicy {
+        ProbePolicy {
+            allow_private_networks: self.allow_private_probe_networks,
+            allow_loopback: self.allow_loopback_probes,
+        }
+    }
 }
 
 async fn run_worker(
@@ -74,6 +89,7 @@ async fn run_worker(
     cancel: CancellationToken,
     max_idle_polls: Option<usize>,
 ) -> anyhow::Result<usize> {
+    let probe_policy = args.probe_policy();
     let client = match (args.token_file, args.username, args.password_file) {
         (Some(token_file), None, None) => {
             let raw_token =
@@ -108,26 +124,14 @@ async fn run_worker(
     cfg.byte_budget_bytes = args.memory_limit_bytes;
     cfg.poll_interval = Duration::from_millis(args.poll_interval_ms);
     cfg.allowed_backup_dir = args.allowed_backup_dir;
-    if let Some(kek_path) = args.kek_file {
-        let provider = FileKekProvider::from_path(&kek_path, true)
-            .with_context(|| format!("failed to load KEK file `{}`", kek_path.display()))?;
-        cfg.kek_provider = Some(Arc::new(provider));
-    } else {
-        match FileKekProvider::from_env() {
-            Ok(provider) => {
-                cfg.kek_provider = Some(Arc::new(provider));
-            }
-            Err(unbak_keys::KeyError::MissingEnvVar { .. }) => {}
-            Err(err) => {
-                return Err(anyhow::anyhow!(err))
-                    .context("failed to load KEK file from UNBAK_KEK_FILE");
-            }
-        }
+    cfg.kek_provider =
+        resolve_worker_kek_provider(args.kek_file.as_deref(), FileKekProvider::from_env)?;
+    cfg.probe_policy = probe_policy;
+    if probe_policy.allow_loopback {
+        tracing::warn!(
+            "DEV-ONLY: --allow-loopback-probes is enabled; worker-side probes may target loopback addresses (127.0.0.0/8, ::1, localhost). Never enable this flag in production."
+        );
     }
-    cfg.probe_policy = ProbePolicy {
-        allow_private_networks: args.allow_private_probe_networks,
-        allow_loopback: false,
-    };
     let runner = WorkerRunner::new(cfg)?;
 
     tracing::info!(
@@ -150,6 +154,34 @@ async fn run_worker(
 
     tracing::info!(completed_items = completed, "unbak-worker stopped cleanly");
     Ok(completed)
+}
+
+fn resolve_worker_kek_provider<F>(
+    kek_file: Option<&Path>,
+    env_loader: F,
+) -> anyhow::Result<Option<Arc<dyn KekProvider>>>
+where
+    F: FnOnce() -> unbak_keys::Result<FileKekProvider>,
+{
+    if let Some(kek_path) = kek_file {
+        let provider = FileKekProvider::from_path(kek_path, true)
+            .with_context(|| format!("failed to load KEK file `{}`", kek_path.display()))?;
+        return Ok(Some(Arc::new(provider)));
+    }
+
+    match env_loader() {
+        Ok(provider) => Ok(Some(Arc::new(provider))),
+        Err(unbak_keys::KeyError::MissingEnvVar { .. }) => {
+            tracing::warn!(
+                env_var = unbak_keys::UNBAK_KEK_FILE_ENV,
+                "neither --kek-file nor UNBAK_KEK_FILE is set; secret-backed probes will fail until both unbak-worker (--kek-file or UNBAK_KEK_FILE) and unbak-server (UNBAK_KEK_FILE) share the same KEK file"
+            );
+            Ok(None)
+        }
+        Err(err) => {
+            Err(anyhow::anyhow!(err)).context("failed to load KEK file from UNBAK_KEK_FILE")
+        }
+    }
 }
 
 #[tokio::main]
@@ -464,5 +496,153 @@ mod tests {
         server_task.await.expect("server join");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[derive(Clone)]
+    struct SharedLogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedLogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("lock log buffer")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogBuffer {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn resolve_worker_kek_provider_warns_when_unset_and_fails_closed_on_invalid_file() {
+        let tmp_dir = std::env::temp_dir().join(format!("unbak-worker-kek-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+
+        // 1. Neither --kek-file nor UNBAK_KEK_FILE set -> returns None and emits startup warning.
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(SharedLogBuffer(Arc::clone(&buf)))
+            .finish();
+        let resolved = tracing::subscriber::with_default(subscriber, || {
+            resolve_worker_kek_provider(None, || {
+                Err(unbak_keys::KeyError::MissingEnvVar {
+                    var: unbak_keys::UNBAK_KEK_FILE_ENV,
+                })
+            })
+        })
+        .expect("missing env var should succeed with None");
+        assert!(resolved.is_none());
+        let logged = String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8");
+        assert!(
+            logged.contains("WARN")
+                && logged.contains("secret-backed probes")
+                && logged.contains("--kek-file")
+                && logged.contains("UNBAK_KEK_FILE")
+                && logged.contains("unbak-server"),
+            "expected startup warning mentioning secret-backed probes and shared KEK config, got: {logged}"
+        );
+
+        // 2. Missing explicit --kek-file fails closed.
+        let missing_path = tmp_dir.join("missing.kek");
+        let err = resolve_worker_kek_provider(Some(&missing_path), || {
+            Err(unbak_keys::KeyError::MissingEnvVar {
+                var: unbak_keys::UNBAK_KEK_FILE_ENV,
+            })
+        })
+        .err()
+        .expect("missing --kek-file must fail closed");
+        assert!(err.to_string().contains("failed to load KEK file"));
+
+        // 3. Valid --kek-file loads without emitting a warning or leaking key material.
+        let valid_path = tmp_dir.join("valid.kek");
+        let synthetic_key_hex = "5a".repeat(unbak_keys::KEK_LEN);
+        std::fs::write(
+            &valid_path,
+            format!(
+                "{{\"active_kek_id\":\"dev-kek-01\",\"keys\":{{\"dev-kek-01\":\"{synthetic_key_hex}\"}}}}"
+            ),
+        )
+        .expect("write valid kek");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o400))
+                .expect("chmod 0400");
+        }
+        let valid_buf = Arc::new(Mutex::new(Vec::new()));
+        let valid_sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(SharedLogBuffer(Arc::clone(&valid_buf)))
+            .finish();
+        let loaded = tracing::subscriber::with_default(valid_sub, || {
+            resolve_worker_kek_provider(Some(&valid_path), || {
+                Err(unbak_keys::KeyError::MissingEnvVar {
+                    var: unbak_keys::UNBAK_KEK_FILE_ENV,
+                })
+            })
+        })
+        .expect("valid --kek-file must load");
+        assert!(loaded.is_some());
+        let valid_logged =
+            String::from_utf8(valid_buf.lock().expect("lock").clone()).expect("utf8");
+        assert!(
+            valid_logged.is_empty(),
+            "expected no warning when valid KEK file is loaded, got: {valid_logged}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn worker_probe_policy_flags_default_deny_and_wire_explicit_opt_ins() {
+        let default_args =
+            WorkerArgs::try_parse_from(["unbak-worker", "--token-file", "/tmp/worker.tok"])
+                .expect("parse defaults");
+        assert!(!default_args.allow_private_probe_networks);
+        assert!(!default_args.allow_loopback_probes);
+        assert_eq!(default_args.probe_policy(), ProbePolicy::strict());
+
+        let private_args = WorkerArgs::try_parse_from([
+            "unbak-worker",
+            "--token-file",
+            "/tmp/worker.tok",
+            "--allow-private-probe-networks",
+        ])
+        .expect("parse private flag");
+        assert_eq!(
+            private_args.probe_policy(),
+            ProbePolicy {
+                allow_private_networks: true,
+                allow_loopback: false,
+            }
+        );
+
+        let loopback_args = WorkerArgs::try_parse_from([
+            "unbak-worker",
+            "--token-file",
+            "/tmp/worker.tok",
+            "--allow-loopback-probes",
+        ])
+        .expect("parse loopback flag");
+        assert_eq!(
+            loopback_args.probe_policy(),
+            ProbePolicy {
+                allow_private_networks: false,
+                allow_loopback: true,
+            }
+        );
     }
 }

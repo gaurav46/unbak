@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useState, type SubmitEvent } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -20,6 +20,7 @@ import {
   ScanSearch,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   X,
 } from 'lucide-react';
@@ -42,6 +43,7 @@ import {
   useRunLineage,
   useRuns,
   useSinks,
+  useSnapshots,
   useStartRun,
   useUpdatePipeline,
   useUpdatePipelineSchedule,
@@ -54,13 +56,23 @@ import type {
   PipelineScheduleStatus,
   Run,
   RunStatus,
+  StartRunRequest,
   TargetMode,
 } from '../api/types';
 import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import { EmptyState } from '../components/EmptyState';
-import { ActionButton, OutlinedButton, Select, TextInput } from '../components/FormControls';
+import {
+  ActionButton,
+  FormErrorSummary,
+  FormField,
+  OutlinedButton,
+  Select,
+  Switch,
+  TextInput,
+  focusFieldById,
+} from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
@@ -102,6 +114,8 @@ const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
   'failed',
   'aborted',
 ];
+
+const RUNS_PAGE_SIZE = 50;
 
 function formatRunDuration(run: Pick<Run, 'started_at' | 'finished_at'>): string {
   if (!run.finished_at) return 'In progress';
@@ -212,6 +226,7 @@ export function PipelinesRunsScreen({
     () => new Set(),
   );
   const [cloneSource, setCloneSource] = useState<Pipeline | null>(null);
+  const [runOptionsPipeline, setRunOptionsPipeline] = useState<Pipeline | null>(null);
   const [pendingBulkAction, setPendingBulkAction] = useState<'pause' | 'resume' | null>(null);
   const [bulkScheduleResult, setBulkScheduleResult] = useState<{
     action: 'pause' | 'resume';
@@ -265,7 +280,16 @@ export function PipelinesRunsScreen({
   const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
   const [localPipelineFilter, setLocalPipelineFilter] = useState(routePipelineId ?? '');
   const pipelineFilter = onSelectPipeline ? (routePipelineId ?? '') : localPipelineFilter;
+  const [runsOffset, setRunsOffset] = useState(0);
+  const [trackedRoutePipelineId, setTrackedRoutePipelineId] = useState<string | null>(
+    routePipelineId,
+  );
+  if (trackedRoutePipelineId !== routePipelineId) {
+    setTrackedRoutePipelineId(routePipelineId);
+    setRunsOffset(0);
+  }
   const updatePipelineFilter = (next: string) => {
+    setRunsOffset(0);
     if (onSelectPipeline) {
       onSelectPipeline(next || null);
     } else {
@@ -273,26 +297,54 @@ export function PipelinesRunsScreen({
     }
   };
   const [statusFilter, setStatusFilter] = useState<RunStatus | ''>('');
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
   const [lookupId, setLookupId] = useState('');
   const [localSelectedRunId, setLocalSelectedRunId] = useState<string | null>(null);
   const [pinnedRunId, setPinnedRunId] = useState<string | null>(null);
+
+  const dateRangeInvalid = Boolean(startDate && endDate && startDate > endDate);
 
   const runsQuery = useRuns(
     {
       pipeline_id: pipelineFilter || undefined,
       status: statusFilter || undefined,
+      from: startDate ? `${startDate}T00:00:00Z` : undefined,
+      to: endDate ? `${endDate}T23:59:59.999Z` : undefined,
+      limit: RUNS_PAGE_SIZE,
+      offset: runsOffset,
       include_partitions: false,
     },
-    { enabled: canReadCatalog },
+    { enabled: canReadCatalog && !dateRangeInvalid },
   );
 
   const normalizedSearch = lookupId.trim().toLowerCase();
-  const allFetchedRuns = runsQuery.data ?? [];
+  const runsPage = runsQuery.data;
+  const allFetchedRuns = dateRangeInvalid ? [] : (runsPage?.runs ?? []);
+  const totalRuns = dateRangeInvalid ? 0 : (runsPage?.total ?? allFetchedRuns.length);
+  const effectiveRunsLimit = runsPage?.limit ?? RUNS_PAGE_SIZE;
+  const effectiveRunsOffset = runsPage?.offset ?? runsOffset;
+  const hasMoreRuns = runsPage?.has_more ?? effectiveRunsOffset + allFetchedRuns.length < totalRuns;
+  const currentRunsPage = Math.floor(effectiveRunsOffset / effectiveRunsLimit) + 1;
+  const totalRunsPages = Math.max(1, Math.ceil(totalRuns / effectiveRunsLimit));
+  const runsRangeStart = totalRuns === 0 ? 0 : effectiveRunsOffset + 1;
+  const runsRangeEnd = Math.min(effectiveRunsOffset + allFetchedRuns.length, totalRuns);
   const visibleRuns = normalizedSearch
     ? allFetchedRuns.filter((run) => run.id.toLowerCase().includes(normalizedSearch))
     : allFetchedRuns;
 
-  const hasActiveFilters = Boolean(pipelineFilter || statusFilter || normalizedSearch);
+  const hasActiveFilters = Boolean(
+    pipelineFilter || statusFilter || startDate || endDate || normalizedSearch,
+  );
+  const resetRunsFilters = () => {
+    setPinnedRunId(null);
+    updatePipelineFilter('');
+    setStatusFilter('');
+    setStartDate('');
+    setEndDate('');
+    setLookupId('');
+    setRunsOffset(0);
+  };
   const effectiveSelectedRunId = onSelectRun ? routeRunId : localSelectedRunId;
 
   // Preserve active run selection across filter changes when it still matches; fall back to
@@ -322,6 +374,7 @@ export function PipelinesRunsScreen({
         setDeleteTarget(null);
         setDeleteError(null);
         setEditingPipelineId((current) => (current === targetId ? null : current));
+        setRunOptionsPipeline((current) => (current?.id === targetId ? null : current));
         setSelectedPipelineIds((prev) => {
           if (!prev.has(targetId)) return prev;
           const next = new Set(prev);
@@ -371,16 +424,30 @@ export function PipelinesRunsScreen({
     });
   };
 
-  const handleStart = (pipeline: Pipeline) => {
-    setActionError(null);
+  const handleStart = (
+    pipeline: Pipeline,
+    body: StartRunRequest = {},
+    callbacks?: { onSuccess?: (run: Run) => void; onError?: (message: string) => void },
+  ) => {
+    if (!callbacks?.onError) {
+      setActionError(null);
+    }
     setPendingStartIds((prev) => new Set(prev).add(pipeline.id));
     startRun.mutate(
-      { pipelineId: pipeline.id, body: {} },
+      { pipelineId: pipeline.id, body },
       {
         onSuccess: (run) => {
           selectNewRun(run.id);
+          callbacks?.onSuccess?.(run);
         },
-        onError: (err) => setActionError(errorMessage(err)),
+        onError: (err) => {
+          const message = errorMessage(err);
+          if (callbacks?.onError) {
+            callbacks.onError(message);
+          } else {
+            setActionError(message);
+          }
+        },
         onSettled: () => {
           setPendingStartIds((prev) => {
             const next = new Set(prev);
@@ -802,289 +869,348 @@ export function PipelinesRunsScreen({
                   pipe.consecutive_failures >= (pipe.failure_warning_count ?? 0));
               const isSelected = selectedPipelineIds.has(pipe.id);
               return (
-                <div
+                <InlineDisclosure
                   key={pipe.id}
-                  className={`rounded-xl border bg-white p-4 sm:p-5 shadow-xs space-y-3 ${
-                    isSelected ? 'border-indigo-500 ring-1 ring-indigo-500/30' : 'border-slate-200'
-                  }`}
+                  open={isEditing}
+                  onOpenChange={(nextOpen) => {
+                    setActionError(null);
+                    if (nextOpen) {
+                      setEditingScheduleId(null);
+                      setEditingPipelineId(pipe.id);
+                    } else {
+                      setEditingPipelineId((cur) => (cur === pipe.id ? null : cur));
+                    }
+                  }}
                 >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-start gap-2.5 min-w-0">
-                      <input
-                        type="checkbox"
-                        checked={isSelected}
-                        disabled={!canCreate}
-                        title={
-                          !canCreate
-                            ? 'Managing pipeline schedules requires the Operator or Admin role.'
-                            : undefined
+                  {({
+                    open: isEditOpen,
+                    triggerRef: editTriggerRef,
+                    triggerProps: editTriggerProps,
+                    panelProps: editPanelProps,
+                    toggle: toggleEdit,
+                  }) => (
+                    <InlineDisclosure
+                      open={canCreate && isEditingSchedule}
+                      onOpenChange={(nextOpen) => {
+                        if (nextOpen) {
+                          setEditingPipelineId(null);
+                          setEditingScheduleId(pipe.id);
+                        } else {
+                          setEditingScheduleId((cur) => (cur === pipe.id ? null : cur));
                         }
-                        aria-label={`Select pipeline ${pipe.name}`}
-                        onChange={() => togglePipelineSelection(pipe.id)}
-                        className="mt-0.5 h-4 w-4 shrink-0 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
-                      />
-                      <div className="min-w-0 space-y-1.5">
-                        <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
-                          {pipe.name}
-                        </h3>
-                        <p className="text-xs text-slate-600">
-                          {nameOf(connections, pipe.connection_id)} → policy{' '}
-                          <strong>
-                            {nameOf(policies, pipe.policy_id)} v{pipe.policy_version}
-                          </strong>{' '}
-                          → {nameOf(sinks, pipe.sink_id)} ({pipe.target_mode})
-                        </p>
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-                          <span
-                            data-testid={`pipeline-drift-policy-${pipe.id}`}
-                            className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
-                              pipe.drift_policy === 'warn'
-                                ? 'border-slate-300 bg-slate-50 text-slate-700'
-                                : 'border-indigo-200 bg-indigo-50 text-indigo-800'
-                            }`}
-                          >
-                            Drift gate: {formatDriftPolicy(pipe.drift_policy)}
-                          </span>
-                          {pipe.schedule_cron ? (
-                            <>
-                              <span
-                                className={
-                                  isAutoPaused
-                                    ? 'inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800'
-                                    : pipe.schedule_enabled
-                                      ? 'inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800'
-                                      : 'inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800'
+                      }}
+                      fallbackFocusRef={editTriggerRef}
+                    >
+                      {({
+                        open: isScheduleOpen,
+                        triggerProps: scheduleTriggerProps,
+                        panelProps: schedulePanelProps,
+                        toggle: toggleSchedule,
+                      }) => (
+                        <div
+                          className={`rounded-xl border bg-white p-4 sm:p-5 shadow-xs space-y-3 ${
+                            isSelected
+                              ? 'border-indigo-500 ring-1 ring-indigo-500/30'
+                              : 'border-slate-200'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex items-start gap-2.5 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={isSelected}
+                                disabled={!canCreate}
+                                title={
+                                  !canCreate
+                                    ? 'Managing pipeline schedules requires the Operator or Admin role.'
+                                    : undefined
                                 }
+                                aria-label={`Select pipeline ${pipe.name}`}
+                                onChange={() => togglePipelineSelection(pipe.id)}
+                                className="mt-0.5 h-4 w-4 shrink-0 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
+                              />
+                              <div className="min-w-0 space-y-1.5">
+                                <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
+                                  {pipe.name}
+                                </h3>
+                                <p className="text-xs text-slate-600">
+                                  {nameOf(connections, pipe.connection_id)} → policy{' '}
+                                  <strong>
+                                    {nameOf(policies, pipe.policy_id)} v{pipe.policy_version}
+                                  </strong>{' '}
+                                  → {nameOf(sinks, pipe.sink_id)} ({pipe.target_mode})
+                                </p>
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                                  <span
+                                    data-testid={`pipeline-drift-policy-${pipe.id}`}
+                                    className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                                      pipe.drift_policy === 'warn'
+                                        ? 'border-slate-300 bg-slate-50 text-slate-700'
+                                        : 'border-indigo-200 bg-indigo-50 text-indigo-800'
+                                    }`}
+                                  >
+                                    Drift gate: {formatDriftPolicy(pipe.drift_policy)}
+                                  </span>
+                                  {pipe.schedule_cron ? (
+                                    <>
+                                      <span
+                                        className={
+                                          isAutoPaused
+                                            ? 'inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800'
+                                            : pipe.schedule_enabled
+                                              ? 'inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800'
+                                              : 'inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800'
+                                        }
+                                      >
+                                        <span
+                                          className={
+                                            isAutoPaused
+                                              ? 'h-1.5 w-1.5 rounded-full bg-rose-600'
+                                              : pipe.schedule_enabled
+                                                ? 'h-1.5 w-1.5 rounded-full bg-emerald-600'
+                                                : 'h-1.5 w-1.5 rounded-full bg-amber-600'
+                                          }
+                                          aria-hidden="true"
+                                        />
+                                        {isAutoPaused
+                                          ? 'Auto-paused'
+                                          : pipe.schedule_enabled
+                                            ? 'Active'
+                                            : 'Paused'}
+                                      </span>
+                                      <span className="inline-flex items-center gap-1 font-mono text-slate-700">
+                                        <Clock
+                                          className="h-3 w-3 text-slate-500"
+                                          aria-hidden="true"
+                                        />
+                                        {pipe.schedule_cron} (UTC)
+                                      </span>
+                                      {pipe.schedule_enabled && pipe.next_run_at ? (
+                                        <span className="text-slate-500">
+                                          · Next run: {formatUtcScheduleTime(pipe.next_run_at)}
+                                        </span>
+                                      ) : !isAutoPaused ? (
+                                        <span className="text-slate-500">· Schedule paused</span>
+                                      ) : null}
+                                      {showWarningStreak && (
+                                        <span
+                                          data-testid={`pipeline-failure-streak-${pipe.id}`}
+                                          className="font-medium text-rose-700"
+                                        >
+                                          {pipe.consecutive_failures} of{' '}
+                                          {pipe.failure_warning_count} failures (
+                                          {warningReached
+                                            ? 'warning threshold reached'
+                                            : 'warning threshold approaching'}
+                                          )
+                                        </span>
+                                      )}
+                                    </>
+                                  ) : (
+                                    <>
+                                      <span className="text-slate-500">Manual only</span>
+                                      {canCreate && (
+                                        <>
+                                          <span className="text-slate-500" aria-hidden="true">
+                                            ·
+                                          </span>
+                                          <button
+                                            {...scheduleTriggerProps}
+                                            type="button"
+                                            aria-label={`Add schedule for ${pipe.name}`}
+                                            onClick={toggleSchedule}
+                                            className="font-medium text-indigo-700 hover:underline focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 rounded"
+                                          >
+                                            Add Schedule
+                                          </button>
+                                        </>
+                                      )}
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <OutlinedButton
+                                disabled={!canCreate}
+                                disabledReason="Cloning pipelines requires the Operator or Admin role."
+                                onClick={() => {
+                                  setActionError(null);
+                                  setCloneSource(pipe);
+                                }}
+                                aria-label={`Clone ${pipe.name}`}
+                                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium"
                               >
-                                <span
-                                  className={
-                                    isAutoPaused
-                                      ? 'h-1.5 w-1.5 rounded-full bg-rose-600'
-                                      : pipe.schedule_enabled
-                                        ? 'h-1.5 w-1.5 rounded-full bg-emerald-600'
-                                        : 'h-1.5 w-1.5 rounded-full bg-amber-600'
-                                  }
+                                <Copy className="h-3 w-3" aria-hidden="true" />
+                                Clone
+                              </OutlinedButton>
+                              <OutlinedButton
+                                {...editTriggerProps}
+                                disabled={!canCreate}
+                                disabledReason="Editing pipelines requires the Operator or Admin role."
+                                onClick={toggleEdit}
+                                aria-label={`Edit ${pipe.name}`}
+                                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium ${
+                                  isEditOpen ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''
+                                }`}
+                              >
+                                <Pencil className="h-3 w-3" aria-hidden="true" />
+                                Edit
+                              </OutlinedButton>
+                              <OutlinedButton
+                                tone="danger"
+                                disabled={!canCreate}
+                                disabledReason="Deleting pipelines requires the Operator or Admin role."
+                                onClick={() => {
+                                  setDeleteError(null);
+                                  setDeleteTarget({ id: pipe.id, name: pipe.name });
+                                }}
+                                aria-label={`Delete ${pipe.name}`}
+                                className="inline-flex items-center justify-center rounded-full p-1.5"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              </OutlinedButton>
+                            </div>
+                          </div>
+                          {isAutoPaused && (
+                            <div
+                              role="alert"
+                              data-testid={`pipeline-auto-paused-banner-${pipe.id}`}
+                              className="rounded-lg border border-rose-200 bg-rose-50/70 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                            >
+                              <div className="flex items-start gap-2.5 min-w-0">
+                                <AlertTriangle
+                                  className="h-4 w-4 text-rose-700 shrink-0 mt-0.5"
                                   aria-hidden="true"
                                 />
-                                {isAutoPaused
-                                  ? 'Auto-paused'
-                                  : pipe.schedule_enabled
-                                    ? 'Active'
-                                    : 'Paused'}
-                              </span>
-                              <span className="inline-flex items-center gap-1 font-mono text-slate-700">
-                                <Clock className="h-3 w-3 text-slate-500" aria-hidden="true" />
-                                {pipe.schedule_cron} (UTC)
-                              </span>
-                              {pipe.schedule_enabled && pipe.next_run_at ? (
-                                <span className="text-slate-500">
-                                  · Next run: {formatUtcScheduleTime(pipe.next_run_at)}
-                                </span>
-                              ) : !isAutoPaused ? (
-                                <span className="text-slate-500">· Schedule paused</span>
-                              ) : null}
-                              {showWarningStreak && (
-                                <span
-                                  data-testid={`pipeline-failure-streak-${pipe.id}`}
-                                  className="font-medium text-rose-700"
-                                >
-                                  {pipe.consecutive_failures} of {pipe.failure_warning_count}{' '}
-                                  failures (
-                                  {warningReached
-                                    ? 'warning threshold reached'
-                                    : 'warning threshold approaching'}
-                                  )
-                                </span>
-                              )}
-                            </>
-                          ) : (
-                            <>
-                              <span className="text-slate-500">Manual only</span>
+                                <p className="text-xs text-rose-900 leading-relaxed">
+                                  {pipe.auto_disable_reason ??
+                                    `Schedule auto-paused after ${pipe.consecutive_failures} consecutive failures.`}
+                                </p>
+                              </div>
                               {canCreate && (
-                                <>
-                                  <span className="text-slate-500" aria-hidden="true">
-                                    ·
-                                  </span>
-                                  <button
-                                    type="button"
-                                    aria-expanded={isEditingSchedule}
-                                    aria-label={`Add schedule for ${pipe.name}`}
-                                    onClick={() => {
-                                      setEditingPipelineId(null);
-                                      setEditingScheduleId(isEditingSchedule ? null : pipe.id);
-                                    }}
-                                    className="font-medium text-indigo-700 hover:underline focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 rounded"
-                                  >
-                                    Add Schedule
-                                  </button>
-                                </>
+                                <ActionButton
+                                  tone="outlined"
+                                  pending={isTogglingSchedule}
+                                  pendingLabel="Resuming…"
+                                  onClick={() => handleResetAndResume(pipe)}
+                                  aria-label={`Reset and resume schedule for ${pipe.name}`}
+                                  className="shrink-0 rounded-full border-rose-600 bg-white px-3.5 py-1.5 text-xs font-semibold text-rose-800 hover:bg-rose-50"
+                                >
+                                  Reset &amp; Resume
+                                </ActionButton>
                               )}
-                            </>
+                            </div>
+                          )}
+                          <div className="flex flex-wrap gap-2">
+                            <ActionButton
+                              tone="outlined"
+                              disabled={!canDryRun}
+                              disabledReason={DRY_RUN_DISABLED_REASON}
+                              pending={isPlanning}
+                              pendingLabel="Planning…"
+                              onClick={() => handleDryRun(pipe)}
+                              aria-label={
+                                isPlanning
+                                  ? `Planning dry run ${pipe.name}`
+                                  : `Dry run (plan) ${pipe.name}`
+                              }
+                              icon={<ScanSearch className="h-3.5 w-3.5" aria-hidden="true" />}
+                              className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                            >
+                              Dry Run (Plan)
+                            </ActionButton>
+                            <ActionButton
+                              disabled={!canStart}
+                              disabledReason="Starting a run requires the Operator or Admin role."
+                              pending={isStarting}
+                              pendingLabel="Starting…"
+                              onClick={() => handleStart(pipe)}
+                              aria-label={
+                                isStarting ? `Starting run ${pipe.name}` : `Start run ${pipe.name}`
+                              }
+                              icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
+                              className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                            >
+                              Start Run
+                            </ActionButton>
+                            <OutlinedButton
+                              disabled={!canStart || isStarting}
+                              disabledReason={
+                                !canStart
+                                  ? 'Starting a run requires the Operator or Admin role.'
+                                  : 'A run is already starting for this pipeline.'
+                              }
+                              onClick={() => {
+                                setActionError(null);
+                                setRunOptionsPipeline(pipe);
+                              }}
+                              aria-label={`Run with options ${pipe.name}`}
+                              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+                            >
+                              <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                              Run with Options
+                            </OutlinedButton>
+                            {canCreate && pipe.schedule_cron && (
+                              <>
+                                {!isAutoPaused && (
+                                  <ActionButton
+                                    tone="outlined"
+                                    pending={isTogglingSchedule}
+                                    pendingLabel={pipe.schedule_enabled ? 'Pausing…' : 'Resuming…'}
+                                    onClick={() => handleToggleSchedule(pipe)}
+                                    aria-label={
+                                      pipe.schedule_enabled
+                                        ? `Pause schedule for ${pipe.name}`
+                                        : `Resume schedule for ${pipe.name}`
+                                    }
+                                    icon={
+                                      pipe.schedule_enabled ? (
+                                        <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                                      ) : (
+                                        <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                                      )
+                                    }
+                                    className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                                  >
+                                    {pipe.schedule_enabled ? 'Pause' : 'Resume'}
+                                  </ActionButton>
+                                )}
+                                <OutlinedButton
+                                  {...scheduleTriggerProps}
+                                  aria-label={`Edit schedule for ${pipe.name}`}
+                                  onClick={toggleSchedule}
+                                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                                  Edit Schedule
+                                </OutlinedButton>
+                              </>
+                            )}
+                          </div>
+                          {isEditOpen && (
+                            <div {...editPanelProps}>
+                              <EditPipelineForm
+                                key={pipe.id}
+                                pipeline={pipe}
+                                onDone={() => setEditingPipelineId(null)}
+                              />
+                            </div>
+                          )}
+                          {isScheduleOpen && (
+                            <div {...schedulePanelProps}>
+                              <InlineScheduleEditor
+                                key={pipe.id}
+                                pipeline={pipe}
+                                onClose={() => setEditingScheduleId(null)}
+                              />
+                            </div>
                           )}
                         </div>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <OutlinedButton
-                        disabled={!canCreate}
-                        disabledReason="Cloning pipelines requires the Operator or Admin role."
-                        onClick={() => {
-                          setActionError(null);
-                          setCloneSource(pipe);
-                        }}
-                        aria-label={`Clone ${pipe.name}`}
-                        className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium"
-                      >
-                        <Copy className="h-3 w-3" aria-hidden="true" />
-                        Clone
-                      </OutlinedButton>
-                      <OutlinedButton
-                        disabled={!canCreate}
-                        disabledReason="Editing pipelines requires the Operator or Admin role."
-                        onClick={() => {
-                          setActionError(null);
-                          setEditingScheduleId(null);
-                          setEditingPipelineId(isEditing ? null : pipe.id);
-                        }}
-                        aria-label={`Edit ${pipe.name}`}
-                        aria-expanded={isEditing}
-                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium ${
-                          isEditing ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''
-                        }`}
-                      >
-                        <Pencil className="h-3 w-3" aria-hidden="true" />
-                        Edit
-                      </OutlinedButton>
-                      <OutlinedButton
-                        tone="danger"
-                        disabled={!canCreate}
-                        disabledReason="Deleting pipelines requires the Operator or Admin role."
-                        onClick={() => {
-                          setDeleteError(null);
-                          setDeleteTarget({ id: pipe.id, name: pipe.name });
-                        }}
-                        aria-label={`Delete ${pipe.name}`}
-                        className="inline-flex items-center justify-center rounded-full p-1.5"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </OutlinedButton>
-                    </div>
-                  </div>
-                  {isAutoPaused && (
-                    <div
-                      role="alert"
-                      data-testid={`pipeline-auto-paused-banner-${pipe.id}`}
-                      className="rounded-lg border border-rose-200 bg-rose-50/70 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                    >
-                      <div className="flex items-start gap-2.5 min-w-0">
-                        <AlertTriangle
-                          className="h-4 w-4 text-rose-700 shrink-0 mt-0.5"
-                          aria-hidden="true"
-                        />
-                        <p className="text-xs text-rose-900 leading-relaxed">
-                          {pipe.auto_disable_reason ??
-                            `Schedule auto-paused after ${pipe.consecutive_failures} consecutive failures.`}
-                        </p>
-                      </div>
-                      {canCreate && (
-                        <ActionButton
-                          tone="outlined"
-                          pending={isTogglingSchedule}
-                          pendingLabel="Resuming…"
-                          onClick={() => handleResetAndResume(pipe)}
-                          aria-label={`Reset and resume schedule for ${pipe.name}`}
-                          className="shrink-0 rounded-full border-rose-600 bg-white px-3.5 py-1.5 text-xs font-semibold text-rose-800 hover:bg-rose-50"
-                        >
-                          Reset &amp; Resume
-                        </ActionButton>
                       )}
-                    </div>
+                    </InlineDisclosure>
                   )}
-                  <div className="flex flex-wrap gap-2">
-                    <ActionButton
-                      tone="outlined"
-                      disabled={!canDryRun}
-                      disabledReason={DRY_RUN_DISABLED_REASON}
-                      pending={isPlanning}
-                      pendingLabel="Planning…"
-                      onClick={() => handleDryRun(pipe)}
-                      aria-label={
-                        isPlanning ? `Planning dry run ${pipe.name}` : `Dry run (plan) ${pipe.name}`
-                      }
-                      icon={<ScanSearch className="h-3.5 w-3.5" aria-hidden="true" />}
-                      className="rounded-full px-3 py-1.5 text-xs font-semibold"
-                    >
-                      Dry Run (Plan)
-                    </ActionButton>
-                    <ActionButton
-                      disabled={!canStart}
-                      disabledReason="Starting a run requires the Operator or Admin role."
-                      pending={isStarting}
-                      pendingLabel="Starting…"
-                      onClick={() => handleStart(pipe)}
-                      aria-label={
-                        isStarting ? `Starting run ${pipe.name}` : `Start run ${pipe.name}`
-                      }
-                      icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
-                      className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-                    >
-                      Start Run
-                    </ActionButton>
-                    {canCreate && pipe.schedule_cron && (
-                      <>
-                        {!isAutoPaused && (
-                          <ActionButton
-                            tone="outlined"
-                            pending={isTogglingSchedule}
-                            pendingLabel={pipe.schedule_enabled ? 'Pausing…' : 'Resuming…'}
-                            onClick={() => handleToggleSchedule(pipe)}
-                            aria-label={
-                              pipe.schedule_enabled
-                                ? `Pause schedule for ${pipe.name}`
-                                : `Resume schedule for ${pipe.name}`
-                            }
-                            icon={
-                              pipe.schedule_enabled ? (
-                                <Pause className="h-3.5 w-3.5" aria-hidden="true" />
-                              ) : (
-                                <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                              )
-                            }
-                            className="rounded-full px-3 py-1.5 text-xs font-semibold"
-                          >
-                            {pipe.schedule_enabled ? 'Pause' : 'Resume'}
-                          </ActionButton>
-                        )}
-                        <OutlinedButton
-                          aria-expanded={isEditingSchedule}
-                          aria-label={`Edit schedule for ${pipe.name}`}
-                          onClick={() => {
-                            setEditingPipelineId(null);
-                            setEditingScheduleId(isEditingSchedule ? null : pipe.id);
-                          }}
-                          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
-                        >
-                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                          Edit Schedule
-                        </OutlinedButton>
-                      </>
-                    )}
-                  </div>
-                  {isEditing && (
-                    <EditPipelineForm
-                      key={pipe.id}
-                      pipeline={pipe}
-                      onDone={() => setEditingPipelineId(null)}
-                    />
-                  )}
-                  {canCreate && isEditingSchedule && (
-                    <InlineScheduleEditor
-                      key={pipe.id}
-                      pipeline={pipe}
-                      onClose={() => setEditingScheduleId(null)}
-                    />
-                  )}
-                </div>
+                </InlineDisclosure>
               );
             })}
           </div>
@@ -1130,6 +1256,36 @@ export function PipelinesRunsScreen({
             Runs
           </h2>
           <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            <label htmlFor="runs-filter-start-date" className="sr-only">
+              Start date
+            </label>
+            <TextInput
+              id="runs-filter-start-date"
+              type="date"
+              aria-label="Start date"
+              value={startDate}
+              onChange={(e) => {
+                setPinnedRunId(null);
+                setStartDate(e.target.value);
+                setRunsOffset(0);
+              }}
+              className="h-8 rounded-lg px-2.5 text-xs"
+            />
+            <label htmlFor="runs-filter-end-date" className="sr-only">
+              End date
+            </label>
+            <TextInput
+              id="runs-filter-end-date"
+              type="date"
+              aria-label="End date"
+              value={endDate}
+              onChange={(e) => {
+                setPinnedRunId(null);
+                setEndDate(e.target.value);
+                setRunsOffset(0);
+              }}
+              className="h-8 rounded-lg px-2.5 text-xs"
+            />
             <Select
               aria-label="Filter by pipeline"
               value={pipelineFilter}
@@ -1152,6 +1308,7 @@ export function PipelinesRunsScreen({
               onChange={(e) => {
                 setPinnedRunId(null);
                 setStatusFilter(e.target.value as RunStatus | '');
+                setRunsOffset(0);
               }}
               className="h-8 rounded-lg px-2.5 text-xs"
             >
@@ -1164,7 +1321,7 @@ export function PipelinesRunsScreen({
             </Select>
             <form
               className="flex flex-wrap items-center gap-1.5 flex-1 sm:flex-none"
-              onSubmit={(e: FormEvent<HTMLFormElement>) => {
+              onSubmit={(e: SubmitEvent<HTMLFormElement>) => {
                 e.preventDefault();
                 const trimmed = lookupId.trim();
                 if (trimmed) {
@@ -1192,132 +1349,181 @@ export function PipelinesRunsScreen({
                 Open
               </OutlinedButton>
             </form>
+            <button
+              type="button"
+              disabled={!hasActiveFilters}
+              onClick={resetRunsFilters}
+              className="h-8 rounded-lg px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-40 transition-colors"
+            >
+              Reset filters
+            </button>
           </div>
         </div>
 
-        <AsyncSection
-          isLoading={runsQuery.isLoading}
-          error={runsQuery.error}
-          isEmpty={visibleRuns.length === 0}
-          onRetry={() => void runsQuery.refetch()}
-          isRetrying={runsQuery.isFetching}
-          loadingLabel="Loading runs…"
-          errorTitle="Unable to load runs."
-          empty={
-            <EmptyState
-              icon={<Activity className="h-5 w-5" />}
-              title={hasActiveFilters ? 'No runs match the current filters' : 'No run selected yet'}
-              description={
-                hasActiveFilters
-                  ? 'Clear or adjust the pipeline, status, or run ID filters above to view runs.'
-                  : canStart
-                    ? 'Start a pipeline run above or enter a run ID to inspect partition progress, compliance reports, and column lineage.'
-                    : 'Enter a run ID above to inspect partition progress, compliance reports, and column lineage. Starting a run requires the Operator or Admin role.'
-              }
-            />
-          }
-        >
-          <ScrollableRegion
-            ariaLabel="Run history table"
-            className="rounded-xl border border-slate-200 bg-white shadow-xs print:hidden"
+        {dateRangeInvalid && (
+          <div
+            role="alert"
+            className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2 print:hidden"
           >
-            <table className="min-w-full text-left text-xs" aria-label="Run history">
-              <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
-                <tr>
-                  <th scope="col" className="px-4 py-2.5">
-                    Run ID
-                  </th>
-                  <th scope="col" className="px-4 py-2.5">
-                    Pipeline
-                  </th>
-                  <th scope="col" className="px-4 py-2.5">
-                    Status
-                  </th>
-                  <th scope="col" className="px-4 py-2.5">
-                    Partitions
-                  </th>
-                  <th scope="col" className="px-4 py-2.5">
-                    Rows / Bytes
-                  </th>
-                  <th scope="col" className="px-4 py-2.5">
-                    Started
-                  </th>
-                  <th scope="col" className="px-4 py-2.5">
-                    Duration
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200/80">
-                {visibleRuns.map((run) => {
-                  const isSelected = activeRunId === run.id;
-                  const completedParts = run.partitions_completed;
-                  const totalParts = run.partitions_total;
-                  const isCopied = copiedId === run.id;
+            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
+            <span>Start date must be on or before end date.</span>
+          </div>
+        )}
 
-                  return (
-                    <tr
-                      key={run.id}
-                      data-selected={isSelected ? 'true' : undefined}
-                      className={
-                        isSelected
-                          ? 'bg-indigo-50/70 transition-colors'
-                          : 'hover:bg-slate-50/80 transition-colors'
-                      }
-                    >
-                      <td className="px-4 py-2.5 whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            aria-pressed={isSelected}
-                            onClick={() => selectRunFromTable(run.id)}
-                            title={run.id}
-                            className={`font-mono text-xs text-left underline-offset-2 hover:underline ${
-                              isSelected
-                                ? 'font-bold text-indigo-900'
-                                : 'font-semibold text-slate-900'
-                            }`}
-                          >
-                            {formatShortRunId(run.id)}
-                          </button>
-                          <OutlinedButton
-                            onClick={() => copyRunId(run.id)}
-                            aria-label={`Copy run ID ${run.id}`}
-                            title={isCopied ? 'Copied run ID' : `Copy ${run.id}`}
-                            className="inline-flex items-center justify-center rounded-md p-1 text-slate-600"
-                          >
-                            {isCopied ? (
-                              <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
-                            ) : (
-                              <Copy className="h-3 w-3" aria-hidden="true" />
-                            )}
-                          </OutlinedButton>
-                        </div>
-                      </td>
-                      <td className="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">
-                        {pipelineNameForRun(run)}
-                      </td>
-                      <td className="px-4 py-2.5 whitespace-nowrap">
-                        <RunStatusBadge status={run.status} />
-                      </td>
-                      <td className="px-4 py-2.5 tabular-nums text-slate-700 whitespace-nowrap">
-                        {completedParts} / {totalParts}
-                      </td>
-                      <td className="px-4 py-2.5 text-slate-700 whitespace-nowrap">
-                        {formatNumber(run.rows_out)} rows · {formatBytes(run.bytes_written)}
-                      </td>
-                      <td className="px-4 py-2.5 text-slate-600 whitespace-nowrap">
-                        {formatTimestamp(run.started_at)}
-                      </td>
-                      <td className="px-4 py-2.5 tabular-nums text-slate-600 whitespace-nowrap">
-                        {formatRunDuration(run)}
-                      </td>
+        {!dateRangeInvalid && (
+          <AsyncSection
+            isLoading={runsQuery.isLoading}
+            error={runsQuery.error}
+            isEmpty={visibleRuns.length === 0}
+            onRetry={() => void runsQuery.refetch()}
+            isRetrying={runsQuery.isFetching}
+            loadingLabel="Loading runs…"
+            errorTitle="Unable to load runs."
+            empty={
+              <EmptyState
+                icon={<Activity className="h-5 w-5" />}
+                title={
+                  hasActiveFilters ? 'No runs match the current filters' : 'No run selected yet'
+                }
+                description={
+                  hasActiveFilters
+                    ? 'Clear or adjust the date range, pipeline, status, or run ID filters above to view runs.'
+                    : canStart
+                      ? 'Start a pipeline run above or enter a run ID to inspect partition progress, compliance reports, and column lineage.'
+                      : 'Enter a run ID above to inspect partition progress, compliance reports, and column lineage. Starting a run requires the Operator or Admin role.'
+                }
+              />
+            }
+          >
+            <div className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden print:hidden">
+              <ScrollableRegion ariaLabel="Run history table">
+                <table className="min-w-full text-left text-xs" aria-label="Run history">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                    <tr>
+                      <th scope="col" className="px-4 py-2.5">
+                        Run ID
+                      </th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Pipeline
+                      </th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Status
+                      </th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Partitions
+                      </th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Rows / Bytes
+                      </th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Started
+                      </th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Duration
+                      </th>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </ScrollableRegion>
-        </AsyncSection>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/80">
+                    {visibleRuns.map((run) => {
+                      const isSelected = activeRunId === run.id;
+                      const completedParts = run.partitions_completed;
+                      const totalParts = run.partitions_total;
+                      const isCopied = copiedId === run.id;
+
+                      return (
+                        <tr
+                          key={run.id}
+                          data-selected={isSelected ? 'true' : undefined}
+                          className={
+                            isSelected
+                              ? 'bg-indigo-50/70 transition-colors'
+                              : 'hover:bg-slate-50/80 transition-colors'
+                          }
+                        >
+                          <td className="px-4 py-2.5 whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                aria-pressed={isSelected}
+                                onClick={() => selectRunFromTable(run.id)}
+                                title={run.id}
+                                className={`font-mono text-xs text-left underline-offset-2 hover:underline ${
+                                  isSelected
+                                    ? 'font-bold text-indigo-900'
+                                    : 'font-semibold text-slate-900'
+                                }`}
+                              >
+                                {formatShortRunId(run.id)}
+                              </button>
+                              <OutlinedButton
+                                onClick={() => copyRunId(run.id)}
+                                aria-label={`Copy run ID ${run.id}`}
+                                title={isCopied ? 'Copied run ID' : `Copy ${run.id}`}
+                                className="inline-flex items-center justify-center rounded-md p-1 text-slate-600"
+                              >
+                                {isCopied ? (
+                                  <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
+                                ) : (
+                                  <Copy className="h-3 w-3" aria-hidden="true" />
+                                )}
+                              </OutlinedButton>
+                            </div>
+                          </td>
+                          <td className="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">
+                            {pipelineNameForRun(run)}
+                          </td>
+                          <td className="px-4 py-2.5 whitespace-nowrap">
+                            <RunStatusBadge status={run.status} />
+                          </td>
+                          <td className="px-4 py-2.5 tabular-nums text-slate-700 whitespace-nowrap">
+                            {completedParts} / {totalParts}
+                          </td>
+                          <td className="px-4 py-2.5 text-slate-700 whitespace-nowrap">
+                            {formatNumber(run.rows_out)} rows · {formatBytes(run.bytes_written)}
+                          </td>
+                          <td className="px-4 py-2.5 text-slate-600 whitespace-nowrap">
+                            {formatTimestamp(run.started_at)}
+                          </td>
+                          <td className="px-4 py-2.5 tabular-nums text-slate-600 whitespace-nowrap">
+                            {formatRunDuration(run)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </ScrollableRegion>
+              <nav
+                aria-label="Run history pagination"
+                className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-white px-4 py-3 text-xs text-slate-600"
+              >
+                <span>
+                  Page <strong>{currentRunsPage}</strong> of <strong>{totalRunsPages}</strong> ·
+                  Showing {runsRangeStart}–{runsRangeEnd} of {totalRuns}{' '}
+                  {totalRuns === 1 ? 'run' : 'runs'}
+                </span>
+                <div className="flex items-center gap-2">
+                  <OutlinedButton
+                    disabled={effectiveRunsOffset === 0}
+                    onClick={() =>
+                      setRunsOffset(Math.max(0, effectiveRunsOffset - effectiveRunsLimit))
+                    }
+                    className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                  >
+                    Previous
+                  </OutlinedButton>
+                  <OutlinedButton
+                    disabled={!hasMoreRuns}
+                    onClick={() => setRunsOffset(effectiveRunsOffset + effectiveRunsLimit)}
+                    className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                  >
+                    Next
+                  </OutlinedButton>
+                </div>
+              </nav>
+            </div>
+          </AsyncSection>
+        )}
 
         {activeRunId && (
           <RunDetail
@@ -1365,7 +1571,255 @@ export function PipelinesRunsScreen({
           announce(`Cloned pipeline "${created.name}".`);
         }}
       />
+
+      <RunOptionsModal
+        key={runOptionsPipeline ? `run-options-${runOptionsPipeline.id}` : 'run-options-closed'}
+        pipeline={runOptionsPipeline}
+        isSubmitting={runOptionsPipeline !== null && pendingStartIds.has(runOptionsPipeline.id)}
+        onClose={() => setRunOptionsPipeline(null)}
+        onSubmit={(pipeline, body, onError) => {
+          handleStart(pipeline, body, {
+            onSuccess: () => {
+              setRunOptionsPipeline(null);
+            },
+            onError,
+          });
+        }}
+      />
     </div>
+  );
+}
+
+const DEFAULT_PARTITION_COUNT = 4;
+const MIN_PARTITION_COUNT = 1;
+const MAX_PARTITION_COUNT = 1024;
+
+function validatePartitionCountInput(raw: string): {
+  valid: boolean;
+  value?: number;
+  error?: string;
+} {
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    return { valid: true };
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return {
+      valid: false,
+      error: `Partition count must be an integer between ${MIN_PARTITION_COUNT} and ${MAX_PARTITION_COUNT}.`,
+    };
+  }
+  const parsed = Number(trimmed);
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < MIN_PARTITION_COUNT ||
+    parsed > MAX_PARTITION_COUNT
+  ) {
+    return {
+      valid: false,
+      error: `Partition count must be an integer between ${MIN_PARTITION_COUNT} and ${MAX_PARTITION_COUNT}.`,
+    };
+  }
+  return { valid: true, value: parsed };
+}
+
+function RunOptionsModal({
+  pipeline,
+  isSubmitting,
+  onClose,
+  onSubmit,
+}: {
+  pipeline: Pipeline | null;
+  isSubmitting: boolean;
+  onClose: () => void;
+  onSubmit: (pipeline: Pipeline, body: StartRunRequest, onError: (message: string) => void) => void;
+}) {
+  const snapshotsQuery = useSnapshots(pipeline?.connection_id ?? null);
+  const snapshots = snapshotsQuery.data ?? [];
+
+  const [snapshotId, setSnapshotId] = useState('');
+  const [partitionCount, setPartitionCount] = useState(String(DEFAULT_PARTITION_COUNT));
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  if (!pipeline) return null;
+
+  const partitionValidation = validatePartitionCountInput(partitionCount);
+  const hasSnapshots = snapshots.length > 0;
+  const snapshotSelectDisabled = snapshotsQuery.isLoading || !hasSnapshots;
+
+  const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!partitionValidation.valid || isSubmitting) return;
+    setSubmitError(null);
+
+    const body: StartRunRequest = {};
+    if (snapshotId && hasSnapshots) {
+      body.snapshot_id = snapshotId;
+    }
+    if (
+      partitionValidation.value !== undefined &&
+      partitionValidation.value !== DEFAULT_PARTITION_COUNT
+    ) {
+      body.partition_count = partitionValidation.value;
+    }
+
+    onSubmit(pipeline, body, setSubmitError);
+  };
+
+  return (
+    <ModalDialog
+      open={pipeline !== null}
+      onClose={onClose}
+      labelledBy="run-options-title"
+      preventClose={isSubmitting}
+      className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl"
+    >
+      <form noValidate onSubmit={handleSubmit} className="p-5 space-y-4 text-xs">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 id="run-options-title" className="text-base font-semibold text-slate-900">
+              Run with Options
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-600">
+              Configure optional run overrides for{' '}
+              <span className="font-mono font-semibold">{pipeline.name}</span>.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={isSubmitting}
+            onClick={onClose}
+            aria-label="Close run options dialog"
+            className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <label htmlFor="run-options-snapshot" className="block font-medium text-slate-700">
+              Source snapshot
+            </label>
+            <Select
+              id="run-options-snapshot"
+              value={hasSnapshots ? snapshotId : ''}
+              disabled={snapshotSelectDisabled || isSubmitting}
+              onChange={(e) => {
+                setSnapshotId(e.target.value);
+                setSubmitError(null);
+              }}
+              className="w-full rounded-md px-2.5 py-1.5"
+            >
+              <option value="">Latest snapshot (default)</option>
+              {snapshots.map((snap) => (
+                <option key={snap.id} value={snap.id}>
+                  {snap.snapshot_key} ({formatTimestamp(snap.discovered_at)})
+                </option>
+              ))}
+            </Select>
+            {snapshotsQuery.isLoading && (
+              <p className="text-[11px] text-slate-500">Loading snapshots…</p>
+            )}
+            {!snapshotsQuery.isLoading && !snapshotsQuery.isError && !hasSnapshots && (
+              <p className="text-[11px] text-slate-500">
+                No discovered snapshots yet. The run will use the latest available snapshot.
+              </p>
+            )}
+            {snapshotsQuery.isError && (
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900"
+              >
+                <span>
+                  Unable to load snapshots: {errorMessage(snapshotsQuery.error)}. You can still
+                  start a run using the default latest snapshot.
+                </span>
+                <OutlinedButton
+                  type="button"
+                  disabled={snapshotsQuery.isFetching || isSubmitting}
+                  onClick={() => void snapshotsQuery.refetch()}
+                  className="shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold"
+                >
+                  Retry
+                </OutlinedButton>
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-1">
+            <label htmlFor="run-options-partitions" className="block font-medium text-slate-700">
+              Partition count
+            </label>
+            <TextInput
+              id="run-options-partitions"
+              type="number"
+              inputMode="numeric"
+              min={MIN_PARTITION_COUNT}
+              max={MAX_PARTITION_COUNT}
+              step={1}
+              value={partitionCount}
+              disabled={isSubmitting}
+              aria-invalid={!partitionValidation.valid}
+              aria-describedby={
+                !partitionValidation.valid
+                  ? 'run-options-partitions-error'
+                  : 'run-options-partitions-help'
+              }
+              onChange={(e) => {
+                setPartitionCount(e.target.value);
+                setSubmitError(null);
+              }}
+              className="w-full rounded-md px-2.5 py-1.5"
+            />
+            {!partitionValidation.valid ? (
+              <p
+                id="run-options-partitions-error"
+                role="alert"
+                className="text-[11px] text-rose-700"
+              >
+                {partitionValidation.error}
+              </p>
+            ) : (
+              <p id="run-options-partitions-help" className="text-[11px] text-slate-500">
+                Integer from {MIN_PARTITION_COUNT} to {MAX_PARTITION_COUNT} (defaults to{' '}
+                {DEFAULT_PARTITION_COUNT} if left empty or unchanged).
+              </p>
+            )}
+          </div>
+        </div>
+
+        {submitError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-600 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+          >
+            {submitError}
+          </div>
+        )}
+
+        <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
+          <OutlinedButton
+            type="button"
+            disabled={isSubmitting}
+            onClick={onClose}
+            className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+          >
+            Cancel
+          </OutlinedButton>
+          <ActionButton
+            type="submit"
+            disabled={!partitionValidation.valid}
+            pending={isSubmitting}
+            pendingLabel="Starting…"
+            icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
+            className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+          >
+            Start Run
+          </ActionButton>
+        </div>
+      </form>
+    </ModalDialog>
   );
 }
 
@@ -1391,6 +1845,7 @@ function ClonePipelineModal({
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy>(() => source?.drift_policy ?? 'warn');
   const [scheduleCron, setScheduleCron] = useState(() => source?.schedule_cron ?? '');
   const [scheduleEnabled, setScheduleEnabled] = useState(false);
+  const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const availablePolicies = policies.filter(
@@ -1408,13 +1863,24 @@ function ClonePipelineModal({
   const trimmedCron = scheduleCron.trim();
   const cronValidation = trimmedCron ? validateCronExpression(trimmedCron) : null;
   const isCronInvalid = cronValidation !== null && !cronValidation.valid;
+  const cronError = isCronInvalid ? cronValidation.error : null;
   const effectiveEnabled = trimmedCron !== '' && scheduleEnabled;
 
   if (!source) return null;
 
-  const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!name.trim() || effectiveVersion === null || isCronInvalid) return;
+    if (!name.trim()) {
+      setNameError('Pipeline name is required.');
+      focusFieldById('clone-pipeline-name');
+      return;
+    }
+    setNameError(null);
+    if (isCronInvalid) {
+      focusFieldById('clone-pipeline-schedule-cron');
+      return;
+    }
+    if (effectiveVersion === null) return;
     setError(null);
     clonePipeline.mutate(
       {
@@ -1446,7 +1912,7 @@ function ClonePipelineModal({
       preventClose={clonePipeline.isPending}
       className="w-full max-w-lg rounded-xl border border-slate-200 bg-white shadow-xl"
     >
-      <form onSubmit={handleSubmit} className="p-5 space-y-4 text-xs">
+      <form onSubmit={handleSubmit} noValidate className="p-5 space-y-4 text-xs">
         <div className="flex items-start justify-between gap-3">
           <div>
             <h2 id="clone-pipeline-title" className="text-base font-semibold text-slate-900">
@@ -1469,18 +1935,27 @@ function ClonePipelineModal({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label className="block sm:col-span-2">
-            <span className="font-medium text-slate-700">New pipeline name</span>
-            <TextInput
-              required
-              value={name}
-              onChange={(e) => {
-                setName(e.target.value);
-                setError(null);
-              }}
-              className="mt-1 w-full rounded-md px-2.5 py-1.5"
-            />
-          </label>
+          <FormField
+            id="clone-pipeline-name"
+            label="New pipeline name"
+            error={nameError}
+            className="sm:col-span-2"
+            labelClassName="font-medium text-slate-700"
+          >
+            {(fieldProps) => (
+              <TextInput
+                {...fieldProps}
+                required
+                value={name}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  setNameError(null);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5"
+              />
+            )}
+          </FormField>
 
           <label className="block">
             <span className="font-medium text-slate-700">Policy</span>
@@ -1557,34 +2032,38 @@ function ClonePipelineModal({
             </Select>
           </label>
 
-          <label className="block sm:col-span-2">
-            <span className="font-medium text-slate-700">
-              Schedule (5-field UTC cron, optional)
-            </span>
-            <TextInput
-              value={scheduleCron}
-              onChange={(e) => {
-                setScheduleCron(e.target.value);
-                if (!e.target.value.trim()) setScheduleEnabled(false);
-                setError(null);
-              }}
-              placeholder="0 2 * * *"
-              aria-invalid={isCronInvalid}
-              className="mt-1 w-full rounded-md px-2.5 py-1.5 font-mono"
-            />
-            {cronValidation &&
-              (cronValidation.valid ? (
-                <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
-                  <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  <span>
-                    Valid cron · {cronValidation.description} · Next:{' '}
-                    {formatUtcScheduleTime(cronValidation.nextRunAt)}
-                  </span>
+          <div className="sm:col-span-2">
+            <FormField
+              id="clone-pipeline-schedule-cron"
+              label="Schedule (5-field UTC cron, optional)"
+              error={cronError}
+              errorLive="polite"
+              labelClassName="font-medium text-slate-700"
+            >
+              {(fieldProps) => (
+                <TextInput
+                  {...fieldProps}
+                  value={scheduleCron}
+                  onChange={(e) => {
+                    setScheduleCron(e.target.value);
+                    if (!e.target.value.trim()) setScheduleEnabled(false);
+                    setError(null);
+                  }}
+                  placeholder="0 2 * * *"
+                  className="w-full rounded-md px-2.5 py-1.5 font-mono"
+                />
+              )}
+            </FormField>
+            {cronValidation?.valid && (
+              <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
+                <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  Valid cron · {cronValidation.description} · Next:{' '}
+                  {formatUtcScheduleTime(cronValidation.nextRunAt)}
                 </span>
-              ) : (
-                <span className="mt-1 block text-rose-700 font-medium">{cronValidation.error}</span>
-              ))}
-          </label>
+              </span>
+            )}
+          </div>
 
           <div className="flex items-start gap-2 sm:col-span-2">
             <input
@@ -1604,14 +2083,7 @@ function ClonePipelineModal({
           </div>
         </div>
 
-        {error && (
-          <div
-            role="alert"
-            className="rounded-lg border border-rose-600 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-          >
-            {error}
-          </div>
-        )}
+        <FormErrorSummary error={error} />
 
         <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
           <OutlinedButton
@@ -1646,6 +2118,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   const [policyVersion, setPolicyVersion] = useState<number>(pipeline.policy_version);
   const [targetMode, setTargetMode] = useState<TargetMode>(pipeline.target_mode);
   const [scheduleCron, setScheduleCron] = useState(pipeline.schedule_cron ?? '');
+  const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const versionOptions = approvedVersions.some((pv) => pv.version === pipeline.policy_version)
@@ -1661,10 +2134,20 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   const trimmedCron = scheduleCron.trim();
   const cronValidation = trimmedCron ? validateCronExpression(trimmedCron) : null;
   const isCronInvalid = cronValidation !== null && !cronValidation.valid;
+  const cronError = isCronInvalid ? cronValidation.error : null;
 
-  const submit = (e: FormEvent<HTMLFormElement>) => {
+  const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (isCronInvalid) return;
+    if (!name.trim()) {
+      setNameError('Pipeline name is required.');
+      focusFieldById(`edit-pipeline-name-${pipeline.id}`);
+      return;
+    }
+    setNameError(null);
+    if (isCronInvalid) {
+      focusFieldById(`edit-pipeline-schedule-cron-${pipeline.id}`);
+      return;
+    }
     setError(null);
     update.mutate(
       {
@@ -1686,19 +2169,30 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   return (
     <form
       onSubmit={submit}
+      noValidate
       aria-label={`Edit pipeline ${pipeline.name}`}
       className="rounded-xl border border-slate-200 bg-slate-50/90 p-4 space-y-3 text-xs"
     >
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <label className="block">
-          <span className="font-medium text-slate-700">Pipeline name</span>
-          <TextInput
-            required
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            className="mt-1 w-full rounded-md px-2 py-1"
-          />
-        </label>
+        <FormField
+          id={`edit-pipeline-name-${pipeline.id}`}
+          label="Pipeline name"
+          error={nameError}
+          labelClassName="font-medium text-slate-700"
+        >
+          {(fieldProps) => (
+            <TextInput
+              {...fieldProps}
+              required
+              value={name}
+              onChange={(e) => {
+                setName(e.target.value);
+                setNameError(null);
+              }}
+              className="w-full rounded-md px-2 py-1"
+            />
+          )}
+        </FormField>
         <label className="block">
           <span className="font-medium text-slate-700">Policy version (approved)</span>
           <Select
@@ -1732,31 +2226,37 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
             <option value="lake">lake</option>
           </Select>
         </label>
-        <label className="block">
-          <span className="font-medium text-slate-700">Schedule (cron, optional)</span>
-          <TextInput
-            value={scheduleCron}
-            onChange={(e) => {
-              setScheduleCron(e.target.value);
-              setError(null);
-            }}
-            placeholder="0 3 * * *"
-            aria-invalid={isCronInvalid}
-            className="mt-1 w-full rounded-md px-2 py-1 font-mono"
-          />
-          {cronValidation &&
-            (cronValidation.valid ? (
-              <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
-                <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>
-                  Valid cron · {cronValidation.description} · Next:{' '}
-                  {formatUtcScheduleTime(cronValidation.nextRunAt)}
-                </span>
+        <div>
+          <FormField
+            id={`edit-pipeline-schedule-cron-${pipeline.id}`}
+            label="Schedule (cron, optional)"
+            error={cronError}
+            errorLive="polite"
+            labelClassName="font-medium text-slate-700"
+          >
+            {(fieldProps) => (
+              <TextInput
+                {...fieldProps}
+                value={scheduleCron}
+                onChange={(e) => {
+                  setScheduleCron(e.target.value);
+                  setError(null);
+                }}
+                placeholder="0 3 * * *"
+                className="w-full rounded-md px-2 py-1 font-mono"
+              />
+            )}
+          </FormField>
+          {cronValidation?.valid && (
+            <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
+              <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                Valid cron · {cronValidation.description} · Next:{' '}
+                {formatUtcScheduleTime(cronValidation.nextRunAt)}
               </span>
-            ) : (
-              <span className="mt-1 block text-rose-700 font-medium">{cronValidation.error}</span>
-            ))}
-        </label>
+            </span>
+          )}
+        </div>
       </div>
 
       <p className="text-[11px] text-slate-500">
@@ -1769,14 +2269,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
         </div>
       )}
 
-      {error && (
-        <div
-          role="alert"
-          className="rounded-lg border border-rose-600 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-        >
-          {error}
-        </div>
-      )}
+      <FormErrorSummary error={error} />
 
       <div className="flex items-center justify-end gap-2">
         <OutlinedButton
@@ -1824,7 +2317,9 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
 
   const trimmedCron = cronInput.trim();
   const validation = trimmedCron ? validateCronExpression(trimmedCron) : null;
+  const cronError = validation && !validation.valid ? validation.error : null;
   const effectiveEnabled = trimmedCron !== '' && enabled;
+  const cronFieldId = `inline-schedule-cron-${pipeline.id}`;
 
   const parsedWarnCount = Number.parseInt(warnCountInput, 10);
   const parsedWarnDays = Number.parseInt(warnDaysInput, 10);
@@ -1848,9 +2343,12 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
 
   const canSave = (trimmedCron === '' || Boolean(validation?.valid)) && guardrailError === null;
 
-  const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!canSave) return;
+    if (!canSave) {
+      focusFieldById(cronFieldId);
+      return;
+    }
     setError(null);
     updateSchedule.mutate(
       {
@@ -1874,38 +2372,43 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   return (
     <form
       onSubmit={handleSubmit}
+      noValidate
       aria-label={`Edit schedule for ${pipeline.name}`}
       className="rounded-lg border border-outline bg-slate-50 p-3.5 space-y-3 text-xs"
     >
-      <label className="block space-y-1">
-        <span className="font-medium text-slate-700">Cron expression (5-field UTC)</span>
-        <TextInput
-          value={cronInput}
-          onChange={(e) => {
-            setCronInput(e.target.value);
-            setError(null);
-          }}
-          placeholder="0 2 * * *"
-          aria-invalid={validation !== null && !validation.valid}
-          className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
-        />
-      </label>
+      <FormField
+        id={cronFieldId}
+        label="Cron expression (5-field UTC)"
+        hint={
+          !validation
+            ? 'Leave blank to switch to manual-only execution (no scheduled runs).'
+            : undefined
+        }
+        error={cronError}
+        errorLive="polite"
+        labelClassName="font-medium text-slate-700"
+      >
+        {(fieldProps) => (
+          <TextInput
+            {...fieldProps}
+            value={cronInput}
+            onChange={(e) => {
+              setCronInput(e.target.value);
+              setError(null);
+            }}
+            placeholder="0 2 * * *"
+            className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+          />
+        )}
+      </FormField>
 
-      {validation ? (
-        validation.valid ? (
-          <p className="flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
-            <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>
-              Valid cron · {validation.description} · Next:{' '}
-              {formatUtcScheduleTime(validation.nextRunAt)}
-            </span>
-          </p>
-        ) : (
-          <p className="text-rose-700 font-medium">{validation.error}</p>
-        )
-      ) : (
-        <p className="text-slate-500">
-          Leave blank to switch to manual-only execution (no scheduled runs).
+      {validation?.valid && (
+        <p className="flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
+          <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>
+            Valid cron · {validation.description} · Next:{' '}
+            {formatUtcScheduleTime(validation.nextRunAt)}
+          </span>
         </p>
       )}
 
@@ -1913,24 +2416,13 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         <span id={`schedule-active-label-${pipeline.id}`} className="font-medium text-slate-700">
           Schedule active
         </span>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={effectiveEnabled}
+        <Switch
+          size="sm"
+          checked={effectiveEnabled}
           aria-labelledby={`schedule-active-label-${pipeline.id}`}
           disabled={trimmedCron === ''}
           onClick={() => setEnabled((prev) => !prev)}
-          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-40 ${
-            effectiveEnabled ? 'bg-indigo-600' : 'bg-slate-300'
-          }`}
-        >
-          <span
-            aria-hidden="true"
-            className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
-              effectiveEnabled ? 'translate-x-4.5' : 'translate-x-1'
-            }`}
-          />
-        </button>
+        />
       </div>
 
       <div className="space-y-2.5 pt-2 border-t border-slate-200">
@@ -1946,7 +2438,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
                 setAutoPauseEnabled(e.target.checked);
                 setError(null);
               }}
-              className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+              className="h-3.5 w-3.5 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
             />
             Auto-pause enabled
           </label>
@@ -2010,11 +2502,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         </div>
       </div>
 
-      {(guardrailError || error) && (
-        <div role="alert" className="text-rose-700 font-medium">
-          {guardrailError ?? error}
-        </div>
-      )}
+      <FormErrorSummary error={guardrailError ?? error} />
 
       <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t border-slate-200">
         <OutlinedButton
@@ -2070,6 +2558,7 @@ function CreatePipelineForm({
   const [cron, setCron] = useState('');
   const [targetMode, setTargetMode] = useState<TargetMode | ''>('');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
+  const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const missingPolicies = !policiesQuery.isLoading && policies.length === 0;
@@ -2089,10 +2578,21 @@ function CreatePipelineForm({
   const trimmedCron = cron.trim();
   const cronValidation = trimmedCron ? validateCronExpression(trimmedCron) : null;
   const isCronInvalid = cronValidation !== null && !cronValidation.valid;
+  const cronError = isCronInvalid ? cronValidation.error : null;
 
-  const submit = (e: FormEvent<HTMLFormElement>) => {
+  const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!policy || effectiveVersion === null || isCronInvalid) return;
+    if (!name.trim()) {
+      setNameError('Pipeline name is required.');
+      focusFieldById('create-pipeline-name');
+      return;
+    }
+    setNameError(null);
+    if (isCronInvalid) {
+      focusFieldById('create-pipeline-schedule-cron');
+      return;
+    }
+    if (!policy || effectiveVersion === null) return;
     setError(null);
     create.mutate(
       {
@@ -2112,6 +2612,7 @@ function CreatePipelineForm({
   return (
     <form
       onSubmit={submit}
+      noValidate
       aria-label="Create pipeline"
       className="rounded-xl border border-slate-200 bg-slate-50 p-4 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs"
     >
@@ -2136,15 +2637,25 @@ function CreatePipelineForm({
           )}
         </div>
       )}
-      <label className="block">
-        <span className="font-medium text-slate-700">Pipeline name</span>
-        <TextInput
-          required
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          className="mt-1 w-full rounded-md px-2 py-1"
-        />
-      </label>
+      <FormField
+        id="create-pipeline-name"
+        label="Pipeline name"
+        error={nameError}
+        labelClassName="font-medium text-slate-700"
+      >
+        {(fieldProps) => (
+          <TextInput
+            {...fieldProps}
+            required
+            value={name}
+            onChange={(e) => {
+              setName(e.target.value);
+              setNameError(null);
+            }}
+            className="w-full rounded-md px-2 py-1"
+          />
+        )}
+      </FormField>
       <label className="block">
         <span className="font-medium text-slate-700">Policy</span>
         <Select
@@ -2221,31 +2732,37 @@ function CreatePipelineForm({
           <option value="block_all">block_all (block any unresolved drift)</option>
         </Select>
       </label>
-      <label className="block">
-        <span className="font-medium text-slate-700">Schedule (5-field UTC cron, optional)</span>
-        <TextInput
-          value={cron}
-          onChange={(e) => {
-            setCron(e.target.value);
-            setError(null);
-          }}
-          placeholder="0 2 * * *"
-          aria-invalid={isCronInvalid}
-          className="mt-1 w-full rounded-md px-2 py-1 font-mono"
-        />
-        {cronValidation &&
-          (cronValidation.valid ? (
-            <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
-              <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>
-                Valid cron · {cronValidation.description} · Next run:{' '}
-                {formatUtcScheduleTime(cronValidation.nextRunAt)}
-              </span>
+      <div>
+        <FormField
+          id="create-pipeline-schedule-cron"
+          label="Schedule (5-field UTC cron, optional)"
+          error={cronError}
+          errorLive="polite"
+          labelClassName="font-medium text-slate-700"
+        >
+          {(fieldProps) => (
+            <TextInput
+              {...fieldProps}
+              value={cron}
+              onChange={(e) => {
+                setCron(e.target.value);
+                setError(null);
+              }}
+              placeholder="0 2 * * *"
+              className="w-full rounded-md px-2 py-1 font-mono"
+            />
+          )}
+        </FormField>
+        {cronValidation?.valid && (
+          <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
+            <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>
+              Valid cron · {cronValidation.description} · Next run:{' '}
+              {formatUtcScheduleTime(cronValidation.nextRunAt)}
             </span>
-          ) : (
-            <span className="mt-1 block text-rose-700 font-medium">{cronValidation.error}</span>
-          ))}
-      </label>
+          </span>
+        )}
+      </div>
       {hasNoApprovedVersions && policy && (
         <div className="sm:col-span-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-amber-900 space-y-2">
           <p role="status" className="font-medium">
@@ -2280,11 +2797,7 @@ function CreatePipelineForm({
       <p className="sm:col-span-2 text-slate-500">
         The source connection and sink come from the selected policy.
       </p>
-      {error && (
-        <div role="alert" className="sm:col-span-2 text-rose-700">
-          {error}
-        </div>
-      )}
+      <FormErrorSummary error={error} className="sm:col-span-2" />
       <div className="sm:col-span-2">
         <ActionButton
           type="submit"
@@ -2369,7 +2882,14 @@ function RunDetail({
   );
   const writtenRows = partitionRowsWritten > 0 ? partitionRowsWritten : run.rows_out;
   const failedPartitions = run.partitions.filter((p) => p.status === 'failed');
-  const canRetryFailed = run.status === 'failed' && failedPartitions.length > 0;
+  const canRetryStatus = run.status === 'failed' || run.status === 'running';
+  const canRetryFailed = canRetryStatus && failedPartitions.length > 0;
+  const hasActiveStage = Boolean(run.stage_id?.trim());
+  const retryDisabledReason = !hasActiveStage
+    ? 'Cannot retry because this run has no active stage.'
+    : !canExecute
+      ? 'Retrying failed partitions requires the Operator or Admin role.'
+      : undefined;
   const total = run.partitions.length;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
   const report = reportQuery.data;
@@ -2514,14 +3034,12 @@ function RunDetail({
             {canRetryFailed && (
               <ActionButton
                 tone="primary"
-                disabled={!canExecute || !run.stage_id || retryFailed.isPending}
+                disabled={!canExecute || !hasActiveStage || retryFailed.isPending}
+                disabledReason={retryDisabledReason}
                 pending={retryFailed.isPending && retryingPartitionId === null}
                 pendingLabel="Retrying…"
                 onClick={handleRetryAllFailed}
                 aria-label={`Retry Failed Partitions (${failedPartitions.length})`}
-                title={
-                  !run.stage_id ? 'Cannot retry because this run has no active stage.' : undefined
-                }
                 icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
                 className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
               >
@@ -2530,6 +3048,24 @@ function RunDetail({
             )}
           </div>
         </div>
+
+        {run.status === 'running' && failedPartitions.length > 0 && (
+          <div
+            role="status"
+            className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-900"
+          >
+            <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" aria-hidden="true" />
+            <span>
+              Partial recovery in progress:{' '}
+              {activePartitions > 0
+                ? `${activePartitions} ${activePartitions === 1 ? 'partition is' : 'partitions are'} running and `
+                : ''}
+              {failedPartitions.length} failed{' '}
+              {failedPartitions.length === 1 ? 'partition still needs' : 'partitions still need'}{' '}
+              retry. You can retry remaining failed partitions now.
+            </span>
+          </div>
+        )}
 
         {(rerunError || retryError) && (
           <div
@@ -2590,7 +3126,7 @@ function RunDetail({
             <tbody className="divide-y divide-slate-100">
               {run.partitions.map((p) => {
                 const isFailed = p.status === 'failed';
-                const canRetryRow = isFailed && run.status === 'failed';
+                const canRetryRow = isFailed && canRetryStatus;
                 return (
                   <tr key={p.id} className={isFailed ? 'bg-rose-50/70' : undefined}>
                     <td className="px-3 py-2 font-mono">{p.partition_id}</td>
@@ -2628,16 +3164,12 @@ function RunDetail({
                       {canRetryRow ? (
                         <ActionButton
                           tone="outlined-primary"
-                          disabled={!canExecute || !run.stage_id || retryFailed.isPending}
+                          disabled={!canExecute || !hasActiveStage || retryFailed.isPending}
+                          disabledReason={retryDisabledReason}
                           pending={retryFailed.isPending && retryingPartitionId === p.partition_id}
                           pendingLabel="Retrying…"
                           onClick={() => handleRetryPartition(p.partition_id)}
                           aria-label={`Retry partition ${p.partition_id}`}
-                          title={
-                            !run.stage_id
-                              ? 'Cannot retry because this run has no active stage.'
-                              : undefined
-                          }
                           className="rounded-full px-2.5 py-1 text-xs font-semibold"
                         >
                           Retry

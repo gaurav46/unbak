@@ -6,7 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
-  type FormEvent,
+  type SubmitEvent,
 } from 'react';
 import { useWindowVirtualizer } from '@tanstack/react-virtual';
 import {
@@ -32,6 +32,7 @@ import {
   useRotatePqcKeys,
   useUsers,
   useVerifyAuditLog,
+  type AuditSortOrder,
 } from '../api/hooks';
 import type { AuditEntry, PqcKeySummary, UserProfile } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
@@ -39,17 +40,24 @@ import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
+  FieldError,
+  FormErrorSummary,
+  FormField,
   OutlinedButton,
   Select,
   TextInput,
+  focusFieldById,
 } from '../components/FormControls';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { NotificationChannelsPanel } from '../components/NotificationChannelsPanel';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { ScrollableRegion } from '../components/ScrollableRegion';
 import { Tabs, type TabItem } from '../components/Tabs';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
+import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { triggerBlobDownload } from '../lib/export';
 import { formatTimestamp } from '../lib/format';
 import { shortFingerprint } from '../lib/pqcCommon';
@@ -59,6 +67,14 @@ import type { SecurityTab } from '../lib/router';
 const AUDIT_PAGE_SIZE = 100;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function formatActorLabel(actorId: string, username: string | null): string {
+  if (username) return username;
+  if (UUID_PATTERN.test(actorId)) {
+    return `${actorId.slice(0, 8)}…${actorId.slice(-4)}`;
+  }
+  return actorId;
+}
 
 const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'audit.export',
@@ -194,11 +210,15 @@ function formatMetadataEntries(metadata: unknown): Array<{ key: string; value: s
 export interface SecurityAuditScreenProps {
   selectedTab?: SecurityTab | null;
   onSelectTab?: (tab: SecurityTab) => void;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
 }
 
 export function SecurityAuditScreen({
   selectedTab: routeTab = null,
   onSelectTab,
+  onRegisterDirtyGuard,
+  onRequestNavigation,
 }: SecurityAuditScreenProps = {}) {
   const currentUser = useCurrentUser();
   const { hasPermission } = useSession();
@@ -231,8 +251,16 @@ export function SecurityAuditScreen({
       : (availableTabs[0]?.id ?? null);
 
   const handleSelectTab = (nextTab: SecurityTab) => {
-    setLocalTab(nextTab);
-    onSelectTab?.(nextTab);
+    if (nextTab === activeTab) return;
+    const apply = () => {
+      setLocalTab(nextTab);
+      onSelectTab?.(nextTab);
+    };
+    if (onRequestNavigation) {
+      onRequestNavigation(apply);
+    } else {
+      apply();
+    }
   };
 
   const pqcKeysQuery = usePqcKeys();
@@ -240,6 +268,7 @@ export function SecurityAuditScreen({
   const rolesQuery = useRoles(canReadRoles);
   const usersQuery = useUsers(canReadUsers);
   const [auditOffset, setAuditOffset] = useState(0);
+  const [sortOrder, setSortOrder] = useState<AuditSortOrder>('desc');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [actionFilter, setActionFilter] = useState('');
@@ -290,12 +319,14 @@ export function SecurityAuditScreen({
   const auditQuery = useAuditLog(canReadAudit && !dateRangeInvalid && !actorIdInvalid, {
     limit: AUDIT_PAGE_SIZE,
     offset: auditOffset,
+    order: sortOrder,
     ...activeFilters,
   });
   const exportAudit = useExportAuditLog();
   const serverVerify = useVerifyAuditLog();
 
   const [rotateReason, setRotateReason] = useState('');
+  const [rotateReasonError, setRotateReasonError] = useState<string | null>(null);
   const [rotateKem, setRotateKem] = useState(true);
   const [rotateSigning, setRotateSigning] = useState(true);
   const [confirmRotateOpen, setConfirmRotateOpen] = useState(false);
@@ -331,6 +362,7 @@ export function SecurityAuditScreen({
   const goToAuditOffset = (nextOffset: number) => {
     abortClientVerify();
     setAuditOffset(Math.max(0, nextOffset));
+    setSelectedEntry(null);
     setClientVerifyResult(null);
     setClientVerifyError(null);
   };
@@ -344,7 +376,9 @@ export function SecurityAuditScreen({
     setActorRoleFilter('');
     setActorIdFilter('');
     setResourceIdFilter('');
+    setSortOrder('desc');
     setAuditOffset(0);
+    setSelectedEntry(null);
     setClientVerifyResult(null);
     setClientVerifyError(null);
     setExportError(null);
@@ -355,16 +389,27 @@ export function SecurityAuditScreen({
     abortClientVerify();
     setter(value);
     setAuditOffset(0);
+    setSelectedEntry(null);
     setClientVerifyResult(null);
     setClientVerifyError(null);
     setExportError(null);
     setExportTruncatedNotice(null);
   };
 
+  const handleSortOrderChange = (nextOrder: AuditSortOrder) => {
+    abortClientVerify();
+    setSortOrder(nextOrder);
+    setAuditOffset(0);
+    setSelectedEntry(null);
+    setClientVerifyResult(null);
+    setClientVerifyError(null);
+  };
+
   const handleFilterByActor = useCallback((actorId: string) => {
     abortClientVerify();
     setActorIdFilter(actorId);
     setAuditOffset(0);
+    setSelectedEntry(null);
     setClientVerifyResult(null);
     setClientVerifyError(null);
     setExportError(null);
@@ -376,6 +421,7 @@ export function SecurityAuditScreen({
     setResourceFilter(resourceKind);
     setResourceIdFilter(resourceId);
     setAuditOffset(0);
+    setSelectedEntry(null);
     setClientVerifyResult(null);
     setClientVerifyError(null);
     setExportError(null);
@@ -426,11 +472,17 @@ export function SecurityAuditScreen({
     }
   };
 
-  const handleRotate = (e: FormEvent<HTMLFormElement>) => {
+  const handleRotate = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!rotateReason.trim() || (!rotateKem && !rotateSigning)) {
+    if (!rotateKem && !rotateSigning) {
       return;
     }
+    if (!rotateReason.trim()) {
+      setRotateReasonError('Rotation justification is required.');
+      focusFieldById('pqc-rotate-reason');
+      return;
+    }
+    setRotateReasonError(null);
     setRotateFeedback(null);
     setRotateModalError(null);
     setConfirmRotateOpen(true);
@@ -502,10 +554,12 @@ export function SecurityAuditScreen({
         return;
       }
       if (verifyAbortRef.current === controller) {
+        verifyAbortRef.current = null;
         setClientVerifyResult(null);
         setClientVerifyError(
           errorMessage(err, 'Client-side ML-DSA-65 signature verification failed.'),
         );
+        setIsVerifying(false);
       }
     } finally {
       if (verifyAbortRef.current === controller) {
@@ -547,7 +601,6 @@ export function SecurityAuditScreen({
     }
     return Array.from(seen).sort((a, b) => a.localeCompare(b));
   }, [rolesQuery.data, entries]);
-  const reversedEntries = useMemo(() => [...entries].reverse(), [entries]);
   const totalEntries = auditQuery.data?.total ?? entries.length;
   const effectiveOffset = auditQuery.data?.offset ?? auditOffset;
   const effectiveLimit = auditQuery.data?.limit ?? AUDIT_PAGE_SIZE;
@@ -627,7 +680,12 @@ export function SecurityAuditScreen({
             className="space-y-4"
             renderPanel={(tabId) => {
               if (tabId === 'notifications') {
-                return <NotificationChannelsPanel />;
+                return (
+                  <NotificationChannelsPanel
+                    onRegisterDirtyGuard={onRegisterDirtyGuard}
+                    onRequestNavigation={onRequestNavigation}
+                  />
+                );
               }
               if (tabId === 'pqc') {
                 return (
@@ -673,6 +731,7 @@ export function SecurityAuditScreen({
                     {canManageKeys && (
                       <>
                         <form
+                          noValidate
                           onSubmit={handleRotate}
                           aria-label="Rotate post-quantum keys"
                           className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3"
@@ -708,23 +767,27 @@ export function SecurityAuditScreen({
 
                           <div>
                             <div className="flex flex-wrap items-end gap-3">
-                              <div className="flex-1 min-w-[220px]">
-                                <label
-                                  htmlFor="pqc-rotate-reason"
-                                  className="block text-xs font-medium text-slate-700"
-                                >
-                                  Rotation justification (recorded in audit log)
-                                </label>
-                                <TextInput
-                                  id="pqc-rotate-reason"
-                                  type="text"
-                                  required
-                                  placeholder="Quarterly scheduled PQC key rotation"
-                                  value={rotateReason}
-                                  onChange={(e) => setRotateReason(e.target.value)}
-                                  className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
-                                />
-                              </div>
+                              <FormField
+                                id="pqc-rotate-reason"
+                                label="Rotation justification (recorded in audit log)"
+                                error={rotateReasonError}
+                                className="flex-1 min-w-[220px]"
+                              >
+                                {(controlProps) => (
+                                  <TextInput
+                                    {...controlProps}
+                                    type="text"
+                                    required
+                                    placeholder="Quarterly scheduled PQC key rotation"
+                                    value={rotateReason}
+                                    onChange={(e) => {
+                                      setRotateReason(e.target.value);
+                                      if (rotateReasonError) setRotateReasonError(null);
+                                    }}
+                                    className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+                                  />
+                                )}
+                              </FormField>
                               <ActionButton
                                 type="submit"
                                 tone="primary"
@@ -835,11 +898,7 @@ export function SecurityAuditScreen({
                               </p>
                             </div>
 
-                            {rotateModalError && (
-                              <div role="alert" className="text-xs text-rose-700">
-                                {rotateModalError}
-                              </div>
-                            )}
+                            <FormErrorSummary error={rotateModalError} />
 
                             <div className="flex justify-end gap-2 pt-1">
                               <OutlinedButton
@@ -973,6 +1032,10 @@ export function SecurityAuditScreen({
                             id="audit-filter-start-date"
                             type="date"
                             value={startDate}
+                            invalid={dateRangeInvalid}
+                            aria-describedby={
+                              dateRangeInvalid ? 'audit-filter-date-range-error' : undefined
+                            }
                             onChange={(e) => updateFilter(setStartDate)(e.target.value)}
                             className="h-9 w-full rounded-lg px-2.5 py-1 text-xs"
                           />
@@ -988,6 +1051,10 @@ export function SecurityAuditScreen({
                             id="audit-filter-end-date"
                             type="date"
                             value={endDate}
+                            invalid={dateRangeInvalid}
+                            aria-describedby={
+                              dateRangeInvalid ? 'audit-filter-date-range-error' : undefined
+                            }
                             onChange={(e) => updateFilter(setEndDate)(e.target.value)}
                             className="h-9 w-full rounded-lg px-2.5 py-1 text-xs"
                           />
@@ -1037,9 +1104,9 @@ export function SecurityAuditScreen({
                         </div>
                       </div>
 
-                      {/* Row 2: Actor, Actor role, Resource ID, Reset filters */}
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
-                        <div>
+                      {/* Row 2: Actor, Actor role, Resource ID, Sort order, Reset filters */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end">
+                        <div className="lg:col-span-3">
                           <label
                             htmlFor="audit-filter-actor"
                             className="block text-[11px] font-medium text-slate-600 mb-1"
@@ -1071,27 +1138,24 @@ export function SecurityAuditScreen({
                                 placeholder="Actor UUID"
                                 value={actorIdFilter}
                                 onChange={(e) => updateFilter(setActorIdFilter)(e.target.value)}
-                                aria-invalid={actorIdInvalid || undefined}
+                                invalid={actorIdInvalid}
                                 aria-describedby={
                                   actorIdInvalid ? 'audit-filter-actor-error' : undefined
                                 }
-                                className={`h-9 w-full rounded-lg px-2.5 py-1 text-xs font-mono ${
-                                  actorIdInvalid ? 'border-rose-600' : ''
-                                }`}
+                                className="h-9 w-full rounded-lg px-2.5 py-1 text-xs font-mono"
                               />
-                              {actorIdInvalid && (
-                                <p
-                                  id="audit-filter-actor-error"
-                                  role="alert"
-                                  className="mt-1 text-[11px] text-rose-700"
-                                >
-                                  Enter a valid actor UUID (8-4-4-4-12 hex format).
-                                </p>
-                              )}
+                              <FieldError
+                                id="audit-filter-actor-error"
+                                error={
+                                  actorIdInvalid
+                                    ? 'Enter a valid actor UUID (8-4-4-4-12 hex format).'
+                                    : null
+                                }
+                              />
                             </>
                           )}
                         </div>
-                        <div>
+                        <div className="lg:col-span-3">
                           <label
                             htmlFor="audit-filter-actor-role"
                             className="block text-[11px] font-medium text-slate-600 mb-1"
@@ -1112,7 +1176,7 @@ export function SecurityAuditScreen({
                             ))}
                           </Select>
                         </div>
-                        <div>
+                        <div className="lg:col-span-3">
                           <label
                             htmlFor="audit-filter-resource-id"
                             className="block text-[11px] font-medium text-slate-600 mb-1"
@@ -1128,12 +1192,33 @@ export function SecurityAuditScreen({
                             className="h-9 w-full rounded-lg px-2.5 py-1 text-xs font-mono"
                           />
                         </div>
-                        <div className="flex justify-end pb-1.5">
+                        <div className="lg:col-span-2">
+                          <label
+                            htmlFor="audit-filter-sort-order"
+                            className="block text-[11px] font-medium text-slate-600 mb-1"
+                          >
+                            Sort order
+                          </label>
+                          <Select
+                            id="audit-filter-sort-order"
+                            value={sortOrder}
+                            onChange={(e) =>
+                              handleSortOrderChange(e.target.value as AuditSortOrder)
+                            }
+                            className="h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+                          >
+                            <option value="desc">Newest first</option>
+                            <option value="asc">Oldest first</option>
+                          </Select>
+                        </div>
+                        <div className="lg:col-span-1 flex justify-end pb-1.5">
                           <button
                             type="button"
                             onClick={resetAuditFilters}
-                            disabled={!hasActiveFilters && auditOffset === 0}
-                            className="text-xs font-medium text-slate-600 hover:text-indigo-700 hover:underline disabled:opacity-50"
+                            disabled={
+                              !hasActiveFilters && auditOffset === 0 && sortOrder === 'desc'
+                            }
+                            className="text-xs font-medium text-slate-600 hover:text-indigo-700 hover:underline disabled:opacity-50 whitespace-nowrap"
                           >
                             Reset filters
                           </button>
@@ -1141,18 +1226,11 @@ export function SecurityAuditScreen({
                       </div>
                     </div>
 
-                    {dateRangeInvalid && (
-                      <div
-                        role="alert"
-                        className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2"
-                      >
-                        <AlertTriangle
-                          className="h-4 w-4 shrink-0 text-rose-700"
-                          aria-hidden="true"
-                        />
-                        <span>Start date must be on or before end date.</span>
-                      </div>
-                    )}
+                    <FieldError
+                      id="audit-filter-date-range-error"
+                      error={dateRangeInvalid ? 'Start date must be on or before end date.' : null}
+                      className="mt-3"
+                    />
 
                     {exportError && (
                       <div
@@ -1282,9 +1360,7 @@ export function SecurityAuditScreen({
                       <AsyncSection
                         isLoading={auditQuery.isLoading}
                         error={auditQuery.error}
-                        isEmpty={
-                          !dateRangeInvalid && !actorIdInvalid && reversedEntries.length === 0
-                        }
+                        isEmpty={!dateRangeInvalid && !actorIdInvalid && entries.length === 0}
                         onRetry={() => void auditQuery.refetch()}
                         isRetrying={auditQuery.isFetching}
                         loadingLabel="Loading audit log…"
@@ -1321,7 +1397,8 @@ export function SecurityAuditScreen({
                         {!dateRangeInvalid && !actorIdInvalid && (
                           <div className="space-y-3">
                             <AuditEntriesList
-                              entries={reversedEntries}
+                              entries={entries}
+                              usersById={usersById}
                               verifiedBySeq={clientVerifyResult?.bySeq}
                               selectedEntryId={selectedEntry?.id ?? null}
                               onSelectEntry={handleSelectEntry}
@@ -1334,8 +1411,9 @@ export function SecurityAuditScreen({
                               >
                                 <span>
                                   Page <strong>{currentPage}</strong> of{' '}
-                                  <strong>{totalPages}</strong> · Showing {rangeStart}–{rangeEnd} of{' '}
-                                  {totalEntries} entries
+                                  <strong>{totalPages}</strong> · Showing{' '}
+                                  {sortOrder === 'desc' ? 'newest' : 'oldest'} {rangeStart}–
+                                  {rangeEnd} of {totalEntries} entries
                                 </span>
                                 <div className="flex flex-wrap items-center gap-1.5">
                                   <OutlinedButton
@@ -1343,7 +1421,7 @@ export function SecurityAuditScreen({
                                     onClick={() => goToAuditOffset(0)}
                                     className="min-h-9 rounded-full px-3 py-1 font-semibold"
                                   >
-                                    First
+                                    {sortOrder === 'desc' ? 'Newest' : 'Oldest'}
                                   </OutlinedButton>
                                   <OutlinedButton
                                     disabled={effectiveOffset === 0}
@@ -1352,7 +1430,7 @@ export function SecurityAuditScreen({
                                     }
                                     className="min-h-9 rounded-full px-3 py-1 font-semibold"
                                   >
-                                    Previous
+                                    {sortOrder === 'desc' ? 'Newer' : 'Previous'}
                                   </OutlinedButton>
                                   <OutlinedButton
                                     disabled={!hasMore}
@@ -1361,14 +1439,14 @@ export function SecurityAuditScreen({
                                     }
                                     className="min-h-9 rounded-full px-3 py-1 font-semibold"
                                   >
-                                    Next
+                                    {sortOrder === 'desc' ? 'Older' : 'Next'}
                                   </OutlinedButton>
                                   <OutlinedButton
                                     disabled={!hasMore}
                                     onClick={() => goToAuditOffset(lastPageOffset)}
                                     className="min-h-9 rounded-full px-3 py-1 font-semibold"
                                   >
-                                    Latest
+                                    {sortOrder === 'desc' ? 'Oldest' : 'Newest'}
                                   </OutlinedButton>
                                 </div>
                               </nav>
@@ -1381,6 +1459,7 @@ export function SecurityAuditScreen({
                     {selectedEntry && (
                       <div className="lg:col-span-5 lg:sticky lg:top-4">
                         <AuditEventDetailDrawer
+                          key={selectedEntry.id}
                           entry={selectedEntry}
                           actorUsername={
                             selectedEntry.actor_id
@@ -1408,11 +1487,13 @@ const AUDIT_VIRTUALIZE_THRESHOLD = 40;
 
 const AuditEntriesList = memo(function AuditEntriesList({
   entries,
+  usersById,
   verifiedBySeq,
   selectedEntryId,
   onSelectEntry,
 }: {
   entries: readonly AuditEntry[];
+  usersById: ReadonlyMap<string, Pick<UserProfile, 'id' | 'username' | 'display_name' | 'roles'>>;
   verifiedBySeq: ReadonlyMap<number, boolean> | undefined;
   selectedEntryId: string | null;
   onSelectEntry: (entry: AuditEntry, trigger: HTMLButtonElement) => void;
@@ -1421,6 +1502,7 @@ const AuditEntriesList = memo(function AuditEntriesList({
     return (
       <VirtualizedAuditEntriesList
         entries={entries}
+        usersById={usersById}
         verifiedBySeq={verifiedBySeq}
         selectedEntryId={selectedEntryId}
         onSelectEntry={onSelectEntry}
@@ -1434,6 +1516,7 @@ const AuditEntriesList = memo(function AuditEntriesList({
         <AuditEntryRow
           key={entry.id}
           entry={entry}
+          actorUsername={entry.actor_id ? (usersById.get(entry.actor_id)?.username ?? null) : null}
           verifiedLocally={verifiedBySeq?.get(entry.seq)}
           selected={selectedEntryId === entry.id}
           onSelect={onSelectEntry}
@@ -1445,11 +1528,13 @@ const AuditEntriesList = memo(function AuditEntriesList({
 
 const VirtualizedAuditEntriesList = memo(function VirtualizedAuditEntriesList({
   entries,
+  usersById,
   verifiedBySeq,
   selectedEntryId,
   onSelectEntry,
 }: {
   entries: readonly AuditEntry[];
+  usersById: ReadonlyMap<string, Pick<UserProfile, 'id' | 'username' | 'display_name' | 'roles'>>;
   verifiedBySeq: ReadonlyMap<number, boolean> | undefined;
   selectedEntryId: string | null;
   onSelectEntry: (entry: AuditEntry, trigger: HTMLButtonElement) => void;
@@ -1492,6 +1577,9 @@ const VirtualizedAuditEntriesList = memo(function VirtualizedAuditEntriesList({
           >
             <AuditEntryRow
               entry={entry}
+              actorUsername={
+                entry.actor_id ? (usersById.get(entry.actor_id)?.username ?? null) : null
+              }
               verifiedLocally={verifiedBySeq?.get(entry.seq)}
               selected={selectedEntryId === entry.id}
               onSelect={onSelectEntry}
@@ -1505,11 +1593,13 @@ const VirtualizedAuditEntriesList = memo(function VirtualizedAuditEntriesList({
 
 const AuditEntryRow = memo(function AuditEntryRow({
   entry,
+  actorUsername,
   verifiedLocally,
   selected,
   onSelect,
 }: {
   entry: AuditEntry;
+  actorUsername: string | null;
   verifiedLocally: boolean | undefined;
   selected: boolean;
   onSelect: (entry: AuditEntry, trigger: HTMLButtonElement) => void;
@@ -1555,7 +1645,7 @@ const AuditEntryRow = memo(function AuditEntryRow({
                 className="font-mono text-slate-800 truncate max-w-[180px]"
                 title={entry.actor_id}
               >
-                {entry.actor_id}
+                {formatActorLabel(entry.actor_id, actorUsername)}
               </span>
             </span>
           )}
@@ -1686,9 +1776,12 @@ function AuditEventDetailDrawer({
   onFilterByActor: (actorId: string) => void;
   onFilterByResource: (resourceKind: string, resourceId: string) => void;
 }) {
+  const announce = useLiveAnnounce();
   const drawerRef = useRef<HTMLElement>(null);
   const [copiedField, setCopiedField] = useState<'json' | 'actor_id' | 'resource_id' | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
     drawerRef.current?.focus();
@@ -1705,7 +1798,9 @@ function AuditEventDetailDrawer({
   }, [onClose]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
@@ -1713,19 +1808,48 @@ function AuditEventDetailDrawer({
   }, []);
 
   const copyText = async (field: 'json' | 'actor_id' | 'resource_id', value: string) => {
+    const fieldLabel =
+      field === 'json' ? 'Audit event JSON' : field === 'actor_id' ? 'Actor ID' : 'Resource ID';
+    const failureMsg = `Clipboard unavailable. Select and copy the ${fieldLabel.toLowerCase()} manually from the details below.`;
+    const successMsg = `${fieldLabel} copied to clipboard.`;
+
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+
+    const writeText =
+      typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function'
+        ? navigator.clipboard.writeText.bind(navigator.clipboard)
+        : null;
+
+    if (!writeText) {
+      setCopiedField(null);
+      setCopyError(failureMsg);
+      announce(failureMsg);
+      return;
+    }
+
     try {
-      await navigator.clipboard.writeText(value);
-      setCopiedField(field);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = window.setTimeout(() => {
+      await writeText(value);
+    } catch {
+      if (!mountedRef.current) return;
+      setCopiedField(null);
+      setCopyError(failureMsg);
+      announce(failureMsg);
+      return;
+    }
+
+    if (!mountedRef.current) return;
+    setCopyError(null);
+    setCopiedField(field);
+    announce(successMsg);
+    copyTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) {
         setCopiedField(null);
         copyTimerRef.current = null;
-      }, 2000);
-    } catch {
-      // Clipboard API may be unavailable in restricted contexts.
-    }
+      }
+    }, 2000);
   };
 
   const hasMetadata =
@@ -1777,6 +1901,15 @@ function AuditEventDetailDrawer({
 
       {/* Drawer Body */}
       <div className="p-4 space-y-4 text-xs">
+        {copyError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 flex items-start gap-2"
+          >
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
+            <span>{copyError}</span>
+          </div>
+        )}
         <div className="space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="font-mono font-bold text-slate-900">
@@ -1908,12 +2041,18 @@ function AuditEventDetailDrawer({
             Event Metadata
           </h4>
           {formattedMetadata ? (
-            <pre
-              data-testid="audit-event-metadata-json"
-              className="bg-slate-50 border border-slate-200 rounded-lg p-3 font-mono text-[11px] text-slate-800 overflow-x-auto leading-relaxed"
+            <ScrollableRegion
+              axis="x"
+              ariaLabel="Audit event metadata JSON"
+              className="bg-slate-50 border border-slate-200 rounded-lg p-3"
             >
-              {formattedMetadata}
-            </pre>
+              <pre
+                data-testid="audit-event-metadata-json"
+                className="font-mono text-[11px] text-slate-800 leading-relaxed"
+              >
+                {formattedMetadata}
+              </pre>
+            </ScrollableRegion>
           ) : (
             <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
               No event metadata recorded.

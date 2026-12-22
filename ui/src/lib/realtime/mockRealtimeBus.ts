@@ -55,6 +55,8 @@ export function canUserReceiveEvent(
     case 'sample_unmasked':
       return hasAny('audit:read', 'samples:unmask');
     case 'key_created':
+    case 'key_updated':
+    case 'key_deleted':
     case 'key_rotated':
       return hasAny('keys:read', 'keys:manage', 'audit:read');
     case 'user_created':
@@ -66,6 +68,11 @@ export function canUserReceiveEvent(
     case 'role_updated':
     case 'role_deleted':
       return hasAny('users:manage', 'roles:manage', 'audit:read');
+    case 'notification_channel_created':
+    case 'notification_channel_updated':
+    case 'notification_channel_deleted':
+    case 'notification_delivery_recorded':
+      return has('notifications:manage');
     default:
       return has('catalog:read');
   }

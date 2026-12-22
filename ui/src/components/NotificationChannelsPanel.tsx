@@ -1,4 +1,12 @@
-import { Fragment, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type SubmitEvent,
+} from 'react';
 import {
   AlertTriangle,
   Bell,
@@ -37,11 +45,25 @@ import type {
   PolicyEnvironment,
   RealtimeEventKind,
 } from '../api/types';
-import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
+import { AsyncSection } from './AsyncSection';
+import { CreateSecretDialog } from './CreateSecretDialog';
+import { EmptyState } from './EmptyState';
+import {
+  ActionButton,
+  Checkbox,
+  FieldError,
+  FormField,
+  OutlinedButton,
+  Select,
+  Switch,
+  TextInput,
+  focusFieldById,
+} from './FormControls';
+import { InlineConfirmAction } from './InlineConfirmAction';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
-import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
 import { useSession } from '../context/SessionContext';
+import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '../lib/dirtyGuard';
 import { formatTimestamp } from '../lib/format';
 
 interface EventOption {
@@ -199,17 +221,51 @@ function deliveryStatusBadge(delivery: NotificationDelivery): {
   };
 }
 
-export function NotificationChannelsPanel() {
+const DEFAULT_CHANNEL_EVENTS: readonly RealtimeEventKind[] = [
+  'run_failed',
+  'schema_drift_detected',
+];
+
+interface ChannelFormSnapshot {
+  kind: NotificationChannelKind;
+  name: string;
+  url: string;
+  secretId: string;
+  enabled: boolean;
+  events: readonly RealtimeEventKind[];
+  environments: readonly PolicyEnvironment[];
+  pipelineIds: readonly string[];
+}
+
+export interface NotificationChannelsPanelProps {
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
+}
+
+export function NotificationChannelsPanel({
+  onRegisterDirtyGuard,
+  onRequestNavigation,
+}: NotificationChannelsPanelProps = {}) {
   const { hasPermission } = useSession();
   const canReadKeys = hasPermission('keys:read');
+  const canManageKeys = hasPermission('keys:manage');
   const canReadCatalog = hasPermission('catalog:read');
 
   const channelsQuery = useNotificationChannels(true);
   const keysQuery = useKeys(canReadKeys);
   const pipelinesQuery = usePipelines(canReadCatalog);
   const [deliveryChannelFilter, setDeliveryChannelFilter] = useState('');
+
+  const channels = useMemo(() => channelsQuery.data ?? [], [channelsQuery.data]);
+  const effectiveDeliveryChannelFilter =
+    channelsQuery.isSuccess &&
+    deliveryChannelFilter &&
+    !channels.some((channel) => channel.id === deliveryChannelFilter)
+      ? ''
+      : deliveryChannelFilter;
+
   const deliveriesQuery = useNotificationDeliveries(true, {
-    ...(deliveryChannelFilter ? { channel_id: deliveryChannelFilter } : {}),
+    ...(effectiveDeliveryChannelFilter ? { channel_id: effectiveDeliveryChannelFilter } : {}),
     limit: 50,
   });
 
@@ -220,21 +276,27 @@ export function NotificationChannelsPanel() {
   const retryDelivery = useRetryNotificationDelivery();
 
   const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const configuredChannelsHeadingRef = useRef<HTMLHeadingElement | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editBaseline, setEditBaseline] = useState<ChannelFormSnapshot | null>(null);
   const [kind, setKind] = useState<NotificationChannelKind>('slack_webhook');
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
   const [secretId, setSecretId] = useState('');
   const [enabled, setEnabled] = useState(true);
   const [selectedEvents, setSelectedEvents] = useState<RealtimeEventKind[]>([
-    'run_failed',
-    'schema_drift_detected',
+    ...DEFAULT_CHANNEL_EVENTS,
   ]);
   const [selectedEnvironments, setSelectedEnvironments] = useState<PolicyEnvironment[]>([]);
   const [selectedPipelineIds, setSelectedPipelineIds] = useState<string[]>([]);
   const [showMoreEvents, setShowMoreEvents] = useState(false);
 
+  const [fieldErrors, setFieldErrors] = useState<{
+    name?: string;
+    url?: string;
+    events?: string;
+  }>({});
   const [formFeedback, setFormFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
     null,
   );
@@ -248,51 +310,273 @@ export function NotificationChannelsPanel() {
   } | null>(null);
   const [testingChannelId, setTestingChannelId] = useState<string | null>(null);
   const [togglingChannelId, setTogglingChannelId] = useState<string | null>(null);
+  const [deletingChannelId, setDeletingChannelId] = useState<string | null>(null);
   const [retryingDeliveryId, setRetryingDeliveryId] = useState<string | null>(null);
   const [expandedDeliveryId, setExpandedDeliveryId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [createSecretOpen, setCreateSecretOpen] = useState(false);
 
-  const channels = channelsQuery.data ?? [];
   const deliveries = deliveriesQuery.data ?? [];
   const secrets = keysQuery.data ?? [];
+  const webhookSigningSecrets = secrets.filter((sec) => sec.purpose === 'webhook_signing');
+  const trimmedSecretId = secretId.trim();
+  const hasSelectedSecretInList =
+    trimmedSecretId === '' || webhookSigningSecrets.some((sec) => sec.id === trimmedSecretId);
+  const legacySelectedSecret = !hasSelectedSecretInList
+    ? secrets.find((sec) => sec.id === trimmedSecretId)
+    : undefined;
   const pipelines = useMemo(() => pipelinesQuery.data ?? [], [pipelinesQuery.data]);
   const pipelineNameById = useMemo(
     () => new Map(pipelines.map((pipeline) => [pipeline.id, pipeline.name])),
     [pipelines],
   );
+  const filteredChannelName = useMemo(
+    () => channels.find((ch) => ch.id === effectiveDeliveryChannelFilter)?.name ?? null,
+    [channels, effectiveDeliveryChannelFilter],
+  );
 
-  const resetFormToNew = () => {
+  const resetFormFields = useCallback(() => {
     setEditingId(null);
+    setEditBaseline(null);
     setKind('slack_webhook');
     setName('');
     setUrl('');
     setSecretId('');
     setEnabled(true);
-    setSelectedEvents(['run_failed', 'schema_drift_detected']);
+    setSelectedEvents([...DEFAULT_CHANNEL_EVENTS]);
     setSelectedEnvironments([]);
     setSelectedPipelineIds([]);
+    setFieldErrors({});
+  }, []);
+
+  const resetFormToNewRaw = useCallback(() => {
+    resetFormFields();
     setFormFeedback(null);
     nameInputRef.current?.focus();
-  };
+  }, [resetFormFields]);
 
-  const loadChannelForEdit = (channel: NotificationChannel) => {
+  const loadChannelForEditRaw = useCallback((channel: NotificationChannel) => {
+    const baseline: ChannelFormSnapshot = {
+      kind: channel.kind,
+      name: channel.name,
+      url: channel.url,
+      secretId: channel.secret_id ?? '',
+      enabled: channel.enabled,
+      events: [...channel.events],
+      environments: [...(channel.environments ?? [])],
+      pipelineIds: [...(channel.pipeline_ids ?? [])],
+    };
     setEditingId(channel.id);
-    setKind(channel.kind);
-    setName(channel.name);
-    setUrl(channel.url);
-    setSecretId(channel.secret_id ?? '');
-    setEnabled(channel.enabled);
-    setSelectedEvents([...channel.events]);
-    setSelectedEnvironments([...(channel.environments ?? [])]);
-    setSelectedPipelineIds([...(channel.pipeline_ids ?? [])]);
+    setEditBaseline(baseline);
+    setKind(baseline.kind);
+    setName(baseline.name);
+    setUrl(baseline.url);
+    setSecretId(baseline.secretId);
+    setEnabled(baseline.enabled);
+    setSelectedEvents([...baseline.events]);
+    setSelectedEnvironments([...baseline.environments]);
+    setSelectedPipelineIds([...baseline.pipelineIds]);
     if (channel.events.some((ev) => ADDITIONAL_EVENT_OPTIONS.some((opt) => opt.kind === ev))) {
       setShowMoreEvents(true);
     }
+    setFieldErrors({});
     setFormFeedback(null);
     nameInputRef.current?.focus();
+  }, []);
+
+  const guardAction = (action: () => void) => {
+    if (onRequestNavigation) {
+      onRequestNavigation(action);
+    } else {
+      action();
+    }
   };
 
+  const resetFormToNew = () => {
+    guardAction(resetFormToNewRaw);
+  };
+
+  const loadChannelForEdit = (channel: NotificationChannel) => {
+    if (editingId === channel.id) {
+      nameInputRef.current?.focus();
+      return;
+    }
+    guardAction(() => loadChannelForEditRaw(channel));
+  };
+
+  const isDirty = useMemo(() => {
+    const baseline: ChannelFormSnapshot = editBaseline ?? {
+      kind: 'slack_webhook',
+      name: '',
+      url: '',
+      secretId: '',
+      enabled: true,
+      events: DEFAULT_CHANNEL_EVENTS,
+      environments: [],
+      pipelineIds: [],
+    };
+    return (
+      kind !== baseline.kind ||
+      name !== baseline.name ||
+      url !== baseline.url ||
+      secretId !== baseline.secretId ||
+      enabled !== baseline.enabled ||
+      !sameStringSet(selectedEvents, baseline.events) ||
+      !sameStringSet(selectedEnvironments, baseline.environments) ||
+      !sameStringSet(selectedPipelineIds, baseline.pipelineIds)
+    );
+  }, [
+    editBaseline,
+    kind,
+    name,
+    url,
+    secretId,
+    enabled,
+    selectedEvents,
+    selectedEnvironments,
+    selectedPipelineIds,
+  ]);
+
+  const saveDisabledReason = useMemo(() => {
+    if (!name.trim()) return 'Channel name is required.';
+    if (!url.trim().startsWith('https://')) {
+      return 'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
+    }
+    if (selectedEvents.length === 0) return 'Select at least one subscribed event.';
+    return undefined;
+  }, [name, url, selectedEvents.length]);
+  const canSave = saveDisabledReason === undefined;
+
+  const validateChannelFields = useCallback((): string | null => {
+    const trimmedName = name.trim();
+    const trimmedUrl = url.trim();
+    const nextFieldErrors: { name?: string; url?: string; events?: string } = {};
+    if (!trimmedName) {
+      nextFieldErrors.name = 'Channel name is required.';
+    }
+    if (!trimmedUrl.startsWith('https://')) {
+      nextFieldErrors.url =
+        'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
+    }
+    if (selectedEvents.length === 0) {
+      nextFieldErrors.events = 'Select at least one subscribed event.';
+    }
+    if (nextFieldErrors.name || nextFieldErrors.url || nextFieldErrors.events) {
+      setFieldErrors(nextFieldErrors);
+      if (nextFieldErrors.name) {
+        focusFieldById('notif-channel-name');
+        return nextFieldErrors.name;
+      }
+      if (nextFieldErrors.url) {
+        focusFieldById('notif-channel-url');
+        return nextFieldErrors.url;
+      }
+      focusFieldById(`notif-event-${PRIMARY_EVENT_OPTIONS[0]!.kind}`);
+      return nextFieldErrors.events!;
+    }
+    setFieldErrors({});
+    return null;
+  }, [name, url, selectedEvents.length]);
+
+  const saveChannelAsync = useCallback(async () => {
+    setFormFeedback(null);
+
+    const validationError = validateChannelFields();
+    if (validationError) {
+      throw new Error(validationError);
+    }
+
+    const trimmedName = name.trim();
+    const trimmedUrl = url.trim();
+    const effectiveSecretId =
+      kind === 'generic_webhook' && trimmedSecretId ? trimmedSecretId : null;
+
+    if (editingId) {
+      await updateChannel.mutateAsync({
+        id: editingId,
+        body: {
+          name: trimmedName,
+          kind,
+          url: trimmedUrl,
+          events: selectedEvents,
+          pipeline_ids: selectedPipelineIds,
+          environments: selectedEnvironments,
+          enabled,
+          secret_id: effectiveSecretId,
+        },
+      });
+      setFormFeedback({ kind: 'ok', text: `Updated alert channel "${trimmedName}".` });
+      resetFormFields();
+    } else {
+      await createChannel.mutateAsync({
+        name: trimmedName,
+        kind,
+        url: trimmedUrl,
+        events: selectedEvents,
+        pipeline_ids: selectedPipelineIds,
+        environments: selectedEnvironments,
+        enabled,
+        secret_id: effectiveSecretId,
+      });
+      setFormFeedback({ kind: 'ok', text: `Saved alert channel "${trimmedName}".` });
+      resetFormFields();
+    }
+  }, [
+    validateChannelFields,
+    name,
+    url,
+    selectedEvents,
+    kind,
+    trimmedSecretId,
+    editingId,
+    updateChannel,
+    selectedPipelineIds,
+    selectedEnvironments,
+    enabled,
+    createChannel,
+    resetFormFields,
+  ]);
+
+  const saveChannelRef = useRef(saveChannelAsync);
+  const discardChannelRef = useRef(resetFormToNewRaw);
+
+  useEffect(() => {
+    saveChannelRef.current = saveChannelAsync;
+    discardChannelRef.current = resetFormToNewRaw;
+  }, [saveChannelAsync, resetFormToNewRaw]);
+
+  const channelLabel = editBaseline?.name ?? (name.trim() || 'this alert channel');
+
+  useEffect(() => {
+    if (!onRegisterDirtyGuard) return;
+    if (!isDirty) {
+      onRegisterDirtyGuard(null);
+      return;
+    }
+    onRegisterDirtyGuard({
+      title: editingId ? 'Unsaved alert channel changes' : 'Unsaved alert channel',
+      description: editingId ? (
+        <>
+          You have unsaved edits on <strong>{channelLabel}</strong>. Save them, discard them, or
+          stay on this channel?
+        </>
+      ) : (
+        <>
+          You have unsaved details for <strong>{channelLabel}</strong>. Save them, discard them, or
+          stay on this form?
+        </>
+      ),
+      saveLabel: 'Save & continue',
+      canSave,
+      saveDisabledReason,
+      discard: () => discardChannelRef.current(),
+      save: () => saveChannelRef.current(),
+    });
+    return () => onRegisterDirtyGuard(null);
+  }, [isDirty, onRegisterDirtyGuard, editingId, channelLabel, canSave, saveDisabledReason]);
+
   const toggleEvent = (eventKind: RealtimeEventKind) => {
+    setFieldErrors((prev) => (prev.events ? { ...prev, events: undefined } : prev));
     setSelectedEvents((prev) =>
       prev.includes(eventKind) ? prev.filter((item) => item !== eventKind) : [...prev, eventKind],
     );
@@ -312,72 +596,14 @@ export function NotificationChannelsPanel() {
     );
   };
 
-  const handleSubmit = async (ev: FormEvent) => {
+  const handleSubmit = async (ev: SubmitEvent<HTMLFormElement>) => {
     ev.preventDefault();
     setFormFeedback(null);
-
-    const trimmedName = name.trim();
-    const trimmedUrl = url.trim();
-    if (!trimmedName) {
-      setFormFeedback({ kind: 'err', text: 'Channel name is required.' });
+    if (validateChannelFields()) {
       return;
     }
-    if (!trimmedUrl.startsWith('https://')) {
-      setFormFeedback({
-        kind: 'err',
-        text: 'Endpoint URL must start with https:// (plain HTTP is blocked in production).',
-      });
-      return;
-    }
-    if (selectedEvents.length === 0) {
-      setFormFeedback({ kind: 'err', text: 'Select at least one subscribed event.' });
-      return;
-    }
-
-    const effectiveSecretId = kind === 'generic_webhook' && secretId ? secretId : null;
-
     try {
-      if (editingId) {
-        await updateChannel.mutateAsync({
-          id: editingId,
-          body: {
-            name: trimmedName,
-            kind,
-            url: trimmedUrl,
-            events: selectedEvents,
-            pipeline_ids: selectedPipelineIds,
-            environments: selectedEnvironments,
-            enabled,
-            secret_id: effectiveSecretId,
-          },
-        });
-        setFormFeedback({ kind: 'ok', text: `Updated alert channel "${trimmedName}".` });
-        setEditingId(null);
-        setName('');
-        setUrl('');
-        setSecretId('');
-        setSelectedEvents(['run_failed', 'schema_drift_detected']);
-        setSelectedEnvironments([]);
-        setSelectedPipelineIds([]);
-      } else {
-        await createChannel.mutateAsync({
-          name: trimmedName,
-          kind,
-          url: trimmedUrl,
-          events: selectedEvents,
-          pipeline_ids: selectedPipelineIds,
-          environments: selectedEnvironments,
-          enabled,
-          secret_id: effectiveSecretId,
-        });
-        setFormFeedback({ kind: 'ok', text: `Saved alert channel "${trimmedName}".` });
-        setName('');
-        setUrl('');
-        setSecretId('');
-        setSelectedEvents(['run_failed', 'schema_drift_detected']);
-        setSelectedEnvironments([]);
-        setSelectedPipelineIds([]);
-      }
+      await saveChannelAsync();
     } catch (err) {
       setFormFeedback({ kind: 'err', text: errorMessage(err) });
     }
@@ -427,15 +653,22 @@ export function NotificationChannelsPanel() {
 
   const handleDelete = async (channel: NotificationChannel) => {
     setChannelFeedback(null);
+    setDeletingChannelId(channel.id);
     try {
       await deleteChannel.mutateAsync(channel.id);
       if (editingId === channel.id) {
-        resetFormToNew();
+        resetFormToNewRaw();
+      }
+      if (deliveryChannelFilter === channel.id) {
+        setDeliveryChannelFilter('');
       }
       setConfirmDeleteId(null);
       setChannelFeedback({ kind: 'ok', text: `Deleted alert channel "${channel.name}".` });
     } catch (err) {
       setChannelFeedback({ kind: 'err', text: errorMessage(err) });
+      throw err;
+    } finally {
+      setDeletingChannelId(null);
     }
   };
 
@@ -476,7 +709,13 @@ export function NotificationChannelsPanel() {
         >
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <h2 className="text-base font-semibold text-slate-900">Configured Channels</h2>
+              <h2
+                ref={configuredChannelsHeadingRef}
+                tabIndex={-1}
+                className="text-base font-semibold text-slate-900 focus:outline-none"
+              >
+                Configured Channels
+              </h2>
               <p className="text-xs text-slate-600 mt-0.5">
                 Outbound Slack and HTTPS webhook targets dispatched even when no browser is open.
               </p>
@@ -497,33 +736,33 @@ export function NotificationChannelsPanel() {
             onDismiss={() => setChannelFeedback(null)}
           />
 
-          {channelsQuery.isLoading ? (
-            <LoadingStatus className="text-xs text-slate-600">
-              Loading alert channels…
-            </LoadingStatus>
-          ) : channelsQuery.isError ? (
-            <QueryErrorBanner
-              title="Could not load alert channels"
-              error={channelsQuery.error}
-              onRetry={() => void channelsQuery.refetch()}
-            />
-          ) : channels.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 px-5 py-8 text-center">
-              <Bell className="mx-auto h-6 w-6 text-slate-400" aria-hidden="true" />
-              <p className="mt-2 text-sm font-medium text-slate-800">No alert channels yet</p>
-              <p className="mt-1 text-xs text-slate-500">
-                Add a Slack incoming webhook or HMAC-signed HTTPS endpoint on the right to receive
-                real-time run failure, schema drift, and approval alerts.
-              </p>
-            </div>
-          ) : (
+          <AsyncSection
+            isLoading={channelsQuery.isLoading}
+            error={channelsQuery.isError ? channelsQuery.error : undefined}
+            isEmpty={channels.length === 0}
+            onRetry={() => void channelsQuery.refetch()}
+            isRetrying={channelsQuery.isFetching}
+            loadingLabel="Loading alert channels…"
+            errorTitle="Could not load alert channels"
+            empty={
+              <EmptyState
+                icon={Bell}
+                title="No alert channels yet"
+                description="Add a Slack incoming webhook or HMAC-signed HTTPS endpoint on the right to receive real-time run failure, schema drift, and approval alerts."
+                surface="plain"
+                compact
+              />
+            }
+          >
             <ul className="space-y-3" aria-label="Configured alert channels list">
               {channels.map((channel) => {
                 const isSlack = channel.kind === 'slack_webhook';
                 const isTesting = testingChannelId === channel.id;
                 const isToggling = togglingChannelId === channel.id;
+                const isDeleting = deletingChannelId === channel.id && deleteChannel.isPending;
                 const isEditing = editingId === channel.id;
                 const isConfirmingDelete = confirmDeleteId === channel.id;
+                const isRowLockedForDelete = isConfirmingDelete || isDeleting;
 
                 return (
                   <li
@@ -611,24 +850,13 @@ export function NotificationChannelsPanel() {
                       </div>
 
                       <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={channel.enabled}
+                        <Switch
+                          size="md"
+                          checked={channel.enabled}
                           aria-label={`Enable ${channel.name}`}
-                          disabled={isToggling}
+                          disabled={isToggling || isRowLockedForDelete}
                           onClick={() => void handleToggleEnabled(channel)}
-                          className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50 ${
-                            channel.enabled ? 'bg-indigo-600' : 'bg-slate-300'
-                          }`}
-                        >
-                          <span
-                            aria-hidden="true"
-                            className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform ${
-                              channel.enabled ? 'translate-x-5' : 'translate-x-0'
-                            }`}
-                          />
-                        </button>
+                        />
                       </div>
                     </div>
 
@@ -640,7 +868,7 @@ export function NotificationChannelsPanel() {
                       <div className="flex flex-wrap items-center gap-1.5">
                         <OutlinedButton
                           className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs"
-                          disabled={isTesting}
+                          disabled={isTesting || isRowLockedForDelete}
                           onClick={() => void handleSendTest(channel)}
                         >
                           <Send className="h-3 w-3" aria-hidden="true" />
@@ -648,45 +876,41 @@ export function NotificationChannelsPanel() {
                         </OutlinedButton>
                         <OutlinedButton
                           className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs"
+                          disabled={isRowLockedForDelete}
                           onClick={() => loadChannelForEdit(channel)}
                         >
                           <Edit3 className="h-3 w-3" aria-hidden="true" />
                           Edit
                         </OutlinedButton>
-                        {isConfirmingDelete ? (
-                          <div className="inline-flex items-center gap-1">
-                            <ActionButton
-                              tone="danger"
-                              className="rounded-lg px-2.5 py-1.5 text-xs"
-                              disabled={deleteChannel.isPending}
-                              onClick={() => void handleDelete(channel)}
-                            >
-                              Confirm delete
-                            </ActionButton>
-                            <OutlinedButton
-                              className="rounded-lg px-2.5 py-1.5 text-xs"
-                              onClick={() => setConfirmDeleteId(null)}
-                            >
-                              Cancel
-                            </OutlinedButton>
-                          </div>
-                        ) : (
-                          <OutlinedButton
-                            className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs"
-                            aria-label={`Delete ${channel.name}`}
-                            onClick={() => setConfirmDeleteId(channel.id)}
-                          >
+                        <InlineConfirmAction
+                          confirming={isConfirmingDelete}
+                          onConfirmingChange={(next) =>
+                            setConfirmDeleteId(next ? channel.id : null)
+                          }
+                          triggerLabel="Delete"
+                          triggerIcon={
                             <Trash2 className="h-3 w-3 text-rose-600" aria-hidden="true" />
-                            Delete
-                          </OutlinedButton>
-                        )}
+                          }
+                          triggerDisabled={isTesting || isToggling || isDeleting}
+                          confirmLabel="Confirm delete"
+                          confirmPendingLabel="Deleting…"
+                          cancelLabel="Cancel"
+                          confirmGroupLabel={`Confirm delete ${channel.name}`}
+                          pending={isDeleting}
+                          onConfirm={() => handleDelete(channel)}
+                          fallbackFocusRef={configuredChannelsHeadingRef}
+                          triggerClassName="inline-flex items-center gap-1 rounded-lg border border-outline bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                          confirmClassName="rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                          cancelClassName="rounded-lg border border-outline bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                          confirmGroupClassName="inline-flex items-center gap-1"
+                        />
                       </div>
                     </div>
                   </li>
                 );
               })}
             </ul>
-          )}
+          </AsyncSection>
         </section>
 
         {/* Right 5 columns: New / Edit Alert Channel Form */}
@@ -744,92 +968,194 @@ export function NotificationChannelsPanel() {
               </div>
             </fieldset>
 
-            <div className="space-y-1.5">
-              <label
-                htmlFor="notif-channel-name"
-                className="block text-xs font-semibold text-slate-700"
-              >
-                Name
-              </label>
-              <TextInput
-                ref={nameInputRef}
-                id="notif-channel-name"
-                value={name}
-                onChange={(ev) => setName(ev.target.value)}
-                className="w-full rounded-lg px-3 py-2 text-xs"
-                placeholder={
-                  kind === 'slack_webhook'
-                    ? 'e.g. Slack #data-platform-ops'
-                    : 'e.g. PagerDuty Security Webhook'
-                }
-                required
-              />
-            </div>
+            <FormField
+              id="notif-channel-name"
+              label="Name"
+              labelClassName="block text-xs font-semibold text-slate-700"
+              error={fieldErrors.name}
+              className="space-y-1.5"
+            >
+              {(controlProps) => (
+                <TextInput
+                  ref={nameInputRef}
+                  {...controlProps}
+                  value={name}
+                  onChange={(ev) => {
+                    setName(ev.target.value);
+                    if (fieldErrors.name) {
+                      setFieldErrors((prev) => ({ ...prev, name: undefined }));
+                    }
+                  }}
+                  className="w-full rounded-lg px-3 py-2 text-xs"
+                  placeholder={
+                    kind === 'slack_webhook'
+                      ? 'e.g. Slack #data-platform-ops'
+                      : 'e.g. PagerDuty Security Webhook'
+                  }
+                  required
+                />
+              )}
+            </FormField>
 
-            <div className="space-y-1.5">
-              <label
-                htmlFor="notif-channel-url"
-                className="block text-xs font-semibold text-slate-700"
-              >
-                Endpoint URL
-              </label>
-              <TextInput
-                id="notif-channel-url"
-                type="url"
-                value={url}
-                onChange={(ev) => setUrl(ev.target.value)}
-                className="w-full rounded-lg px-3 py-2 text-xs"
-                placeholder={
-                  kind === 'slack_webhook'
-                    ? 'https://hooks.slack.com/services/T000/B000/XXX'
-                    : 'https://hooks.example.com/unbak-alerts'
-                }
-                required
-              />
-              <p className="text-[11px] text-slate-500">
-                Must use <code className="font-mono">https://</code>. Loopback, link-local,
-                metadata, and private IPs are blocked by server policy.
-              </p>
-            </div>
+            <FormField
+              id="notif-channel-url"
+              label="Endpoint URL"
+              labelClassName="block text-xs font-semibold text-slate-700"
+              hint={
+                <>
+                  Must use <code className="font-mono">https://</code>. Loopback, link-local,
+                  metadata, and private IPs are blocked by server policy.
+                </>
+              }
+              error={fieldErrors.url}
+              className="space-y-1.5"
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="url"
+                  value={url}
+                  onChange={(ev) => {
+                    setUrl(ev.target.value);
+                    if (fieldErrors.url) {
+                      setFieldErrors((prev) => ({ ...prev, url: undefined }));
+                    }
+                  }}
+                  className="w-full rounded-lg px-3 py-2 text-xs"
+                  placeholder={
+                    kind === 'slack_webhook'
+                      ? 'https://hooks.slack.com/services/T000/B000/XXX'
+                      : 'https://hooks.example.com/unbak-alerts'
+                  }
+                  required
+                />
+              )}
+            </FormField>
 
-            {kind === 'generic_webhook' && (
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="notif-channel-secret"
-                  className="block text-xs font-semibold text-slate-700"
-                >
-                  Signing secret (HMAC-SHA256)
-                </label>
-                {canReadKeys ? (
-                  <Select
-                    id="notif-channel-secret"
-                    value={secretId}
-                    onChange={(ev) => setSecretId(ev.target.value)}
-                    className="w-full rounded-lg px-3 py-2 text-xs"
-                  >
-                    <option value="">None (unsigned)</option>
-                    {secrets.map((sec) => (
-                      <option key={sec.id} value={sec.id}>
-                        {sec.name} ({sec.purpose})
-                      </option>
-                    ))}
-                  </Select>
-                ) : (
-                  <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
-                    Envelope-encrypted signing secrets require{' '}
-                    <code className="font-mono text-[11px]">keys:read</code> to browse.
+            {kind === 'generic_webhook' &&
+              (canReadKeys ? (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="notif-channel-secret"
+                      className="block text-xs font-semibold text-slate-700"
+                    >
+                      Signing secret (HMAC-SHA256)
+                    </label>
+                    <OutlinedButton
+                      disabled={!canManageKeys}
+                      onClick={() => setCreateSecretOpen(true)}
+                      title={
+                        canManageKeys
+                          ? 'Create a new envelope-encrypted webhook signing secret'
+                          : 'Creating secrets requires keys:manage (Admin role)'
+                      }
+                      className="shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
+                    >
+                      + New Secret
+                    </OutlinedButton>
+                  </div>
+                  {keysQuery.isLoading ? (
+                    <LoadingStatus className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                      Loading signing secrets…
+                    </LoadingStatus>
+                  ) : keysQuery.isError ? (
+                    <div
+                      role="alert"
+                      className="flex items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2"
+                    >
+                      <span className="text-xs font-medium text-rose-700">
+                        Could not load signing secrets
+                      </span>
+                      <button
+                        type="button"
+                        disabled={keysQuery.isFetching}
+                        onClick={() => void keysQuery.refetch()}
+                        className="shrink-0 rounded-md border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100/60 disabled:opacity-50"
+                      >
+                        {keysQuery.isFetching ? 'Retrying…' : 'Retry'}
+                      </button>
+                    </div>
+                  ) : (
+                    <Select
+                      id="notif-channel-secret"
+                      value={secretId}
+                      onChange={(ev) => setSecretId(ev.target.value)}
+                      className="w-full rounded-lg px-3 py-2 text-xs"
+                    >
+                      <option value="">None (unsigned)</option>
+                      {webhookSigningSecrets.map((sec) => (
+                        <option key={sec.id} value={sec.id}>
+                          {sec.name} (v{sec.version})
+                        </option>
+                      ))}
+                      {!hasSelectedSecretInList && (
+                        <option value={trimmedSecretId}>
+                          {legacySelectedSecret
+                            ? `${legacySelectedSecret.name} (${legacySelectedSecret.purpose})`
+                            : trimmedSecretId}
+                        </option>
+                      )}
+                    </Select>
+                  )}
+                  <p className="text-[11px] text-slate-500">
+                    Select a <code className="font-mono">webhook_signing</code> secret. Adds{' '}
+                    <code className="font-mono">X-Unbak-Timestamp</code> and{' '}
+                    <code className="font-mono">X-Unbak-Signature-256</code> headers.
                   </p>
-                )}
-                <p className="text-[11px] text-slate-500">
-                  Adds <code className="font-mono">X-Unbak-Timestamp</code> and{' '}
-                  <code className="font-mono">X-Unbak-Signature-256</code> headers.
-                </p>
-              </div>
-            )}
+                </div>
+              ) : (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2">
+                  <label
+                    htmlFor="notif-channel-secret"
+                    className="block text-xs font-semibold text-slate-700"
+                  >
+                    Signing secret ID (optional UUID)
+                  </label>
+                  <div className="relative flex items-center">
+                    <TextInput
+                      id="notif-channel-secret"
+                      type="text"
+                      value={secretId}
+                      onChange={(ev) => setSecretId(ev.target.value)}
+                      placeholder="e.g. 00000000-0000-4000-8013-000000000001"
+                      className={`w-full rounded-lg px-3 py-2 text-xs font-mono ${
+                        secretId ? 'pr-14' : ''
+                      }`}
+                    />
+                    {secretId && (
+                      <button
+                        type="button"
+                        onClick={() => setSecretId('')}
+                        aria-label="Clear signing secret ID"
+                        className="absolute right-2 rounded px-2 py-0.5 text-[11px] font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    Paste a <code className="font-mono text-slate-700">webhook_signing</code> secret
+                    UUID from an administrator. Adds{' '}
+                    <code className="font-mono text-slate-700">X-Unbak-Timestamp</code> and{' '}
+                    <code className="font-mono text-slate-700">X-Unbak-Signature-256</code> headers.
+                  </p>
+                </div>
+              ))}
 
-            <fieldset className="space-y-2">
+            <fieldset
+              className="space-y-2"
+              aria-invalid={fieldErrors.events ? true : undefined}
+              aria-describedby={fieldErrors.events ? 'notif-events-error' : undefined}
+            >
               <legend className="text-xs font-semibold text-slate-700">Events</legend>
-              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+              <div
+                className={`space-y-2 rounded-xl border bg-slate-50/60 p-3 ${
+                  fieldErrors.events
+                    ? 'border-rose-600 ring-2 ring-rose-600/20'
+                    : 'border-slate-200'
+                }`}
+              >
                 {PRIMARY_EVENT_OPTIONS.map((opt) => {
                   const inputId = `notif-event-${opt.kind}`;
                   return (
@@ -881,6 +1207,7 @@ export function NotificationChannelsPanel() {
                   {showMoreEvents ? 'Hide additional events' : 'Show more events…'}
                 </button>
               </div>
+              <FieldError id="notif-events-error" error={fieldErrors.events} />
             </fieldset>
 
             <fieldset className="space-y-2">
@@ -1012,7 +1339,7 @@ export function NotificationChannelsPanel() {
           <div className="flex flex-wrap items-center gap-2">
             <Select
               aria-label="Filter deliveries by channel"
-              value={deliveryChannelFilter}
+              value={effectiveDeliveryChannelFilter}
               onChange={(ev) => setDeliveryChannelFilter(ev.target.value)}
               className="w-52 rounded-lg px-2.5 py-1.5 text-xs"
             >
@@ -1044,25 +1371,46 @@ export function NotificationChannelsPanel() {
           onDismiss={() => setDeliveryFeedback(null)}
         />
 
-        {deliveriesQuery.isLoading ? (
-          <LoadingStatus className="text-xs text-slate-600">
-            Loading recent deliveries…
-          </LoadingStatus>
-        ) : deliveriesQuery.isError ? (
-          <QueryErrorBanner
-            title="Could not load recent deliveries"
-            error={deliveriesQuery.error}
-            onRetry={() => void deliveriesQuery.refetch()}
-          />
-        ) : deliveries.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 py-8 text-center text-xs text-slate-500">
-            No outbound deliveries recorded yet. Use <strong>Send test</strong> on any channel to
-            verify connectivity.
-          </div>
-        ) : (
+        <AsyncSection
+          isLoading={deliveriesQuery.isLoading}
+          error={deliveriesQuery.isError ? deliveriesQuery.error : undefined}
+          isEmpty={deliveries.length === 0}
+          onRetry={() => void deliveriesQuery.refetch()}
+          isRetrying={deliveriesQuery.isFetching}
+          loadingLabel="Loading recent deliveries…"
+          errorTitle="Could not load recent deliveries"
+          empty={
+            effectiveDeliveryChannelFilter ? (
+              <EmptyState
+                icon={Filter}
+                title="No deliveries match this channel filter"
+                description={
+                  filteredChannelName
+                    ? `No recent deliveries have been recorded for "${filteredChannelName}".`
+                    : 'No recent deliveries have been recorded for the selected channel.'
+                }
+                action={{
+                  label: 'Clear filter',
+                  variant: 'outlined',
+                  onClick: () => setDeliveryChannelFilter(''),
+                }}
+                surface="plain"
+                compact
+              />
+            ) : (
+              <EmptyState
+                icon={Bell}
+                title="No outbound deliveries recorded yet"
+                description="Use Send test on any channel to verify connectivity."
+                surface="plain"
+                compact
+              />
+            )
+          }
+        >
           <ScrollableRegion
             axis="x"
-            ariaLabel="Delivery log table"
+            ariaLabel="Recent notification deliveries table"
             className="rounded-xl border border-slate-200"
           >
             <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
@@ -1135,8 +1483,8 @@ export function NotificationChannelsPanel() {
                         </td>
                         <td className="px-4 py-3 whitespace-nowrap">
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-800">
-                              {delivery.event_kind}
+                            <span className="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                              {eventKindLabel(delivery.event_kind)}
                             </span>
                             {delivery.is_test && (
                               <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
@@ -1254,8 +1602,21 @@ export function NotificationChannelsPanel() {
               </tbody>
             </table>
           </ScrollableRegion>
-        )}
+        </AsyncSection>
       </section>
+
+      <CreateSecretDialog
+        open={createSecretOpen}
+        defaultPurpose="webhook_signing"
+        title="New Webhook Signing Secret"
+        onClose={() => setCreateSecretOpen(false)}
+        onCreated={(created) => {
+          if (created.purpose === 'webhook_signing') {
+            setSecretId(created.id);
+          }
+          setCreateSecretOpen(false);
+        }}
+      />
     </div>
   );
 }

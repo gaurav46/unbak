@@ -605,7 +605,7 @@ UPDATE schema_changes
 SET status = $2,
     resolved_by = $3,
     resolved_at = now(),
-    resolution_note = $4
+    resolution_note = COALESCE($4, resolution_note)
 WHERE id = $1
 RETURNING *;
 "#;
@@ -815,6 +815,7 @@ mod tests {
         assert!(LIST_SCHEMA_CHANGES_SQL.contains("LIMIT $5"));
         assert!(LIST_SCHEMA_CHANGES_SQL.contains("OFFSET $6"));
         assert!(RESOLVE_SCHEMA_CHANGE_SQL.contains("UPDATE schema_changes"));
+        assert!(RESOLVE_SCHEMA_CHANGE_SQL.contains("COALESCE($4, resolution_note)"));
 
         // Migration 0011: custom sensitivity rule packs and `classifications:rules_manage`.
         assert!(MIGRATION_0011_UP.contains("CREATE TABLE custom_rule_packs "));

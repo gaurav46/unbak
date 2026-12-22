@@ -1,12 +1,15 @@
-import { useId, useRef } from 'react';
+import { useId, useRef, type ReactNode } from 'react';
 import { AlertTriangle, Save } from 'lucide-react';
 import { OutlinedButton } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
 export interface UnsavedChangesDialogProps {
   open: boolean;
-  policyName: string;
-  nextVersion: number;
+  title: string;
+  description: ReactNode;
+  saveLabel?: string;
+  canSave?: boolean;
+  saveDisabledReason?: string;
   saving: boolean;
   saveError: string | null;
   onStay: () => void;
@@ -16,8 +19,11 @@ export interface UnsavedChangesDialogProps {
 
 export function UnsavedChangesDialog({
   open,
-  policyName,
-  nextVersion,
+  title,
+  description,
+  saveLabel = 'Save & continue',
+  canSave = true,
+  saveDisabledReason,
   saving,
   saveError,
   onStay,
@@ -40,6 +46,7 @@ export function UnsavedChangesDialog({
   };
 
   const handleSaveAndContinue = () => {
+    if (!canSave || saving) return;
     shouldRestoreFocusRef.current = false;
     onSaveAndContinue();
   };
@@ -61,14 +68,19 @@ export function UnsavedChangesDialog({
         </span>
         <div className="min-w-0 space-y-1">
           <h2 id={titleId} className="text-base font-semibold text-slate-900">
-            Unsaved policy changes
+            {title}
           </h2>
           <p id={descriptionId} className="text-sm text-slate-600">
-            You have unsaved draft edits on <strong>{policyName}</strong>. Save them as draft v
-            {nextVersion}, discard them, or stay on this policy?
+            {description}
           </p>
         </div>
       </div>
+
+      {!canSave && saveDisabledReason && (
+        <p className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950">
+          {saveDisabledReason}
+        </p>
+      )}
 
       {saveError && (
         <div
@@ -98,12 +110,13 @@ export function UnsavedChangesDialog({
         </OutlinedButton>
         <button
           type="button"
-          disabled={saving}
+          disabled={saving || !canSave}
+          title={!canSave ? saveDisabledReason : undefined}
           onClick={handleSaveAndContinue}
-          className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
         >
           <Save className="h-3.5 w-3.5" aria-hidden="true" />
-          {saving ? 'Saving…' : `Save as v${nextVersion} & continue`}
+          {saving ? 'Saving…' : saveLabel}
         </button>
       </div>
     </ModalDialog>
