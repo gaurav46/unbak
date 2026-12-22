@@ -107,6 +107,7 @@ jobs:
         with:
           workspaces: fuzz
           shared-key: fuzz
+          key: ${{ matrix.target }}
       - name: Run fuzz target
         env:
           FUZZ_TARGET: ${{ matrix.target }}
