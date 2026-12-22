@@ -33,6 +33,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
+import type { RegisterDirtyGuard, RequestNavigation, WorkspaceDirtyGuard } from '../lib/dirtyGuard';
 import {
   latestSnapshot,
   useArchivePolicy,
@@ -164,20 +165,15 @@ function defaultColumnAction(
   return 'keep';
 }
 
-export interface PolicyDirtyGuard {
-  policyName: string;
-  nextVersion: number;
-  discard: () => void;
-  save: () => Promise<void>;
-}
+export type PolicyDirtyGuard = WorkspaceDirtyGuard;
 
 export interface PolicyEditorScreenProps {
   selectedPolicyId?: string | null;
   selectedTable?: string | null;
   onSelectPolicy?: (policyId: string) => void;
   onSelectTable?: (policyId: string, tableKey: string | null) => void;
-  onRegisterDirtyGuard?: (guard: PolicyDirtyGuard | null) => void;
-  onRequestNavigation?: (action: () => void) => boolean;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
   onOpenKeys?: () => void;
   onSelectScreen?: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute) => boolean;
@@ -707,7 +703,7 @@ interface PolicyVersionEditorProps {
   routeTable: string | null;
   onSelectPolicy?: (policyId: string) => void;
   onSelectTable?: (policyId: string, tableKey: string | null) => void;
-  onRegisterDirtyGuard?: (guard: PolicyDirtyGuard | null) => void;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
   onOpenKeys?: () => void;
   onNavigate?: (route: AppRoute) => boolean;
   onScreenMessage?: (
@@ -1057,9 +1053,17 @@ function PolicyVersionEditor({
       onRegisterDirtyGuard(null);
       return;
     }
+    const nextVersion = policy.latest_version + 1;
     onRegisterDirtyGuard({
-      policyName: policy.name,
-      nextVersion: policy.latest_version + 1,
+      title: 'Unsaved policy changes',
+      description: (
+        <>
+          You have unsaved draft edits on <strong>{policy.name}</strong>. Save them as draft v
+          {nextVersion}, discard them, or stay on this policy?
+        </>
+      ),
+      saveLabel: `Save as v${nextVersion} & continue`,
+      canSave: true,
       discard: () => discardDraftRef.current(),
       save: () => saveVersionRef.current(),
     });

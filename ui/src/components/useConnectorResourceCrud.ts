@@ -1,6 +1,7 @@
-import { useState, type FormEvent } from 'react';
+import { useCallback, useMemo, useState, type FormEvent } from 'react';
 import { errorMessage } from '../api/client';
 import type { ConnectionTestResponse } from '../api/types';
+import type { RequestNavigation } from '../lib/dirtyGuard';
 
 export interface ConnectorMutationLike<TData, TVariables> {
   isPending: boolean;
@@ -48,6 +49,7 @@ export interface UseConnectorResourceCrudOptions<
   updateMutation: ConnectorAsyncMutationLike<unknown, { id: string; body: TUpdate }>;
   testMutation: ConnectorMutationLike<ConnectionTestResponse, TTest>;
   testByIdMutation: ConnectorMutationLike<ConnectionTestResponse, string>;
+  onRequestNavigation?: RequestNavigation;
 }
 
 export interface ConnectorResourceCrudState<
@@ -61,6 +63,8 @@ export interface ConnectorResourceCrudState<
   addProbe: ConnectionTestResponse | null;
   editingId: string | null;
   editForm: TForm;
+  isEditDirty: boolean;
+  editValidationError: string | null;
   editError: string | null;
   editProbe: ConnectionTestResponse | null;
   rowProbes: Record<string, ConnectionTestResponse>;
@@ -76,6 +80,8 @@ export interface ConnectorResourceCrudState<
   handleTestAdd: () => void;
   handleOpenEdit: (item: TItem) => void;
   handleCancelEdit: () => void;
+  discardEdit: () => void;
+  saveEditAsync: () => Promise<void>;
   handleTestEdit: () => void;
   handleSaveEdit: (event: FormEvent<HTMLFormElement>, itemId: string) => void;
   handleSaveEditWithoutLiveVerification: (itemId: string) => Promise<void>;
@@ -103,6 +109,7 @@ export function useConnectorResourceCrud<
   updateMutation,
   testMutation,
   testByIdMutation,
+  onRequestNavigation,
 }: UseConnectorResourceCrudOptions<
   TItem,
   TForm,
@@ -118,9 +125,24 @@ export function useConnectorResourceCrud<
 
   // Inline edit state
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editInitialForm, setEditInitialForm] = useState<TForm | null>(null);
   const [editForm, setEditForm] = useState<TForm>(() => emptyForm());
   const [editError, setEditError] = useState<string | null>(null);
   const [editProbe, setEditProbe] = useState<ConnectionTestResponse | null>(null);
+
+  const isEditDirty = useMemo(() => {
+    if (editingId === null || editInitialForm === null) return false;
+    return JSON.stringify(editForm) !== JSON.stringify(editInitialForm);
+  }, [editingId, editForm, editInitialForm]);
+
+  const editValidationError = useMemo(() => {
+    if (editingId === null) return null;
+    const built = validatePayload(editForm, {
+      requireName: true,
+      validateUuid: !canReadKeys,
+    });
+    return built.error ?? null;
+  }, [editingId, editForm, validatePayload, canReadKeys]);
 
   // Row-level probe results
   const [rowProbes, setRowProbes] = useState<Record<string, ConnectionTestResponse>>({});
@@ -182,24 +204,56 @@ export function useConnectorResourceCrud<
     });
   };
 
-  const handleOpenEdit = (item: TItem) => {
-    if (editingId === item.id) {
-      setEditingId(null);
-      setEditError(null);
-      setEditProbe(null);
-      return;
-    }
-    setEditingId(item.id);
-    setEditForm(itemToForm(item));
+  const discardEdit = useCallback(() => {
+    setEditingId(null);
+    setEditInitialForm(null);
     setEditError(null);
     setEditProbe(null);
+  }, []);
+
+  const guardAction = (action: () => void) => {
+    if (onRequestNavigation) {
+      onRequestNavigation(action);
+    } else {
+      action();
+    }
+  };
+
+  const handleOpenEdit = (item: TItem) => {
+    if (editingId === item.id) {
+      guardAction(discardEdit);
+      return;
+    }
+    guardAction(() => {
+      const initial = itemToForm(item);
+      setEditingId(item.id);
+      setEditInitialForm(initial);
+      setEditForm(initial);
+      setEditError(null);
+      setEditProbe(null);
+    });
   };
 
   const handleCancelEdit = () => {
-    setEditingId(null);
-    setEditError(null);
-    setEditProbe(null);
+    guardAction(discardEdit);
   };
+
+  const saveEditAsync = useCallback(async () => {
+    if (editingId === null) return;
+    const built = validatePayload(editForm, {
+      requireName: true,
+      validateUuid: !canReadKeys,
+    });
+    if (built.error !== undefined) {
+      setEditError(built.error);
+      throw new Error(built.error);
+    }
+    setEditError(null);
+    await updateMutation.mutateAsync({ id: editingId, body: built.update });
+    setEditingId(null);
+    setEditInitialForm(null);
+    setEditProbe(null);
+  }, [editingId, editForm, validatePayload, canReadKeys, updateMutation]);
 
   const handleTestEdit = () => {
     const built = validatePayload(editForm, {
@@ -233,6 +287,7 @@ export function useConnectorResourceCrud<
       {
         onSuccess: () => {
           setEditingId(null);
+          setEditInitialForm(null);
           setEditProbe(null);
         },
         onError: (err) => setEditError(errorMessage(err)),
@@ -253,6 +308,7 @@ export function useConnectorResourceCrud<
     try {
       await updateMutation.mutateAsync({ id: itemId, body: built.update });
       setEditingId(null);
+      setEditInitialForm(null);
       setEditProbe(null);
     } catch (err) {
       setEditError(errorMessage(err));
@@ -298,7 +354,13 @@ export function useConnectorResourceCrud<
   };
 
   const clearEditingIfDeleted = (deletedId: string) => {
-    setEditingId((cur) => (cur === deletedId ? null : cur));
+    setEditingId((cur) => {
+      if (cur === deletedId) {
+        setEditInitialForm(null);
+        return null;
+      }
+      return cur;
+    });
   };
 
   return {
@@ -309,6 +371,8 @@ export function useConnectorResourceCrud<
     addProbe,
     editingId,
     editForm,
+    isEditDirty,
+    editValidationError,
     editError,
     editProbe,
     rowProbes,
@@ -324,6 +388,8 @@ export function useConnectorResourceCrud<
     handleTestAdd,
     handleOpenEdit,
     handleCancelEdit,
+    discardEdit,
+    saveEditAsync,
     handleTestEdit,
     handleSaveEdit,
     handleSaveEditWithoutLiveVerification,

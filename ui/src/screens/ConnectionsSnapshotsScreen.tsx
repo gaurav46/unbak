@@ -61,6 +61,7 @@ import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { StageHandoffBar } from '../components/StageHandoffBar';
 import { useConnectorResourceCrud } from '../components/useConnectorResourceCrud';
 import { useSession } from '../context/SessionContext';
+import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { formatShortHash } from '../lib/format';
 import {
   computeOnboardingState,
@@ -77,6 +78,8 @@ interface ConnectionsSnapshotsScreenProps {
   onInspectSnapshot: (selection: SnapshotSelection) => void;
   onSelectScreen?: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute) => boolean;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
 }
 
 export function ConnectionsSnapshotsScreen({
@@ -84,6 +87,8 @@ export function ConnectionsSnapshotsScreen({
   onInspectSnapshot,
   onSelectScreen,
   onNavigate,
+  onRegisterDirtyGuard,
+  onRequestNavigation,
 }: ConnectionsSnapshotsScreenProps) {
   const { user, hasPermission } = useSession();
   // Mirrors the server's granular RBAC for /connections, /sinks, and /keys.
@@ -274,6 +279,7 @@ export function ConnectionsSnapshotsScreen({
     updateMutation: updateConnection,
     testMutation: testConnection,
     testByIdMutation: testConnectionById,
+    onRequestNavigation,
   });
 
   const sinkCrud = useConnectorResourceCrud({
@@ -305,7 +311,75 @@ export function ConnectionsSnapshotsScreen({
     updateMutation: updateSink,
     testMutation: testSink,
     testByIdMutation: testSinkById,
+    onRequestNavigation,
   });
+
+  const connSaveRef = useRef(connCrud.saveEditAsync);
+  const connDiscardRef = useRef(connCrud.discardEdit);
+  const sinkSaveRef = useRef(sinkCrud.saveEditAsync);
+  const sinkDiscardRef = useRef(sinkCrud.discardEdit);
+
+  useEffect(() => {
+    connSaveRef.current = connCrud.saveEditAsync;
+    connDiscardRef.current = connCrud.discardEdit;
+    sinkSaveRef.current = sinkCrud.saveEditAsync;
+    sinkDiscardRef.current = sinkCrud.discardEdit;
+  }, [connCrud.saveEditAsync, connCrud.discardEdit, sinkCrud.saveEditAsync, sinkCrud.discardEdit]);
+
+  const editingConnName =
+    connections.find((c) => c.id === connCrud.editingId)?.name ??
+    (connCrud.editForm.name.trim() || 'this connection');
+  const editingSinkName =
+    sinks.find((s) => s.id === sinkCrud.editingId)?.name ??
+    (sinkCrud.editForm.name.trim() || 'this sink');
+
+  useEffect(() => {
+    if (!onRegisterDirtyGuard) return;
+    if (connCrud.isEditDirty) {
+      onRegisterDirtyGuard({
+        title: 'Unsaved connection changes',
+        description: (
+          <>
+            You have unsaved edits on <strong>{editingConnName}</strong>. Save them, discard them,
+            or stay on this connection?
+          </>
+        ),
+        saveLabel: 'Save & continue',
+        canSave: connCrud.editValidationError === null,
+        saveDisabledReason: connCrud.editValidationError ?? undefined,
+        discard: () => connDiscardRef.current(),
+        save: () => connSaveRef.current(),
+      });
+      return () => onRegisterDirtyGuard(null);
+    }
+    if (sinkCrud.isEditDirty) {
+      onRegisterDirtyGuard({
+        title: 'Unsaved sink changes',
+        description: (
+          <>
+            You have unsaved edits on <strong>{editingSinkName}</strong>. Save them, discard them,
+            or stay on this sink?
+          </>
+        ),
+        saveLabel: 'Save & continue',
+        canSave: sinkCrud.editValidationError === null,
+        saveDisabledReason: sinkCrud.editValidationError ?? undefined,
+        discard: () => sinkDiscardRef.current(),
+        save: () => sinkSaveRef.current(),
+      });
+      return () => onRegisterDirtyGuard(null);
+    }
+    onRegisterDirtyGuard(null);
+    return undefined;
+  }, [
+    onRegisterDirtyGuard,
+    connCrud.isEditDirty,
+    connCrud.editValidationError,
+    editingConnName,
+    sinkCrud.isEditDirty,
+    sinkCrud.editValidationError,
+    editingSinkName,
+  ]);
 
   // Delete confirmation dialog state
   const [deleteTarget, setDeleteTarget] = useState<

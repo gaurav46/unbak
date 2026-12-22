@@ -1615,4 +1615,72 @@ describe('ConnectionsSnapshotsScreen', () => {
       queryClient.getQueryState(['connections', deletedConnId, 'discovery-jobs']),
     ).toBeUndefined();
   });
+
+  it('guards unsaved connection and sink edits when switching Edit targets and disables Save & continue when required fields are missing', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'connections');
+
+    const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
+    const sinksSection = await screen.findByRole('region', { name: /target sinks/i });
+    await within(sourcesSection).findByText('claims-postgres');
+    await within(sinksSection).findByText('clickhouse-lower-env');
+
+    // Open Edit on claims-postgres and modify its name.
+    await user.click(
+      within(sourcesSection).getByRole('button', { name: /^edit claims-postgres$/i }),
+    );
+    const connForm = within(sourcesSection).getByRole('form', {
+      name: /edit source connection claims-postgres/i,
+    });
+    const connNameInput = within(connForm).getByLabelText(/connection name/i);
+    await user.type(connNameInput, '-staging');
+
+    // Clicking Edit on a sink while connection edit is dirty opens UnsavedChangesDialog.
+    await user.click(
+      within(sinksSection).getByRole('button', { name: /^edit clickhouse-lower-env$/i }),
+    );
+    const connDialog = await screen.findByRole('dialog', {
+      name: /unsaved connection changes/i,
+    });
+    expect(connDialog).toHaveTextContent(/claims-postgres/i);
+    await user.click(within(connDialog).getByRole('button', { name: /^stay$/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(connNameInput).toHaveValue('claims-postgres-staging');
+
+    // Clicking Edit on the sink again and choosing Discard changes opens the sink editor.
+    await user.click(
+      within(sinksSection).getByRole('button', { name: /^edit clickhouse-lower-env$/i }),
+    );
+    const discardConnDialog = await screen.findByRole('dialog', {
+      name: /unsaved connection changes/i,
+    });
+    await user.click(within(discardConnDialog).getByRole('button', { name: /discard changes/i }));
+
+    const sinkForm = await within(sinksSection).findByRole('form', {
+      name: /edit target sink clickhouse-lower-env/i,
+    });
+    const sinkNameInput = within(sinkForm).getByLabelText(/sink name/i);
+
+    // Clearing the required sink name disables Save & continue in UnsavedChangesDialog.
+    await user.clear(sinkNameInput);
+    await user.click(
+      within(sourcesSection).getByRole('button', { name: /^edit claims-postgres$/i }),
+    );
+    const invalidSinkDialog = await screen.findByRole('dialog', {
+      name: /unsaved sink changes/i,
+    });
+    expect(
+      within(invalidSinkDialog).getByRole('button', { name: /save & continue/i }),
+    ).toBeDisabled();
+    expect(within(invalidSinkDialog).getByRole('button', { name: /^stay$/i })).toBeEnabled();
+    expect(
+      within(invalidSinkDialog).getByRole('button', { name: /discard changes/i }),
+    ).toBeEnabled();
+    await user.click(within(invalidSinkDialog).getByRole('button', { name: /discard changes/i }));
+    expect(
+      await within(sourcesSection).findByRole('form', {
+        name: /edit source connection claims-postgres/i,
+      }),
+    ).toBeInTheDocument();
+  });
 });

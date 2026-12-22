@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useCallback, useId, useState } from 'react';
 import { AlertTriangle, Lock } from 'lucide-react';
 import type {
   Permission,
@@ -28,7 +28,7 @@ export function hasFullAdminPermissions(perms: readonly Permission[]): boolean {
   return perms.includes('users:manage') && perms.includes('roles:manage');
 }
 
-function canGrantPermission(
+export function canGrantPermission(
   callerPermissions: readonly Permission[],
   perm: Permission,
   isSelf: boolean,
@@ -39,6 +39,87 @@ function canGrantPermission(
     hasFullAdminPermissions(callerPermissions) &&
     DELEGABLE_APPROVER_PERMISSIONS.has(perm)
   );
+}
+
+export function canApplyOverrideDraft(
+  callerPermissions: readonly Permission[],
+  permission: Permission,
+  effect: PermissionEffect,
+  isSelf: boolean,
+): boolean {
+  return effect === 'deny' || canGrantPermission(callerPermissions, permission, isSelf);
+}
+
+export interface PermissionOverrideDraftController {
+  permission: Permission;
+  effect: PermissionEffect;
+  reason: string;
+  hasPendingDraft: boolean;
+  setPermission: (permission: Permission) => void;
+  setEffect: (effect: PermissionEffect) => void;
+  setReason: (reason: string) => void;
+  markApplied: () => void;
+  clearDraft: () => void;
+  buildOverride: () => PermissionOverride;
+}
+
+export function usePermissionOverrideDraft(
+  defaultEffect: PermissionEffect,
+): PermissionOverrideDraftController {
+  const [permission, setPermissionState] = useState<Permission>('audit:read');
+  const [effect, setEffectState] = useState<PermissionEffect>(defaultEffect);
+  const [reason, setReasonState] = useState('');
+  const [selectorTouched, setSelectorTouched] = useState(false);
+
+  const setPermission = useCallback((next: Permission) => {
+    setPermissionState(next);
+    setSelectorTouched(true);
+  }, []);
+
+  const setEffect = useCallback((next: PermissionEffect) => {
+    setEffectState(next);
+    setSelectorTouched(true);
+  }, []);
+
+  const setReason = useCallback((next: string) => {
+    setReasonState(next);
+  }, []);
+
+  const markApplied = useCallback(() => {
+    setReasonState('');
+    setSelectorTouched(false);
+  }, []);
+
+  const clearDraft = useCallback(() => {
+    setPermissionState('audit:read');
+    setEffectState(defaultEffect);
+    setReasonState('');
+    setSelectorTouched(false);
+  }, [defaultEffect]);
+
+  const buildOverride = useCallback(
+    (): PermissionOverride => ({
+      permission,
+      effect,
+      reason: reason.trim(),
+    }),
+    [permission, effect, reason],
+  );
+
+  const hasPendingDraft = selectorTouched || reason.trim().length > 0;
+
+  return {
+    permission,
+    effect,
+    reason,
+    hasPendingDraft,
+    setPermission,
+    setEffect,
+    setReason,
+    markApplied,
+    clearDraft,
+    buildOverride,
+  };
 }
 
 export function missingGrantablePermissions(
@@ -99,7 +180,9 @@ export interface PermissionOverridesEditorProps {
   callerPermissions: readonly Permission[];
   isSelf?: boolean;
   defaultEffect: PermissionEffect;
+  draft?: PermissionOverrideDraftController;
   onChange: (next: PermissionOverride[]) => void;
+  onDraftApplied?: () => void;
   heading: string;
   permissionAriaLabel: string;
   effectAriaLabel: string;
@@ -115,7 +198,9 @@ export function PermissionOverridesEditor({
   callerPermissions,
   isSelf = false,
   defaultEffect,
+  draft,
   onChange,
+  onDraftApplied,
   heading,
   permissionAriaLabel,
   effectAriaLabel,
@@ -124,20 +209,24 @@ export function PermissionOverridesEditor({
   actionLabel,
   removeAriaLabel,
 }: PermissionOverridesEditorProps) {
-  const [overridePerm, setOverridePerm] = useState<Permission>('audit:read');
-  const [overrideEffect, setOverrideEffect] = useState<PermissionEffect>(defaultEffect);
-  const [overrideReason, setOverrideReason] = useState('');
+  const localDraft = usePermissionOverrideDraft(defaultEffect);
+  const activeDraft = draft ?? localDraft;
 
-  const canApplyOverride =
-    overrideEffect === 'deny' || canGrantPermission(callerPermissions, overridePerm, isSelf);
+  const canApplyOverride = canApplyOverrideDraft(
+    callerPermissions,
+    activeDraft.permission,
+    activeDraft.effect,
+    isSelf,
+  );
 
   const upsertOverride = () => {
     if (!canApplyOverride) return;
     onChange([
-      ...overrides.filter((ov) => ov.permission !== overridePerm),
-      { permission: overridePerm, effect: overrideEffect, reason: overrideReason.trim() },
+      ...overrides.filter((ov) => ov.permission !== activeDraft.permission),
+      activeDraft.buildOverride(),
     ]);
-    setOverrideReason('');
+    activeDraft.markApplied();
+    onDraftApplied?.();
   };
 
   const removeOverride = (permission: Permission) => {
@@ -150,13 +239,13 @@ export function PermissionOverridesEditor({
       <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
         <Select
           aria-label={permissionAriaLabel}
-          value={overridePerm}
-          onChange={(e) => setOverridePerm(e.target.value as Permission)}
+          value={activeDraft.permission}
+          onChange={(e) => activeDraft.setPermission(e.target.value as Permission)}
           className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
         >
           {permissions.map((p) => {
             const permDisabled =
-              overrideEffect === 'grant' &&
+              activeDraft.effect === 'grant' &&
               !canGrantPermission(callerPermissions, p.permission, isSelf);
             return (
               <option key={p.permission} value={p.permission} disabled={permDisabled}>
@@ -168,8 +257,8 @@ export function PermissionOverridesEditor({
         </Select>
         <Select
           aria-label={effectAriaLabel}
-          value={overrideEffect}
-          onChange={(e) => setOverrideEffect(e.target.value as PermissionEffect)}
+          value={activeDraft.effect}
+          onChange={(e) => activeDraft.setEffect(e.target.value as PermissionEffect)}
           className="sm:col-span-2 rounded-lg px-2.5 py-1.5 text-xs"
         >
           <option value="grant">Grant (+)</option>
@@ -179,8 +268,8 @@ export function PermissionOverridesEditor({
           type="text"
           aria-label={reasonAriaLabel}
           placeholder={reasonPlaceholder}
-          value={overrideReason}
-          onChange={(e) => setOverrideReason(e.target.value)}
+          value={activeDraft.reason}
+          onChange={(e) => activeDraft.setReason(e.target.value)}
           className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
         />
         <OutlinedButton
@@ -217,6 +306,71 @@ export function PermissionOverridesEditor({
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+export interface PendingOverridePromptProps {
+  draft: PermissionOverrideDraftController;
+  canApply: boolean;
+  pending: boolean;
+  onApplyAndSave: () => void;
+  onClearDraft: () => void;
+}
+
+export function PendingOverridePrompt({
+  draft,
+  canApply,
+  pending,
+  onApplyAndSave,
+  onClearDraft,
+}: PendingOverridePromptProps) {
+  const symbol = draft.effect === 'grant' ? '+' : '−';
+  const trimmedReason = draft.reason.trim();
+  return (
+    <div
+      role="alert"
+      className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-2.5 text-xs text-amber-950"
+    >
+      <div className="flex items-start gap-2">
+        <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+        <div className="space-y-0.5">
+          <div className="font-semibold">Uncommitted permission override</div>
+          <p>
+            You filled in{' '}
+            <code className="font-mono font-semibold">
+              {symbol}
+              {draft.permission}
+            </code>
+            {trimmedReason ? ` (“${trimmedReason}”)` : ''} without applying it. Apply this override
+            and save, or clear the draft before continuing.
+          </p>
+          {!canApply && (
+            <p className="text-amber-900">
+              This grant override cannot be applied because you do not hold or cannot delegate{' '}
+              <code className="font-mono">{draft.permission}</code>. Clear the draft or switch it to
+              Deny.
+            </p>
+          )}
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 pl-6">
+        <button
+          type="button"
+          disabled={!canApply || pending}
+          onClick={onApplyAndSave}
+          className="inline-flex items-center rounded-full bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Apply &amp; save
+        </button>
+        <OutlinedButton
+          disabled={pending}
+          onClick={onClearDraft}
+          className="rounded-full px-3 py-1 text-xs font-medium"
+        >
+          Clear draft
+        </OutlinedButton>
+      </div>
     </div>
   );
 }
