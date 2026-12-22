@@ -5,7 +5,7 @@ import {
   useRef,
   useState,
   type ChangeEvent,
-  type FormEvent,
+  type SubmitEvent,
 } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
@@ -527,7 +527,7 @@ function CreatePolicyForm({
         ? 'a source connection'
         : 'a target sink';
 
-  const submit = (e: FormEvent<HTMLFormElement>) => {
+  const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (depsLoading) {
       setError('Loading source connections and sinks. Please wait.');
@@ -1305,7 +1305,7 @@ function PolicyVersionEditor({
     setActivePanel((prev) => (prev === 'archive' ? 'none' : 'archive'));
   };
 
-  const handleSaveDetails = async (e: FormEvent) => {
+  const handleSaveDetails = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     setEditError(null);
     try {
@@ -1332,7 +1332,7 @@ function PolicyVersionEditor({
     }
   };
 
-  const handleCreateClone = async (e: FormEvent) => {
+  const handleCreateClone = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     setCloneError(null);
     try {

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useState, type SubmitEvent } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -1077,7 +1077,7 @@ export function PipelinesRunsScreen({
             </Select>
             <form
               className="flex flex-wrap items-center gap-1.5 flex-1 sm:flex-none"
-              onSubmit={(e: FormEvent<HTMLFormElement>) => {
+              onSubmit={(e: SubmitEvent<HTMLFormElement>) => {
                 e.preventDefault();
                 const trimmed = lookupId.trim();
                 if (trimmed) {
@@ -1325,7 +1325,7 @@ function ClonePipelineModal({
 
   if (!source) return null;
 
-  const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!name.trim() || effectiveVersion === null || isCronInvalid) return;
     setError(null);
@@ -1575,7 +1575,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   const cronValidation = trimmedCron ? validateCronExpression(trimmedCron) : null;
   const isCronInvalid = cronValidation !== null && !cronValidation.valid;
 
-  const submit = (e: FormEvent<HTMLFormElement>) => {
+  const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (isCronInvalid) return;
     setError(null);
@@ -1724,7 +1724,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const canSave = trimmedCron === '' || Boolean(validation?.valid);
   const effectiveEnabled = trimmedCron !== '' && enabled;
 
-  const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!canSave) return;
     setError(null);
@@ -1885,7 +1885,7 @@ function CreatePipelineForm({
   const cronValidation = trimmedCron ? validateCronExpression(trimmedCron) : null;
   const isCronInvalid = cronValidation !== null && !cronValidation.valid;
 
-  const submit = (e: FormEvent<HTMLFormElement>) => {
+  const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!policy || effectiveVersion === null || isCronInvalid) return;
     setError(null);

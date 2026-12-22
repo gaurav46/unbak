@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useRef, useState, type FormEvent } from 'react';
+import { Fragment, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import {
   AlertTriangle,
   Bell,
@@ -302,7 +302,7 @@ export function NotificationChannelsPanel() {
     );
   };
 
-  const handleSubmit = async (ev: FormEvent) => {
+  const handleSubmit = async (ev: SubmitEvent<HTMLFormElement>) => {
     ev.preventDefault();
     setFormFeedback(null);
 

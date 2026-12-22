@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useRef, useState, type SubmitEvent } from 'react';
 import { AlertTriangle, KeyRound, Plus, RefreshCw, ShieldAlert } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useKeys, useRotateKey } from '../api/hooks';
@@ -58,7 +58,7 @@ export function KeysSecretsScreen() {
     setRotateError(null);
   };
 
-  const handleRotateSubmit = (event: FormEvent<HTMLFormElement>) => {
+  const handleRotateSubmit = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!rotatingSecret) return;
     if (!rotateKekId.trim() || !rotateReason.trim()) {

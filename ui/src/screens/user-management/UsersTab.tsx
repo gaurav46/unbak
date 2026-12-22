@@ -5,9 +5,9 @@ import {
   useMemo,
   useRef,
   useState,
-  type FormEvent,
   type KeyboardEvent,
   type RefObject,
+  type SubmitEvent,
 } from 'react';
 import { ChevronUp, KeyRound, MoreVertical, Search, UserPlus, Users } from 'lucide-react';
 import { errorMessage } from '../../api/client';
@@ -987,7 +987,7 @@ function CreateUserForm({
     );
   };
 
-  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     setError(null);
     if (!webCryptoAvailable) return;
@@ -1273,7 +1273,7 @@ function EditUserAccessPanel({
 
   const grouped = useMemo(() => groupPermissions(permissions), [permissions]);
 
-  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     setError(null);
     if (selectedRoles.length === 0) {
@@ -1512,7 +1512,7 @@ function ResetPasswordPanel({
     inputRef.current?.focus();
   }, [user.id]);
 
-  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     setError(null);
     if (!webCryptoAvailable) return;

@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type FormEvent } from 'react';
+import { useId, useRef, useState, type SubmitEvent } from 'react';
 import { AlertTriangle, KeyRound, Loader2, RefreshCw, X } from 'lucide-react';
 import { ApiClientError, errorMessage } from '../api/client';
 import { useApiTokens } from '../api/hooks';
@@ -89,7 +89,7 @@ function ChangePasswordDialogContent({
     }
   };
 
-  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     setSubmitted(true);
     setServerError(null);
