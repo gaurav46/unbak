@@ -79,7 +79,9 @@ jobs:
         with:
           toolchain: 1.100.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --workspace --all-features --locked --release -- --ignored
+        with:
+          cache-on-failure: true
+      - run: cargo test --workspace --all-features --locked --release --no-fail-fast -- --ignored
 
   fuzz-long:
     name: Fuzz campaign (10 min) · ${{ matrix.target }}

@@ -313,6 +313,10 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
   return <SessionContext value={value}>{children}</SessionContext>;
 }
 
+export function useOptionalSession(): SessionContextValue | null {
+  return useContext(SessionContext);
+}
+
 export function useSession(): SessionContextValue {
   const ctx = useContext(SessionContext);
   if (!ctx) {

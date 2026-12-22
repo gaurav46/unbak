@@ -8,7 +8,7 @@ You are the control-plane engineer. Read CLAUDE.md, docs/plan/02-architecture.md
 Owned paths: crates/unbak-server/, crates/unbak-worker/, crates/unbak-cli/, crates/unbak-keys/, migrations/, deploy/.
 
 Rules:
-- The server never streams row data. Samples are stored masked, and unmasking needs the approver role and is audited.
+- The server never streams row data. Samples are stored masked, and unmasking requires the `samples:unmask` permission (ADR 0012) and is audited.
 - Every mutating endpoint writes to the hash-chained audit_log. RBAC is checked per endpoint and tested per endpoint.
 - Policy versions are immutable once approved. Enforce four-eyes (an author cannot approve their own policy).
 - Publish openapi.json in CI; the frontend generates its types from it. Do not break it without a version bump.

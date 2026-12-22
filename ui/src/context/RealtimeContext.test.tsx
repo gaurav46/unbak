@@ -7,6 +7,7 @@ import { API_BASE, setBearerToken } from '../api/client';
 import { useRun } from '../api/hooks';
 import type { RealtimeEvent, RealtimeEventKind } from '../api/types';
 import { RealtimeHeaderControls, RealtimeToastStack } from '../components/RealtimeNotifications';
+import { resolveRealtimeInvalidations } from '../lib/realtime/invalidationCoalescer';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { WS_READY_STATE_OPEN, type WebSocketLike, type WsServerFrame } from '../lib/realtime/types';
 import { MOCK_USERS, PIPELINE_CLINICAL } from '../mocks/data';
@@ -105,12 +106,14 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       }),
     ).not.toBeInTheDocument();
 
-    // Opening the notifications bell marks unread items read and shows the activity entry.
+    // Opening the notifications bell preserves unread state until explicitly marked read.
     await user.click(bell);
     const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
     expect(
       within(dialog).getByText(/morgan\.approver submitted lower-env clinical de-id v4/i),
     ).toBeInTheDocument();
+    expect(within(dialog).getByText('1 unread')).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: /mark all notifications read/i }));
     const readBell = screen.getByRole('button', { name: /^live notifications$/i });
     expect(readBell).toBeInTheDocument();
 
@@ -362,6 +365,63 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     ).toBe(false);
   });
 
+  it('emits exact ["connections"] invalidations for connection, drift, and pipeline realtime events without invalidating per-connection child caches', () => {
+    const connIds = Array.from({ length: 5 }, (_, idx) => `conn-${idx + 1}`);
+    const cases: {
+      kind: RealtimeEventKind;
+      expectedOtherKeys: readonly (readonly string[])[];
+    }[] = [
+      { kind: 'connection_updated', expectedOtherKeys: [['audit']] },
+      { kind: 'connection_deleted', expectedOtherKeys: [['audit']] },
+      {
+        kind: 'schema_drift_detected',
+        expectedOtherKeys: [['schema-changes'], ['snapshots'], ['audit']],
+      },
+      { kind: 'pipeline_created', expectedOtherKeys: [['pipelines'], ['sinks'], ['audit']] },
+      { kind: 'pipeline_updated', expectedOtherKeys: [['pipelines'], ['sinks'], ['audit']] },
+      {
+        kind: 'pipeline_deleted',
+        expectedOtherKeys: [['pipelines'], ['sinks'], ['runs', 'list'], ['audit']],
+      },
+    ];
+
+    for (const { kind, expectedOtherKeys } of cases) {
+      const event = remoteEvent({ kind });
+      const targets = resolveRealtimeInvalidations(event);
+
+      // Must emit exact: true for ['connections'] while preserving companion invalidations.
+      expect(targets.map((t) => t.filter)).toContainEqual({
+        queryKey: ['connections'],
+        exact: true,
+      });
+      for (const otherKey of expectedOtherKeys) {
+        expect(targets.map((t) => t.filter.queryKey)).toContainEqual(otherKey);
+      }
+
+      // Applying the event to a cache with N = 5 connections must only invalidate ['connections'].
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      queryClient.setQueryData(['connections'], []);
+      queryClient.setQueryData(['connections', 'overview'], []);
+      for (const id of connIds) {
+        queryClient.setQueryData(['connections', id, 'snapshots'], []);
+        queryClient.setQueryData(['connections', id, 'discovery-jobs'], []);
+      }
+
+      applyRealtimeEventToCache(queryClient, event);
+
+      expect(queryClient.getQueryState(['connections'])?.isInvalidated).toBe(true);
+      expect(queryClient.getQueryState(['connections', 'overview'])?.isInvalidated).toBe(false);
+      for (const id of connIds) {
+        expect(queryClient.getQueryState(['connections', id, 'snapshots'])?.isInvalidated).toBe(
+          false,
+        );
+        expect(
+          queryClient.getQueryState(['connections', id, 'discovery-jobs'])?.isInvalidated,
+        ).toBe(false);
+      }
+    }
+  });
+
   it('updates user permissions live on profile_updated without logging out, then signs out immediately on session_revoked', async () => {
     const viewer = userByName('pat.viewer');
     const admin = userByName('casey.admin');
@@ -464,6 +524,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     const { unmount } = render(
       <RealtimeActionsContext.Provider
         value={{
+          markRead: vi.fn(),
           markAllRead: vi.fn(),
           dismissToast: vi.fn(),
           pauseToast: vi.fn(),
@@ -554,8 +615,8 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     ).not.toBeInTheDocument();
     expect(main).toHaveFocus();
 
-    // Re-open dialog and verify Clear activity recovers focus to the Close button.
-    await user.click(screen.getByRole('button', { name: /^live notifications$/i }));
+    // Re-open dialog (1 item remains unread after jumping to the other) and verify Clear activity recovers focus to the Close button.
+    await user.click(screen.getByRole('button', { name: /live notifications \(1 unread\)/i }));
     const reopenedDialog = screen.getByRole('dialog', { name: /live activity notifications/i });
     expect(reopenedDialog).toHaveFocus();
     await user.click(within(reopenedDialog).getByRole('button', { name: /clear live activity/i }));

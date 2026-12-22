@@ -476,3 +476,168 @@ async fn terminal_partition_failure_emits_run_failed_event() {
         "expected RealtimeEventKind::RunFailed for run {run_id}"
     );
 }
+
+#[tokio::test]
+async fn notification_channel_scoping_diagnostics_and_manual_retry_api() {
+    let (app, _store, _events) = setup_app().await;
+    let admin_tok = login(&app, "admin.notif", "test-pass-123").await;
+    let op_tok = login(&app, "operator.notif", "test-pass-123").await;
+    let viewer_tok = login(&app, "viewer.notif", "test-pass-123").await;
+    let steward_tok = login(&app, "steward.notif", "test-pass-123").await;
+    let approver_tok = login(&app, "approver.notif", "test-pass-123").await;
+
+    // Create channel scoped to prod-analytics
+    let (st, created) = send_json(
+        &app,
+        Method::POST,
+        "/api/notifications/channels",
+        Some(&op_tok),
+        Some(json!({
+            "name": "Prod PagerDuty Alerts",
+            "kind": "generic_webhook",
+            "url": "https://127.0.0.1/events/v2/enqueue",
+            "events": ["run_failed"],
+            "environments": ["prod-analytics"],
+            "pipeline_ids": [],
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create scoped channel: {created}");
+    let channel_id: Uuid = serde_json::from_value(created["id"].clone()).expect("channel id");
+    assert_eq!(created["environments"], json!(["prod-analytics"]));
+    assert_eq!(created["pipeline_ids"], json!([]));
+
+    // Reject unknown pipeline_id with 404
+    let (st, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{channel_id}"),
+        Some(&op_tok),
+        Some(json!({ "pipeline_ids": [Uuid::new_v4()] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // GET /api/notifications/channels returns persisted scope filters
+    let (st, listed) = send_json(
+        &app,
+        Method::GET,
+        "/api/notifications/channels",
+        Some(&op_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let arr = listed.as_array().expect("channels array");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["environments"], json!(["prod-analytics"]));
+
+    // Send test notification (blocked by strict SSRF policy) and inspect preview
+    let (st, test_delivery) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/notifications/channels/{channel_id}/test"),
+        Some(&op_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "test delivery: {test_delivery}");
+    let delivery_id: Uuid =
+        serde_json::from_value(test_delivery["id"].clone()).expect("delivery id");
+    assert_eq!(test_delivery["status"], "blocked");
+    let preview = test_delivery["request_payload_preview"]
+        .as_str()
+        .expect("request_payload_preview");
+    assert!(preview.contains("\"is_test\":true"));
+
+    // RBAC: roles without notifications:manage get 403 on retry
+    for tok in [&viewer_tok, &steward_tok, &approver_tok] {
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/notifications/deliveries/{delivery_id}/retry"),
+            Some(tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    // Unknown delivery ID returns 404
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/notifications/deliveries/{}/retry", Uuid::new_v4()),
+        Some(&op_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Operator can manually retry; records a new linked delivery without mutating original
+    let (st, replayed) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/notifications/deliveries/{delivery_id}/retry"),
+        Some(&op_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "retry delivery: {replayed}");
+    let replayed_id: Uuid = serde_json::from_value(replayed["id"].clone()).expect("replayed id");
+    assert_ne!(replayed_id, delivery_id);
+    assert_eq!(replayed["replayed_from_delivery_id"], json!(delivery_id));
+    assert_eq!(replayed["status"], "blocked");
+    assert!(replayed["request_payload_preview"].is_string());
+
+    // Both deliveries exist in GET /api/notifications/deliveries
+    let (st, deliveries) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/notifications/deliveries?channel_id={channel_id}"),
+        Some(&op_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let deliveries_arr = deliveries.as_array().expect("deliveries array");
+    assert_eq!(deliveries_arr.len(), 2);
+    assert_eq!(deliveries_arr[0]["id"], json!(replayed_id));
+    assert_eq!(
+        deliveries_arr[0]["replayed_from_delivery_id"],
+        json!(delivery_id)
+    );
+    assert_eq!(deliveries_arr[1]["id"], json!(delivery_id));
+    assert!(deliveries_arr[1]["replayed_from_delivery_id"].is_null());
+
+    // Audit log records notification.delivery.retry and verifies cleanly
+    let (st, audit_list) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?resource_kind=notification_delivery",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let actions: Vec<&str> = audit_list["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter_map(|e| e["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"notification.delivery.retry"));
+
+    let (st, verify) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit/verify",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(verify["chain_valid"], true);
+    assert_eq!(verify["pqc_signatures_valid"], true);
+}

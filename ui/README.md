@@ -72,9 +72,9 @@ npm run format        # Prettier auto-format (src/ and e2e/)
 npm run format:check  # Prettier formatting check
 npm run lint          # ESLint (typescript-eslint, react-hooks, jsx-a11y)
 npm run typecheck     # TypeScript strict + noUncheckedIndexedAccess check
-npm test              # Vitest + Testing Library + MSW single run (73 test files, 569 tests)
+npm test              # Vitest + Testing Library + MSW single run (74 test files, 601 tests)
 npm run build         # Production bundle in ui/dist/ (including bundled SharedWorker chunk)
-npm run test:e2e      # 14 Playwright E2E suites (61 tests) in e2e/ (a11y-navigation.spec.ts, catalog-a11y.spec.ts, contrast.spec.ts, focus-scroll-padding.spec.ts, governance-flows.spec.ts, modal-focus-trap.spec.ts, realtime-sync.spec.ts, responsive.spec.ts, review-focus-status.spec.ts, router-and-drafts.spec.ts, scrollable-region-a11y.spec.ts, self-service-password-logout.spec.ts, smoke.spec.ts, user-management-pqc.spec.ts)
+npm run test:e2e      # 15 Playwright E2E suites (66 tests) in e2e/ (a11y-navigation.spec.ts, catalog-a11y.spec.ts, contrast.spec.ts, focus-scroll-padding.spec.ts, governance-flows.spec.ts, modal-focus-trap.spec.ts, realtime-sync.spec.ts, responsive.spec.ts, review-focus-status.spec.ts, router-and-drafts.spec.ts, scrollable-region-a11y.spec.ts, self-service-password-logout.spec.ts, smoke.spec.ts, text-spacing.spec.ts, user-management-pqc.spec.ts)
 ```
 
 Against a running server instead of the mocks (Vite proxies `/api` including WebSocket upgrades via `ws: true`):

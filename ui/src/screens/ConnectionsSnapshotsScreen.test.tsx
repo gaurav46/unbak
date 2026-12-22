@@ -5,7 +5,8 @@ import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { API_BASE } from '../api/client';
-import { RealtimeConnectionContext } from '../context/RealtimeContext';
+import type { Connection, RealtimeEventKind } from '../api/types';
+import { RealtimeConnectionContext, RealtimeProvider } from '../context/RealtimeContext';
 import { SessionProvider } from '../context/SessionContext';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { SECRET_CLICKHOUSE_INGEST, SECRET_PG_CLAIMS } from '../mocks/data';
@@ -908,11 +909,25 @@ describe('ConnectionsSnapshotsScreen', () => {
     ).not.toBeInTheDocument();
   });
 
-  it('skips fetching /policies when the signed-in user lacks catalog:read permission', async () => {
+  it('skips catalog fetches and renders PermissionGateNotice when the signed-in user lacks catalog:read permission', async () => {
+    let overviewRequests = 0;
+    let sinksRequests = 0;
     let policiesRequests = 0;
     server.use(
-      http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
-      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/overview`, () => {
+        overviewRequests += 1;
+        return HttpResponse.json(
+          { error: { code: 'forbidden', message: 'missing catalog:read' } },
+          { status: 403 },
+        );
+      }),
+      http.get(`${API_BASE}/sinks`, () => {
+        sinksRequests += 1;
+        return HttpResponse.json(
+          { error: { code: 'forbidden', message: 'missing catalog:read' } },
+          { status: 403 },
+        );
+      }),
       http.get(`${API_BASE}/policies`, () => {
         policiesRequests += 1;
         return HttpResponse.json(
@@ -933,11 +948,14 @@ describe('ConnectionsSnapshotsScreen', () => {
 
     render(<App initialScreen="connections" initialSession={sessionWithoutCatalogRead} />);
 
-    const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
     expect(
-      await within(sourcesSection).findByText('No source connections yet'),
+      await screen.findByRole('heading', { level: 2, name: /catalog read permission required/i }),
     ).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: /source connections/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('region', { name: /getting started/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(overviewRequests).toBe(0);
+    expect(sinksRequests).toBe(0);
     expect(policiesRequests).toBe(0);
   });
 
@@ -1695,5 +1713,190 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.click(saveSinkShortcut);
     const sinksSection = screen.getByRole('region', { name: /target sinks/i });
     expect(await within(sinksSection).findByText('partial-add-sink')).toBeInTheDocument();
+  });
+
+  it('fires 1 GET /connections and 0 per-connection refetches on edit, delete, and realtime events with N = 5 connections', async () => {
+    const user = userEvent.setup();
+    let connections: Connection[] = Array.from({ length: 5 }, (_, idx) => ({
+      id: `00000000-0000-4000-8002-00000000090${idx}`,
+      name: `scoped-source-${idx + 1}`,
+      kind: 'postgres',
+      config: { host: `db-${idx + 1}.synthetic.example`, port: 5432, database: 'claims' },
+      secret_id: null,
+      created_by: null,
+      created_at: '2026-12-14T00:00:00Z',
+    }));
+
+    let getOverviewCount = 0;
+    let getConnectionsCount = 0;
+    let getSnapshotsCount = 0;
+    let getDiscoveryJobsCount = 0;
+
+    const resetCounts = () => {
+      getOverviewCount = 0;
+      getConnectionsCount = 0;
+      getSnapshotsCount = 0;
+      getDiscoveryJobsCount = 0;
+    };
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () => {
+        getOverviewCount += 1;
+        return HttpResponse.json(
+          connections.map((connection) => ({
+            connection,
+            snapshots: [],
+            discovery_jobs: [],
+          })),
+        );
+      }),
+      http.get(`${API_BASE}/connections`, () => {
+        getConnectionsCount += 1;
+        return HttpResponse.json(connections);
+      }),
+      http.get(`${API_BASE}/connections/:id/snapshots`, () => {
+        getSnapshotsCount += 1;
+        return HttpResponse.json([]);
+      }),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, () => {
+        getDiscoveryJobsCount += 1;
+        return HttpResponse.json([]);
+      }),
+      http.patch(`${API_BASE}/connections/:id`, async ({ params, request }) => {
+        const body = (await request.json()) as Partial<Connection>;
+        const updated = connections.find((c) => c.id === params.id);
+        if (!updated) {
+          return HttpResponse.json(
+            { error: { code: 'not_found', message: 'missing' } },
+            { status: 404 },
+          );
+        }
+        const next: Connection = {
+          ...updated,
+          name: body.name ?? updated.name,
+          config: body.config ?? updated.config,
+          secret_id: body.secret_id !== undefined ? body.secret_id : updated.secret_id,
+        };
+        connections = connections.map((c) => (c.id === params.id ? next : c));
+        return HttpResponse.json(next);
+      }),
+      http.delete(`${API_BASE}/connections/:id`, ({ params }) => {
+        connections = connections.filter((c) => c.id !== params.id);
+        return HttpResponse.json({ deleted: true });
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={issueMockSession('riley.operator')}>
+          <RealtimeProvider>
+            <ConnectionsSnapshotsScreen onInspectSnapshot={() => {}} />
+          </RealtimeProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+    const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
+    expect(await within(sourcesSection).findByText('scoped-source-5')).toBeInTheDocument();
+
+    // Initial load hydrated all 5 connections via 1 overview request with 0 per-connection fetches.
+    expect(getOverviewCount).toBe(1);
+    expect(getSnapshotsCount).toBe(0);
+    expect(getDiscoveryJobsCount).toBe(0);
+
+    // 1. Editing a connection triggers exactly 1 GET /connections and 0 child refetches.
+    resetCounts();
+    await user.click(
+      within(sourcesSection).getByRole('button', { name: /^edit scoped-source-1$/i }),
+    );
+    const editForm = within(sourcesSection).getByRole('form', {
+      name: /edit source connection scoped-source-1/i,
+    });
+    const hostInput = within(editForm).getByLabelText(/^host$/i);
+    await user.clear(hostInput);
+    await user.type(hostInput, 'db-1-updated.synthetic.example');
+    await user.click(within(editForm).getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(getConnectionsCount).toBe(1);
+    });
+    expect(getOverviewCount).toBe(0);
+    expect(getSnapshotsCount).toBe(0);
+    expect(getDiscoveryJobsCount).toBe(0);
+
+    // 2. Each of the six realtime events triggers 1 GET /connections and 0 child refetches.
+    const realtimeKinds: RealtimeEventKind[] = [
+      'connection_updated',
+      'connection_deleted',
+      'schema_drift_detected',
+      'pipeline_created',
+      'pipeline_updated',
+      'pipeline_deleted',
+    ];
+    for (let i = 0; i < realtimeKinds.length; i += 1) {
+      const kind = realtimeKinds[i]!;
+      resetCounts();
+      act(() => {
+        emitSimulatedRemotePacket({
+          event: {
+            id: `00000000-0000-4000-8fff-scoped00000${i}`,
+            seq: 200 + i,
+            occurred_at: '2026-12-14T12:00:00Z',
+            kind,
+            screen: kind.startsWith('pipeline_') ? 'pipelines' : 'connections',
+            actor_id: '00000000-0000-4000-8001-000000000002',
+            actor_username: 'alex.steward',
+            actor_role: 'data_steward',
+            resource_kind: kind.startsWith('pipeline_') ? 'pipeline' : 'connection',
+            resource_id: connections[0]!.id,
+            parent_id: null,
+            summary: `scoped realtime test ${kind}`,
+            affected_user_ids: null,
+            severity: 'info',
+          },
+        });
+      });
+
+      await waitFor(() => {
+        expect(getConnectionsCount).toBe(1);
+      });
+      expect(getOverviewCount).toBe(0);
+      expect(getSnapshotsCount).toBe(0);
+      expect(getDiscoveryJobsCount).toBe(0);
+    }
+
+    // 3. Deleting a connection removes its child caches without refetching remaining connections.
+    const deletedConnId = connections[4]!.id;
+    expect(queryClient.getQueryState(['connections', deletedConnId, 'snapshots'])).toBeDefined();
+    expect(
+      queryClient.getQueryState(['connections', deletedConnId, 'discovery-jobs']),
+    ).toBeDefined();
+
+    resetCounts();
+    await user.click(
+      within(sourcesSection).getByRole('button', { name: /^delete scoped-source-5$/i }),
+    );
+    const deleteDialog = screen.getByRole('dialog', { name: /delete source connection/i });
+    await user.type(
+      within(deleteDialog).getByLabelText(/type scoped-source-5 to confirm/i),
+      'scoped-source-5',
+    );
+    await user.click(
+      within(deleteDialog).getByRole('button', { name: /delete source connection/i }),
+    );
+
+    await waitFor(() => {
+      expect(within(sourcesSection).queryByText('scoped-source-5')).not.toBeInTheDocument();
+    });
+    expect(getConnectionsCount).toBe(1);
+    expect(getOverviewCount).toBe(0);
+    expect(getSnapshotsCount).toBe(0);
+    expect(getDiscoveryJobsCount).toBe(0);
+    expect(queryClient.getQueryState(['connections', deletedConnId, 'snapshots'])).toBeUndefined();
+    expect(
+      queryClient.getQueryState(['connections', deletedConnId, 'discovery-jobs']),
+    ).toBeUndefined();
   });
 });

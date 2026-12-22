@@ -1,13 +1,14 @@
-//! Bounded synchronous connection and sink test probes.
+//! Control-plane pre-flight validation, SSRF policy, and probe helpers for connection and sink tests.
 //!
-//! Each probe executes up to three fast, non-destructive steps capped at [`PROBE_TOTAL_TIMEOUT`]
-//! (5 seconds total) so synchronous test requests never exhaust server worker threads:
+//! HTTP `/test` routes execute control-plane-only pre-flight checks
+//! ([`preflight_connection_probe`] and [`preflight_sink_probe`]) before dispatching live
+//! authenticated data-plane probes to `unbak-worker`:
 //! 1. **Configuration schema & ADR 0008 check** — validates required connector fields and ensures
 //!    no plaintext credentials or embedded URL credentials appear in `config` / `object_store_url`.
 //! 2. **Secret reference verification** — verifies that `secret_id` (if provided) exists in the
 //!    metadata key store without ever unwrapping or returning secret plaintext.
-//! 3. **Network / storage reachability** — performs a bounded TCP handshake (or local path / URI
-//!    verification for object-store URIs) within the remaining timeout budget.
+//! 3. **SSRF hostname policy pre-check** — enforces [`ProbePolicy`] against configured hosts
+//!    without opening data-plane sockets or reading local filesystems on the control plane.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
@@ -22,17 +23,18 @@ use crate::models::{
     TestConnectionRequest, TestSinkRequest,
 };
 use crate::store::{
-    MetadataStore, reject_credential_keys_in_config,
+    MetadataStore, is_allowed_credential_secret_purpose, reject_credential_keys_in_config,
     validate_connection_config as validate_store_connection_config, validate_object_store_url,
 };
 
-/// Hard upper bound on total wall-clock execution time for any synchronous test probe (5 seconds).
+/// Hard upper bound on total wall-clock execution time for bounded direct probe helpers (5 seconds).
 pub const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum duration allocated to DNS resolution + TCP connect attempts within a probe.
 const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Network policy governing synchronous probe targets (SSRF and DNS-rebinding defense).
+/// Network policy governing control-plane pre-flight hostname checks and probe targets (SSRF and
+/// DNS-rebinding defense).
 ///
 /// By default, all loopback, link-local, cloud metadata, unspecified, multicast, broadcast,
 /// reserved, and private/internal network addresses (RFC 1918, CGNAT `100.64.0.0/10`, IPv6 ULA
@@ -87,13 +89,28 @@ pub struct PreflightOutcome {
 }
 
 /// Run control-plane-only pre-flight checks for a source connection (configuration syntax,
-/// ADR 0008 inline-credential rejection, secret reference existence without unwrapping,
-/// worker discovery readiness, and SSRF hostname policy pre-check). Never opens data-plane
-/// sockets or reads local filesystems.
+/// ADR 0008 inline-credential rejection, secret reference existence and credential purpose
+/// verification without unwrapping, worker discovery readiness, and SSRF hostname policy
+/// pre-check). Never opens data-plane sockets or reads local filesystems.
+///
+/// Omits secret metadata (`name`, `version`) from step messages (deny-by-default). Call
+/// [`preflight_connection_probe_for_user`] when the authenticated caller's `Permission::KeysRead`
+/// entitlement is known.
 pub async fn preflight_connection_probe(
     store: &dyn MetadataStore,
     req: &TestConnectionRequest,
     policy: ProbePolicy,
+) -> PreflightOutcome {
+    preflight_connection_probe_for_user(store, req, policy, false).await
+}
+
+/// Run control-plane-only pre-flight checks for a source connection, gating secret metadata
+/// (`name`, `version`) disclosure on `can_read_keys` (`Permission::KeysRead`).
+pub async fn preflight_connection_probe_for_user(
+    store: &dyn MetadataStore,
+    req: &TestConnectionRequest,
+    policy: ProbePolicy,
+    can_read_keys: bool,
 ) -> PreflightOutcome {
     let mut steps = Vec::with_capacity(4);
     let (mut config_step, discovery_step, target) =
@@ -102,7 +119,8 @@ pub async fn preflight_connection_probe(
     let config_fatal = config_step.status == ProbeStepStatus::Fatal;
     steps.push(config_step);
 
-    let secret_step = check_secret_reference(store, req.secret_id, req.kind.as_str()).await;
+    let secret_step =
+        check_secret_reference(store, req.secret_id, req.kind.as_str(), can_read_keys).await;
     let secret_fatal = secret_step.status == ProbeStepStatus::Fatal;
     steps.push(secret_step);
 
@@ -135,12 +153,28 @@ pub async fn preflight_connection_probe(
 }
 
 /// Run control-plane-only pre-flight checks for a target sink (configuration syntax, ADR 0008
-/// inline-credential rejection, secret reference existence without unwrapping, and SSRF hostname
-/// policy pre-check). Never opens data-plane sockets or reads local filesystems.
+/// inline-credential rejection, secret reference existence and credential purpose verification
+/// without unwrapping, and SSRF hostname policy pre-check). Never opens data-plane sockets or
+/// reads local filesystems.
+///
+/// Omits secret metadata (`name`, `version`) from step messages (deny-by-default). Call
+/// [`preflight_sink_probe_for_user`] when the authenticated caller's `Permission::KeysRead`
+/// entitlement is known.
 pub async fn preflight_sink_probe(
     store: &dyn MetadataStore,
     req: &TestSinkRequest,
     policy: ProbePolicy,
+) -> PreflightOutcome {
+    preflight_sink_probe_for_user(store, req, policy, false).await
+}
+
+/// Run control-plane-only pre-flight checks for a target sink, gating secret metadata
+/// (`name`, `version`) disclosure on `can_read_keys` (`Permission::KeysRead`).
+pub async fn preflight_sink_probe_for_user(
+    store: &dyn MetadataStore,
+    req: &TestSinkRequest,
+    policy: ProbePolicy,
+    can_read_keys: bool,
 ) -> PreflightOutcome {
     let mut steps = Vec::with_capacity(3);
     let (mut config_step, target) =
@@ -149,7 +183,8 @@ pub async fn preflight_sink_probe(
     let config_fatal = config_step.status == ProbeStepStatus::Fatal;
     steps.push(config_step);
 
-    let secret_step = check_secret_reference(store, req.secret_id, req.kind.as_str()).await;
+    let secret_step =
+        check_secret_reference(store, req.secret_id, req.kind.as_str(), can_read_keys).await;
     let secret_fatal = secret_step.status == ProbeStepStatus::Fatal;
     steps.push(secret_step);
 
@@ -418,7 +453,7 @@ where
         steps.push(config_step);
 
         // Step 2: Secret reference verification
-        let secret_step = check_secret_reference(store, secret_id, kind).await;
+        let secret_step = check_secret_reference(store, secret_id, kind, false).await;
         steps.push(secret_step);
 
         // Step 3 (when configuration is valid for connections): Worker discovery readiness
@@ -626,17 +661,15 @@ fn validate_connection_config(
             )
         }
         "mssql-bak" => {
-            let uri = obj
-                .get("uri")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
+            let location = ["uri", "backup_uri", "backup_path", "path"]
+                .iter()
+                .find_map(|k| {
+                    obj.get(*k)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or("");
-            let path = obj
-                .get("path")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("");
-            let location = if !uri.is_empty() { uri } else { path };
             if location.is_empty() {
                 return (
                     ProbeStepResult {
@@ -675,7 +708,8 @@ fn validate_connection_config(
                 );
             }
             let target = if let Some(endpoint_url) = obj
-                .get("endpoint_url")
+                .get("endpoint")
+                .or_else(|| obj.get("endpoint_url"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -823,7 +857,8 @@ fn validate_sink_config(
     match kind.trim() {
         "clickhouse" => {
             let endpoint = obj
-                .get("endpoint")
+                .get("url")
+                .or_else(|| obj.get("endpoint"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .unwrap_or("");
@@ -934,7 +969,8 @@ fn validate_sink_config(
                 );
             }
             let target = if let Some(catalog_uri) = obj
-                .get("catalog_uri")
+                .get("catalog_url")
+                .or_else(|| obj.get("catalog_uri"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -955,6 +991,37 @@ fn validate_sink_config(
                                         .to_owned(),
                                 hint: Some(
                                     "Enter an http:// or https:// catalog URI or leave it blank to use the built-in SQL catalog."
+                                        .to_owned(),
+                                ),
+                                latency_ms: Some(0),
+                            },
+                            None,
+                        );
+                    }
+                }
+            } else if let Some(endpoint_url) = obj
+                .get("endpoint")
+                .or_else(|| obj.get("endpoint_url"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match parse_http_host_port(endpoint_url) {
+                    Some((host, port)) => Some(ProbeTarget::Tcp {
+                        label: format!("{host}:{port}"),
+                        host,
+                        port,
+                    }),
+                    None => {
+                        return (
+                            ProbeStepResult {
+                                name: "Configuration valid".to_owned(),
+                                status: ProbeStepStatus::Fatal,
+                                message:
+                                    "Iceberg custom `endpoint` must be a valid http:// or https:// URL"
+                                        .to_owned(),
+                                hint: Some(
+                                    "Specify an endpoint like https://s3.example.com:9000 or leave blank for default cloud endpoints."
                                         .to_owned(),
                                 ),
                                 latency_ms: Some(0),
@@ -999,19 +1066,46 @@ async fn check_secret_reference(
     store: &dyn MetadataStore,
     secret_id: Option<Uuid>,
     kind: &str,
+    can_read_keys: bool,
 ) -> ProbeStepResult {
     let step_start = Instant::now();
     match secret_id {
         Some(id) => match store.list_secrets().await {
             Ok(secrets) => {
                 if let Some(found) = secrets.into_iter().find(|s| s.id == id) {
+                    if !is_allowed_credential_secret_purpose(&found.purpose) {
+                        let message = if can_read_keys {
+                            format!(
+                                "Secret `{}` (v{}) has purpose `{}` which is not permitted for connection or sink credentials",
+                                found.name, found.version, found.purpose
+                            )
+                        } else {
+                            "Referenced secret is not permitted for connection or sink credentials"
+                                .to_owned()
+                        };
+                        return ProbeStepResult {
+                            name: "Secret reference".to_owned(),
+                            status: ProbeStepStatus::Fatal,
+                            message,
+                            hint: Some(
+                                "Attach a credential-purpose secret (`connection_credential`, `sink_credential`, or `backup_cert`) rather than a de-identification or signing key."
+                                    .to_owned(),
+                            ),
+                            latency_ms: Some(elapsed_ms(step_start)),
+                        };
+                    }
+                    let message = if can_read_keys {
+                        format!(
+                            "Envelope-encrypted key `{}` (v{}) verified",
+                            found.name, found.version
+                        )
+                    } else {
+                        "Envelope-encrypted credential key verified".to_owned()
+                    };
                     ProbeStepResult {
                         name: "Secret reference".to_owned(),
                         status: ProbeStepStatus::Pass,
-                        message: format!(
-                            "Envelope-encrypted key `{}` (v{}) verified",
-                            found.name, found.version
-                        ),
+                        message,
                         hint: None,
                         latency_ms: Some(elapsed_ms(step_start)),
                     }
@@ -1019,9 +1113,9 @@ async fn check_secret_reference(
                     ProbeStepResult {
                         name: "Secret reference".to_owned(),
                         status: ProbeStepStatus::Fatal,
-                        message: format!("Secret reference `{id}` was not found in Keys"),
+                        message: "Secret reference was not found in Keys".to_owned(),
                         hint: Some(
-                            "Select an existing key from the Secret Key dropdown or register one in Keys before saving."
+                            "Select an existing credential key from the Secret Key dropdown or register one in Keys before saving."
                                 .to_owned(),
                         ),
                         latency_ms: Some(elapsed_ms(step_start)),

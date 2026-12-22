@@ -42,3 +42,7 @@ harness = false
 [[bench]]
 name = "selective_planning"
 harness = false
+
+[[bench]]
+name = "multi_partition_range_read"
+harness = false

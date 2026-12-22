@@ -9,7 +9,7 @@ Owned paths: ui/.
 
 Rules:
 - Use the API types generated from openapi.json (openapi-typescript). Use MSW mocks until the endpoints exist.
-- Never render unmasked sample values unless the session has the approver role and the user explicitly unmasks them.
+- Never render unmasked sample values unless the session holds the `samples:unmask` permission (ADR 0012) and the user explicitly unmasks them.
 - Use virtualized grids for wide tables (thousands of columns). Every screen must be keyboard accessible.
 - Keep business rules (lower-env validation, four-eyes) on the server. The UI only reflects them.
 
