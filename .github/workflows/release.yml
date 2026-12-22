@@ -442,7 +442,12 @@ jobs:
           fi
           chart_path="${charts[0]}"
           printf '%s' "$GITHUB_TOKEN" | helm registry login "$REGISTRY" --username "$ACTOR" --password-stdin
-          push_output=$(helm push "$chart_path" "oci://${REGISTRY}/${OWNER}/charts" 2>&1)
+          push_status=0
+          push_output=$(helm push "$chart_path" "oci://${REGISTRY}/${OWNER}/charts" 2>&1) || push_status=$?
+          if [ "$push_status" -ne 0 ]; then
+            printf '%s\n' "$push_output" >&2
+            exit "$push_status"
+          fi
           printf '%s\n' "$push_output"
           digest=$(printf '%s\n' "$push_output" | awk '/^Digest:[[:space:]]+/ { print $2; exit }')
           if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
