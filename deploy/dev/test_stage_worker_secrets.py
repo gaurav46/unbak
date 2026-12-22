@@ -3,13 +3,13 @@
 
 from __future__ import annotations
 
-import email.message
-import email.utils
+import contextlib
 import io
-import json
+import os
+import stat
 import sys
+import tempfile
 import unittest
-import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -20,236 +20,166 @@ if _SCRIPT_DIR not in sys.path:
 import stage_worker_secrets  # noqa: E402
 
 
-def _make_http_error(
-    code: int, retry_after: str | None = None
-) -> urllib.error.HTTPError:
-    headers = email.message.Message()
-    if retry_after is not None:
-        headers["Retry-After"] = retry_after
-    return urllib.error.HTTPError(
-        url="http://unbak-server:8080/api/auth/login",
-        code=code,
-        msg=f"HTTP {code}",
-        hdrs=headers,
-        fp=io.BytesIO(b"{}"),
-    )
+class StageWorkerSecretsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmpdir.name)
+        self.password_file = self.root / "admin-password"
+        self.kek_file = self.root / "kek.json"
+        self.output_dir = self.root / "out"
+        self.current_owner = f"{os.getuid()}:{os.getgid()}"
 
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
 
-def _make_success_response(token: str = "dev-bearer-token") -> io.BytesIO:
-    return io.BytesIO(json.dumps({"access_token": token}).encode("utf-8"))
+    def test_stages_kek_and_password_with_mode_0400(self) -> None:
+        password_value = "synthetic-dev-pass-123"
+        kek_bytes = b'{"active_kek_id":"dev-kek-01","keys":{"dev-kek-01":"AAAA"}}\n'
+        self.password_file.write_text(f"{password_value}\r\n", encoding="utf-8")
+        self.kek_file.write_bytes(kek_bytes)
 
-
-class ParseRetryAfterTests(unittest.TestCase):
-    def test_valid_numeric_seconds(self) -> None:
-        self.assertEqual(stage_worker_secrets.parse_retry_after("1"), 1.0)
-        self.assertEqual(stage_worker_secrets.parse_retry_after(" 2.5 "), 2.5)
-
-    def test_zero_clamped_to_positive_floor(self) -> None:
-        self.assertEqual(
-            stage_worker_secrets.parse_retry_after("0"),
-            stage_worker_secrets.MIN_RETRY_DELAY_SECONDS,
-        )
-
-    def test_huge_numeric_clamped_to_ceiling(self) -> None:
-        self.assertEqual(
-            stage_worker_secrets.parse_retry_after("99999"),
-            stage_worker_secrets.MAX_RETRY_DELAY_SECONDS,
-        )
-
-    def test_negative_and_non_finite_return_none(self) -> None:
-        for raw in ("-1", "-0.5", "nan", "inf", "-inf", "", "   ", None):
-            with self.subTest(raw=raw):
-                self.assertIsNone(stage_worker_secrets.parse_retry_after(raw))
-
-    def test_valid_http_date(self) -> None:
-        now = 1_700_000_000.0
-        header = email.utils.formatdate(now + 4.0, usegmt=True)
-        delay = stage_worker_secrets.parse_retry_after(header, now=now)
-        self.assertIsNotNone(delay)
-        self.assertAlmostEqual(delay, 4.0, places=3)
-
-    def test_far_future_http_date_clamped_to_ceiling(self) -> None:
-        now = 1_700_000_000.0
-        header = email.utils.formatdate(now + 3600.0, usegmt=True)
-        self.assertEqual(
-            stage_worker_secrets.parse_retry_after(header, now=now),
-            stage_worker_secrets.MAX_RETRY_DELAY_SECONDS,
-        )
-
-    def test_past_http_date_clamped_to_positive_floor(self) -> None:
-        now = 1_700_000_000.0
-        header = email.utils.formatdate(now - 60.0, usegmt=True)
-        self.assertEqual(
-            stage_worker_secrets.parse_retry_after(header, now=now),
-            stage_worker_secrets.MIN_RETRY_DELAY_SECONDS,
-        )
-
-    def test_malformed_header_returns_none(self) -> None:
-        self.assertIsNone(stage_worker_secrets.parse_retry_after("not-a-valid-header"))
-
-
-class ComputeRetryDelayTests(unittest.TestCase):
-    def test_honors_retry_after_and_adds_jitter(self) -> None:
-        delay = stage_worker_secrets.compute_retry_delay(
-            attempt=0,
-            retry_after="2",
-            jitter_fn=lambda lo, hi: 0.15,
-        )
-        self.assertAlmostEqual(delay, 2.15, places=6)
-
-    def test_exponential_backoff_fallback_and_clamping(self) -> None:
-        expected = [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
-        for attempt, want in enumerate(expected):
-            with self.subTest(attempt=attempt):
-                delay = stage_worker_secrets.compute_retry_delay(
-                    attempt=attempt,
-                    retry_after=None,
-                    jitter_fn=lambda lo, hi: 0.0,
-                )
-                self.assertEqual(delay, want)
-
-    def test_invalid_retry_after_falls_back_to_backoff(self) -> None:
-        delay = stage_worker_secrets.compute_retry_delay(
-            attempt=2,
-            retry_after="garbage",
-            jitter_fn=lambda lo, hi: 0.1,
-        )
-        self.assertAlmostEqual(delay, 4.1, places=6)
-
-    def test_ceiling_caps_delay_including_jitter(self) -> None:
-        delay = stage_worker_secrets.compute_retry_delay(
-            attempt=0,
-            retry_after="30",
-            jitter_fn=lambda lo, hi: 0.25,
-        )
-        self.assertEqual(delay, stage_worker_secrets.MAX_RETRY_DELAY_SECONDS)
-
-    def test_large_attempt_does_not_overflow(self) -> None:
-        delay = stage_worker_secrets.compute_retry_delay(
-            attempt=10_000,
-            retry_after=None,
-            jitter_fn=lambda lo, hi: 0.0,
-        )
-        self.assertEqual(delay, stage_worker_secrets.MAX_RETRY_DELAY_SECONDS)
-
-
-class LoginRetryTests(unittest.TestCase):
-    def test_retries_429_with_numeric_retry_after_and_succeeds(self) -> None:
-        responses = [
-            _make_http_error(429, retry_after="2"),
-            _make_success_response("tok-123"),
-        ]
-        with (
-            mock.patch.object(
-                stage_worker_secrets.urllib.request, "urlopen", side_effect=responses
-            ) as mock_urlopen,
-            mock.patch.object(stage_worker_secrets.time, "sleep") as mock_sleep,
-            mock.patch.object(
-                stage_worker_secrets.random, "uniform", return_value=0.1
-            ),
-        ):
-            token = stage_worker_secrets.login(
-                "http://unbak-server:8080", "admin", "secret", attempts=5
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc = stage_worker_secrets.main(
+                [
+                    "--password-file",
+                    str(self.password_file),
+                    "--kek-file",
+                    str(self.kek_file),
+                    "--output-dir",
+                    str(self.output_dir),
+                    "--owner",
+                    self.current_owner,
+                ]
             )
 
-        self.assertEqual(token, b"tok-123")
-        self.assertEqual(mock_urlopen.call_count, 2)
-        mock_sleep.assert_called_once()
-        self.assertAlmostEqual(mock_sleep.call_args[0][0], 2.1, places=6)
+        self.assertEqual(rc, 0)
+        staged_kek = self.output_dir / "kek.json"
+        staged_password = self.output_dir / "password"
+        self.assertEqual(staged_kek.read_bytes(), kek_bytes)
+        self.assertEqual(staged_password.read_bytes(), password_value.encode("utf-8"))
+        self.assertEqual(stat.S_IMODE(staged_kek.stat().st_mode), 0o400)
+        self.assertEqual(stat.S_IMODE(staged_password.stat().st_mode), 0o400)
+        self.assertFalse((self.output_dir / "token").exists())
+        self.assertNotIn(password_value, stderr.getvalue())
+        self.assertNotIn("AAAA", stderr.getvalue())
 
-    def test_retries_429_with_missing_and_invalid_retry_after_using_backoff(
-        self,
-    ) -> None:
-        responses = [
-            _make_http_error(429, retry_after=None),
-            _make_http_error(429, retry_after="invalid"),
-            _make_http_error(429, retry_after="-5"),
-            _make_success_response("tok-456"),
-        ]
-        with (
-            mock.patch.object(
-                stage_worker_secrets.urllib.request, "urlopen", side_effect=responses
-            ) as mock_urlopen,
-            mock.patch.object(stage_worker_secrets.time, "sleep") as mock_sleep,
-            mock.patch.object(
-                stage_worker_secrets.random, "uniform", return_value=0.05
-            ),
+    def test_chowns_staged_files_to_requested_owner(self) -> None:
+        self.password_file.write_text("dev-pass\n", encoding="utf-8")
+        self.kek_file.write_bytes(b'{"active_kek_id":"k1","keys":{"k1":"BBBB"}}\n')
+
+        for owner_arg, expected in (
+            ("65532:65532", (65532, 65532)),
+            ("65532", (65532, 65532)),
         ):
-            token = stage_worker_secrets.login(
-                "http://unbak-server:8080", "admin", "secret", attempts=5
-            )
-
-        self.assertEqual(token, b"tok-456")
-        self.assertEqual(mock_urlopen.call_count, 4)
-        sleeps = [call.args[0] for call in mock_sleep.call_args_list]
-        self.assertEqual(len(sleeps), 3)
-        self.assertAlmostEqual(sleeps[0], 1.05, places=6)
-        self.assertAlmostEqual(sleeps[1], 2.05, places=6)
-        self.assertAlmostEqual(sleeps[2], 4.05, places=6)
-
-    def test_exhausted_429_reports_http_429_and_skips_final_sleep(self) -> None:
-        responses = [
-            _make_http_error(429, retry_after="1"),
-            _make_http_error(429, retry_after="1"),
-            _make_http_error(429, retry_after="1"),
-        ]
-        with (
-            mock.patch.object(
-                stage_worker_secrets.urllib.request, "urlopen", side_effect=responses
-            ) as mock_urlopen,
-            mock.patch.object(stage_worker_secrets.time, "sleep") as mock_sleep,
-            mock.patch.object(
-                stage_worker_secrets.random, "uniform", return_value=0.0
-            ),
-        ):
-            with self.assertRaises(SystemExit) as ctx:
-                stage_worker_secrets.login(
-                    "http://unbak-server:8080", "admin", "secret", attempts=3
-                )
-
-        self.assertIn("HTTP 429", str(ctx.exception))
-        self.assertEqual(mock_urlopen.call_count, 3)
-        self.assertEqual(mock_sleep.call_count, 2)
-
-    def test_immediate_exit_on_400_and_401(self) -> None:
-        for status in (400, 401):
-            with self.subTest(status=status):
+            with self.subTest(owner=owner_arg):
+                out_dir = self.root / f"out-{owner_arg.replace(':', '-')}"
                 with (
-                    mock.patch.object(
-                        stage_worker_secrets.urllib.request,
-                        "urlopen",
-                        side_effect=_make_http_error(status),
-                    ) as mock_urlopen,
-                    mock.patch.object(stage_worker_secrets.time, "sleep") as mock_sleep,
+                    mock.patch.object(stage_worker_secrets.os, "fchown") as mock_fchown,
+                    contextlib.redirect_stderr(io.StringIO()),
                 ):
-                    with self.assertRaises(SystemExit) as ctx:
-                        stage_worker_secrets.login(
-                            "http://unbak-server:8080", "admin", "secret", attempts=5
-                        )
+                    rc = stage_worker_secrets.main(
+                        [
+                            "--password-file",
+                            str(self.password_file),
+                            "--kek-file",
+                            str(self.kek_file),
+                            "--output-dir",
+                            str(out_dir),
+                            "--owner",
+                            owner_arg,
+                        ]
+                    )
 
-                self.assertIn(f"HTTP {status}", str(ctx.exception))
-                self.assertEqual(mock_urlopen.call_count, 1)
-                mock_sleep.assert_not_called()
+                self.assertEqual(rc, 0)
+                self.assertEqual(mock_fchown.call_count, 2)
+                for call in mock_fchown.call_args_list:
+                    self.assertEqual((call.args[1], call.args[2]), expected)
 
-    def test_preserves_5xx_and_network_error_retries(self) -> None:
-        responses = [
-            _make_http_error(503),
-            urllib.error.URLError("connection refused"),
-            _make_success_response("tok-789"),
-        ]
-        with (
-            mock.patch.object(
-                stage_worker_secrets.urllib.request, "urlopen", side_effect=responses
-            ) as mock_urlopen,
-            mock.patch.object(stage_worker_secrets.time, "sleep") as mock_sleep,
-        ):
-            token = stage_worker_secrets.login(
-                "http://unbak-server:8080", "admin", "secret", attempts=5
+    def test_rejects_empty_or_newline_only_password_file(self) -> None:
+        self.kek_file.write_bytes(b'{"active_kek_id":"k1","keys":{"k1":"CCCC"}}\n')
+        for content in ("", "\n", "\r\n"):
+            with self.subTest(content=repr(content)):
+                self.password_file.write_text(content, encoding="utf-8")
+                with self.assertRaises(SystemExit) as ctx:
+                    stage_worker_secrets.main(
+                        [
+                            "--password-file",
+                            str(self.password_file),
+                            "--kek-file",
+                            str(self.kek_file),
+                            "--output-dir",
+                            str(self.output_dir),
+                            "--owner",
+                            self.current_owner,
+                        ]
+                    )
+                self.assertIn("is empty", str(ctx.exception))
+                self.assertFalse((self.output_dir / "password").exists())
+                self.assertFalse((self.output_dir / "kek.json").exists())
+
+    def test_rejects_empty_or_whitespace_kek_file(self) -> None:
+        self.password_file.write_text("dev-pass\n", encoding="utf-8")
+        for content in (b"", b"   \n\t\r\n"):
+            with self.subTest(content=repr(content)):
+                self.kek_file.write_bytes(content)
+                with self.assertRaises(SystemExit) as ctx:
+                    stage_worker_secrets.main(
+                        [
+                            "--password-file",
+                            str(self.password_file),
+                            "--kek-file",
+                            str(self.kek_file),
+                            "--output-dir",
+                            str(self.output_dir),
+                            "--owner",
+                            self.current_owner,
+                        ]
+                    )
+                self.assertIn("is empty", str(ctx.exception))
+                self.assertFalse((self.output_dir / "password").exists())
+                self.assertFalse((self.output_dir / "kek.json").exists())
+
+    def test_removes_stale_token_file_and_overwrites_existing_0400_files(self) -> None:
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        stale_token = self.output_dir / "token"
+        stale_token.write_bytes(b"expired-static-token")
+        os.chmod(stale_token, 0o400)
+
+        existing_password = self.output_dir / "password"
+        existing_password.write_bytes(b"old-pass")
+        os.chmod(existing_password, 0o400)
+
+        existing_kek = self.output_dir / "kek.json"
+        existing_kek.write_bytes(b"old-kek")
+        os.chmod(existing_kek, 0o400)
+
+        self.password_file.write_text("new-pass\n", encoding="utf-8")
+        self.kek_file.write_bytes(b'{"active_kek_id":"k2","keys":{"k2":"DDDD"}}\n')
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc = stage_worker_secrets.main(
+                [
+                    "--password-file",
+                    str(self.password_file),
+                    "--kek-file",
+                    str(self.kek_file),
+                    "--output-dir",
+                    str(self.output_dir),
+                    "--owner",
+                    self.current_owner,
+                ]
             )
 
-        self.assertEqual(token, b"tok-789")
-        self.assertEqual(mock_urlopen.call_count, 3)
-        self.assertEqual([call.args[0] for call in mock_sleep.call_args_list], [1.0, 1.0])
+        self.assertEqual(rc, 0)
+        self.assertFalse(stale_token.exists())
+        self.assertEqual(existing_password.read_bytes(), b"new-pass")
+        self.assertEqual(
+            existing_kek.read_bytes(),
+            b'{"active_kek_id":"k2","keys":{"k2":"DDDD"}}\n',
+        )
+        self.assertEqual(stat.S_IMODE(existing_password.stat().st_mode), 0o400)
+        self.assertEqual(stat.S_IMODE(existing_kek.stat().st_mode), 0o400)
 
 
 if __name__ == "__main__":

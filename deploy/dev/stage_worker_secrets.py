@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage the local Compose worker's KEK and bearer token. DEV ONLY.
+"""Stage the local Compose worker's KEK and password files. DEV ONLY.
 
 Run by the one-shot `worker-secrets` service in deploy/docker-compose.yml, as root, before
 `unbak-worker` starts. It writes two files into the worker's secrets volume, each owned by the
@@ -8,41 +8,25 @@ worker's non-root user and mode 0400:
 * `kek.json`: a copy of the dev KEK keyring (the `unbak_kek` compose secret). Compose bind-mounts
   secret files with their host owner and mode, and the worker runs with every capability dropped,
   so it could not read `.dev-secrets/kek.json` (mode 0400, owned by you) directly.
-* `token`: the bearer token of an Operator or Admin user, which `unbak-worker --token-file` needs.
-  In the local stack that user is the bootstrap admin, so this logs in as it
-  (`POST /api/auth/login`). The server keeps sessions in memory and they expire (12 h), so the
-  token is minted on every `docker compose up` instead of being kept in `.dev-secrets/`.
+* `password`: a copy of the bootstrap admin password (the `admin_password` compose secret), which
+  `unbak-worker --username ... --password-file` exchanges via `POST /api/auth/login` and uses to
+  re-authenticate automatically on HTTP 401 (after `unbak-server` restarts or 12-hour session
+  expiry).
 
-Neither the password, the KEK nor the token is ever printed. Standard library only.
+Any stale `token` file left in `--output-dir` from older static-token Compose volumes is removed.
+Neither the password nor the KEK is ever printed. Standard library only.
 """
 
 from __future__ import annotations
 
 import argparse
-import datetime
-import email.utils
-import json
-import math
 import os
-import random
 import sys
-import time
-import urllib.error
-import urllib.request
-from collections.abc import Callable
 from pathlib import Path
 
-MIN_RETRY_DELAY_SECONDS = 0.25
-MAX_RETRY_DELAY_SECONDS = 30.0
-BASE_BACKOFF_SECONDS = 1.0
-MAX_JITTER_SECONDS = 0.25
-_MAX_BACKOFF_EXPONENT = 10
 
-
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--server-url", required=True, help="unbak-server base URL")
-    parser.add_argument("--username", required=True, help="bootstrap admin username")
     parser.add_argument(
         "--password-file",
         required=True,
@@ -63,118 +47,7 @@ def parse_args() -> argparse.Namespace:
         default="65532:65532",
         help="uid:gid the worker runs as; the staged files are chowned to it",
     )
-    parser.add_argument(
-        "--attempts",
-        type=int,
-        default=30,
-        help=(
-            "login attempts before giving up (1 s apart, or Retry-After / "
-            "exponential backoff on HTTP 429)"
-        ),
-    )
-    return parser.parse_args()
-
-
-def parse_retry_after(
-    header_value: str | None, *, now: float | None = None
-) -> float | None:
-    """Parse an HTTP Retry-After header (seconds or HTTP-date) into a bounded delay.
-
-    Returns None if the header is missing, negative, non-finite, or malformed so the caller
-    can fall back to exponential backoff.
-    """
-    if header_value is None:
-        return None
-    raw = header_value.strip()
-    if not raw:
-        return None
-
-    try:
-        seconds = float(raw)
-    except ValueError:
-        seconds = None
-
-    if seconds is not None:
-        if not math.isfinite(seconds) or seconds < 0:
-            return None
-        return min(max(seconds, MIN_RETRY_DELAY_SECONDS), MAX_RETRY_DELAY_SECONDS)
-
-    try:
-        retry_at = email.utils.parsedate_to_datetime(raw)
-    except (TypeError, ValueError):
-        return None
-    if retry_at is None:
-        return None
-    if retry_at.tzinfo is None:
-        retry_at = retry_at.replace(tzinfo=datetime.timezone.utc)
-
-    current_time = time.time() if now is None else now
-    delta = retry_at.timestamp() - current_time
-    return min(max(delta, MIN_RETRY_DELAY_SECONDS), MAX_RETRY_DELAY_SECONDS)
-
-
-def compute_retry_delay(
-    attempt: int,
-    retry_after: str | None = None,
-    *,
-    now: float | None = None,
-    jitter_fn: Callable[[float, float], float] | None = None,
-) -> float:
-    """Compute a bounded retry delay with jitter for HTTP 429 responses."""
-    base_delay = parse_retry_after(retry_after, now=now)
-    if base_delay is None:
-        exponent = min(max(attempt, 0), _MAX_BACKOFF_EXPONENT)
-        base_delay = min(
-            BASE_BACKOFF_SECONDS * (2**exponent), MAX_RETRY_DELAY_SECONDS
-        )
-
-    jitter = (
-        random.uniform(0.0, MAX_JITTER_SECONDS)
-        if jitter_fn is None
-        else jitter_fn(0.0, MAX_JITTER_SECONDS)
-    )
-    return min(max(base_delay + jitter, MIN_RETRY_DELAY_SECONDS), MAX_RETRY_DELAY_SECONDS)
-
-
-def login(server_url: str, username: str, password: str, attempts: int) -> bytes:
-    body = json.dumps({"username": username, "password": password}).encode("utf-8")
-    url = server_url.rstrip("/") + "/api/auth/login"
-    last_error = "no attempt made"
-    total_attempts = max(attempts, 1)
-    for attempt in range(total_attempts):
-        request = urllib.request.Request(
-            url, data=body, method="POST", headers={"content-type": "application/json"}
-        )
-        delay = 1.0
-        try:
-            with urllib.request.urlopen(request, timeout=10) as response:
-                token = json.load(response).get("access_token")
-            if not isinstance(token, str) or not token:
-                raise SystemExit("login response carried no access_token")
-            return token.encode("utf-8")
-        except urllib.error.HTTPError as err:
-            try:
-                # 4xx (except 429 Too Many Requests) means wrong credentials or a bad
-                # request: retrying will not help.
-                if 400 <= err.code < 500 and err.code != 429:
-                    raise SystemExit(
-                        f"login as {username!r} failed: HTTP {err.code}"
-                    ) from None
-                last_error = f"HTTP {err.code}"
-                if err.code == 429:
-                    retry_after = (
-                        err.headers.get("Retry-After")
-                        if err.headers is not None
-                        else None
-                    )
-                    delay = compute_retry_delay(attempt, retry_after)
-            finally:
-                err.close()
-        except (urllib.error.URLError, OSError) as err:
-            last_error = type(err).__name__
-        if attempt + 1 < total_attempts:
-            time.sleep(delay)
-    raise SystemExit(f"could not reach {url}: {last_error}")
+    return parser.parse_args(argv)
 
 
 def write_private(path: Path, data: bytes, uid: int, gid: int) -> None:
@@ -184,6 +57,7 @@ def write_private(path: Path, data: bytes, uid: int, gid: int) -> None:
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
+            os.fchmod(handle.fileno(), 0o400)
             os.fchown(handle.fileno(), uid, gid)
         os.replace(tmp, path)
     except BaseException:
@@ -191,8 +65,8 @@ def write_private(path: Path, data: bytes, uid: int, gid: int) -> None:
         raise
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     uid_text, _, gid_text = args.owner.partition(":")
     uid, gid = int(uid_text), int(gid_text or uid_text)
 
@@ -203,13 +77,14 @@ def main() -> int:
     if not kek.strip():
         raise SystemExit(f"{args.kek_file} is empty")
 
-    token = login(args.server_url, args.username, password, args.attempts)
-
     args.output_dir.mkdir(parents=True, exist_ok=True)
     write_private(args.output_dir / "kek.json", kek, uid, gid)
-    write_private(args.output_dir / "token", token, uid, gid)
+    write_private(
+        args.output_dir / "password", password.encode("utf-8"), uid, gid
+    )
+    (args.output_dir / "token").unlink(missing_ok=True)
     print(
-        f"staged kek.json and a token for {args.username!r} in {args.output_dir}",
+        f"staged kek.json and password in {args.output_dir}",
         file=sys.stderr,
     )
     return 0
