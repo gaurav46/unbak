@@ -824,7 +824,11 @@ async fn notification_channel_secret_purpose_and_keys_manage_rbac() {
                 })),
             )
             .await;
-            assert_eq!(st, StatusCode::CREATED, "create secret {name}: {body}");
+            assert_eq!(
+                st,
+                StatusCode::CREATED,
+                "create secret {name} returned status {st}"
+            );
             serde_json::from_value::<Uuid>(body["id"].clone()).expect("secret id")
         }
     };
