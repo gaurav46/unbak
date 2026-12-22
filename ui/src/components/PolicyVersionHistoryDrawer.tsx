@@ -1,5 +1,5 @@
 import { useId, useMemo, useRef, useState } from 'react';
-import { GitCompare, History, RotateCcw, Send, X } from 'lucide-react';
+import { AlertTriangle, GitCompare, History, RotateCcw, Send, X } from 'lucide-react';
 import { usePolicyVersions } from '../api/hooks';
 import type { Policy, PolicyVersion, PolicyVersionState } from '../api/types';
 import { useCurrentUser } from '../context/SessionContext';
@@ -29,6 +29,7 @@ export interface PolicyVersionHistoryDrawerProps {
   latest: PolicyVersion | undefined;
   canAuthor: boolean;
   canReviewPreSubmit: boolean;
+  hasUnsavedChanges?: boolean;
   onClose: () => void;
   onRestoreVersion: (version: PolicyVersion) => void;
   onOpenPreSubmitDiff: () => void;
@@ -40,6 +41,7 @@ export function PolicyVersionHistoryDrawer({
   latest,
   canAuthor,
   canReviewPreSubmit,
+  hasUnsavedChanges = false,
   onClose,
   onRestoreVersion,
   onOpenPreSubmitDiff,
@@ -53,6 +55,7 @@ export function PolicyVersionHistoryDrawer({
       latest={latest}
       canAuthor={canAuthor}
       canReviewPreSubmit={canReviewPreSubmit}
+      hasUnsavedChanges={hasUnsavedChanges}
       onClose={onClose}
       onRestoreVersion={onRestoreVersion}
       onOpenPreSubmitDiff={onOpenPreSubmitDiff}
@@ -65,6 +68,7 @@ function PolicyVersionHistoryDrawerContent({
   latest,
   canAuthor,
   canReviewPreSubmit,
+  hasUnsavedChanges = false,
   onClose,
   onRestoreVersion,
   onOpenPreSubmitDiff,
@@ -296,6 +300,22 @@ function PolicyVersionHistoryDrawerContent({
         {!canAuthor && (
           <p className="text-[11px] text-slate-600">
             Restoring a version requires the Data Steward or Admin role.
+          </p>
+        )}
+        {canAuthor && hasUnsavedChanges && (
+          <p
+            role="note"
+            data-testid="version-history-unsaved-notice"
+            className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950"
+          >
+            <AlertTriangle
+              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+              aria-hidden="true"
+            />
+            <span>
+              Unsaved draft changes exist. Restoring replaces your current draft, with one-click
+              undo available afterward.
+            </span>
           </p>
         )}
         <div className="flex flex-wrap items-center gap-2.5">

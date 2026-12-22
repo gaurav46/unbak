@@ -12,7 +12,7 @@ The work runs two ways at once, as you chose:
 | Agent | Owns | Writes code? | Typical model need |
 |---|---|---|---|
 | `architect` | `crates/unbak-core/`, `crates/unbak-types/`, `docs/adr/`, `Cargo.toml` (workspace), cross-crate API review | Yes (core only) | Deep reasoning |
-| `mssql-format` | `crates/source-mssql-bak/`, `fuzz/` decoder targets, format notes in `docs/formats/` (note: `crates/source-postgres/` is a merged P4 source crate alongside `crates/source-mssql-bak/`) | Yes | Deep reasoning |
+| `mssql-format` | `crates/source-mssql-bak/`, `crates/source-postgres/`, `fuzz/` decoder targets, format notes in `docs/formats/` | Yes | Deep reasoning |
 | `sink-engineer` | `crates/sink-clickhouse/`, `crates/sink-iceberg/`, later `sink-delta` | Yes | Standard |
 | `governance` | `crates/unbak-policy/`, `crates/unbak-deid/`, `crates/unbak-classify/` | Yes | Standard |
 | `control-plane` | `crates/unbak-server/`, `crates/unbak-worker/`, `crates/unbak-cli/`, `crates/unbak-keys/`, `migrations/`, `deploy/` | Yes | Standard |
@@ -79,6 +79,6 @@ Rules for every session:
 - **governance:** property tests show determinism, FK preservation, interval preservation, and that no `phi.direct` value survives in lower-env output.
 - **sink-engineer:** idempotent retries (re-running a partition produces no duplicates), DDL matches the type matrix, and least-privilege credentials.
 - **control-plane:** every mutation is audited; RBAC is tested per endpoint; migrations are reversible.
-- **frontend:** every screen has a Playwright smoke test and keyboard access; no unmasked values are rendered unless the user holds the approver role.
+- **frontend:** every screen has a Playwright smoke test and keyboard access; no unmasked values are rendered unless the session holds the `samples:unmask` permission (ADR 0012) and the user explicitly unmasks them.
 - **test-factory:** the matrix runs in CI within the time budget (nightly for the full matrix, PR for the smoke set).
 - **security-reviewer:** a findings report per PR; any blocking finding stops the merge.
