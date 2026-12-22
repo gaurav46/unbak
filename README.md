@@ -179,7 +179,7 @@ See [deploy/README.md](deploy/README.md) for the hardened Helm chart ([deploy/he
 | **Oracle accuracy** | **2,540 / 2,540 cells (0 mismatches)** across real SQL Server 2022 NONE & XPRESS backups |
 | **Single-core throughput** | **312.4 MB/s** XPRESS decompression · **312.8 MB/s** full E2E (`--release`) → ~30 cores for 1.4 GB/s (10 TB / 2 h) |
 | **Selective read ratio** | **1.7%** of compressed chunks read (`1 / 59` on factory `p0_xpress.bak`; target ≤ 10%) |
-| **Canary leak scan** | **0 / 25** planted PHI canaries survive across `.bak → de-id → live ClickHouse 24.8` and `Postgres → de-id` |
+| **Canary leak scan** | **0 / 25** planted PHI canaries survive across `.bak → de-id → live ClickHouse 26.7-alpine` and `Postgres → de-id` |
 | **Rust test suite & coverage** | Unit, integration, real-TCP WebSocket RBAC/revocation, and cross-language FIPS 203/204 PQC tests across all 14 workspace crates, plus Docker-backed `smoke_*` integration tests — run `cargo test --workspace --all-features --locked` and `cargo test --workspace --all-features --locked -- --ignored smoke_` |
 | **UI test suite & E2E** | Vitest unit/contract suite and Playwright E2E suite (governance flows, ML-KEM-768/ML-DSA-65 security & admin screens, self-service password change & logout, multi-tab real-time sync & live revocation, responsive layout and accessibility checks across all 10 authenticated screens — see [ui/README.md](ui/README.md)) — run `cd ui && npm test` and `cd ui && npm run test:e2e` |
 | **Fuzzing & supply chain** | **7 `cargo-fuzz` targets × 60 s** green in CI · `cargo deny check` green (zero `openssl`, zero GPL/AGPL) |
