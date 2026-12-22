@@ -365,7 +365,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       name: /configured alert channels/i,
     });
     const deliveriesRegion = screen.getByRole('region', {
-      name: /recent notification deliveries/i,
+      name: /^recent notification deliveries$/i,
     });
     expect(await within(channelsRegion).findByText('Slack #data-platform-ops')).toBeInTheDocument();
 
@@ -497,7 +497,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       name: /configured alert channels/i,
     });
     const deliveriesRegion = screen.getByRole('region', {
-      name: /recent notification deliveries/i,
+      name: /^recent notification deliveries$/i,
     });
     expect(await within(channelsRegion).findByText('Slack #data-platform-ops')).toBeInTheDocument();
 

@@ -347,7 +347,11 @@ export function KeysSecretsScreen() {
                               <button
                                 type="button"
                                 onClick={() => handleCopySecretId(secret)}
-                                aria-label={`Copy secret ID for ${secret.name}`}
+                                aria-label={
+                                  copiedSecretId === secret.id
+                                    ? `Copied ID for secret ${secret.name}`
+                                    : `Copy ID for secret ${secret.name}`
+                                }
                                 className="inline-flex items-center gap-1 rounded-md border border-outline bg-white px-1.5 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-teal-700"
                               >
                                 {copiedSecretId === secret.id ? (

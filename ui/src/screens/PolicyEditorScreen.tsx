@@ -3035,15 +3035,7 @@ function TableRuleEditor({
         atRiskOnly,
         isRowAtRisk,
       ),
-    [
-      rows,
-      filter,
-      classificationFilter,
-      allowStateFilter,
-      actionFilter,
-      atRiskOnly,
-      isRowAtRisk,
-    ],
+    [rows, filter, classificationFilter, allowStateFilter, actionFilter, atRiskOnly, isRowAtRisk],
   );
 
   const visibleNameSet = useMemo(() => new Set(visible.map((r) => r.name)), [visible]);
@@ -3944,10 +3936,7 @@ interface AllColumnsRuleEditorProps {
   canPreview: boolean;
   previewTarget: { tableKey: string; column: string } | null;
   atRiskOnly?: boolean;
-  tablePrivacyByRef?: ReadonlyMap<
-    string,
-    { atRisk: number; atRiskColumns: ReadonlySet<string> }
-  >;
+  tablePrivacyByRef?: ReadonlyMap<string, { atRisk: number; atRiskColumns: ReadonlySet<string> }>;
   onPreviewColumn?: (targetTableKey: string, column: string) => void;
   onSelectTable: (targetTableKey: string) => void;
   onOpenKeys?: () => void;
@@ -4066,7 +4055,8 @@ function AllColumnsRuleEditor({
 
   const isCrossTableRowAtRisk = useCallback(
     (row: CrossTableColumnRow) =>
-      !tablePrivacyByRef || Boolean(tablePrivacyByRef.get(row.tableKey)?.atRiskColumns.has(row.name)),
+      !tablePrivacyByRef ||
+      Boolean(tablePrivacyByRef.get(row.tableKey)?.atRiskColumns.has(row.name)),
     [tablePrivacyByRef],
   );
 

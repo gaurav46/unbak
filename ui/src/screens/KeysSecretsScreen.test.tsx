@@ -319,7 +319,7 @@ describe('KeysSecretsScreen', () => {
     // Table renders Secret ID column with truncated UUID and accessible per-row Copy ID button.
     expect(screen.getByRole('columnheader', { name: /^secret id$/i })).toBeInTheDocument();
     const copyRowBtn = screen.getByRole('button', {
-      name: /^copy secret id for pg-claims-readonly-cred$/i,
+      name: /^copy id for secret pg-claims-readonly-cred$/i,
     });
     expect(copyRowBtn).toBeInTheDocument();
     const row = copyRowBtn.closest('tr')!;

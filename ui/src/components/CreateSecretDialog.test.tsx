@@ -403,7 +403,7 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
     expect(uploadedChallenges).toEqual(['chal-rotated-final']);
   });
 
-  it('scopes Purpose options when allowedPurposes is passed, keeps all five by default, and resets Secret Name on cancel/reopen', async () => {
+  it('scopes Purpose options when allowedPurposes is passed, keeps all six by default, and resets Secret Name on cancel/reopen', async () => {
     const user = userEvent.setup();
     const { unmount } = render(
       <CreateSecretHarness
@@ -431,7 +431,7 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
     expect(within(screen.getByRole('dialog')).getByLabelText(/secret name/i)).toHaveValue('');
     unmount();
 
-    // Omitting allowedPurposes (e.g. KeysSecretsScreen) preserves all five purposes.
+    // Omitting allowedPurposes (e.g. KeysSecretsScreen) preserves all six purposes.
     render(<CreateSecretHarness defaultPurpose="tokenization" />);
     await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
     const allValues = within(within(screen.getByRole('dialog')).getByLabelText(/^purpose$/i))
@@ -443,6 +443,7 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
       'fake_seed',
       'connection_credential',
       'backup_cert',
+      'webhook_signing',
     ]);
   });
 

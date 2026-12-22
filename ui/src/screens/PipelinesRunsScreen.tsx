@@ -1545,11 +1545,7 @@ function RunOptionsModal({
   pipeline: Pipeline | null;
   isSubmitting: boolean;
   onClose: () => void;
-  onSubmit: (
-    pipeline: Pipeline,
-    body: StartRunRequest,
-    onError: (message: string) => void,
-  ) => void;
+  onSubmit: (pipeline: Pipeline, body: StartRunRequest, onError: (message: string) => void) => void;
 }) {
   const snapshotsQuery = useSnapshots(pipeline?.connection_id ?? null);
   const snapshots = snapshotsQuery.data ?? [];
