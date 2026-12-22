@@ -332,7 +332,7 @@ async fn websocket_streams_rbac_filtered_events_live_profile_updates_and_instant
     match read_ws_frame(&mut viewer_ws).await {
         WsServerFrame::Event { event } => {
             assert_eq!(event.kind, RealtimeEventKind::PqcKeysRotated);
-            assert_eq!(event.screen, "users");
+            assert_eq!(event.screen, "security");
         }
         other => panic!("expected PqcKeysRotated for viewer (without UserCreated), got {other:?}"),
     }
@@ -1703,6 +1703,7 @@ async fn catalog_doc_classification_review_and_sample_unmask_emit_typed_route_co
             snapshot_id: None,
             table: Some("dbo.Patients".to_owned()),
             column: None,
+            ..Default::default()
         })
     );
 
@@ -1734,6 +1735,7 @@ async fn catalog_doc_classification_review_and_sample_unmask_emit_typed_route_co
             snapshot_id: Some(snapshot.id),
             table: None,
             column: None,
+            ..Default::default()
         })
     );
 
@@ -1764,6 +1766,7 @@ async fn catalog_doc_classification_review_and_sample_unmask_emit_typed_route_co
             snapshot_id: Some(snapshot.id),
             table: None,
             column: None,
+            ..Default::default()
         })
     );
     let frame_json = unmask_broadcast

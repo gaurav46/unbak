@@ -10,8 +10,9 @@
 //! - Each DEK is wrapped under the active 256-bit KEK with `(secret_id, kek_id, "dek-wrap")` AAD.
 //! - Rotating the KEK re-wraps only DEKs via [`EnvelopeCipher::rewrap_dek`], never touching
 //!   ciphertext.
-//! - Hardened worker deployments apply process-level memory locking (`mlockall`) and disable core
-//!   dumps at worker startup while keeping this crate 100% safe Rust.
+//! - Because the workspace (including `unbak-worker`) enforces `#![forbid(unsafe_code)]` and runs
+//!   no `mlockall` or `setrlimit` startup hook, operators handle swap-off and core-dump limits at
+//!   the container or OS level.
 
 #![forbid(unsafe_code)]
 #![warn(clippy::pedantic)]

@@ -896,10 +896,11 @@ async fn failure_thresholds_warning_auto_pause_commit_reset_and_resume() {
             Some(json!({
                 "worker_id": "worker-test",
                 "write_manifest": {
+                    "partition_id": leased.partition_id,
                     "rows_in": 10,
                     "rows_out": 10,
                     "bytes_written": 128,
-                    "staged_files": ["part-0.parquet"]
+                    "artifact_ids": ["part-0.parquet"]
                 },
                 "lineage_edges": []
             })),

@@ -852,4 +852,64 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(screen.getByLabelText(/search users/i)).toHaveValue('');
     expect(screen.getByText('Casey Morales')).toBeInTheDocument();
   });
+
+  it('shows the secure-context blocker banner and disables submission in CreateUserForm and ResetPasswordPanel when crypto.subtle is unavailable', async () => {
+    const user = userEvent.setup();
+    let challengeCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/crypto/pqc-keys`, () =>
+        HttpResponse.json({
+          credential_kem: {
+            algorithm: 'ML-KEM-768',
+            key_id: 'kem-2026-01',
+            public_key_b64: 'AAAA',
+            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+          },
+          audit_signature: {
+            algorithm: 'ML-DSA-65',
+            key_id: 'dsa-2026-01',
+            public_key_b64: 'BBBB',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+          },
+        }),
+      ),
+      http.post(`${API_BASE}/crypto/pqc-challenge`, () => {
+        challengeCalls += 1;
+        return HttpResponse.json({ challenge: 'unused', key_id: 'kem-2026-01' });
+      }),
+    );
+
+    vi.stubGlobal('crypto', {
+      getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto),
+      subtle: undefined,
+    });
+    try {
+      renderAppAs('casey.admin', 'users');
+      expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
+
+      // 1. CreateUserForm: shows blocker banner, hides green Encrypted transport pill, disables Create user.
+      await user.click(screen.getByRole('button', { name: /new user/i }));
+      const createForm = screen.getByRole('form', { name: /create user/i });
+      expect(within(createForm).getByRole('alert')).toHaveTextContent(
+        /secure connection required/i,
+      );
+      expect(createForm).not.toHaveTextContent(/encrypted transport/i);
+      expect(within(createForm).getByRole('button', { name: /^create user$/i })).toBeDisabled();
+
+      // 2. ResetPasswordPanel: shows blocker banner, disables Set password.
+      const alexCard = screen.getByRole('article', { name: /user alex\.steward/i });
+      const alexMenu = await openMoreMenu(user, alexCard);
+      await user.click(within(alexMenu).getByRole('menuitem', { name: /reset password/i }));
+      const resetForm = within(alexCard).getByRole('form', {
+        name: /reset password for alex\.steward/i,
+      });
+      expect(within(resetForm).getByRole('alert')).toHaveTextContent(/secure connection required/i);
+      expect(within(resetForm).getByRole('button', { name: /^set password$/i })).toBeDisabled();
+
+      expect(challengeCalls).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

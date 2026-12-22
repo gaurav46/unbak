@@ -15,9 +15,10 @@ use crate::auth::{Argon2Limiter, AuthUser, ZeroizingSecret};
 use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, AffectedPolicyRef, ApiTokenSummary, ApprovalDecisionRequest,
-    ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse, CatalogColumnDto,
-    CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
-    ClassificationRulePackRecord, ClassificationSuggestion, ClonePolicyRequest, ColumnAction,
+    ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse,
+    BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, CatalogColumnDto, CatalogResponse,
+    CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
+    ClassificationSuggestion, ClonePipelineRequest, ClonePolicyRequest, ColumnAction,
     CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
     CompletePartitionRequest, CompleteProbeJobRequest, ComplianceReport, Connection,
     ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
@@ -30,18 +31,18 @@ use crate::models::{
     FailProbeJobRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob, LeasedProbeJob, LineageEdge,
     LogoutResponse, NotificationChannel, NotificationDelivery, Permission, PermissionOverride,
-    Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
-    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobTargetSpec, ProbeStepResult,
-    ReportProbeProgressRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition, RunStatus,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest,
-    UserProfile,
+    Pipeline, PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyDefinition,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
+    ProbeStepResult, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
+    Run, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
@@ -66,6 +67,276 @@ const FORBIDDEN_CONFIG_CREDENTIAL_TOKENS: &[&str] = &[
     "api_key",
     "connection_string",
 ];
+
+/// Explicit allow-list of secret `purpose` tags permitted for source connections, target sinks,
+/// and worker probe credential unwrapping (ADR 0008).
+///
+/// Non-credential purposes (such as `"tokenization"`, `"date_shift"`, `"fake_seed"`,
+/// `"webhook_signing"`, `"audit_signing"`, `"token_signing"`, and `"credential_kem"`) are strictly
+/// rejected so callers cannot attach de-identification or signing keys to outbound probes.
+pub const ALLOWED_CREDENTIAL_SECRET_PURPOSES: &[&str] = &[
+    "connection_credential",
+    "sink_credential",
+    "backup_cert",
+    "connection_auth",
+];
+
+/// Returns `true` if `purpose` is in [`ALLOWED_CREDENTIAL_SECRET_PURPOSES`].
+#[must_use]
+pub fn is_allowed_credential_secret_purpose(purpose: &str) -> bool {
+    let trimmed = purpose.trim();
+    ALLOWED_CREDENTIAL_SECRET_PURPOSES.contains(&trimmed)
+}
+
+/// Canonical endpoint identity binding a credential secret to an authorized connector target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretTargetBinding {
+    /// Whether the target is a source connection or a target sink.
+    pub target_kind: ProbeJobTargetKind,
+    /// Canonical lowercase connector kind (for example `"postgres"`, `"mssql-bak"`,
+    /// `"clickhouse"`, `"iceberg"`).
+    pub connector_kind: String,
+    /// Primary normalized endpoint host or storage authority (including cloud account/region
+    /// qualifiers when they govern the worker's outbound destination).
+    pub primary_target: String,
+    /// Optional secondary endpoint host (for example `mssql-bak` `endpoint`/`endpoint_url` or
+    /// Iceberg `catalog_url`/`catalog_uri`).
+    pub secondary_target: Option<String>,
+    /// Optional custom object-store endpoint host (`endpoint`/`endpoint_url`) for storage-backed
+    /// targets such as `mssql-bak` and `iceberg`.
+    pub storage_endpoint: Option<String>,
+}
+
+fn normalize_binding_host(host: &str) -> String {
+    host.trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn normalize_http_target_host(raw: &str) -> Option<String> {
+    let (host, _port) = crate::probes::parse_http_host_port(raw)?;
+    let normalized = normalize_binding_host(&host);
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn normalize_uri_target(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(host) = normalize_http_target_host(trimmed) {
+        return Some(format!("http-host:{host}"));
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let scheme_lower = scheme.to_ascii_lowercase();
+        if scheme_lower == "file" {
+            return Some(format!("file:{}", rest.trim_end_matches('/')));
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+        if authority.is_empty() {
+            return None;
+        }
+        return Some(format!(
+            "{scheme_lower}://{}",
+            authority.to_ascii_lowercase()
+        ));
+    }
+    Some(format!("local:{}", trimmed.trim_end_matches('/')))
+}
+
+fn config_trimmed_str<'a>(config: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    config
+        .as_object()
+        .and_then(|obj| obj.get(key))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Resolve an optional HTTP(S) target host across alias keys (ordered by worker precedence).
+///
+/// Returns:
+/// - `Some(None)` if none of `keys` is configured;
+/// - `Some(Some(host))` if all configured keys parse to the exact same normalized host;
+/// - `None` (fail closed) if any configured key is malformed or if two alias keys disagree.
+fn resolve_consistent_http_host(
+    config: &serde_json::Value,
+    keys: &[&str],
+) -> Option<Option<String>> {
+    let mut resolved: Option<String> = None;
+    for &key in keys {
+        if let Some(raw) = config_trimmed_str(config, key) {
+            let host = normalize_http_target_host(raw)?;
+            match &resolved {
+                Some(prev) if prev != &host => return None,
+                None => resolved = Some(host),
+                Some(_) => {}
+            }
+        }
+    }
+    Some(resolved)
+}
+
+/// Resolve a required URI/location target across alias keys (ordered by worker precedence),
+/// failing closed if none is present, any is invalid, or multiple alias keys disagree.
+fn resolve_consistent_uri_target(config: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    let mut resolved: Option<String> = None;
+    for &key in keys {
+        if let Some(raw) = config_trimmed_str(config, key) {
+            let target = normalize_uri_target(raw)?;
+            match &resolved {
+                Some(prev) if prev != &target => return None,
+                None => resolved = Some(target),
+                Some(_) => {}
+            }
+        }
+    }
+    resolved
+}
+
+/// Qualify an object-store URI target with cloud-provider host qualifiers (`region` for S3,
+/// `account_name` for Azure Blob) that influence the worker's resolved outbound host.
+fn qualify_object_store_target(base_target: String, config: &serde_json::Value) -> String {
+    if base_target.starts_with("s3://") || base_target.starts_with("s3a://") {
+        let region = config_trimmed_str(config, "region")
+            .unwrap_or("us-east-1")
+            .to_ascii_lowercase();
+        format!("{base_target}|region={region}")
+    } else if base_target.starts_with("az://")
+        || base_target.starts_with("abfs://")
+        || base_target.starts_with("abfss://")
+    {
+        let account = config_trimmed_str(config, "account_name")
+            .unwrap_or("storageaccount")
+            .to_ascii_lowercase();
+        format!("{base_target}|account={account}")
+    } else {
+        base_target
+    }
+}
+
+/// Extract the canonical [`SecretTargetBinding`] for a connection or sink configuration.
+///
+/// Matches the exact target-key precedence used by `unbak-worker` probes (`url`/`endpoint`,
+/// `catalog_url`/`catalog_uri`, `uri`/`backup_uri`/`backup_path`/`path`, `endpoint`/`endpoint_url`,
+/// `account_name`, `region`) and fails closed (`None`) whenever required target fields are missing,
+/// malformed, or disagree across alias keys.
+#[must_use]
+pub fn extract_secret_target_binding(
+    target_kind: ProbeJobTargetKind,
+    connector_kind: &str,
+    object_store_url: Option<&str>,
+    config: &serde_json::Value,
+) -> Option<SecretTargetBinding> {
+    let kind = connector_kind.trim().to_ascii_lowercase();
+    match (target_kind, kind.as_str()) {
+        (ProbeJobTargetKind::Connection, "postgres") => {
+            let host = config_trimmed_str(config, "host").map(normalize_binding_host)?;
+            if host.is_empty() {
+                return None;
+            }
+            Some(SecretTargetBinding {
+                target_kind,
+                connector_kind: kind,
+                primary_target: host,
+                secondary_target: None,
+                storage_endpoint: None,
+            })
+        }
+        (ProbeJobTargetKind::Connection, "mssql-bak") => {
+            let raw_primary = resolve_consistent_uri_target(
+                config,
+                &["uri", "backup_uri", "backup_path", "path"],
+            )?;
+            let primary_target = qualify_object_store_target(raw_primary, config);
+            let custom_endpoint =
+                resolve_consistent_http_host(config, &["endpoint", "endpoint_url"])?;
+            Some(SecretTargetBinding {
+                target_kind,
+                connector_kind: kind,
+                primary_target,
+                secondary_target: custom_endpoint.clone(),
+                storage_endpoint: custom_endpoint,
+            })
+        }
+        (ProbeJobTargetKind::Sink, "clickhouse") => {
+            let primary_target = resolve_consistent_http_host(config, &["url", "endpoint"])??;
+            Some(SecretTargetBinding {
+                target_kind,
+                connector_kind: kind,
+                primary_target,
+                secondary_target: None,
+                storage_endpoint: None,
+            })
+        }
+        (ProbeJobTargetKind::Sink, "iceberg") => {
+            let warehouse = object_store_url.map(str::trim).filter(|s| !s.is_empty())?;
+            let raw_primary = normalize_uri_target(warehouse)?;
+            let primary_target = qualify_object_store_target(raw_primary, config);
+            let secondary_target =
+                resolve_consistent_http_host(config, &["catalog_url", "catalog_uri"])?;
+            let storage_endpoint =
+                resolve_consistent_http_host(config, &["endpoint", "endpoint_url"])?;
+            Some(SecretTargetBinding {
+                target_kind,
+                connector_kind: kind,
+                primary_target,
+                secondary_target,
+                storage_endpoint,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` if a connection or sink update changes the connector kind, target host, or any
+/// target-directing field (`host`, `url`, `endpoint`, `endpoint_url`, `catalog_url`,
+/// `catalog_uri`, `uri`, `backup_uri`, `backup_path`, `path`, `account_name`, `region`,
+/// `object_store_url`).
+#[must_use]
+pub fn target_endpoint_changed(
+    target_kind: ProbeJobTargetKind,
+    existing_kind: &str,
+    existing_url: Option<&str>,
+    existing_config: &serde_json::Value,
+    next_kind: &str,
+    next_url: Option<&str>,
+    next_config: &serde_json::Value,
+) -> bool {
+    if !existing_kind.trim().eq_ignore_ascii_case(next_kind.trim()) {
+        return true;
+    }
+    if existing_url.map(str::trim) != next_url.map(str::trim) {
+        return true;
+    }
+    for key in [
+        "host",
+        "url",
+        "endpoint",
+        "endpoint_url",
+        "catalog_url",
+        "catalog_uri",
+        "uri",
+        "backup_uri",
+        "backup_path",
+        "path",
+        "account_name",
+        "region",
+    ] {
+        if config_trimmed_str(existing_config, key) != config_trimmed_str(next_config, key) {
+            return true;
+        }
+    }
+    let existing_binding =
+        extract_secret_target_binding(target_kind, existing_kind, existing_url, existing_config);
+    let next_binding = extract_secret_target_binding(target_kind, next_kind, next_url, next_config);
+    existing_binding != next_binding
+}
 
 /// Default number of audit entries returned by `GET /api/audit` when `limit` is omitted.
 pub const DEFAULT_AUDIT_PAGE_LIMIT: usize = 100;
@@ -122,6 +393,15 @@ pub const MAX_NOTIFICATION_CHANNEL_NAME_LEN: usize = 80;
 
 /// Maximum character length of a notification webhook URL.
 pub const MAX_NOTIFICATION_URL_LEN: usize = 2048;
+
+/// Maximum number of explicit pipeline IDs allowed in a notification channel scope filter.
+pub const MAX_NOTIFICATION_SCOPE_PIPELINES: usize = 200;
+
+/// Maximum UTF-8 byte length persisted for a redacted notification request payload preview (4 KiB).
+pub const MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES: usize = 4096;
+
+/// Maximum UTF-8 byte length persisted for a sanitized notification receiver response snippet (1 KiB).
+pub const MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES: usize = 1024;
 
 /// Validate and normalize a notification channel name.
 ///
@@ -212,6 +492,44 @@ pub fn validate_notification_events(
         }
     }
     Ok(deduped)
+}
+
+/// Validate and deduplicate a notification channel's optional `pipeline_ids` scope filter.
+///
+/// An empty list is valid and represents a workspace-wide wildcard.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if more than [`MAX_NOTIFICATION_SCOPE_PIPELINES`] unique
+/// pipeline IDs are supplied.
+pub fn validate_notification_pipeline_ids(pipeline_ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    let mut deduped = Vec::with_capacity(pipeline_ids.len());
+    for &id in pipeline_ids {
+        if !deduped.contains(&id) {
+            deduped.push(id);
+        }
+    }
+    if deduped.len() > MAX_NOTIFICATION_SCOPE_PIPELINES {
+        return Err(ServerError::Validation(format!(
+            "notification channel pipeline scope must have at most {MAX_NOTIFICATION_SCOPE_PIPELINES} pipelines"
+        )));
+    }
+    Ok(deduped)
+}
+
+/// Deduplicate a notification channel's optional `environments` scope filter, preserving order.
+///
+/// An empty list represents a workspace-wide wildcard.
+#[must_use]
+pub fn validate_notification_environments(
+    environments: &[PolicyEnvironment],
+) -> Vec<PolicyEnvironment> {
+    let mut deduped = Vec::with_capacity(environments.len());
+    for &env in environments {
+        if !deduped.contains(&env) {
+            deduped.push(env);
+        }
+    }
+    deduped
 }
 
 /// Validate and normalize a [`CreateApiTokenRequest`] name and expiration duration.
@@ -319,6 +637,15 @@ pub const DEFAULT_RUNS_PAGE_LIMIT: usize = 50;
 /// Maximum number of runs returned by a single `GET /api/runs` page request.
 pub const MAX_RUNS_PAGE_LIMIT: usize = 500;
 
+/// Filter parameters for [`MetadataStore::list_pipelines_filtered`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PipelineListParams {
+    /// Optional case-insensitive substring filter on pipeline name.
+    pub q: Option<String>,
+    /// Optional schedule status filter (`active`, `paused`, or `manual`).
+    pub schedule_status: Option<PipelineScheduleStatus>,
+}
+
 /// Filter and pagination parameters for [`MetadataStore::list_runs`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RunListParams {
@@ -330,6 +657,8 @@ pub struct RunListParams {
     pub limit: Option<usize>,
     /// Zero-based starting offset into the `started_at DESC` run history.
     pub offset: Option<usize>,
+    /// Whether to hydrate full [`RunPartition`] rows on each returned run (default: `true`).
+    pub include_partitions: Option<bool>,
 }
 
 /// Default number of schema changes returned by `GET /api/schema-changes` when `limit` is omitted.
@@ -792,11 +1121,22 @@ pub trait MetadataStore: Send + Sync {
     /// List all pipelines.
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>>;
 
+    /// List pipelines filtered by optional name substring and schedule status.
+    async fn list_pipelines_filtered(&self, params: PipelineListParams) -> Result<Vec<Pipeline>>;
+
     /// Create a pipeline referencing an approved policy version and append an audit entry.
     async fn create_pipeline(
         &self,
         actor: &AuthUser,
         req: CreatePipelineRequest,
+    ) -> Result<Pipeline>;
+
+    /// Clone an existing pipeline with optional overrides and append an audit entry.
+    async fn clone_pipeline(
+        &self,
+        actor: &AuthUser,
+        source_pipeline_id: Uuid,
+        req: ClonePipelineRequest,
     ) -> Result<Pipeline>;
 
     /// Update an existing pipeline when no active run exists and append an audit entry.
@@ -821,6 +1161,13 @@ pub trait MetadataStore: Send + Sync {
         pipeline_id: Uuid,
         req: UpdatePipelineScheduleRequest,
     ) -> Result<Pipeline>;
+
+    /// Bulk pause or resume scheduled pipelines and append an audit entry for updated records.
+    async fn bulk_update_pipeline_schedule(
+        &self,
+        actor: &AuthUser,
+        req: BulkPipelineScheduleRequest,
+    ) -> Result<BulkPipelineScheduleResponse>;
 
     /// Evaluate all due scheduled pipelines at `now`, enforcing approved-policy governance,
     /// schema-drift gates, and single-active-run overlap protection, and return the recorded
@@ -1212,6 +1559,9 @@ pub trait MetadataStore: Send + Sync {
 
     /// Record a completed outbound notification delivery attempt in the bounded recent delivery log.
     async fn record_notification_delivery(&self, delivery: NotificationDelivery) -> Result<()>;
+
+    /// Look up a single recent outbound notification delivery by ID.
+    async fn get_notification_delivery(&self, delivery_id: Uuid) -> Result<NotificationDelivery>;
 
     /// List recent outbound notification deliveries ordered newest-first, optionally filtered by
     /// `channel_id` and bounded by `limit`.
@@ -1978,6 +2328,44 @@ pub fn sanitize_error_detail(raw: &str) -> String {
     let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
     let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
     truncate_error_detail(&scrubbed_kv, MAX_ERROR_DETAIL_CHARS)
+}
+
+/// Sanitize arbitrary diagnostic text (such as a webhook response body snippet or redacted
+/// payload preview) by stripping control characters, scrubbing credentials/tokens/signatures,
+/// and truncating safely at a UTF-8 character boundary to at most `max_bytes` bytes.
+#[must_use]
+pub fn sanitize_text_bounded_bytes(raw: &str, max_bytes: usize) -> String {
+    let normalized = strip_control_chars(raw);
+    let scrubbed_uris = scrub_uri_credentials(&normalized);
+    let scrubbed_unbak = scrub_unbak_tokens(&scrubbed_uris);
+    let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
+    let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
+    truncate_utf8_bytes(&scrubbed_kv, max_bytes)
+}
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes without splitting a multi-byte character.
+///
+/// When truncation occurs and `max_bytes >= 3`, appends `"..."` within the `max_bytes` budget.
+#[must_use]
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    if max_bytes < 3 {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        return s.get(..end).unwrap_or("").to_owned();
+    }
+    let mut end = max_bytes - 3;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + 3);
+    out.push_str(s.get(..end).unwrap_or(""));
+    out.push_str("...");
+    out
 }
 
 fn strip_control_chars(raw: &str) -> String {

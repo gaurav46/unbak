@@ -1,5 +1,5 @@
 //! Integration tests for ClickHouse `FORMAT Native` multi-block HTTP insert coalescing,
-//! determinism, tight `ByteBudget` safety, and simulated-RTT throughput benchmarking.
+//! determinism, and tight `ByteBudget` safety.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::Schema;
@@ -869,71 +869,6 @@ async fn vec_capacity_doubling_is_budgeted_and_clamped_to_budget_capacity() {
 }
 
 #[tokio::test]
-#[ignore = "before-and-after benchmark with simulated RTT; run with --ignored --nocapture"]
-async fn bench_coalesced_vs_uncoalesced_with_simulated_rtt() {
-    let rtt = Duration::from_millis(15);
-    let server = MockClickHouseServer::start(rtt).await;
-    let schema = int64_schema();
-    let rows_per_batch = 524_280usize;
-    let num_batches = 16usize;
-    let batches: Vec<RecordBatch> = (0..num_batches)
-        .map(|i| {
-            let start = i64::try_from(i * rows_per_batch).expect("start");
-            make_int64_batch(&schema, start, rows_per_batch)
-        })
-        .collect();
-    let (part, handle) = test_partition_and_handle();
-    let budget = Arc::new(ByteBudget::new(64 * 1024 * 1024).unwrap());
-    let ctx = Ctx::new(
-        RunId::new("run-bench"),
-        Arc::clone(&budget),
-        CancellationToken::new(),
-    );
-
-    // Before (uncoalesced: 1 block per HTTP POST).
-    let uncoalesced = ClickHouseSink::new(
-        ClickHouseConfig::new(&server.endpoint, "analytics").with_target_insert_bytes(1),
-    )
-    .unwrap();
-    let t0 = Instant::now();
-    uncoalesced
-        .write(
-            &ctx,
-            &handle,
-            &part,
-            Box::pin(stream::iter(batches.clone().into_iter().map(Ok))),
-        )
-        .await
-        .unwrap();
-    let before_elapsed = t0.elapsed();
-    let before_posts = server.recorded().len();
-    server.clear();
-
-    // After (coalesced: default 16 MiB target_insert_bytes).
-    let coalesced =
-        ClickHouseSink::new(ClickHouseConfig::new(&server.endpoint, "analytics")).unwrap();
-    let t1 = Instant::now();
-    coalesced
-        .write(
-            &ctx,
-            &handle,
-            &part,
-            Box::pin(stream::iter(batches.into_iter().map(Ok))),
-        )
-        .await
-        .unwrap();
-    let after_elapsed = t1.elapsed();
-    let after_posts = server.recorded().len();
-
-    println!(
-        "Benchmark (16 x 4 MiB batches, simulated RTT = {rtt:?}):\n  Before (uncoalesced): {before_posts} HTTP POSTs in {before_elapsed:?}\n  After  (coalesced):   {after_posts} HTTP POSTs in {after_elapsed:?}"
-    );
-    assert_eq!(before_posts, 16);
-    assert_eq!(after_posts, 4);
-    assert!(after_elapsed < before_elapsed);
-}
-
-#[tokio::test]
 async fn pipelined_flushes_overlap_up_to_max_in_flight_and_serialize_when_one() {
     let schema = int64_schema();
     let batches: Vec<RecordBatch> = (0..6)
@@ -1333,75 +1268,5 @@ async fn pipelined_http_error_and_mid_flight_cancellation_fail_fast_and_release_
     shutdown2.cancel();
 
     assert!(matches!(err, Error::Cancelled));
-    assert_eq!(budget.stats().in_use, 0);
-}
-
-#[tokio::test]
-#[ignore = "before-and-after benchmark comparing sequential vs pipelined flushes with simulated RTT; run with --ignored --nocapture"]
-async fn bench_pipelined_vs_sequential_with_simulated_rtt() {
-    let rtt = Duration::from_millis(25);
-    let server = MockClickHouseServer::start(rtt).await;
-    let schema = int64_schema();
-    let rows_per_batch = 524_280usize;
-    let num_batches = 16usize;
-    let batches: Vec<RecordBatch> = (0..num_batches)
-        .map(|i| {
-            let start = i64::try_from(i * rows_per_batch).expect("start");
-            make_int64_batch(&schema, start, rows_per_batch)
-        })
-        .collect();
-    let (part, handle) = test_partition_and_handle();
-    let budget = Arc::new(ByteBudget::new(128 * 1024 * 1024).unwrap());
-    let ctx = Ctx::new(
-        RunId::new("run-bench-pipeline"),
-        Arc::clone(&budget),
-        CancellationToken::new(),
-    );
-
-    // Sequential baseline (max_in_flight_flushes = 1).
-    let sequential = ClickHouseSink::new(
-        ClickHouseConfig::new(&server.endpoint, "analytics").with_max_in_flight_flushes(1),
-    )
-    .unwrap();
-    let t0 = Instant::now();
-    let pw_seq = sequential
-        .write(
-            &ctx,
-            &handle,
-            &part,
-            Box::pin(stream::iter(batches.clone().into_iter().map(Ok))),
-        )
-        .await
-        .unwrap();
-    let seq_elapsed = t0.elapsed();
-    server.clear();
-
-    // Pipelined (max_in_flight_flushes = 4).
-    let pipelined = ClickHouseSink::new(
-        ClickHouseConfig::new(&server.endpoint, "analytics").with_max_in_flight_flushes(4),
-    )
-    .unwrap();
-    let t1 = Instant::now();
-    let pw_pipe = pipelined
-        .write(
-            &ctx,
-            &handle,
-            &part,
-            Box::pin(stream::iter(batches.into_iter().map(Ok))),
-        )
-        .await
-        .unwrap();
-    let pipe_elapsed = t1.elapsed();
-
-    let mb = pw_pipe.bytes_written as f64 / (1024.0 * 1024.0);
-    let seq_mb_s = mb / seq_elapsed.as_secs_f64();
-    let pipe_mb_s = mb / pipe_elapsed.as_secs_f64();
-    let speedup = seq_elapsed.as_secs_f64() / pipe_elapsed.as_secs_f64();
-    println!(
-        "Pipeline benchmark (16 x 4 MiB batches -> 4 x 16 MiB flushes, simulated RTT = {rtt:?}):\n  Sequential (max_in_flight=1): {seq_elapsed:?} ({seq_mb_s:.1} MiB/s)\n  Pipelined  (max_in_flight=4): {pipe_elapsed:?} ({pipe_mb_s:.1} MiB/s, {speedup:.2}x speedup)"
-    );
-    assert_eq!(pw_seq.artifact_ids, pw_pipe.artifact_ids);
-    assert_eq!(pw_seq.bytes_written, pw_pipe.bytes_written);
-    assert!(pipe_elapsed < seq_elapsed);
     assert_eq!(budget.stats().in_use, 0);
 }

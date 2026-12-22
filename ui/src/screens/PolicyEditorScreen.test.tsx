@@ -1604,10 +1604,20 @@ describe('PolicyEditorScreen', () => {
     expect(
       await screen.findByRole('heading', { name: 'Clinical De-ID Analytics Clone' }),
     ).toBeInTheDocument();
+    // Lifted confirmation banner stays visible after switching to the newly cloned policy.
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+      'Cloned policy "Clinical De-ID Analytics Clone" with draft v1 rules.',
+    );
     // Clone starts as draft v1 (not approved) with copied rules.
     expect(await screen.findByText('v1')).toBeInTheDocument();
     expect(screen.getByText(/^draft$/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /submit v1 for approval/i })).toBeEnabled();
+
+    // Clicking another policy in the sidebar clears the screen-level banner.
+    const sidebar = screen.getByRole('complementary', { name: /^policies$/i });
+    await user.click(within(sidebar).getByRole('button', { name: /lower-env clinical de-id/i }));
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent('');
   });
 
   it('edits policy metadata inline and hides structural bindings when versions exist', async () => {
@@ -1673,9 +1683,14 @@ describe('PolicyEditorScreen', () => {
         within(sidebar).queryByRole('button', { name: /analytics prod export/i }),
       ).not.toBeInTheDocument();
     });
+    // Lifted archive confirmation banner remains visible after switching away from the archived policy.
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+      'Archived policy "Analytics Prod Export".',
+    );
 
     // 3. Toggle "Show archived" to reveal Legacy Billing Masking and Analytics Prod Export.
     await user.click(within(sidebar).getByRole('switch', { name: /show archived/i }));
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent('');
     const legacyBtn = await within(sidebar).findByRole('button', {
       name: /legacy billing masking/i,
     });
@@ -1694,5 +1709,284 @@ describe('PolicyEditorScreen', () => {
       await screen.findByText(/restored policy "Legacy Billing Masking"/i),
     ).toBeInTheDocument();
     expect(screen.queryByText(/this policy is archived and read-only/i)).not.toBeInTheDocument();
+  });
+
+  it('shows drawer unsaved-changes notice and restores prior dirty draft via inline undo after version restore, while clean restore shows no undo banner', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const userId = '00000000-0000-4000-8001-000000000002';
+    const policyId = '00000000-0000-4000-8008-000000000001';
+
+    // 1. Clean editor: Version History drawer hides unsaved-changes notice and Restore shows no undo banner.
+    await user.click(screen.getByRole('button', { name: /version history/i }));
+    const cleanDrawer = await screen.findByRole('dialog', { name: /version history/i });
+    await within(cleanDrawer).findByTestId('version-history-item-v2');
+    expect(
+      within(cleanDrawer).queryByTestId('version-history-unsaved-notice'),
+    ).not.toBeInTheDocument();
+    await user.click(within(cleanDrawer).getByRole('button', { name: /restore v2 as draft/i }));
+
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+      /restored v2 as an unsaved draft/i,
+    );
+
+    // 2. Dirty editor: edit entity type, reopen drawer -> notice appears in sticky footer.
+    const entityType = screen.getByLabelText(/entity type/i);
+    await user.clear(entityType);
+    await user.type(entityType, 'dirty_restore_entity');
+    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('dirty_restore_entity');
+
+    await user.click(screen.getByRole('button', { name: /version history/i }));
+    const dirtyDrawer = await screen.findByRole('dialog', { name: /version history/i });
+    await within(dirtyDrawer).findByTestId('version-history-item-v2');
+    const notice = within(dirtyDrawer).getByTestId('version-history-unsaved-notice');
+    expect(notice).toHaveAttribute('role', 'note');
+    expect(notice).toHaveTextContent(/unsaved draft changes exist/i);
+
+    // Restore v2 -> replaces draft and shows inline amber Undo banner.
+    await user.click(within(dirtyDrawer).getByRole('button', { name: /restore v2 as draft/i }));
+    expect(screen.queryByRole('dialog', { name: /version history/i })).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('patient');
+
+    const undoBanner = screen.getByTestId('policy-undo-banner');
+    expect(undoBanner).toHaveTextContent(
+      /restored v2 as an unsaved draft\. your previous unsaved edits can be restored\./i,
+    );
+
+    // Click Undo -> restores exact prior draft in UI and sessionStorage, and announces restoration.
+    await user.click(within(undoBanner).getByRole('button', { name: /^undo$/i }));
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('dirty_restore_entity');
+    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('dirty_restore_entity');
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+      /previous unsaved draft restored\./i,
+    );
+  });
+
+  it('shows inline undo banner when importing policy JSON over a dirty draft and skips it when clean', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const userId = '00000000-0000-4000-8001-000000000002';
+    const policyId = '00000000-0000-4000-8008-000000000001';
+    const fileInput = screen.getByTestId<HTMLInputElement>('policy-import-input');
+
+    const makeFile = (entityType: string, filename: string) =>
+      new File(
+        [
+          JSON.stringify({
+            tables: [
+              {
+                schema_name: 'dbo',
+                table_name: 'Patients',
+                entity_type: entityType,
+                entity_key_column: 'patient_id',
+                columns: [
+                  {
+                    column: 'patient_id',
+                    classification: 'public',
+                    action: 'tokenize',
+                    key_name: 'patient-token-key',
+                  },
+                ],
+                rows: [],
+              },
+            ],
+          }),
+        ],
+        filename,
+        { type: 'application/json' },
+      );
+
+    // 1. Clean import shows no undo banner.
+    await user.upload(fileInput, makeFile('clean_imported_entity', 'clean-import.json'));
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('clean_imported_entity');
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+
+    // 2. Editor is now dirty; importing another JSON file shows undo banner naming the file.
+    await user.upload(fileInput, makeFile('second_imported_entity', 'override-rules.json'));
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('second_imported_entity');
+    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('second_imported_entity');
+
+    const undoBanner = screen.getByTestId('policy-undo-banner');
+    expect(undoBanner).toHaveTextContent(
+      /imported 1 table from override-rules\.json as an unsaved draft/i,
+    );
+
+    // 3. Clicking Undo restores the prior dirty draft in UI and sessionStorage.
+    await user.click(within(undoBanner).getByRole('button', { name: /^undo$/i }));
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('clean_imported_entity');
+    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('clean_imported_entity');
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+      /previous unsaved draft restored\./i,
+    );
+  });
+
+  it('restores local draft and conflict banner when undoing conflict Reload', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    expect(await screen.findByLabelText(/live sync status: connected/i)).toBeInTheDocument();
+
+    const userId = '00000000-0000-4000-8001-000000000002';
+    const policyId = '00000000-0000-4000-8008-000000000001';
+
+    // Steward edits local draft based on v3.
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'CONFLICT_UNDO'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+    expect(screen.getByText(/exclude when facility_code = 'CONFLICT_UNDO'/i)).toBeInTheDocument();
+
+    // Another user saves v4 via API and broadcasts policy_version_created.
+    const adminSession = issueMockSession('casey.admin');
+    const exportRes = await fetch(`${API_BASE}/policies/${policyId}/export?version=3`, {
+      headers: { Authorization: `Bearer ${adminSession.accessToken}` },
+    });
+    const exported = (await exportRes.json()) as {
+      version: { definition: { tables: unknown[] } };
+    };
+    const createRes = await fetch(`${API_BASE}/policies/${policyId}/versions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${adminSession.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ definition: exported.version.definition }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as { id: string; version: number };
+
+    const adminUser = MOCK_USERS.find((u) => u.username === 'casey.admin')!;
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000889',
+          seq: 101,
+          occurred_at: '2026-12-13T10:05:00Z',
+          kind: 'policy_version_created',
+          screen: 'policies',
+          actor_id: adminUser.id,
+          actor_username: adminUser.username,
+          actor_role: 'admin',
+          resource_kind: 'policy_version',
+          resource_id: created.id,
+          parent_id: policyId,
+          summary: 'casey.admin saved draft Lower-Env Clinical De-ID v4',
+          affected_user_ids: null,
+          severity: 'info',
+        },
+      });
+    });
+
+    const conflictBanner = await screen.findByTestId('policy-conflict-banner');
+    await user.click(within(conflictBanner).getByRole('button', { name: /reload v4/i }));
+
+    // Reloading clears the local draft and conflict banner, and shows the inline Undo banner.
+    expect(screen.queryByTestId('policy-conflict-banner')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/exclude when facility_code = 'CONFLICT_UNDO'/i),
+    ).not.toBeInTheDocument();
+    expect(loadPolicyDraft(userId, policyId)).toBeNull();
+
+    const undoBanner = screen.getByTestId('policy-undo-banner');
+    expect(undoBanner).toHaveTextContent(
+      /reloaded v4\. your previous unsaved edits can be restored\./i,
+    );
+
+    // Clicking Undo restores the local draft, sessionStorage entry, and conflict banner.
+    await user.click(within(undoBanner).getByRole('button', { name: /^undo$/i }));
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+    expect(screen.getByText(/exclude when facility_code = 'CONFLICT_UNDO'/i)).toBeInTheDocument();
+    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('CONFLICT_UNDO');
+    expect(screen.getByTestId('policy-conflict-banner')).toBeInTheDocument();
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+      /previous unsaved draft restored\./i,
+    );
+  });
+
+  it('keeps whole-policy replacement undo banner visible for 15 seconds before auto-expiring', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const entityType = screen.getByLabelText(/entity type/i);
+    await user.clear(entityType);
+    await user.type(entityType, 'timer_check_entity');
+
+    await user.click(screen.getByRole('button', { name: /version history/i }));
+    const drawer = await screen.findByRole('dialog', { name: /version history/i });
+    await within(drawer).findByTestId('version-history-item-v2');
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await user.click(within(drawer).getByRole('button', { name: /restore v2 as draft/i }));
+      expect(screen.getByTestId('policy-undo-banner')).toBeInTheDocument();
+
+      // Still visible after 11 seconds (longer than the 10-second discard/row-rule window).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(11_000);
+      });
+      expect(screen.getByTestId('policy-undo-banner')).toBeInTheDocument();
+
+      // Expires after 15 seconds total.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_200);
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('refreshes the policy list and latest version when Show archived is enabled', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    const sidebar = screen.getByRole('complementary', { name: /^policies$/i });
+
+    // Enable Show archived so PolicyEditorScreen reads ['policies', 'include-archived'].
+    await user.click(within(sidebar).getByRole('switch', { name: /show archived/i }));
+    await within(sidebar).findByRole('button', { name: /legacy billing masking/i });
+
+    // 1. Create a new policy and verify it appears in the Show archived list.
+    await user.click(within(sidebar).getByRole('button', { name: /new policy/i }));
+    await user.type(within(sidebar).getByLabelText(/^name$/i), 'Archived Mode New Policy');
+    await user.click(within(sidebar).getByRole('button', { name: /^create policy$/i }));
+
+    expect(
+      await within(sidebar).findByRole('button', { name: /archived mode new policy/i }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: 'Archived Mode New Policy' }),
+    ).toBeInTheDocument();
+
+    // 2. Switch to Lower-Env Clinical De-ID (v3), make an edit, save as v4, and verify
+    //    the Show archived cache updates policy.latest_version to v4.
+    await user.click(within(sidebar).getByRole('button', { name: /lower-env clinical de-id/i }));
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    const entityType = await screen.findByLabelText(/entity type/i);
+    await user.clear(entityType);
+    await user.type(entityType, 'clinical_patient');
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+
+    expect(await screen.findByText(/saved as draft v4\./i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        within(sidebar).getByRole('button', { name: /lower-env clinical de-id/i }),
+      ).toHaveTextContent(/v4/);
+    });
+    expect(screen.getByRole('button', { name: /submit v4 for approval/i })).toBeEnabled();
   });
 });
