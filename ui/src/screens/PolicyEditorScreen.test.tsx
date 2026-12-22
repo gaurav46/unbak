@@ -1,10 +1,14 @@
-import { act, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import type { PolicyExport } from '../api/types';
+import * as policyColumnRows from '../lib/policyColumnRows';
+import * as policyDiff from '../lib/policyDiff';
+import * as policyDraftStorage from '../lib/policyDraftStorage';
 import { loadPolicyDraft } from '../lib/policyDraftStorage';
+import { POLICY_DRAFT_SAVE_DEBOUNCE_MS } from './PolicyEditorScreen';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { CONN_CLAIMS, MOCK_USERS, SINK_ICEBERG } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
@@ -1503,7 +1507,9 @@ describe('PolicyEditorScreen', () => {
 
     const userId = '00000000-0000-4000-8001-000000000002';
     const policyId = '00000000-0000-4000-8008-000000000001';
-    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('UNDO01');
+    await waitFor(() => {
+      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('UNDO01');
+    });
 
     await user.click(screen.getByRole('button', { name: /discard draft/i }));
     expect(screen.queryByText(/exclude when facility_code = 'UNDO01'/i)).not.toBeInTheDocument();
@@ -1737,7 +1743,9 @@ describe('PolicyEditorScreen', () => {
     const entityType = screen.getByLabelText(/entity type/i);
     await user.clear(entityType);
     await user.type(entityType, 'dirty_restore_entity');
-    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('dirty_restore_entity');
+    await waitFor(() => {
+      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('dirty_restore_entity');
+    });
 
     await user.click(screen.getByRole('button', { name: /version history/i }));
     const dirtyDrawer = await screen.findByRole('dialog', { name: /version history/i });
@@ -1810,7 +1818,9 @@ describe('PolicyEditorScreen', () => {
     // 2. Editor is now dirty; importing another JSON file shows undo banner naming the file.
     await user.upload(fileInput, makeFile('second_imported_entity', 'override-rules.json'));
     expect(screen.getByLabelText(/entity type/i)).toHaveValue('second_imported_entity');
-    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('second_imported_entity');
+    await waitFor(() => {
+      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('second_imported_entity');
+    });
 
     const undoBanner = screen.getByTestId('policy-undo-banner');
     expect(undoBanner).toHaveTextContent(
@@ -1988,5 +1998,160 @@ describe('PolicyEditorScreen', () => {
       ).toHaveTextContent(/v4/);
     });
     expect(screen.getByRole('button', { name: /submit v4 for approval/i })).toBeEnabled();
+  });
+
+  it('skips diffPolicyDefinitions while the baseline diff panel is collapsed and computes it when expanded', async () => {
+    const user = userEvent.setup();
+    const diffSpy = vi.spyOn(policyDiff, 'diffPolicyDefinitions');
+    try {
+      renderAppAs('alex.steward', 'policies');
+      await screen.findByText('v3');
+      const entityType = await screen.findByLabelText(/entity type/i);
+
+      diffSpy.mockClear();
+
+      // Edits while collapsed must not invoke diffPolicyDefinitions.
+      fireEvent.change(entityType, { target: { value: 'patient_collapsed_1' } });
+      fireEvent.change(entityType, { target: { value: 'patient_collapsed_2' } });
+      expect(diffSpy).toHaveBeenCalledTimes(0);
+
+      // Collapsed compare button omits the numeric diff count badge.
+      const compareBtn = screen.getByRole('button', { name: /compare vs approved v2/i });
+      expect(compareBtn).toHaveAttribute('aria-expanded', 'false');
+      expect(compareBtn).toHaveTextContent(/^Compare vs approved v2$/);
+
+      // Expanding computes baselineDiff and renders PolicyDiffTable with the latest edits.
+      await user.click(compareBtn);
+      expect(compareBtn).toHaveAttribute('aria-expanded', 'true');
+      expect(diffSpy).toHaveBeenCalled();
+
+      const diffPanel = screen.getByTestId('policy-baseline-diff');
+      expect(diffPanel).toHaveTextContent(/patient_collapsed_2/i);
+      expect(diffPanel).toHaveTextContent(/column zip_code/i);
+
+      // Collapsing again resumes skipping diffPolicyDefinitions on subsequent edits.
+      await user.click(compareBtn);
+      expect(compareBtn).toHaveAttribute('aria-expanded', 'false');
+      diffSpy.mockClear();
+
+      fireEvent.change(entityType, { target: { value: 'patient_collapsed_3' } });
+      expect(diffSpy).toHaveBeenCalledTimes(0);
+    } finally {
+      diffSpy.mockRestore();
+    }
+  });
+
+  it('debounces rapid draft saves and flushes pending writes on beforeunload, pagehide, and unmount', async () => {
+    const userId = '00000000-0000-4000-8001-000000000002';
+    const policyId = '00000000-0000-4000-8008-000000000001';
+    const saveSpy = vi.spyOn(policyDraftStorage, 'savePolicyDraft');
+    try {
+      const view = renderAppAs('alex.steward', 'policies');
+      await screen.findByText('v3');
+      const entityType = await screen.findByLabelText(/entity type/i);
+
+      saveSpy.mockClear();
+
+      // 1. Typing 10 rapid characters batches into a single debounced savePolicyDraft call.
+      for (let i = 1; i <= 10; i += 1) {
+        fireEvent.change(entityType, { target: { value: `rapid_${'x'.repeat(i)}` } });
+      }
+      expect(saveSpy).toHaveBeenCalledTimes(0);
+
+      await waitFor(
+        () => {
+          expect(saveSpy).toHaveBeenCalledTimes(1);
+        },
+        { timeout: POLICY_DRAFT_SAVE_DEBOUNCE_MS + 1000 },
+      );
+      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('rapid_xxxxxxxxxx');
+
+      // 2. Pending write flushes synchronously on beforeunload (and pagehide does not double-write).
+      saveSpy.mockClear();
+      fireEvent.change(entityType, { target: { value: 'flush_beforeunload' } });
+      expect(saveSpy).toHaveBeenCalledTimes(0);
+      act(() => {
+        window.dispatchEvent(new Event('beforeunload'));
+      });
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('flush_beforeunload');
+      act(() => {
+        window.dispatchEvent(new Event('pagehide'));
+      });
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+
+      // 3. Pending write flushes synchronously on pagehide when beforeunload did not run.
+      saveSpy.mockClear();
+      fireEvent.change(entityType, { target: { value: 'flush_pagehide' } });
+      expect(saveSpy).toHaveBeenCalledTimes(0);
+      act(() => {
+        window.dispatchEvent(new Event('pagehide'));
+      });
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('flush_pagehide');
+
+      // 4. Discarding a draft cancels any pending debounced write so storage stays empty.
+      saveSpy.mockClear();
+      fireEvent.change(entityType, { target: { value: 'will_be_discarded' } });
+      expect(saveSpy).toHaveBeenCalledTimes(0);
+      fireEvent.click(screen.getByRole('button', { name: /discard draft/i }));
+      expect(loadPolicyDraft(userId, policyId)).toBeNull();
+      await new Promise((resolve) => {
+        window.setTimeout(resolve, POLICY_DRAFT_SAVE_DEBOUNCE_MS + 80);
+      });
+      expect(saveSpy).toHaveBeenCalledTimes(0);
+      expect(loadPolicyDraft(userId, policyId)).toBeNull();
+
+      // 5. Pending write flushes synchronously on unmount (e.g. switching policies / navigating away).
+      saveSpy.mockClear();
+      fireEvent.change(entityType, { target: { value: 'flush_on_unmount' } });
+      expect(saveSpy).toHaveBeenCalledTimes(0);
+      view.unmount();
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('flush_on_unmount');
+    } finally {
+      saveSpy.mockRestore();
+    }
+  });
+
+  it('short-circuits selection pruning when selectedColumns is empty and preserves pruning when non-empty', async () => {
+    const buildRowsSpy = vi.spyOn(policyColumnRows, 'buildColumnRows');
+    const filterRowsSpy = vi.spyOn(policyColumnRows, 'filterColumnRows');
+    try {
+      renderAppAs('alex.steward', 'policies');
+      await screen.findByText('v3');
+      const allowSsn = await screen.findByRole('checkbox', { name: /^allow column ssn$/i });
+      const filterInput = screen.getByLabelText(/filter columns/i);
+
+      // 1. Column edit with selectedColumns.size === 0 runs buildColumnRows/filterColumnRows once (memoized render only).
+      buildRowsSpy.mockClear();
+      filterRowsSpy.mockClear();
+      fireEvent.click(allowSsn);
+      expect(buildRowsSpy).toHaveBeenCalledTimes(1);
+      expect(filterRowsSpy).toHaveBeenCalledTimes(1);
+
+      // 2. Filter edit with selectedColumns.size === 0 runs filterColumnRows once (memoized render only) and buildColumnRows 0 times.
+      buildRowsSpy.mockClear();
+      filterRowsSpy.mockClear();
+      fireEvent.change(filterInput, { target: { value: 'zip' } });
+      expect(buildRowsSpy).toHaveBeenCalledTimes(0);
+      expect(filterRowsSpy).toHaveBeenCalledTimes(1);
+
+      // 3. When selectedColumns.size > 0, filtering out a selected column still prunes it.
+      fireEvent.change(filterInput, { target: { value: '' } });
+      const selectZip = screen.getByRole('checkbox', { name: /^select column zip_code$/i });
+      fireEvent.click(selectZip);
+      expect(selectZip).toBeChecked();
+
+      filterRowsSpy.mockClear();
+      fireEvent.change(filterInput, { target: { value: 'mrn' } });
+      expect(filterRowsSpy).toHaveBeenCalledTimes(2);
+      // Clearing the filter confirms zip_code was pruned from selectedColumns.
+      fireEvent.change(filterInput, { target: { value: '' } });
+      expect(screen.getByRole('checkbox', { name: /^select column zip_code$/i })).not.toBeChecked();
+    } finally {
+      buildRowsSpy.mockRestore();
+      filterRowsSpy.mockRestore();
+    }
   });
 });
