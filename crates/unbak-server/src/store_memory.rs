@@ -1743,7 +1743,9 @@ impl StoreInner {
         change.status = status;
         change.resolved_by = resolved_by;
         change.resolved_at = resolved_at;
-        change.resolution_note = resolution_note;
+        if let Some(note) = resolution_note {
+            change.resolution_note = Some(note);
+        }
         let updated = change.clone();
 
         if status == SchemaChangeStatus::Unresolved {
@@ -5137,6 +5139,19 @@ impl MetadataStore for InMemoryStore {
         let audit_permit = self.reserve_audit_slot().await?;
         let (updated, audit_rx) = {
             let mut guard = self.write()?;
+            let existing = guard
+                .schema_changes
+                .get(&change_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "schema_change",
+                    id: change_id.to_string(),
+                })?;
+            if req.status == SchemaChangeStatus::Acknowledged
+                && existing.status == SchemaChangeStatus::Acknowledged
+                && clean_note.is_none()
+            {
+                return Ok(existing.clone());
+            }
             let now = Timestamp::now();
             let updated = guard
                 .set_schema_change_status(
@@ -18475,6 +18490,140 @@ mod tests {
             .await
             .expect("list conn_a after delete");
         assert_eq!(after_del_a.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn resolve_schema_change_preserves_notes_and_skips_redundant_acknowledge() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op", vec![Role::Operator]).await;
+        let steward_a = mk_fast_user(&store, "steward_a", vec![Role::DataSteward]).await;
+        let steward_b = mk_fast_user(&store, "steward_b", vec![Role::DataSteward]).await;
+        let conn = mk_discovery_connection(&store, &op, "note-preserve-conn").await;
+
+        let tables_v1 = vec![mk_catalog_table(
+            "dbo",
+            "patients",
+            vec![(Uuid::new_v4(), "id", Some("public"))],
+        )];
+        let _snap1 =
+            run_discovery_snapshot(&store, &op, conn.id, "w1", "np-1.bak", tables_v1).await;
+
+        let tables_v2 = vec![mk_catalog_table(
+            "dbo",
+            "patients",
+            vec![
+                (Uuid::new_v4(), "id", Some("public")),
+                (Uuid::new_v4(), "preferred_name", Some("public")),
+            ],
+        )];
+        let snap2 = run_discovery_snapshot(&store, &op, conn.id, "w1", "np-2.bak", tables_v2).await;
+        assert_eq!(snap2.schema_changes_detected, 1);
+
+        let changes = store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: Some(conn.id),
+                ..Default::default()
+            })
+            .await
+            .expect("list changes");
+        let change_id = changes[0].id;
+
+        // Initial acknowledge with an explicit note.
+        let acked = store
+            .resolve_schema_change(
+                &steward_a,
+                change_id,
+                ResolveSchemaChangeRequest {
+                    status: SchemaChangeStatus::Acknowledged,
+                    note: Some("Excluded by deny-by-default".to_owned()),
+                },
+            )
+            .await
+            .expect("initial ack");
+        assert_eq!(acked.status, SchemaChangeStatus::Acknowledged);
+        assert_eq!(acked.resolved_by, Some(steward_a.id()));
+        assert_eq!(
+            acked.resolution_note.as_deref(),
+            Some("Excluded by deny-by-default")
+        );
+        let audit_after_ack = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("list audit after ack")
+            .entries
+            .len();
+
+        // Redundant acknowledge with omitted note must be an idempotent no-op.
+        let noop_none = store
+            .resolve_schema_change(
+                &steward_b,
+                change_id,
+                ResolveSchemaChangeRequest {
+                    status: SchemaChangeStatus::Acknowledged,
+                    note: None,
+                },
+            )
+            .await
+            .expect("noop ack with None");
+        assert_eq!(noop_none.status, SchemaChangeStatus::Acknowledged);
+        assert_eq!(noop_none.resolved_by, Some(steward_a.id()));
+        assert_eq!(noop_none.resolved_at, acked.resolved_at);
+        assert_eq!(
+            noop_none.resolution_note.as_deref(),
+            Some("Excluded by deny-by-default")
+        );
+
+        // Redundant acknowledge with whitespace-only note must also be an idempotent no-op.
+        let noop_blank = store
+            .resolve_schema_change(
+                &steward_b,
+                change_id,
+                ResolveSchemaChangeRequest {
+                    status: SchemaChangeStatus::Acknowledged,
+                    note: Some("   ".to_owned()),
+                },
+            )
+            .await
+            .expect("noop ack with blank");
+        assert_eq!(noop_blank.resolved_by, Some(steward_a.id()));
+        assert_eq!(noop_blank.resolved_at, acked.resolved_at);
+        assert_eq!(
+            noop_blank.resolution_note.as_deref(),
+            Some("Excluded by deny-by-default")
+        );
+        let audit_after_noops = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("list audit after noops")
+            .entries
+            .len();
+        assert_eq!(audit_after_noops, audit_after_ack);
+
+        // Resolving with note: None must transition to Resolved while preserving the prior note.
+        let resolved = store
+            .resolve_schema_change(
+                &steward_b,
+                change_id,
+                ResolveSchemaChangeRequest {
+                    status: SchemaChangeStatus::Resolved,
+                    note: None,
+                },
+            )
+            .await
+            .expect("resolve without note");
+        assert_eq!(resolved.status, SchemaChangeStatus::Resolved);
+        assert_eq!(resolved.resolved_by, Some(steward_b.id()));
+        assert_eq!(
+            resolved.resolution_note.as_deref(),
+            Some("Excluded by deny-by-default")
+        );
+        let audit_after_resolve = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("list audit after resolve")
+            .entries
+            .len();
+        assert_eq!(audit_after_resolve, audit_after_ack + 1);
     }
 
     #[tokio::test]

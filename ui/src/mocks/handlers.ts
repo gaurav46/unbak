@@ -4290,15 +4290,22 @@ export const handlers: HttpHandler[] = [
     }
     const change = state.schemaChanges.find((c) => c.id === params.id);
     if (!change) throw notFound('schema_change', params.id ?? '');
+    const cleanNote = body.note?.trim() ? body.note.trim() : null;
+    if (body.status === 'acknowledged' && change.status === 'acknowledged' && cleanNote === null) {
+      return { ...change };
+    }
     const now = new Date().toISOString();
     change.status = body.status;
     change.resolved_by = caller.id;
     change.resolved_at = now;
-    change.resolution_note = body.note?.trim() ? body.note.trim() : null;
+    if (cleanNote !== null) {
+      change.resolution_note = cleanNote;
+    }
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
       actor_role: primaryRoleOf(caller),
-      action: 'schema_change.resolve',
+      action:
+        body.status === 'acknowledged' ? 'schema_change.acknowledge' : 'schema_change.resolve',
       resource_kind: 'schema_change',
       resource_id: change.id,
       metadata: {
@@ -4308,6 +4315,7 @@ export const handlers: HttpHandler[] = [
         table_name: change.table_name,
         column_name: change.column_name,
         status: change.status,
+        note: cleanNote,
       },
     });
     return { ...change };
