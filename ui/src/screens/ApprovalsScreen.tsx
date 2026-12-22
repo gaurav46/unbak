@@ -176,9 +176,7 @@ export function ApprovalsScreen({
     setPreviewTarget(null);
     const trigger = previewTriggerRef.current;
     previewTriggerRef.current = null;
-    if (trigger && trigger.isConnected) {
-      trigger.focus();
-    } else if (closingVersionId) {
+    if (!(trigger && trigger.isConnected) && closingVersionId) {
       focusHandoff.requestFocus([closingVersionId, 'approvals-notice']);
     }
   }, [previewTarget?.versionId, focusHandoff]);

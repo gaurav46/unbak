@@ -677,7 +677,10 @@ describe('ApprovalsScreen', () => {
     });
     await user.click(diffPreviewBtn);
 
-    const drawer = await screen.findByRole('complementary', { name: /column preview/i });
+    const drawer = await screen.findByRole('dialog', { name: /column preview/i });
+    expect(drawer).toHaveAttribute('aria-modal', 'true');
+    const closeBtn = within(drawer).getByRole('button', { name: /close column preview/i });
+    expect(closeBtn).toHaveFocus();
     expect(within(drawer).getByTestId('column-preview-target')).toHaveTextContent(
       'dbo.Patients.zip_code',
     );
@@ -686,11 +689,18 @@ describe('ApprovalsScreen', () => {
       /masked catalog samples/i,
     );
 
+    // Tab and Shift+Tab wrap inside the modal drawer without reaching obscured background controls.
+    const unmaskToggle = within(drawer).getByRole('button', { name: /preview unmasked/i });
+    await user.tab();
+    expect(unmaskToggle).toHaveFocus();
+    await user.tab();
+    expect(closeBtn).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(unmaskToggle).toHaveFocus();
+
     // Close drawer via Close button -> focus returns to triggering Preview button.
-    await user.click(within(drawer).getByRole('button', { name: /close column preview/i }));
-    expect(
-      screen.queryByRole('complementary', { name: /column preview/i }),
-    ).not.toBeInTheDocument();
+    await user.click(closeBtn);
+    expect(screen.queryByRole('dialog', { name: /column preview/i })).not.toBeInTheDocument();
     expect(document.activeElement).toBe(diffPreviewBtn);
 
     // 2. Switch to Full policy tab and verify all tables, columns, bindings, keys, and row rules.
@@ -710,16 +720,14 @@ describe('ApprovalsScreen', () => {
       name: /preview dbo\.Patients\.mrn/i,
     });
     await user.click(fullPreviewBtn);
-    const mrnDrawer = await screen.findByRole('complementary', { name: /column preview/i });
+    const mrnDrawer = await screen.findByRole('dialog', { name: /column preview/i });
     expect(within(mrnDrawer).getByTestId('column-preview-target')).toHaveTextContent(
       'dbo.Patients.mrn',
     );
     expect(await within(mrnDrawer).findByText('MRN-****-4821')).toBeInTheDocument();
 
     await user.keyboard('{Escape}');
-    expect(
-      screen.queryByRole('complementary', { name: /column preview/i }),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: /column preview/i })).not.toBeInTheDocument();
     expect(document.activeElement).toBe(fullPreviewBtn);
   });
 
