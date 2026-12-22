@@ -508,4 +508,57 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
       within(zeroChangesTab).queryByTestId('schema-changes-tab-count'),
     ).not.toBeInTheDocument();
   });
+
+  it('filters schema and table tree by schema or table name and searches columns across All Tables', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+    const treeAside = screen.getByRole('complementary', { name: /schema and table tree/i });
+
+    // 1. Search by schema name ("registry") case-insensitively.
+    const treeSearch = within(treeAside).getByLabelText(/filter schemas and tables/i);
+    await user.type(treeSearch, 'REGISTRY');
+    expect(within(treeAside).getByTestId('catalog-table-match-count')).toHaveTextContent(
+      /showing 1 of/i,
+    );
+    expect(
+      within(treeAside).getByRole('button', { name: /WideClinicalRegistry/i }),
+    ).toBeInTheDocument();
+    expect(within(treeAside).queryByRole('button', { name: /Patients/i })).not.toBeInTheDocument();
+
+    // Search matching nothing shows empty filter state.
+    await user.clear(treeSearch);
+    await user.type(treeSearch, 'no-such-table');
+    expect(within(treeAside).getByText(/no tables match/i)).toBeInTheDocument();
+    await user.clear(treeSearch);
+
+    // 2. Toggle All Tables mode and search a column that exists across multiple tables ("patient_id").
+    const allTablesBtn = within(treeAside).getByRole('button', { name: /^all tables$/i });
+    expect(allTablesBtn).toHaveAttribute('aria-pressed', 'false');
+    await user.click(allTablesBtn);
+    expect(allTablesBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('heading', { name: 'All Tables' })).toBeInTheDocument();
+
+    const grid = screen.getByTestId('virtualized-column-grid');
+    expect(within(grid).getByRole('columnheader', { name: 'Table' })).toBeInTheDocument();
+
+    const columnFilterInput = screen.getByLabelText(/filter columns by name, type, or label/i);
+    await user.type(columnFilterInput, 'patient_id');
+
+    // Multiple tables have patient_id (e.g., dbo.Patients and dbo.Encounters).
+    const patientsBadge = await within(grid).findByRole('button', { name: 'dbo.Patients' });
+    const encountersBadge = within(grid).getByRole('button', { name: 'dbo.Encounters' });
+    expect(patientsBadge).toBeInTheDocument();
+    expect(encountersBadge).toBeInTheDocument();
+
+    // 3. Clicking a table badge focuses that table in the schema tree and exits All Tables mode.
+    await user.click(encountersBadge);
+    expect(await screen.findByRole('heading', { name: 'dbo.Encounters' })).toBeInTheDocument();
+    expect(allTablesBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(within(treeAside).getByRole('button', { name: /Encounters/i })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+  });
 });

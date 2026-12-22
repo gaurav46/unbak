@@ -41,6 +41,11 @@ const CATALOG_TABLE_FEATURES = tableFeatures({
 });
 type CatalogTableFeatures = typeof CATALOG_TABLE_FEATURES;
 
+interface CatalogColumnRow extends CatalogColumn {
+  table: CatalogTable;
+  tableRef: string;
+}
+
 interface CatalogExplorerScreenProps {
   selection: SnapshotSelection;
   selectedTable?: string | null;
@@ -135,11 +140,23 @@ export function CatalogExplorerScreen({
   }, [snapshotChangesQuery.data, snapshotsQuery.data, selection.snapshotId]);
 
   const [localSelectedTableId, setLocalSelectedTableId] = useState<string | null>(null);
+  const [tableFilter, setTableFilter] = useState('');
+  const [allTablesMode, setAllTablesMode] = useState(false);
   const [columnFilter, setColumnFilter] = useState('');
   const [unsupportedOnly, setUnsupportedOnly] = useState(false);
   const hasFilteredRef = useRef(false);
 
   const tables = useMemo(() => catalogQuery.data?.tables ?? [], [catalogQuery.data]);
+  const filteredTables = useMemo(() => {
+    const term = tableFilter.trim().toLowerCase();
+    if (!term) return tables;
+    return tables.filter(
+      (tbl) =>
+        tbl.schema_name.toLowerCase().includes(term) ||
+        tbl.table_name.toLowerCase().includes(term) ||
+        `${tbl.schema_name}.${tbl.table_name}`.toLowerCase().includes(term),
+    );
+  }, [tables, tableFilter]);
   const activeTable: CatalogTable | undefined = useMemo(() => {
     const target = onSelectTable ? selectedTable : (localSelectedTableId ?? selectedTable);
     if (target) {
@@ -153,12 +170,28 @@ export function CatalogExplorerScreen({
   const handleSelectTable = (tbl: CatalogTable) => {
     const tableRef = `${tbl.schema_name}.${tbl.table_name}`;
     setLocalSelectedTableId(tbl.id);
+    setAllTablesMode(false);
     onSelectTable?.(tableRef);
   };
-  const activeTableRef = activeTable
-    ? `${activeTable.schema_name}.${activeTable.table_name}`
-    : null;
-  const activeColumns = useMemo(() => activeTable?.columns ?? [], [activeTable]);
+  const activeColumns = useMemo<CatalogColumnRow[]>(() => {
+    if (allTablesMode) {
+      return tables.flatMap((tbl) => {
+        const tableRef = `${tbl.schema_name}.${tbl.table_name}`;
+        return tbl.columns.map((col) => ({
+          ...col,
+          table: tbl,
+          tableRef,
+        }));
+      });
+    }
+    if (!activeTable) return [];
+    const tableRef = `${activeTable.schema_name}.${activeTable.table_name}`;
+    return activeTable.columns.map((col) => ({
+      ...col,
+      table: activeTable,
+      tableRef,
+    }));
+  }, [allTablesMode, tables, activeTable]);
 
   const filteredColumns = useMemo(() => {
     const term = columnFilter.trim().toLowerCase();
@@ -166,6 +199,7 @@ export function CatalogExplorerScreen({
       if (unsupportedOnly && !col.unsupported_reason) return false;
       if (!term) return true;
       return [
+        allTablesMode ? col.tableRef : null,
         col.name,
         col.logical_type,
         col.native_type,
@@ -176,10 +210,10 @@ export function CatalogExplorerScreen({
         .filter((v): v is string => typeof v === 'string')
         .some((v) => v.toLowerCase().includes(term));
     });
-  }, [activeColumns, columnFilter, unsupportedOnly]);
+  }, [activeColumns, allTablesMode, columnFilter, unsupportedOnly]);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const popoverResetKey = `${activeTable?.id ?? ''}:${columnFilter}:${String(unsupportedOnly)}`;
+  const popoverResetKey = `${allTablesMode ? 'all' : (activeTable?.id ?? '')}:${columnFilter}:${String(unsupportedOnly)}`;
 
   useEffect(() => {
     if (!hasFilteredRef.current) return;
@@ -191,20 +225,38 @@ export function CatalogExplorerScreen({
     return () => window.clearTimeout(timer);
   }, [announce, filteredColumns.length, activeColumns.length, columnFilter, unsupportedOnly]);
 
-  const tableColumns = useMemo<ColumnDef<CatalogTableFeatures, CatalogColumn>[]>(
-    () => [
-      {
-        accessorKey: 'ordinal',
-        header: '#',
-        size: 56,
-        cell: (info) => (
-          <span className="font-mono text-xs text-slate-500">{String(info.getValue())}</span>
-        ),
-      },
+  const tableColumns = useMemo<ColumnDef<CatalogTableFeatures, CatalogColumnRow>[]>(() => {
+    const firstColumn: ColumnDef<CatalogTableFeatures, CatalogColumnRow> = allTablesMode
+      ? {
+          accessorKey: 'tableRef',
+          header: 'Table',
+          size: 180,
+          cell: ({ row }) => (
+            <button
+              type="button"
+              onClick={() => handleSelectTable(row.original.table)}
+              title={`Focus ${row.original.tableRef} in schema tree`}
+              className="inline-flex max-w-full items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 transition-colors cursor-pointer"
+            >
+              <span className="truncate">{row.original.tableRef}</span>
+            </button>
+          ),
+        }
+      : {
+          accessorKey: 'ordinal',
+          header: '#',
+          size: 56,
+          cell: (info) => (
+            <span className="font-mono text-xs text-slate-500">{String(info.getValue())}</span>
+          ),
+        };
+
+    return [
+      firstColumn,
       {
         accessorKey: 'name',
         header: 'Column',
-        size: 210,
+        size: allTablesMode ? 200 : 210,
         cell: (info) => {
           const name = String(info.getValue());
           return (
@@ -220,7 +272,7 @@ export function CatalogExplorerScreen({
       {
         id: 'types',
         header: 'Logical / Native Type',
-        size: 200,
+        size: allTablesMode ? 190 : 200,
         cell: ({ row }) => (
           <div className="leading-tight">
             <div className="font-mono text-xs text-slate-900">{row.original.logical_type}</div>
@@ -244,7 +296,8 @@ export function CatalogExplorerScreen({
         size: 145,
         cell: ({ row }) => {
           const label = row.original.classification_label;
-          if (!activeTableRef) {
+          const rowTableRef = row.original.tableRef;
+          if (!rowTableRef) {
             return <ClassificationBadge label={label} />;
           }
           const href = serializeRoute({
@@ -252,14 +305,14 @@ export function CatalogExplorerScreen({
             params: {
               ...(selection.connectionId ? { connectionId: selection.connectionId } : {}),
               ...(selection.snapshotId ? { snapshotId: selection.snapshotId } : {}),
-              table: activeTableRef,
+              table: rowTableRef,
               column: row.original.name,
             },
           });
           return (
             <a
               href={href}
-              title={`Review ${activeTableRef}.${row.original.name} in Classification Queue`}
+              title={`Review ${rowTableRef}.${row.original.name} in Classification Queue`}
               aria-label={`${formatClassificationLabel(label)}: review ${row.original.name} classification`}
               onClick={(event) => {
                 if (isModifiedClick(event)) return;
@@ -268,7 +321,7 @@ export function CatalogExplorerScreen({
                 onInspectClassification({
                   connectionId: selection.connectionId,
                   snapshotId: selection.snapshotId,
-                  table: activeTableRef,
+                  table: rowTableRef,
                   column: row.original.name,
                 });
               }}
@@ -323,15 +376,15 @@ export function CatalogExplorerScreen({
             <span className="text-xs text-emerald-700 font-medium">Supported</span>
           ),
       },
-    ],
-    [
-      popoverResetKey,
-      activeTableRef,
-      selection.connectionId,
-      selection.snapshotId,
-      onInspectClassification,
-    ],
-  );
+    ];
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- handleSelectTable only updates state/prop callback
+  }, [
+    allTablesMode,
+    popoverResetKey,
+    selection.connectionId,
+    selection.snapshotId,
+    onInspectClassification,
+  ]);
 
   const reactTable = useTable({
     features: CATALOG_TABLE_FEATURES,
@@ -370,13 +423,13 @@ export function CatalogExplorerScreen({
   const totalHeight = rowVirtualizer.getTotalSize();
 
   const tablesBySchema = useMemo(() => {
-    return tables.reduce<Record<string, CatalogTable[]>>((acc, tbl) => {
+    return filteredTables.reduce<Record<string, CatalogTable[]>>((acc, tbl) => {
       const list = acc[tbl.schema_name] ?? [];
       list.push(tbl);
       acc[tbl.schema_name] = list;
       return acc;
     }, {});
-  }, [tables]);
+  }, [filteredTables]);
 
   if (!canReadCatalog) {
     const navigateToScreen = onSelectScreen
@@ -470,9 +523,56 @@ export function CatalogExplorerScreen({
                 aria-label="Schema and table tree"
                 className="lg:col-span-4 xl:col-span-3 rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden"
               >
-                <div className="border-b border-slate-200 px-4 py-3 flex items-center gap-2">
-                  <FolderTree className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-                  <h2 className="text-sm font-semibold text-slate-900">Schemas &amp; Tables</h2>
+                <div className="border-b border-slate-200 px-4 py-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <FolderTree className="h-4 w-4 shrink-0 text-indigo-600" aria-hidden="true" />
+                      <h2 className="text-sm font-semibold text-slate-900 truncate">
+                        Schemas &amp; Tables
+                      </h2>
+                    </div>
+                    {tables.length > 0 && (
+                      <button
+                        type="button"
+                        aria-pressed={allTablesMode}
+                        onClick={() => setAllTablesMode((v) => !v)}
+                        className={`shrink-0 rounded-md px-2 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                          allTablesMode
+                            ? 'bg-indigo-600 text-white hover:bg-indigo-700'
+                            : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        All Tables
+                      </button>
+                    )}
+                  </div>
+                  {tables.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="relative">
+                        <Search
+                          className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400"
+                          aria-hidden="true"
+                        />
+                        <TextInput
+                          type="search"
+                          aria-label="Filter schemas and tables"
+                          value={tableFilter}
+                          onChange={(e) => setTableFilter(e.target.value)}
+                          placeholder="Search schemas or tables…"
+                          className="w-full rounded-md pl-8 pr-2.5 py-1 text-xs"
+                        />
+                      </div>
+                      {tableFilter.trim().length > 0 && (
+                        <div
+                          data-testid="catalog-table-match-count"
+                          className="text-[11px] text-slate-500"
+                        >
+                          Showing {formatNumber(filteredTables.length)} of{' '}
+                          {formatNumber(tables.length)} tables
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div className="p-3 space-y-3">
@@ -502,60 +602,66 @@ export function CatalogExplorerScreen({
                         />
                       }
                     >
-                      {Object.entries(tablesBySchema).map(([schema, schemaTables]) => (
-                        <div key={schema}>
-                          <div className="px-2 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                            {schema}
-                          </div>
-                          <ul className="mt-1 space-y-1">
-                            {schemaTables.map((tbl) => {
-                              const isSelected = activeTable?.id === tbl.id;
-                              return (
-                                <li key={tbl.id}>
-                                  <button
-                                    type="button"
-                                    aria-pressed={isSelected}
-                                    onClick={() => handleSelectTable(tbl)}
-                                    className={`w-full rounded-lg px-2.5 py-2 text-left transition-colors ${
-                                      isSelected
-                                        ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
-                                        : 'hover:bg-slate-50 text-slate-800'
-                                    }`}
-                                  >
-                                    <div className="flex items-center justify-between gap-2">
-                                      <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm font-medium">
-                                        <Table2
-                                          className="h-3.5 w-3.5 shrink-0 text-slate-400"
-                                          aria-hidden="true"
-                                        />
-                                        <span className="truncate" title={tbl.table_name}>
-                                          {tbl.table_name}
-                                        </span>
-                                      </span>
-                                      <span className="shrink-0 whitespace-nowrap rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-mono text-slate-600">
-                                        {formatNumber(tbl.columns.length)} cols
-                                      </span>
-                                    </div>
-                                    <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
-                                      <span>
-                                        {tbl.estimated_rows != null
-                                          ? `${formatNumber(tbl.estimated_rows)} rows`
-                                          : 'rows unknown'}
-                                      </span>
-                                      <span>
-                                        {tbl.estimated_bytes != null
-                                          ? formatBytes(tbl.estimated_bytes)
-                                          : ''}
-                                      </span>
-                                    </div>
-                                    <UnsupportedCount table={tbl} />
-                                  </button>
-                                </li>
-                              );
-                            })}
-                          </ul>
+                      {filteredTables.length === 0 ? (
+                        <div className="px-2 py-4 text-xs text-slate-500">
+                          No tables match &ldquo;{tableFilter.trim()}&rdquo;.
                         </div>
-                      ))}
+                      ) : (
+                        Object.entries(tablesBySchema).map(([schema, schemaTables]) => (
+                          <div key={schema}>
+                            <div className="px-2 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                              {schema}
+                            </div>
+                            <ul className="mt-1 space-y-1">
+                              {schemaTables.map((tbl) => {
+                                const isSelected = !allTablesMode && activeTable?.id === tbl.id;
+                                return (
+                                  <li key={tbl.id}>
+                                    <button
+                                      type="button"
+                                      aria-pressed={isSelected}
+                                      onClick={() => handleSelectTable(tbl)}
+                                      className={`w-full rounded-lg px-2.5 py-2 text-left transition-colors ${
+                                        isSelected
+                                          ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
+                                          : 'hover:bg-slate-50 text-slate-800'
+                                      }`}
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm font-medium">
+                                          <Table2
+                                            className="h-3.5 w-3.5 shrink-0 text-slate-400"
+                                            aria-hidden="true"
+                                          />
+                                          <span className="truncate" title={tbl.table_name}>
+                                            {tbl.table_name}
+                                          </span>
+                                        </span>
+                                        <span className="shrink-0 whitespace-nowrap rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-mono text-slate-600">
+                                          {formatNumber(tbl.columns.length)} cols
+                                        </span>
+                                      </div>
+                                      <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
+                                        <span>
+                                          {tbl.estimated_rows != null
+                                            ? `${formatNumber(tbl.estimated_rows)} rows`
+                                            : 'rows unknown'}
+                                        </span>
+                                        <span>
+                                          {tbl.estimated_bytes != null
+                                            ? formatBytes(tbl.estimated_bytes)
+                                            : ''}
+                                        </span>
+                                      </div>
+                                      <UnsupportedCount table={tbl} />
+                                    </button>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          </div>
+                        ))
+                      )}
                     </AsyncSection>
                   )}
                 </div>
@@ -573,33 +679,43 @@ export function CatalogExplorerScreen({
                         id="column-grid-heading"
                         className="text-base font-semibold text-slate-900"
                       >
-                        {activeTable
-                          ? `${activeTable.schema_name}.${activeTable.table_name}`
-                          : 'Select a table'}
+                        {allTablesMode
+                          ? 'All Tables'
+                          : activeTable
+                            ? `${activeTable.schema_name}.${activeTable.table_name}`
+                            : 'Select a table'}
                       </h2>
-                      {activeTable && (
+                      {allTablesMode ? (
                         <p className="text-xs text-slate-600 mt-0.5">
-                          {activeTable.description ? `${activeTable.description} · ` : ''}PK:{' '}
-                          <span className="font-mono">
-                            {activeTable.primary_key.length > 0
-                              ? activeTable.primary_key.join(', ')
-                              : '—'}
-                          </span>
-                          {activeTable.foreign_keys.length > 0 && (
-                            <>
-                              {' '}
-                              · FKs:{' '}
-                              <span className="font-mono">
-                                {activeTable.foreign_keys
-                                  .map(
-                                    (fk) =>
-                                      `${fk.columns.join(',')} → ${fk.referenced_schema}.${fk.referenced_table}`,
-                                  )
-                                  .join('; ')}
-                              </span>
-                            </>
-                          )}
+                          Searching columns across {formatNumber(tables.length)}{' '}
+                          {tables.length === 1 ? 'table' : 'tables'}. Click a table badge to focus
+                          it in the schema tree.
                         </p>
+                      ) : (
+                        activeTable && (
+                          <p className="text-xs text-slate-600 mt-0.5">
+                            {activeTable.description ? `${activeTable.description} · ` : ''}PK:{' '}
+                            <span className="font-mono">
+                              {activeTable.primary_key.length > 0
+                                ? activeTable.primary_key.join(', ')
+                                : '—'}
+                            </span>
+                            {activeTable.foreign_keys.length > 0 && (
+                              <>
+                                {' '}
+                                · FKs:{' '}
+                                <span className="font-mono">
+                                  {activeTable.foreign_keys
+                                    .map(
+                                      (fk) =>
+                                        `${fk.columns.join(',')} → ${fk.referenced_schema}.${fk.referenced_table}`,
+                                    )
+                                    .join('; ')}
+                                </span>
+                              </>
+                            )}
+                          </p>
+                        )
                       )}
                     </div>
 
@@ -653,17 +769,23 @@ export function CatalogExplorerScreen({
                     aria-labelledby="column-grid-heading"
                     aria-rowcount={rows.length > 0 ? rows.length + 1 : 2}
                     aria-colcount={tableColumns.length}
-                    className="min-w-[1040px]"
+                    className={allTablesMode ? 'min-w-[1100px]' : 'min-w-[1040px]'}
                   >
                     {/* Sticky header */}
                     <div role="rowgroup" className="sticky top-0 z-10">
                       <div
                         role="row"
                         aria-rowindex={1}
-                        className="grid grid-cols-[56px_210px_200px_72px_145px_1fr_140px] items-center border-b border-slate-200 bg-slate-50 px-4 py-2 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500"
+                        className={`grid ${
+                          allTablesMode
+                            ? 'grid-cols-[180px_200px_190px_72px_145px_1fr_140px]'
+                            : 'grid-cols-[56px_210px_200px_72px_145px_1fr_140px]'
+                        } items-center border-b border-slate-200 bg-slate-50 px-4 py-2 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500`}
                       >
                         {reactTable.getHeaderGroups()[0]?.headers.map((header, colIndex) => {
-                          const isStickyColumn = header.column.id === 'name';
+                          const isStickyColumn = allTablesMode
+                            ? header.column.id === 'tableRef'
+                            : header.column.id === 'name';
                           return (
                             <div
                               key={header.id}
@@ -770,10 +892,16 @@ export function CatalogExplorerScreen({
                                 height: `${virtualRow.size}px`,
                                 transform: `translateY(${virtualRow.start}px)`,
                               }}
-                              className="group grid grid-cols-[56px_210px_200px_72px_145px_1fr_140px] items-center border-b border-slate-100 bg-white px-4 hover:bg-slate-50"
+                              className={`group grid ${
+                                allTablesMode
+                                  ? 'grid-cols-[180px_200px_190px_72px_145px_1fr_140px]'
+                                  : 'grid-cols-[56px_210px_200px_72px_145px_1fr_140px]'
+                              } items-center border-b border-slate-100 bg-white px-4 hover:bg-slate-50`}
                             >
                               {row.getAllCells().map((cell, cellIndex) => {
-                                const isStickyColumn = cell.column.id === 'name';
+                                const isStickyColumn = allTablesMode
+                                  ? cell.column.id === 'tableRef'
+                                  : cell.column.id === 'name';
                                 return (
                                   <div
                                     key={cell.id}
