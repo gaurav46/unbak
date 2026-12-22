@@ -30,6 +30,7 @@ import {
 } from 'react';
 import { useSchemaChanges } from '../api/hooks';
 import { CountBadge } from './CountBadge';
+import { restoreFocusOrFallback } from './LiveStatusRegion';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { UserAvatar } from './UserAvatar';
@@ -139,7 +140,27 @@ export function AppShell({
   const mobileMenuPanelRef = useRef<HTMLDivElement | null>(null);
 
   const [changePasswordOpen, setChangePasswordOpen] = useState(false);
+  const [changePasswordOrigin, setChangePasswordOrigin] = useState<'desktop' | 'mobile' | null>(
+    null,
+  );
   const [passwordNotice, setPasswordNotice] = useState<string | null>(null);
+  const wasPasswordNoticeVisibleRef = useRef(false);
+  const pendingPasswordNoticeFocusRef = useRef(false);
+
+  useEffect(() => {
+    const wasVisible = wasPasswordNoticeVisibleRef.current;
+    const isVisible = passwordNotice !== null;
+    wasPasswordNoticeVisibleRef.current = isVisible;
+
+    if (wasVisible && !isVisible) {
+      const shouldRestore = pendingPasswordNoticeFocusRef.current;
+      pendingPasswordNoticeFocusRef.current = false;
+      const active = document.activeElement;
+      if (shouldRestore && (active === null || active === document.body)) {
+        restoreFocusOrFallback(mainRef);
+      }
+    }
+  }, [passwordNotice]);
 
   useEffect(() => {
     if (!passwordNotice) return;
@@ -567,6 +588,7 @@ export function AppShell({
                           role="menuitem"
                           onClick={() => {
                             setDesktopMenuOpen(false);
+                            setChangePasswordOrigin('desktop');
                             setChangePasswordOpen(true);
                           }}
                           className="w-full inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-medium text-on-surface hover:bg-surface-container whitespace-nowrap"
@@ -683,6 +705,7 @@ export function AppShell({
                         type="button"
                         onClick={() => {
                           setMobileMenuOpen(false);
+                          setChangePasswordOrigin('mobile');
                           setChangePasswordOpen(true);
                         }}
                         className="w-full inline-flex h-10 items-center gap-2 rounded-lg px-2.5 text-xs font-medium text-on-surface hover:bg-surface-container whitespace-nowrap"
@@ -727,7 +750,10 @@ export function AppShell({
               <button
                 type="button"
                 aria-label="Dismiss notification"
-                onClick={() => setPasswordNotice(null)}
+                onClick={() => {
+                  pendingPasswordNoticeFocusRef.current = true;
+                  setPasswordNotice(null);
+                }}
                 className="p-1 rounded-md text-emerald-700 hover:bg-emerald-100"
               >
                 <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -742,7 +768,17 @@ export function AppShell({
         <Suspense fallback={null}>
           <ChangePasswordDialog
             open={true}
-            onClose={() => setChangePasswordOpen(false)}
+            returnFocusRef={
+              changePasswordOrigin === 'mobile'
+                ? mobileMenuButtonRef
+                : changePasswordOrigin === 'desktop'
+                  ? desktopMenuButtonRef
+                  : undefined
+            }
+            onClose={() => {
+              setChangePasswordOpen(false);
+              setChangePasswordOrigin(null);
+            }}
             onSuccess={({ revokedSessions, revokedApiTokens, revokeApiTokensRequested }) => {
               const otherCount = Math.max(0, revokedSessions - 1);
               const sessionSummary =

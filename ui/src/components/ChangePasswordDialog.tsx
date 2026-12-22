@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type SubmitEvent } from 'react';
+import { useId, useRef, useState, type RefObject, type SubmitEvent } from 'react';
 import { AlertTriangle, KeyRound, Loader2, RefreshCw, X } from 'lucide-react';
 import { ApiClientError, errorMessage } from '../api/client';
 import { useApiTokens } from '../api/hooks';
@@ -19,20 +19,34 @@ export interface ChangePasswordDialogProps {
   open: boolean;
   onClose: () => void;
   onSuccess: (result: ChangePasswordSuccess) => void;
+  /** Optional fallback focus target when the dialog is opened from an unmounted menu item. */
+  returnFocusRef?: RefObject<HTMLElement | null>;
 }
 
 const MIN_PASSWORD_LEN = 8;
 const MAX_PASSWORD_LEN = 256;
 const OFFLINE_KEY_FETCH_MESSAGE = 'Cannot reach unbak-server to fetch the encryption key.';
 
-export function ChangePasswordDialog({ open, onClose, onSuccess }: ChangePasswordDialogProps) {
+export function ChangePasswordDialog({
+  open,
+  onClose,
+  onSuccess,
+  returnFocusRef,
+}: ChangePasswordDialogProps) {
   if (!open) return null;
-  return <ChangePasswordDialogContent onClose={onClose} onSuccess={onSuccess} />;
+  return (
+    <ChangePasswordDialogContent
+      onClose={onClose}
+      onSuccess={onSuccess}
+      returnFocusRef={returnFocusRef}
+    />
+  );
 }
 
 function ChangePasswordDialogContent({
   onClose,
   onSuccess,
+  returnFocusRef,
 }: Omit<ChangePasswordDialogProps, 'open'>) {
   const { user, changePassword } = useSession();
   const pqcKeysQuery = usePqcKeys({ refetchOnWindowFocus: true });
@@ -137,6 +151,7 @@ function ChangePasswordDialogContent({
       onClose={onClose}
       labelledBy={titleId}
       initialFocusRef={currentInputRef}
+      returnFocusRef={returnFocusRef}
       preventClose={pending}
       className="w-full max-w-[440px] rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden"
     >

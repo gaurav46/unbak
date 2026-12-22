@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useRef, useState, type RefObject } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { Connection, ConnectionTestResponse, SecretRef, SinkRecord } from '../api/types';
 import { OutlinedButton, Select, TextArea, TextInput } from './FormControls';
+import { restoreFocusOrFallback } from './LiveStatusRegion';
 
 const SOURCE_KINDS = [
   { value: 'mssql-bak', label: 'SQL Server backup (.bak)' },
@@ -958,6 +959,7 @@ export function SinkStructuredFields({
 export function TestResultBox({
   result,
   onDismiss,
+  returnFocusRef,
   onRetry,
   retrying = false,
   onSaveWithoutLiveVerification,
@@ -965,12 +967,37 @@ export function TestResultBox({
 }: {
   result: ConnectionTestResponse;
   onDismiss?: () => void;
+  returnFocusRef?: RefObject<HTMLElement | null>;
   onRetry?: () => void;
   retrying?: boolean;
   onSaveWithoutLiveVerification?: () => void;
   savingWithoutLiveVerification?: boolean;
 }) {
   const headingId = useId();
+  const pendingFocusRestoreRef = useRef(false);
+  const returnFocusRefRef = useRef(returnFocusRef);
+
+  useEffect(() => {
+    returnFocusRefRef.current = returnFocusRef;
+  }, [returnFocusRef]);
+
+  useEffect(() => {
+    return () => {
+      if (pendingFocusRestoreRef.current) {
+        pendingFocusRestoreRef.current = false;
+        const active = document.activeElement;
+        if (active === null || active === document.body) {
+          restoreFocusOrFallback(returnFocusRefRef.current);
+        }
+      }
+    };
+  }, []);
+
+  const handleDismiss = () => {
+    pendingFocusRestoreRef.current = true;
+    onDismiss?.();
+  };
+
   const isVerifiedPass = result.ok && result.status === 'pass';
   const isPartial = !isVerifiedPass && result.status === 'warning';
 
@@ -1014,7 +1041,7 @@ export function TestResultBox({
         {onDismiss && (
           <button
             type="button"
-            onClick={onDismiss}
+            onClick={handleDismiss}
             aria-label="Dismiss test result"
             className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
           >

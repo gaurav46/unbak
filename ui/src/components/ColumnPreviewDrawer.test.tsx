@@ -154,4 +154,54 @@ describe('ColumnPreviewDrawer', () => {
     expect(screen.queryByRole('dialog', { name: /column preview/i })).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();
   });
+
+  it('exposes aria-controls on unmask toggle, restores focus on Cancel and Escape without closing the drawer, and falls back to Close button on submit', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    renderDrawer(onClose);
+
+    const dialog = screen.getByRole('dialog', { name: /column preview/i });
+    const closeButton = within(dialog).getByRole('button', { name: /close column preview/i });
+    const unmaskSection = within(dialog).getByRole('region', { name: /audited unmasked preview/i });
+    const trigger = within(unmaskSection).getByRole('button', { name: /preview unmasked/i });
+
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    const panelId = trigger.getAttribute('aria-controls');
+    expect(panelId).toBeTruthy();
+
+    // Opening focuses the Business reason input inside the controlled panel.
+    await user.click(trigger);
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    const reasonInput = within(unmaskSection).getByRole('textbox', { name: 'Business reason' });
+    expect(document.getElementById(panelId!)).toContainElement(reasonInput);
+    expect(reasonInput).toHaveFocus();
+
+    // Pressing Escape closes only the unmask form and restores focus to the trigger.
+    await user.keyboard('{Escape}');
+    expect(onClose).not.toHaveBeenCalled();
+    expect(within(unmaskSection).queryByRole('textbox', { name: 'Business reason' })).toBeNull();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
+
+    // Re-opening and clicking Cancel restores focus to the trigger.
+    await user.click(trigger);
+    await user.click(
+      within(document.getElementById(panelId!)!).getByRole('button', { name: /^cancel$/i }),
+    );
+    expect(trigger).toHaveFocus();
+
+    // Submitting unmounts the trigger and moves focus to closeButtonRef instead of document.body.
+    await user.click(trigger);
+    await user.type(
+      within(unmaskSection).getByRole('textbox', { name: 'Business reason' }),
+      'Approver verification of MRN tokenization',
+    );
+    await user.click(within(unmaskSection).getByRole('button', { name: /run audited preview/i }));
+    expect(closeButton).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+
+    // Pressing Escape when the unmask form is closed dismisses the drawer.
+    await user.keyboard('{Escape}');
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

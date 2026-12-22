@@ -54,6 +54,7 @@ import { CreateSecretDialog } from '../components/CreateSecretDialog';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import { EmptyState } from '../components/EmptyState';
+import { restoreFocusOrFallback } from '../components/LiveStatusRegion';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { ActionButton, OutlinedButton } from '../components/FormControls';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
@@ -337,7 +338,26 @@ export function ConnectionsSnapshotsScreen({
 
   const isDeleting = deleteConnection.isPending || deleteSink.isPending;
 
+  const sourcesHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const wasShowingOnboardingRef = useRef(showOnboarding);
+  const pendingOnboardingFocusRef = useRef(false);
+
+  useEffect(() => {
+    const wasShowing = wasShowingOnboardingRef.current;
+    wasShowingOnboardingRef.current = showOnboarding;
+
+    if (wasShowing && !showOnboarding) {
+      const shouldRestore = pendingOnboardingFocusRef.current;
+      pendingOnboardingFocusRef.current = false;
+      const active = document.activeElement;
+      if (shouldRestore && (active === null || active === document.body)) {
+        restoreFocusOrFallback(sourcesHeadingRef);
+      }
+    }
+  }, [showOnboarding]);
+
   const handleDismissOnboarding = () => {
+    pendingOnboardingFocusRef.current = true;
     if (userId) {
       dismissOnboarding(userId);
       setDismissedUserIds((prev) => new Set(prev).add(userId));
@@ -542,6 +562,7 @@ export function ConnectionsSnapshotsScreen({
         {/* Source Connections Card */}
         <ConnectorResourceSection
           headingId="connections-heading"
+          headingRef={sourcesHeadingRef}
           title="Source Connections"
           subtitle="Backups and databases unbak reads from"
           headerIcon={Cloud}
