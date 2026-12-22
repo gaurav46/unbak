@@ -814,6 +814,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/policies/{id}/privacy-summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Compute policy-wide Privacy Hub protection coverage counts, per-table risk counts, and grouped recommended column rules for a saved version or unsaved draft (catalog:read; never returns sample values) */
+        post: operations["getPolicyPrivacySummary"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/policies/{id}/restore": {
         parameters: {
             query?: never;
@@ -1709,6 +1726,7 @@ export interface components {
             id: string;
             masked_samples: string[];
             match_rate?: number | null;
+            recommended_action: string;
             score: number;
             /** Format: uuid */
             snapshot_id: string;
@@ -2279,6 +2297,29 @@ export interface components {
             snapshot_id: string | null;
             table_name: string;
         };
+        PolicyPrivacySummaryRequest: {
+            definition?: components["schemas"]["PolicyDefinition"] | null;
+            /** Format: uuid */
+            snapshot_id?: string | null;
+            version?: number | null;
+        };
+        PolicyPrivacySummaryResponse: {
+            at_risk_columns: number;
+            at_risk_pct: number;
+            environment: components["schemas"]["PolicyEnvironment"];
+            not_sensitive_columns: number;
+            not_sensitive_pct: number;
+            /** Format: uuid */
+            policy_id: string;
+            protected_columns: number;
+            protected_pct: number;
+            recommendation_groups: components["schemas"]["SensitivityRecommendationGroup"][];
+            /** Format: uuid */
+            snapshot_id: string | null;
+            tables: components["schemas"]["TablePrivacySummary"][];
+            total_columns: number;
+            total_recommendations: number;
+        };
         PolicyRowRule: {
             column_overrides?: {
                 [key: string]: components["schemas"]["ColumnAction"];
@@ -2434,6 +2475,22 @@ export interface components {
             /** Format: uuid */
             snapshot_id?: string | null;
             table?: string | null;
+        };
+        RecommendedColumnRule: {
+            column_name: string;
+            confidence_score: number | null;
+            current_action: components["schemas"]["ColumnAction"] | null;
+            detector: string | null;
+            label: components["schemas"]["ClassificationLabel"];
+            /** @enum {string} */
+            label_source: "approved" | "suggested" | "policy";
+            logical_type: string;
+            rationale: string;
+            recommended_action: components["schemas"]["ColumnAction"];
+            schema_name: string;
+            table_name: string;
+            table_ref: string;
+            v1_action: string;
         };
         ReportProbeProgressRequest: {
             steps: components["schemas"]["ProbeStepResult"][];
@@ -2624,6 +2681,13 @@ export interface components {
             rotated_at?: string | null;
             version: number;
         };
+        SensitivityRecommendationGroup: {
+            column_count: number;
+            items: components["schemas"]["RecommendedColumnRule"][];
+            label: components["schemas"]["ClassificationLabel"];
+            recommended_action: components["schemas"]["ColumnAction"];
+            v1_action: string;
+        };
         SinkRecord: {
             config: unknown;
             /** Format: date-time */
@@ -2657,6 +2721,17 @@ export interface components {
         };
         /** @enum {string} */
         SuggestionStatus: "pending" | "accepted" | "rejected" | "overridden";
+        TablePrivacySummary: {
+            at_risk_column_names: string[];
+            at_risk_columns: number;
+            included: boolean;
+            not_sensitive_columns: number;
+            protected_columns: number;
+            schema_name: string;
+            table_name: string;
+            table_ref: string;
+            total_columns: number;
+        };
         /** @enum {string} */
         TargetMode: "raw" | "lake";
         TestConnectionRequest: {
@@ -7265,6 +7340,92 @@ export interface operations {
                 };
             };
             /** @description Payload Too Large (preview request body exceeds 128 KiB limit; empty body) */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getPolicyPrivacySummary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PolicyPrivacySummaryRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PolicyPrivacySummaryResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Payload Too Large (privacy summary request body exceeds 1 MiB limit; empty body) */
             413: {
                 headers: {
                     [name: string]: unknown;

@@ -73,6 +73,11 @@ export type PolicyPreviewRequest = Schemas['PolicyPreviewRequest'];
 export type PreviewSamplePair = Schemas['PreviewSamplePair'];
 export type ColumnPreviewResult = Schemas['ColumnPreviewResult'];
 export type PolicyPreviewResponse = Schemas['PolicyPreviewResponse'];
+export type PolicyPrivacySummaryRequest = Schemas['PolicyPrivacySummaryRequest'];
+export type TablePrivacySummary = Schemas['TablePrivacySummary'];
+export type RecommendedColumnRule = Schemas['RecommendedColumnRule'];
+export type SensitivityRecommendationGroup = Schemas['SensitivityRecommendationGroup'];
+export type PolicyPrivacySummaryResponse = Schemas['PolicyPrivacySummaryResponse'];
 export type ApprovalRecord = Schemas['ApprovalRecord'];
 export type ApprovalDecisionRequest = Schemas['ApprovalDecisionRequest'];
 

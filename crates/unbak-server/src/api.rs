@@ -84,6 +84,9 @@ pub const LOGIN_MAX_BODY_BYTES: usize = 16 * 1024;
 /// Maximum JSON request body size accepted by `POST /api/policies/{id}/preview`.
 pub const PREVIEW_MAX_BODY_BYTES: usize = 128 * 1024;
 
+/// Maximum JSON request body size accepted by `POST /api/policies/{id}/privacy-summary` (1 MiB).
+pub const PRIVACY_SUMMARY_MAX_BODY_BYTES: usize = 1024 * 1024;
+
 /// Maximum request body size accepted by `POST /api/crypto/pqc-challenge` (1 KiB).
 ///
 /// The endpoint takes no request body; this cap prevents unauthenticated callers from sending
@@ -434,6 +437,18 @@ pub fn build_router(mut state: AppState) -> Router {
             state.request_timeout,
         ));
 
+    let privacy_summary_route = Router::new()
+        .route(
+            "/api/policies/{id}/privacy-summary",
+            post(policy_privacy_summary),
+        )
+        .layer(DefaultBodyLimit::max(PRIVACY_SUMMARY_MAX_BODY_BYTES))
+        .layer(RequestBodyLimitLayer::new(PRIVACY_SUMMARY_MAX_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            state.request_timeout,
+        ));
+
     let pqc_challenge_route = Router::new()
         .route("/api/crypto/pqc-challenge", post(issue_pqc_challenge))
         .layer(DefaultBodyLimit::max(PQC_CHALLENGE_MAX_BODY_BYTES))
@@ -620,6 +635,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .merge(login_route)
         .merge(auth_tokens_route)
         .merge(preview_route)
+        .merge(privacy_summary_route)
         .merge(pqc_challenge_route)
         .merge(http_routes)
         .merge(ws_routes)
@@ -2292,6 +2308,21 @@ async fn preview_policy_columns(
             .await
             .map_err(|err| ServerError::Internal(format!("preview task failed: {err}")))??;
     Ok(Json(resp))
+}
+
+async fn policy_privacy_summary(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<crate::models::PolicyPrivacySummaryRequest>,
+) -> Result<Json<crate::models::PolicyPrivacySummaryResponse>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(
+        state
+            .store
+            .compute_policy_privacy_summary(policy_id, &req)
+            .await?,
+    ))
 }
 
 async fn list_pipelines(

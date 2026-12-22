@@ -27,6 +27,7 @@ import type {
   PolicyExport,
   PolicyPreviewRequest,
   PolicyPreviewResponse,
+  PolicyPrivacySummaryRequest,
   PolicyVersionState,
   ResetPasswordRequest,
   ResolveSchemaChangeRequest,
@@ -608,6 +609,29 @@ export function previewPolicyColumns(
     path: { id: policyId },
     body,
     signal,
+  });
+}
+
+/**
+ * Compute server-authoritative Privacy Hub protection coverage counts, per-table risk counts,
+ * and grouped recommended column rules for a saved policy version or unsaved draft definition.
+ */
+export function usePolicyPrivacySummary(
+  policyId: string | null,
+  body: PolicyPrivacySummaryRequest,
+  options?: { enabled?: boolean },
+) {
+  const key = JSON.stringify(body);
+  return useQuery({
+    queryKey: ['policies', policyId, 'privacy-summary', key],
+    enabled: Boolean(policyId) && (options?.enabled ?? true),
+    placeholderData: keepPreviousData,
+    queryFn: ({ signal }) =>
+      apiCall('post', '/policies/{id}/privacy-summary', {
+        path: { id: policyId! },
+        body,
+        signal,
+      }),
   });
 }
 

@@ -19,6 +19,7 @@ function makeSyntheticSuggestions(count: number): ClassificationSuggestion[] {
     table_ref: `dbo.Table_${String(i % 20).padStart(2, '0')}`,
     column_name: `col_${String(i).padStart(4, '0')}`,
     suggested_label: i % 3 === 0 ? 'phi.direct' : i % 3 === 1 ? 'pii' : 'confidential',
+    recommended_action: i % 3 === 0 ? 'hmac' : i % 3 === 1 ? 'hash' : 'redact',
     score: 0.75 + (i % 25) / 100,
     detector: 'regex.synthetic',
     match_rate: 0.95,
