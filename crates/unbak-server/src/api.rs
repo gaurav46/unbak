@@ -63,7 +63,8 @@ use crate::models::{
     UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::notifications::{
-    NotificationDispatcherConfig, replay_notification_delivery, send_test_notification,
+    NotificationDispatcherConfig, publish_delivery_recorded_event, replay_notification_delivery,
+    send_test_notification,
 };
 use crate::openapi::build_openapi_spec;
 use crate::probes::{
@@ -3593,6 +3594,22 @@ async fn create_notification_channel(
 ) -> Result<(StatusCode, Json<NotificationChannel>)> {
     user.require_permission(Permission::NotificationsManage)?;
     let created = state.store.create_notification_channel(&user, req).await?;
+    state.events.publish(RealtimeEventDraft {
+        kind: RealtimeEventKind::NotificationChannelCreated,
+        actor_id: Some(user.id()),
+        actor_username: user.profile.username.clone(),
+        actor_role: user.primary_role_label(),
+        resource_kind: "notification_channel".to_owned(),
+        resource_id: created.id.to_string(),
+        parent_id: None,
+        route_context: None,
+        summary: format!(
+            "{} created alert channel {}",
+            user.profile.username, created.id
+        ),
+        affected_user_ids: None,
+        severity: EventSeverity::Success,
+    });
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -3607,6 +3624,22 @@ async fn update_notification_channel(
         .store
         .update_notification_channel(&user, channel_id, req)
         .await?;
+    state.events.publish(RealtimeEventDraft {
+        kind: RealtimeEventKind::NotificationChannelUpdated,
+        actor_id: Some(user.id()),
+        actor_username: user.profile.username.clone(),
+        actor_role: user.primary_role_label(),
+        resource_kind: "notification_channel".to_owned(),
+        resource_id: updated.id.to_string(),
+        parent_id: None,
+        route_context: None,
+        summary: format!(
+            "{} updated alert channel {}",
+            user.profile.username, updated.id
+        ),
+        affected_user_ids: None,
+        severity: EventSeverity::Info,
+    });
     Ok(Json(updated))
 }
 
@@ -3620,6 +3653,22 @@ async fn delete_notification_channel(
         .store
         .delete_notification_channel(&user, channel_id)
         .await?;
+    state.events.publish(RealtimeEventDraft {
+        kind: RealtimeEventKind::NotificationChannelDeleted,
+        actor_id: Some(user.id()),
+        actor_username: user.profile.username.clone(),
+        actor_role: user.primary_role_label(),
+        resource_kind: "notification_channel".to_owned(),
+        resource_id: deleted.id.to_string(),
+        parent_id: None,
+        route_context: None,
+        summary: format!(
+            "{} deleted alert channel {}",
+            user.profile.username, deleted.id
+        ),
+        affected_user_ids: None,
+        severity: EventSeverity::Warning,
+    });
     Ok(Json(deleted))
 }
 
@@ -3646,6 +3695,13 @@ async fn test_notification_channel(
         NotificationDispatcherConfig::production(state.probe_policy),
     )
     .await;
+    publish_delivery_recorded_event(
+        &state.events,
+        &delivery,
+        Some(user.id()),
+        user.profile.username.clone(),
+        user.primary_role_label(),
+    );
     Ok(Json(delivery))
 }
 
@@ -3687,6 +3743,13 @@ async fn retry_notification_delivery(
         NotificationDispatcherConfig::production(state.probe_policy),
     )
     .await?;
+    publish_delivery_recorded_event(
+        &state.events,
+        &replayed,
+        Some(user.id()),
+        user.profile.username.clone(),
+        user.primary_role_label(),
+    );
     state
         .store
         .append_audit(AuditEvent {

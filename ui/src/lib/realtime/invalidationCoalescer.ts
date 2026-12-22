@@ -211,6 +211,16 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       return [opTarget(['keys']), auditTarget()];
     case 'pqc_keys_rotated':
       return [opTarget(['crypto', 'pqc-keys']), auditTarget()];
+    case 'notification_channel_created':
+    case 'notification_channel_updated':
+    case 'notification_channel_deleted':
+      return [
+        opTarget(['notifications', 'channels']),
+        opTarget(['notifications', 'deliveries']),
+        auditTarget(),
+      ];
+    case 'notification_delivery_recorded':
+      return [opTarget(['notifications', 'deliveries']), auditTarget()];
   }
 }
 

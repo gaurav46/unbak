@@ -1,6 +1,10 @@
-import { screen, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { describe, expect, it } from 'vitest';
+import { buildApiUrl } from '../api/client';
+import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
+import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
 describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
@@ -120,5 +124,310 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       ),
     ).toBeInTheDocument();
     expect(await within(deliveriesRegion).findByText('Replayed')).toBeInTheDocument();
+  });
+
+  it('clears deliveryChannelFilter on deleting the filtered channel, shows filtered EmptyState with Clear filter, and formats delivery event labels in ScrollableRegion', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    const deliveriesRegion = screen.getByRole('region', {
+      name: /recent notification deliveries/i,
+    });
+    expect(await within(channelsRegion).findByText('Slack #data-platform-ops')).toBeInTheDocument();
+
+    // Recent Deliveries table is inside ScrollableRegion and renders formatted labels (not raw snake_case)
+    const tableRegion = within(deliveriesRegion).getByRole('region', {
+      name: /delivery log table/i,
+    });
+    expect(tableRegion).toHaveAttribute('tabindex', '0');
+    expect(within(tableRegion).getByText('Run failed')).toBeInTheDocument();
+    expect(within(tableRegion).queryByText('run_failed')).not.toBeInTheDocument();
+
+    // Create a brand-new channel that has zero deliveries
+    const formRegion = screen.getByRole('region', { name: /new alert channel/i });
+    await user.type(within(formRegion).getByLabelText(/^name$/i), 'Zero Deliveries Hook');
+    await user.type(
+      within(formRegion).getByLabelText(/endpoint url/i),
+      'https://hooks.slack.com/services/T111/B222/ZERO',
+    );
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+    expect(await within(channelsRegion).findByText('Zero Deliveries Hook')).toBeInTheDocument();
+
+    // Filter Recent Deliveries to the zero-delivery channel -> filtered EmptyState + Clear filter
+    const filterSelect = within(deliveriesRegion).getByLabelText(/filter deliveries by channel/i);
+    const zeroOption = within(filterSelect).getByRole('option', { name: 'Zero Deliveries Hook' });
+    await user.selectOptions(filterSelect, (zeroOption as HTMLOptionElement).value);
+
+    expect(
+      await within(deliveriesRegion).findByText(/no deliveries match this channel filter/i),
+    ).toBeInTheDocument();
+    const clearFilterBtn = within(deliveriesRegion).getByRole('button', { name: /clear filter/i });
+    await user.click(clearFilterBtn);
+    expect((filterSelect as HTMLSelectElement).value).toBe('');
+    expect(await within(deliveriesRegion).findByText('502 Failed')).toBeInTheDocument();
+
+    // Re-filter to Zero Deliveries Hook, then delete it -> filter resets to All channels and shows deliveries
+    await user.selectOptions(filterSelect, (zeroOption as HTMLOptionElement).value);
+    expect(
+      await within(deliveriesRegion).findByText(/no deliveries match this channel filter/i),
+    ).toBeInTheDocument();
+
+    const zeroCard = within(channelsRegion).getByText('Zero Deliveries Hook').closest('li');
+    expect(zeroCard).not.toBeNull();
+    await user.click(within(zeroCard!).getByRole('button', { name: /^delete$/i }));
+
+    // Sibling row actions are disabled while confirming delete
+    expect(within(zeroCard!).getByRole('switch')).toBeDisabled();
+    expect(within(zeroCard!).getByRole('button', { name: /send test/i })).toBeDisabled();
+    expect(within(zeroCard!).getByRole('button', { name: /^edit$/i })).toBeDisabled();
+
+    // Escape cancels confirmation and restores focus to Delete button + unlocks siblings
+    await user.keyboard('{Escape}');
+    expect(within(zeroCard!).getByRole('button', { name: /^delete$/i })).toHaveFocus();
+    expect(within(zeroCard!).getByRole('switch')).not.toBeDisabled();
+    expect(within(zeroCard!).getByRole('button', { name: /send test/i })).not.toBeDisabled();
+    expect(within(zeroCard!).getByRole('button', { name: /^edit$/i })).not.toBeDisabled();
+
+    // Re-open delete confirmation and confirm -> focus moves to Configured Channels heading and filter clears
+    await user.click(within(zeroCard!).getByRole('button', { name: /^delete$/i }));
+    await user.click(within(zeroCard!).getByRole('button', { name: /confirm delete/i }));
+
+    await waitFor(() => {
+      expect(within(channelsRegion).queryByText('Zero Deliveries Hook')).not.toBeInTheDocument();
+    });
+    expect((filterSelect as HTMLSelectElement).value).toBe('');
+    expect(await within(deliveriesRegion).findByText('502 Failed')).toBeInTheDocument();
+    expect(
+      within(channelsRegion).getByRole('heading', { name: /configured channels/i }),
+    ).toHaveFocus();
+  });
+
+  it('resets kind to slack_webhook and enabled to true after create and edit submissions', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+    const slackBtn = within(formRegion).getByRole('button', { name: /slack webhook/i });
+    const genericBtn = within(formRegion).getByRole('button', { name: /generic https/i });
+    const enabledCheckbox = within(formRegion).getByLabelText(/enable channel immediately/i);
+
+    await user.click(genericBtn);
+    expect(genericBtn).toHaveAttribute('aria-pressed', 'true');
+    await user.click(enabledCheckbox);
+    expect(enabledCheckbox).not.toBeChecked();
+
+    await user.type(within(formRegion).getByLabelText(/^name$/i), 'Paused Generic Hook');
+    await user.type(
+      within(formRegion).getByLabelText(/endpoint url/i),
+      'https://hooks.example.com/paused',
+    );
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+
+    expect(
+      await within(formRegion).findByText(/saved alert channel "paused generic hook"/i),
+    ).toBeInTheDocument();
+    expect(slackBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(genericBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(enabledCheckbox).toBeChecked();
+  });
+
+  it('surfaces signing secret load errors with Retry instead of unsigned fallback and supports inline CreateSecretDialog', async () => {
+    const user = userEvent.setup();
+    let failKeys = true;
+    server.use(
+      http.get(buildApiUrl('/keys'), () => {
+        if (failKeys) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'Key vault temporarily unavailable' } },
+            { status: 503 },
+          );
+        }
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8000-000000000777',
+            name: 'webhook-hmac-key',
+            purpose: 'connection_credential',
+            kek_id: 'kek-v1',
+            created_at: '2026-12-01T00:00:00Z',
+            rotated_at: null,
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+
+    // Error banner with Retry appears instead of None (unsigned) dropdown
+    expect(
+      await within(formRegion).findByText(/could not load signing secrets/i),
+    ).toBeInTheDocument();
+    expect(within(formRegion).queryByLabelText(/signing secret/i)).not.toBeInTheDocument();
+
+    // Retry recovers and renders the dropdown with the loaded key
+    failKeys = false;
+    await user.click(within(formRegion).getByRole('button', { name: /^retry$/i }));
+    const secretSelect = await within(formRegion).findByLabelText(
+      /signing secret \(hmac-sha256\)/i,
+    );
+    expect(
+      within(secretSelect).getByRole('option', {
+        name: /webhook-hmac-key \(connection_credential\)/i,
+      }),
+    ).toBeInTheDocument();
+
+    // Operators with keys:manage can open CreateSecretDialog inline and auto-select the new secret
+    server.resetHandlers();
+    await user.click(within(formRegion).getByRole('button', { name: /new secret/i }));
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText(/secret name/i), 'pagerduty-signing-key');
+    await user.selectOptions(within(dialog).getByLabelText(/purpose/i), 'tokenization');
+    await user.click(within(dialog).getByRole('button', { name: /generate key/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      const updatedSelect = within(formRegion).getByLabelText<HTMLSelectElement>(
+        /signing secret \(hmac-sha256\)/i,
+      );
+      expect(updatedSelect.value).not.toBe('');
+      expect(updatedSelect.selectedOptions[0]?.textContent).toContain('pagerduty-signing-key');
+    });
+  });
+
+  it('refreshes Configured Channels and Recent Deliveries automatically on remote realtime events', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    const deliveriesRegion = screen.getByRole('region', {
+      name: /recent notification deliveries/i,
+    });
+    expect(await within(channelsRegion).findByText('Slack #data-platform-ops')).toBeInTheDocument();
+
+    let remoteChannelAdded = false;
+    let remoteDeliveryAdded = false;
+    server.use(
+      http.get(buildApiUrl('/notifications/channels'), () => {
+        const list = [
+          {
+            id: '00000000-0000-4000-8000-000000000091',
+            name: 'Slack #data-platform-ops',
+            kind: 'slack_webhook',
+            url: 'https://hooks.slack.com/services/T00000000/B00000000/XXXXXX',
+            events: ['run_failed'],
+            pipeline_ids: [],
+            environments: [],
+            enabled: true,
+            secret_id: null,
+            created_at: '2026-12-01T10:00:00Z',
+            updated_at: '2026-12-01T10:00:00Z',
+          },
+        ];
+        if (remoteChannelAdded) {
+          list.push({
+            id: '00000000-0000-4000-8000-000000000099',
+            name: 'Remote Tab Webhook',
+            kind: 'generic_webhook',
+            url: 'https://remote.example.com/hook',
+            events: ['run_failed'],
+            pipeline_ids: [],
+            environments: [],
+            enabled: true,
+            secret_id: null,
+            created_at: '2026-12-08T10:00:00Z',
+            updated_at: '2026-12-08T10:00:00Z',
+          });
+        }
+        return HttpResponse.json(list);
+      }),
+      http.get(buildApiUrl('/notifications/deliveries'), () => {
+        const list = [];
+        if (remoteDeliveryAdded) {
+          list.push({
+            id: '00000000-0000-4000-8000-000000000888',
+            channel_id: '00000000-0000-4000-8000-000000000099',
+            channel_name: 'Remote Tab Webhook',
+            channel_kind: 'generic_webhook',
+            event_id: '00000000-0000-4000-8000-000000000889',
+            event_kind: 'schema_drift_detected',
+            status: 'delivered',
+            http_status: 202,
+            attempts: 1,
+            error_detail: null,
+            request_payload_preview: null,
+            response_body_snippet: null,
+            replayed_from_delivery_id: null,
+            is_test: false,
+            attempted_at: '2026-12-08T10:01:00Z',
+          });
+        }
+        return HttpResponse.json(list);
+      }),
+    );
+
+    remoteChannelAdded = true;
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000901',
+          seq: 901,
+          occurred_at: '2026-12-08T10:00:00Z',
+          kind: 'notification_channel_created',
+          screen: 'security',
+          actor_id: '00000000-0000-4000-8001-000000000002',
+          actor_username: 'riley.operator',
+          actor_role: 'operator',
+          resource_kind: 'notification_channel',
+          resource_id: '00000000-0000-4000-8000-000000000099',
+          parent_id: null,
+          summary: 'riley.operator created alert channel 00000000-0000-4000-8000-000000000099',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
+
+    expect(await within(channelsRegion).findByText('Remote Tab Webhook')).toBeInTheDocument();
+
+    remoteDeliveryAdded = true;
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000902',
+          seq: 902,
+          occurred_at: '2026-12-08T10:01:00Z',
+          kind: 'notification_delivery_recorded',
+          screen: 'security',
+          actor_id: '00000000-0000-4000-8001-000000000002',
+          actor_username: 'riley.operator',
+          actor_role: 'operator',
+          resource_kind: 'notification_delivery',
+          resource_id: '00000000-0000-4000-8000-000000000888',
+          parent_id: '00000000-0000-4000-8000-000000000099',
+          summary: 'Notification delivery 00000000-0000-4000-8000-000000000888 (delivered)',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
+
+    expect(await within(deliveriesRegion).findByText('202 OK')).toBeInTheDocument();
+    expect(within(deliveriesRegion).getByText('Schema drift detected')).toBeInTheDocument();
   });
 });

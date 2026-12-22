@@ -377,6 +377,16 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
       if (event.kind === 'pqc_keys_rotated' || event.resource_kind === 'pqc_key') {
         return { screen: 'security', params: { tab: 'pqc' } };
       }
+      if (
+        event.kind === 'notification_channel_created' ||
+        event.kind === 'notification_channel_updated' ||
+        event.kind === 'notification_channel_deleted' ||
+        event.kind === 'notification_delivery_recorded' ||
+        event.resource_kind === 'notification_channel' ||
+        event.resource_kind === 'notification_delivery'
+      ) {
+        return { screen: 'security', params: { tab: 'notifications' } };
+      }
       return { screen: 'security', params: {} };
 
     case 'account':
