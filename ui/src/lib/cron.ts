@@ -78,7 +78,7 @@ export const SCHEDULE_INTERVAL_PRESETS: readonly ScheduleIntervalPreset[] = [
 export const DEFAULT_PRESET_CRON = '0 2 * * *';
 
 /** Common IANA timezones surfaced in the schedule timezone picker. */
-export const COMMON_IANA_TIMEZONES: readonly string[] = [
+const COMMON_IANA_TIMEZONES: readonly string[] = [
   'UTC',
   'America/New_York',
   'America/Chicago',
@@ -588,7 +588,7 @@ function pad2(n: number): string {
 }
 
 /** Produce a concise human-readable summary for common 5-field cron expressions. */
-export function describeCronExpression(normalized: string, timeZone?: string | null): string {
+function describeCronExpression(normalized: string, timeZone?: string | null): string {
   const tzLabel = normalizeTimeZone(timeZone);
   const parts = normalized.split(' ');
   const [min, hr, dom, mon, dow] = parts;
@@ -617,7 +617,7 @@ export function describeCronExpression(normalized: string, timeZone?: string | n
 }
 
 /** Format an ISO-8601 timestamp or `Date` in the given IANA timezone (defaulting to UTC). */
-export function formatUtcScheduleTime(isoOrDate: string | Date, timeZone?: string | null): string {
+export function formatScheduleTime(isoOrDate: string | Date, timeZone?: string | null): string {
   const d = typeof isoOrDate === 'string' ? new Date(isoOrDate) : isoOrDate;
   if (!Number.isFinite(d.getTime())) return String(isoOrDate);
   const tz = normalizeTimeZone(timeZone);
@@ -651,9 +651,6 @@ export function formatUtcScheduleTime(isoOrDate: string | Date, timeZone?: strin
   }
   return `${mon} ${day}, ${year} ${hour}:${minute} ${tzName}`;
 }
-
-/** Alias for [`formatUtcScheduleTime`] when formatting localized schedule timestamps. */
-export const formatScheduleTime = formatUtcScheduleTime;
 
 /** Validate a 5-field cron expression and compute its next scheduled run time in `timeZone`. */
 export function validateCronExpression(

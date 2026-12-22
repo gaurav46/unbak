@@ -3,7 +3,6 @@ import {
   SCHEDULE_INTERVAL_PRESETS,
   findSchedulePreset,
   formatScheduleTime,
-  formatUtcScheduleTime,
   getTimeZoneOptions,
   isValidTimeZone,
   validateCronExpression,
@@ -19,7 +18,7 @@ describe('cron helper', () => {
       expect(daily.timeZone).toBe('UTC');
       expect(daily.nextRunIso).toBe('2026-12-15T02:00:00.000Z');
       expect(daily.description).toBe('Daily at 02:00 UTC');
-      expect(formatUtcScheduleTime(daily.nextRunAt)).toBe('Dec 15, 2026 02:00 UTC');
+      expect(formatScheduleTime(daily.nextRunAt)).toBe('Dec 15, 2026 02:00 UTC');
     }
 
     const every15 = validateCronExpression('*/15 * * * *', new Date('2026-12-14T10:15:00Z'));

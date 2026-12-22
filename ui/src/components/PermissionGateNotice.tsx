@@ -1,7 +1,7 @@
 import { Fragment } from 'react';
 import { Lock } from 'lucide-react';
 
-export interface PermissionGateNoticeAction {
+interface PermissionGateNoticeAction {
   label: string;
   onClick: () => void;
 }

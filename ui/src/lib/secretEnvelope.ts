@@ -27,7 +27,7 @@ export function secretUploadAad(name: string, purpose: string): string {
  * Construct the canonical AAD prefix binding an in-place secret update to its UUID and purpose.
  * The single-use challenge from `POST /api/crypto/pqc-challenge` is appended as `:<challenge>`.
  */
-export function secretUpdateAad(secretId: string, purpose: string): string {
+function secretUpdateAad(secretId: string, purpose: string): string {
   return `keys.update:${secretId.trim()}:${purpose.trim()}`;
 }
 

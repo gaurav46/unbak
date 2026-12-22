@@ -4,7 +4,7 @@
 //! inside the data-plane worker so `unbak-server` never reads backup files or raw sample values.
 
 use std::future::Future;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::client::DiscoveryLeaseClient;
 use crate::error::{Result, WorkerError};
+use crate::local_path::{LocalPathError, LocalPathTarget, confine_local_path};
 
 /// Default maximum rows sampled per table during worker-driven discovery.
 pub const DEFAULT_DISCOVERY_SAMPLE_ROWS: usize = 256;
@@ -386,50 +387,65 @@ pub fn sanitize_discovery_error(err: &WorkerError) -> String {
     collapsed.chars().take(MAX_SANITIZED_ERROR_LEN).collect()
 }
 
-/// Percent-decode a `file://` URI path, rejecting malformed escapes, invalid UTF-8, NUL bytes,
-/// and ASCII control characters.
-fn percent_decode_uri_path(input: &str) -> Result<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err(WorkerError::InvalidConfig(
-                    "malformed percent-encoding in backup URI".to_owned(),
-                ));
-            }
-            let hi = (bytes[i + 1] as char).to_digit(16);
-            let lo = (bytes[i + 2] as char).to_digit(16);
-            let (Some(h), Some(l)) = (hi, lo) else {
-                return Err(WorkerError::InvalidConfig(
-                    "invalid hex escape in backup URI".to_owned(),
-                ));
-            };
-            let decoded = u8::try_from((h << 4) | l).unwrap_or(0);
-            if decoded == 0 || decoded < 0x20 || decoded == 0x7f {
-                return Err(WorkerError::InvalidConfig(
-                    "backup URI contains invalid control characters".to_owned(),
-                ));
-            }
-            out.push(decoded);
-            i += 3;
-        } else {
-            if b == 0 || b < 0x20 || b == 0x7f {
-                return Err(WorkerError::InvalidConfig(
-                    "backup URI contains invalid control characters".to_owned(),
-                ));
-            }
-            out.push(b);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| {
-        WorkerError::InvalidConfig(
+fn map_local_path_error(err: LocalPathError) -> WorkerError {
+    match err {
+        LocalPathError::AllowedDirNotConfigured => WorkerError::InvalidConfig(
+            "local backup discovery is disabled until worker --allowed-backup-dir is configured"
+                .to_owned(),
+        ),
+        LocalPathError::EmptyPath => WorkerError::InvalidConfig(
+            "connection config requires a non-empty `uri` or `path`".to_owned(),
+        ),
+        LocalPathError::ControlCharacters => WorkerError::InvalidConfig(
+            "backup URI contains invalid control characters".to_owned(),
+        ),
+        LocalPathError::MalformedFileUri => WorkerError::InvalidConfig(
+            "malformed `file:` URI; use `file:///...` or a relative path inside --allowed-backup-dir"
+                .to_owned(),
+        ),
+        LocalPathError::UnsupportedScheme(scheme) => WorkerError::InvalidConfig(format!(
+            "unbak-worker currently discovers local .bak files only; `{scheme}://` URIs are not supported yet"
+        )),
+        LocalPathError::InvalidFileUri => WorkerError::InvalidConfig(
+            "invalid `file://` backup URI; omit query parameters and fragments".to_owned(),
+        ),
+        LocalPathError::MalformedPercentEncoding => WorkerError::InvalidConfig(
+            "malformed percent-encoding in backup URI".to_owned(),
+        ),
+        LocalPathError::InvalidUtf8 => WorkerError::InvalidConfig(
             "backup URI is not valid UTF-8 after percent-decoding".to_owned(),
-        )
-    })
+        ),
+        LocalPathError::NonLocalhostAuthority => WorkerError::LocalSourceUnavailable(
+            "backup URI has non-localhost authority".to_owned(),
+        ),
+        LocalPathError::BackslashNotAllowed => {
+            WorkerError::LocalSourceUnavailable("backup path contains backslashes".to_owned())
+        }
+        LocalPathError::TraversalNotAllowed => WorkerError::LocalSourceUnavailable(
+            "backup path contains parent-directory traversal".to_owned(),
+        ),
+        LocalPathError::PrefixNotAllowed => WorkerError::LocalSourceUnavailable(
+            "backup path contains platform prefix".to_owned(),
+        ),
+        LocalPathError::NoPathComponent => WorkerError::LocalSourceUnavailable(
+            "backup path has no file component".to_owned(),
+        ),
+        LocalPathError::AllowedDirUnavailable => WorkerError::LocalSourceUnavailable(
+            "allowed backup directory unavailable".to_owned(),
+        ),
+        LocalPathError::CanonicalizeFailed => WorkerError::LocalSourceUnavailable(
+            "backup candidate path could not be resolved".to_owned(),
+        ),
+        LocalPathError::EscapesAllowedDir | LocalPathError::TargetIsRootDir => {
+            WorkerError::LocalSourceUnavailable(
+                "backup candidate escapes allowed backup directory".to_owned(),
+            )
+        }
+        LocalPathError::NotADirectory => WorkerError::LocalSourceUnavailable(
+            "backup candidate path is not a directory".to_owned(),
+        ),
+        LocalPathError::TaskJoin(detail) => WorkerError::TaskJoin(detail),
+    }
 }
 
 /// Parse, validate, canonically confine, and open a local backup regular file inside
@@ -437,19 +453,19 @@ fn percent_decode_uri_path(input: &str) -> Result<String> {
 ///
 /// Fails closed when `allowed_backup_dir` is `None`. Returns [`WorkerError::InvalidConfig`] when
 /// `allowed_backup_dir` is unset, a non-`file://` URI scheme is used, or the URI is empty or
-/// malformed. Keeps path-confinement escapes, canonicalization, symlink, non-regular file, and
-/// `.bak` decode failures in [`WorkerError::LocalSourceUnavailable`] so
-/// [`sanitize_discovery_error`] collapses them to [`UNIFORM_LOCAL_SOURCE_ERROR`].
+/// malformed. Keeps path-confinement escapes, non-localhost authorities, canonicalization,
+/// symlink, non-regular file, and `.bak` decode failures in
+/// [`WorkerError::LocalSourceUnavailable`] so [`sanitize_discovery_error`] collapses them to
+/// [`UNIFORM_LOCAL_SOURCE_ERROR`].
 async fn open_confined_local_bak(
     config: &serde_json::Value,
     allowed_backup_dir: Option<&Path>,
 ) -> Result<BakReader> {
-    let Some(root_dir) = allowed_backup_dir else {
-        return Err(WorkerError::InvalidConfig(
-            "local backup discovery is disabled until worker --allowed-backup-dir is configured"
-                .to_owned(),
+    if allowed_backup_dir.is_none() {
+        return Err(map_local_path_error(
+            LocalPathError::AllowedDirNotConfigured,
         ));
-    };
+    }
 
     let raw = config
         .get("uri")
@@ -457,133 +473,13 @@ async fn open_confined_local_bak(
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            WorkerError::InvalidConfig(
-                "connection config requires a non-empty `uri` or `path`".to_owned(),
-            )
-        })?;
+        .ok_or_else(|| map_local_path_error(LocalPathError::EmptyPath))?;
 
-    if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
-        return Err(WorkerError::InvalidConfig(
-            "backup URI contains invalid control characters".to_owned(),
-        ));
-    }
+    let canonical_candidate = confine_local_path(raw, allowed_backup_dir, LocalPathTarget::File)
+        .await
+        .map_err(map_local_path_error)?;
 
-    if raw
-        .as_bytes()
-        .get(..5)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"))
-        && !raw
-            .as_bytes()
-            .get(5..)
-            .is_some_and(|rest| rest.starts_with(b"//"))
-    {
-        return Err(WorkerError::InvalidConfig(
-            "malformed `file:` URI; use `file:///...` or a relative path inside --allowed-backup-dir"
-                .to_owned(),
-        ));
-    }
-
-    let decoded = if let Some(idx) = raw.find("://") {
-        let scheme = raw[..idx].to_ascii_lowercase();
-        if scheme != "file" {
-            return Err(WorkerError::InvalidConfig(format!(
-                "unbak-worker currently discovers local .bak files only; `{scheme}://` URIs are not supported yet"
-            )));
-        }
-        let rest = raw[idx + 3..].trim();
-        if rest.is_empty() || rest.contains('?') || rest.contains('#') {
-            return Err(WorkerError::InvalidConfig(
-                "invalid `file://` backup URI; omit query parameters and fragments".to_owned(),
-            ));
-        }
-        let stripped = if rest
-            .as_bytes()
-            .get(..10)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"localhost/"))
-        {
-            &rest[9..]
-        } else {
-            rest
-        };
-        percent_decode_uri_path(stripped)?
-    } else {
-        raw.to_owned()
-    };
-
-    if decoded.contains('\\') {
-        return Err(WorkerError::LocalSourceUnavailable(
-            "backup path contains backslashes".to_owned(),
-        ));
-    }
-
-    let is_abs = decoded.starts_with('/');
-    let mut normalized = PathBuf::new();
-    if is_abs {
-        normalized.push("/");
-    }
-    let mut has_normal = false;
-    for comp in Path::new(&decoded).components() {
-        match comp {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(seg) => {
-                has_normal = true;
-                normalized.push(seg);
-            }
-            Component::ParentDir => {
-                return Err(WorkerError::LocalSourceUnavailable(
-                    "backup path contains parent-directory traversal".to_owned(),
-                ));
-            }
-            Component::Prefix(_) => {
-                return Err(WorkerError::LocalSourceUnavailable(
-                    "backup path contains platform prefix".to_owned(),
-                ));
-            }
-        }
-    }
-    if !has_normal {
-        return Err(WorkerError::LocalSourceUnavailable(
-            "backup path has no file component".to_owned(),
-        ));
-    }
-
-    let root_owned = root_dir.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<BakReader> {
-        let canonical_root = std::fs::canonicalize(&root_owned).map_err(|_| {
-            WorkerError::LocalSourceUnavailable("allowed backup directory unavailable".to_owned())
-        })?;
-        let root_meta = std::fs::metadata(&canonical_root).map_err(|_| {
-            WorkerError::LocalSourceUnavailable(
-                "allowed backup directory metadata failed".to_owned(),
-            )
-        })?;
-        if !root_meta.is_dir() {
-            return Err(WorkerError::LocalSourceUnavailable(
-                "allowed backup path is not a directory".to_owned(),
-            ));
-        }
-
-        let candidate = if normalized.is_absolute() {
-            normalized
-        } else {
-            canonical_root.join(&normalized)
-        };
-
-        let canonical_candidate = std::fs::canonicalize(&candidate).map_err(|_| {
-            WorkerError::LocalSourceUnavailable(
-                "backup candidate path could not be resolved".to_owned(),
-            )
-        })?;
-
-        if !canonical_candidate.starts_with(&canonical_root)
-            || canonical_candidate == canonical_root
-        {
-            return Err(WorkerError::LocalSourceUnavailable(
-                "backup candidate escapes allowed backup directory".to_owned(),
-            ));
-        }
-
         BakReader::open_path_nofollow(&canonical_candidate).map_err(|_| {
             WorkerError::LocalSourceUnavailable(
                 "backup candidate could not be opened as a regular file".to_owned(),

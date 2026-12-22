@@ -176,7 +176,7 @@
   --color-slate-100: var(--md-surface-container);
   --color-slate-200: var(--md-divider);
   --color-slate-300: var(--md-outline-variant);
-  --color-slate-400: var(--md-outline);
+  --color-slate-400: var(--md-placeholder);
   --color-slate-500: var(--md-muted);
   --color-slate-600: var(--md-on-surface-variant);
   --color-slate-700: var(--md-on-surface-variant);

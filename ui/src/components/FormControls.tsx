@@ -195,7 +195,7 @@ export function FormErrorSummary({ id, error, children, className }: FormErrorSu
   );
 }
 
-export interface FormFieldControlProps {
+interface FormFieldControlProps {
   id: string;
   invalid: boolean;
   'aria-invalid': true | undefined;
@@ -471,7 +471,7 @@ export function ActionButton({
   );
 }
 
-export type SwitchSize = 'sm' | 'md';
+type SwitchSize = 'sm' | 'md';
 
 export interface SwitchProps extends Omit<
   ComponentPropsWithRef<'button'>,

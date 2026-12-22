@@ -17,7 +17,7 @@ export interface ConnectorResourceItem {
   secret_id?: string | null;
 }
 
-export interface ConnectorFieldRenderProps<TForm> {
+interface ConnectorFieldRenderProps<TForm> {
   idPrefix: string;
   value: TForm;
   onChange: (next: TForm) => void;
@@ -25,7 +25,7 @@ export interface ConnectorFieldRenderProps<TForm> {
   onCreateSecret: () => void;
 }
 
-export interface ConnectorEmptyStateConfig {
+interface ConnectorEmptyStateConfig {
   title: string;
   description: string;
   readOnlyDescription: string;

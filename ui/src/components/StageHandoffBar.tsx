@@ -1,10 +1,10 @@
 import { ArrowRight, Check, ChevronRight } from 'lucide-react';
 import { ScrollableRegion } from './ScrollableRegion';
 
-export type GovernanceStageId =
+type GovernanceStageId =
   'connections' | 'catalog' | 'classifications' | 'policies' | 'approvals' | 'pipelines';
 
-export interface StageHandoffAction {
+interface StageHandoffAction {
   label: string;
   onClick: () => void;
   disabled?: boolean;

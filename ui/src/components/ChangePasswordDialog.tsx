@@ -17,7 +17,7 @@ import {
 import { ModalDialog } from './ModalDialog';
 import { SecureContextBanner } from './SecureContextBanner';
 
-export interface ChangePasswordSuccess {
+interface ChangePasswordSuccess {
   revokedSessions: number;
   revokedApiTokens: number;
   revokeApiTokensRequested: boolean;

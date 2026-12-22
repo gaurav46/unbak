@@ -13,6 +13,7 @@ pub mod client;
 pub mod discovery;
 pub mod error;
 pub mod lineage;
+pub(crate) mod local_path;
 pub mod probes;
 pub mod runner;
 pub mod subset;
