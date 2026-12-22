@@ -7,8 +7,9 @@ sensitive (PHI/PII). We take security reports seriously and appreciate coordinat
 
 **Please do not open a public issue, discussion or pull request for a security problem.**
 
-Report it privately through GitHub: open the repository's **Security** tab and choose
-**Report a vulnerability** (GitHub private vulnerability reporting). Include:
+Report it privately through [GitHub private vulnerability reporting](https://github.com/gaurav46/unbak/security/advisories/new)
+(or open the repository's **Security** tab and choose **Report a vulnerability**; published
+advisories appear under [GitHub Security Advisories](https://github.com/gaurav46/unbak/security/advisories)). Include:
 
 - the affected component (crate, endpoint, UI screen) and version or commit;
 - a description of the impact, and the steps or a minimal input that reproduces it;
