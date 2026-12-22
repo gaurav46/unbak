@@ -76,10 +76,10 @@ async fn create_and_login(
     app: &Router,
     store: &InMemoryStore,
     username: &str,
-    password: &str,
     roles: Vec<Role>,
 ) -> String {
-    let pw = secret_string(password);
+    let password = format!("ph-{}", Uuid::new_v4());
+    let pw = secret_string(&password);
     let hash = hash_password_async(pw).await.expect("hash password");
     store
         .create_user(NewUser {
@@ -108,24 +108,9 @@ async fn setup_harness() -> PrivacyHarness {
     let store = Arc::new(InMemoryStore::new());
     let app = build_router(AppState::new(store.clone()));
 
-    let viewer_tok = create_and_login(
-        &app,
-        &store,
-        "ph_viewer",
-        "ViewerPass!123",
-        vec![Role::Viewer],
-    )
-    .await;
-    let steward_tok = create_and_login(
-        &app,
-        &store,
-        "ph_steward",
-        "StewardPass!123",
-        vec![Role::DataSteward],
-    )
-    .await;
-    let admin_tok =
-        create_and_login(&app, &store, "ph_admin", "AdminPass!123", vec![Role::Admin]).await;
+    let viewer_tok = create_and_login(&app, &store, "ph_viewer", vec![Role::Viewer]).await;
+    let steward_tok = create_and_login(&app, &store, "ph_steward", vec![Role::DataSteward]).await;
+    let admin_tok = create_and_login(&app, &store, "ph_admin", vec![Role::Admin]).await;
 
     let (st, conn) = send_json(
         &app,
