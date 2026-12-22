@@ -13,7 +13,7 @@ propose* a change read [CONTRIBUTING.md](../CONTRIBUTING.md).
 | Tool | Version | Needed for |
 |---|---|---|
 | Git | 2.42 or newer (any version with SHA-256 repository support) | Cloning. This repository uses **SHA-256 object IDs** |
-| [rustup](https://rustup.rs) | any | Installs the pinned Rust toolchain from `rust-toolchain.toml` (Rust `1.100.0`, edition 2024, with `rustfmt` and `clippy`) |
+| [rustup](https://rustup.rs) | any | Installs the pinned Rust toolchain from `rust-toolchain.toml` (Rust `1.100.1`, edition 2024, with `rustfmt` and `clippy`) |
 | `cargo-deny` | 0.22.x | Licence and advisory checks (`cargo deny check`) |
 | Node.js | 26 (with npm; CI and the compose `ui` service use 26, and 22 LTS also works) | `ui/` (`npm run format:check`, `lint`, `typecheck`, `test`, `build`, `test:e2e`) |
 | Playwright Chromium | installed via `cd ui && npx playwright install --with-deps chromium` | Running the CI-enforced Playwright E2E suite (`npm run test:e2e`) locally |
@@ -58,7 +58,7 @@ If you plan to contribute, fork first and clone your fork instead, then add this
 The first `cargo` command inside the checkout downloads the pinned toolchain automatically. Confirm it:
 
 ```bash
-rustc --version   # rustc 1.100.0
+rustc --version   # rustc 1.100.1
 ```
 
 ## 3. Repository tour

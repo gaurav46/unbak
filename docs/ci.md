@@ -5,7 +5,7 @@
 | Workflow | Trigger | What it does | Active now? |
 |---|---|---|---|
 | `ci.yml` · **detect** | PR, push to `main`, merge queue | Finds which parts exist (`Cargo.toml`, `fuzz/`, `ui/`) and discovers `fuzz/Cargo.toml` targets so CI stays green on a docs-only tree | Yes |
-| `ci.yml` · **rust** | same | `cargo fmt --check`, `clippy -D warnings` (root and `fuzz/`), `cargo test`, `cargo doc -D warnings` (all `--locked`, pinned to Rust `1.100.0`) | Yes |
+| `ci.yml` · **rust** | same | `cargo fmt --check`, `clippy -D warnings` (root and `fuzz/`), `cargo test`, `cargo doc -D warnings` (all `--locked`, pinned to Rust `1.100.1`) | Yes |
 | `ci.yml` · **integration-smoke** | same | Docker-backed `#[ignore]` tests named `smoke_*` (factory smoke set, ClickHouse round-trip); reuses the shared `rust-workspace` `Swatinem/rust-cache` from **rust** (`save-if: false`) and caches `~/.cache/unbak-testdata/p0` keyed on `testdata/factory/**` | Yes |
 | `ci.yml` · **deny** | same | `cargo-deny` (root and `fuzz/`): licence allow-list (no GPL/AGPL), RustSec advisories, banned crates (`openssl`), crates.io only | Yes |
 | `ci.yml` · **fuzz-smoke-target** & **fuzz-smoke** | same | Runs each discovered `cargo-fuzz` target in a parallel `fail-fast: false` matrix for 60 s (`--target x86_64-unknown-linux-gnu`), uploading crash inputs per target as `fuzz-artifacts-<target>` (14-day retention), aggregated by the stable `Fuzz smoke (60 s per target)` summary check | Yes |
@@ -233,7 +233,7 @@ gh attestation verify oci://ghcr.io/gaurav46/charts/unbak:0.1.0 --owner gaurav46
 ## Recommended next
 
 - **release-please** to generate the changelog and version bumps from Conventional Commit titles.
-- **MSRV job** (`cargo +<msrv> check --workspace`) — `Cargo.toml` already sets `rust-version = "1.100.0"`, so only adding a dedicated MSRV check job remains.
+- **MSRV job** (`cargo +<msrv> check --workspace`) — `Cargo.toml` already sets `rust-version = "1.100.1"`, so only adding a dedicated MSRV check job remains.
 - **Coverage** with `cargo-llvm-cov`, uploaded as an artifact; a coverage floor on the decoder and de-id crates.
 - **Scale tests** on a credentialed, maintainer-triggered workflow running on self-hosted or larger
   runners (1 TB nightly, 10 TB monthly), never on fork PRs.
