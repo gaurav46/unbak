@@ -1509,7 +1509,44 @@ async fn delete_blocks_with_409_when_referenced_by_policies_or_active_discovery_
             .contains("policy")
     );
 
-    // Create a second connection and enqueue an active discovery job -> delete must return 409.
+    // Create a second connection and enqueue an unleased pending discovery job -> delete succeeds
+    // and automatically cancels/cleans up the pending job.
+    let (_, pending_conn_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "discovery-pending-delete-conn",
+            "kind": "mssql-bak",
+            "config": {"uri": "s3://synthetic-bucket/bak-pending/"}
+        })),
+    )
+    .await;
+    let pending_conn: Connection = serde_json::from_value(pending_conn_val).expect("pending_conn");
+
+    let (status, pending_job_val) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/connections/{}/discover", pending_conn.id),
+        Some(&h.operator_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{pending_job_val}");
+
+    let (status, del_pending_val) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/connections/{}", pending_conn.id),
+        Some(&h.operator_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{del_pending_val}");
+    assert_eq!(del_pending_val["deleted"], json!(true));
+
+    // Create a third connection, enqueue a discovery job, and lease it -> delete must return 409.
     let (_, disc_conn_val) = send_json(
         &h.app,
         Method::POST,
@@ -1533,6 +1570,17 @@ async fn delete_blocks_with_409_when_referenced_by_policies_or_active_discovery_
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{job_val}");
+
+    let (status, lease_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/worker/discovery/lease",
+        Some(&h.operator_token),
+        Some(json!({"worker_id": "worker-delete-guard", "lease_ttl_secs": 60})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{lease_val}");
+    assert!(lease_val["lease"].is_object());
 
     let (status, err_disc) = send_json(
         &h.app,
