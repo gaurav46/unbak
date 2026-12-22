@@ -675,6 +675,56 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/transform-presets",
+        json!({
+            "get": op(
+                "listTransformPresets",
+                "policies",
+                "List read-only built-in and custom workspace transform presets (catalog:read)",
+                true,
+                json!([]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("TransformPresetRecord") })
+            ),
+            "post": op(
+                "createTransformPreset",
+                "policies",
+                "Validate and create a custom workspace transform preset (policies:author)",
+                true,
+                json!([]),
+                Some(req_body("CreateTransformPresetRequest")),
+                "201",
+                ref_schema("TransformPresetRecord")
+            )
+        }),
+    );
+    add(
+        "/api/transform-presets/{id}",
+        json!({
+            "patch": op(
+                "updateTransformPreset",
+                "policies",
+                "Validate and update a custom workspace transform preset (policies:author)",
+                true,
+                json!([id_param.clone()]),
+                Some(req_body("UpdateTransformPresetRequest")),
+                "200",
+                ref_schema("TransformPresetRecord")
+            ),
+            "delete": op(
+                "deleteTransformPreset",
+                "policies",
+                "Delete a custom workspace transform preset (policies:author)",
+                true,
+                json!([id_param.clone()]),
+                None,
+                "200",
+                ref_schema("DeleteTransformPresetResponse")
+            )
+        }),
+    );
+    add(
         "/api/samples/{id}/unmask",
         json!({ "post": op("unmaskSample", "classification", "Unmask sample values (samples:unmask; mandatory reason, audited)", true, json!([id_param.clone()]), Some(req_body("UnmaskSampleRequest")), "200", ref_schema("UnmaskSampleResponse")) }),
     );
@@ -2715,6 +2765,175 @@ fn build_schemas() -> Value {
         json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast"] }),
     );
     add(
+        "FakeKind",
+        json!({
+            "type": "string",
+            "enum": [
+                "first_name",
+                "last_name",
+                "full_name",
+                "email",
+                "phone",
+                "address",
+                "mrn",
+                "city",
+                "company"
+            ]
+        }),
+    );
+    add(
+        "GeneralizeMode",
+        json!({
+            "oneOf": [
+                { "type": "string", "enum": ["zip3_safe_harbor", "year_only"] },
+                {
+                    "type": "object",
+                    "required": ["bucket"],
+                    "properties": {
+                        "bucket": { "type": "integer", "format": "int64", "minimum": 2 }
+                    },
+                    "additionalProperties": false
+                }
+            ]
+        }),
+    );
+    add(
+        "LogicalTypeParam",
+        json!({
+            "oneOf": [
+                {
+                    "type": "string",
+                    "enum": [
+                        "boolean",
+                        "int8",
+                        "int16",
+                        "int32",
+                        "int64",
+                        "u_int8",
+                        "float32",
+                        "float64",
+                        "utf8",
+                        "large_utf8",
+                        "binary",
+                        "large_binary",
+                        "date32",
+                        "time64_nanosecond",
+                        "timestamp_microsecond",
+                        "timestamp_nanosecond",
+                        "uuid"
+                    ]
+                },
+                {
+                    "type": "object",
+                    "required": ["decimal"],
+                    "properties": {
+                        "decimal": {
+                            "type": "object",
+                            "required": ["precision", "scale"],
+                            "properties": {
+                                "precision": { "type": "integer", "minimum": 1, "maximum": 38 },
+                                "scale": { "type": "integer", "minimum": 0, "maximum": 38 }
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "required": ["fixed_size_binary"],
+                    "properties": {
+                        "fixed_size_binary": { "type": "integer", "format": "int32", "minimum": 1 }
+                    },
+                    "additionalProperties": false
+                }
+            ]
+        }),
+    );
+    add(
+        "TransformParams",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "mask_char": { "type": ["string", "null"] },
+                "keep_last": { "type": ["integer", "null"], "minimum": 0, "maximum": 8 },
+                "format_preserving": { "type": ["boolean", "null"] },
+                "kind": { "oneOf": [ref_schema("FakeKind"), { "type": "null" }] },
+                "max_days": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
+                "generalize_over_89": { "type": ["boolean", "null"] },
+                "mode": { "oneOf": [ref_schema("GeneralizeMode"), { "type": "null" }] },
+                "target_type": { "oneOf": [ref_schema("LogicalTypeParam"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "TransformPresetRecord",
+        json!({
+            "type": "object",
+            "required": [
+                "id",
+                "name",
+                "description",
+                "action",
+                "built_in",
+                "created_at",
+                "updated_at"
+            ],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] },
+                "built_in": { "type": "boolean" },
+                "created_by": { "type": ["string", "null"], "format": "uuid" },
+                "updated_by": { "type": ["string", "null"], "format": "uuid" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CreateTransformPresetRequest",
+        json!({
+            "type": "object",
+            "required": ["name", "action"],
+            "properties": {
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "UpdateTransformPresetRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": ["string", "null"] },
+                "description": { "type": ["string", "null"] },
+                "action": { "oneOf": [ref_schema("ColumnAction"), { "type": "null" }] },
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "DeleteTransformPresetResponse",
+        json!({
+            "type": "object",
+            "required": ["id", "deleted"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "deleted": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
         "PolicyColumnRule",
         json!({
             "type": "object",
@@ -2724,7 +2943,9 @@ fn build_schemas() -> Value {
                 "classification": { "anyOf": [ref_schema("ClassificationLabel"), { "type": "null" }] },
                 "action": ref_schema("ColumnAction"),
                 "entity_type": { "type": ["string", "null"] },
-                "key_name": { "type": ["string", "null"] }
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] },
+                "preset_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -3877,6 +4098,9 @@ fn build_schemas() -> Value {
                 "classification_rule_pack_created",
                 "classification_rule_pack_updated",
                 "classification_rule_pack_deleted",
+                "transform_preset_created",
+                "transform_preset_updated",
+                "transform_preset_deleted",
                 "sample_unmasked",
                 "policy_created",
                 "policy_updated",

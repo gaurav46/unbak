@@ -24,6 +24,7 @@ import type {
   CreateRoleRequest,
   CreateSecretRequest,
   CreateSinkRequest,
+  CreateTransformPresetRequest,
   CreateUserRequest,
   PipelineScheduleStatus,
   Policy,
@@ -58,6 +59,7 @@ import type {
   UpdateRoleRequest,
   UpdateSecretRequest,
   UpdateSinkRequest,
+  UpdateTransformPresetRequest,
   UpdateUserRequest,
 } from './types';
 
@@ -448,6 +450,44 @@ export function useDeleteClassificationRulePack() {
   return useMutation({
     mutationFn: (id: string) => apiCall('delete', '/classification-rules/{id}', { path: { id } }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['classification-rules'] }),
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transform presets
+// ---------------------------------------------------------------------------------------------
+
+export function useTransformPresets(enabled = true) {
+  return useQuery({
+    queryKey: ['transform-presets'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/transform-presets', { signal }),
+  });
+}
+
+export function useCreateTransformPreset() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateTransformPresetRequest) =>
+      apiCall('post', '/transform-presets', { body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['transform-presets'] }),
+  });
+}
+
+export function useUpdateTransformPreset() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: UpdateTransformPresetRequest }) =>
+      apiCall('patch', '/transform-presets/{id}', { path: { id }, body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['transform-presets'] }),
+  });
+}
+
+export function useDeleteTransformPreset() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => apiCall('delete', '/transform-presets/{id}', { path: { id } }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['transform-presets'] }),
   });
 }
 

@@ -212,6 +212,15 @@ pub fn validate_preview_request(req: &PolicyPreviewRequest) -> Result<()> {
         if let Some(ref et) = col.entity_type {
             check_identifier_len("entity_type", et)?;
         }
+        if let Some(ref params) = col.transform_params {
+            crate::store::validate_transform_params(
+                col.action,
+                params,
+                None,
+                col.classification,
+                &format!("column `{}`", col.column),
+            )?;
+        }
     }
 
     if let Some(ref filter_col) = req.column {
@@ -492,32 +501,55 @@ fn to_policy_column_rule(
     let key_ref = effective_key_name
         .unwrap_or(DEFAULT_PREVIEW_KEY_NAME)
         .to_owned();
+    let params = col_rule.transform_params.as_ref();
     match col_rule.action {
         ColumnAction::Keep => ColumnRule::Keep,
         ColumnAction::Drop => ColumnRule::Drop,
         ColumnAction::Null => ColumnRule::Null,
-        ColumnAction::Redact => ColumnRule::Redact {
-            mask_char: '*',
-            keep_last: DEFAULT_PREVIEW_REDACT_KEEP_LAST,
-        },
+        ColumnAction::Redact => {
+            let mask_char = params
+                .and_then(|p| p.mask_char.as_deref())
+                .and_then(|s| s.chars().next())
+                .unwrap_or('*');
+            let keep_last = params
+                .and_then(|p| p.keep_last)
+                .unwrap_or(DEFAULT_PREVIEW_REDACT_KEEP_LAST);
+            ColumnRule::Redact {
+                mask_char,
+                keep_last,
+            }
+        }
         ColumnAction::Tokenize => ColumnRule::Tokenize {
             key_ref,
-            format_preserving: false,
+            format_preserving: params.and_then(|p| p.format_preserving).unwrap_or(false),
         },
         ColumnAction::Fake => ColumnRule::Fake {
             key_ref,
-            kind: infer_fake_kind(&col_rule.column),
+            kind: params
+                .and_then(|p| p.kind)
+                .unwrap_or_else(|| infer_fake_kind(&col_rule.column)),
         },
         ColumnAction::DateShift => ColumnRule::DateShift {
             key_ref,
-            max_days: DEFAULT_PREVIEW_DATE_SHIFT_MAX_DAYS,
+            max_days: params
+                .and_then(|p| p.max_days)
+                .unwrap_or(DEFAULT_PREVIEW_DATE_SHIFT_MAX_DAYS),
             entity_type: Some(entity_type.clone()),
-            generalize_over_89: is_dob_column(&col_rule.column),
+            generalize_over_89: params
+                .and_then(|p| p.generalize_over_89)
+                .unwrap_or_else(|| is_dob_column(&col_rule.column)),
         },
         ColumnAction::Generalize => ColumnRule::Generalize {
-            mode: infer_generalize_mode(&col_rule.column, logical_type),
+            mode: params
+                .and_then(|p| p.mode)
+                .unwrap_or_else(|| infer_generalize_mode(&col_rule.column, logical_type)),
         },
-        ColumnAction::Cast => ColumnRule::Cast(infer_cast_target(logical_type)),
+        ColumnAction::Cast => ColumnRule::Cast(
+            params
+                .and_then(|p| p.target_type.as_ref())
+                .and_then(|t| t.to_logical_type().ok())
+                .unwrap_or_else(|| infer_cast_target(logical_type)),
+        ),
     }
 }
 
@@ -1423,6 +1455,8 @@ mod tests {
                     action: ColumnAction::Tokenize,
                     entity_type: None,
                     key_name: Some("patient-mrn-key".to_owned()),
+                    transform_params: None,
+                    preset_id: None,
                 }],
                 rows: Vec::new(),
             },
@@ -1526,6 +1560,8 @@ mod tests {
                         action,
                         entity_type: None,
                         key_name: Some("test-key".to_owned()),
+                        transform_params: None,
+                        preset_id: None,
                     }],
                     rows: Vec::new(),
                 },
@@ -1584,6 +1620,8 @@ mod tests {
                     action: ColumnAction::Keep,
                     entity_type: None,
                     key_name: None,
+                    transform_params: None,
+                    preset_id: None,
                 }],
                 rows: Vec::new(),
             },
@@ -1628,6 +1666,8 @@ mod tests {
                     action: ColumnAction::Redact,
                     entity_type: None,
                     key_name: None,
+                    transform_params: None,
+                    preset_id: None,
                 }],
                 rows: Vec::new(),
             },
@@ -1658,6 +1698,8 @@ mod tests {
                     action: ColumnAction::Keep,
                     entity_type: None,
                     key_name: None,
+                    transform_params: None,
+                    preset_id: None,
                 }],
                 rows: Vec::new(),
             },
@@ -1706,6 +1748,8 @@ mod tests {
                         action,
                         entity_type: None,
                         key_name: None,
+                        transform_params: None,
+                        preset_id: None,
                     }],
                     rows: Vec::new(),
                 },
@@ -1761,6 +1805,8 @@ mod tests {
             action: ColumnAction::Keep,
             entity_type: None,
             key_name: None,
+            transform_params: None,
+            preset_id: None,
         };
 
         // Too many columns (> MAX_PREVIEW_COLUMNS).

@@ -183,6 +183,54 @@ WHERE run_id = $1
 ORDER BY seq ASC;
 "#;
 
+/// Embedded SQL for `migrations/0016_transform_presets.up.sql`.
+pub const MIGRATION_0016_UP: &str =
+    include_str!("../../../migrations/0016_transform_presets.up.sql");
+
+/// Embedded SQL for `migrations/0016_transform_presets.down.sql`.
+pub const MIGRATION_0016_DOWN: &str =
+    include_str!("../../../migrations/0016_transform_presets.down.sql");
+
+/// List all persisted custom workspace transform presets in deterministic creation order.
+pub const LIST_TRANSFORM_PRESETS_SQL: &str = r#"
+SELECT id, name, description, action, key_name, transform_params,
+       created_by, updated_by, created_at, updated_at
+FROM transform_presets
+ORDER BY created_at ASC, id ASC;
+"#;
+
+/// Insert a validated custom workspace transform preset.
+pub const INSERT_TRANSFORM_PRESET_SQL: &str = r#"
+INSERT INTO transform_presets (
+    id, name, description, action, key_name, transform_params,
+    created_by, updated_by, created_at, updated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+RETURNING id, name, description, action, key_name, transform_params,
+          created_by, updated_by, created_at, updated_at;
+"#;
+
+/// Update an existing custom workspace transform preset.
+pub const UPDATE_TRANSFORM_PRESET_SQL: &str = r#"
+UPDATE transform_presets
+SET name = $2,
+    description = $3,
+    action = $4,
+    key_name = $5,
+    transform_params = $6,
+    updated_by = $7,
+    updated_at = $8
+WHERE id = $1
+RETURNING id, name, description, action, key_name, transform_params,
+          created_by, updated_by, created_at, updated_at;
+"#;
+
+/// Delete a custom workspace transform preset by ID.
+pub const DELETE_TRANSFORM_PRESET_SQL: &str = r#"
+DELETE FROM transform_presets
+WHERE id = $1
+RETURNING id;
+"#;
+
 /// List all persisted custom sensitivity rule packs in deterministic creation order.
 pub const LIST_CUSTOM_RULE_PACKS_SQL: &str = r#"
 SELECT id, name, version, description, rules, enabled,
@@ -946,6 +994,17 @@ mod tests {
         assert!(MIGRATION_0015_UP.contains("idx_run_logs_run_level"));
         assert!(MIGRATION_0015_DOWN.contains("DROP TABLE IF EXISTS run_logs;"));
         assert!(MIGRATION_0015_DOWN.contains("DROP TABLE IF EXISTS run_log_meta;"));
+
+        // Migration 0016: workspace-scoped custom transform presets.
+        assert!(MIGRATION_0016_UP.contains("CREATE TABLE transform_presets "));
+        assert!(MIGRATION_0016_UP.contains("ux_transform_presets_name_lower"));
+        assert!(MIGRATION_0016_UP.contains("idx_transform_presets_created_at"));
+        assert!(MIGRATION_0016_UP.contains("ON DELETE SET NULL"));
+        assert!(MIGRATION_0016_DOWN.contains("DROP TABLE IF EXISTS transform_presets;"));
+        assert!(LIST_TRANSFORM_PRESETS_SQL.contains("FROM transform_presets"));
+        assert!(INSERT_TRANSFORM_PRESET_SQL.contains("INSERT INTO transform_presets"));
+        assert!(UPDATE_TRANSFORM_PRESET_SQL.contains("UPDATE transform_presets"));
+        assert!(DELETE_TRANSFORM_PRESET_SQL.contains("DELETE FROM transform_presets"));
     }
 
     #[test]

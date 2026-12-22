@@ -48,6 +48,7 @@ services:
       - ../migrations/0013_pipeline_failure_thresholds.up.sql:/docker-entrypoint-initdb.d/0013_pipeline_failure_thresholds.up.sql:ro
       - ../migrations/0014_pipeline_schedule_timezone.up.sql:/docker-entrypoint-initdb.d/0014_pipeline_schedule_timezone.up.sql:ro
       - ../migrations/0015_run_logs.up.sql:/docker-entrypoint-initdb.d/0015_run_logs.up.sql:ro
+      - ../migrations/0016_transform_presets.up.sql:/docker-entrypoint-initdb.d/0016_transform_presets.up.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${UNBAK_PG_USER:-unbak_dev} -d ${UNBAK_PG_DB:-unbak}"]
       interval: 5s

@@ -1,0 +1,236 @@
+import type {
+  ColumnAction,
+  FakeKind,
+  GeneralizeMode,
+  LogicalTypeParam,
+  PolicyColumnRule,
+  TransformParams,
+  TransformPresetRecord,
+} from '../api/types';
+
+export const FAKE_KINDS: readonly FakeKind[] = [
+  'first_name',
+  'last_name',
+  'full_name',
+  'email',
+  'phone',
+  'address',
+  'mrn',
+  'city',
+  'company',
+];
+
+export const SIMPLE_CAST_TYPES: readonly Extract<LogicalTypeParam, string>[] = [
+  'boolean',
+  'int8',
+  'int16',
+  'int32',
+  'int64',
+  'u_int8',
+  'float32',
+  'float64',
+  'utf8',
+  'large_utf8',
+  'binary',
+  'large_binary',
+  'date32',
+  'time64_nanosecond',
+  'timestamp_microsecond',
+  'timestamp_nanosecond',
+  'uuid',
+];
+
+export function actionSupportsKeyName(action: ColumnAction): boolean {
+  return action === 'tokenize' || action === 'fake' || action === 'date_shift';
+}
+
+export function actionHasConfigurableParams(action: ColumnAction): boolean {
+  return (
+    action === 'redact' ||
+    action === 'tokenize' ||
+    action === 'fake' ||
+    action === 'date_shift' ||
+    action === 'generalize' ||
+    action === 'cast'
+  );
+}
+
+export function formatFakeKind(kind: FakeKind): string {
+  switch (kind) {
+    case 'first_name':
+      return 'First name';
+    case 'last_name':
+      return 'Last name';
+    case 'full_name':
+      return 'Full name';
+    case 'email':
+      return 'Email';
+    case 'phone':
+      return 'Phone';
+    case 'address':
+      return 'Address';
+    case 'mrn':
+      return 'MRN';
+    case 'city':
+      return 'City';
+    case 'company':
+      return 'Company';
+  }
+}
+
+export function formatGeneralizeMode(mode: GeneralizeMode): string {
+  if (mode === 'zip3_safe_harbor') return 'ZIP3 Safe Harbor';
+  if (mode === 'year_only') return 'Year only';
+  return `Bucket(${mode.bucket})`;
+}
+
+export function formatLogicalTypeParam(target: LogicalTypeParam): string {
+  if (typeof target === 'string') return target;
+  if ('decimal' in target) {
+    return `decimal(${target.decimal.precision},${target.decimal.scale})`;
+  }
+  return `fixed_size_binary(${target.fixed_size_binary})`;
+}
+
+/**
+ * Strip fields from `params` that do not belong to `action`, returning `null` if empty.
+ */
+export function sanitizeTransformParamsForAction(
+  action: ColumnAction,
+  params: TransformParams | null | undefined,
+): TransformParams | null {
+  if (!params) return null;
+  const clean: TransformParams = {};
+  switch (action) {
+    case 'redact':
+      if (params.mask_char !== undefined && params.mask_char !== null) {
+        clean.mask_char = params.mask_char;
+      }
+      if (params.keep_last !== undefined && params.keep_last !== null) {
+        clean.keep_last = params.keep_last;
+      }
+      break;
+    case 'tokenize':
+      if (params.format_preserving !== undefined && params.format_preserving !== null) {
+        clean.format_preserving = params.format_preserving;
+      }
+      break;
+    case 'fake':
+      if (params.kind !== undefined && params.kind !== null) {
+        clean.kind = params.kind;
+      }
+      break;
+    case 'date_shift':
+      if (params.max_days !== undefined && params.max_days !== null) {
+        clean.max_days = params.max_days;
+      }
+      if (params.generalize_over_89 !== undefined && params.generalize_over_89 !== null) {
+        clean.generalize_over_89 = params.generalize_over_89;
+      }
+      break;
+    case 'generalize':
+      if (params.mode !== undefined && params.mode !== null) {
+        clean.mode = params.mode;
+      }
+      break;
+    case 'cast':
+      if (params.target_type !== undefined && params.target_type !== null) {
+        clean.target_type = params.target_type;
+      }
+      break;
+    case 'keep':
+    case 'drop':
+    case 'null':
+      return null;
+  }
+  return Object.keys(clean).length > 0 ? clean : null;
+}
+
+/**
+ * Concise summary string for the Parameters column pill in the Policy Editor table.
+ */
+export function summarizeColumnParams(
+  col: PolicyColumnRule,
+  presetsById?: ReadonlyMap<string, TransformPresetRecord>,
+): string {
+  const params = col.transform_params;
+  switch (col.action) {
+    case 'tokenize': {
+      const modeLabel = params?.format_preserving ? 'FPE' : 'Standard';
+      return col.key_name ? `${col.key_name} · ${modeLabel}` : modeLabel;
+    }
+    case 'redact': {
+      const maskChar = params?.mask_char ?? '*';
+      const keepLast = params?.keep_last ?? 4;
+      return `Mask '${maskChar}' · Last ${keepLast}`;
+    }
+    case 'fake': {
+      const kindLabel = params?.kind ? formatFakeKind(params.kind) : 'Auto';
+      return col.key_name ? `${col.key_name} · ${kindLabel}` : kindLabel;
+    }
+    case 'date_shift': {
+      const parts: string[] = [];
+      if (params?.max_days !== undefined && params.max_days !== null) {
+        parts.push(`±${params.max_days}d`);
+      } else {
+        parts.push('±180d');
+      }
+      if (params?.generalize_over_89) {
+        parts.push('Age > 89');
+      }
+      if (col.key_name && parts.length < 2) {
+        parts.unshift(col.key_name);
+      }
+      return parts.join(' · ');
+    }
+    case 'generalize': {
+      if (params?.mode) {
+        return formatGeneralizeMode(params.mode);
+      }
+      if (col.preset_id && presetsById?.has(col.preset_id)) {
+        return presetsById.get(col.preset_id)!.name;
+      }
+      return 'Auto';
+    }
+    case 'cast': {
+      return params?.target_type ? `Cast · ${formatLogicalTypeParam(params.target_type)}` : 'Auto';
+    }
+    case 'keep':
+    case 'drop':
+    case 'null':
+      return '—';
+  }
+}
+
+/**
+ * Human-readable description of explicit `transform_params` for approval diffs.
+ */
+export function formatTransformParamsForDiff(params: TransformParams | null | undefined): string[] {
+  if (!params) return [];
+  const parts: string[] = [];
+  if (params.mask_char !== undefined && params.mask_char !== null) {
+    parts.push(`mask_char=${params.mask_char}`);
+  }
+  if (params.keep_last !== undefined && params.keep_last !== null) {
+    parts.push(`keep_last=${params.keep_last}`);
+  }
+  if (params.format_preserving !== undefined && params.format_preserving !== null) {
+    parts.push(`fpe=${params.format_preserving}`);
+  }
+  if (params.kind !== undefined && params.kind !== null) {
+    parts.push(`kind=${params.kind}`);
+  }
+  if (params.max_days !== undefined && params.max_days !== null) {
+    parts.push(`max_days=${params.max_days}`);
+  }
+  if (params.generalize_over_89 !== undefined && params.generalize_over_89 !== null) {
+    parts.push(`over_89=${params.generalize_over_89}`);
+  }
+  if (params.mode !== undefined && params.mode !== null) {
+    parts.push(`mode=${formatGeneralizeMode(params.mode)}`);
+  }
+  if (params.target_type !== undefined && params.target_type !== null) {
+    parts.push(`target_type=${formatLogicalTypeParam(params.target_type)}`);
+  }
+  return parts;
+}

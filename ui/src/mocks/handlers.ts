@@ -41,6 +41,7 @@ import type {
   CreateRoleRequest,
   CreateSecretRequest,
   CreateSinkRequest,
+  CreateTransformPresetRequest,
   CreateUserRequest,
   DiscoveryJob,
   EventSeverity,
@@ -86,6 +87,8 @@ import type {
   TablePrivacySummary,
   TestConnectionRequest,
   TestSinkRequest,
+  TransformParams,
+  TransformPresetRecord,
   UnmaskSampleRequest,
   UpdateClassificationRulePackRequest,
   UpdateConnectionRequest,
@@ -96,6 +99,7 @@ import type {
   UpdateRoleRequest,
   UpdateSecretRequest,
   UpdateSinkRequest,
+  UpdateTransformPresetRequest,
   UpdateUserRequest,
   UserProfile,
 } from '../api/types';
@@ -132,6 +136,7 @@ import {
   resolveEffectivePermissions,
   toProfile,
   validatePolicyDefinition,
+  validateTransformParams,
   type MockPqcKeyRuntime,
   type MockState,
 } from './data';
@@ -154,6 +159,7 @@ interface MockStateSyncSnapshot {
   schemaChanges: MockState['schemaChanges'];
   suggestions: MockState['suggestions'];
   rulePacks: MockState['rulePacks'];
+  transformPresets: MockState['transformPresets'];
   policies: MockState['policies'];
   policyVersions: MockState['policyVersions'];
   approvals: MockState['approvals'];
@@ -216,6 +222,10 @@ function serializeStateSync(): MockStateSyncSnapshot {
         required_types: [...(r.required_types ?? [])],
       })),
     })),
+    transformPresets: state.transformPresets.map((p) => ({
+      ...p,
+      transform_params: p.transform_params ? { ...p.transform_params } : null,
+    })),
     policies: state.policies.map((p) => ({ ...p })),
     policyVersions: state.policyVersions.map((pv) => ({ ...pv })),
     approvals: state.approvals.map((a) => ({ ...a })),
@@ -269,6 +279,9 @@ function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
   if (Array.isArray(snap.rulePacks)) {
     state.rulePacks = snap.rulePacks;
   }
+  if (Array.isArray(snap.transformPresets)) {
+    state.transformPresets = snap.transformPresets;
+  }
   state.policies = snap.policies;
   state.policyVersions = snap.policyVersions;
   state.approvals = snap.approvals;
@@ -317,6 +330,9 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   policy_version_submitted: 'approvals',
   policy_version_approved: 'approvals',
   policy_version_rejected: 'approvals',
+  transform_preset_created: 'policies',
+  transform_preset_updated: 'policies',
+  transform_preset_deleted: 'policies',
   pipeline_created: 'pipelines',
   pipeline_updated: 'pipelines',
   pipeline_deleted: 'pipelines',
@@ -4558,6 +4574,16 @@ export const handlers: HttpHandler[] = [
         throw validation(`duplicate column \`${col.column}\` in table_rule.columns`);
       }
       seenColumns.add(col.column);
+      const paramProblem = validateTransformParams(
+        col.action,
+        null,
+        col.classification,
+        col.transform_params,
+        `column \`${col.column}\``,
+      );
+      if (paramProblem) {
+        throw validation(paramProblem);
+      }
     }
 
     const targetColumns: PolicyColumnRule[] = body.column
@@ -4687,6 +4713,7 @@ export const handlers: HttpHandler[] = [
         entityType,
         effectiveKeyName ?? 'ephemeral-preview-key',
         inputs,
+        colRule.transform_params ?? null,
       );
 
       return {
@@ -4977,6 +5004,177 @@ export const handlers: HttpHandler[] = [
       total_recommendations: recommendationGroups.reduce((acc, g) => acc + g.column_count, 0),
     };
     return summary;
+  }),
+
+  // ---- Transform presets ----
+  route('get', '/transform-presets', ({ caller }) => {
+    requirePermission(caller, 'catalog:read');
+    return state.transformPresets.map((p) => ({
+      ...p,
+      transform_params: p.transform_params ? { ...p.transform_params } : null,
+    }));
+  }),
+  route(
+    'post',
+    '/transform-presets',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'policies:author');
+      const body = await jsonBody<CreateTransformPresetRequest>(request);
+      const name = body.name?.trim() ?? '';
+      if (!name) throw validation('transform preset name must be non-empty');
+      if (name.length > 128) throw validation('transform preset name exceeds 128 characters');
+      const description = body.description?.trim() ?? '';
+      if (description.length > 512) {
+        throw validation('transform preset description exceeds 512 characters');
+      }
+      const keyName = body.key_name?.trim() || null;
+      const paramProblem = validateTransformParams(
+        body.action,
+        null,
+        null,
+        body.transform_params,
+        `transform preset \`${name}\``,
+      );
+      if (paramProblem) throw validation(paramProblem);
+      if (state.transformPresets.some((p) => p.name.toLowerCase() === name.toLowerCase())) {
+        throw conflict(`transform preset \`${name}\` already exists`);
+      }
+      const now = new Date().toISOString();
+      const created: TransformPresetRecord = {
+        id: nextMockId(MOCK_ID_KIND.transformPreset),
+        name,
+        description,
+        action: body.action,
+        key_name: keyName,
+        transform_params: body.transform_params ? { ...body.transform_params } : null,
+        built_in: false,
+        created_by: caller.id,
+        updated_by: caller.id,
+        created_at: now,
+        updated_at: now,
+      };
+      state.transformPresets.push(created);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'transform_preset.create',
+        resource_kind: 'transform_preset',
+        resource_id: created.id,
+        metadata: { name: created.name, action: created.action },
+      });
+      emitMockEvent(caller, {
+        kind: 'transform_preset_created',
+        resourceKind: 'transform_preset',
+        resourceId: created.id,
+        summary: `${caller.username} created transform preset "${created.name}"`,
+        severity: 'info',
+      });
+      return {
+        ...created,
+        transform_params: created.transform_params ? { ...created.transform_params } : null,
+      };
+    },
+    { status: 201 },
+  ),
+  route('patch', '/transform-presets/{id}', async ({ params, request, caller }) => {
+    requirePermission(caller, 'policies:author');
+    const id = params.id ?? '';
+    const existing = state.transformPresets.find((p) => p.id === id);
+    if (!existing) throw notFound('transform_preset', id);
+    if (existing.built_in) {
+      throw forbidden(`built-in transform preset \`${existing.name}\` is read-only`);
+    }
+    const body = await jsonBody<UpdateTransformPresetRequest>(request);
+    const nextName =
+      body.name !== undefined && body.name !== null ? body.name.trim() : existing.name;
+    if (!nextName) throw validation('transform preset name must be non-empty');
+    if (nextName.length > 128) throw validation('transform preset name exceeds 128 characters');
+    const nextDesc =
+      body.description !== undefined && body.description !== null
+        ? body.description.trim()
+        : existing.description;
+    if (nextDesc.length > 512) {
+      throw validation('transform preset description exceeds 512 characters');
+    }
+    const nextAction = body.action ?? existing.action;
+    const nextKeyName =
+      body.key_name !== undefined ? body.key_name?.trim() || null : (existing.key_name ?? null);
+    const nextParams =
+      body.transform_params !== undefined
+        ? body.transform_params
+          ? { ...body.transform_params }
+          : null
+        : (existing.transform_params ?? null);
+
+    const paramProblem = validateTransformParams(
+      nextAction,
+      null,
+      null,
+      nextParams,
+      `transform preset \`${nextName}\``,
+    );
+    if (paramProblem) throw validation(paramProblem);
+    if (
+      state.transformPresets.some(
+        (p) => p.id !== existing.id && p.name.toLowerCase() === nextName.toLowerCase(),
+      )
+    ) {
+      throw conflict(`transform preset \`${nextName}\` already exists`);
+    }
+    existing.name = nextName;
+    existing.description = nextDesc;
+    existing.action = nextAction;
+    existing.key_name = nextKeyName;
+    existing.transform_params = nextParams;
+    existing.updated_by = caller.id;
+    existing.updated_at = new Date().toISOString();
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'transform_preset.update',
+      resource_kind: 'transform_preset',
+      resource_id: existing.id,
+      metadata: { name: existing.name, action: existing.action },
+    });
+    emitMockEvent(caller, {
+      kind: 'transform_preset_updated',
+      resourceKind: 'transform_preset',
+      resourceId: existing.id,
+      summary: `${caller.username} updated transform preset "${existing.name}"`,
+      severity: 'info',
+    });
+    return {
+      ...existing,
+      transform_params: existing.transform_params ? { ...existing.transform_params } : null,
+    };
+  }),
+  route('delete', '/transform-presets/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'policies:author');
+    const id = params.id ?? '';
+    const idx = state.transformPresets.findIndex((p) => p.id === id);
+    if (idx === -1) throw notFound('transform_preset', id);
+    const existing = state.transformPresets[idx];
+    if (!existing) throw notFound('transform_preset', id);
+    if (existing.built_in) {
+      throw forbidden(`built-in transform preset \`${existing.name}\` cannot be deleted`);
+    }
+    state.transformPresets.splice(idx, 1);
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'transform_preset.delete',
+      resource_kind: 'transform_preset',
+      resource_id: existing.id,
+      metadata: { name: existing.name },
+    });
+    emitMockEvent(caller, {
+      kind: 'transform_preset_deleted',
+      resourceKind: 'transform_preset',
+      resourceId: existing.id,
+      summary: `${caller.username} deleted transform preset "${existing.name}"`,
+      severity: 'info',
+    });
+    return { id: existing.id, deleted: true };
   }),
 
   // --- schema drift ledger --------------------------------------------------------------------
@@ -6555,10 +6753,21 @@ function mockTransformSamples(
   entityType: string,
   keyName: string,
   inputs: readonly string[],
+  params: TransformParams | null = null,
 ): PreviewSamplePair[] {
   const lt = logicalType.toLowerCase();
   const col = column.toLowerCase();
   const fakeNames = ['Avery Chen', 'Jordan Patel', 'Morgan Ellis', 'Casey Brooks', 'Riley Shaw'];
+  const fakeFirst = ['Avery', 'Jordan', 'Morgan', 'Casey', 'Riley'];
+  const fakeLast = ['Chen', 'Patel', 'Ellis', 'Brooks', 'Shaw'];
+  const fakeCities = ['Springfield', 'Riverdale', 'Oakridge', 'Fairview', 'Cedarville'];
+  const fakeCompanies = [
+    'Northwind Health',
+    'Solstice Labs',
+    'Meridian Care',
+    'Harbor Systems',
+    'Summit Analytics',
+  ];
 
   return inputs.map((input, idx) => {
     switch (action) {
@@ -6568,11 +6777,17 @@ function mockTransformSamples(
       case 'null':
         return { input, output: null };
       case 'redact': {
+        const maskChar = params?.mask_char ?? '*';
         const chars = Array.from(input);
-        const keep = chars.length <= 4 ? 0 : 4;
-        const maskEnd = chars.length - keep;
+        const keep =
+          params?.keep_last !== undefined && params.keep_last !== null
+            ? Math.min(params.keep_last, chars.length)
+            : chars.length <= 4
+              ? 0
+              : 4;
+        const maskEnd = Math.max(0, chars.length - keep);
         const masked = chars
-          .map((ch, i) => (i < maskEnd && /[a-zA-Z0-9]/.test(ch) ? '*' : ch))
+          .map((ch, i) => (i < maskEnd && /[a-zA-Z0-9]/.test(ch) ? maskChar : ch))
           .join('');
         return { input, output: masked };
       }
@@ -6581,17 +6796,75 @@ function mockTransformSamples(
           `${policyId}|${keyName}|${tableRef}|${column}|${input}`,
           12,
         );
+        if (params?.format_preserving) {
+          let cursor = 0;
+          const preserved = Array.from(input)
+            .map((ch) => {
+              const byte = Number.parseInt(
+                digest.slice((cursor % 6) * 2, (cursor % 6) * 2 + 2),
+                16,
+              );
+              cursor += 1;
+              if (ch >= '0' && ch <= '9') return String(byte % 10);
+              if (ch >= 'A' && ch <= 'Z') return String.fromCharCode(65 + (byte % 26));
+              if (ch >= 'a' && ch <= 'z') return String.fromCharCode(97 + (byte % 26));
+              return ch;
+            })
+            .join('');
+          return { input, output: preserved };
+        }
         return { input, output: `tok_${digest}` };
       }
       case 'date_shift': {
+        const maxDays = params?.max_days ?? 180;
+        const generalizeOver89 = params?.generalize_over_89 ?? false;
+        const yearMatch = /^(\d{4})-\d{2}-\d{2}/.exec(input);
+        if (generalizeOver89 && yearMatch) {
+          const year = Number.parseInt(yearMatch[1] ?? '2000', 10);
+          if (year <= 1937) {
+            return { input, output: `${year}-01-01` };
+          }
+        }
         const hex = deterministicHex(`${policyId}|${keyName}|${entityType}|${input}`, 8);
-        const raw = Number.parseInt(hex, 16) % 361;
-        const offsetDays = raw - 180 || 17;
+        const span = maxDays * 2 + 1;
+        const raw = Number.parseInt(hex, 16) % span;
+        const offsetDays = raw - maxDays || Math.min(17, maxDays);
         return { input, output: shiftIsoDate(input, offsetDays) };
       }
       case 'fake': {
         const hex = deterministicHex(`${policyId}|${keyName}|${entityType}|${column}|${input}`, 8);
         const num = Number.parseInt(hex, 16);
+        const kind = params?.kind;
+        if (kind === 'first_name') {
+          return { input, output: fakeFirst[(num + idx) % fakeFirst.length] ?? 'Avery' };
+        }
+        if (kind === 'last_name') {
+          return { input, output: fakeLast[(num + idx) % fakeLast.length] ?? 'Chen' };
+        }
+        if (kind === 'full_name') {
+          return { input, output: fakeNames[(num + idx) % fakeNames.length] ?? 'Avery Chen' };
+        }
+        if (kind === 'email') {
+          return { input, output: `user.${hex.slice(0, 6)}@synthetic.invalid` };
+        }
+        if (kind === 'phone') {
+          return { input, output: `555-01${String(num % 100).padStart(2, '0')}` };
+        }
+        if (kind === 'address') {
+          return { input, output: `${100 + (num % 899)} Oak St` };
+        }
+        if (kind === 'city') {
+          return { input, output: fakeCities[(num + idx) % fakeCities.length] ?? 'Springfield' };
+        }
+        if (kind === 'company') {
+          return {
+            input,
+            output: fakeCompanies[(num + idx) % fakeCompanies.length] ?? 'Northwind Health',
+          };
+        }
+        if (kind === 'mrn') {
+          return { input, output: `MRN-${String(100000 + (num % 899999))}` };
+        }
         if (lt.includes('int') || lt.includes('uint')) {
           return { input, output: String(100000 + (num % 899999)) };
         }
@@ -6604,6 +6877,27 @@ function mockTransformSamples(
         return { input, output: `SYN-${hex.slice(0, 8).toUpperCase()}` };
       }
       case 'generalize': {
+        const mode = params?.mode;
+        if (mode === 'zip3_safe_harbor') {
+          const digits = input.replace(/\D/g, '').slice(0, 3);
+          return {
+            input,
+            output: digits.length < 3 || LOW_POPULATION_ZIP3.has(digits) ? '000' : digits,
+          };
+        }
+        if (mode === 'year_only') {
+          const yearMatch = /^(\d{4})/.exec(input);
+          return { input, output: yearMatch ? (yearMatch[1] ?? input) : input };
+        }
+        if (mode && typeof mode === 'object' && 'bucket' in mode) {
+          const width = Math.max(2, mode.bucket);
+          const num = Number.parseFloat(input);
+          if (!Number.isNaN(num)) {
+            const bucket = Math.floor(num / width) * width;
+            return { input, output: `${bucket}..${bucket + width - 1}` };
+          }
+          return { input, output: input };
+        }
         if (/^\d{5}(-\d{4})?$/.test(input) || col.includes('zip') || col.includes('postal')) {
           const digits = input.replace(/\D/g, '').slice(0, 3);
           return {

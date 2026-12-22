@@ -115,6 +115,10 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'classification_rule_pack_updated':
     case 'classification_rule_pack_deleted':
       return [opTarget(['classification-rules']), auditTarget()];
+    case 'transform_preset_created':
+    case 'transform_preset_updated':
+    case 'transform_preset_deleted':
+      return [opTarget(['transform-presets']), auditTarget()];
     case 'sample_unmasked':
       return [auditTarget()];
     case 'policy_created':

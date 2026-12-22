@@ -53,6 +53,7 @@ import {
   useSinks,
   useSnapshots,
   useSubmitPolicyVersion,
+  useTransformPresets,
   useUpdatePolicy,
 } from '../api/hooks';
 import type {
@@ -70,10 +71,12 @@ import type {
   SchemaChange,
   TableMode,
   TargetMode,
+  TransformPresetRecord,
 } from '../api/types';
 import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
 import { ColumnPreviewDrawer } from '../components/ColumnPreviewDrawer';
+import { TransformPresetDrawer } from '../components/TransformPresetDrawer';
 import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
@@ -145,6 +148,11 @@ import { formatActorName, formatClassificationLabel } from '../lib/presentation'
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import type { AppRoute, PolicyPanel } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
+import {
+  actionSupportsKeyName,
+  sanitizeTransformParamsForAction,
+  summarizeColumnParams,
+} from '../lib/transformParams';
 
 const COLUMN_ACTIONS = POLICY_COLUMN_ACTIONS;
 const ROW_OVERRIDE_ACTIONS = POLICY_ROW_OVERRIDE_ACTIONS;
@@ -893,6 +901,13 @@ function PolicyVersionEditor({
     tableKey: string;
     column: string;
   } | null>(null);
+  const [paramTarget, setParamTarget] = useState<{
+    tableKey: string;
+    column: string;
+  } | null>(null);
+
+  const presetsQuery = useTransformPresets(true);
+  const transformPresets = useMemo(() => presetsQuery.data ?? [], [presetsQuery.data]);
 
   const dirty = editState !== null && editState.policyId === policy.id;
   const draft: PolicyDefinition = useMemo(
@@ -1561,8 +1576,15 @@ function PolicyVersionEditor({
     previewRule && (editorViewMode === 'all-columns' || previewTarget?.tableKey === activeKey)
       ? (previewRule.columns.find((c) => c.column === previewTarget?.column) ?? null)
       : null;
+  const activeParamColumn =
+    activeKey && activeRule && paramTarget?.tableKey === activeKey
+      ? (activeRule.columns.find((c) => c.column === paramTarget.column) ?? null)
+      : null;
+
+  const paramTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const handlePreviewColumnForTable = (targetTableKey: string, column: string) => {
+    setParamTarget(null);
     setPreviewTarget((prev) => {
       if (prev && prev.tableKey === targetTableKey && prev.column === column) {
         return null;
@@ -1576,6 +1598,27 @@ function PolicyVersionEditor({
     handlePreviewColumnForTable(activeKey, column);
   };
 
+  const handleConfigureColumn = (column: string, trigger?: HTMLButtonElement | null) => {
+    if (!activeKey) return;
+    setPreviewTarget(null);
+    setParamTarget((prev) => {
+      if (prev && prev.tableKey === activeKey && prev.column === column) {
+        paramTriggerRef.current = null;
+        return null;
+      }
+      paramTriggerRef.current = trigger ?? null;
+      return { tableKey: activeKey, column };
+    });
+  };
+
+  const handleCloseParams = useCallback(() => {
+    setParamTarget(null);
+    const trigger = paramTriggerRef.current;
+    paramTriggerRef.current = null;
+    if (trigger && trigger.isConnected) {
+      trigger.focus();
+    }
+  }, []);
   const handleClosePreview = useCallback(() => {
     setPreviewTarget(null);
   }, []);
@@ -2769,7 +2812,10 @@ function PolicyVersionEditor({
               previewColumn={activePreviewColumn?.column ?? null}
               atRiskOnly={atRiskOnly}
               atRiskColumnNames={activeAtRiskColumns}
+              activeParamColumn={activeParamColumn?.column ?? null}
+              transformPresets={transformPresets}
               onPreviewColumn={handlePreviewColumn}
+              onConfigureColumn={handleConfigureColumn}
               onOpenKeys={onOpenKeys}
               onDeleteRowRule={(nextRule, ruleLabel) =>
                 deleteRowRule(activeKey, nextRule, ruleLabel)
@@ -2796,6 +2842,36 @@ function PolicyVersionEditor({
           tableRule={previewRule}
           columnRule={activePreviewColumn}
           onClose={handleClosePreview}
+        />
+      )}
+
+      {activeRule && activeParamColumn && (
+        <TransformPresetDrawer
+          key={`${policy.id}:${activeKey}:${activeParamColumn.column}`}
+          policyId={policy.id}
+          snapshotId={snapshot?.id ?? null}
+          environment={policy.environment}
+          tableRule={activeRule}
+          columnRule={activeParamColumn}
+          presets={transformPresets}
+          editable={editable}
+          canAuthor={canAuthor}
+          canPreview={canPreview}
+          onUpdateColumn={(patch) =>
+            update((tables) =>
+              tables.map((t) =>
+                tableKey(t) === activeKey
+                  ? {
+                      ...t,
+                      columns: t.columns.map((c) =>
+                        c.column === activeParamColumn.column ? { ...c, ...patch } : c,
+                      ),
+                    }
+                  : t,
+              ),
+            )
+          }
+          onClose={handleCloseParams}
         />
       )}
 
@@ -2852,7 +2928,10 @@ interface TableRuleEditorProps {
   previewColumn: string | null;
   atRiskOnly?: boolean;
   atRiskColumnNames?: ReadonlySet<string>;
+  activeParamColumn: string | null;
+  transformPresets: readonly TransformPresetRecord[];
   onPreviewColumn?: (column: string) => void;
+  onConfigureColumn?: (column: string, trigger?: HTMLButtonElement | null) => void;
   onOpenKeys?: () => void;
   onDeleteRowRule?: (next: PolicyTableRule, ruleLabel: string) => void;
   onChange: (next: PolicyTableRule) => void;
@@ -2878,6 +2957,7 @@ interface BulkColumnActionBarProps {
   onBulkAllow: () => void;
   onBulkDeny: () => void;
   onBulkApply: () => void;
+  beforeApplyControls?: ReactNode;
   extraControls?: ReactNode;
 }
 
@@ -2894,6 +2974,7 @@ function BulkColumnActionBar({
   onBulkAllow,
   onBulkDeny,
   onBulkApply,
+  beforeApplyControls,
   extraControls,
 }: BulkColumnActionBarProps) {
   return (
@@ -2949,7 +3030,7 @@ function BulkColumnActionBar({
           </option>
         ))}
       </Select>
-      {bulkAction === 'tokenize' && (
+      {bulkAction !== UNCHANGED && actionSupportsKeyName(bulkAction) && (
         <TextInput
           aria-label="Bulk key name"
           disabled={!editable || selectedCount === 0}
@@ -2959,6 +3040,7 @@ function BulkColumnActionBar({
           className="w-36 rounded-md px-2 py-1 text-xs font-mono"
         />
       )}
+      {beforeApplyControls}
       <button
         type="button"
         disabled={!canApplyBulkAttributes}
@@ -2982,19 +3064,27 @@ function TableRuleEditor({
   previewColumn,
   atRiskOnly = false,
   atRiskColumnNames,
+  activeParamColumn,
+  transformPresets,
   onPreviewColumn,
+  onConfigureColumn,
   onOpenKeys,
   onDeleteRowRule,
   onChange,
 }: TableRuleEditorProps) {
   const announce = useLiveAnnounce();
   const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const { hasPermission } = useSession();
-  const canReadKeys = hasPermission('keys:read');
-  const keysQuery = useKeys(canReadKeys);
-  const tokenizationKeys = useMemo(
-    () => (keysQuery.data ?? []).filter((k) => k.purpose === 'tokenization'),
-    [keysQuery.data],
+  const presetsById = useMemo(
+    () => new Map(transformPresets.map((p) => [p.id, p])),
+    [transformPresets],
+  );
+  const builtInPresets = useMemo(
+    () => transformPresets.filter((p) => p.built_in),
+    [transformPresets],
+  );
+  const customPresets = useMemo(
+    () => transformPresets.filter((p) => !p.built_in),
+    [transformPresets],
   );
   const [filter, setFilter] = useState('');
   const [classificationFilter, setClassificationFilter] = useState<ClassificationFilterValue>('');
@@ -3004,6 +3094,7 @@ function TableRuleEditor({
   const [selectedColumns, setSelectedColumns] = useState<Set<string>>(() => new Set());
   const [bulkClassification, setBulkClassification] = useState<BulkClassificationValue>(UNCHANGED);
   const [bulkAction, setBulkAction] = useState<BulkActionValue>(UNCHANGED);
+  const [bulkPresetId, setBulkPresetId] = useState<string>(UNCHANGED);
   const [bulkKeyName, setBulkKeyName] = useState('');
 
   const [ruleKind, setRuleKind] = useState<'exclude_when' | 'when'>('exclude_when');
@@ -3227,28 +3318,56 @@ function TableRuleEditor({
   };
 
   const canApplyBulkAttributes =
-    editable && selectedCount > 0 && (bulkClassification !== UNCHANGED || bulkAction !== UNCHANGED);
+    editable &&
+    selectedCount > 0 &&
+    (bulkClassification !== UNCHANGED || bulkAction !== UNCHANGED || bulkPresetId !== UNCHANGED);
 
   const applyBulkAttributes = () => {
     if (!canApplyBulkAttributes) return;
     const targetSet = new Set(visibleSelectedNames);
     const trimmedKey = bulkKeyName.trim();
+    const chosenPreset =
+      bulkPresetId !== UNCHANGED ? (presetsById.get(bulkPresetId) ?? null) : null;
     const existingByName = new Map(rule.columns.map((c) => [c.column, c]));
 
     const updatedExisting = rule.columns.map((col) => {
       if (!targetSet.has(col.column)) return col;
-      const nextAction = bulkAction !== UNCHANGED ? bulkAction : col.action;
       const nextClassification =
         bulkClassification !== UNCHANGED ? asLabel(bulkClassification) : col.classification;
+      if (chosenPreset) {
+        const nextAction = chosenPreset.action;
+        const nextKeyName = chosenPreset.key_name
+          ? chosenPreset.key_name
+          : actionSupportsKeyName(nextAction)
+            ? (col.key_name ?? null)
+            : null;
+        return {
+          ...col,
+          action: nextAction,
+          classification: nextClassification,
+          key_name: nextKeyName,
+          transform_params: chosenPreset.transform_params
+            ? (JSON.parse(
+                JSON.stringify(chosenPreset.transform_params),
+              ) as PolicyColumnRule['transform_params'])
+            : null,
+          preset_id: chosenPreset.id,
+        };
+      }
+      const nextAction = bulkAction !== UNCHANGED ? bulkAction : col.action;
       const next: PolicyColumnRule = {
         ...col,
         action: nextAction,
         classification: nextClassification,
       };
-      if (bulkAction === 'tokenize') {
-        next.key_name = trimmedKey || col.key_name || null;
-      } else if (bulkAction !== UNCHANGED) {
-        next.key_name = null;
+      if (bulkAction !== UNCHANGED) {
+        next.transform_params = sanitizeTransformParamsForAction(nextAction, col.transform_params);
+        next.preset_id = null;
+        if (actionSupportsKeyName(nextAction)) {
+          next.key_name = trimmedKey || col.key_name || null;
+        } else {
+          next.key_name = null;
+        }
       }
       return next;
     });
@@ -3260,6 +3379,21 @@ function TableRuleEditor({
         bulkClassification !== UNCHANGED
           ? asLabel(bulkClassification)
           : asLabel(catalogLabelByName.get(name));
+      if (chosenPreset) {
+        additions.push({
+          column: name,
+          action: chosenPreset.action,
+          classification: nextClassification,
+          key_name: chosenPreset.key_name ?? null,
+          transform_params: chosenPreset.transform_params
+            ? (JSON.parse(
+                JSON.stringify(chosenPreset.transform_params),
+              ) as PolicyColumnRule['transform_params'])
+            : null,
+          preset_id: chosenPreset.id,
+        });
+        continue;
+      }
       const nextAction: ColumnAction =
         bulkAction !== UNCHANGED
           ? bulkAction
@@ -3269,7 +3403,7 @@ function TableRuleEditor({
         action: nextAction,
         classification: nextClassification,
       };
-      if (nextAction === 'tokenize') {
+      if (actionSupportsKeyName(nextAction)) {
         added.key_name = trimmedKey || null;
       }
       additions.push(added);
@@ -3280,7 +3414,9 @@ function TableRuleEditor({
     pruneRuleColumn(nextColumns);
     onChange({ ...rule, columns: nextColumns });
     announce(
-      `Updated ${visibleSelectedNames.length} ${visibleSelectedNames.length === 1 ? 'column' : 'columns'}.`,
+      chosenPreset
+        ? `Applied preset "${chosenPreset.name}" to ${visibleSelectedNames.length} ${visibleSelectedNames.length === 1 ? 'column' : 'columns'}.`
+        : `Updated ${visibleSelectedNames.length} ${visibleSelectedNames.length === 1 ? 'column' : 'columns'}.`,
     );
   };
 
@@ -3525,13 +3661,49 @@ function TableRuleEditor({
             bulkClassification={bulkClassification}
             onChangeBulkClassification={setBulkClassification}
             bulkAction={bulkAction}
-            onChangeBulkAction={setBulkAction}
+            onChangeBulkAction={(next) => {
+              setBulkAction(next);
+              if (next !== UNCHANGED) setBulkPresetId(UNCHANGED);
+            }}
             bulkKeyName={bulkKeyName}
             onChangeBulkKeyName={setBulkKeyName}
             canApplyBulkAttributes={canApplyBulkAttributes}
             onBulkAllow={applyBulkAllow}
             onBulkDeny={applyBulkDeny}
             onBulkApply={applyBulkAttributes}
+            beforeApplyControls={
+              <Select
+                aria-label="Apply preset to selected columns"
+                disabled={!editable || selectedCount === 0}
+                value={bulkPresetId}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setBulkPresetId(next);
+                  if (next !== UNCHANGED) setBulkAction(UNCHANGED);
+                }}
+                className="rounded-md px-2 py-1 text-xs"
+              >
+                <option value={UNCHANGED}>Apply preset…</option>
+                {builtInPresets.length > 0 && (
+                  <optgroup label="Built-in presets">
+                    {builtInPresets.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {customPresets.length > 0 && (
+                  <optgroup label="Custom presets">
+                    {customPresets.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </Select>
+            }
           />
         </div>
 
@@ -3548,7 +3720,7 @@ function TableRuleEditor({
             aria-labelledby="column-rules-heading"
             aria-rowcount={visible.length > 0 ? visible.length + 1 : 2}
             aria-colcount={canPreview ? 7 : 6}
-            className={`${canPreview ? 'min-w-[694px]' : 'min-w-[630px]'} text-left text-xs`}
+            className={`${canPreview ? 'min-w-[718px]' : 'min-w-[654px]'} text-left text-xs`}
           >
             <div role="rowgroup" className="sticky top-0 z-10">
               <div
@@ -3556,8 +3728,8 @@ function TableRuleEditor({
                 aria-rowindex={1}
                 className={`grid ${
                   canPreview
-                    ? 'grid-cols-[36px_48px_minmax(130px,1fr)_136px_112px_144px_64px]'
-                    : 'grid-cols-[36px_48px_minmax(130px,1fr)_136px_112px_144px]'
+                    ? 'grid-cols-[36px_48px_minmax(130px,1fr)_136px_112px_168px_64px]'
+                    : 'grid-cols-[36px_48px_minmax(130px,1fr)_136px_112px_168px]'
                 } items-center border-b border-slate-200 bg-slate-50 px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-slate-500`}
               >
                 <div role="columnheader" aria-colindex={1}>
@@ -3584,7 +3756,7 @@ function TableRuleEditor({
                   Action
                 </div>
                 <div role="columnheader" aria-colindex={6}>
-                  Key name
+                  Parameters
                 </div>
                 {canPreview && (
                   <div role="columnheader" aria-colindex={7} className="text-center">
@@ -3615,6 +3787,7 @@ function TableRuleEditor({
                   const { name, catalogLabel, rule: col } = item;
                   const selected = isRowSelected(name);
                   const isPreviewing = previewColumn === name;
+                  const isConfiguring = activeParamColumn === name;
                   return (
                     <div
                       key={name}
@@ -3631,10 +3804,12 @@ function TableRuleEditor({
                       }}
                       className={`grid ${
                         canPreview
-                          ? 'grid-cols-[36px_48px_minmax(130px,1fr)_136px_112px_144px_64px]'
-                          : 'grid-cols-[36px_48px_minmax(130px,1fr)_136px_112px_144px]'
+                          ? 'grid-cols-[36px_48px_minmax(130px,1fr)_136px_112px_168px_64px]'
+                          : 'grid-cols-[36px_48px_minmax(130px,1fr)_136px_112px_168px]'
                       } items-center border-b border-slate-100 px-3 ${
-                        selected || isPreviewing ? 'bg-indigo-50/70' : 'hover:bg-slate-50/90'
+                        selected || isPreviewing || isConfiguring
+                          ? 'bg-indigo-50/70'
+                          : 'hover:bg-slate-50/90'
                       }`}
                     >
                       <div role="cell" aria-colindex={1}>
@@ -3668,7 +3843,7 @@ function TableRuleEditor({
                         role="cell"
                         aria-colindex={3}
                         className={`pr-2 min-w-0 flex items-center gap-1.5 ${
-                          isPreviewing ? 'font-semibold text-indigo-900' : ''
+                          isPreviewing || isConfiguring ? 'font-semibold text-indigo-900' : ''
                         }`}
                       >
                         <span className="font-mono truncate" title={name}>
@@ -3707,9 +3882,20 @@ function TableRuleEditor({
                             aria-label={`Action for ${name}`}
                             disabled={!editable}
                             value={col.action}
-                            onChange={(e) =>
-                              patchColumn(name, { action: e.target.value as ColumnAction })
-                            }
+                            onChange={(e) => {
+                              const nextAction = e.target.value as ColumnAction;
+                              patchColumn(name, {
+                                action: nextAction,
+                                key_name: actionSupportsKeyName(nextAction)
+                                  ? (col.key_name ?? null)
+                                  : null,
+                                transform_params: sanitizeTransformParamsForAction(
+                                  nextAction,
+                                  col.transform_params,
+                                ),
+                                preset_id: null,
+                              });
+                            }}
                             className="w-full rounded-md px-2 py-1 text-xs"
                           >
                             {COLUMN_ACTIONS.map((a) => (
@@ -3722,45 +3908,26 @@ function TableRuleEditor({
                           <span className="text-slate-500">denied</span>
                         )}
                       </div>
-                      <div role="cell" aria-colindex={6} className="min-w-0">
-                        {col && col.action === 'tokenize' ? (
-                          canReadKeys ? (
-                            <Select
-                              aria-label={`Key name for ${name}`}
-                              disabled={!editable}
-                              value={col.key_name ?? ''}
-                              onChange={(e) =>
-                                patchColumn(name, { key_name: e.target.value || null })
-                              }
-                              className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
-                            >
-                              <option value="">Select key…</option>
-                              {col.key_name &&
-                                !tokenizationKeys.some((k) => k.name === col.key_name) && (
-                                  <option value={col.key_name}>
-                                    {col.key_name} (unregistered)
-                                  </option>
-                                )}
-                              {tokenizationKeys.map((k) => (
-                                <option key={k.id} value={k.name}>
-                                  {k.name} (v{k.version})
-                                </option>
-                              ))}
-                            </Select>
-                          ) : (
-                            <TextInput
-                              aria-label={`Key name for ${name}`}
-                              disabled={!editable}
-                              value={col.key_name ?? ''}
-                              onChange={(e) =>
-                                patchColumn(name, { key_name: e.target.value || null })
-                              }
-                              placeholder="patient-token-key"
-                              className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
-                            />
-                          )
+                      <div role="cell" aria-colindex={6} className="pr-2 min-w-0">
+                        {col ? (
+                          <button
+                            type="button"
+                            aria-label={`Configure parameters for ${name}`}
+                            aria-pressed={isConfiguring}
+                            title={summarizeColumnParams(col, presetsById)}
+                            onClick={(e) => onConfigureColumn?.(name, e.currentTarget)}
+                            className={`inline-flex max-w-full items-center truncate rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                              isConfiguring
+                                ? 'border-indigo-300 bg-indigo-100 text-indigo-950'
+                                : 'border-slate-200 bg-slate-100 text-slate-700 hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-900'
+                            }`}
+                          >
+                            <span className="truncate">
+                              {summarizeColumnParams(col, presetsById)}
+                            </span>
+                          </button>
                         ) : (
-                          <span className="text-slate-400" aria-hidden="true">
+                          <span className="text-slate-500" aria-hidden="true">
                             —
                           </span>
                         )}
