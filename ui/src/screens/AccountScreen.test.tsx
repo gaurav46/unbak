@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -8,8 +8,12 @@ import { renderAppAs } from '../test/renderApp';
 import {
   buildCurlExampleSnippet,
   buildTokenFileSnippet,
+  escapePosixSingleQuoted,
   formatExpiry,
+  isViteDevProxyUrl,
+  resolveDefaultServerUrl,
   validateServerUrl,
+  validateWorkerPath,
 } from './AccountScreen';
 
 describe('AccountScreen', () => {
@@ -202,6 +206,9 @@ describe('AccountScreen', () => {
       expect(
         within(banner).queryByRole('button', { name: /copy worker snippet/i }),
       ).not.toBeInTheDocument();
+      expect(within(banner).queryByLabelText(/kek file path/i)).not.toBeInTheDocument();
+      expect(within(banner).queryByLabelText(/allowed backup directory/i)).not.toBeInTheDocument();
+      expect(within(banner).queryByTestId('worker-command-preview')).not.toBeInTheDocument();
       const notice = within(banner).getByTestId('worker-permission-notice');
       expect(notice).toHaveTextContent(/unbak-worker/i);
       expect(notice).toHaveTextContent(/runs:execute/i);
@@ -533,5 +540,176 @@ describe('AccountScreen', () => {
       ok: true,
       url: 'https://10.0.0.5:8443',
     });
+  });
+
+  it('resolves default Server URL from VITE_WORKER_SERVER_URL, Vite dev proxy fallback, or production origin', () => {
+    expect(
+      resolveDefaultServerUrl({
+        envServerUrl: 'https://control-plane.example.com/',
+        isDev: true,
+        windowOrigin: 'http://localhost:5173',
+      }),
+    ).toBe('https://control-plane.example.com');
+
+    expect(
+      resolveDefaultServerUrl({
+        envServerUrl: 'http://127.0.0.1:9090///',
+        isDev: false,
+        windowOrigin: 'https://console.example.com',
+      }),
+    ).toBe('http://127.0.0.1:9090');
+
+    expect(
+      resolveDefaultServerUrl({
+        envServerUrl: '',
+        isDev: true,
+        windowOrigin: 'http://localhost:5173',
+      }),
+    ).toBe('http://127.0.0.1:8080');
+
+    expect(
+      resolveDefaultServerUrl({
+        envServerUrl: '',
+        isDev: true,
+        windowOrigin: 'http://127.0.0.1:5173',
+      }),
+    ).toBe('http://127.0.0.1:8080');
+
+    expect(
+      resolveDefaultServerUrl({
+        envServerUrl: '',
+        isDev: false,
+        windowOrigin: 'https://console.example.com',
+      }),
+    ).toBe('https://console.example.com');
+
+    // Non-loopback or non-5173 origins are preserved even in dev mode, and invalid env overrides fall back.
+    expect(
+      resolveDefaultServerUrl({
+        envServerUrl: 'http://unbak.example.com',
+        isDev: false,
+        windowOrigin: 'https://console.example.com',
+      }),
+    ).toBe('https://console.example.com');
+
+    expect(isViteDevProxyUrl('http://localhost:5173')).toBe(true);
+    expect(isViteDevProxyUrl('http://127.0.0.1:5173')).toBe(true);
+    expect(isViteDevProxyUrl('http://[::1]:5173')).toBe(true);
+    expect(isViteDevProxyUrl('http://127.0.0.1:8080')).toBe(false);
+    expect(isViteDevProxyUrl('https://unbak.example.com:5173')).toBe(false);
+  });
+
+  it('validates worker path inputs and applies safe POSIX single-quote escaping to worker snippets', () => {
+    expect(validateWorkerPath('', 'KEK file path')).toEqual({ ok: true, value: null });
+    expect(validateWorkerPath('   ', 'KEK file path')).toEqual({ ok: true, value: null });
+    expect(validateWorkerPath('  .dev-secrets/kek.json  ', 'KEK file path')).toEqual({
+      ok: true,
+      value: '.dev-secrets/kek.json',
+    });
+    expect(validateWorkerPath('/tmp/kek\nrm -rf /', 'KEK file path')).toMatchObject({ ok: false });
+    expect(validateWorkerPath('\r\n/tmp/kek.json', 'KEK file path')).toMatchObject({ ok: false });
+    expect(validateWorkerPath('/tmp/kek\t.json', 'KEK file path')).toMatchObject({ ok: false });
+    expect(validateWorkerPath('/tmp/kek\0.json', 'KEK file path')).toMatchObject({ ok: false });
+
+    expect(escapePosixSingleQuoted(".dev-secrets/bob's kek.json")).toBe(
+      "'.dev-secrets/bob'\\''s kek.json'",
+    );
+
+    expect(
+      buildTokenFileSnippet('unbak_pqt_test', 'http://127.0.0.1:8080', {
+        kekFile: "/opt/unbak/team's/kek.json",
+        allowedBackupDir: '/var/lib/unbak/my backups/$(id)',
+      }),
+    ).toBe(
+      "printf '%s\\n' 'unbak_pqt_test' > ~/.unbak-token && chmod 600 ~/.unbak-token && unbak-worker --server-url 'http://127.0.0.1:8080' --token-file ~/.unbak-token --kek-file '/opt/unbak/team'\\''s/kek.json' --allowed-backup-dir '/var/lib/unbak/my backups/$(id)'",
+    );
+
+    expect(
+      buildTokenFileSnippet('unbak_pqt_test', 'http://127.0.0.1:8080', {
+        kekFile: '.dev-secrets/kek.json',
+        allowedBackupDir: null,
+      }),
+    ).toBe(
+      "printf '%s\\n' 'unbak_pqt_test' > ~/.unbak-token && chmod 600 ~/.unbak-token && unbak-worker --server-url 'http://127.0.0.1:8080' --token-file ~/.unbak-token --kek-file '.dev-secrets/kek.json'",
+    );
+  });
+
+  it('updates live worker command preview, empty-field hints, Vite proxy warning, and clipboard output', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    renderAppAs('riley.operator', 'account');
+    await screen.findByText('nightly-iceberg-ci');
+
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
+    await user.type(within(dialog).getByLabelText(/token name/i), 'worker-flags-test');
+    await user.click(within(dialog).getByRole('button', { name: /^create token$/i }));
+
+    const banner = await screen.findByTestId('one-time-token-banner');
+    const revealedValue = within(banner).getByTestId('revealed-token-value').textContent ?? '';
+    const serverUrlInput = within(banner).getByLabelText(/server url/i);
+    const kekInput = within(banner).getByLabelText(/kek file path/i);
+    const backupDirInput = within(banner).getByLabelText(/allowed backup directory/i);
+
+    // Initially empty paths show fail-closed hints and omit both flags from the live preview.
+    expect(banner).toHaveTextContent(/omits --kek-file.*UNBAK_KEK_FILE/i);
+    expect(banner).toHaveTextContent(
+      /omits --allowed-backup-dir.*local \.bak discovery and local iceberg probes fail closed/i,
+    );
+    const previewRegion = within(banner).getByRole('region', { name: 'Worker command preview' });
+    expect(previewRegion).toHaveAttribute('tabindex', '0');
+    const preview = within(previewRegion).getByTestId('worker-command-preview');
+    expect(preview).toHaveTextContent(
+      buildTokenFileSnippet('unbak_pqt_...', window.location.origin),
+    );
+    expect(preview.textContent).not.toContain('--kek-file');
+    expect(preview.textContent).not.toContain('--allowed-backup-dir');
+
+    // Entering a local Vite dev port shows a non-blocking warning while keeping copy enabled.
+    await user.clear(serverUrlInput);
+    await user.type(serverUrlInput, 'http://localhost:5173');
+    expect(within(banner).getByTestId('vite-proxy-warning')).toHaveTextContent(
+      /port 5173 routes through the vite dev proxy/i,
+    );
+    expect(within(banner).getByRole('button', { name: /^copy worker snippet$/i })).toBeEnabled();
+
+    // Switch to direct local control plane and fill both paths (including single quote + space).
+    await user.clear(serverUrlInput);
+    await user.type(serverUrlInput, 'http://127.0.0.1:8080');
+    expect(within(banner).queryByTestId('vite-proxy-warning')).not.toBeInTheDocument();
+
+    await user.type(kekInput, ".dev-secrets/dev's-kek.json");
+    await user.type(backupDirInput, '/var/lib/unbak/my backups');
+
+    const expectedPreview = buildTokenFileSnippet('unbak_pqt_...', 'http://127.0.0.1:8080', {
+      kekFile: ".dev-secrets/dev's-kek.json",
+      allowedBackupDir: '/var/lib/unbak/my backups',
+    });
+    const expectedClipboard = buildTokenFileSnippet(revealedValue, 'http://127.0.0.1:8080', {
+      kekFile: ".dev-secrets/dev's-kek.json",
+      allowedBackupDir: '/var/lib/unbak/my backups',
+    });
+    expect(within(banner).getByTestId('worker-command-preview')).toHaveTextContent(expectedPreview);
+
+    await user.click(within(banner).getByRole('button', { name: /^copy worker snippet$/i }));
+    expect(writeText).toHaveBeenLastCalledWith(expectedClipboard);
+
+    // Control characters in a path input reject worker snippet copy while keeping curl and token copy enabled.
+    fireEvent.change(kekInput, { target: { value: '/tmp/kek\x07.json' } });
+    expect(kekInput).toHaveAttribute('aria-invalid', 'true');
+    expect(within(banner).getByRole('alert')).toHaveTextContent(
+      /must not contain control characters or newlines/i,
+    );
+    expect(within(banner).getByTestId('worker-command-preview')).toHaveTextContent(
+      /fix the validation errors above/i,
+    );
+    expect(within(banner).getByRole('button', { name: /^copy worker snippet$/i })).toBeDisabled();
+    expect(within(banner).getByRole('button', { name: /^copy curl example$/i })).toBeEnabled();
+    expect(within(banner).getByRole('button', { name: /^copy token$/i })).toBeEnabled();
   });
 });

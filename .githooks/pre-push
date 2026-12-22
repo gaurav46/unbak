@@ -227,6 +227,13 @@ if [ "$check_ui_api_schema" -eq 1 ]; then
 fi
 
 if [ "$check_ui" -eq 1 ]; then
+    echo "pre-push: running UI unused-code check..."
+    if ! (cd ui && npm run check:unused); then
+        echo "pre-push: UI unused-code check failed." >&2
+        echo "Remove unused UI code/exports and re-run: (cd ui && npm run check:unused)" >&2
+        exit 1
+    fi
+
     echo "pre-push: running UI typecheck..."
     if ! (cd ui && npm run typecheck); then
         echo "pre-push: UI typecheck failed." >&2

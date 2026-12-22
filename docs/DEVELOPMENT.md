@@ -15,7 +15,7 @@ propose* a change read [CONTRIBUTING.md](../CONTRIBUTING.md).
 | Git | 2.42 or newer (any version with SHA-256 repository support) | Cloning. This repository uses **SHA-256 object IDs** |
 | [rustup](https://rustup.rs) | any | Installs the pinned Rust toolchain from `rust-toolchain.toml` (Rust `1.100.1`, edition 2024, with `rustfmt` and `clippy`) |
 | `cargo-deny` | 0.22.x | Licence and advisory checks (`cargo deny check`) |
-| Node.js | 26 (with npm; CI and the compose `ui` service use 26, and 22 LTS also works) | `ui/` (`npm run format:check`, `lint`, `typecheck`, `test`, `build`, `test:e2e`) |
+| Node.js | 26 (with npm; CI and the compose `ui` service use 26, and 22 LTS also works) | `ui/` (`npm run format:check`, `lint`, `check:unused`, `typecheck`, `test`, `build`, `test:e2e`) |
 | Playwright Chromium | installed via `cd ui && npx playwright install --with-deps chromium` | Running the CI-enforced Playwright E2E suite (`npm run test:e2e`) locally |
 | Docker | recent, with Compose v2 | Local Postgres/ClickHouse/object store, the backup factory and `smoke_*` integration tests |
 | Python | 3.10 or newer (standard library for factory/deck; PyYAML / `python3-yaml` for Helm & workflow checks) | The backup factory (`testdata/factory/generate.py`), deck build, `deploy/helm/verify_render.py`, and `.github/scripts/` |
@@ -212,9 +212,12 @@ permission (`Operator` or `Admin` role); accounts without `runs:execute` (such a
 but worker lease routes return HTTP 403.
 
 You can mint a long-lived named personal API token from **Account Settings** (`/account`) in the
-console UI (which provides a copyable `--server-url` and `--token-file` command for eligible users;
-the server URL must use `https://` unless it is a loopback address such as `127.0.0.1` or `localhost`),
-or locally log in as the bootstrap admin (short-lived session token; log in again when it expires):
+console UI, which provides a live `unbak-worker` command preview and copyable snippet for eligible
+users (`runs:execute`) with configurable `--server-url` (defaulting to `http://127.0.0.1:8080` in
+Vite dev mode, or `VITE_WORKER_SERVER_URL` when set; non-loopback hosts must use `https://`),
+`--token-file`, optional `--kek-file` (for secret-backed probes when `UNBAK_KEK_FILE` is not set),
+and optional `--allowed-backup-dir` (for local `.bak` discovery and local Iceberg probes), or
+locally log in as the bootstrap admin (short-lived session token; log in again when it expires):
 
 ```bash
 jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login | jq -r .access_token > .dev-secrets/worker-token && chmod 0600 .dev-secrets/worker-token
@@ -276,6 +279,10 @@ rewriting:
 VITE_USE_MOCKS=false VITE_API_PROXY_TARGET=http://127.0.0.1:8080 npm run dev
 ```
 
+When running the UI in Vite dev mode on loopback port `5173`, Account Settings defaults the
+copyable worker `--server-url` to `http://127.0.0.1:8080` instead of the Vite proxy origin; set
+`VITE_WORKER_SERVER_URL` to override that default.
+
 If you change the server's API, regenerate both OpenAPI copies and the UI types (never edit
 `ui/src/api/generated/schema.ts` by hand):
 
@@ -330,27 +337,31 @@ curl -fsS http://127.0.0.1:8080/healthz
 
 The first start compiles the server and worker (a few minutes) in a one-shot `unbak-build`
 container, into a Docker volume rather than your `target/`. The server bootstraps the `admin` and
-`approver` users from `admin-password` and `approver-password`. A one-shot `worker-secrets` container then logs in as `admin` and hands the
-worker its bearer token and a copy of the KEK, so there is no token to create by hand. The worker
-runs the built binary as a non-root user with a read-only filesystem and no capabilities. The UI
-is on <http://localhost:5173> (for remote hosts, use HTTPS or forward the port with
+`approver` users from `admin-password` and `approver-password`. A one-shot `worker-secrets` container stages copies of the KEK and the
+bootstrap admin password (mode `0400`, owned by the worker's uid, and clearing any stale `token`
+file from older volumes) so there is no token to create by hand. The worker runs the built binary
+as a non-root user with a read-only filesystem, no capabilities, and `restart: unless-stopped`,
+authenticating in credential mode (`--username` and `--password-file`). The UI is on
+<http://localhost:5173> (for remote hosts, use HTTPS or forward the port with
 `ssh -L 5173:localhost:5173 <host>` and open <http://localhost:5173>, since browsers disable
 `crypto.subtle` on non-localhost HTTP).
 
 The server keeps its state and sessions in memory, so restarting `unbak-server` (or letting the
-12-hour session expire) invalidates the static `--token-file` staged for `unbak-worker`. In
-static-token mode (`--token-file`, used by Docker Compose), `unbak-worker` retries transient
-transport errors, HTTP 429, and HTTP 5xx responses with bounded backoff capped at 5 seconds, and
-exits immediately with a non-zero exit code (logging the HTTP status code) on unrecoverable HTTP 401
-(expired token or server restart) or HTTP 403 (missing `runs:execute` permission). In credential
-mode (`--username` and `--password-file`), `unbak-worker` automatically re-authenticates once via
-`POST /api/auth/login` on HTTP 401 and continues polling when re-login succeeds, exiting non-zero
-immediately only if re-login fails with a 4xx status, if HTTP 401 repeats after refresh, or on
-HTTP 403. After changing Rust code, restarting `unbak-server`, or when the Compose worker has
-stopped, rebuild and recreate the app services so `worker-secrets` mints a fresh token:
+12-hour session expire) invalidates existing sessions. Because Docker Compose runs `unbak-worker`
+in credential mode (`--username` and `--password-file`) with `restart: unless-stopped`, the worker
+automatically re-authenticates once via `POST /api/auth/login` on HTTP 401 and continues polling
+when re-login succeeds (exiting non-zero immediately only if re-login fails with a 4xx status, if
+HTTP 401 repeats after refresh, or on HTTP 403). If `unbak-server` stays unavailable longer than
+the login retry budget, Docker restarts `unbak-worker` automatically until the server returns — no
+manual 4-service `--force-recreate` recovery is needed. In static-token mode (`--token-file`, for
+standalone or remote workers using personal API tokens), `unbak-worker` retries transient transport
+errors, HTTP 429, and HTTP 5xx responses with bounded backoff capped at 5 seconds, and exits
+immediately with a non-zero exit code (logging the HTTP status code) on unrecoverable HTTP 401 or
+HTTP 403 (missing `runs:execute` permission). After changing Rust code, rebuild and restart the app
+services (add `worker-secrets` only if you changed `.dev-secrets/`):
 
 ```bash
-docker compose -f deploy/docker-compose.yml --profile app --profile ui up -d --force-recreate unbak-build unbak-server worker-secrets unbak-worker
+docker compose -f deploy/docker-compose.yml --profile app --profile ui up -d --force-recreate unbak-build unbak-server unbak-worker
 ```
 
 Pass the same `--profile` flags to `down`, or the app and UI containers keep running:
@@ -399,7 +410,7 @@ cargo test -p source-mssql-bak --test v1_features -- some_test_name
 For quick UI iteration before running the full CI UI suite (which also runs `npm run test:e2e`):
 
 ```bash
-cd ui && npm run format:check && npm run lint && npm run typecheck && npm test && npm run build
+cd ui && npm run format:check && npm run lint && npm run check:unused && npm run typecheck && npm test && npm run build
 ```
 
 ### 6.2 Synthetic backups (the factory)
@@ -473,7 +484,7 @@ If you edited `docs/deck/source/`, rebuild the deck and commit the result (CI ch
 python3 docs/deck/build.py
 ```
 
-Check doc-sync contracts (`.github/CODEOWNERS` paths, UI screen inventory and screen counts in `ui/README.md`, plan docs, and deck slides, classification labels, RBAC permissions, realtime event kinds, superseded engine/crate terms, deploy toolchain pins, stale probe wording, and documented `unbak-server` / `unbak-worker` CLI flags) the way CI does:
+Check doc-sync contracts (`.github/CODEOWNERS` paths, UI screen inventory and screen counts in `ui/README.md`, plan docs, and deck slides, classification labels, RBAC permissions, realtime event kinds, superseded engine/crate terms, deploy toolchain pins, stale probe wording, documented `unbak-server` / `unbak-worker` CLI flags, and UI CI commands across `.github/workflows/ci.yml`, `ui/package.json`, `docs/ci.md`, and `ui/README.md`) the way CI does:
 
 ```bash
 python3 .github/scripts/check_doc_sync.py
@@ -506,11 +517,11 @@ git config core.hooksPath .githooks
 The hooks run automatically during normal Git workflows:
 - `pre-commit`: checks staged Rust formatting (`cargo fmt --all --check` for workspace and `fuzz/`), `ui/` formatting and lint (`npm run format:check && npm run lint`), `docs/deck/unbak-plan.html` freshness when `docs/deck/source/` is staged, `deploy/dev` Python unit tests (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) when `deploy/dev/*.py` files are staged, doc-sync contracts (`python3 .github/scripts/check_doc_sync.py`) when watched code, docs, or `.github/CODEOWNERS` are staged, and offline Markdown links (`lychee --offline --no-progress`, required) when `.md` files are staged.
 - `commit-msg`: verifies non-merge commits include a DCO `Signed-off-by:` trailer (`git commit -s`).
-- `pre-push`: runs path-scoped static checks before pushing — `python3 .github/scripts/check_ignored_tests.py` when Rust or workflow/script files change (requires only `python3`, without PyYAML, for Rust-only pushes); workspace `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo deny --all-features --locked check`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`; `fuzz/` `cargo clippy` and `cargo deny` (including when root `Cargo.toml`/`Cargo.lock`, `rust-toolchain.toml`, `clippy.toml`, `crates/*/Cargo.toml`, or fuzz path-dependent crates change); non-mutating UI OpenAPI schema verification against `ui/src/api/generated/schema.ts` when `ui/src/api/openapi.json`, `ui/src/api/generated/schema.ts`, `ui/package.json`, or `ui/package-lock.json` change (remediate with `(cd ui && npm run gen:api)`) and `(cd ui && npm run typecheck)`; `python3 .github/scripts/check_release_version.py` when `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`, `.github/scripts/check_release_version.py`, or workflow files change (requires only `python3` for manifest-only changes); `.github/scripts/` workflow and container-pin policy checks and unit tests (requires `python3` and PyYAML); `python3 .github/scripts/check_toolchain_sync.py` when `rust-toolchain.toml`, `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, `.github/workflows/*`, or `.github/scripts/*` change (requires `python3` and PyYAML); `docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` when `deploy/docker-compose.yml` changes (requires Docker with the Compose v2 plugin); and `python3 deploy/helm/verify_render.py` when `deploy/helm/*`, `crates/unbak-server/src/main.rs`, or `crates/unbak-worker/src/main.rs` change (requires `python3`, PyYAML, and `helm`/`HELM_BIN`).
+- `pre-push`: runs path-scoped static checks before pushing — `python3 .github/scripts/check_ignored_tests.py` when Rust or workflow/script files change (requires only `python3`, without PyYAML, for Rust-only pushes); workspace `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo deny --all-features --locked check`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`; `fuzz/` `cargo clippy` and `cargo deny` (including when root `Cargo.toml`/`Cargo.lock`, `rust-toolchain.toml`, `clippy.toml`, `crates/*/Cargo.toml`, or fuzz path-dependent crates change); non-mutating UI OpenAPI schema verification against `ui/src/api/generated/schema.ts` when `ui/src/api/openapi.json`, `ui/src/api/generated/schema.ts`, `ui/package.json`, or `ui/package-lock.json` change (remediate with `(cd ui && npm run gen:api)`), `(cd ui && npm run check:unused)`, and `(cd ui && npm run typecheck)`; `python3 .github/scripts/check_release_version.py` when `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`, `.github/scripts/check_release_version.py`, or workflow files change (requires only `python3` for manifest-only changes); `.github/scripts/` workflow and container-pin policy checks and unit tests (requires `python3` and PyYAML); `python3 .github/scripts/check_toolchain_sync.py` when `rust-toolchain.toml`, `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, `.github/workflows/*`, or `.github/scripts/*` change (requires `python3` and PyYAML); `docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` when `deploy/docker-compose.yml` changes (requires Docker with the Compose v2 plugin); and `python3 deploy/helm/verify_render.py` when `deploy/helm/*`, `crates/unbak-server/src/main.rs`, or `crates/unbak-worker/src/main.rs` change (requires `python3`, PyYAML, and `helm`/`HELM_BIN`).
 
 Run the canonical CI-enforced checks in [AGENTS.md](../AGENTS.md#checks-before-every-pr) and
 [ci.md#pre-pr-verification-commands](ci.md#pre-pr-verification-commands) (Rust fmt/clippy/test/doc,
-`cargo deny`, UI `gen:api:check`/`format:check`/`lint`/`typecheck`/`test`/`build`/`test:e2e`,
+`cargo deny`, UI `gen:api:check`/`format:check`/`lint`/`check:unused`/`typecheck`/`test`/`build`/`test:e2e`,
 `docs/deck/build.py`, `python3 .github/scripts/check_doc_sync.py`,
 `lychee --offline --no-progress './**/*.md'`, `python3 deploy/helm/verify_render.py`, and
 `python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`), sign off

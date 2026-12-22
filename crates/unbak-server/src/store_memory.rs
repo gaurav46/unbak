@@ -562,6 +562,10 @@ pub const MAX_ACTIVE_DISCOVERY_JOBS: usize = 256;
 /// evicted once reached).
 pub const MAX_DISCOVERY_JOBS: usize = 1_024;
 
+/// Expiration window (in seconds) after which an unleased `Pending` discovery job is reaped so a
+/// connection cannot stay wedged when no worker is connected.
+pub const DISCOVERY_JOB_PENDING_TTL_SECS: i64 = 300;
+
 /// Documented cap on concurrently active (`pending` or `leased`) worker probe jobs.
 pub const MAX_ACTIVE_PROBE_JOBS: usize = 256;
 
@@ -2224,6 +2228,101 @@ impl StoreInner {
             };
             self.probe_jobs.remove(&evict_id);
         }
+    }
+
+    fn has_expired_pending_discovery_job(&self, now: Timestamp) -> bool {
+        let cutoff = now - SignedDuration::from_secs(DISCOVERY_JOB_PENDING_TTL_SECS);
+        self.pending_discovery_jobs
+            .first()
+            .is_some_and(|&(created_at, _)| created_at <= cutoff)
+    }
+
+    fn reap_expired_pending_discovery_jobs(&mut self, now: Timestamp) -> Vec<DiscoveryJob> {
+        let cutoff = now - SignedDuration::from_secs(DISCOVERY_JOB_PENDING_TTL_SECS);
+        let expired: Vec<(Timestamp, Uuid)> = self
+            .pending_discovery_jobs
+            .range(..=(cutoff, Uuid::max()))
+            .copied()
+            .collect();
+        let mut reaped = Vec::with_capacity(expired.len());
+        for (created_at, job_id) in expired {
+            self.pending_discovery_jobs.remove(&(created_at, job_id));
+            let Some((connection_id, updated)) =
+                self.discovery_jobs.get_mut(&job_id).and_then(|job| {
+                    if job.status != DiscoveryJobStatus::Pending {
+                        return None;
+                    }
+                    job.status = DiscoveryJobStatus::Failed;
+                    job.lease_expires_at = None;
+                    job.error_detail = Some(
+                        "Discovery scan expired after 300s waiting for an active unbak-worker."
+                            .to_owned(),
+                    );
+                    job.finished_at = Some(now);
+                    Some((job.connection_id, job.clone()))
+                })
+            else {
+                continue;
+            };
+            self.mark_discovery_job_terminal(job_id, connection_id, created_at, None);
+            reaped.push(updated);
+        }
+        reaped
+    }
+
+    fn build_connections_overview(&self) -> Vec<ConnectionOverview> {
+        self.connections
+            .values()
+            .map(|conn| {
+                let snapshots = self
+                    .snapshots_by_connection
+                    .get(&conn.id)
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter_map(|(_, snap_id)| self.snapshots.get(snap_id).cloned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let discovery_jobs = self
+                    .discovery_jobs_by_connection
+                    .get(&conn.id)
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .rev()
+                            .filter_map(|(_, job_id)| self.discovery_jobs.get(job_id).cloned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                ConnectionOverview {
+                    connection: conn.clone(),
+                    snapshots,
+                    discovery_jobs,
+                }
+            })
+            .collect()
+    }
+
+    fn list_discovery_jobs_for_connection(&self, connection_id: Uuid) -> Result<Vec<DiscoveryJob>> {
+        if !self.connections.contains_key(&connection_id) {
+            return Err(ServerError::NotFound {
+                resource: "connection",
+                id: connection_id.to_string(),
+            });
+        }
+        let jobs = self
+            .discovery_jobs_by_connection
+            .get(&connection_id)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .rev()
+                    .filter_map(|(_, job_id)| self.discovery_jobs.get(job_id).cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(jobs)
     }
 
     fn count_snapshot_schema_changes(&self, snapshot_id: Uuid) -> (u32, u32) {
@@ -4132,39 +4231,16 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn list_connections_overview(&self) -> Result<Vec<ConnectionOverview>> {
-        let guard = self.read()?;
-        Ok(guard
-            .connections
-            .values()
-            .map(|conn| {
-                let snapshots = guard
-                    .snapshots_by_connection
-                    .get(&conn.id)
-                    .map(|entries| {
-                        entries
-                            .iter()
-                            .filter_map(|(_, snap_id)| guard.snapshots.get(snap_id).cloned())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let discovery_jobs = guard
-                    .discovery_jobs_by_connection
-                    .get(&conn.id)
-                    .map(|entries| {
-                        entries
-                            .iter()
-                            .rev()
-                            .filter_map(|(_, job_id)| guard.discovery_jobs.get(job_id).cloned())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                ConnectionOverview {
-                    connection: conn.clone(),
-                    snapshots,
-                    discovery_jobs,
-                }
-            })
-            .collect())
+        let now = Timestamp::now();
+        {
+            let guard = self.read()?;
+            if !guard.has_expired_pending_discovery_job(now) {
+                return Ok(guard.build_connections_overview());
+            }
+        }
+        let mut guard = self.write()?;
+        let _ = guard.reap_expired_pending_discovery_jobs(now);
+        Ok(guard.build_connections_overview())
     }
 
     async fn get_connection(&self, connection_id: Uuid) -> Result<Connection> {
@@ -4406,14 +4482,37 @@ impl MetadataStore for InMemoryStore {
                     existing.name, policy_refs
                 )));
             }
-            if guard
-                .active_discovery_by_connection
-                .contains_key(&connection_id)
-            {
-                return Err(ServerError::Conflict(format!(
-                    "connection `{}` has 1 active discovery job(s) and cannot be deleted",
-                    existing.name
-                )));
+            let now = Timestamp::now();
+            let _ = guard.reap_expired_pending_discovery_jobs(now);
+            if let Some(&active_job_id) = guard.active_discovery_by_connection.get(&connection_id) {
+                let active_status = guard
+                    .discovery_jobs
+                    .get(&active_job_id)
+                    .map(|job| (job.status, job.created_at, job.lease_expires_at));
+                match active_status {
+                    Some((DiscoveryJobStatus::Leased, _, _)) => {
+                        return Err(ServerError::Conflict(format!(
+                            "connection `{}` has 1 active discovery job(s) and cannot be deleted",
+                            existing.name
+                        )));
+                    }
+                    Some((DiscoveryJobStatus::Pending, created_at, old_exp)) => {
+                        if let Some(job) = guard.discovery_jobs.get_mut(&active_job_id) {
+                            job.status = DiscoveryJobStatus::Cancelled;
+                            job.lease_expires_at = None;
+                            job.finished_at = Some(now);
+                        }
+                        guard.mark_discovery_job_terminal(
+                            active_job_id,
+                            connection_id,
+                            created_at,
+                            old_exp,
+                        );
+                    }
+                    _ => {
+                        guard.active_discovery_by_connection.remove(&connection_id);
+                    }
+                }
             }
             guard.connections.remove(&connection_id);
             guard.remove_discovery_jobs_for_connection(connection_id);
@@ -5314,6 +5413,9 @@ impl MetadataStore for InMemoryStore {
                     id: connection_id.to_string(),
                 })?;
 
+            let now = Timestamp::now();
+            let _ = guard.reap_expired_pending_discovery_jobs(now);
+
             // Deduplicate active scans per connection (matches `ux_discovery_jobs_active_connection`).
             if guard
                 .active_discovery_by_connection
@@ -5374,25 +5476,100 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn list_discovery_jobs(&self, connection_id: Uuid) -> Result<Vec<DiscoveryJob>> {
-        let guard = self.read()?;
-        if !guard.connections.contains_key(&connection_id) {
-            return Err(ServerError::NotFound {
-                resource: "connection",
-                id: connection_id.to_string(),
-            });
+        let now = Timestamp::now();
+        {
+            let guard = self.read()?;
+            if !guard.has_expired_pending_discovery_job(now) {
+                return guard.list_discovery_jobs_for_connection(connection_id);
+            }
         }
-        let jobs = guard
-            .discovery_jobs_by_connection
-            .get(&connection_id)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .rev()
-                    .filter_map(|(_, job_id)| guard.discovery_jobs.get(job_id).cloned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(jobs)
+        let mut guard = self.write()?;
+        let _ = guard.reap_expired_pending_discovery_jobs(now);
+        guard.list_discovery_jobs_for_connection(connection_id)
+    }
+
+    async fn cancel_discovery_job(
+        &self,
+        actor: &AuthUser,
+        connection_id: Uuid,
+        job_id: Uuid,
+    ) -> Result<DiscoveryJob> {
+        self.audited_write(|guard| {
+            if !guard.connections.contains_key(&connection_id) {
+                return Err(ServerError::NotFound {
+                    resource: "connection",
+                    id: connection_id.to_string(),
+                });
+            }
+            let now = Timestamp::now();
+            let _ = guard.reap_expired_pending_discovery_jobs(now);
+            let (previous_status, lease_owner, old_exp, created_at, job) = {
+                let job = guard
+                    .discovery_jobs
+                    .get_mut(&job_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "discovery_job",
+                        id: job_id.to_string(),
+                    })?;
+                if job.connection_id != connection_id {
+                    return Err(ServerError::NotFound {
+                        resource: "discovery_job",
+                        id: job_id.to_string(),
+                    });
+                }
+                if !matches!(
+                    job.status,
+                    DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
+                ) {
+                    return Err(ServerError::Conflict(
+                        "discovery job is already finished and cannot be cancelled".to_owned(),
+                    ));
+                }
+                let previous_status = job.status;
+                let lease_owner = job.lease_owner.clone();
+                let old_exp = job.lease_expires_at;
+                let created_at = job.created_at;
+                job.status = DiscoveryJobStatus::Cancelled;
+                job.lease_expires_at = None;
+                job.finished_at = Some(now);
+                (
+                    previous_status,
+                    lease_owner,
+                    old_exp,
+                    created_at,
+                    job.clone(),
+                )
+            };
+            guard.mark_discovery_job_terminal(job_id, connection_id, created_at, old_exp);
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "discovery.cancel".to_owned(),
+                resource_kind: "discovery_job".to_owned(),
+                resource_id: job.id.to_string(),
+                metadata: json!({
+                    "connection_id": connection_id,
+                    "previous_status": previous_status,
+                    "lease_owner": lease_owner,
+                }),
+            };
+            Ok((job, audit_event))
+        })
+        .await
+    }
+
+    async fn reap_expired_pending_discovery_jobs(
+        &self,
+        now: Timestamp,
+    ) -> Result<Vec<DiscoveryJob>> {
+        {
+            let guard = self.read()?;
+            if !guard.has_expired_pending_discovery_job(now) {
+                return Ok(Vec::new());
+            }
+        }
+        let mut guard = self.write()?;
+        Ok(guard.reap_expired_pending_discovery_jobs(now))
     }
 
     async fn lease_next_discovery_job(
@@ -5417,6 +5594,7 @@ impl MetadataStore for InMemoryStore {
         }
 
         let mut guard = self.write()?;
+        let _ = guard.reap_expired_pending_discovery_jobs(now);
 
         let mut best: Option<(Timestamp, Uuid)> = guard.pending_discovery_jobs.first().copied();
         for &(_, candidate_id) in guard.discovery_lease_expiries.range(..=(now, Uuid::max())) {
@@ -18421,7 +18599,9 @@ mod tests {
                     expected_expiries.insert((exp, job.id));
                     assert_eq!(expected_active.insert(job.connection_id, job.id), None);
                 }
-                DiscoveryJobStatus::Completed | DiscoveryJobStatus::Failed => {
+                DiscoveryJobStatus::Completed
+                | DiscoveryJobStatus::Failed
+                | DiscoveryJobStatus::Cancelled => {
                     expected_terminal.insert(key);
                 }
             }
@@ -18781,14 +18961,8 @@ mod tests {
         }
         assert_discovery_indexes_consistent(&store);
 
-        // 3. Connection deletion rejects while active discovery job exists, then cleans up indexes once terminal.
-        let del_active_err = store
-            .delete_connection(&op, extra_conn.id)
-            .await
-            .expect_err("delete connection with active discovery job");
-        assert!(matches!(del_active_err, ServerError::Conflict(_)));
-        assert_discovery_indexes_consistent(&store);
-
+        // 3. Connection deletion rejects while a leased discovery job is active, then cleans up
+        // indexes once terminal.
         let leased = store
             .lease_next_discovery_job(
                 LeaseDiscoveryJobRequest {
@@ -18801,6 +18975,14 @@ mod tests {
             .expect("lease")
             .expect("job");
         assert_eq!(leased.job.id, newly_enqueued.id);
+
+        let del_active_err = store
+            .delete_connection(&op, extra_conn.id)
+            .await
+            .expect_err("delete connection with leased discovery job");
+        assert!(matches!(del_active_err, ServerError::Conflict(_)));
+        assert_discovery_indexes_consistent(&store);
+
         store
             .fail_discovery_job(
                 &op,
@@ -18826,6 +19008,191 @@ mod tests {
                     .discovery_jobs_by_connection
                     .contains_key(&extra_conn.id)
             );
+        }
+        assert_discovery_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn discovery_job_cancel_transitions_pending_and_leased_and_rejects_stale_worker() {
+        let store = InMemoryStore::new();
+        let op = mk_user(&store, "op-cancel", vec![Role::Operator]).await;
+        let conn = mk_discovery_connection(&store, &op, "disc-cancel-conn").await;
+
+        // 1. Cancel a pending job -> status becomes Cancelled, active slot cleared, audit logged.
+        let pending = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue pending");
+        let cancelled_pending = store
+            .cancel_discovery_job(&op, conn.id, pending.id)
+            .await
+            .expect("cancel pending");
+        assert_eq!(cancelled_pending.status, DiscoveryJobStatus::Cancelled);
+        assert!(cancelled_pending.finished_at.is_some());
+        assert!(cancelled_pending.lease_expires_at.is_none());
+        assert_discovery_indexes_consistent(&store);
+
+        // Cancelling an already-cancelled job returns 409 Conflict.
+        let double_cancel = store
+            .cancel_discovery_job(&op, conn.id, pending.id)
+            .await
+            .expect_err("double cancel must conflict");
+        assert!(matches!(double_cancel, ServerError::Conflict(_)));
+
+        // 2. Immediately enqueue a new scan, lease it, then cancel while leased.
+        let second = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("re-enqueue after cancel");
+        let leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "w-stale".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                second.created_at + SignedDuration::from_secs(1),
+            )
+            .await
+            .expect("lease second")
+            .expect("leased second");
+        assert_eq!(leased.job.id, second.id);
+
+        let cancelled_leased = store
+            .cancel_discovery_job(&op, conn.id, second.id)
+            .await
+            .expect("cancel leased");
+        assert_eq!(cancelled_leased.status, DiscoveryJobStatus::Cancelled);
+        assert!(cancelled_leased.lease_expires_at.is_none());
+        assert_discovery_indexes_consistent(&store);
+
+        // Stale worker heartbeat, complete, and fail callbacks are all rejected with 409 Conflict.
+        let hb_err = store
+            .heartbeat_discovery_job(
+                second.id,
+                HeartbeatDiscoveryJobRequest {
+                    worker_id: "w-stale".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                second.created_at + SignedDuration::from_secs(2),
+            )
+            .await
+            .expect_err("stale heartbeat must conflict");
+        assert!(matches!(hb_err, ServerError::Conflict(_)));
+
+        let comp_err = store
+            .complete_discovery_job(
+                &op,
+                second.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "w-stale".to_owned(),
+                    snapshot_key: "snap-stale".to_owned(),
+                    database_name: Some("db".to_owned()),
+                    backup_lsn: None,
+                    tables: vec![],
+                    suggestions: vec![],
+                },
+            )
+            .await
+            .expect_err("stale complete must conflict");
+        assert!(matches!(comp_err, ServerError::Conflict(_)));
+
+        let fail_err = store
+            .fail_discovery_job(
+                &op,
+                second.id,
+                FailDiscoveryJobRequest {
+                    worker_id: "w-stale".to_owned(),
+                    error_detail: "late failure".to_owned(),
+                },
+            )
+            .await
+            .expect_err("stale fail must conflict");
+        assert!(matches!(fail_err, ServerError::Conflict(_)));
+        assert_discovery_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn discovery_job_pending_ttl_reaper_expires_after_300s_and_unlocks_connection() {
+        let store = InMemoryStore::new();
+        let op = mk_user(&store, "op-ttl", vec![Role::Operator]).await;
+        let conn = mk_discovery_connection(&store, &op, "disc-ttl-conn").await;
+
+        let job = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue");
+
+        // Before 300s: not reaped.
+        let not_yet = store
+            .reap_expired_pending_discovery_jobs(
+                job.created_at + SignedDuration::from_secs(DISCOVERY_JOB_PENDING_TTL_SECS - 1),
+            )
+            .await
+            .expect("reap before ttl");
+        assert!(not_yet.is_empty());
+
+        // At 300s: reaped to Failed with timeout diagnostic and active slot unlocked.
+        let expired_at = job.created_at + SignedDuration::from_secs(DISCOVERY_JOB_PENDING_TTL_SECS);
+        let reaped = store
+            .reap_expired_pending_discovery_jobs(expired_at)
+            .await
+            .expect("reap at ttl");
+        assert_eq!(reaped.len(), 1);
+        assert_eq!(reaped[0].id, job.id);
+        assert_eq!(reaped[0].status, DiscoveryJobStatus::Failed);
+        assert_eq!(reaped[0].finished_at, Some(expired_at));
+        assert!(
+            reaped[0]
+                .error_detail
+                .as_deref()
+                .is_some_and(|d| d.contains("300s"))
+        );
+        assert_discovery_indexes_consistent(&store);
+
+        // Connection is immediately unlocked for a fresh scan.
+        let fresh = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue after expiry");
+        assert_eq!(fresh.status, DiscoveryJobStatus::Pending);
+
+        // Worker lease at `fresh.created_at + 300s` reaps the expired pending job instead of leasing it.
+        let leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "w-late".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                fresh.created_at + SignedDuration::from_secs(DISCOVERY_JOB_PENDING_TTL_SECS),
+            )
+            .await
+            .expect("lease after ttl");
+        assert!(leased.is_none());
+        assert_discovery_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn delete_connection_auto_cancels_pending_discovery_job_and_cleans_indexes() {
+        let store = InMemoryStore::new();
+        let op = mk_user(&store, "op-del-pend", vec![Role::Operator]).await;
+        let conn = mk_discovery_connection(&store, &op, "disc-del-pending-conn").await;
+
+        let job = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue");
+        assert_eq!(job.status, DiscoveryJobStatus::Pending);
+
+        let deleted = store
+            .delete_connection(&op, conn.id)
+            .await
+            .expect("delete connection with pending discovery job");
+        assert!(deleted.deleted);
+        {
+            let guard = store.read().expect("read");
+            assert!(!guard.discovery_jobs.contains_key(&job.id));
+            assert!(!guard.active_discovery_by_connection.contains_key(&conn.id));
+            assert!(!guard.discovery_jobs_by_connection.contains_key(&conn.id));
         }
         assert_discovery_indexes_consistent(&store);
     }

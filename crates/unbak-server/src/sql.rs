@@ -191,6 +191,14 @@ pub const MIGRATION_0016_UP: &str =
 pub const MIGRATION_0016_DOWN: &str =
     include_str!("../../../migrations/0016_transform_presets.down.sql");
 
+/// Embedded SQL for `migrations/0017_discovery_jobs_cancelled_status.up.sql`.
+pub const MIGRATION_0017_UP: &str =
+    include_str!("../../../migrations/0017_discovery_jobs_cancelled_status.up.sql");
+
+/// Embedded SQL for `migrations/0017_discovery_jobs_cancelled_status.down.sql`.
+pub const MIGRATION_0017_DOWN: &str =
+    include_str!("../../../migrations/0017_discovery_jobs_cancelled_status.down.sql");
+
 /// List all persisted custom workspace transform presets in deterministic creation order.
 pub const LIST_TRANSFORM_PRESETS_SQL: &str = r#"
 SELECT id, name, description, action, key_name, transform_params,
@@ -1005,6 +1013,12 @@ mod tests {
         assert!(INSERT_TRANSFORM_PRESET_SQL.contains("INSERT INTO transform_presets"));
         assert!(UPDATE_TRANSFORM_PRESET_SQL.contains("UPDATE transform_presets"));
         assert!(DELETE_TRANSFORM_PRESET_SQL.contains("DELETE FROM transform_presets"));
+
+        // Migration 0017: cancelled status for discovery_jobs.
+        assert!(MIGRATION_0017_UP.contains("discovery_jobs_status_check"));
+        assert!(MIGRATION_0017_UP.contains("'cancelled'"));
+        assert!(MIGRATION_0017_DOWN.contains("discovery_jobs_status_check"));
+        assert!(MIGRATION_0017_DOWN.contains("WHERE status = 'cancelled'"));
     }
 
     #[test]

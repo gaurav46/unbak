@@ -3071,12 +3071,12 @@ export const handlers: HttpHandler[] = [
         `connection \`${conn.name}\` cannot be deleted while ${policyCount} policy(ies) reference it`,
       );
     }
-    const activeDiscoveryCount = state.discoveryJobs.filter(
-      (j) => j.connection_id === id && (j.status === 'pending' || j.status === 'leased'),
+    const leasedDiscoveryCount = state.discoveryJobs.filter(
+      (j) => j.connection_id === id && j.status === 'leased',
     ).length;
-    if (activeDiscoveryCount > 0) {
+    if (leasedDiscoveryCount > 0) {
       throw conflict(
-        `connection \`${conn.name}\` cannot be deleted while ${activeDiscoveryCount} active discovery job(s) reference it`,
+        `connection \`${conn.name}\` cannot be deleted while ${leasedDiscoveryCount} active discovery job(s) reference it`,
       );
     }
     state.connections.splice(idx, 1);
@@ -3573,6 +3573,43 @@ export const handlers: HttpHandler[] = [
     return state.discoveryJobs
       .filter((j) => j.connection_id === id)
       .sort((a, b) => b.created_at.localeCompare(a.created_at));
+  }),
+  route('post', '/connections/{id}/discovery-jobs/{job_id}/cancel', async ({ params, caller }) => {
+    requirePermission(caller, 'connections:manage');
+    const id = params.id ?? '';
+    const jobId = params.job_id ?? '';
+    const conn = state.connections.find((c) => c.id === id);
+    if (!conn) throw notFound('connection', id);
+    const job = state.discoveryJobs.find((j) => j.id === jobId && j.connection_id === id);
+    if (!job) throw notFound('discovery_job', jobId);
+    if (job.status !== 'pending' && job.status !== 'leased') {
+      throw conflict('discovery job is already finished and cannot be cancelled');
+    }
+    const previousStatus = job.status;
+    job.status = 'cancelled';
+    job.lease_expires_at = null;
+    job.finished_at = new Date().toISOString();
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'discovery.cancel',
+      resource_kind: 'discovery_job',
+      resource_id: job.id,
+      metadata: {
+        connection_id: id,
+        previous_status: previousStatus,
+        lease_owner: job.lease_owner,
+      },
+    });
+    emitMockEvent(caller, {
+      kind: 'discovery_job_updated',
+      resourceKind: 'discovery_job',
+      resourceId: job.id,
+      parentId: id,
+      summary: `${caller.username} cancelled a snapshot discovery scan for "${conn.name}"`,
+      severity: 'warning',
+    });
+    return { ...job };
   }),
   route(
     'post',

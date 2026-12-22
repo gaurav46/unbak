@@ -49,7 +49,7 @@ and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes; no
 schema verification (`openapi-typescript` and `cmp -s` against `ui/src/api/generated/schema.ts`,
 remediated with `(cd ui && npm run gen:api)`) when `ui/src/api/openapi.json`,
 `ui/src/api/generated/schema.ts`, `ui/package.json`, or `ui/package-lock.json` change and
-`cd ui && npm run typecheck`; `.github/scripts/` workflow/container/release policy checks and unit
+`cd ui && npm run check:unused && npm run typecheck`; `.github/scripts/` workflow/container/release policy checks and unit
 tests; `python3 .github/scripts/check_toolchain_sync.py` on `rust-toolchain.toml`, `Cargo.toml`,
 `Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, or workflow/script changes;
 `docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` on
@@ -59,7 +59,7 @@ PR titles use Conventional Commits (CI checks this). Before pushing, run the can
 checks in [AGENTS.md](AGENTS.md#checks-before-every-pr) and
 [docs/ci.md#pre-pr-verification-commands](docs/ci.md#pre-pr-verification-commands)
 (Rust fmt/clippy/test/doc, fuzz fmt/clippy, `cargo deny`, UI checks including `npm run gen:api:check`,
-`npm run format:check`, lint, typecheck, tests, build, and Playwright E2E, Helm render verification,
+`npm run format:check`, lint, `npm run check:unused`, typecheck, tests, build, and Playwright E2E, Helm render verification,
 workflow/container pin, toolchain sync, manifest version, and `#[ignore]` policy checks
 (`check_workflow_timeouts.py`, `check_workflow_pins.py`, `check_container_pins.py`,
 `check_toolchain_sync.py`, `check_release_version.py`, `check_ignored_tests.py`),
