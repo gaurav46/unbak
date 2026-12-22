@@ -1431,6 +1431,25 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(await within(sourcesSection).findByText('local-clinical-bak')).toBeInTheDocument();
   });
 
+  it('renders snapshot action button wrappers with flex-wrap, min-w-0, and max-w-full without shrink-0', async () => {
+    renderAppAs('casey.admin', 'connections');
+
+    const inspectButton = await screen.findByRole('button', {
+      name: /inspect catalog of ClinicalDW_full_20261201\.bak/i,
+    });
+    const reviewButton = screen.getByRole('button', {
+      name: /review classifications of ClinicalDW_full_20261201\.bak/i,
+    });
+
+    const actionWrapper = inspectButton.parentElement;
+    expect(actionWrapper).not.toBeNull();
+    expect(actionWrapper).toBe(reviewButton.parentElement);
+    expect(actionWrapper).toHaveClass('flex', 'flex-wrap', 'min-w-0', 'max-w-full');
+    expect(actionWrapper).not.toHaveClass('shrink-0');
+    expect(inspectButton).toHaveClass('max-w-full');
+    expect(reviewButton).toHaveClass('max-w-full');
+  });
+
   it('fires 1 GET /connections and 0 per-connection refetches on edit, delete, and realtime events with N = 5 connections', async () => {
     const user = userEvent.setup();
     let connections: Connection[] = Array.from({ length: 5 }, (_, idx) => ({
