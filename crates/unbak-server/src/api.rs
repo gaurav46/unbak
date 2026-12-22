@@ -1876,6 +1876,25 @@ async fn cancel_discovery_job(
     ApiPath((connection_id, job_id)): ApiPath<(Uuid, Uuid)>,
 ) -> Result<Json<DiscoveryJob>> {
     user.require_permission(Permission::ConnectionsManage)?;
+    let reaped = state
+        .store
+        .reap_expired_pending_discovery_jobs(Timestamp::now())
+        .await?;
+    for expired in reaped {
+        state.events.publish(RealtimeEventDraft {
+            kind: RealtimeEventKind::DiscoveryJobUpdated,
+            actor_id: None,
+            actor_username: "system:scheduler".to_owned(),
+            actor_role: "system:scheduler".to_owned(),
+            resource_kind: "discovery_job".to_owned(),
+            resource_id: expired.id.to_string(),
+            parent_id: Some(expired.connection_id.to_string()),
+            route_context: None,
+            summary: "Discovery scan timed out waiting for an active worker".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Warning,
+        });
+    }
     let job = state
         .store
         .cancel_discovery_job(&user, connection_id, job_id)

@@ -279,7 +279,7 @@ export function useCancelDiscovery(connectionId: string) {
       apiCall('post', '/connections/{id}/discovery-jobs/{job_id}/cancel', {
         path: { id: connectionId, job_id: jobId },
       }),
-    onSuccess: () =>
+    onSettled: () =>
       queryClient.invalidateQueries({
         queryKey: ['connections', connectionId, 'discovery-jobs'],
       }),

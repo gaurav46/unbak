@@ -890,11 +890,14 @@ async fn cancel_discovery_job_enforces_rbac_emits_event_audits_and_unlocks_resca
     let mut rx = state.events.subscribe();
     let app = build_router(state);
 
+    let viewer_pass = format!("synth-vw-{}!Aa1", Uuid::new_v4());
+    let operator_pass = format!("synth-op-{}!Aa1", Uuid::new_v4());
+    let admin_pass = format!("synth-ad-{}!Aa1", Uuid::new_v4());
     let viewer_tok = create_and_login(
         &app,
         &store,
         "viewer.cancel",
-        "SyntheticPass!1234",
+        &viewer_pass,
         vec![Role::Viewer],
     )
     .await;
@@ -902,18 +905,12 @@ async fn cancel_discovery_job_enforces_rbac_emits_event_audits_and_unlocks_resca
         &app,
         &store,
         "operator.cancel",
-        "SyntheticPass!1234",
+        &operator_pass,
         vec![Role::Operator],
     )
     .await;
-    let admin_tok = create_and_login(
-        &app,
-        &store,
-        "admin.cancel",
-        "SyntheticPass!1234",
-        vec![Role::Admin],
-    )
-    .await;
+    let admin_tok =
+        create_and_login(&app, &store, "admin.cancel", &admin_pass, vec![Role::Admin]).await;
 
     let (status, conn_val) = send_json(
         &app,
@@ -1035,11 +1032,12 @@ async fn scheduler_tick_reaps_expired_pending_discovery_job_and_broadcasts_event
     let mut rx = events.subscribe();
     let app = build_router(state);
 
+    let operator_pass = format!("synth-op-{}!Aa1", Uuid::new_v4());
     let operator_tok = create_and_login(
         &app,
         &store,
         "operator.ttl",
-        "SyntheticPass!1234",
+        &operator_pass,
         vec![Role::Operator],
     )
     .await;

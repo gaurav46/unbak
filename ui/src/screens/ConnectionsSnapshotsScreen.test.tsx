@@ -855,6 +855,121 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(rescanCalls).toBe(1);
   });
 
+  it('clears cancelDiscovery error when triggering a subsequent scan', async () => {
+    const user = userEvent.setup();
+    const connId = '00000000-0000-4000-8002-000000000305';
+    const jobId = '00000000-0000-4000-8013-000000000305';
+    const createdAt = new Date(Date.now() - 42_000).toISOString();
+    let currentStatus: 'pending' | 'failed' = 'pending';
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'retry-postgres',
+              kind: 'postgres',
+              config: { host: 'db.example.com', port: 5432, database: 'prod' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: createdAt,
+            },
+            snapshots: [],
+            discovery_jobs: [
+              {
+                id: jobId,
+                connection_id: connId,
+                status: currentStatus,
+                requested_by: '00000000-0000-4000-8001-000000000001',
+                lease_owner: null,
+                lease_expires_at: null,
+                snapshot_id: null,
+                tables_discovered: 0,
+                suggestions_registered: 0,
+                error_detail: currentStatus === 'failed' ? 'timed out' : null,
+                created_at: createdAt,
+                started_at: null,
+                finished_at: currentStatus === 'failed' ? createdAt : null,
+              },
+            ],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, () =>
+        HttpResponse.json([
+          {
+            id: jobId,
+            connection_id: connId,
+            status: currentStatus,
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: null,
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: currentStatus === 'failed' ? 'timed out' : null,
+            created_at: createdAt,
+            started_at: null,
+            finished_at: currentStatus === 'failed' ? createdAt : null,
+          },
+        ]),
+      ),
+      http.post(`${API_BASE}/connections/:id/discovery-jobs/:jobId/cancel`, () => {
+        currentStatus = 'failed';
+        return HttpResponse.json(
+          {
+            error: {
+              code: 'conflict',
+              message: 'discovery job is already finished and cannot be cancelled',
+            },
+          },
+          { status: 409 },
+        );
+      }),
+      http.post(`${API_BASE}/connections/:id/discover`, () => {
+        currentStatus = 'pending';
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8013-000000000306',
+            connection_id: connId,
+            status: 'pending',
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: null,
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: null,
+            created_at: new Date().toISOString(),
+            started_at: null,
+            finished_at: null,
+          },
+          { status: 202 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    const cancelBtn = await screen.findByRole('button', { name: /cancel scan/i });
+    await user.click(cancelBtn);
+
+    expect(
+      await screen.findByText(/discovery job is already finished and cannot be cancelled/i),
+    ).toBeInTheDocument();
+
+    const scanBtn = await screen.findByRole('button', {
+      name: /scan for snapshots on retry-postgres/i,
+    });
+    await user.click(scanBtn);
+
+    await waitFor(() => {
+      expect(
+        screen.queryByText(/discovery job is already finished and cannot be cancelled/i),
+      ).not.toBeInTheDocument();
+    });
+  });
+
   it('exposes LoadingStatus with role="status" while connections, sinks, and snapshots load', async () => {
     server.use(
       http.get(`${API_BASE}/connections/overview`, async () => {

@@ -1164,6 +1164,16 @@ function ConnectionSnapshots({
     !Number.isNaN(Date.parse(latestJob.created_at)) &&
     nowMs - Date.parse(latestJob.created_at) >= WORKER_PENDING_TIMEOUT_MS;
 
+  const handleTriggerScan = () => {
+    cancelDiscovery.reset();
+    triggerDiscovery.mutate();
+  };
+
+  const handleCancelScan = (jobId: string) => {
+    triggerDiscovery.reset();
+    cancelDiscovery.mutate(jobId);
+  };
+
   return (
     <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4">
       <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
@@ -1192,7 +1202,7 @@ function ConnectionSnapshots({
             disabledReason="Scanning sources requires the Operator or Admin role."
             pending={isActiveJob || triggerDiscovery.isPending}
             pendingLabel="Scanning…"
-            onClick={() => triggerDiscovery.mutate()}
+            onClick={handleTriggerScan}
             aria-label={`Scan for snapshots on ${connection.name}`}
             className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
           >
@@ -1218,8 +1228,8 @@ function ConnectionSnapshots({
           canScan={canScan}
           isTriggering={triggerDiscovery.isPending}
           isCancelling={cancelDiscovery.isPending}
-          onRetry={() => triggerDiscovery.mutate()}
-          onCancel={() => cancelDiscovery.mutate(latestJob.id)}
+          onRetry={handleTriggerScan}
+          onCancel={() => handleCancelScan(latestJob.id)}
         />
       )}
       <AsyncSection
