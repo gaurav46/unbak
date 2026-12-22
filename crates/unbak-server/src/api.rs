@@ -41,9 +41,10 @@ use crate::models::{
     CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
     CreateConnectionRequest, CreateNotificationChannelRequest, CreatePipelineRequest,
     CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
-    CreateSinkRequest, CreateUserRequest, DeleteClassificationRulePackResponse,
-    DeleteConnectionResponse, DeleteNotificationChannelResponse, DeletePipelineResponse,
-    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
+    CreateSinkRequest, CreateTransformPresetRequest, CreateUserRequest,
+    DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
+    DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
     DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest,
     HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest, KeyMetadataResponse,
     LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
@@ -57,10 +58,11 @@ use crate::models::{
     RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
     RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
     SinkRecord, SourceSnapshot, StartRunRequest, TestConnectionRequest, TestSinkRequest,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest,
-    UpdateUserRequest, UpsertDocRequest, UserProfile,
+    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest,
+    UserProfile,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, replay_notification_delivery, send_test_notification,
@@ -514,6 +516,14 @@ pub fn build_router(mut state: AppState) -> Router {
         .route(
             "/api/classification-rules/{id}",
             patch(update_classification_rule_pack).delete(delete_classification_rule_pack),
+        )
+        .route(
+            "/api/transform-presets",
+            get(list_transform_presets).post(create_transform_preset),
+        )
+        .route(
+            "/api/transform-presets/{id}",
+            patch(update_transform_preset).delete(delete_transform_preset),
         )
         .route("/api/samples/{id}/unmask", post(unmask_sample))
         .route("/api/policies", get(list_policies).post(create_policy))
@@ -1943,6 +1953,97 @@ async fn delete_classification_rule_pack(
         None,
         format!(
             "{} deleted custom rule pack {}",
+            user.profile.username, deleted.id
+        ),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(deleted))
+}
+
+async fn list_transform_presets(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<TransformPresetRecord>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.list_transform_presets().await?))
+}
+
+async fn create_transform_preset(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<CreateTransformPresetRequest>,
+) -> Result<(StatusCode, Json<TransformPresetRecord>)> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let created = state.store.create_transform_preset(&user, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::TransformPresetCreated,
+        "transform_preset",
+        created.id.to_string(),
+        None,
+        format!(
+            "{} created transform preset `{}` ({})",
+            user.profile.username,
+            created.name,
+            created.action.as_str()
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_transform_preset(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(preset_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateTransformPresetRequest>,
+) -> Result<Json<TransformPresetRecord>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let updated = state
+        .store
+        .update_transform_preset(&user, preset_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::TransformPresetUpdated,
+        "transform_preset",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated transform preset `{}` ({})",
+            user.profile.username,
+            updated.name,
+            updated.action.as_str()
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
+async fn delete_transform_preset(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(preset_id): ApiPath<Uuid>,
+) -> Result<Json<DeleteTransformPresetResponse>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let deleted = state
+        .store
+        .delete_transform_preset(&user, preset_id)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::TransformPresetDeleted,
+        "transform_preset",
+        deleted.id.to_string(),
+        None,
+        format!(
+            "{} deleted transform preset {}",
             user.profile.username, deleted.id
         ),
         None,

@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use unbak_core::{SecretBytes, Sensitive, Zeroizing};
+use unbak_policy::{MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST, MAX_REDACT_KEEP_LAST};
 use uuid::Uuid;
 
 use crate::audit::AuditEvent;
@@ -24,11 +25,12 @@ use crate::models::{
     ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
     CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
     CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, DeleteClassificationRulePackResponse,
-    DeleteConnectionResponse, DeleteNotificationChannelResponse, DeletePipelineResponse,
-    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
-    DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
+    DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
+    DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
+    DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest, FakeKind,
+    GeneralizeMode, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob, LeasedProbeJob, LineageEdge,
     LogoutResponse, NotificationChannel, NotificationDelivery, Permission, PermissionOverride,
     Pipeline, PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyDefinition,
@@ -39,10 +41,11 @@ use crate::models::{
     RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
     Run, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
     SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
-    StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    StartRunRequest, TransformParams, TransformPresetRecord, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
@@ -1017,6 +1020,31 @@ pub trait MetadataStore: Send + Sync {
         pack_id: Uuid,
     ) -> Result<DeleteClassificationRulePackResponse>;
 
+    /// List read-only built-in transform presets alongside persisted custom workspace presets.
+    async fn list_transform_presets(&self) -> Result<Vec<TransformPresetRecord>>;
+
+    /// Validate and persist a new custom workspace transform preset and append an audit entry.
+    async fn create_transform_preset(
+        &self,
+        actor: &AuthUser,
+        req: CreateTransformPresetRequest,
+    ) -> Result<TransformPresetRecord>;
+
+    /// Validate and update an existing custom workspace transform preset and append an audit entry.
+    async fn update_transform_preset(
+        &self,
+        actor: &AuthUser,
+        preset_id: Uuid,
+        req: UpdateTransformPresetRequest,
+    ) -> Result<TransformPresetRecord>;
+
+    /// Delete an existing custom workspace transform preset and append an audit entry.
+    async fn delete_transform_preset(
+        &self,
+        actor: &AuthUser,
+        preset_id: Uuid,
+    ) -> Result<DeleteTransformPresetResponse>;
+
     /// List governance policies (active only by default; include archived when `include_archived` is `true`).
     async fn list_policies(&self, include_archived: bool) -> Result<Vec<Policy>>;
 
@@ -1789,6 +1817,16 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 col.classification
             };
 
+            if let Some(params) = col.transform_params.as_ref() {
+                validate_transform_params(
+                    col.action,
+                    params,
+                    Some(environment),
+                    effective_label,
+                    &format!("column `{table_key}.{}`", col.column),
+                )?;
+            }
+
             col_info.insert(col.column.as_str(), (effective_label, col.action));
         }
 
@@ -1822,6 +1860,194 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 }
             }
         }
+    }
+
+    Ok(())
+}
+
+/// Validate typed [`TransformParams`] against `action` and compiler/lower-env bounds.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if any field does not belong to `action` or violates
+/// `unbak-policy` compiler bounds (such as `keep_last > 4` on `phi.direct` /
+/// `free_text_possible_phi` in `lower-env`, `keep_last > 8` globally, `max_days < 1`,
+/// `bucket < 2`, invalid `mask_char`, or invalid `target_type` decimal/binary bounds).
+pub fn validate_transform_params(
+    action: ColumnAction,
+    params: &TransformParams,
+    environment: Option<PolicyEnvironment>,
+    effective_label: Option<ClassificationLabel>,
+    target_desc: &str,
+) -> Result<()> {
+    let has_redact = params.mask_char.is_some() || params.keep_last.is_some();
+    let has_tokenize = params.format_preserving.is_some();
+    let has_fake = params.kind.is_some();
+    let has_date_shift = params.max_days.is_some() || params.generalize_over_89.is_some();
+    let has_generalize = params.mode.is_some();
+    let has_cast = params.target_type.is_some();
+
+    let wrong_field = match action {
+        ColumnAction::Keep | ColumnAction::Drop | ColumnAction::Null => {
+            if !params.is_empty() {
+                Some("transform_params")
+            } else {
+                None
+            }
+        }
+        ColumnAction::Redact => {
+            if has_tokenize {
+                Some("format_preserving")
+            } else if has_fake {
+                Some("kind")
+            } else if has_date_shift {
+                Some("max_days/generalize_over_89")
+            } else if has_generalize {
+                Some("mode")
+            } else if has_cast {
+                Some("target_type")
+            } else {
+                None
+            }
+        }
+        ColumnAction::Tokenize => {
+            if has_redact {
+                Some("mask_char/keep_last")
+            } else if has_fake {
+                Some("kind")
+            } else if has_date_shift {
+                Some("max_days/generalize_over_89")
+            } else if has_generalize {
+                Some("mode")
+            } else if has_cast {
+                Some("target_type")
+            } else {
+                None
+            }
+        }
+        ColumnAction::Fake => {
+            if has_redact {
+                Some("mask_char/keep_last")
+            } else if has_tokenize {
+                Some("format_preserving")
+            } else if has_date_shift {
+                Some("max_days/generalize_over_89")
+            } else if has_generalize {
+                Some("mode")
+            } else if has_cast {
+                Some("target_type")
+            } else {
+                None
+            }
+        }
+        ColumnAction::DateShift => {
+            if has_redact {
+                Some("mask_char/keep_last")
+            } else if has_tokenize {
+                Some("format_preserving")
+            } else if has_fake {
+                Some("kind")
+            } else if has_generalize {
+                Some("mode")
+            } else if has_cast {
+                Some("target_type")
+            } else {
+                None
+            }
+        }
+        ColumnAction::Generalize => {
+            if has_redact {
+                Some("mask_char/keep_last")
+            } else if has_tokenize {
+                Some("format_preserving")
+            } else if has_fake {
+                Some("kind")
+            } else if has_date_shift {
+                Some("max_days/generalize_over_89")
+            } else if has_cast {
+                Some("target_type")
+            } else {
+                None
+            }
+        }
+        ColumnAction::Cast => {
+            if has_redact {
+                Some("mask_char/keep_last")
+            } else if has_tokenize {
+                Some("format_preserving")
+            } else if has_fake {
+                Some("kind")
+            } else if has_date_shift {
+                Some("max_days/generalize_over_89")
+            } else if has_generalize {
+                Some("mode")
+            } else {
+                None
+            }
+        }
+    };
+
+    if let Some(field) = wrong_field {
+        return Err(ServerError::Validation(format!(
+            "{target_desc} sets `{field}`, which is not valid for action `{}`",
+            action.as_str()
+        )));
+    }
+
+    if let Some(mask_char) = params.mask_char.as_deref() {
+        let mut chars = mask_char.chars();
+        let valid = match (chars.next(), chars.next()) {
+            (Some(c), None) => !c.is_control(),
+            _ => false,
+        };
+        if !valid {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `mask_char` must be a single non-control character"
+            )));
+        }
+    }
+
+    if let Some(keep_last) = params.keep_last {
+        if keep_last > MAX_REDACT_KEEP_LAST {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `redact` keep_last must be <= {MAX_REDACT_KEEP_LAST} (got {keep_last})"
+            )));
+        }
+        if environment == Some(PolicyEnvironment::LowerEnv)
+            && matches!(
+                effective_label,
+                Some(ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi)
+            )
+            && keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
+        {
+            return Err(ServerError::Validation(format!(
+                "lower-env policy forbids `redact` with keep_last > {MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST} on {} {target_desc} (got {keep_last})",
+                effective_label.map_or("phi", ClassificationLabel::as_str)
+            )));
+        }
+    }
+
+    if let Some(max_days) = params.max_days
+        && max_days == 0
+    {
+        return Err(ServerError::Validation(format!(
+            "{target_desc} `date_shift` requires max_days >= 1"
+        )));
+    }
+
+    if let Some(GeneralizeMode::Bucket(width)) = params.mode
+        && width < 2
+    {
+        return Err(ServerError::Validation(format!(
+            "{target_desc} `generalize(bucket)` width must be at least 2 (got {width})"
+        )));
+    }
+
+    if let Some(target_type) = params.target_type.as_ref()
+        && let Err(reason) = target_type.to_logical_type()
+    {
+        return Err(ServerError::Validation(format!(
+            "{target_desc} invalid `cast` target_type: {reason}"
+        )));
     }
 
     Ok(())
@@ -3248,6 +3474,245 @@ pub const fn is_builtin_rule_pack_id(pack_id: Uuid) -> bool {
         || pack_id.as_u128() == BUILTIN_RULE_PACK_SECRETS_ID.as_u128()
 }
 
+/// Deterministic UUID for built-in preset `HIPAA Safe Harbor DOB Shift`.
+pub const BUILTIN_PRESET_HIPAA_DOB_SHIFT_ID: Uuid = Uuid::from_u128(0x301);
+/// Deterministic UUID for built-in preset `ZIP3 Safe Harbor`.
+pub const BUILTIN_PRESET_ZIP3_SAFE_HARBOR_ID: Uuid = Uuid::from_u128(0x302);
+/// Deterministic UUID for built-in preset `Last-4 SSN Redact`.
+pub const BUILTIN_PRESET_LAST4_REDACT_ID: Uuid = Uuid::from_u128(0x303);
+/// Deterministic UUID for built-in preset `Format-Preserving Token`.
+pub const BUILTIN_PRESET_FPE_TOKEN_ID: Uuid = Uuid::from_u128(0x304);
+/// Deterministic UUID for built-in preset `Standard Token`.
+pub const BUILTIN_PRESET_STANDARD_TOKEN_ID: Uuid = Uuid::from_u128(0x305);
+/// Deterministic UUID for built-in preset `Synthetic Full Name`.
+pub const BUILTIN_PRESET_FAKE_FULL_NAME_ID: Uuid = Uuid::from_u128(0x306);
+/// Deterministic UUID for built-in preset `Synthetic Email`.
+pub const BUILTIN_PRESET_FAKE_EMAIL_ID: Uuid = Uuid::from_u128(0x307);
+
+/// Maximum number of persisted custom workspace transform presets allowed per server instance.
+pub const MAX_CUSTOM_TRANSFORM_PRESETS: usize = 128;
+
+/// Maximum allowed byte length for a transform preset name.
+const MAX_TRANSFORM_PRESET_NAME_LEN: usize = 128;
+
+/// Maximum allowed byte length for a transform preset description.
+const MAX_TRANSFORM_PRESET_DESCRIPTION_LEN: usize = 512;
+
+/// Maximum allowed byte length for an optional logical `key_name` on a transform preset.
+const MAX_TRANSFORM_PRESET_KEY_NAME_LEN: usize = 128;
+
+const BUILTIN_TRANSFORM_PRESET_NAMES: &[&str] = &[
+    "HIPAA Safe Harbor DOB Shift",
+    "ZIP3 Safe Harbor",
+    "Last-4 SSN Redact",
+    "Format-Preserving Token",
+    "Standard Token",
+    "Synthetic Full Name",
+    "Synthetic Email",
+];
+
+/// Returns `true` if `preset_id` refers to one of the read-only built-in transform presets.
+#[must_use]
+pub const fn is_builtin_transform_preset_id(preset_id: Uuid) -> bool {
+    matches!(preset_id.as_u128(), 0x301..=0x307)
+}
+
+/// Returns `true` if `name` collides with a reserved read-only built-in transform preset name.
+#[must_use]
+pub fn is_builtin_transform_preset_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    BUILTIN_TRANSFORM_PRESET_NAMES
+        .iter()
+        .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
+}
+
+/// Returns `true` when `action` accepts a logical `key_name` reference.
+#[must_use]
+pub const fn action_supports_key_name(action: ColumnAction) -> bool {
+    matches!(
+        action,
+        ColumnAction::Tokenize | ColumnAction::Fake | ColumnAction::DateShift
+    )
+}
+
+/// Build the read-only built-in [`TransformPresetRecord`] entries returned alongside custom
+/// presets by `GET /api/transform-presets`.
+#[must_use]
+pub fn builtin_transform_presets() -> Vec<TransformPresetRecord> {
+    let epoch = Timestamp::UNIX_EPOCH;
+    vec![
+        TransformPresetRecord {
+            id: BUILTIN_PRESET_HIPAA_DOB_SHIFT_ID,
+            name: "HIPAA Safe Harbor DOB Shift".to_owned(),
+            description: "Entity-consistent ±90 day date shift with HIPAA age > 89 top-coding."
+                .to_owned(),
+            action: ColumnAction::DateShift,
+            key_name: None,
+            transform_params: Some(TransformParams {
+                max_days: Some(90),
+                generalize_over_89: Some(true),
+                ..TransformParams::default()
+            }),
+            built_in: true,
+            created_by: None,
+            updated_by: None,
+            created_at: epoch,
+            updated_at: epoch,
+        },
+        TransformPresetRecord {
+            id: BUILTIN_PRESET_ZIP3_SAFE_HARBOR_ID,
+            name: "ZIP3 Safe Harbor".to_owned(),
+            description:
+                "Truncate US postal codes to 3 digits with low-population prefixes mapped to 000."
+                    .to_owned(),
+            action: ColumnAction::Generalize,
+            key_name: None,
+            transform_params: Some(TransformParams {
+                mode: Some(GeneralizeMode::Zip3SafeHarbor),
+                ..TransformParams::default()
+            }),
+            built_in: true,
+            created_by: None,
+            updated_by: None,
+            created_at: epoch,
+            updated_at: epoch,
+        },
+        TransformPresetRecord {
+            id: BUILTIN_PRESET_LAST4_REDACT_ID,
+            name: "Last-4 SSN Redact".to_owned(),
+            description: "Mask characters with '*' while preserving the trailing 4 characters."
+                .to_owned(),
+            action: ColumnAction::Redact,
+            key_name: None,
+            transform_params: Some(TransformParams {
+                mask_char: Some("*".to_owned()),
+                keep_last: Some(4),
+                ..TransformParams::default()
+            }),
+            built_in: true,
+            created_by: None,
+            updated_by: None,
+            created_at: epoch,
+            updated_at: epoch,
+        },
+        TransformPresetRecord {
+            id: BUILTIN_PRESET_FPE_TOKEN_ID,
+            name: "Format-Preserving Token".to_owned(),
+            description:
+                "Deterministic Feistel FPE tokenization preserving string length and punctuation."
+                    .to_owned(),
+            action: ColumnAction::Tokenize,
+            key_name: None,
+            transform_params: Some(TransformParams {
+                format_preserving: Some(true),
+                ..TransformParams::default()
+            }),
+            built_in: true,
+            created_by: None,
+            updated_by: None,
+            created_at: epoch,
+            updated_at: epoch,
+        },
+        TransformPresetRecord {
+            id: BUILTIN_PRESET_STANDARD_TOKEN_ID,
+            name: "Standard Token".to_owned(),
+            description: "Deterministic HMAC-SHA256 tokenization.".to_owned(),
+            action: ColumnAction::Tokenize,
+            key_name: None,
+            transform_params: Some(TransformParams {
+                format_preserving: Some(false),
+                ..TransformParams::default()
+            }),
+            built_in: true,
+            created_by: None,
+            updated_by: None,
+            created_at: epoch,
+            updated_at: epoch,
+        },
+        TransformPresetRecord {
+            id: BUILTIN_PRESET_FAKE_FULL_NAME_ID,
+            name: "Synthetic Full Name".to_owned(),
+            description: "Entity-consistent synthetic full name generator.".to_owned(),
+            action: ColumnAction::Fake,
+            key_name: None,
+            transform_params: Some(TransformParams {
+                kind: Some(FakeKind::FullName),
+                ..TransformParams::default()
+            }),
+            built_in: true,
+            created_by: None,
+            updated_by: None,
+            created_at: epoch,
+            updated_at: epoch,
+        },
+        TransformPresetRecord {
+            id: BUILTIN_PRESET_FAKE_EMAIL_ID,
+            name: "Synthetic Email".to_owned(),
+            description: "Entity-consistent synthetic @synthetic.invalid email generator."
+                .to_owned(),
+            action: ColumnAction::Fake,
+            key_name: None,
+            transform_params: Some(TransformParams {
+                kind: Some(FakeKind::Email),
+                ..TransformParams::default()
+            }),
+            built_in: true,
+            created_by: None,
+            updated_by: None,
+            created_at: epoch,
+            updated_at: epoch,
+        },
+    ]
+}
+
+/// Validate a custom workspace transform preset before persisting.
+///
+/// # Errors
+/// Returns [`ServerError::Conflict`] if `name` collides with a built-in preset, or
+/// [`ServerError::Validation`] if name/description/key_name lengths or `transform_params` bounds
+/// are invalid.
+pub fn validate_custom_transform_preset(
+    name: &str,
+    description: &str,
+    action: ColumnAction,
+    key_name: Option<&str>,
+    transform_params: Option<&TransformParams>,
+) -> Result<()> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() || trimmed_name.len() > MAX_TRANSFORM_PRESET_NAME_LEN {
+        return Err(ServerError::Validation(format!(
+            "transform preset name must be between 1 and {MAX_TRANSFORM_PRESET_NAME_LEN} bytes"
+        )));
+    }
+    if is_builtin_transform_preset_name(trimmed_name) {
+        return Err(ServerError::Conflict(format!(
+            "transform preset name `{trimmed_name}` is reserved for a read-only built-in preset"
+        )));
+    }
+    if description.len() > MAX_TRANSFORM_PRESET_DESCRIPTION_LEN {
+        return Err(ServerError::Validation(format!(
+            "transform preset description exceeds maximum of {MAX_TRANSFORM_PRESET_DESCRIPTION_LEN} bytes"
+        )));
+    }
+    if let Some(key) = key_name {
+        if !action_supports_key_name(action) {
+            return Err(ServerError::Validation(format!(
+                "transform preset `key_name` is only supported for `tokenize`, `fake`, or `date_shift` (got `{}`)",
+                action.as_str()
+            )));
+        }
+        if key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
+            return Err(ServerError::Validation(format!(
+                "transform preset `key_name` exceeds maximum of {MAX_TRANSFORM_PRESET_KEY_NAME_LEN} bytes"
+            )));
+        }
+    }
+    if let Some(params) = transform_params {
+        validate_transform_params(action, params, None, None, "transform preset")?;
+    }
+    Ok(())
+}
+
 /// Build the read-only built-in [`ClassificationRulePackRecord`] entries (`hipaa-18` and
 /// `secrets`) returned alongside custom packs by `GET /api/classification-rules`.
 #[must_use]
@@ -3410,6 +3875,8 @@ mod tests {
                     action,
                     entity_type: None,
                     key_name: None,
+                    transform_params: None,
+                    preset_id: None,
                 }],
                 rows: vec![],
             }],

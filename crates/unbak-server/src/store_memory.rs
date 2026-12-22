@@ -53,44 +53,47 @@ use crate::models::{
     ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
     CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
     CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, DeleteClassificationRulePackResponse,
-    DeleteConnectionResponse, DeleteNotificationChannelResponse, DeletePipelineResponse,
-    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
-    DocEntry, DocObjectKind, DriftPolicy, DryRunResponse, EntityType, FailDiscoveryJobRequest,
-    FailPartitionRequest, FailProbeJobRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob,
-    LeasedProbeJob, LineageEdge, LogoutResponse, NotificationChannel, NotificationDelivery,
-    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline,
-    PipelineScheduleStatus, PlannedReadMode, Policy, PolicyDecisionResponse, PolicyEnvironment,
-    PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus,
-    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
-    ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
-    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, RulePack, Run, RunPartition, RunStatus, ScheduledTickOutcome,
-    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest,
+    CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
+    DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
+    DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob,
+    DiscoveryJobStatus, DocEntry, DocObjectKind, DriftPolicy, DryRunResponse, EntityType,
+    FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest,
+    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob, LeasedProbeJob, LineageEdge,
+    LogoutResponse, NotificationChannel, NotificationDelivery, PartitionStatus, Permission,
+    PermissionEffect, PermissionOverride, Pipeline, PipelineScheduleStatus, PlannedReadMode,
+    Policy, PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion,
+    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
+    ProbeStepResult, ProbeStepStatus, ReportProbeProgressRequest, ReportedLineageEdge,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition, RunStatus,
+    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode,
+    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest,
     UserProfile,
 };
 use crate::store::{
     ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
     DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
     DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
-    MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_NOTIFICATION_CHANNELS,
-    MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
+    MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS,
+    MAX_NOTIFICATION_CHANNELS, MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
     MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
     MAX_RUNS_PAGE_LIMIT, MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion,
     NewUser, PasswordChangeRevocations, PipelineListParams, RunListParams, SchemaChangeListParams,
-    SecretTargetBinding, builtin_classification_rule_packs, compute_schema_drift,
-    extract_secret_target_binding, format_schema_drift_warning, has_full_admin_permissions,
-    hash_policy_definition, is_allowed_credential_secret_purpose, is_builtin_rule_pack_id,
-    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
-    sanitize_error_detail, sanitize_text_bounded_bytes, target_endpoint_changed,
-    validate_api_token_request, validate_connection_config, validate_custom_rule_pack,
+    SecretTargetBinding, builtin_classification_rule_packs, builtin_transform_presets,
+    compute_schema_drift, extract_secret_target_binding, format_schema_drift_warning,
+    has_full_admin_permissions, hash_policy_definition, is_allowed_credential_secret_purpose,
+    is_builtin_rule_pack_id, is_builtin_transform_preset_id, policy_definition_references_change,
+    reject_credential_keys_in_config, render_duckdb_views_sql, sanitize_error_detail,
+    sanitize_text_bounded_bytes, target_endpoint_changed, validate_api_token_request,
+    validate_connection_config, validate_custom_rule_pack, validate_custom_transform_preset,
     validate_notification_channel_name, validate_notification_environments,
     validate_notification_events, validate_notification_pipeline_ids,
     validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
@@ -1149,6 +1152,7 @@ struct StoreInner {
     unmasked_samples: BTreeMap<Uuid, Sensitive<Zeroizing<Vec<String>>>>,
     classifications: BTreeMap<Uuid, Vec<ClassificationRecord>>,
     custom_rule_packs: BTreeMap<Uuid, ClassificationRulePackRecord>,
+    custom_transform_presets: BTreeMap<Uuid, TransformPresetRecord>,
     sample_accesses: Vec<StoredSampleAccess>,
     entity_types: Vec<EntityType>,
     policies: BTreeMap<Uuid, Policy>,
@@ -1265,6 +1269,7 @@ impl StoreInner {
             unmasked_samples: BTreeMap::new(),
             classifications: BTreeMap::new(),
             custom_rule_packs: BTreeMap::new(),
+            custom_transform_presets: BTreeMap::new(),
             sample_accesses: Vec::new(),
             entity_types,
             policies: BTreeMap::new(),
@@ -5719,6 +5724,245 @@ impl MetadataStore for InMemoryStore {
         await_audit_entry(audit_rx).await?;
         Ok(DeleteClassificationRulePackResponse {
             id: pack_id,
+            deleted: true,
+        })
+    }
+
+    async fn list_transform_presets(&self) -> Result<Vec<TransformPresetRecord>> {
+        let mut presets = builtin_transform_presets();
+        let mut custom: Vec<TransformPresetRecord> = {
+            let guard = self.read()?;
+            guard.custom_transform_presets.values().cloned().collect()
+        };
+        custom.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        presets.extend(custom);
+        Ok(presets)
+    }
+
+    async fn create_transform_preset(
+        &self,
+        actor: &AuthUser,
+        req: CreateTransformPresetRequest,
+    ) -> Result<TransformPresetRecord> {
+        let name = req.name.trim().to_owned();
+        let description = req.description.trim().to_owned();
+        let key_name = req
+            .key_name
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty());
+        let transform_params = req.transform_params.filter(|p| !p.is_empty());
+
+        validate_custom_transform_preset(
+            &name,
+            &description,
+            req.action,
+            key_name.as_deref(),
+            transform_params.as_ref(),
+        )?;
+
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (record, audit_rx) = {
+            let mut guard = self.write()?;
+            if guard.custom_transform_presets.len() >= MAX_CUSTOM_TRANSFORM_PRESETS {
+                return Err(ServerError::Conflict(format!(
+                    "maximum of {MAX_CUSTOM_TRANSFORM_PRESETS} custom transform presets reached"
+                )));
+            }
+            if guard
+                .custom_transform_presets
+                .values()
+                .any(|existing| existing.name.eq_ignore_ascii_case(&name))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "custom transform preset `{name}` already exists"
+                )));
+            }
+            let now = Timestamp::now();
+            let id = Uuid::new_v4();
+            let record = TransformPresetRecord {
+                id,
+                name,
+                description,
+                action: req.action,
+                key_name,
+                transform_params,
+                built_in: false,
+                created_by: Some(actor.id()),
+                updated_by: Some(actor.id()),
+                created_at: now,
+                updated_at: now,
+            };
+            guard.custom_transform_presets.insert(id, record.clone());
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "transform_preset.create".to_owned(),
+                resource_kind: "transform_preset".to_owned(),
+                resource_id: id.to_string(),
+                metadata: json!({
+                    "name": record.name,
+                    "action": record.action.as_str(),
+                    "has_key_name": record.key_name.is_some(),
+                }),
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (record, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(record)
+    }
+
+    async fn update_transform_preset(
+        &self,
+        actor: &AuthUser,
+        preset_id: Uuid,
+        req: UpdateTransformPresetRequest,
+    ) -> Result<TransformPresetRecord> {
+        if is_builtin_transform_preset_id(preset_id) {
+            return Err(ServerError::Forbidden(
+                "built-in transform presets are read-only".to_owned(),
+            ));
+        }
+
+        let existing = {
+            let guard = self.read()?;
+            guard
+                .custom_transform_presets
+                .get(&preset_id)
+                .cloned()
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "transform_preset",
+                    id: preset_id.to_string(),
+                })?
+        };
+
+        let next_name = req
+            .name
+            .map(|v| v.trim().to_owned())
+            .unwrap_or(existing.name);
+        let next_description = req
+            .description
+            .map(|v| v.trim().to_owned())
+            .unwrap_or(existing.description);
+        let next_action = req.action.unwrap_or(existing.action);
+        let next_key_name = match req.key_name {
+            Some(k) => {
+                let trimmed = k.trim().to_owned();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            }
+            None => existing.key_name,
+        };
+        let next_params = match req.transform_params {
+            Some(p) if p.is_empty() => None,
+            Some(p) => Some(p),
+            None => existing.transform_params,
+        };
+
+        validate_custom_transform_preset(
+            &next_name,
+            &next_description,
+            next_action,
+            next_key_name.as_deref(),
+            next_params.as_ref(),
+        )?;
+
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (updated, audit_rx) =
+            {
+                let mut guard = self.write()?;
+                if !guard.custom_transform_presets.contains_key(&preset_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "transform_preset",
+                        id: preset_id.to_string(),
+                    });
+                }
+                if guard.custom_transform_presets.values().any(|other| {
+                    other.id != preset_id && other.name.eq_ignore_ascii_case(&next_name)
+                }) {
+                    return Err(ServerError::Conflict(format!(
+                        "custom transform preset `{next_name}` already exists"
+                    )));
+                }
+                let entry = guard
+                    .custom_transform_presets
+                    .get_mut(&preset_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "transform_preset",
+                        id: preset_id.to_string(),
+                    })?;
+                entry.name = next_name;
+                entry.description = next_description;
+                entry.action = next_action;
+                entry.key_name = next_key_name;
+                entry.transform_params = next_params;
+                entry.updated_by = Some(actor.id());
+                entry.updated_at = Timestamp::now();
+                let updated = entry.clone();
+
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "transform_preset.update".to_owned(),
+                    resource_kind: "transform_preset".to_owned(),
+                    resource_id: preset_id.to_string(),
+                    metadata: json!({
+                        "name": updated.name,
+                        "action": updated.action.as_str(),
+                        "has_key_name": updated.key_name.is_some(),
+                    }),
+                };
+                let audit_rx = audit_permit.enqueue(audit_event);
+                (updated, audit_rx)
+            };
+        await_audit_entry(audit_rx).await?;
+        Ok(updated)
+    }
+
+    async fn delete_transform_preset(
+        &self,
+        actor: &AuthUser,
+        preset_id: Uuid,
+    ) -> Result<DeleteTransformPresetResponse> {
+        if is_builtin_transform_preset_id(preset_id) {
+            return Err(ServerError::Forbidden(
+                "built-in transform presets are read-only and cannot be deleted".to_owned(),
+            ));
+        }
+
+        let audit_permit = self.reserve_audit_slot().await?;
+        let audit_rx = {
+            let mut guard = self.write()?;
+            let removed = guard
+                .custom_transform_presets
+                .remove(&preset_id)
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "transform_preset",
+                    id: preset_id.to_string(),
+                })?;
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "transform_preset.delete".to_owned(),
+                resource_kind: "transform_preset".to_owned(),
+                resource_id: preset_id.to_string(),
+                metadata: json!({
+                    "name": removed.name,
+                    "action": removed.action.as_str(),
+                }),
+            };
+            audit_permit.enqueue(audit_event)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(DeleteTransformPresetResponse {
+            id: preset_id,
             deleted: true,
         })
     }
@@ -11231,6 +11475,8 @@ mod tests {
                                     action: ColumnAction::Tokenize,
                                     entity_type: Some("patient".to_owned()),
                                     key_name: Some("tok-key".to_owned()),
+                                    transform_params: None,
+                                    preset_id: None,
                                 },
                                 PolicyColumnRule {
                                     column: "status".to_owned(),
@@ -11238,6 +11484,8 @@ mod tests {
                                     action: ColumnAction::Keep,
                                     entity_type: None,
                                     key_name: None,
+                                    transform_params: None,
+                                    preset_id: None,
                                 },
                             ],
                             rows: vec![],
@@ -12374,6 +12622,8 @@ mod tests {
                                 action: ColumnAction::Keep,
                                 entity_type: None,
                                 key_name: None,
+                                transform_params: None,
+                                preset_id: None,
                             }],
                             rows: vec![],
                         }],
@@ -12534,6 +12784,8 @@ mod tests {
                         action: ColumnAction::Keep,
                         entity_type: None,
                         key_name: None,
+                        transform_params: None,
+                        preset_id: None,
                     }],
                     rows: vec![],
                 })
@@ -13612,6 +13864,8 @@ mod tests {
                 action: ColumnAction::Keep,
                 entity_type: None,
                 key_name: None,
+                transform_params: None,
+                preset_id: None,
             })
             .collect();
         let (op, pipeline) = setup_lineage_test_pipeline(
@@ -13795,6 +14049,8 @@ mod tests {
                             action: ColumnAction::Keep,
                             entity_type: None,
                             key_name: None,
+                            transform_params: None,
+                            preset_id: None,
                         },
                         PolicyColumnRule {
                             column: "raw_notes".to_owned(),
@@ -13802,6 +14058,8 @@ mod tests {
                             action: ColumnAction::Drop,
                             entity_type: None,
                             key_name: None,
+                            transform_params: None,
+                            preset_id: None,
                         },
                         PolicyColumnRule {
                             column: "id".to_owned(),
@@ -13809,6 +14067,8 @@ mod tests {
                             action: ColumnAction::Keep,
                             entity_type: None,
                             key_name: None,
+                            transform_params: None,
+                            preset_id: None,
                         },
                     ],
                     rows: vec![],
@@ -13824,6 +14084,8 @@ mod tests {
                         action: ColumnAction::Keep,
                         entity_type: None,
                         key_name: None,
+                        transform_params: None,
+                        preset_id: None,
                     }],
                     rows: vec![],
                 },
@@ -14002,6 +14264,8 @@ mod tests {
                 action: ColumnAction::Keep,
                 entity_type: None,
                 key_name: None,
+                transform_params: None,
+                preset_id: None,
             }],
             rows: vec![],
         }]
@@ -15084,6 +15348,8 @@ mod tests {
                     action,
                     entity_type: None,
                     key_name: None,
+                    transform_params: None,
+                    preset_id: None,
                 }],
                 rows: Vec::new(),
             }],
@@ -16910,6 +17176,8 @@ mod tests {
                     action: ColumnAction::Tokenize,
                     entity_type: None,
                     key_name: None,
+                    transform_params: None,
+                    preset_id: None,
                 }],
                 rows: Vec::new(),
             },
@@ -17346,6 +17614,8 @@ mod tests {
                     action: ColumnAction::Tokenize,
                     entity_type: None,
                     key_name: None,
+                    transform_params: None,
+                    preset_id: None,
                 }],
                 rows: Vec::new(),
             },
@@ -18294,6 +18564,8 @@ mod tests {
                         action: ColumnAction::Tokenize,
                         entity_type: Some("patient".to_owned()),
                         key_name: None,
+                        transform_params: None,
+                        preset_id: None,
                     },
                     PolicyColumnRule {
                         column: "email".to_owned(),
@@ -18301,6 +18573,8 @@ mod tests {
                         action: ColumnAction::Keep,
                         entity_type: None,
                         key_name: None,
+                        transform_params: None,
+                        preset_id: None,
                     },
                 ],
                 rows: Vec::new(),

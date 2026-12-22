@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
 pub use unbak_keys::PqcEncryptedEnvelope;
+pub use unbak_policy::{FakeKind, GeneralizeMode};
+use unbak_types::LogicalType;
 
 /// Granular control-plane permissions evaluated deny-by-default (ADR 0006 & ADR 0012).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1840,6 +1842,221 @@ impl ColumnAction {
     }
 }
 
+/// Canonical logical type parameter for [`ColumnAction::Cast`] rules.
+///
+/// Mirrors `unbak_policy::model::logical_type_serde` so policy definitions and presets serialize
+/// identically to the policy compiler's `LogicalType` representation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogicalTypeParam {
+    /// Boolean (`true` / `false`).
+    Boolean,
+    /// Signed 8-bit integer.
+    Int8,
+    /// Signed 16-bit integer.
+    Int16,
+    /// Signed 32-bit integer.
+    Int32,
+    /// Signed 64-bit integer.
+    Int64,
+    /// Unsigned 8-bit integer.
+    UInt8,
+    /// 32-bit IEEE 754 floating-point number.
+    Float32,
+    /// 64-bit IEEE 754 floating-point number.
+    Float64,
+    /// Exact fixed-point decimal with precision (`1..=38`) and scale (`0..=precision`).
+    Decimal {
+        /// Total decimal digits (`1..=38`).
+        precision: u8,
+        /// Fractional decimal digits (`0..=precision`).
+        scale: i8,
+    },
+    /// UTF-8 string.
+    Utf8,
+    /// Large UTF-8 string (64-bit offsets).
+    LargeUtf8,
+    /// Variable-length binary.
+    Binary,
+    /// Large variable-length binary (64-bit offsets).
+    LargeBinary,
+    /// Fixed-length binary array (`> 0` bytes).
+    FixedSizeBinary(i32),
+    /// Calendar date (days since Unix epoch).
+    Date32,
+    /// Time of day with nanosecond precision.
+    Time64Nanosecond,
+    /// UTC timestamp with microsecond precision.
+    TimestampMicrosecond,
+    /// UTC timestamp with nanosecond precision.
+    TimestampNanosecond,
+    /// 128-bit UUID.
+    Uuid,
+}
+
+impl LogicalTypeParam {
+    /// Convert and validate this parameter into a canonical [`LogicalType`].
+    ///
+    /// # Errors
+    /// Returns an error message when `decimal` precision/scale or `fixed_size_binary` byte width
+    /// is out of bounds.
+    pub fn to_logical_type(&self) -> std::result::Result<LogicalType, String> {
+        match *self {
+            Self::Boolean => Ok(LogicalType::Boolean),
+            Self::Int8 => Ok(LogicalType::Int8),
+            Self::Int16 => Ok(LogicalType::Int16),
+            Self::Int32 => Ok(LogicalType::Int32),
+            Self::Int64 => Ok(LogicalType::Int64),
+            Self::UInt8 => Ok(LogicalType::UInt8),
+            Self::Float32 => Ok(LogicalType::Float32),
+            Self::Float64 => Ok(LogicalType::Float64),
+            Self::Decimal { precision, scale } => {
+                LogicalType::decimal(precision, scale).map_err(|e| e.to_string())
+            }
+            Self::Utf8 => Ok(LogicalType::Utf8),
+            Self::LargeUtf8 => Ok(LogicalType::LargeUtf8),
+            Self::Binary => Ok(LogicalType::Binary),
+            Self::LargeBinary => Ok(LogicalType::LargeBinary),
+            Self::FixedSizeBinary(len) => {
+                LogicalType::fixed_size_binary(len).map_err(|e| e.to_string())
+            }
+            Self::Date32 => Ok(LogicalType::Date32),
+            Self::Time64Nanosecond => Ok(LogicalType::Time64Nanosecond),
+            Self::TimestampMicrosecond => Ok(LogicalType::TimestampMicrosecond),
+            Self::TimestampNanosecond => Ok(LogicalType::TimestampNanosecond),
+            Self::Uuid => Ok(LogicalType::Uuid),
+        }
+    }
+}
+
+/// Typed transform parameters for a [`PolicyColumnRule`] or [`TransformPresetRecord`].
+///
+/// Only the fields matching the column's [`ColumnAction`] may be populated:
+/// - `redact`: `mask_char`, `keep_last`
+/// - `tokenize`: `format_preserving`
+/// - `fake`: `kind`
+/// - `date_shift`: `max_days`, `generalize_over_89`
+/// - `generalize`: `mode`
+/// - `cast`: `target_type`
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransformParams {
+    /// Masking character for `redact` (single non-control character, default `'*'`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_char: Option<String>,
+    /// Number of trailing characters left unmasked for `redact` (`0..=8`; `<= 4` on `phi.direct`
+    /// and `free_text_possible_phi` in `lower-env`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_last: Option<usize>,
+    /// Preserve punctuation/length using Feistel FPE for `tokenize`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_preserving: Option<bool>,
+    /// Synthetic value generator category for `fake`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<FakeKind>,
+    /// Maximum absolute shift in days for `date_shift` (`>= 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_days: Option<u16>,
+    /// Apply HIPAA Safe Harbor age > 89 top-coding for `date_shift`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generalize_over_89: Option<bool>,
+    /// Generalization strategy for `generalize`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<GeneralizeMode>,
+    /// Destination canonical logical type for `cast`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_type: Option<LogicalTypeParam>,
+}
+
+impl TransformParams {
+    /// Returns `true` when no transform parameter fields are set.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.mask_char.is_none()
+            && self.keep_last.is_none()
+            && self.format_preserving.is_none()
+            && self.kind.is_none()
+            && self.max_days.is_none()
+            && self.generalize_over_89.is_none()
+            && self.mode.is_none()
+            && self.target_type.is_none()
+    }
+}
+
+/// Workspace-scoped reusable transform preset (built-in read-only or custom).
+///
+/// Presets are authoring templates: applying a preset snapshots its `action`, optional `key_name`,
+/// and `transform_params` into each [`PolicyColumnRule`] so immutable policy versions are never
+/// retroactively mutated if a preset is later edited or deleted.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransformPresetRecord {
+    /// Unique preset identifier (deterministic UUID for built-in presets).
+    pub id: Uuid,
+    /// Unique preset name (case-insensitive within the workspace).
+    pub name: String,
+    /// Human-readable description of when to use this preset.
+    pub description: String,
+    /// Column transformation action configured by this preset.
+    pub action: ColumnAction,
+    /// Optional logical key reference name (only for `tokenize`, `fake`, `date_shift`; never raw key bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+    /// Typed transform parameters for `action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<TransformParams>,
+    /// `true` for read-only built-in presets; `false` for custom workspace presets.
+    pub built_in: bool,
+    /// User ID that originally created this custom preset (`None` for built-in presets).
+    pub created_by: Option<Uuid>,
+    /// User ID that last updated this custom preset (`None` for built-in presets).
+    pub updated_by: Option<Uuid>,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Last modification timestamp.
+    pub updated_at: Timestamp,
+}
+
+/// Request body for `POST /api/transform-presets`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateTransformPresetRequest {
+    /// Unique preset name (cannot collide with built-in presets).
+    pub name: String,
+    /// Human-readable preset description.
+    #[serde(default)]
+    pub description: String,
+    /// Column transformation action configured by this preset.
+    pub action: ColumnAction,
+    /// Optional logical key reference name (never raw key material).
+    #[serde(default)]
+    pub key_name: Option<String>,
+    /// Optional typed transform parameters matching `action`.
+    #[serde(default)]
+    pub transform_params: Option<TransformParams>,
+}
+
+/// Request body for `PATCH /api/transform-presets/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateTransformPresetRequest {
+    /// Updated preset name.
+    pub name: Option<String>,
+    /// Updated preset description.
+    pub description: Option<String>,
+    /// Updated column transformation action.
+    pub action: Option<ColumnAction>,
+    /// Updated logical key reference name (empty string clears `key_name`).
+    pub key_name: Option<String>,
+    /// Updated typed transform parameters (must match the resulting `action`).
+    pub transform_params: Option<TransformParams>,
+}
+
+/// Response returned by `DELETE /api/transform-presets/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteTransformPresetResponse {
+    /// Deleted custom preset identifier.
+    pub id: Uuid,
+    /// Always `true` when deletion succeeds.
+    pub deleted: bool,
+}
+
 /// Per-column policy rule entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyColumnRule {
@@ -1853,6 +2070,12 @@ pub struct PolicyColumnRule {
     pub entity_type: Option<String>,
     /// Optional key reference name (never key bytes).
     pub key_name: Option<String>,
+    /// Optional typed transform parameters overriding heuristic defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<TransformParams>,
+    /// Optional informational metadata recording which workspace preset was applied as a template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<Uuid>,
 }
 
 /// Row exclusion or conditional column rule.

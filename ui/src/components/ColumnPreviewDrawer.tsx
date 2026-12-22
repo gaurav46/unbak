@@ -36,7 +36,7 @@ export function ColumnPreviewDrawer({
   tableRule,
   columnRule,
   onClose,
-  footerNote = 'Updates live as you edit Action, Classification, Key name, or Entity type.',
+  footerNote = 'Updates live as you edit Action, Transform parameters, Classification, Key name, or Entity type.',
 }: ColumnPreviewDrawerProps) {
   const drawerRef = useRef<HTMLElement>(null);
   const unmaskHelpId = useId();

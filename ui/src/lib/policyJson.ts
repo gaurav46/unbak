@@ -1,12 +1,17 @@
 import type {
   ClassificationLabel,
   ColumnAction,
+  FakeKind,
+  GeneralizeMode,
+  LogicalTypeParam,
   PolicyColumnRule,
   PolicyDefinition,
   PolicyExport,
   PolicyRowRule,
   PolicyTableRule,
+  TransformParams,
 } from '../api/types';
+import { FAKE_KINDS, SIMPLE_CAST_TYPES } from './transformParams';
 
 export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'keep',
@@ -45,6 +50,165 @@ const FORBIDDEN_OBJECT_KEYS: ReadonlySet<string> = new Set([
 const COLUMN_ACTION_SET: ReadonlySet<string> = new Set(POLICY_COLUMN_ACTIONS);
 const ROW_OVERRIDE_ACTION_SET: ReadonlySet<string> = new Set(POLICY_ROW_OVERRIDE_ACTIONS);
 const CLASSIFICATION_LABEL_SET: ReadonlySet<string> = new Set(POLICY_CLASSIFICATION_LABELS);
+const FAKE_KIND_SET: ReadonlySet<string> = new Set(FAKE_KINDS);
+const SIMPLE_CAST_TYPE_SET: ReadonlySet<string> = new Set(SIMPLE_CAST_TYPES);
+const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
+  'mask_char',
+  'keep_last',
+  'format_preserving',
+  'kind',
+  'max_days',
+  'generalize_over_89',
+  'mode',
+  'target_type',
+]);
+
+function validateGeneralizeMode(
+  raw: unknown,
+  context: string,
+): { ok: true; value: GeneralizeMode } | { ok: false; error: string } {
+  if (raw === 'zip3_safe_harbor' || raw === 'year_only') {
+    return { ok: true, value: raw };
+  }
+  if (isRecord(raw) && typeof raw.bucket === 'number' && Number.isInteger(raw.bucket)) {
+    const keys = Object.keys(raw);
+    if (keys.length === 1 && keys[0] === 'bucket') {
+      return { ok: true, value: { bucket: raw.bucket } };
+    }
+  }
+  return {
+    ok: false,
+    error: `Invalid transform_params.mode for ${context}: expected "zip3_safe_harbor", "year_only", or {"bucket": integer}.`,
+  };
+}
+
+function validateLogicalTypeParam(
+  raw: unknown,
+  context: string,
+): { ok: true; value: LogicalTypeParam } | { ok: false; error: string } {
+  if (typeof raw === 'string' && SIMPLE_CAST_TYPE_SET.has(raw)) {
+    return { ok: true, value: raw as LogicalTypeParam };
+  }
+  if (isRecord(raw)) {
+    const keys = Object.keys(raw);
+    if (keys.length === 1 && keys[0] === 'decimal' && isRecord(raw.decimal)) {
+      const { precision, scale } = raw.decimal;
+      if (
+        typeof precision === 'number' &&
+        Number.isInteger(precision) &&
+        typeof scale === 'number' &&
+        Number.isInteger(scale)
+      ) {
+        return { ok: true, value: { decimal: { precision, scale } } };
+      }
+    }
+    if (
+      keys.length === 1 &&
+      keys[0] === 'fixed_size_binary' &&
+      typeof raw.fixed_size_binary === 'number' &&
+      Number.isInteger(raw.fixed_size_binary)
+    ) {
+      return { ok: true, value: { fixed_size_binary: raw.fixed_size_binary } };
+    }
+  }
+  return {
+    ok: false,
+    error: `Invalid transform_params.target_type for ${context}.`,
+  };
+}
+
+function validateTransformParams(
+  raw: unknown,
+  context: string,
+): { ok: true; value: TransformParams | null } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: null };
+  }
+  if (!isRecord(raw)) {
+    return {
+      ok: false,
+      error: `Invalid transform_params for ${context}: expected an object or null.`,
+    };
+  }
+  const params: TransformParams = {};
+  for (const key of Object.keys(raw)) {
+    if (FORBIDDEN_OBJECT_KEYS.has(key) || !ALLOWED_TRANSFORM_PARAM_KEYS.has(key)) {
+      return {
+        ok: false,
+        error: `Unknown transform_params field "${key}" for ${context}.`,
+      };
+    }
+  }
+  if (raw.mask_char !== undefined && raw.mask_char !== null) {
+    if (typeof raw.mask_char !== 'string') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.mask_char for ${context}: expected a string.`,
+      };
+    }
+    params.mask_char = raw.mask_char;
+  }
+  if (raw.keep_last !== undefined && raw.keep_last !== null) {
+    if (
+      typeof raw.keep_last !== 'number' ||
+      !Number.isInteger(raw.keep_last) ||
+      raw.keep_last < 0
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.keep_last for ${context}: expected a non-negative integer.`,
+      };
+    }
+    params.keep_last = raw.keep_last;
+  }
+  if (raw.format_preserving !== undefined && raw.format_preserving !== null) {
+    if (typeof raw.format_preserving !== 'boolean') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.format_preserving for ${context}: expected a boolean.`,
+      };
+    }
+    params.format_preserving = raw.format_preserving;
+  }
+  if (raw.kind !== undefined && raw.kind !== null) {
+    if (typeof raw.kind !== 'string' || !FAKE_KIND_SET.has(raw.kind)) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.kind "${describeValue(raw.kind)}" for ${context}.`,
+      };
+    }
+    params.kind = raw.kind as FakeKind;
+  }
+  if (raw.max_days !== undefined && raw.max_days !== null) {
+    if (typeof raw.max_days !== 'number' || !Number.isInteger(raw.max_days) || raw.max_days < 0) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.max_days for ${context}: expected a non-negative integer.`,
+      };
+    }
+    params.max_days = raw.max_days;
+  }
+  if (raw.generalize_over_89 !== undefined && raw.generalize_over_89 !== null) {
+    if (typeof raw.generalize_over_89 !== 'boolean') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.generalize_over_89 for ${context}: expected a boolean.`,
+      };
+    }
+    params.generalize_over_89 = raw.generalize_over_89;
+  }
+  if (raw.mode !== undefined && raw.mode !== null) {
+    const modeRes = validateGeneralizeMode(raw.mode, context);
+    if (!modeRes.ok) return modeRes;
+    params.mode = modeRes.value;
+  }
+  if (raw.target_type !== undefined && raw.target_type !== null) {
+    const typeRes = validateLogicalTypeParam(raw.target_type, context);
+    if (!typeRes.ok) return typeRes;
+    params.target_type = typeRes.value;
+  }
+  return { ok: true, value: Object.keys(params).length > 0 ? params : null };
+}
 
 export type ParsePolicyImportResult =
   | {
@@ -176,12 +340,26 @@ function validateColumnRule(
     };
   }
 
+  if (!isOptionalNullableString(raw.preset_id)) {
+    return {
+      ok: false,
+      error: `Invalid preset_id for ${tableKey}.${column}: expected a string or null.`,
+    };
+  }
+
+  const paramsRes = validateTransformParams(raw.transform_params, `${tableKey}.${column}`);
+  if (!paramsRes.ok) {
+    return paramsRes;
+  }
+
   const rule: PolicyColumnRule = {
     column,
     action,
     classification,
     ...(raw.entity_type !== undefined ? { entity_type: raw.entity_type } : {}),
     ...(raw.key_name !== undefined ? { key_name: raw.key_name } : {}),
+    ...(paramsRes.value !== null ? { transform_params: paramsRes.value } : {}),
+    ...(raw.preset_id !== undefined && raw.preset_id !== null ? { preset_id: raw.preset_id } : {}),
   };
 
   return { ok: true, rule };

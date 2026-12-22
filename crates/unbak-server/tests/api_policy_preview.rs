@@ -835,6 +835,8 @@ async fn store_load_policy_preview_context_enforces_rbac_and_deterministic_sugge
                 action: ColumnAction::Redact,
                 entity_type: None,
                 key_name: None,
+                transform_params: None,
+                preset_id: None,
             }],
             rows: Vec::new(),
         },

@@ -1852,6 +1852,8 @@ mod tests {
                                 action: ColumnAction::Keep,
                                 entity_type: None,
                                 key_name: None,
+                                transform_params: None,
+                                preset_id: None,
                             }],
                             rows: vec![],
                         }],

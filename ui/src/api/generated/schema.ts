@@ -1278,6 +1278,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/transform-presets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List read-only built-in and custom workspace transform presets (catalog:read) */
+        get: operations["listTransformPresets"];
+        put?: never;
+        /** Validate and create a custom workspace transform preset (policies:author) */
+        post: operations["createTransformPreset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/transform-presets/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete a custom workspace transform preset (policies:author) */
+        delete: operations["deleteTransformPreset"];
+        options?: never;
+        head?: never;
+        /** Validate and update a custom workspace transform preset (policies:author) */
+        patch: operations["updateTransformPreset"];
+        trace?: never;
+    };
     "/api/users": {
         parameters: {
             query?: never;
@@ -2010,6 +2046,13 @@ export interface components {
             /** Format: uuid */
             secret_id?: string | null;
         };
+        CreateTransformPresetRequest: {
+            action: components["schemas"]["ColumnAction"];
+            description?: string;
+            key_name?: string | null;
+            name: string;
+            transform_params?: components["schemas"]["TransformParams"] | null;
+        };
         CreateUserRequest: {
             display_name: string;
             /** Format: password */
@@ -2048,6 +2091,11 @@ export interface components {
             deleted: boolean;
             /** Format: uuid */
             sink_id: string;
+        };
+        DeleteTransformPresetResponse: {
+            deleted: boolean;
+            /** Format: uuid */
+            id: string;
         };
         DeleteUserResponse: {
             deleted: boolean;
@@ -2131,6 +2179,12 @@ export interface components {
             total_latency_ms?: number;
             worker_id: string;
         };
+        /** @enum {string} */
+        FakeKind: "first_name" | "last_name" | "full_name" | "email" | "phone" | "address" | "mrn" | "city" | "company";
+        GeneralizeMode: ("zip3_safe_harbor" | "year_only") | {
+            /** Format: int64 */
+            bucket: number;
+        };
         HealthResponse: {
             status: string;
             version: string;
@@ -2196,6 +2250,15 @@ export interface components {
             run_id: string;
             source_column: string;
             source_table: string;
+        };
+        LogicalTypeParam: ("boolean" | "int8" | "int16" | "int32" | "int64" | "u_int8" | "float32" | "float64" | "utf8" | "large_utf8" | "binary" | "large_binary" | "date32" | "time64_nanosecond" | "timestamp_microsecond" | "timestamp_nanosecond" | "uuid") | {
+            decimal: {
+                precision: number;
+                scale: number;
+            };
+        } | {
+            /** Format: int32 */
+            fixed_size_binary: number;
         };
         LoginRequest: {
             /** Format: password */
@@ -2341,6 +2404,9 @@ export interface components {
             column: string;
             entity_type?: string | null;
             key_name?: string | null;
+            /** Format: uuid */
+            preset_id?: string | null;
+            transform_params?: components["schemas"]["TransformParams"] | null;
         };
         PolicyDecisionResponse: {
             approval: components["schemas"]["ApprovalRecord"];
@@ -2523,7 +2589,7 @@ export interface components {
             summary: string;
         };
         /** @enum {string} */
-        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "discovery_job_updated" | "probe_job_updated" | "schema_drift_detected" | "catalog_doc_updated" | "classification_reviewed" | "classification_rule_pack_created" | "classification_rule_pack_updated" | "classification_rule_pack_deleted" | "sample_unmasked" | "policy_created" | "policy_updated" | "policy_archived" | "policy_restored" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "pipeline_updated" | "pipeline_deleted" | "run_started" | "run_updated" | "run_committed" | "run_failed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_rotated" | "pqc_keys_rotated";
+        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "discovery_job_updated" | "probe_job_updated" | "schema_drift_detected" | "catalog_doc_updated" | "classification_reviewed" | "classification_rule_pack_created" | "classification_rule_pack_updated" | "classification_rule_pack_deleted" | "transform_preset_created" | "transform_preset_updated" | "transform_preset_deleted" | "sample_unmasked" | "policy_created" | "policy_updated" | "policy_archived" | "policy_restored" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "pipeline_updated" | "pipeline_deleted" | "run_started" | "run_updated" | "run_committed" | "run_failed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_rotated" | "pqc_keys_rotated";
         RealtimeEventRouteContext: {
             column?: string | null;
             /** Format: uuid */
@@ -2776,6 +2842,34 @@ export interface components {
             /** Format: uuid */
             secret_id?: string | null;
         };
+        TransformParams: {
+            format_preserving?: boolean | null;
+            generalize_over_89?: boolean | null;
+            keep_last?: number | null;
+            kind?: components["schemas"]["FakeKind"] | null;
+            mask_char?: string | null;
+            max_days?: number | null;
+            mode?: components["schemas"]["GeneralizeMode"] | null;
+            target_type?: components["schemas"]["LogicalTypeParam"] | null;
+        };
+        TransformPresetRecord: {
+            action: components["schemas"]["ColumnAction"];
+            built_in: boolean;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            created_by?: string | null;
+            description: string;
+            /** Format: uuid */
+            id: string;
+            key_name?: string | null;
+            name: string;
+            transform_params?: components["schemas"]["TransformParams"] | null;
+            /** Format: date-time */
+            updated_at: string;
+            /** Format: uuid */
+            updated_by?: string | null;
+        };
         UnmaskSampleRequest: {
             reason: string;
         };
@@ -2852,6 +2946,13 @@ export interface components {
             object_store_url?: string | null;
             /** Format: uuid */
             secret_id?: string | null;
+        };
+        UpdateTransformPresetRequest: {
+            action?: components["schemas"]["ColumnAction"] | null;
+            description?: string | null;
+            key_name?: string | null;
+            name?: string | null;
+            transform_params?: components["schemas"]["TransformParams"] | null;
         };
         UpdateUserRequest: {
             active?: boolean | null;
@@ -9835,6 +9936,308 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ClassificationSuggestion"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    listTransformPresets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransformPresetRecord"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    createTransformPreset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateTransformPresetRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransformPresetRecord"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    deleteTransformPreset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteTransformPresetResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    updateTransformPreset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateTransformPresetRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransformPresetRecord"];
                 };
             };
             /** @description Unauthorized */
