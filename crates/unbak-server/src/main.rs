@@ -77,8 +77,10 @@ struct ServerArgs {
     #[arg(long)]
     allowed_backup_dir: Option<std::path::PathBuf>,
 
-    /// Allow synchronous connection/sink test probes to connect to RFC 1918, CGNAT, and IPv6 ULA
-    /// private networks. Loopback, link-local, and cloud metadata addresses remain blocked.
+    /// Allow control-plane pre-flight hostname checks and outbound notification webhooks to target
+    /// RFC 1918, CGNAT, and IPv6 ULA private networks. Loopback, link-local, and cloud metadata
+    /// addresses remain blocked. Live data-plane probes are governed independently by
+    /// `unbak-worker --allow-private-probe-networks`.
     #[arg(long, default_value_t = false)]
     probe_allow_private_networks: bool,
 }

@@ -11,9 +11,10 @@ import {
 import { ApiClientError, errorMessage } from '../api/client';
 import { usePqcKeys } from '../api/pqcKeys';
 import { ActionButton, OutlinedButton, TextInput } from '../components/FormControls';
+import { SecureContextBanner } from '../components/SecureContextBanner';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useSession } from '../context/SessionContext';
-import { shortFingerprint } from '../lib/pqcCommon';
+import { isWebCryptoAvailable, shortFingerprint } from '../lib/pqcCommon';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { MOCK_LOGIN_HINT } from '../mocks/loginHint';
 
@@ -40,11 +41,12 @@ export function LoginScreen() {
   const [retryingError, setRetryingError] = useState<unknown>(null);
   const [securityDetailsOpen, setSecurityDetailsOpen] = useState(false);
 
+  const webCryptoAvailable = isWebCryptoAvailable();
   const kemKey = pqcKeysQuery.data?.credential_kem;
   const isOffline = pqcKeysQuery.isError || retryingError !== null;
   const isRetrying = pqcKeysQuery.isFetching || retryingError !== null;
   const offlineError = pqcKeysQuery.isError ? pqcKeysQuery.error : retryingError;
-  const canSubmit = Boolean(kemKey) && !isOffline;
+  const canSubmit = webCryptoAvailable && Boolean(kemKey) && !isOffline;
 
   const prevDataUpdatedAt = useRef(pqcKeysQuery.dataUpdatedAt);
   useEffect(() => {
@@ -101,7 +103,9 @@ export function LoginScreen() {
           </div>
         </div>
 
-        {isOffline ? (
+        {!webCryptoAvailable ? (
+          <SecureContextBanner ariaLabel="Sign-in security status" />
+        ) : isOffline ? (
           <section
             aria-label="Sign-in security status"
             className="flex items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900"

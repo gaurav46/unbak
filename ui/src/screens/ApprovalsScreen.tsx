@@ -27,6 +27,7 @@ import { EmptyState } from '../components/EmptyState';
 import { Checkbox, OutlinedButton, TextArea } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
+import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PolicyDiffTable } from '../components/PolicyDiffTable';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { StageHandoffBar } from '../components/StageHandoffBar';
@@ -48,6 +49,8 @@ import {
   serializeRoute,
   type AppRoute,
 } from '../lib/router';
+import { buildDefaultScreenAction } from '../lib/screenAccess';
+import type { ScreenId } from '../lib/screenMeta';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 
@@ -66,6 +69,7 @@ export interface ApprovalsScreenProps {
   selectedPolicyId?: string | null;
   selectedVersionId?: string | null;
   onOpenPolicy?: (policyId: string) => void;
+  onSelectScreen?: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute) => boolean;
 }
 
@@ -73,10 +77,12 @@ export function ApprovalsScreen({
   selectedPolicyId = null,
   selectedVersionId = null,
   onOpenPolicy,
+  onSelectScreen,
   onNavigate,
 }: ApprovalsScreenProps = {}) {
   const user = useCurrentUser();
   const { hasPermission } = useSession();
+  const canReadCatalog = hasPermission('catalog:read');
   const canManagePipelines = hasPermission('pipelines:manage');
   const canPreview =
     hasPermission('samples:view_masked') &&
@@ -99,6 +105,7 @@ export function ApprovalsScreen({
     showAll,
     includePolicyIds: includedPolicyIds,
     versionId: selectedVersionId,
+    enabled: canReadCatalog,
   });
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [lastDecidedId, setLastDecidedId] = useState<string | null>(null);
@@ -204,6 +211,26 @@ export function ApprovalsScreen({
               }),
           }
       : undefined;
+
+  if (!canReadCatalog) {
+    const navigateToScreen = onSelectScreen
+      ? onSelectScreen
+      : onNavigate
+        ? (screen: ScreenId) => {
+            onNavigate({ screen, params: {} });
+          }
+        : undefined;
+    return (
+      <PermissionGateNotice
+        title="Catalog read permission required"
+        actionDescription="Reviewing policy version diffs and dual-control approval requests"
+        requiredPermissions={['catalog:read']}
+        username={user.username}
+        effectivePermissions={user.permissions}
+        primaryAction={buildDefaultScreenAction('approvals', user.permissions, navigateToScreen)}
+      />
+    );
+  }
 
   return (
     <div className="space-y-5">
@@ -585,7 +612,7 @@ function ApprovalCard({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
           <OutlinedButton
             tone={linkCopied ? 'primary' : 'neutral'}
             onClick={() => onCopyLink(shareUrl, `${policy.name} v${version.version}`)}
@@ -623,19 +650,19 @@ function ApprovalCard({
               <div
                 role="status"
                 data-testid={`four-eyes-guard-${version.id}`}
-                className="inline-flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900"
+                className="inline-flex items-start gap-2 min-w-0 max-w-full rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900"
               >
                 <ShieldAlert className="h-4 w-4 shrink-0" aria-hidden="true" />
-                {blockReason}
+                <span className="min-w-0 break-words">{blockReason}</span>
               </div>
             ) : (
               <div
                 role="status"
                 data-testid={`four-eyes-ok-${version.id}`}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800"
+                className="inline-flex items-start gap-1.5 min-w-0 max-w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800"
               >
                 <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-                Four-eyes eligible
+                <span className="min-w-0 break-words">Four-eyes eligible</span>
               </div>
             ))}
         </div>
