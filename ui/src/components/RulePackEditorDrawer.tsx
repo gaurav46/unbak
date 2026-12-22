@@ -378,10 +378,11 @@ function RulePackEditorDrawerContent({
                     key={rule.key}
                     className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3"
                   >
+                    <legend className="sr-only">Rule #{index + 1}</legend>
                     <div className="flex items-center justify-between gap-2">
-                      <legend className="text-xs font-semibold text-slate-800">
+                      <span aria-hidden="true" className="text-xs font-semibold text-slate-800">
                         Rule #{index + 1}
-                      </legend>
+                      </span>
                       {rules.length > 1 && (
                         <button
                           type="button"
@@ -506,10 +507,17 @@ function RulePackEditorDrawerContent({
                     </div>
 
                     <div>
-                      <span className="block text-xs font-semibold text-slate-700">
+                      <span
+                        id={`${rulePrefix}-preferred-types-label`}
+                        className="block text-xs font-semibold text-slate-700"
+                      >
                         Preferred Column Types
                       </span>
-                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      <div
+                        role="group"
+                        aria-labelledby={`${rulePrefix}-preferred-types-label`}
+                        className="mt-1.5 flex flex-wrap gap-1.5"
+                      >
                         {COLUMN_TYPE_CLASSES.map((tc) => {
                           const active = rule.preferred_types.includes(tc);
                           return (
@@ -533,10 +541,17 @@ function RulePackEditorDrawerContent({
                     </div>
 
                     <div>
-                      <span className="block text-xs font-semibold text-slate-700">
+                      <span
+                        id={`${rulePrefix}-required-types-label`}
+                        className="block text-xs font-semibold text-slate-700"
+                      >
                         Required Column Types (optional)
                       </span>
-                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      <div
+                        role="group"
+                        aria-labelledby={`${rulePrefix}-required-types-label`}
+                        className="mt-1.5 flex flex-wrap gap-1.5"
+                      >
                         {COLUMN_TYPE_CLASSES.map((tc) => {
                           const active = rule.required_types.includes(tc);
                           return (
