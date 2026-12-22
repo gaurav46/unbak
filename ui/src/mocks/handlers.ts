@@ -937,6 +937,28 @@ function assertNoInlineCredentials(config: unknown): void {
   }
 }
 
+const ALLOWED_CREDENTIAL_SECRET_PURPOSES = new Set([
+  'connection_credential',
+  'sink_credential',
+  'backup_cert',
+  'connection_auth',
+]);
+
+function assertAllowedConnectorSecret(secretId: string): void {
+  if (!UUID_RE.test(secretId)) {
+    throw validation('secret_id must be a valid UUID');
+  }
+  const found = state.secrets.find((s) => s.id === secretId);
+  if (!found) {
+    throw validation(`secret_id \`${secretId}\` does not reference an existing key`);
+  }
+  if (!ALLOWED_CREDENTIAL_SECRET_PURPOSES.has(found.purpose)) {
+    throw validation(
+      'secret_id references a secret whose purpose is not permitted for connection or sink credentials; use a credential-purpose secret (`connection_credential`, `sink_credential`, or `backup_cert`)',
+    );
+  }
+}
+
 function probeSecretStep(secretId: string | null, kind?: string): ProbeStepResult {
   if (!secretId) {
     return {
@@ -963,6 +985,15 @@ function probeSecretStep(secretId: string | null, kind?: string): ProbeStepResul
       status: 'fatal',
       message: `Secret key ${secretId} was not found in the key store`,
       hint: 'Create the secret key first or select an existing key.',
+      latency_ms: 2,
+    };
+  }
+  if (!ALLOWED_CREDENTIAL_SECRET_PURPOSES.has(found.purpose)) {
+    return {
+      name: 'Secret reference',
+      status: 'fatal',
+      message: `Secret \`${found.name}\` (v${found.version}) has purpose \`${found.purpose}\` which is not permitted for connection or sink credentials`,
+      hint: 'Select a Connection credential or Backup / TDE certificate key.',
       latency_ms: 2,
     };
   }
@@ -2798,12 +2829,7 @@ export const handlers: HttpHandler[] = [
         throw conflict(`connection \`${body.name.trim()}\` already exists`);
       }
       if (body.secret_id) {
-        if (!UUID_RE.test(body.secret_id)) {
-          throw validation('secret_id must be a valid UUID');
-        }
-        if (!state.secrets.some((s) => s.id === body.secret_id)) {
-          throw validation(`secret_id \`${body.secret_id}\` does not reference an existing key`);
-        }
+        assertAllowedConnectorSecret(body.secret_id);
       }
       const created = {
         id: nextMockId(MOCK_ID_KIND.connection),
@@ -2851,12 +2877,7 @@ export const handlers: HttpHandler[] = [
     }
     if ('secret_id' in body) {
       if (body.secret_id) {
-        if (!UUID_RE.test(body.secret_id)) {
-          throw validation('secret_id must be a valid UUID');
-        }
-        if (!state.secrets.some((s) => s.id === body.secret_id)) {
-          throw validation(`secret_id \`${body.secret_id}\` does not reference an existing key`);
-        }
+        assertAllowedConnectorSecret(body.secret_id);
         existing.secret_id = body.secret_id;
       } else {
         existing.secret_id = null;
@@ -2963,12 +2984,7 @@ export const handlers: HttpHandler[] = [
         throw validation('object store URL must use s3://, gs://, az://, abfss:// or file://');
       }
       if (body.secret_id) {
-        if (!UUID_RE.test(body.secret_id)) {
-          throw validation('secret_id must be a valid UUID');
-        }
-        if (!state.secrets.some((s) => s.id === body.secret_id)) {
-          throw validation(`secret_id \`${body.secret_id}\` does not reference an existing key`);
-        }
+        assertAllowedConnectorSecret(body.secret_id);
       }
       const created = {
         id: nextMockId(MOCK_ID_KIND.sink),
@@ -3027,12 +3043,7 @@ export const handlers: HttpHandler[] = [
     }
     if ('secret_id' in body) {
       if (body.secret_id) {
-        if (!UUID_RE.test(body.secret_id)) {
-          throw validation('secret_id must be a valid UUID');
-        }
-        if (!state.secrets.some((s) => s.id === body.secret_id)) {
-          throw validation(`secret_id \`${body.secret_id}\` does not reference an existing key`);
-        }
+        assertAllowedConnectorSecret(body.secret_id);
         existing.secret_id = body.secret_id;
       } else {
         existing.secret_id = null;

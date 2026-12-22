@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useRef, useState, type SubmitEvent } from 'react';
 import { AlertTriangle, KeyRound, Plus, RefreshCw, ShieldAlert } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useKeys, useRotateKey } from '../api/hooks';
@@ -6,7 +6,14 @@ import type { SecretRef } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
 import { CreateSecretDialog, type SecretPurposeValue } from '../components/CreateSecretDialog';
 import { EmptyState } from '../components/EmptyState';
-import { ActionButton, OutlinedButton, TextInput } from '../components/FormControls';
+import {
+  ActionButton,
+  FormErrorSummary,
+  FormField,
+  OutlinedButton,
+  TextInput,
+  focusFieldById,
+} from '../components/FormControls';
 import { LiveStatusRegion } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionNotice } from '../components/PermissionNotice';
@@ -43,8 +50,13 @@ export function KeysSecretsScreen() {
   const [rotatingSecret, setRotatingSecret] = useState<SecretRef | null>(null);
   const [rotateKekId, setRotateKekId] = useState('');
   const [rotateReason, setRotateReason] = useState('');
+  const [rotateFieldErrors, setRotateFieldErrors] = useState<{
+    kekId?: string;
+    reason?: string;
+  }>({});
   const [rotateError, setRotateError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const keysHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const rotateKekInputRef = useRef<HTMLInputElement | null>(null);
 
   const closeRotateModal = useCallback(() => {
@@ -55,16 +67,27 @@ export function KeysSecretsScreen() {
     setRotatingSecret(secret);
     setRotateKekId(secret.kek_id);
     setRotateReason('');
+    setRotateFieldErrors({});
     setRotateError(null);
   };
 
-  const handleRotateSubmit = (event: FormEvent<HTMLFormElement>) => {
+  const handleRotateSubmit = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!rotatingSecret) return;
-    if (!rotateKekId.trim() || !rotateReason.trim()) {
-      setRotateError('New KEK ID and rotation reason are required.');
+    const nextFieldErrors: { kekId?: string; reason?: string } = {};
+    if (!rotateKekId.trim()) {
+      nextFieldErrors.kekId = 'New KEK ID is required.';
+    }
+    if (!rotateReason.trim()) {
+      nextFieldErrors.reason = 'Rotation reason is required.';
+    }
+    if (nextFieldErrors.kekId || nextFieldErrors.reason) {
+      setRotateFieldErrors(nextFieldErrors);
+      setRotateError(null);
+      focusFieldById(nextFieldErrors.kekId ? 'rotate-kek-id' : 'rotate-reason');
       return;
     }
+    setRotateFieldErrors({});
     setRotateError(null);
     rotateKey.mutate(
       {
@@ -122,6 +145,7 @@ export function KeysSecretsScreen() {
             tone="success"
             testId="keys-status-region"
             className="mb-6"
+            returnFocusRef={keysHeadingRef}
             onDismiss={() => setStatusMessage(null)}
           />
 
@@ -133,7 +157,12 @@ export function KeysSecretsScreen() {
               <div className="flex items-center gap-2.5 min-w-0">
                 <KeyRound className="h-5 w-5 text-indigo-600 shrink-0" aria-hidden="true" />
                 <div className="min-w-0">
-                  <h2 id="keys-heading" className="text-base font-semibold text-slate-900">
+                  <h2
+                    id="keys-heading"
+                    ref={keysHeadingRef}
+                    tabIndex={-1}
+                    className="text-base font-semibold text-slate-900 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                  >
                     Envelope-Encrypted Keys &amp; Secrets
                   </h2>
                   <p className="text-xs text-slate-500">
@@ -296,6 +325,7 @@ export function KeysSecretsScreen() {
                 </div>
 
                 <form
+                  noValidate
                   onSubmit={handleRotateSubmit}
                   aria-label="Confirm key rotation"
                   className="space-y-3.5 px-5 py-4"
@@ -319,48 +349,54 @@ export function KeysSecretsScreen() {
                     </div>
                   </div>
 
-                  <div>
-                    <label
-                      htmlFor="rotate-kek-id"
-                      className="block text-xs font-medium text-slate-700"
-                    >
-                      Target KEK ID
-                    </label>
-                    <TextInput
-                      ref={rotateKekInputRef}
-                      id="rotate-kek-id"
-                      type="text"
-                      required
-                      value={rotateKekId}
-                      onChange={(e) => setRotateKekId(e.target.value)}
-                      placeholder="kek-primary-2027"
-                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                    />
-                  </div>
+                  <FormField
+                    id="rotate-kek-id"
+                    label="Target KEK ID"
+                    error={rotateFieldErrors.kekId}
+                  >
+                    {(controlProps) => (
+                      <TextInput
+                        ref={rotateKekInputRef}
+                        {...controlProps}
+                        type="text"
+                        required
+                        value={rotateKekId}
+                        onChange={(e) => {
+                          setRotateKekId(e.target.value);
+                          if (rotateFieldErrors.kekId) {
+                            setRotateFieldErrors((prev) => ({ ...prev, kekId: undefined }));
+                          }
+                        }}
+                        placeholder="kek-primary-2027"
+                        className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                      />
+                    )}
+                  </FormField>
 
-                  <div>
-                    <label
-                      htmlFor="rotate-reason"
-                      className="block text-xs font-medium text-slate-700"
-                    >
-                      Rotation Reason (audited)
-                    </label>
-                    <TextInput
-                      id="rotate-reason"
-                      type="text"
-                      required
-                      value={rotateReason}
-                      onChange={(e) => setRotateReason(e.target.value)}
-                      placeholder="e.g. Scheduled annual key rotation"
-                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
-                    />
-                  </div>
+                  <FormField
+                    id="rotate-reason"
+                    label="Rotation Reason (audited)"
+                    error={rotateFieldErrors.reason}
+                  >
+                    {(controlProps) => (
+                      <TextInput
+                        {...controlProps}
+                        type="text"
+                        required
+                        value={rotateReason}
+                        onChange={(e) => {
+                          setRotateReason(e.target.value);
+                          if (rotateFieldErrors.reason) {
+                            setRotateFieldErrors((prev) => ({ ...prev, reason: undefined }));
+                          }
+                        }}
+                        placeholder="e.g. Scheduled annual key rotation"
+                        className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
+                      />
+                    )}
+                  </FormField>
 
-                  {rotateError && (
-                    <div role="alert" className="text-xs text-rose-700">
-                      {rotateError}
-                    </div>
-                  )}
+                  <FormErrorSummary error={rotateError} />
 
                   <div className="flex justify-end gap-2 pt-1">
                     <OutlinedButton

@@ -112,6 +112,7 @@ export type CreateUserRequest = Schemas['CreateUserRequest'];
 export type UpdateUserRequest = Schemas['UpdateUserRequest'];
 export type ResetPasswordRequest = Schemas['ResetPasswordRequest'];
 
+export type PqcChallengeResponse = Schemas['PqcChallengeResponse'];
 export type PqcEncryptedEnvelope = Schemas['PqcEncryptedEnvelope'];
 export type PqcKeySummary = Schemas['PqcKeySummary'];
 export type PqcPublicKeysResponse = Schemas['PqcPublicKeysResponse'];
