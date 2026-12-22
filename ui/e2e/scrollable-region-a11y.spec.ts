@@ -33,7 +33,7 @@ async function tabUntilFocused(page: Page, target: Locator, maxTabs = 25) {
 }
 
 test.describe('ScrollableRegion keyboard scrolling and accessibility', () => {
-  test('passes axe-core scrollable-region-focusable at 375x812 on Approvals, Pipelines & Runs, Keys & Secrets, Policy Editor, and Live Activity', async ({
+  test('passes axe-core scrollable-region-focusable at 375x812 on Approvals, Pipelines & Runs, Keys & Secrets, Policy Editor, Security & Audit, and Live Activity', async ({
     page,
   }) => {
     await page.setViewportSize({ width: 375, height: 812 });
@@ -71,7 +71,20 @@ test.describe('ScrollableRegion keyboard scrolling and accessibility', () => {
     await expect(page.getByRole('region', { name: 'Virtualized column allow-list' })).toBeVisible();
     await expectNoScrollableRegionViolations(page, 'Policy Editor (375x812)');
 
-    // 5. Live Activity drawer
+    // 5. Security & Audit (Audit Event Detail Drawer metadata JSON + Alert Channels & Webhooks deliveries table)
+    await page.getByRole('link', { name: /security & audit/i }).click();
+    await expect(page.getByRole('heading', { name: 'Security & Audit', level: 1 })).toBeVisible();
+    await page.getByRole('button', { name: /system\.pqc\.bootstrap/i }).click();
+    await expect(page.getByRole('region', { name: 'Audit event metadata JSON' })).toBeVisible();
+    await expectNoScrollableRegionViolations(page, 'Security & Audit detail drawer (375x812)');
+
+    await page.getByRole('tab', { name: /alert channels & webhooks/i }).click();
+    await expect(
+      page.getByRole('region', { name: 'Recent notification deliveries table' }),
+    ).toBeVisible();
+    await expectNoScrollableRegionViolations(page, 'Security & Audit deliveries (375x812)');
+
+    // 6. Live Activity drawer
     const notificationsButton = page.getByRole('button', { name: /live notifications/i });
     await notificationsButton.click();
     await expect(page.getByRole('region', { name: 'Live activity feed' })).toBeVisible();
@@ -143,6 +156,114 @@ test.describe('ScrollableRegion keyboard scrolling and accessibility', () => {
       .toBeGreaterThan(partitionsMetrics.scrollLeft);
   });
 
+  test('supports keyboard Tab focus and ArrowRight/ArrowLeft horizontal scrolling on /security Recent Deliveries table and Audit Event Detail Drawer metadata at 375x812', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 375, height: 812 });
+    await signInAsAdmin(page);
+
+    await page.getByRole('link', { name: /security & audit/i }).click();
+    await expect(page.getByRole('heading', { name: 'Security & Audit', level: 1 })).toBeVisible();
+
+    // 1. Recent Deliveries table on Alert Channels & Webhooks tab
+    await page.getByRole('tab', { name: /alert channels & webhooks/i }).click();
+    const deliveriesRegion = page.getByRole('region', {
+      name: 'Recent notification deliveries table',
+    });
+    await expect(deliveriesRegion).toBeVisible();
+    await expect(deliveriesRegion).toHaveAttribute('tabindex', '0');
+
+    const deliveriesSection = page.getByRole('region', {
+      name: /^recent notification deliveries$/i,
+    });
+    const refreshButton = deliveriesSection.getByRole('button', { name: /^refresh$/i });
+    await refreshButton.focus();
+    await tabUntilFocused(page, deliveriesRegion);
+    await expect(deliveriesRegion).toBeFocused();
+
+    const deliveriesMetrics = await deliveriesRegion.evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+      scrollLeft: el.scrollLeft,
+    }));
+    expect(deliveriesMetrics.scrollWidth).toBeGreaterThan(deliveriesMetrics.clientWidth);
+
+    for (let i = 0; i < 6; i += 1) {
+      await page.keyboard.press('ArrowRight');
+    }
+    await expect
+      .poll(() => deliveriesRegion.evaluate((el) => el.scrollLeft))
+      .toBeGreaterThan(deliveriesMetrics.scrollLeft);
+
+    const deliveriesAfterRight = await deliveriesRegion.evaluate((el) => el.scrollLeft);
+    for (let i = 0; i < 6; i += 1) {
+      await page.keyboard.press('ArrowLeft');
+    }
+    await expect
+      .poll(() => deliveriesRegion.evaluate((el) => el.scrollLeft))
+      .toBeLessThan(deliveriesAfterRight);
+
+    await expectNoScrollableRegionViolations(
+      page,
+      'Security & Audit deliveries keyboard (375x812)',
+    );
+
+    // 2. Audit Event Detail Drawer metadata JSON with a long line that overflows horizontally
+    await page.getByRole('tab', { name: /^pqc key management$/i }).click();
+    const rotateForm = page.getByRole('form', { name: /rotate post-quantum keys/i });
+    await rotateForm
+      .getByLabel(/rotation justification/i)
+      .fill(
+        'Scheduled quarterly NIST ML-KEM-768 and ML-DSA-65 cryptographic key rotation verification ticket SEC-2026-0001',
+      );
+    await rotateForm.getByRole('button', { name: /rotate pqc keys/i }).click();
+    const confirmDialog = page.getByRole('dialog', {
+      name: /confirm global post-quantum key rotation/i,
+    });
+    await confirmDialog.getByRole('button', { name: /confirm pqc rotation/i }).click();
+    await expect(page.getByText(/rotated pqc keys cleanly/i)).toBeVisible();
+
+    await page.getByRole('tab', { name: /^audit log$/i }).click();
+    await page.getByRole('button', { name: /pqc\.keys\.rotate/i }).click();
+
+    const drawer = page.getByTestId('audit-event-detail-drawer');
+    const metadataRegion = drawer.getByRole('region', { name: 'Audit event metadata JSON' });
+    await expect(metadataRegion).toBeVisible();
+    await expect(metadataRegion).toHaveAttribute('tabindex', '0');
+
+    const filterByResourceButton = drawer.getByRole('button', { name: /filter by resource/i });
+    await filterByResourceButton.focus();
+    await tabUntilFocused(page, metadataRegion);
+    await expect(metadataRegion).toBeFocused();
+
+    const metadataMetrics = await metadataRegion.evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+      scrollLeft: el.scrollLeft,
+    }));
+    expect(metadataMetrics.scrollWidth).toBeGreaterThan(metadataMetrics.clientWidth);
+
+    for (let i = 0; i < 6; i += 1) {
+      await page.keyboard.press('ArrowRight');
+    }
+    await expect
+      .poll(() => metadataRegion.evaluate((el) => el.scrollLeft))
+      .toBeGreaterThan(metadataMetrics.scrollLeft);
+
+    const metadataAfterRight = await metadataRegion.evaluate((el) => el.scrollLeft);
+    for (let i = 0; i < 6; i += 1) {
+      await page.keyboard.press('ArrowLeft');
+    }
+    await expect
+      .poll(() => metadataRegion.evaluate((el) => el.scrollLeft))
+      .toBeLessThan(metadataAfterRight);
+
+    await expectNoScrollableRegionViolations(
+      page,
+      'Security & Audit detail drawer keyboard (375x812)',
+    );
+  });
+
   test('passes axe-core scrollable-region-focusable at 1280x800 across Governance Console screens', async ({
     page,
   }) => {
@@ -155,6 +276,7 @@ test.describe('ScrollableRegion keyboard scrolling and accessibility', () => {
       { navLabel: /approvals/i, heading: 'Approvals (Four-Eyes)' },
       { navLabel: /pipelines & runs/i, heading: 'Pipelines & Runs' },
       { navLabel: /keys & secrets/i, heading: 'Keys & Secrets' },
+      { navLabel: /security & audit/i, heading: 'Security & Audit' },
     ];
 
     for (const screen of screens) {
@@ -162,5 +284,16 @@ test.describe('ScrollableRegion keyboard scrolling and accessibility', () => {
       await expect(page.getByRole('heading', { name: screen.heading })).toBeVisible();
       await expectNoScrollableRegionViolations(page, `${screen.heading} (1280x800)`);
     }
+
+    // Also audit /security Audit Event Detail Drawer and Alert Channels & Webhooks at 1280x800.
+    await page.getByRole('button', { name: /system\.pqc\.bootstrap/i }).click();
+    await expect(page.getByRole('region', { name: 'Audit event metadata JSON' })).toBeVisible();
+    await expectNoScrollableRegionViolations(page, 'Security & Audit detail drawer (1280x800)');
+
+    await page.getByRole('tab', { name: /alert channels & webhooks/i }).click();
+    await expect(
+      page.getByRole('region', { name: 'Recent notification deliveries table' }),
+    ).toBeVisible();
+    await expectNoScrollableRegionViolations(page, 'Security & Audit deliveries (1280x800)');
   });
 });

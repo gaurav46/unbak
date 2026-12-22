@@ -21,6 +21,7 @@ use unbak_types::LogicalType;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::date_shift::{MICROS_PER_DAY, NANOS_PER_DAY, civil_from_days, days_from_civil};
+use crate::downcast;
 use crate::error::{DeidError, Result};
 
 /// Redacted, automatically zeroized per-batch scratch buffer for string redaction.
@@ -428,20 +429,6 @@ fn generalize_bucket_array(column: &str, array: &dyn Array, width: i64) -> Resul
 
 fn bucket_i64(val: i64, width: i64) -> i64 {
     val.div_euclid(width).saturating_mul(width)
-}
-
-fn downcast<'a, T: 'static>(
-    arr: &'a dyn Array,
-    column: &str,
-    operation: &'static str,
-) -> Result<&'a T> {
-    arr.as_any()
-        .downcast_ref::<T>()
-        .ok_or_else(|| DeidError::UnsupportedType {
-            column: column.to_owned(),
-            operation,
-            data_type: format!("{:?}", arr.data_type()),
-        })
 }
 
 #[cfg(test)]
