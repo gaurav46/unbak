@@ -2655,6 +2655,42 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "TableMode",
+        json!({ "type": "string", "enum": ["de_identify", "truncate"] }),
+    );
+    add(
+        "LookupTableMode",
+        json!({ "type": "string", "enum": ["full", "referenced_only"] }),
+    );
+    add(
+        "PolicyCycleBreakEdge",
+        json!({
+            "type": "object",
+            "required": ["from_schema", "from_table", "constraint_name"],
+            "properties": {
+                "from_schema": { "type": "string" },
+                "from_table": { "type": "string" },
+                "constraint_name": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "PolicySubsettingConfig",
+        json!({
+            "type": "object",
+            "required": ["target_schema", "target_table", "sample_percent", "seed_ref"],
+            "properties": {
+                "target_schema": { "type": "string" },
+                "target_table": { "type": "string" },
+                "sample_percent": { "type": "integer", "minimum": 1, "maximum": 100 },
+                "root_predicate": { "type": ["string", "null"] },
+                "seed_ref": { "type": "string" },
+                "lookup_mode": ref_schema("LookupTableMode"),
+                "cycle_break_edges": { "type": "array", "items": ref_schema("PolicyCycleBreakEdge") }
+            }
+        }),
+    );
+    add(
         "PolicyTableRule",
         json!({
             "type": "object",
@@ -2662,6 +2698,7 @@ fn build_schemas() -> Value {
             "properties": {
                 "schema_name": { "type": "string" },
                 "table_name": { "type": "string" },
+                "mode": ref_schema("TableMode"),
                 "entity_type": { "type": ["string", "null"] },
                 "entity_key_column": { "type": ["string", "null"] },
                 "columns": { "type": "array", "items": ref_schema("PolicyColumnRule") },
@@ -2674,7 +2711,10 @@ fn build_schemas() -> Value {
         json!({
             "type": "object",
             "required": ["tables"],
-            "properties": { "tables": { "type": "array", "items": ref_schema("PolicyTableRule") } }
+            "properties": {
+                "tables": { "type": "array", "items": ref_schema("PolicyTableRule") },
+                "subsetting": { "anyOf": [ref_schema("PolicySubsettingConfig"), { "type": "null" }] }
+            }
         }),
     );
     add(

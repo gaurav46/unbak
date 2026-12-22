@@ -12,7 +12,7 @@ use arrow_select::filter::{filter, filter_record_batch};
 use arrow_select::interleave::interleave;
 use arrow_select::zip::zip;
 use unbak_core::{KeyProvider, SecretBytes, Transform};
-use unbak_policy::{ColumnRule, CompiledColumnPlan, CompiledTablePlan, EntityType};
+use unbak_policy::{ColumnRule, CompiledColumnPlan, CompiledTablePlan, EntityType, TableMode};
 use unbak_types::LogicalType;
 use zeroize::Zeroizing;
 
@@ -166,6 +166,10 @@ impl DeidTransform {
         #[cfg(test)] stats_out: Option<&mut BatchDeidStats>,
     ) -> Result<RecordBatch> {
         self.validate_input_schema(&batch.schema())?;
+
+        if self.plan.mode == TableMode::Truncate {
+            return Ok(RecordBatch::new_empty(Arc::clone(&self.output_schema)));
+        }
 
         // 1. Apply row exclusions (`ExcludeWhen`).
         let filtered = self.apply_exclusions(batch)?;
@@ -571,11 +575,13 @@ mod tests {
         };
 
         let policy = PolicySpec {
+            subsetting: None,
             id: "pol-multi-date".to_owned(),
             version: 1,
             state: PolicyState::Approved,
             environment: EnvironmentTag::LowerEnv,
             tables: vec![TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
                 table: table_id.clone(),
                 columns: vec![
                     ColumnPolicy::new("patient_id", ColumnRule::Drop),
@@ -717,11 +723,13 @@ mod tests {
         };
 
         let policy = PolicySpec {
+            subsetting: None,
             id: "pol-cond-opt".to_owned(),
             version: 1,
             state: PolicyState::Approved,
             environment: EnvironmentTag::LowerEnv,
             tables: vec![TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
                 table: table_id.clone(),
                 columns: vec![
                     ColumnPolicy::new("patient_id", ColumnRule::Drop),

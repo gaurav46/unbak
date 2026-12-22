@@ -5,15 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow_schema::{Field, Schema, SchemaRef};
-use unbak_core::{ColumnMeta, Projection, Selection, TableId, TableMeta};
+use unbak_core::{Catalog, ColumnMeta, Projection, Selection, TableId, TableMeta};
 use unbak_types::LogicalType;
 
 use crate::error::{PolicyError, Result};
 use crate::model::{
     ClassificationLabel, ColumnRule, EntityBinding, EntityType, EnvironmentTag, GeneralizeMode,
-    PolicySpec, PolicyState, RowRule, TablePolicy,
+    PolicySpec, PolicyState, RowRule, TableMode, TablePolicy,
 };
 use crate::predicate::RowPredicate;
+use crate::subset::{CompiledPolicyPlan, compile_policy_inner};
 
 /// Maximum number of trailing characters that [`ColumnRule::Redact`] may preserve on a
 /// [`ClassificationLabel::PhiDirect`] or [`ClassificationLabel::FreeTextPossiblePhi`] column in
@@ -77,6 +78,8 @@ pub struct CompiledTablePlan {
     pub environment: EnvironmentTag,
     /// Target table identifier.
     pub table: TableId,
+    /// Table execution mode (`DeIdentify` or `Truncate`).
+    pub mode: TableMode,
     /// Minimal [`Selection`] handed to `Source::plan` / `Source::read`.
     pub selection: Selection,
     /// Ordered output columns emitted after transformation (never contains `Drop` or hidden columns).
@@ -141,7 +144,7 @@ impl PolicyCompiler {
                 state: policy.state,
             });
         }
-        Self::compile_inner(policy, catalog_table, classifications)
+        Self::compile_inner(policy, catalog_table, classifications, &BTreeSet::new())
     }
 
     /// Compile a policy regardless of [`PolicyState`] for dry-run / masked preview workflows.
@@ -156,7 +159,42 @@ impl PolicyCompiler {
         catalog_table: &TableMeta,
         classifications: &BTreeMap<String, ClassificationLabel>,
     ) -> Result<CompiledTablePlan> {
-        Self::compile_inner(policy, catalog_table, classifications)
+        Self::compile_inner(policy, catalog_table, classifications, &BTreeSet::new())
+    }
+
+    /// Compile an **approved** multi-table [`PolicySpec`] against `catalog`, computing a
+    /// topological execution plan using discovered `TableMeta.foreign_keys` when subsetting is
+    /// configured.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError`] on governance, schema, subsetting, or unresolved FK-cycle errors.
+    pub fn compile_policy(
+        policy: &PolicySpec,
+        catalog: &Catalog,
+        classifications: &BTreeMap<TableId, BTreeMap<String, ClassificationLabel>>,
+    ) -> Result<CompiledPolicyPlan> {
+        compile_policy_inner(policy, catalog, classifications, true)
+    }
+
+    /// Compile a multi-table [`PolicySpec`] regardless of [`PolicyState`] for preview/validation.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError`] on governance, schema, subsetting, or unresolved FK-cycle errors.
+    pub fn compile_policy_preview(
+        policy: &PolicySpec,
+        catalog: &Catalog,
+        classifications: &BTreeMap<TableId, BTreeMap<String, ClassificationLabel>>,
+    ) -> Result<CompiledPolicyPlan> {
+        compile_policy_inner(policy, catalog, classifications, false)
+    }
+
+    pub(crate) fn compile_table_with_helpers(
+        policy: &PolicySpec,
+        catalog_table: &TableMeta,
+        classifications: &BTreeMap<String, ClassificationLabel>,
+        extra_helpers: &BTreeSet<String>,
+    ) -> Result<CompiledTablePlan> {
+        Self::compile_inner(policy, catalog_table, classifications, extra_helpers)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -164,6 +202,7 @@ impl PolicyCompiler {
         policy: &PolicySpec,
         catalog_table: &TableMeta,
         classifications: &BTreeMap<String, ClassificationLabel>,
+        extra_helpers: &BTreeSet<String>,
     ) -> Result<CompiledTablePlan> {
         // Reject duplicate table definitions across the policy.
         let mut seen_tables = BTreeSet::new();
@@ -264,6 +303,40 @@ impl PolicyCompiler {
 
         if output_columns.is_empty() {
             return Err(PolicyError::EmptyOutput { table: table_name });
+        }
+
+        // For Truncate mode, skip row-rule/FK helper columns: the worker emits an empty table
+        // matching `output_schema()` without reading source rows.
+        if table_policy.mode == TableMode::Truncate {
+            let projected_cols: Vec<String> =
+                output_columns.iter().map(|c| c.name.clone()).collect();
+            let projection =
+                Projection::for_table(&catalog_table.id, projected_cols)?.resolve(catalog_table)?;
+            let selection = Selection::new(catalog_table.id.clone(), projection);
+            return Ok(CompiledTablePlan {
+                policy_id: policy.id.clone(),
+                policy_version: policy.version,
+                environment: policy.environment,
+                table: catalog_table.id.clone(),
+                mode: TableMode::Truncate,
+                selection,
+                output_columns,
+                hidden_columns: Vec::new(),
+                exclude_predicates: Vec::new(),
+                conditional_rules: Vec::new(),
+                entity_binding: table_policy.entity_binding.clone(),
+                required_key_refs: BTreeSet::new(),
+            });
+        }
+
+        for helper in extra_helpers {
+            if !catalog_cols.contains_key(helper.as_str()) {
+                return Err(PolicyError::UnknownColumn {
+                    table: table_name.clone(),
+                    column: helper.clone(),
+                });
+            }
+            helper_cols.insert(helper.clone());
         }
 
         // Validate row rules (ExcludeWhen + ConditionalColumn).
@@ -404,6 +477,7 @@ impl PolicyCompiler {
             policy_version: policy.version,
             environment: policy.environment,
             table: catalog_table.id.clone(),
+            mode: table_policy.mode,
             selection,
             output_columns,
             hidden_columns,

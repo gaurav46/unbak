@@ -1929,6 +1929,61 @@ pub struct PolicyRowRule {
     pub column_overrides: BTreeMap<String, ColumnAction>,
 }
 
+/// Table execution mode within a [`PolicyTableRule`].
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TableMode {
+    /// Read, filter, and de-identify rows according to column and row rules (default).
+    #[default]
+    DeIdentify,
+    /// Skip source row scanning and emit an empty table matching the allow-listed output schema.
+    Truncate,
+}
+
+/// Strategy for upstream lookup tables referenced by subsetted tables.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LookupTableMode {
+    /// Retain all rows in upstream lookup tables (default reference mode).
+    #[default]
+    Full,
+    /// Retain only rows whose referenced key is matched by kept child rows.
+    ReferencedOnly,
+}
+
+/// Steward-confirmed foreign-key edge ignored to break a cycle during subsetting.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyCycleBreakEdge {
+    /// Referencing (child) schema name.
+    pub from_schema: String,
+    /// Referencing (child) table name.
+    pub from_table: String,
+    /// Foreign-key constraint name on `from_schema.from_table`.
+    pub constraint_name: String,
+}
+
+/// Policy-level FK-graph percentage subsetting configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicySubsettingConfig {
+    /// Target root table schema name.
+    pub target_schema: String,
+    /// Target root table name.
+    pub target_table: String,
+    /// Deterministic sample percentage in `1..=100`.
+    pub sample_percent: u8,
+    /// Optional root filter predicate applied before percentage sampling.
+    #[serde(default)]
+    pub root_predicate: Option<String>,
+    /// Deterministic seed reference controlling row-hash membership across retries and workers.
+    pub seed_ref: String,
+    /// Strategy for upstream lookup tables referenced by subsetted tables.
+    #[serde(default)]
+    pub lookup_mode: LookupTableMode,
+    /// Steward-confirmed foreign-key edges excluded to break cyclic foreign-key references.
+    #[serde(default)]
+    pub cycle_break_edges: Vec<PolicyCycleBreakEdge>,
+}
+
 /// Table selection and transformation rules within a policy definition.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyTableRule {
@@ -1936,6 +1991,9 @@ pub struct PolicyTableRule {
     pub schema_name: String,
     /// Source table name.
     pub table_name: String,
+    /// Table execution mode (`de_identify` by default, or `truncate` for schema-only zero rows).
+    #[serde(default)]
+    pub mode: TableMode,
     /// Optional primary entity type name.
     pub entity_type: Option<String>,
     /// Optional entity key column name.
@@ -1952,6 +2010,9 @@ pub struct PolicyTableRule {
 pub struct PolicyDefinition {
     /// Selected tables and column/row rules (must be non-empty).
     pub tables: Vec<PolicyTableRule>,
+    /// Optional policy-level FK-graph percentage subsetting configuration.
+    #[serde(default)]
+    pub subsetting: Option<PolicySubsettingConfig>,
 }
 
 /// Lifecycle state of an immutable [`PolicyVersion`].

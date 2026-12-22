@@ -579,6 +579,7 @@ mod tests {
             tables: vec![PolicyTableRule {
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![
@@ -606,6 +607,7 @@ mod tests {
                 ],
                 rows: Vec::new(),
             }],
+            subsetting: None,
         };
 
         let approved_labels = BTreeMap::new();

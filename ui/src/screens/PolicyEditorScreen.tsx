@@ -64,9 +64,11 @@ import type {
   PolicyDefinition,
   PolicyEnvironment,
   PolicyRowRule,
+  PolicySubsettingConfig,
   PolicyTableRule,
   PolicyVersion,
   SchemaChange,
+  TableMode,
   TargetMode,
 } from '../api/types';
 import type { ScreenId } from '../components/AppShell';
@@ -106,6 +108,7 @@ import { formatChangeKindLabel, SchemaDriftInlineBadge } from '../components/Sch
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { StageHandoffBar } from '../components/StageHandoffBar';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
+import { SubsettingPanel } from '../components/SubsettingPanel';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
@@ -1111,7 +1114,27 @@ function PolicyVersionEditor({
         baseVersionNumber: hasActiveDraft
           ? prev.baseVersionNumber
           : (latest?.version ?? policy.latest_version),
-        draft: { tables: mutator(current.tables) },
+        draft: { ...current, tables: mutator(current.tables) },
+        updatedAt: new Date().toISOString(),
+      };
+    });
+    setMessage(null);
+  };
+
+  const updateSubsetting = (nextSubsetting: PolicySubsettingConfig | null) => {
+    setPendingUndo(null);
+    setEditState((prev) => {
+      const hasActiveDraft = prev !== null && prev.policyId === policy.id;
+      const current = hasActiveDraft
+        ? prev.draft
+        : structuredClone(latest?.definition ?? { tables: [] });
+      return {
+        policyId: policy.id,
+        baseVersionId: hasActiveDraft ? prev.baseVersionId : (latest?.id ?? null),
+        baseVersionNumber: hasActiveDraft
+          ? prev.baseVersionNumber
+          : (latest?.version ?? policy.latest_version),
+        draft: { ...current, subsetting: nextSubsetting },
         updatedAt: new Date().toISOString(),
       };
     });
@@ -1134,7 +1157,7 @@ function PolicyVersionEditor({
         baseVersionNumber: hasActiveDraft
           ? prev.baseVersionNumber
           : (latest?.version ?? policy.latest_version),
-        draft: { tables: mutator(current.tables) },
+        draft: { ...current, tables: mutator(current.tables) },
         updatedAt: new Date().toISOString(),
       };
     });
@@ -1168,6 +1191,7 @@ function PolicyVersionEditor({
           ? prev.baseVersionNumber
           : (latest?.version ?? policy.latest_version),
         draft: {
+          ...current,
           tables: current.tables.map((t) => (tableKey(t) === tableKeyToUpdate ? nextRule : t)),
         },
         updatedAt: new Date().toISOString(),
@@ -2538,6 +2562,14 @@ function PolicyVersionEditor({
         canAuthor={canAuthor}
       />
 
+      <SubsettingPanel
+        tables={displayedDefinition.tables}
+        catalogTables={catalogTables}
+        subsetting={displayedDefinition.subsetting}
+        editable={editable}
+        onChange={updateSubsetting}
+      />
+
       <div className="grid grid-cols-1 2xl:grid-cols-12 gap-4">
         <section
           aria-label="Table allow-list"
@@ -2645,7 +2677,9 @@ function PolicyVersionEditor({
             ) : (
               <ul className="p-2 space-y-1">
                 {filteredTableKeys.map((key) => {
-                  const included = displayedDefinition.tables.some((t) => tableKey(t) === key);
+                  const includedRule = displayedDefinition.tables.find((t) => tableKey(t) === key);
+                  const included = Boolean(includedRule);
+                  const isTruncate = includedRule?.mode === 'truncate';
                   const tableDrift = unresolvedDriftByTable.get(key) ?? [];
                   const hasBreakingDrift = tableDrift.some((d) => d.severity === 'breaking');
                   const tableAtRisk = tablePrivacyByRef.get(key)?.atRisk ?? 0;
@@ -2671,6 +2705,11 @@ function PolicyVersionEditor({
                       >
                         {key}
                       </button>
+                      {isTruncate && (
+                        <span className="shrink-0 rounded-full border border-amber-200 bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                          Truncate
+                        </span>
+                      )}
                       {tableAtRisk > 0 && (
                         <span
                           data-testid={`table-at-risk-badge-${key}`}
@@ -3297,6 +3336,33 @@ function TableRuleEditor({
 
   return (
     <>
+      <section
+        aria-labelledby="table-mode-heading"
+        className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-2"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 id="table-mode-heading" className="text-sm font-semibold text-slate-900">
+            Table mode · {tableKey(rule)}
+          </h3>
+          <Select
+            aria-label={`Table mode for ${tableKey(rule)}`}
+            disabled={!editable}
+            value={rule.mode ?? 'de_identify'}
+            onChange={(e) => onChange({ ...rule, mode: e.target.value as TableMode })}
+            className="rounded-md px-2.5 py-1 text-xs"
+          >
+            <option value="de_identify">De-identify (full)</option>
+            <option value="truncate">Truncate (schema only, 0 rows)</option>
+          </Select>
+        </div>
+        {rule.mode === 'truncate' && (
+          <p className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">
+            Truncate mode skips source row scanning and emits an empty output table matching the
+            allow-listed output schema.
+          </p>
+        )}
+      </section>
+
       <section
         aria-labelledby="entity-binding-heading"
         className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-2"

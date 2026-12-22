@@ -185,11 +185,13 @@ async fn build_transform(
 ) -> DeidTransform {
     let table_id = meta.id.clone();
     let policy = PolicySpec {
+        subsetting: None,
         id: "pol-bench-clinical".to_owned(),
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: table_id.clone(),
             columns: vec![
                 ColumnPolicy::new(

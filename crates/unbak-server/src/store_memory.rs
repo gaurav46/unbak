@@ -3025,9 +3025,11 @@ impl InMemoryStore {
         );
 
         let definition = PolicyDefinition {
+            subsetting: None,
             tables: vec![PolicyTableRule {
                 schema_name: "dbo".to_owned(),
                 table_name: "items".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
@@ -7711,9 +7713,15 @@ impl MetadataStore for InMemoryStore {
                 .policy_versions
                 .get(&(policy_id, policy.latest_version))
                 .map(|pv| pv.definition.clone())
-                .unwrap_or(crate::models::PolicyDefinition { tables: Vec::new() })
+                .unwrap_or(crate::models::PolicyDefinition {
+                    tables: Vec::new(),
+                    subsetting: None,
+                })
         } else {
-            crate::models::PolicyDefinition { tables: Vec::new() }
+            crate::models::PolicyDefinition {
+                tables: Vec::new(),
+                subsetting: None,
+            }
         };
 
         let catalog_tables: &[CatalogTableDto] = snapshot_id
@@ -12041,7 +12049,9 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: PolicyDefinition {
+                        subsetting: None,
                         tables: vec![PolicyTableRule {
+                            mode: crate::models::TableMode::DeIdentify,
                             schema_name: "dbo".to_owned(),
                             table_name: "patients".to_owned(),
                             entity_type: Some("patient".to_owned()),
@@ -13264,7 +13274,9 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: PolicyDefinition {
+                        subsetting: None,
                         tables: vec![PolicyTableRule {
+                            mode: crate::models::TableMode::DeIdentify,
                             schema_name: "dbo".to_owned(),
                             table_name: "patients".to_owned(),
                             entity_type: None,
@@ -13422,9 +13434,11 @@ mod tests {
 
     fn mk_table_policy_def(tables: &[(&str, &str)]) -> PolicyDefinition {
         PolicyDefinition {
+            subsetting: None,
             tables: tables
                 .iter()
                 .map(|(schema, table)| PolicyTableRule {
+                    mode: crate::models::TableMode::DeIdentify,
                     schema_name: (*schema).to_owned(),
                     table_name: (*table).to_owned(),
                     entity_type: None,
@@ -14464,7 +14478,10 @@ mod tests {
                 &steward,
                 policy.id,
                 CreatePolicyVersionRequest {
-                    definition: PolicyDefinition { tables },
+                    definition: PolicyDefinition {
+                        tables,
+                        subsetting: None,
+                    },
                 },
             )
             .await
@@ -14518,6 +14535,7 @@ mod tests {
         let (op, pipeline) = setup_lineage_test_pipeline(
             &store,
             vec![PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -14685,6 +14703,7 @@ mod tests {
             &store,
             vec![
                 PolicyTableRule {
+                    mode: crate::models::TableMode::DeIdentify,
                     schema_name: "dbo".to_owned(),
                     table_name: "visits".to_owned(),
                     entity_type: None,
@@ -14715,6 +14734,7 @@ mod tests {
                     rows: vec![],
                 },
                 PolicyTableRule {
+                    mode: crate::models::TableMode::DeIdentify,
                     schema_name: "dbo".to_owned(),
                     table_name: "accounts".to_owned(),
                     entity_type: None,
@@ -14893,6 +14913,7 @@ mod tests {
 
     fn simple_public_table_rules() -> Vec<PolicyTableRule> {
         vec![PolicyTableRule {
+            mode: crate::models::TableMode::DeIdentify,
             schema_name: "dbo".to_owned(),
             table_name: "events".to_owned(),
             entity_type: None,
@@ -15974,7 +15995,9 @@ mod tests {
         use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule};
 
         PolicyDefinition {
+            subsetting: None,
             tables: vec![PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
                 schema_name: schema_name.to_owned(),
                 table_name: table_name.to_owned(),
                 entity_type: None,
@@ -18059,6 +18082,7 @@ mod tests {
         let preview_req = PolicyPreviewRequest {
             snapshot_id: None,
             table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -18495,6 +18519,7 @@ mod tests {
         let preview_req = PolicyPreviewRequest {
             snapshot_id: None,
             table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -19814,7 +19839,9 @@ mod tests {
             .await
             .expect("create policy");
         let v1_def = PolicyDefinition {
+            subsetting: None,
             tables: vec![PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -21124,6 +21151,7 @@ mod tests {
             vec![PolicyTableRule {
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
