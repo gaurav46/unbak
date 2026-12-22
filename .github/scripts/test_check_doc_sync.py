@@ -140,7 +140,10 @@ def _create_valid_fixture(root: Path) -> None:
         "`GET /api/runs` (`include_partitions=false`), `POST /api/runs/{id}/retry-failed`, "
         "`/api/notifications/channels`, `/api/notifications/channels/{id}`, "
         "`POST /api/notifications/channels/{id}/test`, `GET /api/notifications/deliveries`, "
-        "`POST /api/notifications/deliveries/{id}/retry`.\n",
+        "`POST /api/notifications/deliveries/{id}/retry`, "
+        "`POST /api/policies/{id}/privacy-summary`, `/api/transform-presets`, "
+        "`/api/transform-presets/{id}`, `GET /api/runs/{id}/logs`, "
+        "`GET /api/runs/{id}/logs/download`, `POST /api/worker/partitions/{id}/logs`.\n",
     )
     _write(
         root,
@@ -165,7 +168,13 @@ def _create_valid_fixture(root: Path) -> None:
         '        .route("/api/notifications/channels/{id}", patch(update_notification_channel))\n'
         '        .route("/api/notifications/channels/{id}/test", post(test_notification_channel))\n'
         '        .route("/api/notifications/deliveries", get(list_notification_deliveries))\n'
-        '        .route("/api/notifications/deliveries/{id}/retry", post(retry_notification_delivery));\n'
+        '        .route("/api/notifications/deliveries/{id}/retry", post(retry_notification_delivery))\n'
+        '        .route("/api/policies/{id}/privacy-summary", post(policy_privacy_summary))\n'
+        '        .route("/api/transform-presets", get(list_transform_presets))\n'
+        '        .route("/api/transform-presets/{id}", patch(update_transform_preset))\n'
+        '        .route("/api/runs/{id}/logs", get(list_run_logs))\n'
+        '        .route("/api/runs/{id}/logs/download", get(download_run_logs))\n'
+        '        .route("/api/worker/partitions/{id}/logs", post(push_partition_logs));\n'
         "}\n",
     )
     _write(
@@ -386,7 +395,7 @@ class CheckDocSyncTest(unittest.TestCase):
             self.assertIn("3 RBAC permission(s)", proc.stdout)
             self.assertIn("4 realtime event kind(s)", proc.stdout)
             self.assertIn("4 probe secret purpose(s)", proc.stdout)
-            self.assertIn("8 tracked server route(s)", proc.stdout)
+            self.assertIn("14 tracked server route(s)", proc.stdout)
             self.assertIn("1 deploy toolchain pin(s)", proc.stdout)
             self.assertIn("3 server flag(s)", proc.stdout)
             self.assertIn("3 worker flag(s)", proc.stdout)
@@ -922,26 +931,28 @@ struct SampleArgs {
                 "`/api/notifications/channels/{id}`, "
                 "`POST /api/notifications/channels/{id}/test`, "
                 "`GET /api/notifications/deliveries`, "
-                "`POST /api/notifications/deliveries/{id}/retry`.\n",
+                "`POST /api/notifications/deliveries/{id}/retry`, "
+                "`/api/transform-presets/{id}`, "
+                "`GET /api/runs/{id}/logs/download`.\n",
             )
             count, errors = check_doc_sync.check_server_readme_routes(root)
             self.assertEqual(count, len(check_doc_sync.TRACKED_SERVER_README_ROUTES))
-            self.assertTrue(
-                any(
-                    "crates/unbak-server/README.md" in err
-                    and "/api/pipelines/{id}/clone" in err
-                    for err in errors
-                ),
-                msg=f"expected missing /api/pipelines/{{id}}/clone error, got {errors}",
-            )
-            self.assertTrue(
-                any(
-                    "crates/unbak-server/README.md" in err
-                    and "'/api/notifications/channels'" in err
-                    for err in errors
-                ),
-                msg=f"expected missing /api/notifications/channels error, got {errors}",
-            )
+            for missing_route in (
+                "/api/pipelines/{id}/clone",
+                "/api/notifications/channels",
+                "/api/policies/{id}/privacy-summary",
+                "/api/transform-presets",
+                "/api/runs/{id}/logs",
+                "/api/worker/partitions/{id}/logs",
+            ):
+                self.assertTrue(
+                    any(
+                        "crates/unbak-server/README.md" in err
+                        and f"'{missing_route}'" in err
+                        for err in errors
+                    ),
+                    msg=f"expected missing {missing_route} error, got {errors}",
+                )
             self.assertTrue(
                 any(
                     "crates/unbak-server/README.md" in err and "include_partitions" in err

@@ -88,6 +88,12 @@ TRACKED_SERVER_README_ROUTES: tuple[str, ...] = (
     "/api/notifications/channels/{id}/test",
     "/api/notifications/deliveries",
     "/api/notifications/deliveries/{id}/retry",
+    "/api/policies/{id}/privacy-summary",
+    "/api/transform-presets",
+    "/api/transform-presets/{id}",
+    "/api/runs/{id}/logs",
+    "/api/runs/{id}/logs/download",
+    "/api/worker/partitions/{id}/logs",
 )
 BACKTICK_FLAG_RE = re.compile(r"`(--[a-z][a-z0-9-]*)`")
 RAW_FLAG_RE = re.compile(r"(?:^|\s)(--[a-z][a-z0-9-]*)(?:=|\s|$)")
@@ -1209,7 +1215,7 @@ def extract_registered_routes_from_source(
 
 
 def check_server_readme_routes(repo_root: Path) -> tuple[int, list[str]]:
-    """Verify crates/unbak-server/README.md documents tracked Wave 7 and Wave 9 API routes."""
+    """Verify crates/unbak-server/README.md documents tracked Wave 7, Wave 9, and Wave 10 API routes."""
     api_rs = repo_root / "crates" / "unbak-server" / "src" / "api.rs"
     readme_rel = "crates/unbak-server/README.md"
     readme_path = repo_root / readme_rel
