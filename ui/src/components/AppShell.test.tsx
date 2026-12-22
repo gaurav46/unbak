@@ -424,6 +424,19 @@ describe('AppShell sticky header offset', () => {
     expect(within(securityLink).getByTestId('nav-restricted-lock-security')).toBeInTheDocument();
   });
 
+  it('renders header h1 without truncate so long page titles can wrap on narrow viewports', async () => {
+    renderAppAs('casey.admin', 'connections');
+    const banner = await screen.findByRole('banner');
+    const heading = within(banner).getByRole('heading', {
+      level: 1,
+      name: 'Connections & Snapshots',
+    });
+
+    expect(heading).not.toHaveClass('truncate');
+    expect(heading).toHaveClass('whitespace-normal', 'break-words', 'leading-snug', 'sm:leading-7');
+    expect(heading.parentElement?.parentElement).toHaveClass('flex-wrap');
+  });
+
   it('restores focus to the desktop and mobile account menu buttons when ChangePasswordDialog closes', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'connections');

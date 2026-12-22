@@ -316,9 +316,11 @@ describe('LoginScreen', () => {
 
       const alert = within(statusRegion).getByRole('alert');
       expect(alert).toHaveTextContent(/secure connection required/i);
-      expect(alert).toHaveTextContent(/open this console over https/i);
-      expect(alert).toHaveTextContent(/http:\/\/localhost:5173/i);
-      expect(alert).toHaveTextContent(/ssh -L 5173:localhost:5173 <host>/i);
+      expect(alert).toHaveTextContent(/browser encryption is unavailable/i);
+      expect(within(alert).queryByRole('button', { name: /^copy$/i })).not.toBeInTheDocument();
+      expect(statusRegion).toHaveTextContent(/open this console over https/i);
+      expect(statusRegion).toHaveTextContent(/http:\/\/localhost:5173/i);
+      expect(statusRegion).toHaveTextContent(/ssh -L 5173:localhost:5173 <host>/i);
       expect(within(statusRegion).getByRole('button', { name: /^copy$/i })).toBeEnabled();
 
       await user.type(screen.getByLabelText(/username/i), 'casey.admin');

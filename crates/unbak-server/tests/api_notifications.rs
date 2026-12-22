@@ -196,12 +196,12 @@ async fn notification_channels_rbac_crud_validation_and_pqc_audit() {
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
 
-    // Operator can create a signed notification channel
+    // Admin (with keys:manage) can create a signed notification channel
     let (st, created) = send_json(
         &app,
         Method::POST,
         "/api/notifications/channels",
-        Some(&op_tok),
+        Some(&admin_tok),
         Some(json!({
             "name": "PagerDuty Security Webhook",
             "kind": "generic_webhook",
@@ -538,7 +538,7 @@ async fn notification_channels_reject_non_webhook_signing_secret_purposes() {
             &app,
             Method::POST,
             "/api/notifications/channels",
-            Some(&op_tok),
+            Some(&admin_tok),
             Some(json!({
                 "name": format!("Invalid Secret Hook {purpose}"),
                 "kind": "generic_webhook",
@@ -560,14 +560,14 @@ async fn notification_channels_reject_non_webhook_signing_secret_purposes() {
         );
         assert!(
             !create_err.to_string().contains(purpose),
-            "operator without keys:read must not learn secret purpose `{purpose}`: {create_err}"
+            "validation error must not leak secret purpose `{purpose}`: {create_err}"
         );
 
         let (st, update_err) = send_json(
             &app,
             Method::PATCH,
             &format!("/api/notifications/channels/{channel_id}"),
-            Some(&op_tok),
+            Some(&admin_tok),
             Some(json!({
                 "secret_id": bad_secret_id
             })),
@@ -584,11 +584,11 @@ async fn notification_channels_reject_non_webhook_signing_secret_purposes() {
         );
         assert!(
             !update_err.to_string().contains(purpose),
-            "operator without keys:read must not learn secret purpose `{purpose}`: {update_err}"
+            "validation error must not leak secret purpose `{purpose}`: {update_err}"
         );
     }
 
-    // A dedicated webhook_signing secret succeeds on update and can subsequently be cleared.
+    // A dedicated webhook_signing secret succeeds on update (with keys:manage) and can subsequently be cleared.
     let (st, signing_secret) = send_json(
         &app,
         Method::POST,
@@ -613,7 +613,7 @@ async fn notification_channels_reject_non_webhook_signing_secret_purposes() {
         &app,
         Method::PATCH,
         &format!("/api/notifications/channels/{channel_id}"),
-        Some(&op_tok),
+        Some(&admin_tok),
         Some(json!({ "secret_id": signing_secret_id })),
     )
     .await;
@@ -799,6 +799,296 @@ async fn notification_channel_scoping_diagnostics_and_manual_retry_api() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(verify["chain_valid"], true);
     assert_eq!(verify["pqc_signatures_valid"], true);
+}
+
+#[tokio::test]
+async fn notification_channel_secret_purpose_and_keys_manage_rbac() {
+    let (app, _store, _events, test_pass) = setup_app().await;
+    let admin_tok = login(&app, "admin.notif", &test_pass).await;
+    let op_tok = login(&app, "operator.notif", &test_pass).await;
+
+    // Create secrets with webhook_signing, connection_credential, and tokenization purposes
+    let create_secret = |name: &'static str, purpose: &'static str| {
+        let app = app.clone();
+        let admin_tok = admin_tok.clone();
+        async move {
+            let (st, body) = send_json(
+                &app,
+                Method::POST,
+                "/api/keys",
+                Some(&admin_tok),
+                Some(json!({
+                    "name": name,
+                    "purpose": purpose,
+                    "kek_id": "default-kek"
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED);
+            serde_json::from_value::<Uuid>(body["id"].clone()).expect("secret id")
+        }
+    };
+
+    let webhook_secret_1 = create_secret("webhook-signing-1", "webhook_signing").await;
+    let webhook_secret_2 = create_secret("webhook-signing-2", "webhook_signing").await;
+    let conn_secret = create_secret("db-conn-secret", "connection_credential").await;
+    let tok_secret = create_secret("tok-hmac-secret", "tokenization").await;
+
+    // Creating a channel with non-webhook secret purposes fails with 422 Validation
+    for (idx, bad_secret_id) in [conn_secret, tok_secret].into_iter().enumerate() {
+        let (st, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/notifications/channels",
+            Some(&admin_tok),
+            Some(json!({
+                "name": format!("Bad Purpose Hook {idx}"),
+                "kind": "generic_webhook",
+                "url": "https://hooks.example.com/bad-purpose",
+                "events": ["run_failed"],
+                "enabled": true,
+                "secret_id": bad_secret_id
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected validation error for non-webhook purpose: {body}"
+        );
+    }
+
+    // Binding a webhook_signing secret to a SlackWebhook channel fails with 422 Validation
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/notifications/channels",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "Signed Slack Hook",
+            "kind": "slack_webhook",
+            "url": "https://hooks.slack.com/services/T000/B000/XXX",
+            "events": ["run_failed"],
+            "enabled": true,
+            "secret_id": webhook_secret_1
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "expected validation error for SlackWebhook with secret_id: {body}"
+    );
+
+    // Operator (without keys:manage) receives 403 Forbidden when creating a signed channel
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/notifications/channels",
+        Some(&op_tok),
+        Some(json!({
+            "name": "Operator Signed Hook",
+            "kind": "generic_webhook",
+            "url": "https://hooks.example.com/op-signed",
+            "events": ["run_failed"],
+            "enabled": true,
+            "secret_id": webhook_secret_1
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "expected 403 Forbidden for operator binding secret on create: {body}"
+    );
+
+    // Operator succeeds creating an unsigned channel
+    let (st, unsigned_channel) = send_json(
+        &app,
+        Method::POST,
+        "/api/notifications/channels",
+        Some(&op_tok),
+        Some(json!({
+            "name": "Operator Unsigned Hook",
+            "kind": "generic_webhook",
+            "url": "https://hooks.example.com/op-unsigned",
+            "events": ["run_failed"],
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create unsigned: {unsigned_channel}"
+    );
+    let unsigned_id: Uuid =
+        serde_json::from_value(unsigned_channel["id"].clone()).expect("unsigned channel id");
+
+    // Operator receives 403 Forbidden when attaching a secret to an existing unsigned channel
+    let (st, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{unsigned_id}"),
+        Some(&op_tok),
+        Some(json!({ "secret_id": webhook_secret_1 })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "expected 403 Forbidden for operator attaching secret on update: {body}"
+    );
+
+    // Admin (with keys:manage) succeeds creating a signed generic_webhook channel
+    let (st, signed_channel) = send_json(
+        &app,
+        Method::POST,
+        "/api/notifications/channels",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "Admin Signed Hook",
+            "kind": "generic_webhook",
+            "url": "https://hooks.example.com/signed",
+            "events": ["run_failed"],
+            "enabled": true,
+            "secret_id": webhook_secret_1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create signed: {signed_channel}");
+    let signed_id: Uuid =
+        serde_json::from_value(signed_channel["id"].clone()).expect("signed channel id");
+    assert_eq!(signed_channel["secret_id"], json!(webhook_secret_1));
+
+    // Updating a channel with a non-webhook secret purpose fails with 422 Validation
+    for bad_secret_id in [conn_secret, tok_secret] {
+        let (st, body) = send_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/notifications/channels/{signed_id}"),
+            Some(&admin_tok),
+            Some(json!({ "secret_id": bad_secret_id })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected validation error on update with non-webhook secret: {body}"
+        );
+    }
+
+    // Switching a signed channel to slack_webhook without clearing secret_id fails with 422
+    let (st, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{signed_id}"),
+        Some(&admin_tok),
+        Some(json!({ "kind": "slack_webhook" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "expected validation error switching signed channel to slack_webhook: {body}"
+    );
+
+    // Operator receives 403 Forbidden when changing URL on a signed channel
+    let (st, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{signed_id}"),
+        Some(&op_tok),
+        Some(json!({ "url": "https://attacker.example.com/steal" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "expected 403 Forbidden for operator changing URL on signed channel: {body}"
+    );
+
+    // Operator receives 403 Forbidden when swapping secret_id on a signed channel
+    let (st, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{signed_id}"),
+        Some(&op_tok),
+        Some(json!({ "secret_id": webhook_secret_2 })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "expected 403 Forbidden for operator swapping secret_id: {body}"
+    );
+
+    // Operator CAN toggle enabled, rename, and edit events on a signed channel without changing URL or secret_id
+    let (st, updated) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{signed_id}"),
+        Some(&op_tok),
+        Some(json!({
+            "name": "Admin Signed Hook (Muted)",
+            "enabled": false,
+            "events": ["run_failed", "schema_drift_detected"],
+            "url": "https://hooks.example.com/signed"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "operator should be able to edit non-URL/non-secret fields on signed channel: {updated}"
+    );
+    assert_eq!(updated["name"], "Admin Signed Hook (Muted)");
+    assert_eq!(updated["enabled"], false);
+    assert_eq!(updated["secret_id"], json!(webhook_secret_1));
+
+    // Admin CAN update URL and rotate signing secret to another webhook_signing secret
+    let (st, updated) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{signed_id}"),
+        Some(&admin_tok),
+        Some(json!({
+            "url": "https://hooks.example.com/signed-v2",
+            "secret_id": webhook_secret_2
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "admin update signed channel: {updated}");
+    assert_eq!(updated["url"], "https://hooks.example.com/signed-v2");
+    assert_eq!(updated["secret_id"], json!(webhook_secret_2));
+
+    // Operator CAN clear secret_id (Some(None)) without keys:manage
+    let (st, cleared) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{signed_id}"),
+        Some(&op_tok),
+        Some(json!({ "secret_id": null })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "operator should be able to clear secret_id: {cleared}"
+    );
+    assert!(cleared["secret_id"].is_null());
+
+    // Once unsigned, Operator CAN update URL
+    let (st, moved) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{signed_id}"),
+        Some(&op_tok),
+        Some(json!({ "url": "https://hooks.example.com/unsigned-v3" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "operator update unsigned URL: {moved}");
+    assert_eq!(moved["url"], "https://hooks.example.com/unsigned-v3");
 }
 
 #[tokio::test]
