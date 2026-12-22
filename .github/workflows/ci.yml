@@ -74,6 +74,7 @@ jobs:
           workspaces: |
             .
             fuzz
+          shared-key: rust-workspace
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Check fuzz formatting
@@ -101,6 +102,17 @@ jobs:
         with:
           toolchain: 1.100.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            fuzz
+          shared-key: rust-workspace
+          save-if: false
+      - name: Cache P0 testdata fixtures
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/unbak-testdata/p0
+          key: ${{ runner.os }}-unbak-testdata-p0-${{ hashFiles('testdata/factory/**') }}
       # Docker-backed tests are #[ignore]; the PR smoke set is the ones named smoke_*.
       # The full set runs nightly.
       - run: cargo test --workspace --all-features --locked -- --ignored smoke_
