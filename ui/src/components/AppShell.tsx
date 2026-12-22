@@ -37,6 +37,7 @@ import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionC
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 import { canAccessScreen } from '../lib/screenAccess';
 import { getScreenMeta, NAV_SCREEN_META, type ScreenId, type ScreenMeta } from '../lib/screenMeta';
+import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 
 const ChangePasswordDialog = lazy(() =>
   import('./ChangePasswordDialog').then((m) => ({ default: m.ChangePasswordDialog })),
@@ -146,47 +147,22 @@ export function AppShell({
     return () => clearTimeout(timer);
   }, [passwordNotice]);
 
-  useEffect(() => {
-    if (!desktopMenuOpen) return;
-
-    const items = getDesktopMenuItems();
-    if (items.length > 0) {
-      const target = desktopFocusTargetRef.current === 'last' ? items[items.length - 1] : items[0];
-      target?.focus();
-    } else {
-      desktopMenuPanelRef.current?.focus();
-    }
-
-    const handlePointerDown = (ev: globalThis.MouseEvent) => {
-      if (
-        desktopMenuContainerRef.current &&
-        !desktopMenuContainerRef.current.contains(ev.target as Node)
-      ) {
-        setDesktopMenuOpen(false);
+  useDismissiblePopover({
+    open: desktopMenuOpen,
+    onDismiss: () => setDesktopMenuOpen(false),
+    containerRef: desktopMenuContainerRef,
+    triggerRef: desktopMenuButtonRef,
+    onOpenFocus: () => {
+      const items = getDesktopMenuItems();
+      if (items.length > 0) {
+        const target =
+          desktopFocusTargetRef.current === 'last' ? items[items.length - 1] : items[0];
+        target?.focus();
+      } else {
+        desktopMenuPanelRef.current?.focus();
       }
-    };
-    const handleKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        setDesktopMenuOpen(false);
-        desktopMenuButtonRef.current?.focus();
-      }
-    };
-    const handleFocusIn = (ev: FocusEvent) => {
-      const target = ev.target;
-      if (!(target instanceof Node)) return;
-      if (desktopMenuContainerRef.current && !desktopMenuContainerRef.current.contains(target)) {
-        setDesktopMenuOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    document.addEventListener('focusin', handleFocusIn);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-      document.removeEventListener('focusin', handleFocusIn);
-    };
-  }, [desktopMenuOpen, getDesktopMenuItems]);
+    },
+  });
 
   const handleDesktopTriggerKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
     if (event.key === 'ArrowDown') {
@@ -287,44 +263,16 @@ export function AppShell({
     };
   }, [updateNavScrollCue]);
 
-  useEffect(() => {
-    if (!mobileMenuOpen) return;
-    mobileMenuPanelRef.current?.focus();
-
-    const handlePointerDown = (ev: globalThis.MouseEvent) => {
-      if (
-        mobileMenuContainerRef.current &&
-        !mobileMenuContainerRef.current.contains(ev.target as Node)
-      ) {
-        setMobileMenuOpen(false);
-      }
-    };
-    const handleKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        setMobileMenuOpen(false);
-        mobileMenuButtonRef.current?.focus();
-      }
-    };
-    const handleFocusIn = (ev: FocusEvent) => {
-      const target = ev.target;
-      if (!(target instanceof Node)) return;
-      if (
-        mobileMenuPanelRef.current &&
-        !mobileMenuPanelRef.current.contains(target) &&
-        !mobileMenuButtonRef.current?.contains(target)
-      ) {
-        setMobileMenuOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    document.addEventListener('focusin', handleFocusIn);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-      document.removeEventListener('focusin', handleFocusIn);
-    };
-  }, [mobileMenuOpen]);
+  useDismissiblePopover({
+    open: mobileMenuOpen,
+    onDismiss: () => setMobileMenuOpen(false),
+    containerRef: mobileMenuContainerRef,
+    triggerRef: mobileMenuButtonRef,
+    focusContainRefs: [mobileMenuPanelRef, mobileMenuButtonRef],
+    onOpenFocus: () => {
+      mobileMenuPanelRef.current?.focus();
+    },
+  });
 
   useLayoutEffect(() => {
     const header = headerRef.current;
