@@ -23,7 +23,10 @@ use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
 use crate::error::{BakError, BakResult};
 use crate::mtf::extract_mqda_pages;
 use crate::page::{PAGE_SIZE, Page, PageLsn, PageType, is_zeroed_page};
-use crate::selective::{PAGES_PER_EXTENT, PageId};
+use crate::selective::{
+    EXTENT_BITMAP_MAX_BYTES, ExtentBitmapLabels, PAGES_PER_EXTENT, PageId,
+    decode_slot1_extent_bitmap,
+};
 
 /// First DCM (`m_type == 16`) page ID within every database file (`(file_id:6)`).
 pub const DCM_FIRST_PAGE_ID: i32 = 6;
@@ -35,7 +38,14 @@ pub const DCM_INTERVAL_PAGES: i32 = 511_232;
 pub const DCM_EXTENTS_PER_PAGE: u64 = 63_904;
 
 /// Maximum extent-bitmap payload bytes in DCM slot 1 (`7,988` bytes).
-pub const DCM_BITMAP_MAX_BYTES: usize = 7988;
+pub const DCM_BITMAP_MAX_BYTES: usize = EXTENT_BITMAP_MAX_BYTES;
+
+const DCM_BITMAP_LABELS: ExtentBitmapLabels = ExtentBitmapLabels {
+    short_header_detail: "DCM slot 1 shorter than 4-byte record header",
+    extent_bit_context: "dcm_extent_bit",
+    extent_u64_context: "dcm_extent_u64",
+    global_extent_context: "dcm_global_extent",
+};
 
 /// Boot page `(1:9)` slot 0 offset of `dbi_checkptLSN` (10-byte LSN).
 pub const BOOT_CHECKPT_LSN_OFFSET: usize = 348;
@@ -180,48 +190,18 @@ impl DiffMapPage {
             page_id: hdr.page_id,
             detail: "DCM slot 1 (extent bitmap) is empty",
         })?;
-        let slot1_hdr = slot1.get(0..4).ok_or(BakError::InvalidPage {
-            file_id: hdr.file_id,
-            page_id: hdr.page_id,
-            detail: "DCM slot 1 shorter than 4-byte record header",
-        })?;
-        let declared_len = usize::from(u16::from_le_bytes([slot1_hdr[2], slot1_hdr[3]]));
-        let bitmap_end = declared_len.min(slot1.len()).min(4 + DCM_BITMAP_MAX_BYTES);
-        let bitmap = if bitmap_end > 4 {
-            slot1.get(4..bitmap_end).unwrap_or(&[])
-        } else {
-            &[]
-        };
-
+        let page_id = PageId::new(hdr.file_id, hdr.page_id);
         let mut changed_extents = BTreeSet::new();
-        for (byte_idx, &byte) in bitmap.iter().enumerate() {
-            if byte == 0 {
-                continue;
-            }
-            for bit in 0..8usize {
-                if ((byte >> bit) & 1) != 0 {
-                    let local_ext = byte_idx
-                        .checked_mul(8)
-                        .and_then(|v| v.checked_add(bit))
-                        .ok_or(BakError::Overflow {
-                            context: "dcm_extent_bit",
-                        })?;
-                    let local_u64 = u64::try_from(local_ext).map_err(|_| BakError::Overflow {
-                        context: "dcm_extent_u64",
-                    })?;
-                    let global_ext =
-                        base_extent
-                            .checked_add(local_u64)
-                            .ok_or(BakError::Overflow {
-                                context: "dcm_global_extent",
-                            })?;
-                    changed_extents.insert(global_ext);
-                }
-            }
-        }
+        decode_slot1_extent_bitmap(
+            slot1,
+            base_extent,
+            page_id,
+            &DCM_BITMAP_LABELS,
+            &mut changed_extents,
+        )?;
 
         Ok(Self {
-            page_id: PageId::new(hdr.file_id, hdr.page_id),
+            page_id,
             interval_index,
             base_extent,
             changed_extents,
@@ -819,6 +799,69 @@ mod tests {
             Err(BakError::LsnChainMismatch {
                 detail: "conflicting duplicate boot pages (1:9) in differential backup"
             })
+        ));
+    }
+
+    #[test]
+    fn dcm_slot1_extent_bitmap_handles_header_clamp_and_zero_skip() {
+        // 1. Truncated slot 1 header (< 4 bytes before the 2-slot array at 8188).
+        let mut short_hdr = craft_dcm_page(1, 6, &[]);
+        short_hdr[PAGE_SIZE - 4..PAGE_SIZE - 2].copy_from_slice(&8185u16.to_le_bytes());
+        assert!(matches!(
+            DiffMapPage::parse(&Page::parse(&short_hdr).expect("page")),
+            Err(BakError::InvalidPage {
+                file_id: 1,
+                page_id: 6,
+                detail: "DCM slot 1 shorter than 4-byte record header",
+            })
+        ));
+
+        // 2. declared_len <= 4 returns an empty set even when trailing bytes are non-zero.
+        for declared_len in [0u16, 3, 4] {
+            let mut empty_len = craft_dcm_page(1, 6, &[0, 17]);
+            empty_len[192..194].copy_from_slice(&declared_len.to_le_bytes());
+            let dcm = DiffMapPage::parse(&Page::parse(&empty_len).expect("page")).expect("dcm");
+            assert_eq!(dcm.changed_extents, BTreeSet::new());
+        }
+
+        // 3. Payloads exceeding 7988 bytes are clamped to 4 + DCM_BITMAP_MAX_BYTES, while
+        //    sparse zero bytes between set bits are skipped.
+        let last_valid_extent = DCM_BITMAP_MAX_BYTES * 8 - 1;
+        let mut clamped = craft_dcm_page(1, 6 + DCM_INTERVAL_PAGES, &[2, 96, last_valid_extent]);
+        clamped[192..194].copy_from_slice(&u16::MAX.to_le_bytes());
+        clamped[194 + DCM_BITMAP_MAX_BYTES] = 0xFF;
+        clamped[194 + DCM_BITMAP_MAX_BYTES + 1] = 0xFF;
+        let dcm = DiffMapPage::parse(&Page::parse(&clamped).expect("page")).expect("dcm");
+        assert_eq!(dcm.base_extent, DCM_EXTENTS_PER_PAGE);
+        assert_eq!(
+            dcm.changed_extents,
+            BTreeSet::from([
+                DCM_EXTENTS_PER_PAGE + 2,
+                DCM_EXTENTS_PER_PAGE + 96,
+                DCM_EXTENTS_PER_PAGE + last_valid_extent as u64,
+            ])
+        );
+    }
+
+    #[test]
+    fn dcm_slot1_extent_bitmap_rejects_global_extent_overflow() {
+        let mut slot1 = vec![0u8; 4 + DCM_BITMAP_MAX_BYTES + 8];
+        slot1[2..4].copy_from_slice(&u16::MAX.to_le_bytes());
+        slot1[4] = 1u8 << 1;
+        let mut out = BTreeSet::new();
+        let err = decode_slot1_extent_bitmap(
+            &slot1,
+            u64::MAX,
+            PageId::new(1, 6),
+            &DCM_BITMAP_LABELS,
+            &mut out,
+        )
+        .expect_err("expected global_ext overflow");
+        assert!(matches!(
+            err,
+            BakError::Overflow {
+                context: "dcm_global_extent"
+            }
         ));
     }
 }

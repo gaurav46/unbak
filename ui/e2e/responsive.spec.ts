@@ -218,4 +218,86 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
 
     await assertNoHorizontalOverflow(page, 'iPhone 390x844 Dark Committed Run');
   });
+
+  for (const { username, expectGuard, expectOk } of [
+    { username: 'casey.admin', expectGuard: true, expectOk: false },
+    { username: 'morgan.approver', expectGuard: true, expectOk: true },
+  ]) {
+    test(`320x640 reflow on /approvals (${username}): four-eyes status badges wrap without clipping`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 320, height: 640 });
+      await page.goto('/');
+
+      await page.getByLabel('Username').fill(username);
+      await page.getByLabel('Password').fill(PASSWORD);
+      await page.getByRole('button', { name: /^sign in$/i }).click();
+      await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(username);
+
+      await page
+        .getByRole('navigation', { name: 'Primary navigation' })
+        .getByRole('link', { name: /approvals/i })
+        .click();
+      await expect(
+        page.getByRole('heading', { name: 'Approvals (Four-Eyes)', level: 1 }),
+      ).toBeVisible();
+      await page.waitForLoadState('networkidle');
+
+      await assertNoHorizontalOverflow(page, `320x640 /approvals (${username})`);
+
+      const cards = page.locator('article[aria-label^="Approval review for "]');
+      const cardCount = await cards.count();
+      expect(cardCount).toBeGreaterThan(0);
+
+      let guardCount = 0;
+      let okCount = 0;
+
+      for (let i = 0; i < cardCount; i++) {
+        const card = cards.nth(i);
+        const cardBox = await card.boundingBox();
+        expect(cardBox, `Card ${i} should have a bounding box`).not.toBeNull();
+
+        const badges = card.locator(
+          '[data-testid^="four-eyes-guard-"], [data-testid^="four-eyes-ok-"]',
+        );
+        const badgeCount = await badges.count();
+        for (let j = 0; j < badgeCount; j++) {
+          const badge = badges.nth(j);
+          const testId = await badge.getAttribute('data-testid');
+          if (testId?.startsWith('four-eyes-guard-')) guardCount += 1;
+          if (testId?.startsWith('four-eyes-ok-')) okCount += 1;
+
+          await expect(badge).toBeVisible();
+          const badgeBox = await badge.boundingBox();
+          expect(badgeBox, `Badge ${testId} should have a bounding box`).not.toBeNull();
+          expect(
+            badgeBox!.x,
+            `Badge ${testId} left edge (${badgeBox!.x}) clipped outside card left (${cardBox!.x})`,
+          ).toBeGreaterThanOrEqual(cardBox!.x - 1);
+          expect(
+            badgeBox!.x + badgeBox!.width,
+            `Badge ${testId} right edge (${badgeBox!.x + badgeBox!.width}) clipped outside card right (${cardBox!.x + cardBox!.width})`,
+          ).toBeLessThanOrEqual(cardBox!.x + cardBox!.width + 1);
+
+          const overflow = await badge.evaluate((el) => ({
+            scrollWidth: el.scrollWidth,
+            clientWidth: el.clientWidth,
+          }));
+          expect(
+            overflow.scrollWidth,
+            `Badge ${testId} text overflows container: scrollWidth=${overflow.scrollWidth} > clientWidth=${overflow.clientWidth}`,
+          ).toBeLessThanOrEqual(overflow.clientWidth + 1);
+        }
+      }
+
+      if (expectGuard) {
+        expect(guardCount, `Expected four-eyes-guard-* badge(s) for ${username}`).toBeGreaterThan(
+          0,
+        );
+      }
+      if (expectOk) {
+        expect(okCount, `Expected four-eyes-ok-* badge(s) for ${username}`).toBeGreaterThan(0);
+      }
+    });
+  }
 });

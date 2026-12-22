@@ -10,6 +10,7 @@ import {
   bytesToBase64,
   deriveCredentialAesKey,
   PQC_CREDENTIAL_ENVELOPE_ALGORITHM,
+  requireWebCryptoSubtle,
   textEncoder,
   toArrayBufferView,
   type PqcChallengedEnvelope,
@@ -28,6 +29,7 @@ export async function encapsulatePassword(
   password: string,
   deterministic?: { msg?: Uint8Array; nonce?: Uint8Array },
 ): Promise<PqcEnvelope> {
+  const subtle = requireWebCryptoSubtle('to encrypt credentials');
   const ekBytes = base64ToBytes(kemKey.public_key_b64);
   const { cipherText, sharedSecret } = ml_kem768.encapsulate(ekBytes, deterministic?.msg);
 
@@ -39,7 +41,7 @@ export async function encapsulatePassword(
   const plaintext = toArrayBufferView(textEncoder.encode(password));
   const aesKey = await deriveCredentialAesKey(sharedSecret, cipherText, aadBytes, 'encrypt');
 
-  const encryptedBuf = await crypto.subtle.encrypt(
+  const encryptedBuf = await subtle.encrypt(
     { name: 'AES-GCM', iv: nonce, additionalData: aadBytes },
     aesKey,
     plaintext,

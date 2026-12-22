@@ -135,7 +135,7 @@ services:
       - /run/secrets/approver_password
       - --allowed-backup-dir
       - /var/lib/unbak/backups
-      # DEV-ONLY: allow synchronous probes to reach bundled RFC 1918 Compose services (postgres, clickhouse, minio).
+      # DEV-ONLY: allow control-plane pre-flight hostname checks and outbound notification webhooks to target bundled RFC 1918 Compose services (postgres, clickhouse, minio).
       - --probe-allow-private-networks
     # The server drains on Ctrl-C (SIGINT); Docker would otherwise send SIGTERM and wait 10 s.
     stop_signal: SIGINT
@@ -225,6 +225,7 @@ services:
       - "67108864"
       - --allowed-backup-dir
       - /var/lib/unbak/backups
+      # `--allow-private-probe-networks` is intentionally omitted by default so live worker probes to RFC 1918 private networks stay blocked unless operators explicitly enable it.
     stop_signal: SIGINT
     environment:
       RUST_LOG: ${RUST_LOG:-unbak_worker=info}

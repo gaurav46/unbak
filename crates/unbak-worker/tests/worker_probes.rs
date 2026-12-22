@@ -785,3 +785,93 @@ async fn azure_blob_sas_probe_failure_never_leaks_sas_token_or_query_string() {
         }
     }
 }
+
+#[tokio::test]
+async fn worker_refuses_to_unwrap_non_credential_wrapped_secret_purposes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let kek: Arc<dyn KekProvider> = Arc::new(MemoryKekProvider::new());
+    let cipher = EnvelopeCipher::new(Arc::clone(&kek));
+
+    // Mock ClickHouse HTTP endpoint that records any outbound request attempt.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_state = Arc::clone(&hits);
+    let app = Router::new()
+        .route(
+            "/",
+            post(move |State(counter): State<Arc<AtomicUsize>>| async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }),
+        )
+        .with_state(hits_state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let runtime = WorkerProbeRuntime::new(
+        Some(Arc::clone(&kek)),
+        ProbePolicy::allow_loopback_for_tests(),
+        None,
+        4,
+    );
+
+    for purpose in [
+        "tokenization",
+        "date_shift",
+        "fake_seed",
+        "webhook_signing",
+        "audit_signing",
+    ] {
+        let wrapped = cipher
+            .wrap_secret(
+                format!("sec-disallowed-{purpose}"),
+                purpose,
+                b"synthetic-deid-key-material-do-not-exfiltrate",
+            )
+            .await
+            .expect("wrap disallowed secret");
+        let lease = make_lease(
+            ProbeJobTargetKind::Sink,
+            "clickhouse",
+            json!({
+                "endpoint": format!("http://127.0.0.1:{port}"),
+                "database": "clinical"
+            }),
+            None,
+            Some(Uuid::new_v4()),
+            Some(wrapped),
+        );
+        let resp = execute_probe_job("worker-purpose-check", &lease, &runtime).await;
+        assert!(
+            !resp.ok,
+            "worker must refuse non-credential purpose `{purpose}`: {resp:?}"
+        );
+        assert_eq!(resp.status, ProbeStepStatus::Fatal, "purpose={purpose}");
+        let cred_step = resp
+            .steps
+            .iter()
+            .find(|s| s.name == "TLS & Credentials")
+            .expect("TLS & Credentials step");
+        assert_eq!(cred_step.status, ProbeStepStatus::Fatal);
+        assert!(
+            cred_step.message.contains("not permitted"),
+            "expected purpose rejection message for `{purpose}`, got: {}",
+            cred_step.message
+        );
+        assert!(
+            !cred_step
+                .message
+                .contains("synthetic-deid-key-material-do-not-exfiltrate"),
+            "secret plaintext must never appear in probe step output"
+        );
+    }
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "worker must never make outbound requests when secret purpose is disallowed"
+    );
+}
