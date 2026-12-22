@@ -8,6 +8,7 @@ import * as policyColumnRows from '../lib/policyColumnRows';
 import * as policyDiff from '../lib/policyDiff';
 import * as policyDraftStorage from '../lib/policyDraftStorage';
 import { loadPolicyDraft } from '../lib/policyDraftStorage';
+import * as privacySummaryLib from '../lib/privacySummary';
 import { POLICY_DRAFT_SAVE_DEBOUNCE_MS } from './PolicyEditorScreen';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { CONN_CLAIMS, MOCK_USERS, SINK_ICEBERG } from '../mocks/data';
@@ -170,7 +171,7 @@ describe('PolicyEditorScreen', () => {
     // Edit tokenization key name via Transform & Preset drawer and verify summary pill updates.
     await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
     const presetDrawer = screen.getByRole('dialog', { name: /transform & preset/i });
-    const keyInput = within(presetDrawer).getByLabelText(/transform key name/i);
+    const keyInput = within(presetDrawer).getByLabelText(/^key name$/i);
     await user.clear(keyInput);
     await user.type(keyInput, 'custom-mrn-key');
     expect(keyInput).toHaveValue('custom-mrn-key');
@@ -303,7 +304,7 @@ describe('PolicyEditorScreen', () => {
     await screen.findByText('v3');
     await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
     const presetDrawer = screen.getByRole('dialog', { name: /transform & preset/i });
-    const keySelect = await within(presetDrawer).findByLabelText(/transform key name/i);
+    const keySelect = await within(presetDrawer).findByLabelText(/^key name$/i);
     expect(keySelect.tagName).toBe('SELECT');
     await within(keySelect).findByRole('option', { name: /patient-token-key \(v1\)/i });
     await within(keySelect).findByRole('option', { name: /member-token-key \(v2\)/i });
@@ -869,7 +870,7 @@ describe('PolicyEditorScreen', () => {
     await user.selectOptions(screen.getByLabelText('Action for mrn'), 'tokenize');
     await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
     const paramDrawer = screen.getByRole('dialog', { name: /transform & preset/i });
-    const keyInput = within(paramDrawer).getByLabelText(/transform key name/i);
+    const keyInput = within(paramDrawer).getByLabelText(/^key name$/i);
     await user.clear(keyInput);
     await user.type(keyInput, 'alternate-mrn-key');
     await waitFor(() => {
@@ -2049,7 +2050,9 @@ describe('PolicyEditorScreen', () => {
     await user.selectOptions(presetSelect, '00000000-0000-0000-0000-000000000301');
 
     expect(within(drawer).getByLabelText(/max shift days/i)).toHaveValue(90);
-    expect(within(drawer).getByLabelText(/generalize age over 89/i)).toBeChecked();
+    expect(
+      within(drawer).getByLabelText(/generalize age > 89 \(hipaa safe harbor\)/i),
+    ).toBeChecked();
     expect(
       screen.getByRole('button', { name: /configure parameters for date_of_birth/i }),
     ).toHaveTextContent('±90d · Age > 89');
@@ -2066,7 +2069,7 @@ describe('PolicyEditorScreen', () => {
     const saveForm = within(drawer).getByTestId('preset-save-form');
     await user.type(within(saveForm).getByLabelText(/preset name/i), 'Clinical DOB 45d');
     await user.type(
-      within(saveForm).getByLabelText(/preset description/i),
+      within(saveForm).getByLabelText(/description \(optional\)/i),
       'Tighter 45-day clinical shift',
     );
     await user.click(within(saveForm).getByRole('button', { name: /create preset/i }));
@@ -2474,5 +2477,125 @@ describe('PolicyEditorScreen', () => {
     expect(screen.queryByTestId('excluded-tables-guardrail-note')).not.toBeInTheDocument();
     await user.click(within(bulkBar).getByRole('button', { name: /^allow$/i }));
     expect(featureKeysCb).toBeChecked();
+  });
+
+  it('omits non-privacy fields from privacy-summary POSTs, suppresses requests on non-privacy bursts, and coalesces rapid privacy edits', async () => {
+    const policyId = '00000000-0000-4000-8008-000000000001';
+    const capturedBodies: unknown[] = [];
+
+    server.use(
+      http.post(`${API_BASE}/policies/${policyId}/privacy-summary`, async ({ request }) => {
+        const body = await request.clone().json();
+        capturedBodies.push(body);
+        return HttpResponse.json({
+          policy_id: policyId,
+          snapshot_id: '00000000-0000-4000-8004-000000000001',
+          environment: 'lower-env',
+          total_columns: 8,
+          at_risk_columns: 2,
+          protected_columns: 4,
+          not_sensitive_columns: 2,
+          at_risk_pct: 25,
+          protected_pct: 50,
+          not_sensitive_pct: 25,
+          total_recommendations: 2,
+          tables: [],
+          recommendation_groups: [],
+        });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+    const entityType = await screen.findByLabelText(/entity type/i);
+    await waitFor(() => expect(capturedBodies.length).toBeGreaterThanOrEqual(1));
+
+    // Verify initial payload projects only privacy-relevant fields (no subsetting/rows/entity_type/key_name).
+    const initialWithDef = capturedBodies.find(
+      (b) => typeof b === 'object' && b !== null && 'definition' in b,
+    ) as
+      | {
+          definition?: {
+            subsetting?: unknown;
+            tables: Array<Record<string, unknown> & { columns: Array<Record<string, unknown>> }>;
+          };
+        }
+      | undefined;
+    expect(initialWithDef?.definition).toBeDefined();
+    expect('subsetting' in initialWithDef!.definition!).toBe(false);
+    for (const tbl of initialWithDef!.definition!.tables) {
+      expect(Object.keys(tbl).sort()).toEqual(['columns', 'schema_name', 'table_name']);
+      for (const col of tbl.columns) {
+        expect(Object.keys(col).sort()).toEqual(['action', 'classification', 'column']);
+      }
+    }
+
+    // 1. Rapid burst of 20 keystrokes in a non-privacy field (entity_type) -> ZERO POST requests.
+    const countBeforeNonPrivacy = capturedBodies.length;
+    for (let i = 1; i <= 20; i += 1) {
+      fireEvent.change(entityType, { target: { value: `patient_${'a'.repeat(i)}` } });
+    }
+    await new Promise((resolve) => {
+      window.setTimeout(resolve, POLICY_DRAFT_SAVE_DEBOUNCE_MS + 100);
+    });
+    expect(capturedBodies.length).toBe(countBeforeNonPrivacy);
+
+    // 2. Unrelated UI state updates (tableSearch) -> ZERO re-hash and ZERO JSON.stringify calls on PolicyDefinition.
+    const hashSpy = vi.spyOn(privacySummaryLib, 'hashPolicyPrivacySummaryRequest');
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+    try {
+      const tableSearchInput = screen.getByLabelText(/^filter tables$/i);
+      for (const q of ['P', 'Pa', 'Pat', '']) {
+        fireEvent.change(tableSearchInput, { target: { value: q } });
+      }
+      expect(hashSpy).toHaveBeenCalledTimes(0);
+      const policyStringifyCalls = stringifySpy.mock.calls.filter(
+        ([arg]) =>
+          typeof arg === 'object' && arg !== null && ('definition' in arg || 'tables' in arg),
+      );
+      expect(policyStringifyCalls).toHaveLength(0);
+    } finally {
+      hashSpy.mockRestore();
+      stringifySpy.mockRestore();
+    }
+
+    // 3. Rapid burst of 20 edits to a privacy-relevant field (column action) -> coalesces to ONE POST.
+    const countBeforePrivacy = capturedBodies.length;
+    const actionSelects = screen.getAllByRole('combobox', { name: /action for/i });
+    const firstActionSelect = actionSelects[0]!;
+    const cycleActions = ['redact', 'fake', 'tokenize', 'keep'] as const;
+    for (let i = 0; i < 20; i += 1) {
+      fireEvent.change(firstActionSelect, {
+        target: { value: cycleActions[i % cycleActions.length] },
+      });
+    }
+    // End on a distinct action ('generalize') so the final hash differs from the initial state.
+    fireEvent.change(firstActionSelect, { target: { value: 'generalize' } });
+
+    // Immediately after the burst, zero new POSTs have fired yet.
+    expect(capturedBodies.length).toBe(countBeforePrivacy);
+
+    await waitFor(
+      () => {
+        expect(capturedBodies.length).toBe(countBeforePrivacy + 1);
+      },
+      { timeout: POLICY_DRAFT_SAVE_DEBOUNCE_MS + 1000 },
+    );
+
+    // Wait one more window to confirm no duplicate requests fire.
+    await new Promise((resolve) => {
+      window.setTimeout(resolve, POLICY_DRAFT_SAVE_DEBOUNCE_MS + 80);
+    });
+    expect(capturedBodies.length).toBe(countBeforePrivacy + 1);
+
+    // 4. Discarding the draft (returning to clean/saved state) dispatches immediately without waiting for debounce.
+    const countBeforeDiscard = capturedBodies.length;
+    fireEvent.click(screen.getByRole('button', { name: /discard draft/i }));
+    await waitFor(
+      () => {
+        expect(capturedBodies.length).toBe(countBeforeDiscard + 1);
+      },
+      { timeout: 150 },
+    );
   });
 });

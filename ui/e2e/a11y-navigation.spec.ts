@@ -250,4 +250,104 @@ test.describe('Accessibility: skip link, document titles, landmarks, and live an
       .analyze();
     expect(results.violations).toEqual([]);
   });
+
+  test('Policy Editor SubsettingPanel, TransformPresetDrawer, and RecommendedRulesDrawer have zero label-content-name-mismatch violations', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    await signIn(page, 'casey.admin');
+
+    await page
+      .getByRole('navigation', { name: 'Primary navigation' })
+      .getByRole('link', { name: /policy editor/i })
+      .click();
+    await expect(page).toHaveTitle('Policy Editor - unbak');
+
+    async function expectZeroLabelNameMismatch(context: string) {
+      const results = await new AxeBuilder({ page })
+        .withRules(['label-content-name-mismatch'])
+        .analyze();
+      expect(
+        results.violations,
+        `Expected zero label-content-name-mismatch violations on ${context}`,
+      ).toEqual([]);
+    }
+
+    // 1. SubsettingPanel expanded with all labeled controls visible.
+    const subsettingPanel = page.getByTestId('policy-subsetting-panel');
+    const enableSubsetting = subsettingPanel.getByRole('checkbox', {
+      name: 'Enable percentage subsetting',
+    });
+    if (!(await enableSubsetting.isChecked())) {
+      await enableSubsetting.check();
+    }
+    await expect(
+      subsettingPanel.getByRole('spinbutton', { name: 'Sample percentage (1–100%)' }),
+    ).toBeVisible();
+    await expect(
+      subsettingPanel.getByRole('textbox', { name: 'Deterministic seed ref' }),
+    ).toBeVisible();
+    await expect(
+      subsettingPanel.getByRole('combobox', { name: 'Upstream lookup tables' }),
+    ).toBeVisible();
+    await expect(
+      subsettingPanel.getByRole('textbox', {
+        name: 'Optional root filter predicate (applied before sampling)',
+      }),
+    ).toBeVisible();
+    await expectZeroLabelNameMismatch('Policy Editor with SubsettingPanel expanded');
+
+    // 2. TransformPresetDrawer across preset form, tokenize, date_shift, and redact actions.
+    await page
+      .getByRole('button', { name: /^configure parameters for /i })
+      .first()
+      .click();
+    const transformDrawer = page.getByTestId('transform-preset-drawer');
+    await expect(transformDrawer).toBeVisible();
+
+    await transformDrawer.getByRole('button', { name: /save as preset/i }).click();
+    await expect(
+      transformDrawer.getByRole('textbox', { name: 'Description (optional)' }),
+    ).toBeVisible();
+    await expectZeroLabelNameMismatch('TransformPresetDrawer preset save form');
+    await transformDrawer.getByRole('button', { name: /^cancel$/i }).click();
+
+    const actionSelect = transformDrawer.getByRole('combobox', { name: 'Action' });
+    await actionSelect.selectOption('tokenize');
+    await expect(
+      transformDrawer.getByRole('checkbox', { name: 'Format-preserving (Feistel FPE)' }),
+    ).toBeVisible();
+    await expectZeroLabelNameMismatch('TransformPresetDrawer tokenize action');
+
+    await actionSelect.selectOption('date_shift');
+    await expect(
+      transformDrawer.getByRole('checkbox', {
+        name: 'Generalize age > 89 (HIPAA Safe Harbor)',
+      }),
+    ).toBeVisible();
+    await expectZeroLabelNameMismatch('TransformPresetDrawer date_shift action');
+
+    await actionSelect.selectOption('redact');
+    await expect(transformDrawer.getByRole('textbox', { name: 'Mask character' })).toBeVisible();
+    await expectZeroLabelNameMismatch('TransformPresetDrawer redact action');
+
+    await transformDrawer
+      .getByRole('button', { name: /close transform and preset panel/i })
+      .click();
+
+    // 3. RecommendedRulesDrawer expanded and collapsed group header.
+    const reviewBtn = page.getByTestId('privacy-hub-review-apply-btn');
+    await expect(reviewBtn).toBeVisible();
+    await reviewBtn.click();
+    const recDrawer = page.getByTestId('recommended-rules-drawer');
+    await expect(recDrawer).toBeVisible();
+    await expectZeroLabelNameMismatch('RecommendedRulesDrawer expanded');
+
+    const collapseBtn = page.getByRole('button', { name: /^collapse .* group$/i }).first();
+    await collapseBtn.click();
+    const expandBtn = page.getByRole('button', { name: /^expand .* group$/i }).first();
+    await expect(expandBtn).toHaveAttribute('aria-expanded', 'false');
+    await expectZeroLabelNameMismatch('RecommendedRulesDrawer collapsed');
+  });
 });

@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import {
   keepPreviousData,
   useMutation,
@@ -7,6 +8,7 @@ import {
   type QueryClient,
 } from '@tanstack/react-query';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
+import { hashPolicyPrivacySummaryRequest } from '../lib/privacySummary';
 import { apiCall, apiDownload } from './client';
 import type {
   AbortRunRequest,
@@ -666,6 +668,12 @@ export function previewPolicyColumns(
 }
 
 /**
+ * Bounded cache retention for draft/version privacy summary entries so rapid editing
+ * does not accumulate stale entries across TanStack Query's 5-minute default `gcTime`.
+ */
+export const PRIVACY_SUMMARY_GC_TIME_MS = 30_000;
+
+/**
  * Compute server-authoritative Privacy Hub protection coverage counts, per-table risk counts,
  * and grouped recommended column rules for a saved policy version or unsaved draft definition.
  */
@@ -674,10 +682,11 @@ export function usePolicyPrivacySummary(
   body: PolicyPrivacySummaryRequest,
   options?: { enabled?: boolean },
 ) {
-  const key = JSON.stringify(body);
+  const requestHash = useMemo(() => hashPolicyPrivacySummaryRequest(body), [body]);
   return useQuery({
-    queryKey: ['policies', policyId, 'privacy-summary', key],
+    queryKey: ['policies', policyId, 'privacy-summary', requestHash],
     enabled: Boolean(policyId) && (options?.enabled ?? true),
+    gcTime: PRIVACY_SUMMARY_GC_TIME_MS,
     placeholderData: keepPreviousData,
     queryFn: ({ signal }) =>
       apiCall('post', '/policies/{id}/privacy-summary', {

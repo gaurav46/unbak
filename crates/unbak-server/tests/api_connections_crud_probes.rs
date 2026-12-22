@@ -1354,6 +1354,76 @@ async fn probe_endpoints_return_429_when_concurrency_semaphore_is_saturated() {
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{sink_err_val}");
     assert_eq!(sink_err_val["error"]["code"], "too_many_requests");
+
+    // Saved-by-ID probe endpoints acquire the semaphore before looking up the record,
+    // so they also return 429 (even for an unknown ID) when saturated.
+    let (status, conn_by_id_err) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/connections/{}/test", Uuid::new_v4()),
+        Some(&h.operator_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{conn_by_id_err}");
+    assert_eq!(conn_by_id_err["error"]["code"], "too_many_requests");
+
+    let (status, sink_by_id_err) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/sinks/{}/test", Uuid::new_v4()),
+        Some(&h.operator_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{sink_by_id_err}");
+    assert_eq!(sink_by_id_err["error"]["code"], "too_many_requests");
+
+    // Draft probes enforce secret-binding authorization before acquiring the semaphore,
+    // so unauthorized secret attachment returns 403 even while the semaphore is saturated.
+    let (status, conn_forbidden_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "postgres",
+            "config": {"host": "pg-prod.example.com", "port": 5432, "database": "claims"},
+            "secret_id": Uuid::new_v4()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{conn_forbidden_val}");
+    assert_eq!(conn_forbidden_val["error"]["code"], "forbidden");
+    assert!(
+        conn_forbidden_val["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("draft connection probe"),
+        "expected connection-specific forbidden message: {conn_forbidden_val}"
+    );
+
+    let (status, sink_forbidden_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "clickhouse",
+            "config": {"endpoint": "http://ch-prod.example.com:8123", "database": "clinical"},
+            "secret_id": Uuid::new_v4()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{sink_forbidden_val}");
+    assert_eq!(sink_forbidden_val["error"]["code"], "forbidden");
+    assert!(
+        sink_forbidden_val["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("draft sink probe"),
+        "expected sink-specific forbidden message: {sink_forbidden_val}"
+    );
 }
 
 #[tokio::test]
@@ -2872,4 +2942,144 @@ async fn leased_probe_timeout_returns_lease_owner_and_intermediate_progress() {
             .iter()
             .any(|s| s.name == "Read Access" && s.status == ProbeStepStatus::Pass)
     );
+}
+
+#[tokio::test]
+async fn credential_keys_endpoint_and_probe_secret_lookup_match_list_keys() {
+    let h = setup_with(|s| {
+        s.with_probe_policy(ProbePolicy::allow_loopback_for_tests())
+            .with_probe_long_poll_timeout(std::time::Duration::from_millis(50))
+    })
+    .await;
+
+    // Create one credential secret and one non-credential tokenization secret.
+    let (st, cred_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "e2e-pg-cred",
+            "purpose": "connection_auth",
+            "ciphertext_hex": "deadbeef",
+            "wrapped_dek_hex": "cafebabe"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create credential secret failed");
+    let cred_secret: SecretRef = serde_json::from_value(cred_val).expect("cred secret");
+
+    let (st, tok_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "e2e-tok-key",
+            "purpose": "tokenization"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create tokenization secret failed");
+    let tok_secret: SecretRef = serde_json::from_value(tok_val).expect("tok secret");
+
+    // Attach cred_secret to a connection so used_by is populated.
+    let (st, conn_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "e2e-pg-conn",
+            "kind": "postgres",
+            "config": {"host": "127.0.0.1", "port": 5432, "database": "claims"},
+            "secret_id": cred_secret.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{conn_val}");
+    let conn: Connection = serde_json::from_value(conn_val).expect("conn");
+
+    // GET /api/connections/credential-keys must match GET /api/keys filtered by credential purpose,
+    // including populated used_by entries.
+    let (st, all_val) =
+        send_json(&h.app, Method::GET, "/api/keys", Some(&h.admin_token), None).await;
+    assert_eq!(st, StatusCode::OK, "list keys failed");
+    let all_keys: Vec<SecretRef> = serde_json::from_value(all_val).expect("all keys");
+
+    let (st, cred_list_val) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/connections/credential-keys",
+        Some(&h.operator_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "list credential keys failed");
+    let cred_keys: Vec<SecretRef> = serde_json::from_value(cred_list_val).expect("cred keys");
+
+    let expected_cred: Vec<SecretRef> = all_keys
+        .into_iter()
+        .filter(|s| unbak_server::is_allowed_credential_secret_purpose(&s.purpose))
+        .collect();
+    assert_eq!(cred_keys, expected_cred);
+    let listed_cred = cred_keys
+        .iter()
+        .find(|s| s.id == cred_secret.id)
+        .expect("cred secret in credential-keys");
+    assert_eq!(listed_cred.used_by.len(), 1);
+    assert_eq!(listed_cred.used_by[0].resource_kind, "connection");
+    assert_eq!(listed_cred.used_by[0].resource_id, conn.id);
+
+    // Probe with unknown secret_id -> Fatal "Secret reference was not found in Keys".
+    let (st, missing_probe_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.admin_token),
+        Some(json!({
+            "kind": "postgres",
+            "config": {"host": "127.0.0.1", "port": 5432, "database": "claims"},
+            "secret_id": Uuid::new_v4()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{missing_probe_val}");
+    let missing_probe: ConnectionTestResponse =
+        serde_json::from_value(missing_probe_val).expect("missing probe");
+    let missing_step = missing_probe
+        .steps
+        .iter()
+        .find(|s| s.name == "Secret reference")
+        .expect("Secret reference step");
+    assert_eq!(missing_step.status, ProbeStepStatus::Fatal);
+    assert_eq!(
+        missing_step.message,
+        "Secret reference was not found in Keys"
+    );
+
+    // Probe with non-credential secret_id -> Fatal purpose mismatch.
+    let (st, wrong_probe_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.admin_token),
+        Some(json!({
+            "kind": "postgres",
+            "config": {"host": "127.0.0.1", "port": 5432, "database": "claims"},
+            "secret_id": tok_secret.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{wrong_probe_val}");
+    let wrong_probe: ConnectionTestResponse =
+        serde_json::from_value(wrong_probe_val).expect("wrong probe");
+    let wrong_step = wrong_probe
+        .steps
+        .iter()
+        .find(|s| s.name == "Secret reference")
+        .expect("Secret reference step");
+    assert_eq!(wrong_step.status, ProbeStepStatus::Fatal);
+    assert!(wrong_step.message.contains("e2e-tok-key"));
+    assert!(wrong_step.message.contains("tokenization"));
 }

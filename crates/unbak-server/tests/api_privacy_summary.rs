@@ -11,6 +11,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Router;
 use axum::body::Body;
@@ -21,8 +22,11 @@ use unbak_classify::recommended_v1_action;
 use unbak_core::{Sensitive, Zeroizing};
 use unbak_server::models::{
     CatalogColumnDto, CatalogTableDto, ClassificationLabel, ClassificationSuggestion, ColumnAction,
-    LoginResponse, PolicyDefinition, PolicyPrivacySummaryResponse, Role,
+    LoginResponse, PolicyColumnRule, PolicyDefinition, PolicyEnvironment,
+    PolicyPrivacySummaryRequest, PolicyPrivacySummaryResponse, PolicyTableRule, Role,
+    SuggestionStatus, TableMode,
 };
+use unbak_server::privacy::compute_policy_privacy_summary;
 use unbak_server::{
     AppState, InMemoryStore, MetadataStore, NewClassificationSuggestion, NewUser, build_router,
     hash_password_async, secret_string,
@@ -562,4 +566,439 @@ async fn viewer_can_read_privacy_summary_and_response_never_contains_samples() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn load_policy_privacy_summary_context_filters_rejected_suggestions_and_strips_samples() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+    let admin_tok = create_and_login(&app, &store, "ph_filter_admin", vec![Role::Admin]).await;
+
+    let (st, conn) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "synth-filter-conn",
+            "kind": "postgres",
+            "config": { "host": "db.example.com", "port": 5432, "database": "synth_db" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create conn: {conn}");
+    let conn_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("conn id");
+
+    let (st, sink) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "synth-filter-sink",
+            "kind": "clickhouse",
+            "config": { "url": "https://ch.example.com:8443", "database": "synth_db" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create sink: {sink}");
+    let sink_id: Uuid = serde_json::from_value(sink["id"].clone()).expect("sink id");
+
+    let col_active = Uuid::new_v4();
+    let col_rejected = Uuid::new_v4();
+    let snap = store
+        .register_snapshot(
+            conn_id,
+            "synth-filter.bak".to_owned(),
+            None,
+            None,
+            vec![CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "Members".to_owned(),
+                primary_key: vec![],
+                estimated_rows: Some(100),
+                estimated_bytes: Some(4096),
+                description: None,
+                columns: vec![
+                    CatalogColumnDto {
+                        id: col_active,
+                        ordinal: 0,
+                        name: "email".to_owned(),
+                        native_type: "nvarchar(255)".to_owned(),
+                        logical_type: "utf8".to_owned(),
+                        nullable: true,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: None,
+                        description: None,
+                    },
+                    CatalogColumnDto {
+                        id: col_rejected,
+                        ordinal: 1,
+                        name: "notes".to_owned(),
+                        native_type: "nvarchar(255)".to_owned(),
+                        logical_type: "utf8".to_owned(),
+                        nullable: true,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: None,
+                        description: None,
+                    },
+                ],
+                foreign_keys: vec![],
+            }],
+        )
+        .await
+        .expect("register snapshot");
+
+    store
+        .register_classification_suggestion(NewClassificationSuggestion {
+            snapshot_id: snap.id,
+            column_id: col_active,
+            table_ref: "dbo.Members".to_owned(),
+            column_name: "email".to_owned(),
+            suggested_label: ClassificationLabel::Pii,
+            detector: "email_regex".to_owned(),
+            score: 0.95,
+            match_rate: Some(0.9),
+            masked_samples: vec!["a***@example.test".to_owned()],
+            unmasked_samples: Sensitive::new(Zeroizing::new(vec![
+                "SYNTH-RAW-ACTIVE-SENTINEL".to_owned(),
+            ])),
+        })
+        .await
+        .expect("register active suggestion");
+
+    store
+        .register_classification_suggestion(NewClassificationSuggestion {
+            snapshot_id: snap.id,
+            column_id: col_rejected,
+            table_ref: "dbo.Members".to_owned(),
+            column_name: "notes".to_owned(),
+            suggested_label: ClassificationLabel::FreeTextPossiblePhi,
+            detector: "phi_ner".to_owned(),
+            score: 0.88,
+            match_rate: Some(0.7),
+            masked_samples: vec!["***-rejected-***".to_owned()],
+            unmasked_samples: Sensitive::new(Zeroizing::new(vec![
+                "SYNTH-RAW-REJECTED-SENTINEL".to_owned(),
+            ])),
+        })
+        .await
+        .expect("register rejected suggestion");
+
+    // Reject the second suggestion via the classification review endpoint.
+    let (st, cls_body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/snapshots/{}/classifications", snap.id),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let suggestions: Vec<ClassificationSuggestion> =
+        serde_json::from_value(cls_body).expect("parse suggestions");
+    let rejected_sug = suggestions
+        .iter()
+        .find(|s| s.column_id == col_rejected)
+        .expect("rejected suggestion");
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/classifications/{}/review", rejected_sug.id),
+        Some(&admin_tok),
+        Some(json!({ "decision": "reject", "rationale": "synthetic false positive" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, pol) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "synth-filter-policy",
+            "description": "Synthetic policy",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "lower-env",
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create policy: {pol}");
+    let policy_id: Uuid = serde_json::from_value(pol["id"].clone()).expect("policy id");
+
+    let req = PolicyPrivacySummaryRequest {
+        snapshot_id: Some(snap.id),
+        definition: Some(PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "Members".to_owned(),
+                mode: TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![],
+                rows: vec![],
+            }],
+            subsetting: None,
+        }),
+        version: None,
+    };
+
+    let ctx = store
+        .load_policy_privacy_summary_context(policy_id, &req)
+        .await
+        .expect("load context");
+
+    // Rejected suggestion must be filtered out before cloning into the owned context.
+    assert_eq!(ctx.suggestions.len(), 1);
+    assert_eq!(ctx.suggestions[0].column_id, col_active);
+    assert_ne!(ctx.suggestions[0].status, SuggestionStatus::Rejected);
+    assert!(
+        ctx.suggestions[0].masked_samples.is_empty(),
+        "masked samples must never be loaded into privacy summary context"
+    );
+
+    // Direct computation from context must match HTTP endpoint response identically.
+    let direct_summary = compute_policy_privacy_summary(&ctx.as_input());
+    let (st, api_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/privacy-summary"),
+        Some(&admin_tok),
+        Some(serde_json::to_value(&req).expect("serialize req")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let api_summary: PolicyPrivacySummaryResponse =
+        serde_json::from_value(api_body).expect("parse api summary");
+    assert_eq!(direct_summary, api_summary);
+    assert_eq!(api_summary.at_risk_columns, 1);
+    assert_eq!(api_summary.not_sensitive_columns, 1);
+}
+
+#[tokio::test]
+async fn wide_catalog_privacy_summary_offloads_compute_and_supports_concurrent_writes() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+    let admin_tok = create_and_login(&app, &store, "ph_wide_admin", vec![Role::Admin]).await;
+
+    let (st, conn) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "synth-wide-conn",
+            "kind": "postgres",
+            "config": { "host": "db.example.com", "port": 5432, "database": "synth_wide" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create conn: {conn}");
+    let conn_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("conn id");
+
+    let (st, sink) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "synth-wide-sink",
+            "kind": "clickhouse",
+            "config": { "url": "https://ch.example.com:8443", "database": "synth_wide" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create sink: {sink}");
+    let sink_id: Uuid = serde_json::from_value(sink["id"].clone()).expect("sink id");
+
+    // Seed a wide synthetic catalog: 80 tables x 25 columns = 2,000 columns + 400 suggestions.
+    const TABLE_COUNT: usize = 80;
+    const COLS_PER_TABLE: usize = 25;
+    let mut catalog_tables = Vec::with_capacity(TABLE_COUNT);
+    let mut pending_suggestions = Vec::new();
+    let mut policy_tables = Vec::with_capacity(TABLE_COUNT);
+
+    for t in 0..TABLE_COUNT {
+        let table_name = format!("Table_{t:03}");
+        let mut columns = Vec::with_capacity(COLS_PER_TABLE);
+        let mut rule_cols = Vec::new();
+        for c in 0..COLS_PER_TABLE {
+            let col_id = Uuid::new_v4();
+            let col_name = format!("col_{c:02}");
+            columns.push(CatalogColumnDto {
+                id: col_id,
+                ordinal: u32::try_from(c).expect("ordinal"),
+                name: col_name.clone(),
+                native_type: "nvarchar(100)".to_owned(),
+                logical_type: "utf8".to_owned(),
+                nullable: true,
+                is_primary_key: c == 0,
+                unsupported_reason: None,
+                classification_label: None,
+                description: None,
+            });
+            if c < 5 {
+                pending_suggestions.push((col_id, format!("dbo.{table_name}"), col_name.clone()));
+                if c < 2 {
+                    rule_cols.push(PolicyColumnRule {
+                        column: col_name,
+                        classification: Some(ClassificationLabel::Pii),
+                        action: ColumnAction::Tokenize,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    });
+                }
+            }
+        }
+        catalog_tables.push(CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: table_name.clone(),
+            primary_key: vec!["col_00".to_owned()],
+            estimated_rows: Some(1_000),
+            estimated_bytes: Some(65_536),
+            description: None,
+            columns,
+            foreign_keys: vec![],
+        });
+        policy_tables.push(PolicyTableRule {
+            schema_name: "dbo".to_owned(),
+            table_name,
+            mode: TableMode::DeIdentify,
+            entity_type: None,
+            entity_key_column: None,
+            columns: rule_cols,
+            rows: vec![],
+        });
+    }
+
+    let snap = store
+        .register_snapshot(
+            conn_id,
+            "synth-wide.bak".to_owned(),
+            None,
+            None,
+            catalog_tables,
+        )
+        .await
+        .expect("register wide snapshot");
+
+    for (col_id, table_ref, column_name) in pending_suggestions {
+        store
+            .register_classification_suggestion(NewClassificationSuggestion {
+                snapshot_id: snap.id,
+                column_id: col_id,
+                table_ref,
+                column_name,
+                suggested_label: ClassificationLabel::Pii,
+                detector: "synth_detector".to_owned(),
+                score: 0.9,
+                match_rate: Some(0.8),
+                masked_samples: vec!["***".to_owned()],
+                unmasked_samples: Sensitive::new(Zeroizing::new(vec![])),
+            })
+            .await
+            .expect("register wide suggestion");
+    }
+
+    let (st, pol) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "synth-wide-policy",
+            "description": "Wide synthetic policy",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": PolicyEnvironment::LowerEnv,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create policy: {pol}");
+    let policy_id: Uuid = serde_json::from_value(pol["id"].clone()).expect("policy id");
+
+    let req = PolicyPrivacySummaryRequest {
+        snapshot_id: Some(snap.id),
+        definition: Some(PolicyDefinition {
+            tables: policy_tables,
+            subsetting: None,
+        }),
+        version: None,
+    };
+
+    // Measure read-lock context load time vs offloaded compute time.
+    let t_load = Instant::now();
+    let ctx = store
+        .load_policy_privacy_summary_context(policy_id, &req)
+        .await
+        .expect("load wide context");
+    let load_elapsed = t_load.elapsed();
+
+    let t_compute = Instant::now();
+    let summary = compute_policy_privacy_summary(&ctx.as_input());
+    let compute_elapsed = t_compute.elapsed();
+
+    assert_eq!(summary.total_columns, 2_000);
+    assert_eq!(summary.protected_columns, 160);
+    assert_eq!(summary.at_risk_columns, 240);
+    assert_eq!(summary.not_sensitive_columns, 1_600);
+    eprintln!(
+        "WIDE PRIVACY SUMMARY BENCH (80 tables, 2000 cols, 400 suggestions): read_lock_load={:?}, offloaded_compute={:?}, total_before_offload={:?}",
+        load_elapsed,
+        compute_elapsed,
+        load_elapsed + compute_elapsed
+    );
+
+    // Run concurrent privacy-summary POSTs alongside concurrent write requests to verify
+    // offloaded computation never stalls writers.
+    let req_json = serde_json::to_value(&req).expect("req json");
+    let summary_uri = format!("/api/policies/{policy_id}/privacy-summary");
+    let (r1, r2, w1) = tokio::join!(
+        send_json(
+            &app,
+            Method::POST,
+            &summary_uri,
+            Some(&admin_tok),
+            Some(req_json.clone()),
+        ),
+        send_json(
+            &app,
+            Method::POST,
+            &summary_uri,
+            Some(&admin_tok),
+            Some(req_json),
+        ),
+        send_json(
+            &app,
+            Method::POST,
+            "/api/policies",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "synth-concurrent-writer-policy",
+                "description": "Created concurrently with privacy summary",
+                "connection_id": conn_id,
+                "sink_id": sink_id,
+                "environment": "lower-env",
+                "target_mode": "lake"
+            })),
+        ),
+    );
+    assert_eq!(r1.0, StatusCode::OK);
+    assert_eq!(r2.0, StatusCode::OK);
+    assert_eq!(w1.0, StatusCode::CREATED);
+    let parsed_r1: PolicyPrivacySummaryResponse = serde_json::from_value(r1.1).expect("r1");
+    let parsed_r2: PolicyPrivacySummaryResponse = serde_json::from_value(r2.1).expect("r2");
+    assert_eq!(parsed_r1, summary);
+    assert_eq!(parsed_r2, summary);
 }

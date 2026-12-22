@@ -145,6 +145,10 @@ import {
   policyExportFilename,
 } from '../lib/policyJson';
 import { formatActorName, formatClassificationLabel } from '../lib/presentation';
+import {
+  hashPolicyPrivacySummaryRequest,
+  projectPolicyDefinitionForPrivacySummary,
+} from '../lib/privacySummary';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import type { AppRoute, PolicyPanel } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
@@ -1019,29 +1023,112 @@ function PolicyVersionEditor({
   const [recommendationsOpenKey, setRecommendationsOpenKey] = useState(0);
   const [panelDismissed, setPanelDismissed] = useState(false);
 
-  const privacySummaryRequest = useMemo(() => {
+  const viewedDefinition = viewedVersion?.definition;
+  const latestDefinition = latest?.definition;
+  const snapshotId = snapshot?.id ?? null;
+
+  const livePrivacySummaryRequest = useMemo(() => {
     if (isViewingHistory) {
+      const projected = viewedDefinition
+        ? projectPolicyDefinitionForPrivacySummary(viewedDefinition)
+        : undefined;
       return {
         version: viewedVersionNumber,
-        definition: viewedVersion?.definition,
-        snapshot_id: snapshot?.id ?? null,
+        ...(projected ? { definition: projected } : {}),
+        snapshot_id: snapshotId,
       };
     }
-    const resolvedDef = dirty ? draft : latest?.definition;
+    const resolvedDef = dirty ? draft : latestDefinition;
+    const projected = resolvedDef
+      ? projectPolicyDefinitionForPrivacySummary(resolvedDef)
+      : undefined;
     return {
-      ...(resolvedDef ? { definition: resolvedDef } : {}),
-      snapshot_id: snapshot?.id ?? null,
+      ...(projected ? { definition: projected } : {}),
+      snapshot_id: snapshotId,
     };
   }, [
     isViewingHistory,
     viewedVersionNumber,
-    viewedVersion?.definition,
+    viewedDefinition,
     dirty,
     draft,
-    latest?.definition,
-    snapshot?.id,
+    latestDefinition,
+    snapshotId,
   ]);
-  const privacySummaryQuery = usePolicyPrivacySummary(policy.id, privacySummaryRequest);
+  const livePrivacySummaryHash = useMemo(
+    () => hashPolicyPrivacySummaryRequest(livePrivacySummaryRequest),
+    [livePrivacySummaryRequest],
+  );
+  const privacySummaryImmediateScope = `${policy.id}|${isViewingHistory ? 'history' : 'live'}|${viewedVersionNumber ?? ''}|${snapshot?.id ?? ''}`;
+
+  const [debouncedPrivacySummaryRequest, setDebouncedPrivacySummaryRequest] = useState(
+    () => livePrivacySummaryRequest,
+  );
+  const privacySummaryTimerRef = useRef<number | null>(null);
+  const dispatchedPrivacyHashRef = useRef<string>(livePrivacySummaryHash);
+  const dispatchedPrivacyScopeRef = useRef<string>(privacySummaryImmediateScope);
+  const pendingPrivacyHashRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const cancelTimer = () => {
+      if (privacySummaryTimerRef.current !== null) {
+        window.clearTimeout(privacySummaryTimerRef.current);
+        privacySummaryTimerRef.current = null;
+      }
+      pendingPrivacyHashRef.current = null;
+    };
+
+    const scopeChanged = dispatchedPrivacyScopeRef.current !== privacySummaryImmediateScope;
+    const shouldDispatchImmediately = scopeChanged || isViewingHistory || !dirty;
+
+    if (shouldDispatchImmediately) {
+      cancelTimer();
+      if (scopeChanged || dispatchedPrivacyHashRef.current !== livePrivacySummaryHash) {
+        dispatchedPrivacyScopeRef.current = privacySummaryImmediateScope;
+        dispatchedPrivacyHashRef.current = livePrivacySummaryHash;
+        setDebouncedPrivacySummaryRequest(livePrivacySummaryRequest);
+      }
+      return;
+    }
+
+    // Active draft edit within the same policy/version/snapshot scope:
+    // ignore non-privacy edits whose projected hash matches the already-dispatched request,
+    // and avoid resetting a pending timer when the hash is unchanged.
+    if (dispatchedPrivacyHashRef.current === livePrivacySummaryHash) {
+      cancelTimer();
+      return;
+    }
+    if (pendingPrivacyHashRef.current === livePrivacySummaryHash) {
+      return;
+    }
+
+    cancelTimer();
+    pendingPrivacyHashRef.current = livePrivacySummaryHash;
+    privacySummaryTimerRef.current = window.setTimeout(() => {
+      privacySummaryTimerRef.current = null;
+      pendingPrivacyHashRef.current = null;
+      dispatchedPrivacyScopeRef.current = privacySummaryImmediateScope;
+      dispatchedPrivacyHashRef.current = livePrivacySummaryHash;
+      setDebouncedPrivacySummaryRequest(livePrivacySummaryRequest);
+    }, POLICY_DRAFT_SAVE_DEBOUNCE_MS);
+  }, [
+    dirty,
+    isViewingHistory,
+    livePrivacySummaryHash,
+    livePrivacySummaryRequest,
+    privacySummaryImmediateScope,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (privacySummaryTimerRef.current !== null) {
+        window.clearTimeout(privacySummaryTimerRef.current);
+        privacySummaryTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const privacySummaryQuery = usePolicyPrivacySummary(policy.id, debouncedPrivacySummaryRequest);
   const privacySummary = privacySummaryQuery.data;
 
   const tablePrivacyByRef = useMemo(() => {
@@ -1736,7 +1823,6 @@ function PolicyVersionEditor({
                 <History className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
                 <span className="sr-only">Policy version</span>
                 <Select
-                  aria-label="Policy version"
                   value={String(isViewingHistory ? selectedVersionNumber : policy.latest_version)}
                   onChange={(e) => {
                     const next = Number(e.target.value);

@@ -215,7 +215,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     await page.getByLabel('Action for mrn').selectOption('tokenize');
     await page.getByRole('button', { name: /configure parameters for mrn/i }).click();
     const mrnDrawer = page.getByRole('dialog', { name: /transform & preset/i });
-    await mrnDrawer.getByLabel(/transform key name/i).fill('patient-token-key');
+    await mrnDrawer.getByLabel(/^key name$/i).fill('patient-token-key');
     await mrnDrawer.getByRole('button', { name: /close transform/i }).click();
     await page.getByLabel('Row rule expression').fill("facility_code = 'BH99'");
     await page.getByRole('button', { name: /^add rule$/i }).click();
@@ -345,7 +345,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     await expect(measureParamsBtn).toContainText(/wide-measure-key/i);
     await measureParamsBtn.click();
     const measureDrawer = page.getByRole('dialog', { name: /transform & preset/i });
-    await expect(measureDrawer.getByLabel(/transform key name/i)).toHaveValue('wide-measure-key');
+    await expect(measureDrawer.getByLabel(/^key name$/i)).toHaveValue('wide-measure-key');
   });
 
   test('Classification Queue filters by table, label, and score, prunes selections on tab switch, and bulk overrides', async ({
