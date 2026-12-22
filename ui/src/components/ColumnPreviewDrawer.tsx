@@ -7,7 +7,7 @@ import type {
   PolicyPreviewResponse,
   PolicyTableRule,
 } from '../api/types';
-import { OutlinedButton, TextInput } from './FormControls';
+import { FormField, OutlinedButton, TextInput, focusFieldById } from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
 import { LoadingStatus } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
@@ -42,6 +42,7 @@ export function ColumnPreviewDrawer({
 }: ColumnPreviewDrawerProps) {
   const titleId = useId();
   const unmaskHelpId = useId();
+  const reasonInputId = useId();
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const { hasPermission } = useSession();
   const canUnmask = hasPermission('samples:unmask');
@@ -153,6 +154,7 @@ export function ColumnPreviewDrawer({
     const trimmed = reasonInput.trim();
     if (!trimmed) {
       setReasonError('Enter a business reason to audit unmasked preview access.');
+      focusFieldById(reasonInputId);
       return;
     }
     setReasonError(null);
@@ -424,25 +426,27 @@ export function ColumnPreviewDrawer({
                   </p>
                   {isUnmaskOpen && (
                     <div {...panelProps}>
-                      <form onSubmit={handleUnmaskSubmit} className="space-y-2 pt-1">
-                        <label className="block">
-                          <span className="font-medium text-slate-700">Business reason</span>
-                          <TextInput
-                            aria-describedby={unmaskHelpId}
-                            value={reasonInput}
-                            onChange={(e) => {
-                              setReasonInput(e.target.value);
-                              setReasonError(null);
-                            }}
-                            placeholder="e.g. Approver verification of MRN tokenization format"
-                            className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-                          />
-                        </label>
-                        {reasonError && (
-                          <div role="alert" className="text-rose-700">
-                            {reasonError}
-                          </div>
-                        )}
+                      <form noValidate onSubmit={handleUnmaskSubmit} className="space-y-2 pt-1">
+                        <FormField
+                          id={reasonInputId}
+                          label="Business reason"
+                          labelClassName="block text-xs font-medium text-slate-700"
+                          error={reasonError}
+                          extraDescribedBy={unmaskHelpId}
+                        >
+                          {(controlProps) => (
+                            <TextInput
+                              {...controlProps}
+                              value={reasonInput}
+                              onChange={(e) => {
+                                setReasonInput(e.target.value);
+                                setReasonError(null);
+                              }}
+                              placeholder="e.g. Approver verification of MRN tokenization format"
+                              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+                            />
+                          )}
+                        </FormField>
                         <div className="flex items-center gap-2">
                           <button
                             type="submit"

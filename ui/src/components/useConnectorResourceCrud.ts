@@ -1,6 +1,7 @@
 import { useState, type SubmitEvent } from 'react';
 import { errorMessage } from '../api/client';
 import type { ConnectionTestResponse } from '../api/types';
+import { focusFieldById } from './FormControls';
 
 export interface ConnectorMutationLike<TData, TVariables> {
   isPending: boolean;
@@ -21,10 +22,19 @@ export interface ConnectorAsyncMutationLike<TData, TVariables> extends Connector
   mutateAsync: (variables: TVariables) => Promise<TData>;
 }
 
+export type ConnectorFieldErrors = Partial<Record<string, string>>;
+
 export type ConnectorValidationResult<TCreate, TTest, TUpdate = TCreate> =
-  | { error: string }
+  | {
+      error?: string;
+      fieldErrors?: ConnectorFieldErrors;
+      firstInvalidFieldIdSuffix?: string;
+      create?: undefined;
+    }
   | {
       error?: undefined;
+      fieldErrors?: undefined;
+      firstInvalidFieldIdSuffix?: undefined;
       create: TCreate;
       test: TTest;
       update: TUpdate;
@@ -37,6 +47,7 @@ export interface UseConnectorResourceCrudOptions<
   TTest,
   TUpdate = TCreate,
 > {
+  idPrefix: string;
   emptyForm: () => TForm;
   itemToForm: (item: TItem) => TForm;
   validatePayload: (
@@ -58,10 +69,12 @@ export interface ConnectorResourceCrudState<
   setShowForm: (open: boolean) => void;
   addForm: TForm;
   addError: string | null;
+  addFieldErrors: ConnectorFieldErrors;
   addProbe: ConnectionTestResponse | null;
   editingId: string | null;
   editForm: TForm;
   editError: string | null;
+  editFieldErrors: ConnectorFieldErrors;
   editProbe: ConnectionTestResponse | null;
   rowProbes: Record<string, ConnectionTestResponse>;
   rowProbeErrors: Record<string, string>;
@@ -88,6 +101,14 @@ export interface ConnectorResourceCrudState<
   clearEditingIfDeleted: (deletedId: string) => void;
 }
 
+function focusInvalidControl(fullId: string) {
+  if (!focusFieldById(fullId) && typeof window !== 'undefined') {
+    window.requestAnimationFrame(() => {
+      focusFieldById(fullId);
+    });
+  }
+}
+
 export function useConnectorResourceCrud<
   TItem extends { id: string },
   TForm extends { secretId: string },
@@ -95,6 +116,7 @@ export function useConnectorResourceCrud<
   TTest,
   TUpdate = TCreate,
 >({
+  idPrefix,
   emptyForm,
   itemToForm,
   validatePayload,
@@ -114,12 +136,14 @@ export function useConnectorResourceCrud<
   const [showForm, setShowForm] = useState(false);
   const [addForm, setAddForm] = useState<TForm>(() => emptyForm());
   const [addError, setAddError] = useState<string | null>(null);
+  const [addFieldErrors, setAddFieldErrors] = useState<ConnectorFieldErrors>({});
   const [addProbe, setAddProbe] = useState<ConnectionTestResponse | null>(null);
 
   // Inline edit state
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editForm, setEditForm] = useState<TForm>(() => emptyForm());
   const [editError, setEditError] = useState<string | null>(null);
+  const [editFieldErrors, setEditFieldErrors] = useState<ConnectorFieldErrors>({});
   const [editProbe, setEditProbe] = useState<ConnectionTestResponse | null>(null);
 
   // Row-level probe results
@@ -131,6 +155,7 @@ export function useConnectorResourceCrud<
     setShowForm(next);
     if (!next) {
       setAddError(null);
+      setAddFieldErrors({});
       setAddProbe(null);
     }
   };
@@ -138,11 +163,44 @@ export function useConnectorResourceCrud<
   const handleAddFormChange = (next: TForm) => {
     setAddForm(next);
     setAddError(null);
+    setAddFieldErrors({});
   };
 
   const handleEditFormChange = (next: TForm) => {
     setEditForm(next);
     setEditError(null);
+    setEditFieldErrors({});
+  };
+
+  const applyAddValidationFailure = (result: {
+    error?: string;
+    fieldErrors?: ConnectorFieldErrors;
+    firstInvalidFieldIdSuffix?: string;
+  }) => {
+    const fieldErrors = result.fieldErrors ?? {};
+    const hasFieldErrors = Object.keys(fieldErrors).length > 0;
+    setAddFieldErrors(fieldErrors);
+    setAddError(hasFieldErrors ? null : (result.error ?? null));
+    if (result.firstInvalidFieldIdSuffix) {
+      focusInvalidControl(`add-${idPrefix}-${result.firstInvalidFieldIdSuffix}`);
+    }
+  };
+
+  const applyEditValidationFailure = (
+    itemId: string | null,
+    result: {
+      error?: string;
+      fieldErrors?: ConnectorFieldErrors;
+      firstInvalidFieldIdSuffix?: string;
+    },
+  ) => {
+    const fieldErrors = result.fieldErrors ?? {};
+    const hasFieldErrors = Object.keys(fieldErrors).length > 0;
+    setEditFieldErrors(fieldErrors);
+    setEditError(hasFieldErrors ? null : (result.error ?? null));
+    if (itemId && result.firstInvalidFieldIdSuffix) {
+      focusInvalidControl(`edit-${idPrefix}-${itemId}-${result.firstInvalidFieldIdSuffix}`);
+    }
   };
 
   const handleCreate = (event: SubmitEvent<HTMLFormElement>) => {
@@ -151,15 +209,17 @@ export function useConnectorResourceCrud<
       requireName: true,
       validateUuid: !canReadKeys,
     });
-    if (built.error !== undefined) {
-      setAddError(built.error);
+    if (built.create === undefined) {
+      applyAddValidationFailure(built);
       return;
     }
     setAddError(null);
+    setAddFieldErrors({});
     createMutation.mutate(built.create, {
       onSuccess: () => {
         setAddForm(emptyForm());
         setAddProbe(null);
+        setAddFieldErrors({});
         setShowForm(false);
       },
       onError: (err) => setAddError(errorMessage(err)),
@@ -171,11 +231,12 @@ export function useConnectorResourceCrud<
       requireName: false,
       validateUuid: !canReadKeys,
     });
-    if (built.error !== undefined) {
-      setAddError(built.error);
+    if (!('test' in built)) {
+      applyAddValidationFailure(built);
       return;
     }
     setAddError(null);
+    setAddFieldErrors({});
     testMutation.mutate(built.test, {
       onSuccess: (res) => setAddProbe(res),
       onError: (err) => setAddError(errorMessage(err)),
@@ -186,18 +247,21 @@ export function useConnectorResourceCrud<
     if (editingId === item.id) {
       setEditingId(null);
       setEditError(null);
+      setEditFieldErrors({});
       setEditProbe(null);
       return;
     }
     setEditingId(item.id);
     setEditForm(itemToForm(item));
     setEditError(null);
+    setEditFieldErrors({});
     setEditProbe(null);
   };
 
   const handleCancelEdit = () => {
     setEditingId(null);
     setEditError(null);
+    setEditFieldErrors({});
     setEditProbe(null);
   };
 
@@ -206,11 +270,12 @@ export function useConnectorResourceCrud<
       requireName: false,
       validateUuid: !canReadKeys,
     });
-    if (built.error !== undefined) {
-      setEditError(built.error);
+    if (!('test' in built)) {
+      applyEditValidationFailure(editingId, built);
       return;
     }
     setEditError(null);
+    setEditFieldErrors({});
     testMutation.mutate(built.test, {
       onSuccess: (res) => setEditProbe(res),
       onError: (err) => setEditError(errorMessage(err)),
@@ -223,16 +288,18 @@ export function useConnectorResourceCrud<
       requireName: true,
       validateUuid: !canReadKeys,
     });
-    if (built.error !== undefined) {
-      setEditError(built.error);
+    if (!('update' in built)) {
+      applyEditValidationFailure(itemId, built);
       return;
     }
     setEditError(null);
+    setEditFieldErrors({});
     updateMutation.mutate(
       { id: itemId, body: built.update },
       {
         onSuccess: () => {
           setEditingId(null);
+          setEditFieldErrors({});
           setEditProbe(null);
         },
         onError: (err) => setEditError(errorMessage(err)),
@@ -245,14 +312,16 @@ export function useConnectorResourceCrud<
       requireName: true,
       validateUuid: !canReadKeys,
     });
-    if (built.error !== undefined) {
-      setEditError(built.error);
+    if (!('update' in built)) {
+      applyEditValidationFailure(itemId, built);
       return;
     }
     setEditError(null);
+    setEditFieldErrors({});
     try {
       await updateMutation.mutateAsync({ id: itemId, body: built.update });
       setEditingId(null);
+      setEditFieldErrors({});
       setEditProbe(null);
     } catch (err) {
       setEditError(errorMessage(err));
@@ -306,10 +375,12 @@ export function useConnectorResourceCrud<
     setShowForm,
     addForm,
     addError,
+    addFieldErrors,
     addProbe,
     editingId,
     editForm,
     editError,
+    editFieldErrors,
     editProbe,
     rowProbes,
     rowProbeErrors,

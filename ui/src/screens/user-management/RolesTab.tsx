@@ -5,7 +5,13 @@ import { useCreateRole, useDeleteRole, useRoles, useUpdateRole } from '../../api
 import type { Permission, PermissionInfo, RoleRecord } from '../../api/types';
 import { AsyncSection } from '../../components/AsyncSection';
 import { EmptyState } from '../../components/EmptyState';
-import { ActionButton, OutlinedButton, TextInput } from '../../components/FormControls';
+import {
+  ActionButton,
+  FormField,
+  OutlinedButton,
+  TextInput,
+  focusFieldById,
+} from '../../components/FormControls';
 import { InlineConfirmAction } from '../../components/InlineConfirmAction';
 import { InlineDisclosure } from '../../components/InlineDisclosure';
 import { LiveStatusRegion } from '../../components/LiveStatusRegion';
@@ -240,12 +246,20 @@ function CreateRoleForm({ permissions, pending, onSubmit, onCancel }: CreateRole
   const [description, setDescription] = useState('');
   const [selected, setSelected] = useState<Permission[]>(['catalog:read']);
   const [highRiskConfirmed, setHighRiskConfirmed] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState<{
+    name?: string;
+    displayName?: string;
+    permissions?: string;
+    highRisk?: string;
+  }>({});
   const [error, setError] = useState<string | null>(null);
+  const matrixRef = useRef<HTMLDivElement | null>(null);
 
   const grouped = useMemo(() => groupPermissions(permissions), [permissions]);
   const selectedHighRisk = selected.filter((p) => HIGH_RISK_PERMISSIONS.has(p));
 
   const togglePerm = (perm: Permission) => {
+    setFieldErrors((prev) => (prev.permissions ? { ...prev, permissions: undefined } : prev));
     setSelected((prev) =>
       prev.includes(perm) ? prev.filter((item) => item !== perm) : [...prev, perm],
     );
@@ -254,14 +268,40 @@ function CreateRoleForm({ permissions, pending, onSubmit, onCancel }: CreateRole
   const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     setError(null);
+    const nextFieldErrors: {
+      name?: string;
+      displayName?: string;
+      permissions?: string;
+      highRisk?: string;
+    } = {};
+    if (!name.trim()) {
+      nextFieldErrors.name = 'Role slug is required.';
+    }
+    if (!displayName.trim()) {
+      nextFieldErrors.displayName = 'Display name is required.';
+    }
     if (selected.length === 0) {
-      setError('Select at least one permission.');
-      return;
+      nextFieldErrors.permissions = 'Select at least one permission.';
     }
     if (selectedHighRisk.length > 0 && !highRiskConfirmed) {
-      setError('Confirm including high-risk permissions in this custom role.');
+      nextFieldErrors.highRisk = 'Confirm including high-risk permissions in this custom role.';
+    }
+    if (Object.keys(nextFieldErrors).length > 0) {
+      setFieldErrors(nextFieldErrors);
+      if (nextFieldErrors.name) {
+        focusFieldById('new-role-slug');
+      } else if (nextFieldErrors.displayName) {
+        focusFieldById('new-role-display-name');
+      } else if (nextFieldErrors.permissions) {
+        matrixRef.current
+          ?.querySelector<HTMLInputElement>('input[type="checkbox"]:not(:disabled)')
+          ?.focus();
+      } else if (nextFieldErrors.highRisk) {
+        focusFieldById('create-role-high-risk-confirm');
+      }
       return;
     }
+    setFieldErrors({});
     try {
       await onSubmit({
         name: name.trim(),
@@ -276,43 +316,49 @@ function CreateRoleForm({ permissions, pending, onSubmit, onCancel }: CreateRole
 
   return (
     <form
+      noValidate
       onSubmit={(e) => void handleSubmit(e)}
       aria-label="Create custom role"
       className="rounded-xl border border-indigo-200 bg-white p-5 space-y-4"
     >
       <h3 className="text-base font-semibold text-slate-900">New custom role</h3>
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <div>
-          <label htmlFor="new-role-slug" className="block text-xs font-medium text-slate-700">
-            Role slug (lowercase_snake)
-          </label>
-          <TextInput
-            id="new-role-slug"
-            type="text"
-            required
-            placeholder="compliance_auditor"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            className="mt-1 w-full rounded-lg px-3 py-2 text-sm font-mono"
-          />
-        </div>
-        <div>
-          <label
-            htmlFor="new-role-display-name"
-            className="block text-xs font-medium text-slate-700"
-          >
-            Display name
-          </label>
-          <TextInput
-            id="new-role-display-name"
-            type="text"
-            required
-            placeholder="Compliance Auditor"
-            value={displayName}
-            onChange={(e) => setDisplayName(e.target.value)}
-            className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
-          />
-        </div>
+        <FormField id="new-role-slug" label="Role slug (lowercase_snake)" error={fieldErrors.name}>
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              type="text"
+              required
+              placeholder="compliance_auditor"
+              value={name}
+              onChange={(e) => {
+                setName(e.target.value);
+                if (fieldErrors.name) {
+                  setFieldErrors((prev) => ({ ...prev, name: undefined }));
+                }
+              }}
+              className="mt-1 w-full rounded-lg px-3 py-2 text-sm font-mono"
+            />
+          )}
+        </FormField>
+        <FormField id="new-role-display-name" label="Display name" error={fieldErrors.displayName}>
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              type="text"
+              required
+              placeholder="Compliance Auditor"
+              value={displayName}
+              onChange={(e) => {
+                setDisplayName(e.target.value);
+                if (fieldErrors.displayName) {
+                  setFieldErrors((prev) => ({ ...prev, displayName: undefined }));
+                }
+              }}
+              className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+            />
+          )}
+        </FormField>
         <div>
           <label
             htmlFor="new-role-description"
@@ -336,6 +382,8 @@ function CreateRoleForm({ permissions, pending, onSubmit, onCancel }: CreateRole
         selected={selected}
         lockedPermissions={[]}
         onToggle={togglePerm}
+        error={fieldErrors.permissions}
+        gridRef={matrixRef}
       />
 
       <HighRiskConfirmationBanner
@@ -343,7 +391,14 @@ function CreateRoleForm({ permissions, pending, onSubmit, onCancel }: CreateRole
         headingPrefix="High-risk permissions selected"
         confirmationLabel="I confirm creating a custom role with elevated high-risk permissions."
         confirmed={highRiskConfirmed}
-        onConfirmedChange={setHighRiskConfirmed}
+        onConfirmedChange={(next) => {
+          setHighRiskConfirmed(next);
+          if (next && fieldErrors.highRisk) {
+            setFieldErrors((prev) => ({ ...prev, highRisk: undefined }));
+          }
+        }}
+        checkboxId="create-role-high-risk-confirm"
+        error={fieldErrors.highRisk}
       />
 
       <InlineErrorAlert error={error} />
@@ -394,7 +449,13 @@ function RolePermissionEditor({
   const [selected, setSelected] = useState<Permission[]>([...role.permissions]);
   const [highRiskConfirmed, setHighRiskConfirmed] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState<{
+    displayName?: string;
+    permissions?: string;
+    highRisk?: string;
+  }>({});
   const [error, setError] = useState<string | null>(null);
+  const matrixRef = useRef<HTMLDivElement | null>(null);
 
   const grouped = useMemo(() => groupPermissions(permissions), [permissions]);
   const lockedPermissions: Permission[] =
@@ -407,6 +468,7 @@ function RolePermissionEditor({
 
   const togglePerm = (perm: Permission) => {
     if (lockedPermissions.includes(perm)) return;
+    setFieldErrors((prev) => (prev.permissions ? { ...prev, permissions: undefined } : prev));
     setSelected((prev) =>
       prev.includes(perm) ? prev.filter((item) => item !== perm) : [...prev, perm],
     );
@@ -415,14 +477,30 @@ function RolePermissionEditor({
   const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     setError(null);
+    const nextFieldErrors: { displayName?: string; permissions?: string; highRisk?: string } = {};
+    if (!displayName.trim()) {
+      nextFieldErrors.displayName = 'Display name is required.';
+    }
     if (selected.length === 0) {
-      setError('Role must retain at least one permission.');
-      return;
+      nextFieldErrors.permissions = 'Role must retain at least one permission.';
     }
     if (newlyGrantedHighRisk.length > 0 && !highRiskConfirmed) {
-      setError('Confirm adding new high-risk permissions before saving.');
+      nextFieldErrors.highRisk = 'Confirm adding new high-risk permissions before saving.';
+    }
+    if (Object.keys(nextFieldErrors).length > 0) {
+      setFieldErrors(nextFieldErrors);
+      if (nextFieldErrors.displayName) {
+        focusFieldById('edit-role-display');
+      } else if (nextFieldErrors.permissions) {
+        matrixRef.current
+          ?.querySelector<HTMLInputElement>('input[type="checkbox"]:not(:disabled)')
+          ?.focus();
+      } else if (nextFieldErrors.highRisk) {
+        focusFieldById(`edit-role-high-risk-confirm-${role.id}`);
+      }
       return;
     }
+    setFieldErrors({});
     try {
       await onSave({
         display_name: displayName.trim(),
@@ -437,6 +515,7 @@ function RolePermissionEditor({
 
   return (
     <form
+      noValidate
       onSubmit={(e) => void handleSubmit(e)}
       aria-label={`Edit role ${role.name}`}
       className="rounded-xl border border-slate-200 bg-white p-5 space-y-4"
@@ -482,19 +561,23 @@ function RolePermissionEditor({
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <div>
-          <label htmlFor="edit-role-display" className="block text-xs font-medium text-slate-700">
-            Display name
-          </label>
-          <TextInput
-            id="edit-role-display"
-            type="text"
-            required
-            value={displayName}
-            onChange={(e) => setDisplayName(e.target.value)}
-            className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
-          />
-        </div>
+        <FormField id="edit-role-display" label="Display name" error={fieldErrors.displayName}>
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              type="text"
+              required
+              value={displayName}
+              onChange={(e) => {
+                setDisplayName(e.target.value);
+                if (fieldErrors.displayName) {
+                  setFieldErrors((prev) => ({ ...prev, displayName: undefined }));
+                }
+              }}
+              className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
+            />
+          )}
+        </FormField>
         <div>
           <label htmlFor="edit-role-desc" className="block text-xs font-medium text-slate-700">
             Description
@@ -514,6 +597,8 @@ function RolePermissionEditor({
         selected={selected}
         lockedPermissions={lockedPermissions}
         onToggle={togglePerm}
+        error={fieldErrors.permissions}
+        gridRef={matrixRef}
       />
 
       {shrunk && role.user_count > 0 && (
@@ -528,7 +613,14 @@ function RolePermissionEditor({
         headingPrefix="Adding high-risk permissions"
         confirmationLabel={`I confirm adding elevated high-risk permissions to ${role.display_name}.`}
         confirmed={highRiskConfirmed}
-        onConfirmedChange={setHighRiskConfirmed}
+        onConfirmedChange={(next) => {
+          setHighRiskConfirmed(next);
+          if (next && fieldErrors.highRisk) {
+            setFieldErrors((prev) => ({ ...prev, highRisk: undefined }));
+          }
+        }}
+        checkboxId={`edit-role-high-risk-confirm-${role.id}`}
+        error={fieldErrors.highRisk}
       />
 
       <InlineErrorAlert error={error} />

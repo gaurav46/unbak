@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useId, useState, type RefObject } from 'react';
 import { AlertTriangle, Lock } from 'lucide-react';
 import type {
   Permission,
@@ -7,7 +7,14 @@ import type {
   PermissionOverride,
   RoleRecord,
 } from '../../api/types';
-import { Checkbox, OutlinedButton, Select, TextInput } from '../../components/FormControls';
+import {
+  Checkbox,
+  FieldError,
+  FormErrorSummary,
+  OutlinedButton,
+  Select,
+  TextInput,
+} from '../../components/FormControls';
 
 export type FeedbackMessage = { kind: 'ok' | 'err'; text: string };
 
@@ -228,6 +235,8 @@ export interface HighRiskConfirmationBannerProps {
   note?: string;
   confirmed: boolean;
   onConfirmedChange: (confirmed: boolean) => void;
+  checkboxId?: string;
+  error?: string | null;
 }
 
 export function HighRiskConfirmationBanner({
@@ -237,33 +246,43 @@ export function HighRiskConfirmationBanner({
   note,
   confirmed,
   onConfirmedChange,
+  checkboxId,
+  error,
 }: HighRiskConfirmationBannerProps) {
+  const autoId = useId();
   if (permissions.length === 0) return null;
+  const inputId = checkboxId ?? `${autoId}-confirm`;
+  const errorId = `${inputId}-error`;
   return (
-    <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-2 text-xs text-amber-950">
+    <div
+      className={`rounded-xl border p-3 space-y-2 text-xs text-amber-950 ${
+        error
+          ? 'border-rose-600 ring-2 ring-rose-600/20 bg-amber-50'
+          : 'border-amber-300 bg-amber-50'
+      }`}
+    >
       <div className="flex items-center gap-2 font-semibold">
         <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" aria-hidden="true" />
         {headingPrefix}: {permissions.join(', ')}
       </div>
-      <label className="flex items-center gap-2 cursor-pointer">
-        <Checkbox checked={confirmed} onChange={(e) => onConfirmedChange(e.target.checked)} />
+      <label htmlFor={inputId} className="flex items-center gap-2 cursor-pointer">
+        <Checkbox
+          id={inputId}
+          checked={confirmed}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={error ? errorId : undefined}
+          onChange={(e) => onConfirmedChange(e.target.checked)}
+        />
         <span>{confirmationLabel}</span>
       </label>
       {note && <p className="pl-6 text-[11px] text-amber-900">{note}</p>}
+      <FieldError id={errorId} error={error} />
     </div>
   );
 }
 
 export function InlineErrorAlert({ error }: { error: string | null }) {
-  if (!error) return null;
-  return (
-    <div
-      role="alert"
-      className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-    >
-      {error}
-    </div>
-  );
+  return <FormErrorSummary error={error} />;
 }
 
 export interface PermissionMatrixGridProps {
@@ -271,6 +290,9 @@ export interface PermissionMatrixGridProps {
   selected: readonly Permission[];
   lockedPermissions: readonly Permission[];
   onToggle: (perm: Permission) => void;
+  error?: string | null;
+  errorId?: string;
+  gridRef?: RefObject<HTMLDivElement | null>;
 }
 
 export function PermissionMatrixGrid({
@@ -278,68 +300,82 @@ export function PermissionMatrixGrid({
   selected,
   lockedPermissions,
   onToggle,
+  error,
+  errorId,
+  gridRef,
 }: PermissionMatrixGridProps) {
   const baseId = useId();
+  const resolvedErrorId = errorId ?? `${baseId}-error`;
   return (
-    <div
-      role="group"
-      className="grid grid-cols-1 md:grid-cols-2 gap-3"
-      aria-label="Permission matrix"
-    >
-      {grouped.map(([category, items]) => (
-        <fieldset
-          key={category}
-          className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 space-y-2"
-        >
-          <legend className="px-1 text-xs font-semibold text-slate-700">{category}</legend>
-          {items.map((item) => {
-            const checked = selected.includes(item.permission);
-            const locked = lockedPermissions.includes(item.permission);
-            const inputId = `${baseId}-${item.permission}`;
-            return (
-              <div
-                key={item.permission}
-                className={`flex items-start gap-2.5 rounded-lg p-1.5 text-xs ${
-                  locked ? 'border border-slate-200 bg-slate-100/70' : 'hover:bg-white'
-                }`}
-              >
-                <Checkbox
-                  id={inputId}
-                  checked={checked}
-                  disabled={locked}
-                  onChange={() => onToggle(item.permission)}
-                  className="mt-0.5 shrink-0"
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <label
-                      htmlFor={inputId}
-                      className={`font-medium text-slate-900 ${
-                        locked ? 'cursor-not-allowed' : 'cursor-pointer'
-                      }`}
-                    >
-                      {item.label}
-                    </label>
-                    <code className="font-mono text-[11px] text-slate-500">{item.permission}</code>
-                    {item.high_risk && (
-                      <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
-                        High risk
-                      </span>
-                    )}
-                    {locked && (
-                      <span className="inline-flex items-center gap-1 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
-                        <Lock className="h-2.5 w-2.5" aria-hidden="true" />
-                        Required
-                      </span>
-                    )}
+    <div className="space-y-1.5">
+      <div
+        ref={gridRef}
+        role="group"
+        aria-label="Permission matrix"
+        aria-describedby={error ? resolvedErrorId : undefined}
+        className={`grid grid-cols-1 md:grid-cols-2 gap-3 rounded-xl ${
+          error ? 'p-1.5 ring-2 ring-rose-600/30 border border-rose-600' : ''
+        }`}
+      >
+        {grouped.map(([category, items]) => (
+          <fieldset
+            key={category}
+            className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 space-y-2"
+          >
+            <legend className="px-1 text-xs font-semibold text-slate-700">{category}</legend>
+            {items.map((item) => {
+              const checked = selected.includes(item.permission);
+              const locked = lockedPermissions.includes(item.permission);
+              const inputId = `${baseId}-${item.permission}`;
+              return (
+                <div
+                  key={item.permission}
+                  className={`flex items-start gap-2.5 rounded-lg p-1.5 text-xs ${
+                    locked ? 'border border-slate-200 bg-slate-100/70' : 'hover:bg-white'
+                  }`}
+                >
+                  <Checkbox
+                    id={inputId}
+                    checked={checked}
+                    disabled={locked}
+                    aria-invalid={error ? true : undefined}
+                    onChange={() => onToggle(item.permission)}
+                    className="mt-0.5 shrink-0"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <label
+                        htmlFor={inputId}
+                        className={`font-medium text-slate-900 ${
+                          locked ? 'cursor-not-allowed' : 'cursor-pointer'
+                        }`}
+                      >
+                        {item.label}
+                      </label>
+                      <code className="font-mono text-[11px] text-slate-500">
+                        {item.permission}
+                      </code>
+                      {item.high_risk && (
+                        <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                          High risk
+                        </span>
+                      )}
+                      {locked && (
+                        <span className="inline-flex items-center gap-1 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
+                          <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                          Required
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-0.5">{item.description}</p>
                   </div>
-                  <p className="text-[11px] text-slate-500 mt-0.5">{item.description}</p>
                 </div>
-              </div>
-            );
-          })}
-        </fieldset>
-      ))}
+              );
+            })}
+          </fieldset>
+        ))}
+      </div>
+      <FieldError id={resolvedErrorId} error={error} />
     </div>
   );
 }

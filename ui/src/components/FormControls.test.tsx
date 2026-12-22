@@ -5,11 +5,15 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   ActionButton,
   Checkbox,
+  FieldError,
+  FormErrorSummary,
+  FormField,
   OutlinedButton,
   Select,
   Switch,
   TextArea,
   TextInput,
+  focusFieldById,
 } from './FormControls';
 
 describe('FormControls', () => {
@@ -351,5 +355,145 @@ describe('FormControls', () => {
     expect(reenabledToggle).toBeEnabled();
     expect(reenabledToggle).not.toHaveAttribute('title');
     expect(reenabledToggle).not.toHaveAttribute('aria-describedby');
+  });
+
+  it('sets aria-invalid and rose error border classes on TextInput, Select, and TextArea when invalid', () => {
+    const { rerender } = render(
+      <div>
+        <TextInput aria-label="Backup URI" invalid />
+        <Select aria-label="Engine" invalid>
+          <option value="pg">Postgres</option>
+        </Select>
+        <TextArea aria-label="Reason" invalid />
+      </div>,
+    );
+
+    for (const label of ['Backup URI', 'Engine', 'Reason']) {
+      const control = screen.getByLabelText(label);
+      expect(control).toHaveAttribute('aria-invalid', 'true');
+      expect(control).toHaveClass('border-rose-600', 'ring-2');
+      expect(control).not.toHaveClass('border-outline');
+    }
+
+    rerender(
+      <div>
+        <TextInput aria-label="Backup URI" invalid={false} />
+        <Select aria-label="Engine" invalid={false}>
+          <option value="pg">Postgres</option>
+        </Select>
+        <TextArea aria-label="Reason" invalid={false} />
+      </div>,
+    );
+
+    for (const label of ['Backup URI', 'Engine', 'Reason']) {
+      const control = screen.getByLabelText(label);
+      expect(control).not.toHaveAttribute('aria-invalid');
+      expect(control).toHaveClass('border-outline');
+    }
+  });
+
+  it('renders FormField with auto-generated or explicit id, merged aria-describedby, and inline FieldError', () => {
+    const { rerender } = render(
+      <div>
+        <p id="extra-context">External guidance</p>
+        <FormField
+          id="backup-uri"
+          label="Backup URI"
+          hint="Use s3://, gs://, or a local .bak path."
+          extraDescribedBy="extra-context"
+          error={null}
+        >
+          {(fieldProps) => <TextInput {...fieldProps} />}
+        </FormField>
+      </div>,
+    );
+
+    const input = screen.getByLabelText('Backup URI');
+    expect(input).toHaveAttribute('id', 'backup-uri');
+    expect(input).not.toHaveAttribute('aria-invalid');
+    expect(input).toHaveAttribute('aria-describedby', 'extra-context backup-uri-hint');
+    expect(input).toHaveAccessibleDescription(
+      'External guidance Use s3://, gs://, or a local .bak path.',
+    );
+
+    rerender(
+      <div>
+        <p id="extra-context">External guidance</p>
+        <FormField
+          id="backup-uri"
+          label="Backup URI"
+          hint="Use s3://, gs://, or a local .bak path."
+          extraDescribedBy="extra-context"
+          error="Backup URI must use a supported scheme."
+        >
+          {(fieldProps) => <TextInput {...fieldProps} />}
+        </FormField>
+      </div>,
+    );
+
+    const invalidInput = screen.getByLabelText('Backup URI');
+    expect(invalidInput).toHaveAttribute('aria-invalid', 'true');
+    expect(invalidInput).toHaveAttribute(
+      'aria-describedby',
+      'extra-context backup-uri-hint backup-uri-error',
+    );
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveAttribute('id', 'backup-uri-error');
+    expect(alert).toHaveTextContent('Backup URI must use a supported scheme.');
+    expect(alert.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
+  });
+
+  it('renders FieldError in alert mode (conditional) and polite mode (stably mounted)', () => {
+    const { rerender } = render(
+      <div>
+        <FieldError id="alert-err" error={null} />
+        <FieldError id="polite-err" live="polite" error={null} />
+      </div>,
+    );
+
+    expect(document.getElementById('alert-err')).toBeNull();
+    const politeEl = document.getElementById('polite-err');
+    expect(politeEl).toBeInTheDocument();
+    expect(politeEl).toHaveAttribute('aria-live', 'polite');
+    expect(politeEl).toHaveAttribute('aria-atomic', 'true');
+    expect(politeEl).toBeEmptyDOMElement();
+
+    rerender(
+      <div>
+        <FieldError id="alert-err" error="Field is required." />
+        <FieldError id="polite-err" live="polite" error="Invalid cron expression." />
+      </div>,
+    );
+
+    expect(screen.getByRole('alert')).toHaveTextContent('Field is required.');
+    expect(document.getElementById('polite-err')).toHaveTextContent('Invalid cron expression.');
+  });
+
+  it('renders FormErrorSummary only when an error is present and focuses controls via focusFieldById', () => {
+    const { rerender } = render(
+      <div>
+        <TextInput id="target-field" aria-label="Target field" />
+        <FormErrorSummary error={null} />
+      </div>,
+    );
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    rerender(
+      <div>
+        <TextInput id="target-field" aria-label="Target field" />
+        <FormErrorSummary error="Invalid username or password." />
+      </div>,
+    );
+
+    const summary = screen.getByRole('alert');
+    expect(summary).toHaveTextContent('Invalid username or password.');
+    expect(summary.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
+
+    focusFieldById('target-field');
+    expect(screen.getByLabelText('Target field')).toHaveFocus();
+
+    // Missing ID is a safe no-op.
+    expect(() => focusFieldById('does-not-exist')).not.toThrow();
   });
 });

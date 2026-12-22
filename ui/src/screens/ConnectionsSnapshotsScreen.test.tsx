@@ -112,7 +112,9 @@ describe('ConnectionsSnapshotsScreen', () => {
     const sinkConfig = within(sinkForm).getByLabelText(/advanced json \(optional, no secrets\)/i);
     await user.type(sinkConfig, 'not-json');
     await user.click(within(sinkForm).getByRole('button', { name: /save sink/i }));
-    expect(await within(sinkForm).findByRole('alert')).toHaveTextContent(/not valid json/i);
+    const sinkAlerts = await within(sinkForm).findAllByRole('alert');
+    expect(sinkAlerts.map((el) => el.textContent).join(' ')).toMatch(/not valid json/i);
+    expect(sinkAlerts.map((el) => el.textContent).join(' ')).toMatch(/object store url must use/i);
 
     await user.clear(sinkConfig);
     await user.click(sinkConfig);

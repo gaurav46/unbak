@@ -40,7 +40,9 @@ import {
 import type { Connection, DiscoveryJob, SecretRef } from '../api/types';
 import type { ScreenId } from '../components/AppShell';
 import {
+  CONNECTION_FIELD_ID_SUFFIX,
   ConnectionStructuredFields,
+  SINK_FIELD_ID_SUFFIX,
   SinkStructuredFields,
   connectionToForm,
   emptyConnectionForm,
@@ -249,11 +251,20 @@ export function ConnectionsSnapshotsScreen({
   }, [keysQuery.data]);
 
   const connCrud = useConnectorResourceCrud({
+    idPrefix: 'conn',
     emptyForm: emptyConnectionForm,
     itemToForm: connectionToForm,
     validatePayload: (form, opts) => {
       const built = validateAndBuildConnectionPayload(form, opts);
-      if (built.error) return { error: built.error };
+      if (built.error) {
+        return {
+          error: built.error,
+          fieldErrors: built.fieldErrors,
+          firstInvalidFieldIdSuffix: built.firstInvalidField
+            ? CONNECTION_FIELD_ID_SUFFIX[built.firstInvalidField]
+            : undefined,
+        };
+      }
       const payload = {
         name: built.name,
         kind: built.kind,
@@ -278,11 +289,20 @@ export function ConnectionsSnapshotsScreen({
   });
 
   const sinkCrud = useConnectorResourceCrud({
+    idPrefix: 'sink',
     emptyForm: emptySinkForm,
     itemToForm: sinkToForm,
     validatePayload: (form, opts) => {
       const built = validateAndBuildSinkPayload(form, opts);
-      if (built.error) return { error: built.error };
+      if (built.error) {
+        return {
+          error: built.error,
+          fieldErrors: built.fieldErrors,
+          firstInvalidFieldIdSuffix: built.firstInvalidField
+            ? SINK_FIELD_ID_SUFFIX[built.firstInvalidField]
+            : undefined,
+        };
+      }
       const payload = {
         name: built.name,
         kind: built.kind,
@@ -595,11 +615,12 @@ export function ConnectionsSnapshotsScreen({
           keysById={keysById}
           crud={connCrud}
           selectedItemId={selectedConnectionId}
-          renderFields={({ idPrefix, value, onChange, onCreateSecret }) => (
+          renderFields={({ idPrefix, value, onChange, fieldErrors, onCreateSecret }) => (
             <ConnectionStructuredFields
               idPrefix={idPrefix}
               value={value}
               onChange={onChange}
+              fieldErrors={fieldErrors}
               canReadKeys={canReadKeys}
               canManageKeys={canManageKeys}
               keys={keysQuery.data ?? []}
@@ -648,11 +669,12 @@ export function ConnectionsSnapshotsScreen({
           canRegister={canRegister}
           keysById={keysById}
           crud={sinkCrud}
-          renderFields={({ idPrefix, value, onChange, onCreateSecret }) => (
+          renderFields={({ idPrefix, value, onChange, fieldErrors, onCreateSecret }) => (
             <SinkStructuredFields
               idPrefix={idPrefix}
               value={value}
               onChange={onChange}
+              fieldErrors={fieldErrors}
               canReadKeys={canReadKeys}
               canManageKeys={canManageKeys}
               keys={keysQuery.data ?? []}

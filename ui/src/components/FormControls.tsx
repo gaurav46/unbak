@@ -1,11 +1,17 @@
 import { useId, type ComponentPropsWithRef, type ReactNode } from 'react';
-import { Loader2 } from 'lucide-react';
+import { AlertCircle, Loader2 } from 'lucide-react';
 
 function cx(...classes: readonly (string | false | null | undefined)[]): string {
   return classes.filter(Boolean).join(' ');
 }
 
-export type TextInputProps = ComponentPropsWithRef<'input'>;
+const VALID_BORDER_CLASS = 'border-outline';
+const INVALID_BORDER_CLASS = 'border-rose-600 ring-2 ring-rose-600/20 focus:border-rose-600';
+
+export interface TextInputProps extends ComponentPropsWithRef<'input'> {
+  /** Marks the input invalid with `aria-invalid="true"` and a high-contrast rose error border. */
+  invalid?: boolean;
+}
 
 /**
  * Shared text/search/password/number input using the Material 3 `--md-outline` border token
@@ -13,37 +19,63 @@ export type TextInputProps = ComponentPropsWithRef<'input'>;
  * (`placeholder:text-placeholder placeholder:opacity-100`) for SC 1.4.3 (>= 4.5:1) placeholder
  * contrast in light and dark themes.
  */
-export function TextInput({ className, ...props }: TextInputProps) {
+export function TextInput({
+  invalid = false,
+  'aria-invalid': ariaInvalid,
+  className,
+  ...props
+}: TextInputProps) {
+  const isInvalid = Boolean(
+    invalid || (ariaInvalid !== undefined && ariaInvalid !== false && ariaInvalid !== 'false'),
+  );
   return (
     <input
       {...props}
+      aria-invalid={invalid ? true : ariaInvalid}
       className={cx(
-        'border border-outline bg-white text-on-surface placeholder:text-placeholder placeholder:opacity-100 disabled:bg-slate-100 disabled:text-slate-500',
+        'border bg-white text-on-surface placeholder:text-placeholder placeholder:opacity-100 disabled:bg-slate-100 disabled:text-slate-500',
+        isInvalid ? INVALID_BORDER_CLASS : VALID_BORDER_CLASS,
         className,
       )}
     />
   );
 }
 
-export type SelectProps = ComponentPropsWithRef<'select'>;
+export interface SelectProps extends ComponentPropsWithRef<'select'> {
+  /** Marks the select invalid with `aria-invalid="true"` and a high-contrast rose error border. */
+  invalid?: boolean;
+}
 
 /**
  * Shared native `<select>` using the Material 3 `--md-outline` border token (`border-outline`)
  * for WCAG 2.2 SC 1.4.11 (>= 3:1) non-text contrast in light and dark themes.
  */
-export function Select({ className, ...props }: SelectProps) {
+export function Select({
+  invalid = false,
+  'aria-invalid': ariaInvalid,
+  className,
+  ...props
+}: SelectProps) {
+  const isInvalid = Boolean(
+    invalid || (ariaInvalid !== undefined && ariaInvalid !== false && ariaInvalid !== 'false'),
+  );
   return (
     <select
       {...props}
+      aria-invalid={invalid ? true : ariaInvalid}
       className={cx(
-        'border border-outline bg-white text-on-surface disabled:bg-slate-100 disabled:text-slate-500',
+        'border bg-white text-on-surface disabled:bg-slate-100 disabled:text-slate-500',
+        isInvalid ? INVALID_BORDER_CLASS : VALID_BORDER_CLASS,
         className,
       )}
     />
   );
 }
 
-export type TextAreaProps = ComponentPropsWithRef<'textarea'>;
+export interface TextAreaProps extends ComponentPropsWithRef<'textarea'> {
+  /** Marks the textarea invalid with `aria-invalid="true"` and a high-contrast rose error border. */
+  invalid?: boolean;
+}
 
 /**
  * Shared native `<textarea>` using the Material 3 `--md-outline` border token (`border-outline`)
@@ -51,16 +83,230 @@ export type TextAreaProps = ComponentPropsWithRef<'textarea'>;
  * (`placeholder:text-placeholder placeholder:opacity-100`) for SC 1.4.3 (>= 4.5:1) placeholder
  * contrast in light and dark themes.
  */
-export function TextArea({ className, ...props }: TextAreaProps) {
+export function TextArea({
+  invalid = false,
+  'aria-invalid': ariaInvalid,
+  className,
+  ...props
+}: TextAreaProps) {
+  const isInvalid = Boolean(
+    invalid || (ariaInvalid !== undefined && ariaInvalid !== false && ariaInvalid !== 'false'),
+  );
   return (
     <textarea
       {...props}
+      aria-invalid={invalid ? true : ariaInvalid}
       className={cx(
-        'border border-outline bg-white text-on-surface placeholder:text-placeholder placeholder:opacity-100 disabled:bg-slate-100 disabled:text-slate-500',
+        'border bg-white text-on-surface placeholder:text-placeholder placeholder:opacity-100 disabled:bg-slate-100 disabled:text-slate-500',
+        isInvalid ? INVALID_BORDER_CLASS : VALID_BORDER_CLASS,
         className,
       )}
     />
   );
+}
+
+export interface FieldErrorProps {
+  id?: string;
+  /** Validation error message. When null/empty, nothing is rendered for `alert` mode. */
+  error?: string | null;
+  children?: ReactNode;
+  /**
+   * Announcement mode:
+   * - `'alert'` (default): uses `role="alert"` for submit-time validation errors.
+   * - `'polite'`: keeps a mounted `aria-live="polite" aria-atomic="true"` container for
+   *   keystroke-time validation errors without interrupting typing.
+   */
+  live?: 'alert' | 'polite';
+  className?: string;
+}
+
+/**
+ * Inline field validation error with a non-color icon indicator (WCAG 2.2 SC 1.4.1 & SC 3.3.1)
+ * and assistive-technology live announcement (SC 4.1.3).
+ */
+export function FieldError({ id, error, children, live = 'alert', className }: FieldErrorProps) {
+  const content = children ?? error;
+  const hasContent = Boolean(content);
+
+  if (live === 'polite') {
+    return (
+      <div
+        id={id}
+        aria-live="polite"
+        aria-atomic="true"
+        className={
+          hasContent
+            ? cx('mt-1.5 flex items-start gap-1.5 text-xs font-medium text-rose-700', className)
+            : undefined
+        }
+      >
+        {hasContent && (
+          <>
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600" aria-hidden="true" />
+            <span>{content}</span>
+          </>
+        )}
+      </div>
+    );
+  }
+
+  if (!hasContent) return null;
+
+  return (
+    <p
+      id={id}
+      role="alert"
+      className={cx('mt-1.5 flex items-start gap-1.5 text-xs font-medium text-rose-700', className)}
+    >
+      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600" aria-hidden="true" />
+      <span>{content}</span>
+    </p>
+  );
+}
+
+export interface FormErrorSummaryProps {
+  id?: string;
+  /** Server-side or cross-field error message that does not belong to a single field. */
+  error?: string | null;
+  children?: ReactNode;
+  className?: string;
+}
+
+/**
+ * Form-level alert banner (`role="alert"`) for server-side or cross-field errors that cannot be
+ * attributed to a single input (e.g. authentication failure, network error, or permission denial).
+ */
+export function FormErrorSummary({ id, error, children, className }: FormErrorSummaryProps) {
+  const content = children ?? error;
+  if (!content) return null;
+
+  return (
+    <div
+      id={id}
+      role="alert"
+      className={cx(
+        'flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-800',
+        className,
+      )}
+    >
+      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600" aria-hidden="true" />
+      <span className="min-w-0 break-words">{content}</span>
+    </div>
+  );
+}
+
+export interface FormFieldControlProps {
+  id: string;
+  invalid: boolean;
+  'aria-invalid': true | undefined;
+  'aria-describedby': string | undefined;
+}
+
+export interface FormFieldProps {
+  /** Optional explicit control ID; defaults to a stable `useId()` value. */
+  id?: string;
+  /** Visible (or visually hidden when `srOnlyLabel` is true) label for the control. */
+  label: ReactNode;
+  labelClassName?: string;
+  srOnlyLabel?: boolean;
+  /** Optional helper text linked via `aria-describedby`. */
+  hint?: ReactNode;
+  hintClassName?: string;
+  /** Optional inline validation error linked via `aria-describedby` and rendered below the control. */
+  error?: string | null;
+  /** Live-region politeness for `FieldError` (`'alert'` for submit-time, `'polite'` for keystroke-time). */
+  errorLive?: 'alert' | 'polite';
+  /** Additional external element ID(s) to merge into `aria-describedby`. */
+  extraDescribedBy?: string;
+  className?: string;
+  children: (controlProps: FormFieldControlProps) => ReactNode;
+}
+
+/**
+ * Shared accessible field wrapper that generates stable IDs with `useId()`, merges helper-text
+ * and error IDs into `aria-describedby`, and renders `FieldError` directly below the control.
+ */
+export function FormField({
+  id,
+  label,
+  labelClassName,
+  srOnlyLabel = false,
+  hint,
+  hintClassName,
+  error,
+  errorLive = 'alert',
+  extraDescribedBy,
+  className,
+  children,
+}: FormFieldProps) {
+  const generatedId = useId();
+  const controlId = id ?? generatedId;
+  const hintId = `${controlId}-hint`;
+  const errorId = `${controlId}-error`;
+  const hasError = Boolean(error);
+
+  const describedByParts: string[] = [];
+  if (extraDescribedBy) describedByParts.push(extraDescribedBy);
+  if (hint) describedByParts.push(hintId);
+  if (hasError) describedByParts.push(errorId);
+  const describedBy = describedByParts.length > 0 ? describedByParts.join(' ') : undefined;
+
+  return (
+    <div className={className}>
+      <label
+        htmlFor={controlId}
+        className={
+          srOnlyLabel ? 'sr-only' : cx('block text-xs font-medium text-slate-700', labelClassName)
+        }
+      >
+        {label}
+      </label>
+      {children({
+        id: controlId,
+        invalid: hasError,
+        'aria-invalid': hasError ? true : undefined,
+        'aria-describedby': describedBy,
+      })}
+      <FieldError id={errorId} error={error} live={errorLive} />
+      {hint && (
+        <p id={hintId} className={cx('mt-1 text-[11px] text-slate-500', hintClassName)}>
+          {hint}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Synchronously moves focus to a form control by ID, or to the first enabled focusable control
+ * inside a container (such as a `<fieldset>` or `role="group"`).
+ */
+export function focusFieldById(id: string): boolean {
+  const target = document.getElementById(id);
+  if (!target) return false;
+  if (
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLSelectElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLButtonElement
+  ) {
+    if (!target.disabled) {
+      target.focus();
+      return true;
+    }
+  }
+  const focusable = target.querySelector<HTMLElement>(
+    'input:not(:disabled), select:not(:disabled), textarea:not(:disabled), button:not(:disabled), [tabindex]:not([tabindex="-1"])',
+  );
+  if (focusable) {
+    focusable.focus();
+    return true;
+  }
+  if (target.tabIndex >= 0) {
+    target.focus();
+    return true;
+  }
+  return false;
 }
 
 export type CheckboxProps = Omit<ComponentPropsWithRef<'input'>, 'type'>;

@@ -62,10 +62,13 @@ import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
+  FormErrorSummary,
+  FormField,
   OutlinedButton,
   Select,
   Switch,
   TextInput,
+  focusFieldById,
 } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
@@ -1352,6 +1355,7 @@ function ClonePipelineModal({
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy>(() => source?.drift_policy ?? 'warn');
   const [scheduleCron, setScheduleCron] = useState(() => source?.schedule_cron ?? '');
   const [scheduleEnabled, setScheduleEnabled] = useState(false);
+  const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const availablePolicies = policies.filter(
@@ -1369,13 +1373,24 @@ function ClonePipelineModal({
   const trimmedCron = scheduleCron.trim();
   const cronValidation = trimmedCron ? validateCronExpression(trimmedCron) : null;
   const isCronInvalid = cronValidation !== null && !cronValidation.valid;
+  const cronError = isCronInvalid ? cronValidation.error : null;
   const effectiveEnabled = trimmedCron !== '' && scheduleEnabled;
 
   if (!source) return null;
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!name.trim() || effectiveVersion === null || isCronInvalid) return;
+    if (!name.trim()) {
+      setNameError('Pipeline name is required.');
+      focusFieldById('clone-pipeline-name');
+      return;
+    }
+    setNameError(null);
+    if (isCronInvalid) {
+      focusFieldById('clone-pipeline-schedule-cron');
+      return;
+    }
+    if (effectiveVersion === null) return;
     setError(null);
     clonePipeline.mutate(
       {
@@ -1407,7 +1422,7 @@ function ClonePipelineModal({
       preventClose={clonePipeline.isPending}
       className="w-full max-w-lg rounded-xl border border-slate-200 bg-white shadow-xl"
     >
-      <form onSubmit={handleSubmit} className="p-5 space-y-4 text-xs">
+      <form onSubmit={handleSubmit} noValidate className="p-5 space-y-4 text-xs">
         <div className="flex items-start justify-between gap-3">
           <div>
             <h2 id="clone-pipeline-title" className="text-base font-semibold text-slate-900">
@@ -1430,18 +1445,27 @@ function ClonePipelineModal({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label className="block sm:col-span-2">
-            <span className="font-medium text-slate-700">New pipeline name</span>
-            <TextInput
-              required
-              value={name}
-              onChange={(e) => {
-                setName(e.target.value);
-                setError(null);
-              }}
-              className="mt-1 w-full rounded-md px-2.5 py-1.5"
-            />
-          </label>
+          <FormField
+            id="clone-pipeline-name"
+            label="New pipeline name"
+            error={nameError}
+            className="sm:col-span-2"
+            labelClassName="font-medium text-slate-700"
+          >
+            {(fieldProps) => (
+              <TextInput
+                {...fieldProps}
+                required
+                value={name}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  setNameError(null);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5"
+              />
+            )}
+          </FormField>
 
           <label className="block">
             <span className="font-medium text-slate-700">Policy</span>
@@ -1518,34 +1542,38 @@ function ClonePipelineModal({
             </Select>
           </label>
 
-          <label className="block sm:col-span-2">
-            <span className="font-medium text-slate-700">
-              Schedule (5-field UTC cron, optional)
-            </span>
-            <TextInput
-              value={scheduleCron}
-              onChange={(e) => {
-                setScheduleCron(e.target.value);
-                if (!e.target.value.trim()) setScheduleEnabled(false);
-                setError(null);
-              }}
-              placeholder="0 2 * * *"
-              aria-invalid={isCronInvalid}
-              className="mt-1 w-full rounded-md px-2.5 py-1.5 font-mono"
-            />
-            {cronValidation &&
-              (cronValidation.valid ? (
-                <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
-                  <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  <span>
-                    Valid cron · {cronValidation.description} · Next:{' '}
-                    {formatUtcScheduleTime(cronValidation.nextRunAt)}
-                  </span>
+          <div className="sm:col-span-2">
+            <FormField
+              id="clone-pipeline-schedule-cron"
+              label="Schedule (5-field UTC cron, optional)"
+              error={cronError}
+              errorLive="polite"
+              labelClassName="font-medium text-slate-700"
+            >
+              {(fieldProps) => (
+                <TextInput
+                  {...fieldProps}
+                  value={scheduleCron}
+                  onChange={(e) => {
+                    setScheduleCron(e.target.value);
+                    if (!e.target.value.trim()) setScheduleEnabled(false);
+                    setError(null);
+                  }}
+                  placeholder="0 2 * * *"
+                  className="w-full rounded-md px-2.5 py-1.5 font-mono"
+                />
+              )}
+            </FormField>
+            {cronValidation?.valid && (
+              <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
+                <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  Valid cron · {cronValidation.description} · Next:{' '}
+                  {formatUtcScheduleTime(cronValidation.nextRunAt)}
                 </span>
-              ) : (
-                <span className="mt-1 block text-rose-700 font-medium">{cronValidation.error}</span>
-              ))}
-          </label>
+              </span>
+            )}
+          </div>
 
           <div className="flex items-start gap-2 sm:col-span-2">
             <input
@@ -1565,14 +1593,7 @@ function ClonePipelineModal({
           </div>
         </div>
 
-        {error && (
-          <div
-            role="alert"
-            className="rounded-lg border border-rose-600 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-          >
-            {error}
-          </div>
-        )}
+        <FormErrorSummary error={error} />
 
         <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
           <OutlinedButton
@@ -1607,6 +1628,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   const [policyVersion, setPolicyVersion] = useState<number>(pipeline.policy_version);
   const [targetMode, setTargetMode] = useState<TargetMode>(pipeline.target_mode);
   const [scheduleCron, setScheduleCron] = useState(pipeline.schedule_cron ?? '');
+  const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const versionOptions = approvedVersions.some((pv) => pv.version === pipeline.policy_version)
@@ -1622,10 +1644,20 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   const trimmedCron = scheduleCron.trim();
   const cronValidation = trimmedCron ? validateCronExpression(trimmedCron) : null;
   const isCronInvalid = cronValidation !== null && !cronValidation.valid;
+  const cronError = isCronInvalid ? cronValidation.error : null;
 
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (isCronInvalid) return;
+    if (!name.trim()) {
+      setNameError('Pipeline name is required.');
+      focusFieldById(`edit-pipeline-name-${pipeline.id}`);
+      return;
+    }
+    setNameError(null);
+    if (isCronInvalid) {
+      focusFieldById(`edit-pipeline-schedule-cron-${pipeline.id}`);
+      return;
+    }
     setError(null);
     update.mutate(
       {
@@ -1647,19 +1679,30 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   return (
     <form
       onSubmit={submit}
+      noValidate
       aria-label={`Edit pipeline ${pipeline.name}`}
       className="rounded-xl border border-slate-200 bg-slate-50/90 p-4 space-y-3 text-xs"
     >
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <label className="block">
-          <span className="font-medium text-slate-700">Pipeline name</span>
-          <TextInput
-            required
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            className="mt-1 w-full rounded-md px-2 py-1"
-          />
-        </label>
+        <FormField
+          id={`edit-pipeline-name-${pipeline.id}`}
+          label="Pipeline name"
+          error={nameError}
+          labelClassName="font-medium text-slate-700"
+        >
+          {(fieldProps) => (
+            <TextInput
+              {...fieldProps}
+              required
+              value={name}
+              onChange={(e) => {
+                setName(e.target.value);
+                setNameError(null);
+              }}
+              className="w-full rounded-md px-2 py-1"
+            />
+          )}
+        </FormField>
         <label className="block">
           <span className="font-medium text-slate-700">Policy version (approved)</span>
           <Select
@@ -1693,31 +1736,37 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
             <option value="lake">lake</option>
           </Select>
         </label>
-        <label className="block">
-          <span className="font-medium text-slate-700">Schedule (cron, optional)</span>
-          <TextInput
-            value={scheduleCron}
-            onChange={(e) => {
-              setScheduleCron(e.target.value);
-              setError(null);
-            }}
-            placeholder="0 3 * * *"
-            aria-invalid={isCronInvalid}
-            className="mt-1 w-full rounded-md px-2 py-1 font-mono"
-          />
-          {cronValidation &&
-            (cronValidation.valid ? (
-              <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
-                <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>
-                  Valid cron · {cronValidation.description} · Next:{' '}
-                  {formatUtcScheduleTime(cronValidation.nextRunAt)}
-                </span>
+        <div>
+          <FormField
+            id={`edit-pipeline-schedule-cron-${pipeline.id}`}
+            label="Schedule (cron, optional)"
+            error={cronError}
+            errorLive="polite"
+            labelClassName="font-medium text-slate-700"
+          >
+            {(fieldProps) => (
+              <TextInput
+                {...fieldProps}
+                value={scheduleCron}
+                onChange={(e) => {
+                  setScheduleCron(e.target.value);
+                  setError(null);
+                }}
+                placeholder="0 3 * * *"
+                className="w-full rounded-md px-2 py-1 font-mono"
+              />
+            )}
+          </FormField>
+          {cronValidation?.valid && (
+            <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
+              <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                Valid cron · {cronValidation.description} · Next:{' '}
+                {formatUtcScheduleTime(cronValidation.nextRunAt)}
               </span>
-            ) : (
-              <span className="mt-1 block text-rose-700 font-medium">{cronValidation.error}</span>
-            ))}
-        </label>
+            </span>
+          )}
+        </div>
       </div>
 
       <p className="text-[11px] text-slate-500">
@@ -1730,14 +1779,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
         </div>
       )}
 
-      {error && (
-        <div
-          role="alert"
-          className="rounded-lg border border-rose-600 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-        >
-          {error}
-        </div>
-      )}
+      <FormErrorSummary error={error} />
 
       <div className="flex items-center justify-end gap-2">
         <OutlinedButton
@@ -1769,12 +1811,17 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
 
   const trimmedCron = cronInput.trim();
   const validation = trimmedCron ? validateCronExpression(trimmedCron) : null;
+  const cronError = validation && !validation.valid ? validation.error : null;
   const canSave = trimmedCron === '' || Boolean(validation?.valid);
   const effectiveEnabled = trimmedCron !== '' && enabled;
+  const cronFieldId = `inline-schedule-cron-${pipeline.id}`;
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!canSave) return;
+    if (!canSave) {
+      focusFieldById(cronFieldId);
+      return;
+    }
     setError(null);
     updateSchedule.mutate(
       {
@@ -1794,38 +1841,43 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   return (
     <form
       onSubmit={handleSubmit}
+      noValidate
       aria-label={`Edit schedule for ${pipeline.name}`}
       className="rounded-lg border border-outline bg-slate-50 p-3.5 space-y-3 text-xs"
     >
-      <label className="block space-y-1">
-        <span className="font-medium text-slate-700">Cron expression (5-field UTC)</span>
-        <TextInput
-          value={cronInput}
-          onChange={(e) => {
-            setCronInput(e.target.value);
-            setError(null);
-          }}
-          placeholder="0 2 * * *"
-          aria-invalid={validation !== null && !validation.valid}
-          className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
-        />
-      </label>
+      <FormField
+        id={cronFieldId}
+        label="Cron expression (5-field UTC)"
+        hint={
+          !validation
+            ? 'Leave blank to switch to manual-only execution (no scheduled runs).'
+            : undefined
+        }
+        error={cronError}
+        errorLive="polite"
+        labelClassName="font-medium text-slate-700"
+      >
+        {(fieldProps) => (
+          <TextInput
+            {...fieldProps}
+            value={cronInput}
+            onChange={(e) => {
+              setCronInput(e.target.value);
+              setError(null);
+            }}
+            placeholder="0 2 * * *"
+            className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+          />
+        )}
+      </FormField>
 
-      {validation ? (
-        validation.valid ? (
-          <p className="flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
-            <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>
-              Valid cron · {validation.description} · Next:{' '}
-              {formatUtcScheduleTime(validation.nextRunAt)}
-            </span>
-          </p>
-        ) : (
-          <p className="text-rose-700 font-medium">{validation.error}</p>
-        )
-      ) : (
-        <p className="text-slate-500">
-          Leave blank to switch to manual-only execution (no scheduled runs).
+      {validation?.valid && (
+        <p className="flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
+          <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>
+            Valid cron · {validation.description} · Next:{' '}
+            {formatUtcScheduleTime(validation.nextRunAt)}
+          </span>
         </p>
       )}
 
@@ -1842,11 +1894,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         />
       </div>
 
-      {error && (
-        <div role="alert" className="text-rose-700 font-medium">
-          {error}
-        </div>
-      )}
+      <FormErrorSummary error={error} />
 
       <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t border-slate-200">
         <OutlinedButton
@@ -1902,6 +1950,7 @@ function CreatePipelineForm({
   const [cron, setCron] = useState('');
   const [targetMode, setTargetMode] = useState<TargetMode | ''>('');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
+  const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const missingPolicies = !policiesQuery.isLoading && policies.length === 0;
@@ -1921,10 +1970,21 @@ function CreatePipelineForm({
   const trimmedCron = cron.trim();
   const cronValidation = trimmedCron ? validateCronExpression(trimmedCron) : null;
   const isCronInvalid = cronValidation !== null && !cronValidation.valid;
+  const cronError = isCronInvalid ? cronValidation.error : null;
 
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!policy || effectiveVersion === null || isCronInvalid) return;
+    if (!name.trim()) {
+      setNameError('Pipeline name is required.');
+      focusFieldById('create-pipeline-name');
+      return;
+    }
+    setNameError(null);
+    if (isCronInvalid) {
+      focusFieldById('create-pipeline-schedule-cron');
+      return;
+    }
+    if (!policy || effectiveVersion === null) return;
     setError(null);
     create.mutate(
       {
@@ -1944,6 +2004,7 @@ function CreatePipelineForm({
   return (
     <form
       onSubmit={submit}
+      noValidate
       aria-label="Create pipeline"
       className="rounded-xl border border-slate-200 bg-slate-50 p-4 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs"
     >
@@ -1968,15 +2029,25 @@ function CreatePipelineForm({
           )}
         </div>
       )}
-      <label className="block">
-        <span className="font-medium text-slate-700">Pipeline name</span>
-        <TextInput
-          required
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          className="mt-1 w-full rounded-md px-2 py-1"
-        />
-      </label>
+      <FormField
+        id="create-pipeline-name"
+        label="Pipeline name"
+        error={nameError}
+        labelClassName="font-medium text-slate-700"
+      >
+        {(fieldProps) => (
+          <TextInput
+            {...fieldProps}
+            required
+            value={name}
+            onChange={(e) => {
+              setName(e.target.value);
+              setNameError(null);
+            }}
+            className="w-full rounded-md px-2 py-1"
+          />
+        )}
+      </FormField>
       <label className="block">
         <span className="font-medium text-slate-700">Policy</span>
         <Select
@@ -2053,31 +2124,37 @@ function CreatePipelineForm({
           <option value="block_all">block_all (block any unresolved drift)</option>
         </Select>
       </label>
-      <label className="block">
-        <span className="font-medium text-slate-700">Schedule (5-field UTC cron, optional)</span>
-        <TextInput
-          value={cron}
-          onChange={(e) => {
-            setCron(e.target.value);
-            setError(null);
-          }}
-          placeholder="0 2 * * *"
-          aria-invalid={isCronInvalid}
-          className="mt-1 w-full rounded-md px-2 py-1 font-mono"
-        />
-        {cronValidation &&
-          (cronValidation.valid ? (
-            <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
-              <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>
-                Valid cron · {cronValidation.description} · Next run:{' '}
-                {formatUtcScheduleTime(cronValidation.nextRunAt)}
-              </span>
+      <div>
+        <FormField
+          id="create-pipeline-schedule-cron"
+          label="Schedule (5-field UTC cron, optional)"
+          error={cronError}
+          errorLive="polite"
+          labelClassName="font-medium text-slate-700"
+        >
+          {(fieldProps) => (
+            <TextInput
+              {...fieldProps}
+              value={cron}
+              onChange={(e) => {
+                setCron(e.target.value);
+                setError(null);
+              }}
+              placeholder="0 2 * * *"
+              className="w-full rounded-md px-2 py-1 font-mono"
+            />
+          )}
+        </FormField>
+        {cronValidation?.valid && (
+          <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
+            <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>
+              Valid cron · {cronValidation.description} · Next run:{' '}
+              {formatUtcScheduleTime(cronValidation.nextRunAt)}
             </span>
-          ) : (
-            <span className="mt-1 block text-rose-700 font-medium">{cronValidation.error}</span>
-          ))}
-      </label>
+          </span>
+        )}
+      </div>
       {hasNoApprovedVersions && policy && (
         <div className="sm:col-span-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-amber-900 space-y-2">
           <p role="status" className="font-medium">
@@ -2112,11 +2189,7 @@ function CreatePipelineForm({
       <p className="sm:col-span-2 text-slate-500">
         The source connection and sink come from the selected policy.
       </p>
-      {error && (
-        <div role="alert" className="sm:col-span-2 text-rose-700">
-          {error}
-        </div>
-      )}
+      <FormErrorSummary error={error} className="sm:col-span-2" />
       <div className="sm:col-span-2">
         <ActionButton
           type="submit"
