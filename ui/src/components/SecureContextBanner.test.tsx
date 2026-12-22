@@ -31,7 +31,7 @@ describe('SecureContextBanner', () => {
 
     const copyButton = within(region).getByRole('button', { name: /^copy$/i });
     expect(copyButton).toBeEnabled();
-    expect(copyButton).toHaveClass('min-h-6', 'min-w-6');
+    expect(copyButton).toHaveClass('min-h-6', 'min-w-6', 'border-outline');
   });
 
   it('renders the SSH command without truncate so it can wrap cleanly while staying select-all', () => {

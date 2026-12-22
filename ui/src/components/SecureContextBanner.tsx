@@ -108,7 +108,7 @@ export function SecureContextBanner({
             <button
               type="button"
               onClick={() => void handleCopy()}
-              className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded border border-slate-300 bg-white px-2.5 py-1 text-[10px] font-medium text-slate-700 transition-colors hover:bg-slate-50 active:bg-slate-100"
+              className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded border border-outline bg-white px-2.5 py-1 text-[10px] font-medium text-slate-700 transition-colors hover:bg-slate-50 active:bg-slate-100"
             >
               {copyState === 'copied' ? 'Copied!' : copyState === 'failed' ? 'Failed' : 'Copy'}
             </button>
