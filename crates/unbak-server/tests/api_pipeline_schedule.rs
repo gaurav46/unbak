@@ -674,6 +674,27 @@ async fn pipeline_schedule_supports_iana_timezones_and_clears_on_manual() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "body: {err_body}");
     assert_eq!(err_body["error"]["code"], "bad_request");
 
+    // 1b. Trailing ASCII control characters (e.g. newline) are rejected before trim on POST.
+    let (status, err_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "bad-ctrl-tz-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake",
+            "schedule_cron": "0 2 * * *",
+            "schedule_timezone": "America/New_York\n"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {err_body}");
+    assert_eq!(err_body["error"]["code"], "bad_request");
+
     // 2. Valid IANA timezone on POST /api/pipelines persists schedule_timezone.
     let (status, body) = send_json(
         &fx.app,
@@ -699,16 +720,22 @@ async fn pipeline_schedule_supports_iana_timezones_and_clears_on_manual() {
     assert!(pipe.schedule_enabled);
     assert!(pipe.next_run_at.is_some());
 
-    // 3. Invalid timezone on PATCH /api/pipelines/{id}/schedule returns HTTP 400.
-    let (status, err_body) = send_json(
-        &fx.app,
-        Method::PATCH,
-        &format!("/api/pipelines/{}/schedule", pipe.id),
-        Some(&fx.operator_tok),
-        Some(json!({ "schedule_timezone": "Not/A_Zone" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {err_body}");
+    // 3. Invalid timezone (including control characters) on PATCH /api/pipelines/{id}/schedule returns HTTP 400.
+    for bad_tz in ["Not/A_Zone", "America/New_York\n", "\n"] {
+        let (status, err_body) = send_json(
+            &fx.app,
+            Method::PATCH,
+            &format!("/api/pipelines/{}/schedule", pipe.id),
+            Some(&fx.operator_tok),
+            Some(json!({ "schedule_timezone": bad_tz })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for timezone {bad_tz:?}, body: {err_body}"
+        );
+    }
 
     // 4. Updating timezone via PATCH /api/pipelines/{id}/schedule updates timezone & event summary.
     let mut rx = fx.events.subscribe();

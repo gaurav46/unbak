@@ -26,7 +26,7 @@ hmac.workspace = true
 http.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-jiff.workspace = true
+jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

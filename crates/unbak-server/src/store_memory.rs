@@ -12069,6 +12069,9 @@ fn parse_incoming_schedule_timezone(
         None => Ok(None),
         Some(None) => Ok(Some(None)),
         Some(Some(raw)) => {
+            if raw.bytes().any(|b| b.is_ascii_control()) {
+                parse_timezone(&raw).map_err(|err| ServerError::BadRequest(err.to_string()))?;
+            }
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 Ok(Some(None))
