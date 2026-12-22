@@ -22,12 +22,12 @@ use uuid::Uuid;
 
 use crate::error::{Result, WorkerError};
 
-/// Maximum exponential backoff exponent (`2^10`) matching `deploy/dev/stage_worker_secrets.py`.
+/// Maximum exponential backoff exponent (`2^10`).
 const MAX_BACKOFF_EXPONENT: u32 = 10;
 
 /// Retry and backoff policy for worker `POST /api/auth/login` calls (startup and 401 refresh).
 ///
-/// Defaults match `deploy/dev/stage_worker_secrets.py`: up to 30 attempts, 1 s base backoff,
+/// Defaults: up to 30 attempts, 1 s base backoff,
 /// 250 ms minimum delay, 30 s maximum delay, and up to 250 ms jitter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoginRetryPolicy {
@@ -497,8 +497,7 @@ fn parse_retry_after(
     Some(delta.unsigned_abs().clamp(min_d, max_d))
 }
 
-/// Compute a bounded retry delay with jitter for HTTP 429 responses, matching
-/// `deploy/dev/stage_worker_secrets.py`.
+/// Compute a bounded retry delay with jitter for HTTP 429 responses.
 fn compute_retry_delay(
     attempt: usize,
     retry_after: Option<&str>,
