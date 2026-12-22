@@ -294,9 +294,16 @@ pub async fn poll_probe_once<C: ProbeLeaseClient>(
                 tracing::warn!(
                     worker_id = %worker_id,
                     probe_job_id = %job_id,
+                    operation = err.operation_context().unwrap_or("complete_probe"),
+                    status = err.http_status(),
+                    detail = err.detail_label(),
                     error_kind = err.kind_label(),
+                    error = %err,
                     "failed to report probe completion"
                 );
+                if err.is_fatal_auth() {
+                    return Err(err);
+                }
             }
         }
         Err(_) => {
@@ -334,9 +341,16 @@ pub async fn poll_probe_once<C: ProbeLeaseClient>(
                 tracing::warn!(
                     worker_id = %worker_id,
                     probe_job_id = %job_id,
+                    operation = err.operation_context().unwrap_or("complete_probe"),
+                    status = err.http_status(),
+                    detail = err.detail_label(),
                     error_kind = err.kind_label(),
+                    error = %err,
                     "failed to report probe timeout completion"
                 );
+                if err.is_fatal_auth() {
+                    return Err(err);
+                }
             }
         }
     }

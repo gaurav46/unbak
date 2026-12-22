@@ -503,11 +503,27 @@ impl WorkerRunner {
                     Ok(_) => Ok(true),
                     Err(err) => match policy {
                         LeaseErrorPolicy::Strict => Err(err),
+                        LeaseErrorPolicy::Resilient if err.is_fatal_auth() => {
+                            tracing::error!(
+                                worker_id = %self.config.worker_id,
+                                partition_row_id = %row_id,
+                                operation = err.operation_context().unwrap_or("complete"),
+                                status = err.http_status(),
+                                error_kind = err.kind_label(),
+                                error = %err,
+                                "fatal control-plane auth error reporting partition completion; exiting"
+                            );
+                            Err(err)
+                        }
                         LeaseErrorPolicy::Resilient => {
                             tracing::warn!(
                                 worker_id = %self.config.worker_id,
                                 partition_row_id = %row_id,
+                                operation = err.operation_context().unwrap_or("complete"),
+                                status = err.http_status(),
+                                detail = err.detail_label(),
                                 error_kind = err.kind_label(),
+                                error = %err,
                                 "failed to report partition completion; continuing loop"
                             );
                             Ok(false)
@@ -590,9 +606,11 @@ impl WorkerRunner {
     /// partitions in a single resilient loop until `cancel` is triggered (or `max_idle_polls` is
     /// reached when set).
     ///
-    /// Unlike [`Self::run_lease_loop`], transient control-plane HTTP errors are logged and retried
-    /// with bounded backoff instead of terminating the worker process, and partition execution
-    /// failures are still reported via [`PartitionLeaseClient::fail`] (except graceful
+    /// Unlike [`Self::run_lease_loop`], transient control-plane HTTP and transport errors are
+    /// logged with status/transport details and retried with bounded backoff instead of
+    /// terminating the worker process, while non-retryable fatal authentication/authorization
+    /// errors (HTTP 401/403) log at `error` level and return `Err` immediately. Partition
+    /// execution failures are still reported via [`PartitionLeaseClient::fail`] (except graceful
     /// cancellation, which leaves leases to expire for reclaim).
     pub async fn run_lease_loop_with_discovery<C, F, Fut>(
         &self,
@@ -637,22 +655,30 @@ impl WorkerRunner {
                 }
                 Ok(false) => {}
                 Err(err) => {
+                    if err.is_fatal_auth() {
+                        tracing::error!(
+                            worker_id = %self.config.worker_id,
+                            operation = err.operation_context().unwrap_or("lease_next_probe"),
+                            status = err.http_status(),
+                            error_kind = err.kind_label(),
+                            error = %err,
+                            "fatal control-plane auth error during probe poll; exiting"
+                        );
+                        return Err(err);
+                    }
                     tracing::warn!(
                         worker_id = %self.config.worker_id,
+                        operation = err.operation_context().unwrap_or("lease_next_probe"),
+                        status = err.http_status(),
+                        detail = err.detail_label(),
                         error_kind = err.kind_label(),
+                        error = %err,
                         "transient probe poll error; backing off"
                     );
-                    idle_polls = idle_polls.saturating_add(1);
-                    if let Some(limit) = max_idle_polls
-                        && idle_polls >= limit
+                    if !wait_for_backoff_poll(&mut idle_polls, max_idle_polls, &mut backoff, cancel)
+                        .await
                     {
                         break;
-                    }
-                    let delay = backoff;
-                    backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
-                    tokio::select! {
-                        () = cancel.cancelled() => break,
-                        () = tokio::time::sleep(delay) => {}
                     }
                     continue;
                 }
@@ -676,9 +702,24 @@ impl WorkerRunner {
                 }
                 Ok(false) => {}
                 Err(err) => {
+                    if err.is_fatal_auth() {
+                        tracing::error!(
+                            worker_id = %self.config.worker_id,
+                            operation = err.operation_context().unwrap_or("lease_next_discovery"),
+                            status = err.http_status(),
+                            error_kind = err.kind_label(),
+                            error = %err,
+                            "fatal control-plane auth error during discovery poll; exiting"
+                        );
+                        return Err(err);
+                    }
                     tracing::warn!(
                         worker_id = %self.config.worker_id,
+                        operation = err.operation_context().unwrap_or("lease_next_discovery"),
+                        status = err.http_status(),
+                        detail = err.detail_label(),
                         error_kind = err.kind_label(),
+                        error = %err,
                         "transient discovery poll error; backing off"
                     );
                     if !wait_for_backoff_poll(&mut idle_polls, max_idle_polls, &mut backoff, cancel)
@@ -713,9 +754,24 @@ impl WorkerRunner {
                     continue;
                 }
                 Err(err) => {
+                    if err.is_fatal_auth() {
+                        tracing::error!(
+                            worker_id = %self.config.worker_id,
+                            operation = err.operation_context().unwrap_or("lease_next"),
+                            status = err.http_status(),
+                            error_kind = err.kind_label(),
+                            error = %err,
+                            "fatal control-plane auth error during partition lease; exiting"
+                        );
+                        return Err(err);
+                    }
                     tracing::warn!(
                         worker_id = %self.config.worker_id,
+                        operation = err.operation_context().unwrap_or("lease_next"),
+                        status = err.http_status(),
+                        detail = err.detail_label(),
                         error_kind = err.kind_label(),
+                        error = %err,
                         "transient partition lease error; backing off"
                     );
                     if !wait_for_backoff_poll(&mut idle_polls, max_idle_polls, &mut backoff, cancel)
@@ -767,5 +823,399 @@ mod tests {
         assert!(!wait_for_backoff_poll(&mut idle_polls, Some(2), &mut backoff, &cancel).await);
         assert_eq!(idle_polls, 2);
         assert_eq!(backoff, Duration::from_millis(2));
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedLogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl SharedLogBuf {
+        fn contents(&self) -> String {
+            let guard = self.0.lock().expect("log lock");
+            String::from_utf8_lossy(&guard).into_owned()
+        }
+    }
+
+    struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedLogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogBuf {
+        type Writer = SharedLogWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            SharedLogWriter(Arc::clone(&self.0))
+        }
+    }
+
+    fn http_json(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    async fn spawn_mock_control_plane(
+        responses: Vec<String>,
+    ) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = Arc::clone(&recorded);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let next_resp = queue.lock().expect("lock").pop_front();
+                let Some(resp_bytes) = next_resp else {
+                    break;
+                };
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                recorded_clone
+                    .lock()
+                    .expect("lock")
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = socket.write_all(resp_bytes.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        (format!("http://{addr}"), recorded, handle)
+    }
+
+    fn fast_login_policy() -> crate::client::LoginRetryPolicy {
+        crate::client::LoginRetryPolicy {
+            max_attempts: 3,
+            base_backoff: Duration::from_millis(1),
+            min_retry_delay: Duration::from_millis(1),
+            max_retry_delay: Duration::from_millis(5),
+            max_jitter: Duration::ZERO,
+            default_retry_delay: Duration::from_millis(1),
+        }
+    }
+
+    fn fast_runner(worker_id: &str) -> WorkerRunner {
+        let mut cfg = WorkerConfig::new(worker_id);
+        cfg.poll_interval = Duration::from_millis(1);
+        WorkerRunner::new(cfg).expect("runner")
+    }
+
+    #[tokio::test]
+    async fn run_lease_loop_with_discovery_fails_fast_on_401_and_403_across_all_poll_endpoints() {
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{Sensitive, Zeroizing};
+
+        use crate::client::HttpLeaseClient;
+
+        let secret_token = "synthetic_static_token_never_log_401_403";
+        let empty_lease = http_json("200 OK", r#"{"lease":null}"#);
+
+        // (expected_context, expected_status, mock responses)
+        let cases = [
+            (
+                "lease_next_probe",
+                401u16,
+                vec![http_json(
+                    "401 Unauthorized",
+                    r#"{"error":{"code":"unauthorized"}}"#,
+                )],
+            ),
+            (
+                "lease_next_probe",
+                403u16,
+                vec![http_json(
+                    "403 Forbidden",
+                    r#"{"error":{"code":"forbidden"}}"#,
+                )],
+            ),
+            (
+                "lease_next_discovery",
+                401u16,
+                vec![
+                    empty_lease.clone(),
+                    http_json("401 Unauthorized", r#"{"error":{"code":"unauthorized"}}"#),
+                ],
+            ),
+            (
+                "lease_next_discovery",
+                403u16,
+                vec![
+                    empty_lease.clone(),
+                    http_json("403 Forbidden", r#"{"error":{"code":"forbidden"}}"#),
+                ],
+            ),
+            (
+                "lease_next",
+                401u16,
+                vec![
+                    empty_lease.clone(),
+                    empty_lease.clone(),
+                    http_json("401 Unauthorized", r#"{"error":{"code":"unauthorized"}}"#),
+                ],
+            ),
+            (
+                "lease_next",
+                403u16,
+                vec![
+                    empty_lease.clone(),
+                    empty_lease.clone(),
+                    http_json("403 Forbidden", r#"{"error":{"code":"forbidden"}}"#),
+                ],
+            ),
+        ];
+
+        for (expected_ctx, expected_status, responses) in cases {
+            let expected_reqs = responses.len();
+            let (base_url, recorded, handle) = spawn_mock_control_plane(responses).await;
+            let client = HttpLeaseClient::new(
+                &base_url,
+                Sensitive::new(Zeroizing::new(secret_token.to_owned())),
+            )
+            .expect("client");
+            let runner = fast_runner("w-fail-fast");
+            let cancel = CancellationToken::new();
+
+            let log_buf = SharedLogBuf::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(log_buf.clone())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+
+            let err = runner
+                .run_lease_loop_with_discovery(&client, None, &cancel, Some(10), |_part| async {
+                    unreachable!("no partitions leased")
+                })
+                .await
+                .expect_err("fatal auth must terminate loop immediately");
+
+            assert!(matches!(
+                err,
+                WorkerError::ControlPlaneAuth {
+                    context,
+                    status,
+                    ..
+                } if context == expected_ctx && status == expected_status
+            ));
+            handle.await.expect("server join");
+            assert_eq!(recorded.lock().expect("lock").len(), expected_reqs);
+
+            let logs = log_buf.contents();
+            assert!(
+                logs.contains("ERROR"),
+                "expected ERROR log for {expected_ctx} {expected_status}, got: {logs}"
+            );
+            assert!(
+                logs.contains(&format!("status={expected_status}")),
+                "expected status={expected_status} in logs, got: {logs}"
+            );
+            assert!(
+                logs.contains(expected_ctx),
+                "expected operation {expected_ctx} in logs, got: {logs}"
+            );
+            assert!(
+                !logs.contains(secret_token),
+                "bearer token must never appear in logs"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_lease_loop_with_discovery_credentials_refresh_and_exit_on_failed_relogin() {
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{Sensitive, Zeroizing};
+
+        use crate::client::HttpLeaseClient;
+
+        let secret_pass = "synthetic-cred-pass-never-leak";
+        let empty_lease = http_json("200 OK", r#"{"lease":null}"#);
+        let empty_part = http_json("200 OK", r#"{"partition":null}"#);
+
+        // 1. Credential mode refreshes once on 401 and continues polling cleanly.
+        let (ok_url, ok_recorded, ok_handle) = spawn_mock_control_plane(vec![
+            http_json("200 OK", r#"{"access_token":"unbak_pqt_initial"}"#),
+            http_json("401 Unauthorized", r#"{"error":{"code":"unauthorized"}}"#),
+            http_json("200 OK", r#"{"access_token":"unbak_pqt_refreshed"}"#),
+            empty_lease.clone(),
+            empty_lease.clone(),
+            empty_part.clone(),
+        ])
+        .await;
+
+        let ok_client = HttpLeaseClient::with_credentials_and_policy(
+            &ok_url,
+            "worker-svc",
+            Sensitive::new(Zeroizing::new(secret_pass.to_owned())),
+            fast_login_policy(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("startup login");
+        let runner = fast_runner("w-cred-refresh");
+        let completed = runner
+            .run_lease_loop_with_discovery(
+                &ok_client,
+                None,
+                &CancellationToken::new(),
+                Some(1),
+                |_part| async { unreachable!("no partitions") },
+            )
+            .await
+            .expect("credential refresh should allow loop to continue");
+        assert_eq!(completed, 0);
+        ok_handle.await.expect("server join");
+        assert_eq!(ok_recorded.lock().expect("lock").len(), 6);
+
+        // 2. Credential mode exits immediately when re-login returns 401 or 403.
+        for (relogin_status_line, relogin_status) in
+            [("401 Unauthorized", 401u16), ("403 Forbidden", 403u16)]
+        {
+            let (fail_url, fail_recorded, fail_handle) = spawn_mock_control_plane(vec![
+                http_json("200 OK", r#"{"access_token":"unbak_pqt_initial"}"#),
+                http_json("401 Unauthorized", r#"{"error":{"code":"unauthorized"}}"#),
+                http_json(relogin_status_line, r#"{"error":{"code":"denied"}}"#),
+            ])
+            .await;
+
+            let fail_client = HttpLeaseClient::with_credentials_and_policy(
+                &fail_url,
+                "worker-svc",
+                Sensitive::new(Zeroizing::new(secret_pass.to_owned())),
+                fast_login_policy(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("startup login");
+
+            let log_buf = SharedLogBuf::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(log_buf.clone())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+
+            let err = runner
+                .run_lease_loop_with_discovery(
+                    &fail_client,
+                    None,
+                    &CancellationToken::new(),
+                    Some(5),
+                    |_part| async { unreachable!("no partitions") },
+                )
+                .await
+                .expect_err("failed re-login must exit immediately");
+
+            assert!(matches!(
+                err,
+                WorkerError::ControlPlaneAuth {
+                    context: "login",
+                    status,
+                    ..
+                } if status == relogin_status
+            ));
+            fail_handle.await.expect("server join");
+            assert_eq!(fail_recorded.lock().expect("lock").len(), 3);
+
+            let logs = log_buf.contents();
+            assert!(logs.contains(&format!("status={relogin_status}")));
+            assert!(!logs.contains(secret_pass));
+        }
+    }
+
+    #[tokio::test]
+    async fn run_lease_loop_with_discovery_logs_status_and_transport_category_on_transient_errors()
+    {
+        use tokio::net::TcpListener;
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{Sensitive, Zeroizing};
+
+        use crate::client::HttpLeaseClient;
+
+        let secret_token = "synthetic_transient_token_never_log";
+        let (base_url, _recorded, handle) = spawn_mock_control_plane(vec![http_json(
+            "503 Service Unavailable",
+            r#"{"error":{"code":"unavailable"}}"#,
+        )])
+        .await;
+        let client_503 = HttpLeaseClient::new(
+            &base_url,
+            Sensitive::new(Zeroizing::new(secret_token.to_owned())),
+        )
+        .expect("client");
+        let runner = fast_runner("w-transient-logs");
+
+        let log_buf = SharedLogBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(log_buf.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let completed = runner
+            .run_lease_loop_with_discovery(
+                &client_503,
+                None,
+                &CancellationToken::new(),
+                Some(1),
+                |_part| async { unreachable!("no partitions") },
+            )
+            .await
+            .expect("503 should remain retryable and stop at max_idle_polls");
+        assert_eq!(completed, 0);
+        handle.await.expect("server join");
+
+        // Closed port -> transport error ("connection failed") remains retryable and logs category.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let closed_addr = closed_listener.local_addr().expect("addr");
+        drop(closed_listener);
+        let dead_client = HttpLeaseClient::new(
+            format!("http://{closed_addr}"),
+            Sensitive::new(Zeroizing::new(secret_token.to_owned())),
+        )
+        .expect("client");
+
+        let completed_dead = runner
+            .run_lease_loop_with_discovery(
+                &dead_client,
+                None,
+                &CancellationToken::new(),
+                Some(1),
+                |_part| async { unreachable!("no partitions") },
+            )
+            .await
+            .expect("transport error should remain retryable");
+        assert_eq!(completed_dead, 0);
+
+        let logs = log_buf.contents();
+        assert!(
+            logs.contains("status=503"),
+            "expected status=503 in warn logs, got: {logs}"
+        );
+        assert!(
+            logs.contains("connection failed"),
+            "expected transport category in warn logs, got: {logs}"
+        );
+        assert!(
+            !logs.contains(secret_token),
+            "bearer token must never appear in warn logs"
+        );
     }
 }

@@ -309,9 +309,16 @@ is on <http://localhost:5173> (for remote hosts, use HTTPS or forward the port w
 `ssh -L 5173:localhost:5173 <host>` and open <http://localhost:5173>, since browsers disable
 `crypto.subtle` on non-localhost HTTP).
 
-The server keeps its state in memory, so a restart logs the worker out and the worker exits. After
-changing Rust code, or when the worker has stopped, rebuild and restart the app services, which
-also mints a fresh token:
+The server keeps its state in memory, so a restart invalidates active sessions. In static-token
+mode (`--token-file`, used by Docker Compose), `unbak-worker` retries transient transport errors,
+HTTP 429, and HTTP 5xx responses with bounded backoff, and exits immediately with a non-zero exit
+code (logging the HTTP status code) on unrecoverable HTTP 401 (expired token or server restart) or
+HTTP 403 (missing `runs:execute` permission). In credential mode (`--username` and
+`--password-file`), `unbak-worker` automatically re-authenticates once via `POST /api/auth/login`
+on HTTP 401 and continues polling when re-login succeeds, exiting non-zero immediately only if
+re-login fails with a 4xx status, if HTTP 401 repeats after refresh, or on HTTP 403. After changing
+Rust code, or when the Compose worker has stopped, rebuild and restart the app services, which also
+mints a fresh token:
 
 ```bash
 docker compose -f deploy/docker-compose.yml --profile app --profile ui up -d --force-recreate unbak-build unbak-server worker-secrets unbak-worker

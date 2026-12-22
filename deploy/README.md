@@ -88,7 +88,7 @@ curl -fsS http://127.0.0.1:8080/healthz
 docker compose -f deploy/docker-compose.yml --profile app --profile ui up -d --force-recreate unbak-build unbak-server worker-secrets unbak-worker
 ```
 
-Run the same command if the worker has exited. It exits when the server goes away, and its token dies with the server's in-memory sessions (or after 12 hours).
+Run the same command if the worker has exited. In static-token mode (`--token-file`, used by Compose), the worker retries transient transport errors, HTTP 429, and HTTP 5xx responses with bounded backoff, and exits immediately with a non-zero exit code (logging the HTTP status) on HTTP 401 (when its token dies with the server's in-memory sessions or expires after 12 hours) or HTTP 403 (missing `runs:execute` permission). In credential mode (`--username` and `--password-file`, used by Helm), the worker automatically re-authenticates once on HTTP 401 and continues polling if re-login succeeds, exiting non-zero immediately if re-login fails with a 4xx status, if HTTP 401 repeats after refresh, or on HTTP 403.
 
 Stop the stack (add `-v` to also delete its volumes: databases, build cache and the staged worker secrets):
 
