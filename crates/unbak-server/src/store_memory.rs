@@ -9239,7 +9239,7 @@ impl MetadataStore for InMemoryStore {
                         resource: "run",
                         id: run_id.to_string(),
                     })?;
-                    if run.status != RunStatus::Failed {
+                    if !matches!(run.status, RunStatus::Failed | RunStatus::Running) {
                         return Err(ServerError::Conflict(format!(
                             "cannot retry failed partitions for run `{run_id}` in status {:?}",
                             run.status
@@ -9382,10 +9382,18 @@ impl MetadataStore for InMemoryStore {
                         }
                     }
                 }
-                let requeued_pending_count = pending_to_index.len();
+                let pending_before = guard
+                    .pending_by_run
+                    .get(&run_id)
+                    .map_or(0, BTreeSet::len);
                 for (partition_id, row_id) in pending_to_index {
                     guard.index_pending_partition(run_id, partition_id, row_id);
                 }
+                let requeued_pending_count = guard
+                    .pending_by_run
+                    .get(&run_id)
+                    .map_or(0, BTreeSet::len)
+                    .saturating_sub(pending_before);
                 for key in active_leases_to_index {
                     guard.lease_expiries.insert(key);
                 }
@@ -9672,6 +9680,46 @@ impl MetadataStore for InMemoryStore {
                 let entries = guard.lineage.entry(run_id).or_default();
                 for edge in req.lineage_edges {
                     insert_lineage_edge_if_absent(entries, run_id, pvid, edge);
+                }
+            }
+
+            let (has_active_partition, has_failed_partition) = guard
+                .partitions_by_run
+                .get(&run_id)
+                .map(|entries| {
+                    let mut has_active = false;
+                    let mut has_failed = false;
+                    for (_, row_id) in entries {
+                        if let Some(part) = guard.partitions.get(row_id) {
+                            match part.status {
+                                PartitionStatus::Pending | PartitionStatus::Leased => {
+                                    has_active = true;
+                                }
+                                PartitionStatus::Failed => {
+                                    has_failed = true;
+                                }
+                                PartitionStatus::Completed => {}
+                            }
+                        }
+                    }
+                    (has_active, has_failed)
+                })
+                .unwrap_or((false, false));
+
+            if !has_active_partition && has_failed_partition {
+                let should_deactivate = if let Some(run) = guard.runs.get_mut(&run_id) {
+                    if matches!(run.status, RunStatus::Running | RunStatus::Planned) {
+                        run.status = RunStatus::Failed;
+                        run.finished_at = Some(Timestamp::now());
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if should_deactivate {
+                    guard.deactivate_run_indexes(run_id);
                 }
             }
         }
@@ -18914,6 +18962,379 @@ mod tests {
             .await
             .expect_err("aborted run cannot retry");
         assert!(matches!(err, ServerError::Conflict(_)));
+    }
+
+    #[tokio::test]
+    async fn complete_partition_reconciles_run_back_to_failed_when_other_partitions_remain_failed()
+    {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-seq", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-seq", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "seq").await;
+        let t0 = Timestamp::now();
+
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect("start run");
+
+        // Lease both partitions and fail both terminally.
+        let p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w1".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p0")
+            .expect("p0");
+        let p1 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w2".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p1")
+            .expect("p1");
+
+        for (part, worker) in [(&p0, "w1"), (&p1, "w2")] {
+            store
+                .fail_partition(
+                    part.id,
+                    FailPartitionRequest {
+                        worker_id: worker.to_owned(),
+                        error_kind: "transient".to_owned(),
+                        error_detail: "write timeout".to_owned(),
+                        retryable: false,
+                    },
+                )
+                .await
+                .expect("fail partition");
+        }
+
+        // Retry only p0 -> run moves to Running while p1 remains Failed.
+        let after_first_retry = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![p0.partition_id.clone()]),
+                    additional_attempts: None,
+                },
+            )
+            .await
+            .expect("retry p0");
+        assert_eq!(after_first_retry.status, RunStatus::Running);
+        assert!(after_first_retry.finished_at.is_none());
+
+        // Lease and complete p0 -> zero Pending/Leased remain while p1 is still Failed.
+        let p0_retried = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w3".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease retried p0")
+            .expect("p0_retried");
+        assert_eq!(p0_retried.id, p0.id);
+
+        store
+            .complete_partition(
+                p0_retried.id,
+                CompletePartitionRequest {
+                    worker_id: "w3".to_owned(),
+                    write_manifest: crate::models::PartitionWriteManifest {
+                        partition_id: p0.partition_id.clone(),
+                        rows_in: 120,
+                        rows_out: 120,
+                        bytes_written: 1024,
+                        artifact_ids: vec!["blk-p0".to_owned()],
+                    },
+                    lineage_edges: vec![],
+                },
+            )
+            .await
+            .expect("complete p0");
+
+        // Run must reconcile back to Failed with finished_at set and indexes deactivated.
+        let reconciled = store.get_run(run.id).await.expect("get reconciled run");
+        assert_eq!(reconciled.status, RunStatus::Failed);
+        assert!(reconciled.finished_at.is_some());
+        {
+            let guard = store.read().expect("read lock");
+            assert!(!guard.pending_by_run.contains_key(&run.id));
+        }
+
+        // Commit is still blocked while p1 is Failed.
+        let commit_err = store
+            .commit_run(
+                &op,
+                run.id,
+                CommitRunRequest {
+                    commit_id: "commit-premature".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                },
+            )
+            .await
+            .expect_err("cannot commit with failed partition");
+        assert!(matches!(commit_err, ServerError::Conflict(_)));
+
+        // Retry remaining failed partition p1, complete it, and commit successfully.
+        let after_second_retry = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect("retry p1");
+        assert_eq!(after_second_retry.status, RunStatus::Running);
+        assert!(after_second_retry.finished_at.is_none());
+
+        let p1_retried = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w4".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease retried p1")
+            .expect("p1_retried");
+        assert_eq!(p1_retried.id, p1.id);
+
+        store
+            .complete_partition(
+                p1_retried.id,
+                CompletePartitionRequest {
+                    worker_id: "w4".to_owned(),
+                    write_manifest: crate::models::PartitionWriteManifest {
+                        partition_id: p1.partition_id.clone(),
+                        rows_in: 80,
+                        rows_out: 80,
+                        bytes_written: 512,
+                        artifact_ids: vec!["blk-p1".to_owned()],
+                    },
+                    lineage_edges: vec![],
+                },
+            )
+            .await
+            .expect("complete p1");
+
+        let committed = store
+            .commit_run(
+                &op,
+                run.id,
+                CommitRunRequest {
+                    commit_id: "commit-seq-1".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                },
+            )
+            .await
+            .expect("commit after sequential recovery");
+        assert_eq!(committed.status, RunStatus::Committed);
+        assert_eq!(committed.rows_in, 200);
+        assert_eq!(committed.rows_out, 200);
+        assert_eq!(committed.bytes_written, 1536);
+    }
+
+    #[tokio::test]
+    async fn retry_failed_partitions_allows_retrying_remaining_failed_while_running() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-conc", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-conc", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "conc").await;
+        let t0 = Timestamp::now();
+
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect("start run");
+
+        let p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w1".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p0")
+            .expect("p0");
+        let p1 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w2".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p1")
+            .expect("p1");
+
+        for (part, worker) in [(&p0, "w1"), (&p1, "w2")] {
+            store
+                .fail_partition(
+                    part.id,
+                    FailPartitionRequest {
+                        worker_id: worker.to_owned(),
+                        error_kind: "transient".to_owned(),
+                        error_detail: "io timeout".to_owned(),
+                        retryable: false,
+                    },
+                )
+                .await
+                .expect("fail partition");
+        }
+
+        // Retry p0 and lease it so the run is Running with p0 Leased and p1 Failed.
+        store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![p0.partition_id.clone()]),
+                    additional_attempts: None,
+                },
+            )
+            .await
+            .expect("retry p0");
+        let p0_leased = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w3".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p0")
+            .expect("p0_leased");
+        assert_eq!(p0_leased.id, p0.id);
+
+        // Targeting the already-leased partition still fails with 409 Conflict.
+        let err = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![p0.partition_id.clone()]),
+                    additional_attempts: None,
+                },
+            )
+            .await
+            .expect_err("cannot retry leased partition");
+        assert!(matches!(err, ServerError::Conflict(_)));
+
+        // Retry p1 while the run is Running and p0 is still Leased.
+        let after_concurrent_retry = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![p1.partition_id.clone()]),
+                    additional_attempts: Some(2),
+                },
+            )
+            .await
+            .expect("retry p1 while running");
+        assert_eq!(after_concurrent_retry.status, RunStatus::Running);
+        assert!(after_concurrent_retry.finished_at.is_none());
+        let p0_state = after_concurrent_retry
+            .partitions
+            .iter()
+            .find(|p| p.id == p0.id)
+            .expect("p0 present");
+        let p1_state = after_concurrent_retry
+            .partitions
+            .iter()
+            .find(|p| p.id == p1.id)
+            .expect("p1 present");
+        assert_eq!(p0_state.status, PartitionStatus::Leased);
+        assert_eq!(p1_state.status, PartitionStatus::Pending);
+        assert_eq!(p1_state.max_attempts, DEFAULT_MAX_ATTEMPTS + 2);
+
+        // Lease p1, complete both p0 and p1, and commit the run.
+        let p1_leased = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w4".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p1")
+            .expect("p1_leased");
+        assert_eq!(p1_leased.id, p1.id);
+
+        for (part, worker) in [(&p0_leased, "w3"), (&p1_leased, "w4")] {
+            store
+                .complete_partition(
+                    part.id,
+                    CompletePartitionRequest {
+                        worker_id: worker.to_owned(),
+                        write_manifest: crate::models::PartitionWriteManifest {
+                            partition_id: part.partition_id.clone(),
+                            rows_in: 50,
+                            rows_out: 50,
+                            bytes_written: 512,
+                            artifact_ids: vec![format!("blk-{}", part.partition_id)],
+                        },
+                        lineage_edges: vec![],
+                    },
+                )
+                .await
+                .expect("complete partition");
+        }
+
+        let committed = store
+            .commit_run(
+                &op,
+                run.id,
+                CommitRunRequest {
+                    commit_id: "commit-conc-1".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                },
+            )
+            .await
+            .expect("commit after concurrent recovery");
+        assert_eq!(committed.status, RunStatus::Committed);
+        assert_eq!(committed.rows_in, 100);
+        assert_eq!(committed.rows_out, 100);
+        assert_eq!(committed.bytes_written, 1024);
     }
 
     #[tokio::test]

@@ -5330,7 +5330,7 @@ export const handlers: HttpHandler[] = [
       throw validation('partition_ids must not be empty when specified');
     }
     const run = findRun(params.id ?? '');
-    if (run.status !== 'failed') {
+    if (run.status !== 'failed' && run.status !== 'running') {
       throw conflict(`cannot retry failed partitions for run in status ${run.status}`);
     }
     if (!run.stage_id?.trim()) {

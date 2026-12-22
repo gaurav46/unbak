@@ -788,6 +788,219 @@ describe('PipelinesRunsScreen', () => {
     expect(within(detail).getByText('249,400')).toBeInTheDocument();
   });
 
+  it('keeps retry controls visible with an inline recovery banner when a running run has failed partitions', async () => {
+    const partialRunId = '9f4a21c8-0000-4000-800c-0000000003eb';
+    let currentRun: Run = {
+      id: partialRunId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'running',
+      read_mode: 'selective',
+      partitions_total: 3,
+      partitions_completed: 1,
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000321',
+          run_id: partialRunId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 2,
+          max_attempts: 6,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: {
+            partition_id: 'dbo.Patients#0',
+            rows_in: 14200,
+            rows_out: 14200,
+            bytes_written: 102400,
+            artifact_ids: ['blk-0'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000322',
+          run_id: partialRunId,
+          partition_id: 'dbo.Patients#1',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'leased',
+          attempts: 2,
+          max_attempts: 6,
+          lease_owner: 'worker-02',
+          lease_expires_at: '2026-12-21T22:00:00Z',
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000323',
+          run_id: partialRunId,
+          partition_id: 'dbo.Encounters#0',
+          table_schema: 'dbo',
+          table_name: 'Encounters',
+          spec: {},
+          status: 'failed',
+          attempts: 3,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: 'transient_io',
+          error_detail: 'S3 read timeout on chunk 4',
+          write_manifest: null,
+        },
+      ],
+      rows_in: 14200,
+      rows_out: 14200,
+      bytes_written: 102400,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-21T21:41:15Z',
+      finished_at: null,
+      commit_id: null,
+      stage_id: 'stage_partial_recovery',
+    };
+
+    const receivedBodies: unknown[] = [];
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json([currentRun])),
+      http.get(`${API_BASE}/runs/${partialRunId}`, () => HttpResponse.json(currentRun)),
+      http.post(`${API_BASE}/runs/${partialRunId}/retry-failed`, async ({ request }) => {
+        const body = (await request.json()) as { partition_ids?: string[] };
+        receivedBodies.push(body);
+        currentRun = {
+          ...currentRun,
+          status: 'running',
+          finished_at: null,
+          partitions: currentRun.partitions.map((p) =>
+            p.status === 'failed' &&
+            (!body.partition_ids || body.partition_ids.includes(p.partition_id))
+              ? {
+                  ...p,
+                  status: 'pending',
+                  error_kind: null,
+                  error_detail: null,
+                  max_attempts: p.max_attempts + 3,
+                }
+              : p,
+          ),
+        };
+        return HttpResponse.json(currentRun);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    const detail = await screen.findByRole('article', { name: `Run ${partialRunId}` });
+    const notice = within(detail).getByRole('status');
+    expect(notice).toHaveTextContent(
+      /partial recovery in progress: 1 partition is running and 1 failed partition still needs retry/i,
+    );
+    expect(
+      within(detail).getByRole('button', { name: /retry failed partitions \(1\)/i }),
+    ).toBeEnabled();
+
+    const rowRetry = within(detail).getByRole('button', {
+      name: /retry partition dbo\.Encounters#0/i,
+    });
+    expect(rowRetry).toBeEnabled();
+    await user.click(rowRetry);
+
+    await waitFor(() => {
+      expect(receivedBodies).toEqual([{ partition_ids: ['dbo.Encounters#0'] }]);
+    });
+    await waitFor(() => {
+      expect(within(detail).queryByRole('status')).not.toBeInTheDocument();
+    });
+  });
+
+  it('exposes disabledReason tooltips and aria-describedby on both retry controls for non-operators and missing stage_id', async () => {
+    const failedRunId = '9f4a21c8-0000-4000-800c-0000000003ec';
+    const makeRun = (stageId: string | null): Run => ({
+      id: failedRunId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      partitions_total: 1,
+      partitions_completed: 0,
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000331',
+          run_id: failedRunId,
+          partition_id: 'dbo.Encounters#0',
+          table_schema: 'dbo',
+          table_name: 'Encounters',
+          spec: {},
+          status: 'failed',
+          attempts: 3,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: 'transient_io',
+          error_detail: 'timeout',
+          write_manifest: null,
+        },
+      ],
+      rows_in: 0,
+      rows_out: 0,
+      bytes_written: 0,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-21T21:41:15Z',
+      finished_at: '2026-12-21T21:45:00Z',
+      commit_id: null,
+      stage_id: stageId,
+    });
+
+    // Non-operator (viewer) sees role disabledReason on both retry controls.
+    let currentRun = makeRun('stage_active');
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json([currentRun])),
+      http.get(`${API_BASE}/runs/${failedRunId}`, () => HttpResponse.json(currentRun)),
+    );
+
+    const { unmount } = renderAppAs('pat.viewer', 'pipelines');
+    const auditorDetail = await screen.findByRole('article', { name: `Run ${failedRunId}` });
+    const roleReason = 'Retrying failed partitions requires the Operator or Admin role.';
+    for (const btn of [
+      within(auditorDetail).getByRole('button', { name: /retry failed partitions \(1\)/i }),
+      within(auditorDetail).getByRole('button', { name: /retry partition dbo\.Encounters#0/i }),
+    ]) {
+      expect(btn).toBeDisabled();
+      expect(btn).toHaveAttribute('title', roleReason);
+      expect(btn).toHaveAccessibleDescription(roleReason);
+    }
+    unmount();
+
+    // Operator with missing stage_id sees stage disabledReason on both retry controls.
+    currentRun = makeRun(null);
+    renderAppAs('riley.operator', 'pipelines');
+    const operatorDetail = await screen.findByRole('article', { name: `Run ${failedRunId}` });
+    const stageReason = 'Cannot retry because this run has no active stage.';
+    for (const btn of [
+      within(operatorDetail).getByRole('button', { name: /retry failed partitions \(1\)/i }),
+      within(operatorDetail).getByRole('button', { name: /retry partition dbo\.Encounters#0/i }),
+    ]) {
+      expect(btn).toBeDisabled();
+      expect(btn).toHaveAttribute('title', stageReason);
+      expect(btn).toHaveAccessibleDescription(stageReason);
+    }
+  });
+
   it('resets local RunDetail form and alert state when switching selected runs', async () => {
     const user = userEvent.setup();
     setRunPollIntervalMs(60_000);

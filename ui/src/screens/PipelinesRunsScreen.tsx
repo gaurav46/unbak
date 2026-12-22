@@ -2562,7 +2562,14 @@ function RunDetail({
   );
   const writtenRows = partitionRowsWritten > 0 ? partitionRowsWritten : run.rows_out;
   const failedPartitions = run.partitions.filter((p) => p.status === 'failed');
-  const canRetryFailed = run.status === 'failed' && failedPartitions.length > 0;
+  const canRetryStatus = run.status === 'failed' || run.status === 'running';
+  const canRetryFailed = canRetryStatus && failedPartitions.length > 0;
+  const hasActiveStage = Boolean(run.stage_id?.trim());
+  const retryDisabledReason = !hasActiveStage
+    ? 'Cannot retry because this run has no active stage.'
+    : !canExecute
+      ? 'Retrying failed partitions requires the Operator or Admin role.'
+      : undefined;
   const total = run.partitions.length;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
   const report = reportQuery.data;
@@ -2707,14 +2714,12 @@ function RunDetail({
             {canRetryFailed && (
               <ActionButton
                 tone="primary"
-                disabled={!canExecute || !run.stage_id || retryFailed.isPending}
+                disabled={!canExecute || !hasActiveStage || retryFailed.isPending}
+                disabledReason={retryDisabledReason}
                 pending={retryFailed.isPending && retryingPartitionId === null}
                 pendingLabel="Retrying…"
                 onClick={handleRetryAllFailed}
                 aria-label={`Retry Failed Partitions (${failedPartitions.length})`}
-                title={
-                  !run.stage_id ? 'Cannot retry because this run has no active stage.' : undefined
-                }
                 icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
                 className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
               >
@@ -2723,6 +2728,24 @@ function RunDetail({
             )}
           </div>
         </div>
+
+        {run.status === 'running' && failedPartitions.length > 0 && (
+          <div
+            role="status"
+            className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-900"
+          >
+            <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" aria-hidden="true" />
+            <span>
+              Partial recovery in progress:{' '}
+              {activePartitions > 0
+                ? `${activePartitions} ${activePartitions === 1 ? 'partition is' : 'partitions are'} running and `
+                : ''}
+              {failedPartitions.length} failed{' '}
+              {failedPartitions.length === 1 ? 'partition still needs' : 'partitions still need'}{' '}
+              retry. You can retry remaining failed partitions now.
+            </span>
+          </div>
+        )}
 
         {(rerunError || retryError) && (
           <div
@@ -2783,7 +2806,7 @@ function RunDetail({
             <tbody className="divide-y divide-slate-100">
               {run.partitions.map((p) => {
                 const isFailed = p.status === 'failed';
-                const canRetryRow = isFailed && run.status === 'failed';
+                const canRetryRow = isFailed && canRetryStatus;
                 return (
                   <tr key={p.id} className={isFailed ? 'bg-rose-50/70' : undefined}>
                     <td className="px-3 py-2 font-mono">{p.partition_id}</td>
@@ -2821,16 +2844,12 @@ function RunDetail({
                       {canRetryRow ? (
                         <ActionButton
                           tone="outlined-primary"
-                          disabled={!canExecute || !run.stage_id || retryFailed.isPending}
+                          disabled={!canExecute || !hasActiveStage || retryFailed.isPending}
+                          disabledReason={retryDisabledReason}
                           pending={retryFailed.isPending && retryingPartitionId === p.partition_id}
                           pendingLabel="Retrying…"
                           onClick={() => handleRetryPartition(p.partition_id)}
                           aria-label={`Retry partition ${p.partition_id}`}
-                          title={
-                            !run.stage_id
-                              ? 'Cannot retry because this run has no active stage.'
-                              : undefined
-                          }
                           className="rounded-full px-2.5 py-1 text-xs font-semibold"
                         >
                           Retry
