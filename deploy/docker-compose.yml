@@ -109,7 +109,7 @@ services:
     working_dir: /workspace
     command: ["cargo", "build", "--locked", "-p", "unbak-server", "-p", "unbak-worker"]
     environment:
-      RUSTUP_TOOLCHAIN: "1.100.0"
+      RUSTUP_TOOLCHAIN: "1.100.1"
       CARGO_TARGET_DIR: /cargo-target
     volumes:
       - ..:/workspace:ro
