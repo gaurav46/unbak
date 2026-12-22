@@ -1387,7 +1387,6 @@ struct StoreInner {
     lease_expiries: BTreeSet<(Timestamp, Uuid)>,
     lineage: BTreeMap<Uuid, BTreeMap<LineageEdgeKey, LineageEdge>>,
     compliance_reports: BTreeMap<Uuid, ComplianceReport>,
-    run_logs: BTreeMap<Uuid, RunLogBuffer>,
     notification_channels: BTreeMap<Uuid, NotificationChannel>,
 }
 
@@ -1508,7 +1507,6 @@ impl StoreInner {
             lease_expiries: BTreeSet::new(),
             lineage: BTreeMap::new(),
             compliance_reports: BTreeMap::new(),
-            run_logs: BTreeMap::new(),
             notification_channels: BTreeMap::new(),
         }
     }
@@ -2816,6 +2814,7 @@ pub struct InMemoryStore {
     pqc_rotate_lock: Arc<AsyncMutex<()>>,
     kek_provider: Arc<dyn KekProvider>,
     audit_log: Arc<RwLock<AuditLogState>>,
+    run_logs: Arc<RwLock<BTreeMap<Uuid, RunLogBuffer>>>,
     audit_tx: mpsc::Sender<AuditQueueItem>,
     audit_worker_rx: Arc<StdMutex<Option<mpsc::Receiver<AuditQueueItem>>>>,
     audit_verify_semaphore: Arc<Semaphore>,
@@ -2827,6 +2826,8 @@ pub struct InMemoryStore {
     notification_deliveries: Arc<StdMutex<VecDeque<NotificationDelivery>>>,
     #[cfg(test)]
     audit_verify_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
+    #[cfg(test)]
+    run_logs_sanitize_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
 }
 
 impl Default for InMemoryStore {
@@ -2909,6 +2910,7 @@ impl InMemoryStore {
             pqc_rotate_lock: Arc::new(AsyncMutex::new(())),
             kek_provider,
             audit_log: Arc::new(RwLock::new(AuditLogState::default())),
+            run_logs: Arc::new(RwLock::new(BTreeMap::new())),
             audit_tx,
             audit_worker_rx: Arc::new(StdMutex::new(Some(audit_rx))),
             audit_verify_semaphore: Arc::new(Semaphore::new(max_concurrent)),
@@ -2920,6 +2922,8 @@ impl InMemoryStore {
             notification_deliveries: Arc::new(StdMutex::new(VecDeque::new())),
             #[cfg(test)]
             audit_verify_blocking_gate: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            run_logs_sanitize_blocking_gate: Arc::new(StdMutex::new(None)),
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             store.spawn_audit_worker_on(&handle);
@@ -2987,6 +2991,19 @@ impl InMemoryStore {
         gate: Option<AuditVerifyBlockingGate>,
     ) {
         if let Ok(mut slot) = self.audit_verify_blocking_gate.lock() {
+            *slot = gate;
+        }
+    }
+
+    /// Test helper: install `(entered, release)` barriers executed during the lock-free
+    /// batch sanitization phase of `push_partition_logs` to deterministically verify
+    /// that neither `StoreInner` nor `run_logs` locks are held while sanitizing.
+    #[cfg(test)]
+    pub(crate) fn set_run_logs_sanitize_blocking_gate_for_test(
+        &self,
+        gate: Option<AuditVerifyBlockingGate>,
+    ) {
+        if let Ok(mut slot) = self.run_logs_sanitize_blocking_gate.lock() {
             *slot = gate;
         }
     }
@@ -3301,6 +3318,18 @@ impl InMemoryStore {
         self.audit_log
             .write()
             .map_err(|_| ServerError::Internal("audit log lock poisoned".to_owned()))
+    }
+
+    fn run_logs_read(&self) -> Result<RwLockReadGuard<'_, BTreeMap<Uuid, RunLogBuffer>>> {
+        self.run_logs
+            .read()
+            .map_err(|_| ServerError::Internal("run logs lock poisoned".to_owned()))
+    }
+
+    fn run_logs_write(&self) -> Result<RwLockWriteGuard<'_, BTreeMap<Uuid, RunLogBuffer>>> {
+        self.run_logs
+            .write()
+            .map_err(|_| ServerError::Internal("run logs lock poisoned".to_owned()))
     }
 
     async fn reserve_audit_slot(&self) -> Result<ReservedAuditSlot<'_>> {
@@ -10601,8 +10630,8 @@ impl MetadataStore for InMemoryStore {
             )));
         }
 
-        let mut guard = self.write()?;
         let (run_id, partition_id, attempt) = {
+            let guard = self.read()?;
             let part = guard
                 .partitions
                 .get(&partition_row_id)
@@ -10621,15 +10650,23 @@ impl MetadataStore for InMemoryStore {
             (part.run_id, part.partition_id.clone(), part.attempts.max(1))
         };
 
-        let worker_id = crate::store::sanitize_run_log_stage(&req.worker_id);
-        let buf = guard.run_logs.entry(run_id).or_default();
-        let accepted = u32::try_from(req.entries.len()).unwrap_or(u32::MAX);
+        #[cfg(test)]
+        if let Some((entered, release)) = self
+            .run_logs_sanitize_blocking_gate
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+        {
+            entered.wait();
+            release.wait();
+        }
 
+        let worker_id = crate::store::sanitize_run_log_stage(&req.worker_id);
+        let accepted = u32::try_from(req.entries.len()).unwrap_or(u32::MAX);
+        let mut prepared_entries = Vec::with_capacity(req.entries.len());
         for item in req.entries {
-            let seq = buf.next_seq;
-            buf.next_seq = buf.next_seq.saturating_add(1);
-            let entry = RunLogEntry {
-                seq,
+            prepared_entries.push(RunLogEntry {
+                seq: 0,
                 timestamp: item.timestamp.unwrap_or(now),
                 run_id,
                 partition_id: partition_id.clone(),
@@ -10638,7 +10675,16 @@ impl MetadataStore for InMemoryStore {
                 level: item.level,
                 stage: crate::store::sanitize_run_log_stage(&item.stage),
                 message: crate::store::sanitize_run_log_message(&item.message),
-            };
+            });
+        }
+
+        let mut run_logs = self.run_logs_write()?;
+        let buf = run_logs.entry(run_id).or_default();
+
+        for mut entry in prepared_entries {
+            let seq = buf.next_seq;
+            buf.next_seq = buf.next_seq.saturating_add(1);
+            entry.seq = seq;
             let entry_bytes = run_log_entry_byte_size(&entry);
             buf.approx_bytes = buf.approx_bytes.saturating_add(entry_bytes);
             buf.entries.push_back(entry);
@@ -10671,12 +10717,14 @@ impl MetadataStore for InMemoryStore {
         run_id: Uuid,
         params: RunLogListParams,
     ) -> Result<RunLogsResponse> {
-        let guard = self.read()?;
-        if !guard.runs.contains_key(&run_id) {
-            return Err(ServerError::NotFound {
-                resource: "run",
-                id: run_id.to_string(),
-            });
+        {
+            let guard = self.read()?;
+            if !guard.runs.contains_key(&run_id) {
+                return Err(ServerError::NotFound {
+                    resource: "run",
+                    id: run_id.to_string(),
+                });
+            }
         }
 
         let limit = params
@@ -10695,7 +10743,8 @@ impl MetadataStore for InMemoryStore {
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
 
-        let Some(buf) = guard.run_logs.get(&run_id) else {
+        let run_logs = self.run_logs_read()?;
+        let Some(buf) = run_logs.get(&run_id) else {
             return Ok(RunLogsResponse {
                 run_id,
                 entries: Vec::new(),
@@ -10779,14 +10828,17 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn list_run_logs_for_download(&self, run_id: Uuid) -> Result<(Vec<RunLogEntry>, bool)> {
-        let guard = self.read()?;
-        if !guard.runs.contains_key(&run_id) {
-            return Err(ServerError::NotFound {
-                resource: "run",
-                id: run_id.to_string(),
-            });
+        {
+            let guard = self.read()?;
+            if !guard.runs.contains_key(&run_id) {
+                return Err(ServerError::NotFound {
+                    resource: "run",
+                    id: run_id.to_string(),
+                });
+            }
         }
-        let Some(buf) = guard.run_logs.get(&run_id) else {
+        let run_logs = self.run_logs_read()?;
+        let Some(buf) = run_logs.get(&run_id) else {
             return Ok((Vec::new(), false));
         };
         Ok((buf.entries.iter().cloned().collect(), buf.truncated))
@@ -22239,5 +22291,180 @@ mod tests {
             .await
             .expect("list runs");
         assert_eq!(runs.runs.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn push_partition_logs_does_not_block_store_inner_during_sanitization_or_run_logs_write()
+    {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(
+            &store,
+            vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "id".to_owned(),
+                    classification: Some(ClassificationLabel::Public),
+                    action: ColumnAction::Keep,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: None,
+                    preset_id: None,
+                }],
+                rows: vec![],
+            }],
+        )
+        .await;
+        let run = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect("start_run");
+
+        let now = Timestamp::now();
+        let leased_a = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-logs".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                now,
+            )
+            .await
+            .expect("lease partition A")
+            .expect("partition A");
+
+        // 1. Pause `push_partition_logs` in the lock-free sanitization phase and verify
+        //    neither `StoreInner` nor `run_logs` locks are held.
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        store.set_run_logs_sanitize_blocking_gate_for_test(Some((
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        )));
+
+        let store_push = store.clone();
+        let push_handle = tokio::spawn(async move {
+            store_push
+                .push_partition_logs(
+                    leased_a.id,
+                    PushPartitionLogsRequest {
+                        worker_id: "worker-logs".to_owned(),
+                        entries: vec![crate::models::PushPartitionLogItem {
+                            timestamp: Some(now),
+                            level: crate::models::RunLogLevel::Info,
+                            stage: "decode\nstage".to_owned(),
+                            message: "connected with postgres://user:secret@host/db".to_owned(),
+                        }],
+                    },
+                    now,
+                )
+                .await
+        });
+
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .expect("wait for sanitization entry");
+
+        // Both StoreInner reads (`get_run`), StoreInner writes (`lease_next_partition`),
+        // and run_logs writes (`run_logs_write`) must succeed without blocking.
+        let fetched = store.get_run(run.id).await.expect("concurrent get_run");
+        assert_eq!(fetched.id, run.id);
+
+        let leased_b = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-other".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                now,
+            )
+            .await
+            .expect("concurrent lease_next_partition")
+            .expect("partition B");
+        assert_ne!(leased_b.id, leased_a.id);
+
+        assert!(
+            store.inner.try_write().is_ok(),
+            "StoreInner lock must not be held during push_partition_logs sanitization"
+        );
+        assert!(
+            store.run_logs.try_write().is_ok(),
+            "run_logs lock must not be held during push_partition_logs sanitization"
+        );
+
+        store.set_run_logs_sanitize_blocking_gate_for_test(None);
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("release sanitization gate");
+
+        let (logged_run_id, resp) = push_handle
+            .await
+            .expect("join push task")
+            .expect("push_partition_logs succeeded");
+        assert_eq!(logged_run_id, run.id);
+        assert_eq!(resp.accepted, 1);
+        assert_eq!(resp.total_retained, 1);
+
+        // 2. Holding the dedicated `run_logs` write lock on another thread must not block
+        //    `StoreInner` reads or writes.
+        let lock_acquired = Arc::new(std::sync::Barrier::new(2));
+        let lock_release = Arc::new(std::sync::Barrier::new(2));
+        let holder_store = store.clone();
+        let holder_acquired = Arc::clone(&lock_acquired);
+        let holder_release = Arc::clone(&lock_release);
+        let holder = tokio::task::spawn_blocking(move || {
+            let _run_logs_guard = holder_store
+                .run_logs_write()
+                .expect("acquire run_logs write lock");
+            holder_acquired.wait();
+            holder_release.wait();
+        });
+        tokio::task::spawn_blocking(move || lock_acquired.wait())
+            .await
+            .expect("wait for run_logs write lock");
+
+        assert!(
+            store.inner.try_write().is_ok(),
+            "StoreInner write lock must remain unblocked while run_logs write lock is held"
+        );
+        let fetched = store
+            .get_run(run.id)
+            .await
+            .expect("get_run while run_logs write lock held");
+        assert_eq!(fetched.id, run.id);
+
+        tokio::task::spawn_blocking(move || lock_release.wait())
+            .await
+            .expect("release run_logs write lock");
+        holder.await.expect("join run_logs lock holder");
+
+        // Verify the sanitized entry is visible via both `list_run_logs` and
+        // `list_run_logs_for_download`.
+        let listed = store
+            .list_run_logs(run.id, RunLogListParams::default())
+            .await
+            .expect("list_run_logs");
+        assert_eq!(listed.entries.len(), 1);
+        assert_eq!(listed.entries[0].seq, 1);
+        assert!(!listed.entries[0].message.contains("secret"));
+
+        let (downloaded, truncated) = store
+            .list_run_logs_for_download(run.id)
+            .await
+            .expect("list_run_logs_for_download");
+        assert_eq!(downloaded.len(), 1);
+        assert!(!truncated);
     }
 }
