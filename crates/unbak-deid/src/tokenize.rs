@@ -5,12 +5,12 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use arrow_array::builder::{
-    BinaryBuilder, FixedSizeBinaryBuilder, GenericStringBuilder, Int8Builder, Int16Builder,
-    Int32Builder, Int64Builder, LargeBinaryBuilder, UInt8Builder,
+    FixedSizeBinaryBuilder, GenericBinaryBuilder, GenericStringBuilder, Int8Builder, Int16Builder,
+    Int32Builder, Int64Builder, UInt8Builder,
 };
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, FixedSizeBinaryArray, GenericStringArray, Int8Array, Int16Array,
-    Int32Array, Int64Array, LargeBinaryArray, OffsetSizeTrait, UInt8Array,
+    Array, ArrayRef, FixedSizeBinaryArray, GenericBinaryArray, GenericStringArray, Int8Array,
+    Int16Array, Int32Array, Int64Array, OffsetSizeTrait, UInt8Array,
 };
 use arrow_schema::DataType;
 use unbak_core::{SecretBytes, Sensitive};
@@ -18,6 +18,7 @@ use unbak_policy::EntityType;
 use unbak_types::LogicalType;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::downcast;
 use crate::entity::{DOMAIN_FPE, DOMAIN_TOKENIZE, FramedHmacPrefix, write_hex_lower};
 use crate::error::{DeidError, Result};
 
@@ -82,7 +83,7 @@ pub fn tokenize_array(
             format_preserving,
         ),
         DataType::Int32 => {
-            let typed = downcast::<Int32Array>(array, column)?;
+            let typed = downcast::<Int32Array>(array, column, "tokenize")?;
             let mut builder = Int32Builder::with_capacity(n);
             let mut norm_buf = Zeroizing::new(String::with_capacity(24));
             for i in 0..n {
@@ -98,7 +99,7 @@ pub fn tokenize_array(
             Ok(Arc::new(builder.finish()))
         }
         DataType::Int64 => {
-            let typed = downcast::<Int64Array>(array, column)?;
+            let typed = downcast::<Int64Array>(array, column, "tokenize")?;
             let mut builder = Int64Builder::with_capacity(n);
             let mut norm_buf = Zeroizing::new(String::with_capacity(24));
             for i in 0..n {
@@ -114,7 +115,7 @@ pub fn tokenize_array(
             Ok(Arc::new(builder.finish()))
         }
         DataType::Int16 => {
-            let typed = downcast::<Int16Array>(array, column)?;
+            let typed = downcast::<Int16Array>(array, column, "tokenize")?;
             let mut builder = Int16Builder::with_capacity(n);
             let mut norm_buf = Zeroizing::new(String::with_capacity(24));
             for i in 0..n {
@@ -132,7 +133,7 @@ pub fn tokenize_array(
             Ok(Arc::new(builder.finish()))
         }
         DataType::Int8 => {
-            let typed = downcast::<Int8Array>(array, column)?;
+            let typed = downcast::<Int8Array>(array, column, "tokenize")?;
             let mut builder = Int8Builder::with_capacity(n);
             let mut norm_buf = Zeroizing::new(String::with_capacity(24));
             for i in 0..n {
@@ -149,7 +150,7 @@ pub fn tokenize_array(
             Ok(Arc::new(builder.finish()))
         }
         DataType::UInt8 => {
-            let typed = downcast::<UInt8Array>(array, column)?;
+            let typed = downcast::<UInt8Array>(array, column, "tokenize")?;
             let mut builder = UInt8Builder::with_capacity(n);
             let mut norm_buf = Zeroizing::new(String::with_capacity(24));
             for i in 0..n {
@@ -164,36 +165,10 @@ pub fn tokenize_array(
             }
             Ok(Arc::new(builder.finish()))
         }
-        DataType::Binary => {
-            let typed = downcast::<BinaryArray>(array, column)?;
-            let mut builder = BinaryBuilder::with_capacity(n, n.saturating_mul(32));
-            for i in 0..n {
-                if typed.is_null(i) {
-                    builder.append_null();
-                } else {
-                    let val = Sensitive::new(typed.value(i));
-                    let digest = tok_prefix.finalize_with(&[val.expose_secret()]);
-                    builder.append_value(digest);
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
-        DataType::LargeBinary => {
-            let typed = downcast::<LargeBinaryArray>(array, column)?;
-            let mut builder = LargeBinaryBuilder::with_capacity(n, n.saturating_mul(32));
-            for i in 0..n {
-                if typed.is_null(i) {
-                    builder.append_null();
-                } else {
-                    let val = Sensitive::new(typed.value(i));
-                    let digest = tok_prefix.finalize_with(&[val.expose_secret()]);
-                    builder.append_value(digest);
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
+        DataType::Binary => tokenize_binary_array::<i32>(column, array, &tok_prefix),
+        DataType::LargeBinary => tokenize_binary_array::<i64>(column, array, &tok_prefix),
         DataType::FixedSizeBinary(width) => {
-            let typed = downcast::<FixedSizeBinaryArray>(array, column)?;
+            let typed = downcast::<FixedSizeBinaryArray>(array, column, "tokenize")?;
             let byte_width = usize::try_from(*width).map_err(|_| DeidError::UnsupportedType {
                 column: column.to_owned(),
                 operation: "tokenize",
@@ -236,7 +211,7 @@ fn tokenize_utf8_array<O: OffsetSizeTrait>(
     format_preserving: bool,
 ) -> Result<ArrayRef> {
     let n = array.len();
-    let typed = downcast::<GenericStringArray<O>>(array, column)?;
+    let typed = downcast::<GenericStringArray<O>>(array, column, "tokenize")?;
     let mut builder = GenericStringBuilder::<O>::with_capacity(n, n.saturating_mul(28));
     if format_preserving {
         let fpe_prefix = FramedHmacPrefix::new(key, DOMAIN_FPE).with_part(entity_tag);
@@ -260,6 +235,26 @@ fn tokenize_utf8_array<O: OffsetSizeTrait>(
                 tokenize_str_into(val.expose_secret(), tok_prefix, &mut out_buf);
                 builder.append_value(&out_buf);
             }
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+fn tokenize_binary_array<O: OffsetSizeTrait>(
+    column: &str,
+    array: &dyn Array,
+    tok_prefix: &FramedHmacPrefix,
+) -> Result<ArrayRef> {
+    let n = array.len();
+    let typed = downcast::<GenericBinaryArray<O>>(array, column, "tokenize")?;
+    let mut builder = GenericBinaryBuilder::<O>::with_capacity(n, n.saturating_mul(32));
+    for i in 0..n {
+        if typed.is_null(i) {
+            builder.append_null();
+        } else {
+            let val = Sensitive::new(typed.value(i));
+            let digest = tok_prefix.finalize_with(&[val.expose_secret()]);
+            builder.append_value(digest);
         }
     }
     Ok(Arc::new(builder.finish()))
@@ -508,14 +503,4 @@ fn digest_to_positive_i64(digest: &[u8; 32]) -> i64 {
     ]) & 0x7FFF_FFFF_FFFF_FFFF;
     let val = i64::try_from(raw).unwrap_or(1);
     if val == 0 { 1 } else { val }
-}
-
-fn downcast<'a, T: 'static>(arr: &'a dyn Array, column: &str) -> Result<&'a T> {
-    arr.as_any()
-        .downcast_ref::<T>()
-        .ok_or_else(|| DeidError::UnsupportedType {
-            column: column.to_owned(),
-            operation: "tokenize",
-            data_type: format!("{:?}", arr.data_type()),
-        })
 }

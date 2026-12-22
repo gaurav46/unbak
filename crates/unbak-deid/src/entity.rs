@@ -18,6 +18,7 @@ use unbak_core::{BudgetPermit, ByteBudget, SecretBytes, Sensitive};
 use unbak_policy::EntityType;
 use zeroize::Zeroizing;
 
+use crate::downcast;
 use crate::error::{DeidError, Result};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -610,20 +611,6 @@ fn write_hex_lower_bytes(bytes: &[u8], out: &mut Vec<u8>) {
             out.push(lo);
         }
     }
-}
-
-fn downcast<'a, T: 'static>(
-    arr: &'a dyn Array,
-    column: &str,
-    operation: &'static str,
-) -> Result<&'a T> {
-    arr.as_any()
-        .downcast_ref::<T>()
-        .ok_or_else(|| DeidError::UnsupportedType {
-            column: column.to_owned(),
-            operation,
-            data_type: format!("{:?}", arr.data_type()),
-        })
 }
 
 #[cfg(test)]
