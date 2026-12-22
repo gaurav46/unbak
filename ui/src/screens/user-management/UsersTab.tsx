@@ -49,6 +49,11 @@ import { SecureContextBanner } from '../../components/SecureContextBanner';
 import { formatRoleLabel } from '../../context/SessionContext';
 import { sealChallengedPassword } from '../../lib/pqcChallenge';
 import { isWebCryptoAvailable } from '../../lib/pqcCommon';
+import {
+  sameStringSet,
+  type RegisterDirtyGuard,
+  type RequestNavigation,
+} from '../../lib/dirtyGuard';
 import { formatTimestamp } from '../../lib/format';
 import {
   DELEGABLE_APPROVER_PERMISSIONS,
@@ -56,14 +61,29 @@ import {
   HighRiskConfirmationBanner,
   InlineErrorAlert,
   KpiCard,
+  PendingOverridePrompt,
   PermissionOverridesEditor,
+  canApplyOverrideDraft,
   computeLocalEffectivePermissions,
   groupPermissions,
   hasFullAdminPermissions,
   isDelegatedApproverRole,
   missingGrantablePermissions,
+  usePermissionOverrideDraft,
   type FeedbackMessage,
 } from './shared';
+
+function sameOverrides(
+  a: readonly PermissionOverride[],
+  b: readonly PermissionOverride[],
+): boolean {
+  if (a.length !== b.length) return false;
+  const mapB = new Map(b.map((ov) => [ov.permission, ov]));
+  return a.every((ov) => {
+    const other = mapB.get(ov.permission);
+    return other !== undefined && other.effect === ov.effect && other.reason === ov.reason;
+  });
+}
 
 type PendingUserActionKind = 'revoke_sessions' | 'deactivate' | 'delete';
 
@@ -77,6 +97,8 @@ export interface UsersTabProps {
   callerPermissions: readonly Permission[];
   permissions: readonly PermissionInfo[];
   selectedUserId?: string | null;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
 }
 
 export function UsersTab({
@@ -84,7 +106,16 @@ export function UsersTab({
   callerPermissions,
   permissions,
   selectedUserId = null,
+  onRegisterDirtyGuard,
+  onRequestNavigation,
 }: UsersTabProps) {
+  const guardAction = (action: () => void) => {
+    if (onRequestNavigation) {
+      onRequestNavigation(action);
+    } else {
+      action();
+    }
+  };
   const usersHeadingId = useId();
   const usersQuery = useUsers(true);
   const rolesQuery = useRoles(true);
@@ -403,11 +434,15 @@ export function UsersTab({
                   key={u.id}
                   open={isEditing}
                   onOpenChange={(next) => {
-                    setEditingUserId(next ? u.id : null);
-                    if (next) {
-                      setResetUserId(null);
-                      setPendingAction(null);
-                    }
+                    if (next && isEditing) return;
+                    if (!next && !isEditing) return;
+                    guardAction(() => {
+                      setEditingUserId(next ? u.id : null);
+                      if (next) {
+                        setResetUserId(null);
+                        setPendingAction(null);
+                      }
+                    });
                   }}
                 >
                   {(editDisclosure) => (
@@ -509,30 +544,40 @@ export function UsersTab({
                                 else moreTriggerRefs.current.delete(u.id);
                               }}
                               onResetPassword={() => {
-                                setEditingUserId(null);
-                                setPendingAction(null);
-                                setResetUserId(u.id);
+                                guardAction(() => {
+                                  setEditingUserId(null);
+                                  setPendingAction(null);
+                                  setResetUserId(u.id);
+                                });
                               }}
                               onRevokeSessions={() => {
-                                setEditingUserId(null);
-                                setResetUserId(null);
-                                setPendingAction({ userId: u.id, kind: 'revoke_sessions' });
+                                guardAction(() => {
+                                  setEditingUserId(null);
+                                  setResetUserId(null);
+                                  setPendingAction({ userId: u.id, kind: 'revoke_sessions' });
+                                });
                               }}
                               onDeactivate={() => {
-                                setEditingUserId(null);
-                                setResetUserId(null);
-                                setPendingAction({ userId: u.id, kind: 'deactivate' });
+                                guardAction(() => {
+                                  setEditingUserId(null);
+                                  setResetUserId(null);
+                                  setPendingAction({ userId: u.id, kind: 'deactivate' });
+                                });
                               }}
                               onActivate={() => {
-                                setEditingUserId(null);
-                                setResetUserId(null);
-                                setPendingAction(null);
-                                void handleToggleActive(u);
+                                guardAction(() => {
+                                  setEditingUserId(null);
+                                  setResetUserId(null);
+                                  setPendingAction(null);
+                                  void handleToggleActive(u);
+                                });
                               }}
                               onDelete={() => {
-                                setEditingUserId(null);
-                                setResetUserId(null);
-                                setPendingAction({ userId: u.id, kind: 'delete' });
+                                guardAction(() => {
+                                  setEditingUserId(null);
+                                  setResetUserId(null);
+                                  setPendingAction({ userId: u.id, kind: 'delete' });
+                                });
                               }}
                             />
                           </div>
@@ -560,6 +605,7 @@ export function UsersTab({
                               });
                             }}
                             onCancel={() => setEditingUserId(null)}
+                            onRegisterDirtyGuard={onRegisterDirtyGuard}
                           />
                         </div>
                       )}
@@ -957,6 +1003,8 @@ function CreateUserForm({
   const [password, setPassword] = useState('');
   const [selectedRoles, setSelectedRoles] = useState<string[]>(['viewer']);
   const [overrides, setOverrides] = useState<PermissionOverride[]>([]);
+  const overrideDraft = usePermissionOverrideDraft('grant');
+  const [showPendingOverridePrompt, setShowPendingOverridePrompt] = useState(false);
   const [highRiskConfirmed, setHighRiskConfirmed] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<{
     username?: string;
@@ -968,6 +1016,13 @@ function CreateUserForm({
   const [error, setError] = useState<string | null>(null);
   const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
   const webCryptoAvailable = isWebCryptoAvailable();
+
+  const canApplyDraft = canApplyOverrideDraft(
+    callerPermissions,
+    overrideDraft.permission,
+    overrideDraft.effect,
+    false,
+  );
 
   const effectiveMap = useMemo(
     () => computeLocalEffectivePermissions(selectedRoles, overrides, roles),
@@ -999,10 +1054,17 @@ function CreateUserForm({
     );
   };
 
-  const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
-    e.preventDefault();
+  const submitCreateUser = async (effectiveOverrides: PermissionOverride[]) => {
     setError(null);
     if (!webCryptoAvailable) return;
+    const nextEffective = computeLocalEffectivePermissions(
+      selectedRoles,
+      effectiveOverrides,
+      roles,
+    );
+    const nextGrantedHighRisk = [...nextEffective.entries()]
+      .filter(([perm, src]) => src !== 'deny' && HIGH_RISK_PERMISSIONS.has(perm))
+      .map(([perm]) => perm);
     const nextFieldErrors: {
       username?: string;
       displayName?: string;
@@ -1022,7 +1084,7 @@ function CreateUserForm({
     if (selectedRoles.length === 0) {
       nextFieldErrors.roles = 'Select at least one role.';
     }
-    if (grantedHighRisk.length > 0 && !highRiskConfirmed) {
+    if (nextGrantedHighRisk.length > 0 && !highRiskConfirmed) {
       nextFieldErrors.highRisk =
         'Confirm granting high-risk permissions before creating this user.';
     }
@@ -1066,11 +1128,39 @@ function CreateUserForm({
         display_name: displayName.trim(),
         pqc_encrypted_password: envelope,
         roles: selectedRoles,
-        permission_overrides: overrides,
+        permission_overrides: effectiveOverrides,
       });
     } catch (err) {
       setError(errorMessage(err, 'Failed to create user.'));
     }
+  };
+
+  const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setError(null);
+    if (overrideDraft.hasPendingDraft) {
+      setShowPendingOverridePrompt(true);
+      return;
+    }
+    setShowPendingOverridePrompt(false);
+    await submitCreateUser(overrides);
+  };
+
+  const handleApplyPendingOverrideAndSave = async () => {
+    if (!canApplyDraft) return;
+    const nextOverrides = [
+      ...overrides.filter((ov) => ov.permission !== overrideDraft.permission),
+      overrideDraft.buildOverride(),
+    ];
+    setOverrides(nextOverrides);
+    overrideDraft.clearDraft();
+    setShowPendingOverridePrompt(false);
+    await submitCreateUser(nextOverrides);
+  };
+
+  const handleClearPendingOverride = () => {
+    overrideDraft.clearDraft();
+    setShowPendingOverridePrompt(false);
   };
 
   return (
@@ -1232,7 +1322,9 @@ function CreateUserForm({
         callerPermissions={callerPermissions}
         isSelf={false}
         defaultEffect="grant"
+        draft={overrideDraft}
         onChange={setOverrides}
+        onDraftApplied={() => setShowPendingOverridePrompt(false)}
         heading="Optional per-user permission overrides (deny always overrides grant)"
         permissionAriaLabel="Override permission"
         effectAriaLabel="Override effect"
@@ -1241,6 +1333,16 @@ function CreateUserForm({
         actionLabel="Add override"
         removeAriaLabel={(permission) => `Remove override ${permission}`}
       />
+
+      {showPendingOverridePrompt && overrideDraft.hasPendingDraft && (
+        <PendingOverridePrompt
+          draft={overrideDraft}
+          canApply={canApplyDraft}
+          pending={pending}
+          onApplyAndSave={() => void handleApplyPendingOverrideAndSave()}
+          onClearDraft={handleClearPendingOverride}
+        />
+      )}
 
       <HighRiskConfirmationBanner
         permissions={grantedHighRisk}
@@ -1300,6 +1402,7 @@ interface EditUserAccessPanelProps {
     permission_overrides: PermissionOverride[];
   }) => Promise<void>;
   onCancel: () => void;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
 }
 
 function EditUserAccessPanel({
@@ -1311,12 +1414,15 @@ function EditUserAccessPanel({
   pending,
   onSave,
   onCancel,
+  onRegisterDirtyGuard,
 }: EditUserAccessPanelProps) {
   const [displayName, setDisplayName] = useState(user.display_name);
   const [selectedRoles, setSelectedRoles] = useState<string[]>([...user.roles]);
   const [overrides, setOverrides] = useState<PermissionOverride[]>(
     user.permission_overrides.map((ov) => ({ ...ov })),
   );
+  const overrideDraft = usePermissionOverrideDraft('deny');
+  const [showPendingOverridePrompt, setShowPendingOverridePrompt] = useState(false);
   const [highRiskConfirmed, setHighRiskConfirmed] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<{
     displayName?: string;
@@ -1325,6 +1431,13 @@ function EditUserAccessPanel({
   }>({});
   const [error, setError] = useState<string | null>(null);
   const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
+
+  const canApplyDraft = canApplyOverrideDraft(
+    callerPermissions,
+    overrideDraft.permission,
+    overrideDraft.effect,
+    isSelf,
+  );
 
   const effectiveMap = useMemo(
     () => computeLocalEffectivePermissions(selectedRoles, overrides, roles),
@@ -1353,42 +1466,173 @@ function EditUserAccessPanel({
 
   const grouped = useMemo(() => groupPermissions(permissions), [permissions]);
 
-  const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    setError(null);
-    const nextFieldErrors: { displayName?: string; roles?: string; highRisk?: string } = {};
-    if (!displayName.trim()) {
-      nextFieldErrors.displayName = 'Display name is required.';
-    }
-    if (selectedRoles.length === 0) {
-      nextFieldErrors.roles = 'User must retain at least one role.';
-    }
-    if (newlyGrantedHighRisk.length > 0 && !highRiskConfirmed) {
-      nextFieldErrors.highRisk = 'Confirm granting new high-risk permissions before saving.';
-    }
-    if (Object.keys(nextFieldErrors).length > 0) {
-      setFieldErrors(nextFieldErrors);
-      if (nextFieldErrors.displayName) {
-        focusFieldById(`edit-display-${user.id}`);
-      } else if (nextFieldErrors.roles) {
-        rolesFieldsetRef.current
-          ?.querySelector<HTMLInputElement>('input[type="checkbox"]:not(:disabled)')
-          ?.focus();
-      } else if (nextFieldErrors.highRisk) {
-        focusFieldById(`edit-high-risk-confirm-${user.id}`);
+  const isDirty =
+    displayName !== user.display_name ||
+    !sameStringSet(selectedRoles, user.roles) ||
+    !sameOverrides(overrides, user.permission_overrides) ||
+    overrideDraft.hasPendingDraft;
+
+  const saveDisabledReason =
+    displayName.trim().length === 0
+      ? 'Display name is required before saving.'
+      : selectedRoles.length === 0
+        ? 'User must retain at least one role.'
+        : overrideDraft.hasPendingDraft
+          ? 'Apply or clear the uncommitted permission override before saving.'
+          : newlyGrantedHighRisk.length > 0 && !highRiskConfirmed
+            ? 'Confirm granting new high-risk permissions before saving.'
+            : undefined;
+  const canSave = saveDisabledReason === undefined;
+
+  const validateEditFields = useCallback(
+    (effectiveOverrides: PermissionOverride[]): string | null => {
+      const nextEffective = computeLocalEffectivePermissions(
+        selectedRoles,
+        effectiveOverrides,
+        roles,
+      );
+      const nextNewlyGrantedHighRisk = [...nextEffective.entries()]
+        .filter(
+          ([perm, src]) =>
+            src !== 'deny' && HIGH_RISK_PERMISSIONS.has(perm) && !user.permissions.includes(perm),
+        )
+        .map(([perm]) => perm);
+      const nextFieldErrors: { displayName?: string; roles?: string; highRisk?: string } = {};
+      if (!displayName.trim()) {
+        nextFieldErrors.displayName = 'Display name is required.';
       }
-      return;
-    }
-    setFieldErrors({});
-    try {
+      if (selectedRoles.length === 0) {
+        nextFieldErrors.roles = 'User must retain at least one role.';
+      }
+      if (nextNewlyGrantedHighRisk.length > 0 && !highRiskConfirmed) {
+        nextFieldErrors.highRisk = 'Confirm granting new high-risk permissions before saving.';
+      }
+      if (Object.keys(nextFieldErrors).length > 0) {
+        setFieldErrors(nextFieldErrors);
+        if (nextFieldErrors.displayName) {
+          focusFieldById(`edit-display-${user.id}`);
+          return nextFieldErrors.displayName;
+        }
+        if (nextFieldErrors.roles) {
+          rolesFieldsetRef.current
+            ?.querySelector<HTMLInputElement>('input[type="checkbox"]:not(:disabled)')
+            ?.focus();
+          return nextFieldErrors.roles;
+        }
+        focusFieldById(`edit-high-risk-confirm-${user.id}`);
+        return nextFieldErrors.highRisk!;
+      }
+      setFieldErrors({});
+      return null;
+    },
+    [displayName, selectedRoles, roles, user.permissions, user.id, highRiskConfirmed],
+  );
+
+  const persistUserAccess = useCallback(
+    async (effectiveOverrides: PermissionOverride[]) => {
+      setError(null);
+      const validationError = validateEditFields(effectiveOverrides);
+      if (validationError) {
+        throw new Error(validationError);
+      }
       await onSave({
         display_name: displayName.trim(),
         roles: selectedRoles,
-        permission_overrides: overrides,
+        permission_overrides: effectiveOverrides,
       });
+    },
+    [validateEditFields, displayName, selectedRoles, onSave],
+  );
+
+  const discardChanges = useCallback(() => {
+    setDisplayName(user.display_name);
+    setSelectedRoles([...user.roles]);
+    setOverrides(user.permission_overrides.map((ov) => ({ ...ov })));
+    overrideDraft.clearDraft();
+    setShowPendingOverridePrompt(false);
+    setHighRiskConfirmed(false);
+    setFieldErrors({});
+    setError(null);
+  }, [user.display_name, user.roles, user.permission_overrides, overrideDraft]);
+
+  const saveRef = useRef(() => persistUserAccess(overrides));
+  const discardRef = useRef(discardChanges);
+
+  useEffect(() => {
+    saveRef.current = () => persistUserAccess(overrides);
+    discardRef.current = discardChanges;
+  }, [persistUserAccess, overrides, discardChanges]);
+
+  useEffect(() => {
+    if (!onRegisterDirtyGuard) return;
+    if (!isDirty) {
+      onRegisterDirtyGuard(null);
+      return;
+    }
+    onRegisterDirtyGuard({
+      title: 'Unsaved user access changes',
+      description: (
+        <>
+          You have unsaved access edits for <strong>{user.display_name}</strong> (@{user.username}).
+          Save them, discard them, or stay on this user?
+        </>
+      ),
+      saveLabel: 'Save & continue',
+      canSave,
+      saveDisabledReason,
+      discard: () => discardRef.current(),
+      save: () => saveRef.current(),
+    });
+    return () => onRegisterDirtyGuard(null);
+  }, [
+    isDirty,
+    onRegisterDirtyGuard,
+    user.display_name,
+    user.username,
+    canSave,
+    saveDisabledReason,
+  ]);
+
+  const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setError(null);
+    if (overrideDraft.hasPendingDraft) {
+      setShowPendingOverridePrompt(true);
+      return;
+    }
+    setShowPendingOverridePrompt(false);
+    if (validateEditFields(overrides)) {
+      return;
+    }
+    try {
+      await persistUserAccess(overrides);
     } catch (err) {
       setError(errorMessage(err, 'Could not save user changes.'));
     }
+  };
+
+  const handleApplyPendingOverrideAndSave = async () => {
+    if (!canApplyDraft) return;
+    const nextOverrides = [
+      ...overrides.filter((ov) => ov.permission !== overrideDraft.permission),
+      overrideDraft.buildOverride(),
+    ];
+    setOverrides(nextOverrides);
+    overrideDraft.clearDraft();
+    setShowPendingOverridePrompt(false);
+    if (validateEditFields(nextOverrides)) {
+      return;
+    }
+    try {
+      await persistUserAccess(nextOverrides);
+    } catch (err) {
+      setError(errorMessage(err, 'Could not save user changes.'));
+    }
+  };
+
+  const handleClearPendingOverride = () => {
+    overrideDraft.clearDraft();
+    setShowPendingOverridePrompt(false);
   };
 
   return (
@@ -1494,7 +1738,9 @@ function EditUserAccessPanel({
         callerPermissions={callerPermissions}
         isSelf={isSelf}
         defaultEffect="deny"
+        draft={overrideDraft}
         onChange={setOverrides}
+        onDraftApplied={() => setShowPendingOverridePrompt(false)}
         heading="Per-user permission overrides (deny overrides role & grant)"
         permissionAriaLabel="Edit override permission"
         effectAriaLabel="Edit override effect"
@@ -1503,6 +1749,16 @@ function EditUserAccessPanel({
         actionLabel="Apply override"
         removeAriaLabel={(permission) => `Remove ${permission} override`}
       />
+
+      {showPendingOverridePrompt && overrideDraft.hasPendingDraft && (
+        <PendingOverridePrompt
+          draft={overrideDraft}
+          canApply={canApplyDraft}
+          pending={pending}
+          onApplyAndSave={() => void handleApplyPendingOverrideAndSave()}
+          onClearDraft={handleClearPendingOverride}
+        />
+      )}
 
       {/* Live Effective Permissions Inspector */}
       <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2">

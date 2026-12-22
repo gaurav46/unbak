@@ -1,4 +1,12 @@
-import { Fragment, useMemo, useRef, useState, type SubmitEvent } from 'react';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type SubmitEvent,
+} from 'react';
 import {
   AlertTriangle,
   Bell,
@@ -52,6 +60,7 @@ import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
 import { useSession } from '../context/SessionContext';
+import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '../lib/dirtyGuard';
 import { formatTimestamp } from '../lib/format';
 
 interface EventOption {
@@ -199,7 +208,31 @@ function deliveryStatusBadge(delivery: NotificationDelivery): {
   };
 }
 
-export function NotificationChannelsPanel() {
+const DEFAULT_CHANNEL_EVENTS: readonly RealtimeEventKind[] = [
+  'run_failed',
+  'schema_drift_detected',
+];
+
+interface ChannelFormSnapshot {
+  kind: NotificationChannelKind;
+  name: string;
+  url: string;
+  secretId: string;
+  enabled: boolean;
+  events: readonly RealtimeEventKind[];
+  environments: readonly PolicyEnvironment[];
+  pipelineIds: readonly string[];
+}
+
+export interface NotificationChannelsPanelProps {
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
+}
+
+export function NotificationChannelsPanel({
+  onRegisterDirtyGuard,
+  onRequestNavigation,
+}: NotificationChannelsPanelProps = {}) {
   const { hasPermission } = useSession();
   const canReadKeys = hasPermission('keys:read');
   const canReadCatalog = hasPermission('catalog:read');
@@ -222,14 +255,14 @@ export function NotificationChannelsPanel() {
   const nameInputRef = useRef<HTMLInputElement | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editBaseline, setEditBaseline] = useState<ChannelFormSnapshot | null>(null);
   const [kind, setKind] = useState<NotificationChannelKind>('slack_webhook');
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
   const [secretId, setSecretId] = useState('');
   const [enabled, setEnabled] = useState(true);
   const [selectedEvents, setSelectedEvents] = useState<RealtimeEventKind[]>([
-    'run_failed',
-    'schema_drift_detected',
+    ...DEFAULT_CHANNEL_EVENTS,
   ]);
   const [selectedEnvironments, setSelectedEnvironments] = useState<PolicyEnvironment[]>([]);
   const [selectedPipelineIds, setSelectedPipelineIds] = useState<string[]>([]);
@@ -266,38 +299,244 @@ export function NotificationChannelsPanel() {
     [pipelines],
   );
 
-  const resetFormToNew = () => {
+  const resetFormFields = useCallback(() => {
     setEditingId(null);
+    setEditBaseline(null);
     setKind('slack_webhook');
     setName('');
     setUrl('');
     setSecretId('');
     setEnabled(true);
-    setSelectedEvents(['run_failed', 'schema_drift_detected']);
+    setSelectedEvents([...DEFAULT_CHANNEL_EVENTS]);
     setSelectedEnvironments([]);
     setSelectedPipelineIds([]);
     setFieldErrors({});
+  }, []);
+
+  const resetFormToNewRaw = useCallback(() => {
+    resetFormFields();
     setFormFeedback(null);
     nameInputRef.current?.focus();
-  };
+  }, [resetFormFields]);
 
-  const loadChannelForEdit = (channel: NotificationChannel) => {
+  const loadChannelForEditRaw = useCallback((channel: NotificationChannel) => {
+    const baseline: ChannelFormSnapshot = {
+      kind: channel.kind,
+      name: channel.name,
+      url: channel.url,
+      secretId: channel.secret_id ?? '',
+      enabled: channel.enabled,
+      events: [...channel.events],
+      environments: [...(channel.environments ?? [])],
+      pipelineIds: [...(channel.pipeline_ids ?? [])],
+    };
     setEditingId(channel.id);
-    setKind(channel.kind);
-    setName(channel.name);
-    setUrl(channel.url);
-    setSecretId(channel.secret_id ?? '');
-    setEnabled(channel.enabled);
-    setSelectedEvents([...channel.events]);
-    setSelectedEnvironments([...(channel.environments ?? [])]);
-    setSelectedPipelineIds([...(channel.pipeline_ids ?? [])]);
+    setEditBaseline(baseline);
+    setKind(baseline.kind);
+    setName(baseline.name);
+    setUrl(baseline.url);
+    setSecretId(baseline.secretId);
+    setEnabled(baseline.enabled);
+    setSelectedEvents([...baseline.events]);
+    setSelectedEnvironments([...baseline.environments]);
+    setSelectedPipelineIds([...baseline.pipelineIds]);
     if (channel.events.some((ev) => ADDITIONAL_EVENT_OPTIONS.some((opt) => opt.kind === ev))) {
       setShowMoreEvents(true);
     }
     setFieldErrors({});
     setFormFeedback(null);
     nameInputRef.current?.focus();
+  }, []);
+
+  const guardAction = (action: () => void) => {
+    if (onRequestNavigation) {
+      onRequestNavigation(action);
+    } else {
+      action();
+    }
   };
+
+  const resetFormToNew = () => {
+    guardAction(resetFormToNewRaw);
+  };
+
+  const loadChannelForEdit = (channel: NotificationChannel) => {
+    if (editingId === channel.id) {
+      nameInputRef.current?.focus();
+      return;
+    }
+    guardAction(() => loadChannelForEditRaw(channel));
+  };
+
+  const isDirty = useMemo(() => {
+    const baseline: ChannelFormSnapshot = editBaseline ?? {
+      kind: 'slack_webhook',
+      name: '',
+      url: '',
+      secretId: '',
+      enabled: true,
+      events: DEFAULT_CHANNEL_EVENTS,
+      environments: [],
+      pipelineIds: [],
+    };
+    return (
+      kind !== baseline.kind ||
+      name !== baseline.name ||
+      url !== baseline.url ||
+      secretId !== baseline.secretId ||
+      enabled !== baseline.enabled ||
+      !sameStringSet(selectedEvents, baseline.events) ||
+      !sameStringSet(selectedEnvironments, baseline.environments) ||
+      !sameStringSet(selectedPipelineIds, baseline.pipelineIds)
+    );
+  }, [
+    editBaseline,
+    kind,
+    name,
+    url,
+    secretId,
+    enabled,
+    selectedEvents,
+    selectedEnvironments,
+    selectedPipelineIds,
+  ]);
+
+  const saveDisabledReason = useMemo(() => {
+    if (!name.trim()) return 'Channel name is required.';
+    if (!url.trim().startsWith('https://')) {
+      return 'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
+    }
+    if (selectedEvents.length === 0) return 'Select at least one subscribed event.';
+    return undefined;
+  }, [name, url, selectedEvents.length]);
+  const canSave = saveDisabledReason === undefined;
+
+  const validateChannelFields = useCallback((): string | null => {
+    const trimmedName = name.trim();
+    const trimmedUrl = url.trim();
+    const nextFieldErrors: { name?: string; url?: string; events?: string } = {};
+    if (!trimmedName) {
+      nextFieldErrors.name = 'Channel name is required.';
+    }
+    if (!trimmedUrl.startsWith('https://')) {
+      nextFieldErrors.url =
+        'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
+    }
+    if (selectedEvents.length === 0) {
+      nextFieldErrors.events = 'Select at least one subscribed event.';
+    }
+    if (nextFieldErrors.name || nextFieldErrors.url || nextFieldErrors.events) {
+      setFieldErrors(nextFieldErrors);
+      if (nextFieldErrors.name) {
+        focusFieldById('notif-channel-name');
+        return nextFieldErrors.name;
+      }
+      if (nextFieldErrors.url) {
+        focusFieldById('notif-channel-url');
+        return nextFieldErrors.url;
+      }
+      focusFieldById(`notif-event-${PRIMARY_EVENT_OPTIONS[0]!.kind}`);
+      return nextFieldErrors.events!;
+    }
+    setFieldErrors({});
+    return null;
+  }, [name, url, selectedEvents.length]);
+
+  const saveChannelAsync = useCallback(async () => {
+    setFormFeedback(null);
+
+    const validationError = validateChannelFields();
+    if (validationError) {
+      throw new Error(validationError);
+    }
+
+    const trimmedName = name.trim();
+    const trimmedUrl = url.trim();
+    const effectiveSecretId = kind === 'generic_webhook' && secretId ? secretId : null;
+
+    if (editingId) {
+      await updateChannel.mutateAsync({
+        id: editingId,
+        body: {
+          name: trimmedName,
+          kind,
+          url: trimmedUrl,
+          events: selectedEvents,
+          pipeline_ids: selectedPipelineIds,
+          environments: selectedEnvironments,
+          enabled,
+          secret_id: effectiveSecretId,
+        },
+      });
+      setFormFeedback({ kind: 'ok', text: `Updated alert channel "${trimmedName}".` });
+      resetFormFields();
+    } else {
+      await createChannel.mutateAsync({
+        name: trimmedName,
+        kind,
+        url: trimmedUrl,
+        events: selectedEvents,
+        pipeline_ids: selectedPipelineIds,
+        environments: selectedEnvironments,
+        enabled,
+        secret_id: effectiveSecretId,
+      });
+      setFormFeedback({ kind: 'ok', text: `Saved alert channel "${trimmedName}".` });
+      resetFormFields();
+    }
+  }, [
+    validateChannelFields,
+    name,
+    url,
+    selectedEvents,
+    kind,
+    secretId,
+    editingId,
+    updateChannel,
+    selectedPipelineIds,
+    selectedEnvironments,
+    enabled,
+    createChannel,
+    resetFormFields,
+  ]);
+
+  const saveChannelRef = useRef(saveChannelAsync);
+  const discardChannelRef = useRef(resetFormToNewRaw);
+
+  useEffect(() => {
+    saveChannelRef.current = saveChannelAsync;
+    discardChannelRef.current = resetFormToNewRaw;
+  }, [saveChannelAsync, resetFormToNewRaw]);
+
+  const channelLabel = editBaseline?.name ?? (name.trim() || 'this alert channel');
+
+  useEffect(() => {
+    if (!onRegisterDirtyGuard) return;
+    if (!isDirty) {
+      onRegisterDirtyGuard(null);
+      return;
+    }
+    onRegisterDirtyGuard({
+      title: editingId ? 'Unsaved alert channel changes' : 'Unsaved alert channel',
+      description: editingId ? (
+        <>
+          You have unsaved edits on <strong>{channelLabel}</strong>. Save them, discard them, or
+          stay on this channel?
+        </>
+      ) : (
+        <>
+          You have unsaved details for <strong>{channelLabel}</strong>. Save them, discard them, or
+          stay on this form?
+        </>
+      ),
+      saveLabel: 'Save & continue',
+      canSave,
+      saveDisabledReason,
+      discard: () => discardChannelRef.current(),
+      save: () => saveChannelRef.current(),
+    });
+    return () => onRegisterDirtyGuard(null);
+  }, [isDirty, onRegisterDirtyGuard, editingId, channelLabel, canSave, saveDisabledReason]);
 
   const toggleEvent = (eventKind: RealtimeEventKind) => {
     setFieldErrors((prev) => (prev.events ? { ...prev, events: undefined } : prev));
@@ -323,77 +562,11 @@ export function NotificationChannelsPanel() {
   const handleSubmit = async (ev: SubmitEvent<HTMLFormElement>) => {
     ev.preventDefault();
     setFormFeedback(null);
-
-    const trimmedName = name.trim();
-    const trimmedUrl = url.trim();
-    const nextFieldErrors: { name?: string; url?: string; events?: string } = {};
-    if (!trimmedName) {
-      nextFieldErrors.name = 'Channel name is required.';
-    }
-    if (!trimmedUrl.startsWith('https://')) {
-      nextFieldErrors.url =
-        'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
-    }
-    if (selectedEvents.length === 0) {
-      nextFieldErrors.events = 'Select at least one subscribed event.';
-    }
-    if (nextFieldErrors.name || nextFieldErrors.url || nextFieldErrors.events) {
-      setFieldErrors(nextFieldErrors);
-      if (nextFieldErrors.name) {
-        focusFieldById('notif-channel-name');
-      } else if (nextFieldErrors.url) {
-        focusFieldById('notif-channel-url');
-      } else {
-        focusFieldById(`notif-event-${PRIMARY_EVENT_OPTIONS[0]!.kind}`);
-      }
+    if (validateChannelFields()) {
       return;
     }
-
-    setFieldErrors({});
-    const effectiveSecretId = kind === 'generic_webhook' && secretId ? secretId : null;
-
     try {
-      if (editingId) {
-        await updateChannel.mutateAsync({
-          id: editingId,
-          body: {
-            name: trimmedName,
-            kind,
-            url: trimmedUrl,
-            events: selectedEvents,
-            pipeline_ids: selectedPipelineIds,
-            environments: selectedEnvironments,
-            enabled,
-            secret_id: effectiveSecretId,
-          },
-        });
-        setFormFeedback({ kind: 'ok', text: `Updated alert channel "${trimmedName}".` });
-        setEditingId(null);
-        setName('');
-        setUrl('');
-        setSecretId('');
-        setSelectedEvents(['run_failed', 'schema_drift_detected']);
-        setSelectedEnvironments([]);
-        setSelectedPipelineIds([]);
-      } else {
-        await createChannel.mutateAsync({
-          name: trimmedName,
-          kind,
-          url: trimmedUrl,
-          events: selectedEvents,
-          pipeline_ids: selectedPipelineIds,
-          environments: selectedEnvironments,
-          enabled,
-          secret_id: effectiveSecretId,
-        });
-        setFormFeedback({ kind: 'ok', text: `Saved alert channel "${trimmedName}".` });
-        setName('');
-        setUrl('');
-        setSecretId('');
-        setSelectedEvents(['run_failed', 'schema_drift_detected']);
-        setSelectedEnvironments([]);
-        setSelectedPipelineIds([]);
-      }
+      await saveChannelAsync();
     } catch (err) {
       setFormFeedback({ kind: 'err', text: errorMessage(err) });
     }
@@ -446,7 +619,7 @@ export function NotificationChannelsPanel() {
     try {
       await deleteChannel.mutateAsync(channel.id);
       if (editingId === channel.id) {
-        resetFormToNew();
+        resetFormToNewRaw();
       }
       setConfirmDeleteId(null);
       setChannelFeedback({ kind: 'ok', text: `Deleted alert channel "${channel.name}".` });

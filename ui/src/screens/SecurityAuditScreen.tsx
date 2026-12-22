@@ -55,6 +55,7 @@ import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
+import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { triggerBlobDownload } from '../lib/export';
 import { formatTimestamp } from '../lib/format';
 import { shortFingerprint } from '../lib/pqcCommon';
@@ -199,11 +200,15 @@ function formatMetadataEntries(metadata: unknown): Array<{ key: string; value: s
 export interface SecurityAuditScreenProps {
   selectedTab?: SecurityTab | null;
   onSelectTab?: (tab: SecurityTab) => void;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
 }
 
 export function SecurityAuditScreen({
   selectedTab: routeTab = null,
   onSelectTab,
+  onRegisterDirtyGuard,
+  onRequestNavigation,
 }: SecurityAuditScreenProps = {}) {
   const currentUser = useCurrentUser();
   const { hasPermission } = useSession();
@@ -236,8 +241,16 @@ export function SecurityAuditScreen({
       : (availableTabs[0]?.id ?? null);
 
   const handleSelectTab = (nextTab: SecurityTab) => {
-    setLocalTab(nextTab);
-    onSelectTab?.(nextTab);
+    if (nextTab === activeTab) return;
+    const apply = () => {
+      setLocalTab(nextTab);
+      onSelectTab?.(nextTab);
+    };
+    if (onRequestNavigation) {
+      onRequestNavigation(apply);
+    } else {
+      apply();
+    }
   };
 
   const pqcKeysQuery = usePqcKeys();
@@ -639,7 +652,12 @@ export function SecurityAuditScreen({
             className="space-y-4"
             renderPanel={(tabId) => {
               if (tabId === 'notifications') {
-                return <NotificationChannelsPanel />;
+                return (
+                  <NotificationChannelsPanel
+                    onRegisterDirtyGuard={onRegisterDirtyGuard}
+                    onRequestNavigation={onRequestNavigation}
+                  />
+                );
               }
               if (tabId === 'pqc') {
                 return (

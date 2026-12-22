@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type RefObject, type SubmitEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+  type SubmitEvent,
+} from 'react';
 import { Plus, Trash2, Users } from 'lucide-react';
 import { errorMessage } from '../../api/client';
 import { useCreateRole, useDeleteRole, useRoles, useUpdateRole } from '../../api/hooks';
@@ -15,6 +23,11 @@ import {
 import { InlineConfirmAction } from '../../components/InlineConfirmAction';
 import { InlineDisclosure } from '../../components/InlineDisclosure';
 import { LiveStatusRegion } from '../../components/LiveStatusRegion';
+import {
+  sameStringSet,
+  type RegisterDirtyGuard,
+  type RequestNavigation,
+} from '../../lib/dirtyGuard';
 import { formatTimestamp } from '../../lib/format';
 import {
   HIGH_RISK_PERMISSIONS,
@@ -29,12 +42,16 @@ export interface RolesTabProps {
   permissions: readonly PermissionInfo[];
   selectedRoleId?: string | null;
   onSelectRole?: (roleId: string | null) => void;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
 }
 
 export function RolesTab({
   permissions,
   selectedRoleId: routeRoleId = null,
   onSelectRole,
+  onRegisterDirtyGuard,
+  onRequestNavigation,
 }: RolesTabProps) {
   const rolesQuery = useRoles(true);
   const createRole = useCreateRole();
@@ -47,6 +64,13 @@ export function RolesTab({
   const selectRole = (roleId: string | null) => {
     setLocalSelectedRoleId(roleId);
     onSelectRole?.(roleId);
+  };
+  const guardAction = (action: () => void) => {
+    if (onRequestNavigation) {
+      onRequestNavigation(action);
+    } else {
+      action();
+    }
   };
   const [showCreate, setShowCreate] = useState(false);
   const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
@@ -158,8 +182,11 @@ export function RolesTab({
                     type="button"
                     aria-pressed={active}
                     onClick={() => {
-                      selectRole(role.id);
-                      setFeedback(null);
+                      if (role.id === selectedRole?.id) return;
+                      guardAction(() => {
+                        selectRole(role.id);
+                        setFeedback(null);
+                      });
                     }}
                     className={`w-full text-left rounded-xl border p-3.5 transition-colors ${
                       active
@@ -217,6 +244,7 @@ export function RolesTab({
                       text: `Deleted custom role "${selectedRole.display_name}".`,
                     });
                   }}
+                  onRegisterDirtyGuard={onRegisterDirtyGuard}
                   deleteFallbackFocusRef={feedbackRef}
                 />
               )}
@@ -432,6 +460,7 @@ interface RolePermissionEditorProps {
     permissions: Permission[];
   }) => Promise<void>;
   onDelete: () => Promise<void>;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
   deleteFallbackFocusRef?: RefObject<HTMLElement | null>;
 }
 
@@ -442,6 +471,7 @@ function RolePermissionEditor({
   deleting,
   onSave,
   onDelete,
+  onRegisterDirtyGuard,
   deleteFallbackFocusRef,
 }: RolePermissionEditorProps) {
   const [displayName, setDisplayName] = useState(role.display_name);
@@ -465,6 +495,90 @@ function RolePermissionEditor({
     (p) => HIGH_RISK_PERMISSIONS.has(p) && !role.permissions.includes(p),
   );
   const shrunk = role.permissions.some((p) => !selected.includes(p));
+
+  const isDirty =
+    displayName !== role.display_name ||
+    description !== role.description ||
+    !sameStringSet(selected, role.permissions);
+
+  const saveDisabledReason =
+    displayName.trim().length === 0
+      ? 'Display name is required before saving.'
+      : selected.length === 0
+        ? 'Role must retain at least one permission.'
+        : newlyGrantedHighRisk.length > 0 && !highRiskConfirmed
+          ? 'Confirm adding new high-risk permissions before saving.'
+          : undefined;
+  const canSave = saveDisabledReason === undefined;
+
+  const discardEdits = useCallback(() => {
+    setDisplayName(role.display_name);
+    setDescription(role.description);
+    setSelected([...role.permissions]);
+    setHighRiskConfirmed(false);
+    setFieldErrors({});
+    setError(null);
+  }, [role.display_name, role.description, role.permissions]);
+
+  const saveRoleChanges = useCallback(async () => {
+    setError(null);
+    const trimmedDisplay = displayName.trim();
+    const trimmedDescription = description.trim();
+    if (!trimmedDisplay) {
+      const msg = 'Display name is required.';
+      setError(msg);
+      throw new Error(msg);
+    }
+    if (selected.length === 0) {
+      const msg = 'Role must retain at least one permission.';
+      setError(msg);
+      throw new Error(msg);
+    }
+    if (newlyGrantedHighRisk.length > 0 && !highRiskConfirmed) {
+      const msg = 'Confirm adding new high-risk permissions before saving.';
+      setError(msg);
+      throw new Error(msg);
+    }
+    await onSave({
+      display_name: trimmedDisplay,
+      description: trimmedDescription,
+      permissions: selected,
+    });
+    setDisplayName(trimmedDisplay);
+    setDescription(trimmedDescription);
+    setHighRiskConfirmed(false);
+  }, [displayName, description, selected, newlyGrantedHighRisk.length, highRiskConfirmed, onSave]);
+
+  const saveRoleRef = useRef(saveRoleChanges);
+  const discardEditsRef = useRef(discardEdits);
+
+  useEffect(() => {
+    saveRoleRef.current = saveRoleChanges;
+    discardEditsRef.current = discardEdits;
+  }, [saveRoleChanges, discardEdits]);
+
+  useEffect(() => {
+    if (!onRegisterDirtyGuard) return;
+    if (!isDirty) {
+      onRegisterDirtyGuard(null);
+      return;
+    }
+    onRegisterDirtyGuard({
+      title: 'Unsaved role changes',
+      description: (
+        <>
+          You have unsaved edits on <strong>{role.display_name}</strong>. Save them, discard them,
+          or stay on this role?
+        </>
+      ),
+      saveLabel: 'Save & continue',
+      canSave,
+      saveDisabledReason,
+      discard: () => discardEditsRef.current(),
+      save: () => saveRoleRef.current(),
+    });
+    return () => onRegisterDirtyGuard(null);
+  }, [isDirty, onRegisterDirtyGuard, role.display_name, canSave, saveDisabledReason]);
 
   const togglePerm = (perm: Permission) => {
     if (lockedPermissions.includes(perm)) return;
@@ -502,12 +616,7 @@ function RolePermissionEditor({
     }
     setFieldErrors({});
     try {
-      await onSave({
-        display_name: displayName.trim(),
-        description: description.trim(),
-        permissions: selected,
-      });
-      setHighRiskConfirmed(false);
+      await saveRoleChanges();
     } catch (err) {
       setError(errorMessage(err, 'Could not update role.'));
     }
@@ -522,9 +631,17 @@ function RolePermissionEditor({
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-base font-semibold text-slate-900">{role.display_name}</h3>
             <span className="font-mono text-xs text-slate-500">{role.name}</span>
+            {isDirty && (
+              <span
+                data-testid="role-unsaved-changes-badge"
+                className="rounded-full border border-amber-300 bg-amber-100 px-2.5 py-0.5 text-[11px] font-semibold text-amber-900"
+              >
+                Unsaved changes
+              </span>
+            )}
           </div>
           <p className="text-xs text-slate-500 mt-0.5">
             Assigned to {role.user_count} user(s) · Updated {formatTimestamp(role.updated_at)}
@@ -625,15 +742,27 @@ function RolePermissionEditor({
 
       <InlineErrorAlert error={error} />
 
-      <ActionButton
-        type="submit"
-        tone="primary"
-        pending={saving}
-        pendingLabel="Saving permissions…"
-        className="min-h-10 rounded-full px-5 py-2 text-sm font-semibold"
-      >
-        Save role permissions
-      </ActionButton>
+      <div className="flex flex-wrap items-center gap-2">
+        <ActionButton
+          type="submit"
+          tone="primary"
+          disabled={!isDirty}
+          pending={saving}
+          pendingLabel="Saving permissions…"
+          className="min-h-10 rounded-full px-5 py-2 text-sm font-semibold"
+        >
+          Save role permissions
+        </ActionButton>
+        {isDirty && (
+          <OutlinedButton
+            onClick={discardEdits}
+            disabled={saving}
+            className="min-h-10 rounded-full px-4 py-2 text-sm font-medium"
+          >
+            Discard edits
+          </OutlinedButton>
+        )}
+      </div>
     </form>
   );
 }

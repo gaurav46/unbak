@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { errorMessage } from './api/client';
 import type { UserProfile } from './api/types';
 import { AppShell } from './components/AppShell';
@@ -19,7 +19,7 @@ import {
   type SecurityTab,
 } from './lib/router';
 import { getScreenMeta, type ScreenId } from './lib/screenMeta';
-import type { PolicyDirtyGuard } from './screens/PolicyEditorScreen';
+import type { WorkspaceDirtyGuard } from './lib/dirtyGuard';
 
 const AccountScreen = lazyWithRetry(
   () => import('./screens/AccountScreen').then((m) => ({ default: m.AccountScreen })),
@@ -91,8 +91,11 @@ const SCREEN_LOADERS: Record<ScreenId, ResettableLazyHandle> = {
 
 interface PendingNavigation {
   execute: () => void;
-  policyName: string;
-  nextVersion: number;
+  title: string;
+  description: ReactNode;
+  saveLabel: string;
+  canSave: boolean;
+  saveDisabledReason?: string;
 }
 
 export interface AuthenticatedWorkspaceProps {
@@ -150,7 +153,7 @@ function AuthenticatedWorkspaceContent({
     setGuardError(null);
   }
 
-  const dirtyGuardRef = useRef<PolicyDirtyGuard | null>(null);
+  const dirtyGuardRef = useRef<WorkspaceDirtyGuard | null>(null);
   const routeRef = useRef(route);
   const activeUserIdRef = useRef<string | null>(user.id);
 
@@ -243,8 +246,11 @@ function AuthenticatedWorkspaceContent({
     setGuardError(null);
     setPendingNav({
       execute,
-      policyName: guard.policyName,
-      nextVersion: guard.nextVersion,
+      title: guard.title,
+      description: guard.description,
+      saveLabel: guard.saveLabel ?? 'Save & continue',
+      canSave: guard.canSave ?? true,
+      saveDisabledReason: guard.saveDisabledReason,
     });
     return false;
   }, []);
@@ -276,8 +282,11 @@ function AuthenticatedWorkspaceContent({
         setGuardError(null);
         setPendingNav({
           execute: () => commitRoute(nextRoute, { replace: true }),
-          policyName: guard.policyName,
-          nextVersion: guard.nextVersion,
+          title: guard.title,
+          description: guard.description,
+          saveLabel: guard.saveLabel ?? 'Save & continue',
+          canSave: guard.canSave ?? true,
+          saveDisabledReason: guard.saveDisabledReason,
         });
         return;
       }
@@ -296,7 +305,7 @@ function AuthenticatedWorkspaceContent({
     return () => window.removeEventListener('popstate', handlePopState);
   }, [commitRoute, initialScreen]);
 
-  const registerDirtyGuard = useCallback((guard: PolicyDirtyGuard | null) => {
+  const registerDirtyGuard = useCallback((guard: WorkspaceDirtyGuard | null) => {
     dirtyGuardRef.current = guard;
   }, []);
 
@@ -609,6 +618,8 @@ function AuthenticatedWorkspaceContent({
               onInspectSnapshot={handleInspectSnapshot}
               onSelectScreen={handleSelectScreen}
               onNavigate={navigate}
+              onRegisterDirtyGuard={registerDirtyGuard}
+              onRequestNavigation={requestNavigation}
             />
           )}
           {activeScreen === 'catalog' && (
@@ -687,6 +698,8 @@ function AuthenticatedWorkspaceContent({
               selectedRoleId={route.params.roleId ?? null}
               onSelectTab={handleSelectAccessTab}
               onSelectRole={handleSelectRole}
+              onRegisterDirtyGuard={registerDirtyGuard}
+              onRequestNavigation={requestNavigation}
             />
           )}
           {activeScreen === 'security' && (
@@ -699,6 +712,8 @@ function AuthenticatedWorkspaceContent({
                   : null
               }
               onSelectTab={handleSelectSecurityTab}
+              onRegisterDirtyGuard={registerDirtyGuard}
+              onRequestNavigation={requestNavigation}
             />
           )}
           {activeScreen === 'account' && <AccountScreen />}
@@ -709,8 +724,11 @@ function AuthenticatedWorkspaceContent({
         <Suspense fallback={null}>
           <UnsavedChangesDialog
             open={true}
-            policyName={pendingNav.policyName}
-            nextVersion={pendingNav.nextVersion}
+            title={pendingNav.title}
+            description={pendingNav.description}
+            saveLabel={pendingNav.saveLabel}
+            canSave={pendingNav.canSave}
+            saveDisabledReason={pendingNav.saveDisabledReason}
             saving={guardSaving}
             saveError={guardError}
             onStay={() => {
@@ -728,7 +746,7 @@ function AuthenticatedWorkspaceContent({
             onSaveAndContinue={() => {
               const guard = dirtyGuardRef.current;
               const pending = pendingNav;
-              if (!guard || !pending) return;
+              if (!guard || !pending || guard.canSave === false) return;
               const sessionUserId = user.id;
               setGuardSaving(true);
               setGuardError(null);
