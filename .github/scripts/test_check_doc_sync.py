@@ -101,7 +101,40 @@ def _create_valid_fixture(root: Path) -> None:
         root,
         "crates/unbak-server/README.md",
         "# unbak-server\n\n"
-        "Supports `--allowed-backup-dir` and `--cors-origin`.\n",
+        "Supports `--allowed-backup-dir` and `--cors-origin`.\n\n"
+        "Allowed credential secret purposes: `connection_credential`, `sink_credential`, "
+        "`backup_cert`, `connection_auth`.\n\n"
+        "Routes: `POST /api/pipelines/bulk-schedule`, `POST /api/pipelines/{id}/clone`, "
+        "`GET /api/runs` (`include_partitions=false`), `POST /api/runs/{id}/retry-failed`, "
+        "`/api/notifications/channels`, `/api/notifications/channels/{id}`, "
+        "`POST /api/notifications/channels/{id}/test`, `GET /api/notifications/deliveries`, "
+        "`POST /api/notifications/deliveries/{id}/retry`.\n",
+    )
+    _write(
+        root,
+        "crates/unbak-server/src/store.rs",
+        "pub const ALLOWED_CREDENTIAL_SECRET_PURPOSES: &[&str] = &[\n"
+        '    "connection_credential",\n'
+        '    "sink_credential",\n'
+        '    "backup_cert",\n'
+        '    "connection_auth",\n'
+        "];\n",
+    )
+    _write(
+        root,
+        "crates/unbak-server/src/api.rs",
+        "struct RunListQuery { include_partitions: Option<bool> }\n"
+        "fn router() {\n"
+        '    let _ = Router::new()\n'
+        '        .route("/api/pipelines/bulk-schedule", post(bulk_update_pipeline_schedule))\n'
+        '        .route("/api/pipelines/{id}/clone", post(clone_pipeline))\n'
+        '        .route("/api/runs/{id}/retry-failed", post(retry_failed_partitions))\n'
+        '        .route("/api/notifications/channels", get(list_notification_channels))\n'
+        '        .route("/api/notifications/channels/{id}", patch(update_notification_channel))\n'
+        '        .route("/api/notifications/channels/{id}/test", post(test_notification_channel))\n'
+        '        .route("/api/notifications/deliveries", get(list_notification_deliveries))\n'
+        '        .route("/api/notifications/deliveries/{id}/retry", post(retry_notification_delivery));\n'
+        "}\n",
     )
     _write(
         root,
@@ -247,7 +280,8 @@ def _create_valid_fixture(root: Path) -> None:
         root,
         "crates/unbak-worker/README.md",
         "# unbak-worker\n\n"
-        "Supports `--memory-limit-bytes` and `--poll-interval-ms`.\n",
+        "Supports `--memory-limit-bytes` and `--poll-interval-ms`.\n\n"
+        "Validates `connection_credential`, `sink_credential`, `backup_cert`, `connection_auth`.\n",
     )
     _write(
         root,
@@ -284,6 +318,8 @@ class CheckDocSyncTest(unittest.TestCase):
             self.assertIn("3 UI screen(s)", proc.stdout)
             self.assertIn("3 RBAC permission(s)", proc.stdout)
             self.assertIn("4 realtime event kind(s)", proc.stdout)
+            self.assertIn("4 probe secret purpose(s)", proc.stdout)
+            self.assertIn("8 tracked server route(s)", proc.stdout)
             self.assertIn("3 server flag(s)", proc.stdout)
             self.assertIn("3 worker flag(s)", proc.stdout)
 
@@ -770,6 +806,80 @@ struct SampleArgs {
             {"--server-url", "--help", "--version"},
         )
         self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
+
+    def test_missing_probe_secret_purpose_in_crate_readmes_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "crates/unbak-server/README.md",
+                "# unbak-server\n\n"
+                "Allowed purposes: `connection_credential`, `sink_credential`, `backup_cert`.\n",
+            )
+            _write(
+                root,
+                "crates/unbak-worker/README.md",
+                "# unbak-worker\n\n"
+                "Validates `connection_credential`, `sink_credential`, `connection_auth`.\n",
+            )
+            count, errors = check_doc_sync.check_probe_secret_purposes(root)
+            self.assertEqual(count, 4)
+            self.assertTrue(
+                any(
+                    "crates/unbak-server/README.md" in err and "connection_auth" in err
+                    for err in errors
+                ),
+                msg=f"expected missing connection_auth in server README, got {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "crates/unbak-worker/README.md" in err and "backup_cert" in err
+                    for err in errors
+                ),
+                msg=f"expected missing backup_cert in worker README, got {errors}",
+            )
+
+    def test_missing_server_readme_route_and_query_option_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "crates/unbak-server/README.md",
+                "# unbak-server\n\n"
+                "Routes: `POST /api/pipelines/bulk-schedule`, "
+                "`POST /api/runs/{id}/retry-failed`, "
+                "`/api/notifications/channels/{id}`, "
+                "`POST /api/notifications/channels/{id}/test`, "
+                "`GET /api/notifications/deliveries`, "
+                "`POST /api/notifications/deliveries/{id}/retry`.\n",
+            )
+            count, errors = check_doc_sync.check_server_readme_routes(root)
+            self.assertEqual(count, len(check_doc_sync.TRACKED_SERVER_README_ROUTES))
+            self.assertTrue(
+                any(
+                    "crates/unbak-server/README.md" in err
+                    and "/api/pipelines/{id}/clone" in err
+                    for err in errors
+                ),
+                msg=f"expected missing /api/pipelines/{{id}}/clone error, got {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "crates/unbak-server/README.md" in err
+                    and "'/api/notifications/channels'" in err
+                    for err in errors
+                ),
+                msg=f"expected missing /api/notifications/channels error, got {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "crates/unbak-server/README.md" in err and "include_partitions" in err
+                    for err in errors
+                ),
+                msg=f"expected missing include_partitions error, got {errors}",
+            )
 
 
 if __name__ == "__main__":

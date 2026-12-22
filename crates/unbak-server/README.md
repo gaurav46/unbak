@@ -90,7 +90,10 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - `POST /api/pipelines`, `PATCH /api/pipelines/{id}`, and `PATCH /api/pipelines/{id}/schedule`
     (`pipelines:manage`) validate standard 5-field UTC cron expressions
     (`minute hour day-of-month month day-of-week`), rejecting malformed or unreachable schedules
-    with HTTP `400 Bad Request` and computing `next_run_at`.
+    with HTTP `400 Bad Request` and computing `next_run_at`. Operators can also duplicate existing
+    pipelines via `POST /api/pipelines/{id}/clone` (`pipelines:manage`, emitting `pipeline_created`)
+    and pause or resume schedules across multiple pipelines via `POST /api/pipelines/bulk-schedule`
+    (`pipelines:manage`, emitting `pipeline_updated`).
   - `unbak-server` spawns a background Tokio scheduler loop (`DEFAULT_SCHEDULER_TICK_INTERVAL = 15 s`)
     that evaluates due pipelines via `MetadataStore::evaluate_scheduled_pipelines`, enforces
     approved-policy governance, schema drift gates (`drift_policy`), and single-active-run overlap
@@ -219,8 +222,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres
   `FOR UPDATE SKIP LOCKED`), heartbeat renewal, expired-lease reclaim, and idempotent completion.
   - `GET /api/runs` (`catalog:read`) lists persisted runs ordered by `started_at DESC, id DESC` with
-    optional `pipeline_id` and `status` filters and clamped pagination (`limit` default `50` / max
+    optional `pipeline_id` and `status` filters, `include_partitions=false` to omit per-partition
+    rows from list responses (default `true`), and clamped pagination (`limit` default `50` / max
     `500`, `offset` default `0`).
+  - `POST /api/runs/{id}/retry-failed` (`runs:execute`) requeues failed partitions on an existing
+    run in place and broadcasts `run_updated`.
   - `RunPartition.error_detail` is sanitized and bounded on persistence via
     [`store::sanitize_error_detail`] (stripping control characters, scrubbing URI userinfo,
     `Bearer`/`Basic` tokens, `unbak_tok_`/`unbak_pqt_` tokens, and credential key-value pairs, and
@@ -256,17 +262,28 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     snapshots, pipelines, policies, or active (`pending`/`leased`) discovery jobs.
   - `POST /api/connections/test`, `POST /api/connections/{id}/test`, `POST /api/sinks/test`, and
     `POST /api/sinks/{id}/test` (`connections:manage`) run control-plane-only pre-flight validation
-    (`preflight_connection_probe` and `preflight_sink_probe`: configuration syntax, ADR 0008
-    inline-credential rejection, secret reference existence without unwrapping, and SSRF hostname
-    policy checks — never opening data-plane sockets or reading local filesystems) behind a bounded
-    concurrency semaphore (`DEFAULT_PROBE_MAX_CONCURRENCY = 8`, returning HTTP `429 Too Many
-    Requests` when saturated). When pre-flight passes, the server enqueues a `ProbeJob`, emits
+    (`preflight_connection_probe_for_user` and `preflight_sink_probe_for_user`: configuration
+    syntax, ADR 0008 inline-credential rejection, secret reference existence and credential purpose
+    validation without unwrapping, and SSRF hostname policy checks — never opening data-plane
+    sockets or reading local filesystems) behind a bounded concurrency semaphore
+    (`DEFAULT_PROBE_MAX_CONCURRENCY = 8`, returning HTTP `429 Too Many Requests` when saturated).
+    When pre-flight passes, the server enqueues a `ProbeJob`, emits
     `RealtimeEventKind::ProbeJobUpdated`, and long-polls for up to `DEFAULT_PROBE_LONG_POLL_TIMEOUT`
     (`5 s`) for an active worker to finish before returning a partial response containing `job_id`
     for follow-up via `GET /api/probe-jobs/{job_id}` (`connections:manage`). Workers execute live
     authenticated data-plane probes and report status via `/api/worker/probes/lease`,
     `/api/worker/probes/{job_id}/progress`, `/api/worker/probes/{job_id}/complete`, and
     `/api/worker/probes/{job_id}/fail` (`runs:execute`).
+  - **Probe secret hardening (ADR 0008):** only secrets whose `purpose` is in
+    `ALLOWED_CREDENTIAL_SECRET_PURPOSES` (`connection_credential`, `sink_credential`,
+    `backup_cert`, `connection_auth`) may be attached to connections, sinks, or probes (blocking
+    de-identification and signing keys). Attaching a secret to a draft probe
+    (`POST /api/connections/test`, `POST /api/sinks/test`) requires `keys:manage` unless the secret
+    is already bound to a saved connection or sink with the same kind and canonical target endpoint
+    (`extract_secret_target_binding`), and connection/sink updates that alter target-directing
+    fields (`target_endpoint_changed`) enforce the same `keys:manage` / target-binding rule.
+    `preflight_connection_probe_for_user` and `preflight_sink_probe_for_user` redact secret `name`
+    and `version` from step messages by default unless the caller holds `Permission::KeysRead`.
   - **Control-plane SSRF policy (`probes::ProbePolicy` & `--probe-allow-private-networks`):**
     unconditionally blocks cloud metadata (`169.254.169.254`/`fd00:ec2::254`), link-local,
     loopback, unspecified, multicast, broadcast, reserved, and IPv4-mapped/compatible IPv6
@@ -274,5 +291,14 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     unless `--probe-allow-private-networks` is set. On `unbak-server`,
     `--probe-allow-private-networks` governs control-plane pre-flight hostname checks and outbound
     notification webhooks; live data-plane probe egress is enforced independently on `unbak-worker`.
+- **Outbound notification channels & delivery retry (`notifications:manage`):**
+  - `GET` / `POST /api/notifications/channels`, `PATCH` / `DELETE /api/notifications/channels/{id}`,
+    `POST /api/notifications/channels/{id}/test`, `GET /api/notifications/deliveries`, and
+    `POST /api/notifications/deliveries/{id}/retry` manage scoped webhook/alert channels, test
+    delivery, inspect delivery history, and replay failed deliveries.
+  - Outbound test and retry requests (`POST /api/notifications/channels/{id}/test` and
+    `POST /api/notifications/deliveries/{id}/retry`) are bounded by `probe_semaphore` (returning
+    HTTP `429 Too Many Requests` when saturated), SSRF-checked against `ProbePolicy`, and recorded
+    in the signed audit log (including `notification.delivery.retry`).
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so
   `ui/` generates TypeScript types directly from the server contract.
