@@ -52,9 +52,12 @@ import type {
   Pipeline,
   PipelineScheduleStatus,
   PolicyColumnRule,
+  PolicyDefinition,
   PolicyEnvironment,
   PolicyPreviewRequest,
   PolicyPreviewResponse,
+  PolicyPrivacySummaryRequest,
+  PolicyPrivacySummaryResponse,
   PolicyVersionState,
   PqcEncryptedEnvelope,
   PreviewSamplePair,
@@ -63,6 +66,7 @@ import type {
   RealtimeEvent,
   RealtimeEventKind,
   RealtimeEventRouteContext,
+  RecommendedColumnRule,
   ResetPasswordRequest,
   ResolveSchemaChangeRequest,
   RetryFailedPartitionsRequest,
@@ -74,7 +78,9 @@ import type {
   RunPartition,
   SecretRef,
   SecretUsageRef,
+  SensitivityRecommendationGroup,
   StartRunRequest,
+  TablePrivacySummary,
   TestConnectionRequest,
   TestSinkRequest,
   UnmaskSampleRequest,
@@ -119,6 +125,7 @@ import {
   nextMockId,
   PERMISSION_CATALOG,
   pqcPublicKeysDto,
+  recommendedV1Action,
   resolveEffectivePermissions,
   toProfile,
   validatePolicyDefinition,
@@ -3557,6 +3564,7 @@ export const handlers: HttpHandler[] = [
                         table_ref: `${fallbackTable.schema_name}.${fallbackTable.table_name}`,
                         column_name: fallbackCol.name,
                         suggested_label: 'pii' as const,
+                        recommended_action: recommendedV1Action('pii'),
                         detector: 'pii.email',
                         score: 0.96,
                         match_rate: 0.98,
@@ -3624,7 +3632,14 @@ export const handlers: HttpHandler[] = [
     const includeSamples = caller.permissions.includes('samples:view_masked');
     return state.suggestions
       .filter((s) => s.snapshot_id === id)
-      .map((s) => (includeSamples ? s : { ...s, masked_samples: [] }));
+      .map((s) => {
+        const effectiveLabel = s.approved_classification?.label ?? s.suggested_label;
+        return {
+          ...s,
+          recommended_action: recommendedV1Action(effectiveLabel),
+          masked_samples: includeSamples ? s.masked_samples : [],
+        };
+      });
   }),
   route('post', '/classifications/{id}/review', async ({ request, params, caller }) => {
     requirePermission(caller, 'classifications:review');
@@ -4557,6 +4572,254 @@ export const handlers: HttpHandler[] = [
       audit_entry_id: auditEntryId,
     };
     return response;
+  }),
+
+  route('post', '/policies/{id}/privacy-summary', async ({ params, request, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const policy = state.policies.find((p) => p.id === params.id);
+    if (!policy) throw notFound('policy', params.id ?? '');
+    const body = await jsonBody<PolicyPrivacySummaryRequest>(request);
+
+    let snapshotId: string | null = null;
+    if (body.snapshot_id) {
+      const snap = state.snapshots.find((s) => s.id === body.snapshot_id);
+      if (!snap) throw notFound('snapshot', body.snapshot_id);
+      if (snap.connection_id !== policy.connection_id) {
+        throw validation(
+          `snapshot \`${body.snapshot_id}\` does not belong to policy connection \`${policy.connection_id}\``,
+        );
+      }
+      snapshotId = snap.id;
+    } else {
+      const connSnaps = state.snapshots
+        .filter((s) => s.connection_id === policy.connection_id)
+        .sort((a, b) => b.discovered_at.localeCompare(a.discovered_at));
+      snapshotId = connSnaps[0]?.id ?? null;
+    }
+
+    let resolvedDefinition: PolicyDefinition;
+    if (body.definition) {
+      resolvedDefinition = body.definition;
+    } else if (body.version != null) {
+      const ver = state.policyVersions.find(
+        (v) => v.policy_id === policy.id && v.version === body.version,
+      );
+      if (!ver) throw notFound('policy_version', `${policy.id}:v${body.version}`);
+      resolvedDefinition = ver.definition;
+    } else if (policy.latest_version > 0) {
+      const latestVer = state.policyVersions.find(
+        (v) => v.policy_id === policy.id && v.version === policy.latest_version,
+      );
+      resolvedDefinition = latestVer?.definition ?? { tables: [] };
+    } else {
+      resolvedDefinition = { tables: [] };
+    }
+
+    const catalog = snapshotId ? state.catalogs.get(snapshotId) : undefined;
+    const catalogTables = catalog?.tables ?? [];
+    const tableRules = new Map<
+      string,
+      Map<string, { action: ColumnAction; classification: ClassificationLabel | null }>
+    >();
+    for (const t of resolvedDefinition.tables) {
+      const colMap = new Map<
+        string,
+        { action: ColumnAction; classification: ClassificationLabel | null }
+      >();
+      for (const c of t.columns) {
+        colMap.set(c.column, { action: c.action, classification: c.classification ?? null });
+      }
+      tableRules.set(`${t.schema_name}.${t.table_name}`, colMap);
+    }
+
+    const bestSuggestionByCol = new Map<string, (typeof state.suggestions)[number]>();
+    if (snapshotId) {
+      const sorted = state.suggestions
+        .filter((s) => s.snapshot_id === snapshotId && s.status !== 'rejected')
+        .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+      for (const s of sorted) {
+        if (!bestSuggestionByCol.has(s.column_id)) {
+          bestSuggestionByCol.set(s.column_id, s);
+        }
+      }
+    }
+
+    const SEVERITY_RANK: Record<ClassificationLabel, number> = {
+      secret: 7,
+      'phi.direct': 6,
+      free_text_possible_phi: 5,
+      pii: 4,
+      'phi.quasi': 3,
+      confidential: 2,
+      public: 1,
+    };
+
+    const resolveMockRecommendedAction = (
+      label: ClassificationLabel,
+      logicalType: string,
+      colName: string,
+      env: PolicyEnvironment,
+    ): ColumnAction => {
+      const v1 = recommendedV1Action(label);
+      if (v1 === 'drop') return 'drop';
+      if (v1 === 'tokenize_or_fake') {
+        const lower = colName.trim().toLowerCase();
+        const prefersFake =
+          lower.includes('email') ||
+          lower.includes('first_name') ||
+          lower.includes('last_name') ||
+          lower.includes('full_name') ||
+          lower === 'name' ||
+          lower.endsWith('_name') ||
+          lower.includes('address') ||
+          lower.includes('street') ||
+          lower.includes('city');
+        return env === 'lower-env' && label === 'pii' && prefersFake ? 'fake' : 'tokenize';
+      }
+      if (v1 === 'generalize_or_date_shift') {
+        const lt = logicalType.trim().toLowerCase();
+        return lt.includes('date') || lt.includes('timestamp') || lt.includes('datetime')
+          ? 'date_shift'
+          : 'generalize';
+      }
+      if (v1 === 'review') return 'redact';
+      return 'keep';
+    };
+
+    let totalColumns = 0;
+    let atRiskColumns = 0;
+    let protectedColumns = 0;
+    let notSensitiveColumns = 0;
+    const tables: TablePrivacySummary[] = [];
+    const grouped = new Map<ClassificationLabel, RecommendedColumnRule[]>();
+
+    for (const tbl of catalogTables) {
+      const tableRef = `${tbl.schema_name}.${tbl.table_name}`;
+      const activeTable = tableRules.get(tableRef);
+      const included = activeTable !== undefined;
+      let tblTotal = 0;
+      let tblAtRisk = 0;
+      let tblProtected = 0;
+      let tblNotSensitive = 0;
+      const atRiskNames: string[] = [];
+
+      for (const col of tbl.columns) {
+        tblTotal += 1;
+        totalColumns += 1;
+        const bestSug = bestSuggestionByCol.get(col.id);
+        const activeRule = activeTable?.get(col.name);
+        const approvedLabel = (col.classification_label ?? null) as ClassificationLabel | null;
+        let effectiveLabel: ClassificationLabel | null = null;
+        let labelSource: 'approved' | 'suggested' | 'policy' = 'approved';
+        if (approvedLabel) {
+          effectiveLabel = approvedLabel;
+          labelSource = 'approved';
+        } else if (bestSug) {
+          effectiveLabel = bestSug.suggested_label;
+          labelSource = 'suggested';
+        } else if (activeRule?.classification) {
+          effectiveLabel = activeRule.classification;
+          labelSource = 'policy';
+        }
+
+        if (!effectiveLabel || effectiveLabel === 'public') {
+          tblNotSensitive += 1;
+          notSensitiveColumns += 1;
+          continue;
+        }
+
+        if (!included) {
+          tblProtected += 1;
+          protectedColumns += 1;
+          continue;
+        }
+
+        const currentAction = activeRule?.action ?? null;
+        if (currentAction === null || currentAction === 'keep') {
+          tblAtRisk += 1;
+          atRiskColumns += 1;
+          atRiskNames.push(col.name);
+          const v1Action = recommendedV1Action(effectiveLabel);
+          const recAction = resolveMockRecommendedAction(
+            effectiveLabel,
+            col.logical_type,
+            col.name,
+            policy.environment,
+          );
+          const item: RecommendedColumnRule = {
+            schema_name: tbl.schema_name,
+            table_name: tbl.table_name,
+            table_ref: tableRef,
+            column_name: col.name,
+            logical_type: col.logical_type,
+            label: effectiveLabel,
+            label_source: labelSource,
+            current_action: currentAction,
+            v1_action: v1Action,
+            recommended_action: recAction,
+            detector: bestSug?.detector ?? null,
+            confidence_score: bestSug?.score ?? null,
+            rationale: `${effectiveLabel} (${col.logical_type}) maps via v1 rule \`${v1Action}\` to \`${recAction}\` for ${policy.environment}`,
+          };
+          const bucket = grouped.get(effectiveLabel) ?? [];
+          bucket.push(item);
+          grouped.set(effectiveLabel, bucket);
+        } else {
+          tblProtected += 1;
+          protectedColumns += 1;
+        }
+      }
+
+      tables.push({
+        schema_name: tbl.schema_name,
+        table_name: tbl.table_name,
+        table_ref: tableRef,
+        included,
+        total_columns: tblTotal,
+        at_risk_columns: tblAtRisk,
+        protected_columns: tblProtected,
+        not_sensitive_columns: tblNotSensitive,
+        at_risk_column_names: atRiskNames,
+      });
+    }
+
+    const recommendationGroups: SensitivityRecommendationGroup[] = [...grouped.entries()]
+      .map(([label, items]) => {
+        items.sort(
+          (a, b) =>
+            a.table_ref.localeCompare(b.table_ref) || a.column_name.localeCompare(b.column_name),
+        );
+        return {
+          label,
+          v1_action: recommendedV1Action(label),
+          recommended_action: items[0]?.recommended_action ?? 'redact',
+          column_count: items.length,
+          items,
+        };
+      })
+      .sort(
+        (a, b) => SEVERITY_RANK[b.label] - SEVERITY_RANK[a.label] || a.label.localeCompare(b.label),
+      );
+
+    const pct = (count: number, total: number) =>
+      total === 0 ? 0 : Math.round((count / total) * 1000) / 10;
+
+    const summary: PolicyPrivacySummaryResponse = {
+      policy_id: policy.id,
+      snapshot_id: snapshotId,
+      environment: policy.environment,
+      total_columns: totalColumns,
+      at_risk_columns: atRiskColumns,
+      protected_columns: protectedColumns,
+      not_sensitive_columns: notSensitiveColumns,
+      at_risk_pct: pct(atRiskColumns, totalColumns),
+      protected_pct: pct(protectedColumns, totalColumns),
+      not_sensitive_pct: pct(notSensitiveColumns, totalColumns),
+      tables,
+      recommendation_groups: recommendationGroups,
+      total_recommendations: recommendationGroups.reduce((acc, g) => acc + g.column_count, 0),
+    };
+    return summary;
   }),
 
   // --- schema drift ledger --------------------------------------------------------------------

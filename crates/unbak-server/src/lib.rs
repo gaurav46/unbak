@@ -20,6 +20,7 @@ pub mod models;
 pub mod notifications;
 pub mod openapi;
 pub mod preview;
+pub mod privacy;
 pub mod probes;
 pub mod scheduler;
 pub mod sql;

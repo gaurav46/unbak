@@ -848,6 +848,31 @@ fn build_paths() -> Value {
         );
     }
     add("/api/policies/{id}/preview", json!({ "post": preview_op }));
+    let mut privacy_summary_op = op(
+        "getPolicyPrivacySummary",
+        "policies",
+        "Compute policy-wide Privacy Hub protection coverage counts, per-table risk counts, and grouped recommended column rules for a saved version or unsaved draft (catalog:read; never returns sample values)",
+        true,
+        json!([id_param.clone()]),
+        Some(req_body("PolicyPrivacySummaryRequest")),
+        "200",
+        ref_schema("PolicyPrivacySummaryResponse"),
+    );
+    if let Some(responses) = privacy_summary_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "413".to_owned(),
+            json!({
+                "description": "Payload Too Large (privacy summary request body exceeds 1 MiB limit; empty body)"
+            }),
+        );
+    }
+    add(
+        "/api/policies/{id}/privacy-summary",
+        json!({ "post": privacy_summary_op }),
+    );
     let mut create_pipeline_op = op(
         "createPipeline",
         "pipelines",
@@ -2428,7 +2453,7 @@ fn build_schemas() -> Value {
         "ClassificationSuggestion",
         json!({
             "type": "object",
-            "required": ["id", "snapshot_id", "column_id", "table_ref", "column_name", "suggested_label", "detector", "score", "evidence_hash", "masked_samples", "status"],
+            "required": ["id", "snapshot_id", "column_id", "table_ref", "column_name", "suggested_label", "recommended_action", "detector", "score", "evidence_hash", "masked_samples", "status"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "snapshot_id": { "type": "string", "format": "uuid" },
@@ -2436,6 +2461,7 @@ fn build_schemas() -> Value {
                 "table_ref": { "type": "string" },
                 "column_name": { "type": "string" },
                 "suggested_label": ref_schema("ClassificationLabel"),
+                "recommended_action": { "type": "string" },
                 "detector": { "type": "string" },
                 "score": { "type": "number" },
                 "match_rate": { "type": ["number", "null"] },
@@ -2892,6 +2918,137 @@ fn build_schemas() -> Value {
                 "table_name": { "type": "string" },
                 "columns": { "type": "array", "items": ref_schema("ColumnPreviewResult") },
                 "audit_entry_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "PolicyPrivacySummaryRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "definition": { "anyOf": [ref_schema("PolicyDefinition"), { "type": "null" }] },
+                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "version": { "type": ["integer", "null"], "minimum": 1 }
+            }
+        }),
+    );
+    add(
+        "TablePrivacySummary",
+        json!({
+            "type": "object",
+            "required": [
+                "schema_name",
+                "table_name",
+                "table_ref",
+                "included",
+                "total_columns",
+                "at_risk_columns",
+                "protected_columns",
+                "not_sensitive_columns",
+                "at_risk_column_names"
+            ],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "table_ref": { "type": "string" },
+                "included": { "type": "boolean" },
+                "total_columns": { "type": "integer", "minimum": 0 },
+                "at_risk_columns": { "type": "integer", "minimum": 0 },
+                "protected_columns": { "type": "integer", "minimum": 0 },
+                "not_sensitive_columns": { "type": "integer", "minimum": 0 },
+                "at_risk_column_names": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
+        "RecommendedColumnRule",
+        json!({
+            "type": "object",
+            "required": [
+                "schema_name",
+                "table_name",
+                "table_ref",
+                "column_name",
+                "logical_type",
+                "label",
+                "label_source",
+                "current_action",
+                "v1_action",
+                "recommended_action",
+                "detector",
+                "confidence_score",
+                "rationale"
+            ],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "table_ref": { "type": "string" },
+                "column_name": { "type": "string" },
+                "logical_type": { "type": "string" },
+                "label": ref_schema("ClassificationLabel"),
+                "label_source": { "type": "string", "enum": ["approved", "suggested", "policy"] },
+                "current_action": { "anyOf": [ref_schema("ColumnAction"), { "type": "null" }] },
+                "v1_action": { "type": "string" },
+                "recommended_action": ref_schema("ColumnAction"),
+                "detector": { "type": ["string", "null"] },
+                "confidence_score": { "type": ["number", "null"] },
+                "rationale": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "SensitivityRecommendationGroup",
+        json!({
+            "type": "object",
+            "required": [
+                "label",
+                "v1_action",
+                "recommended_action",
+                "column_count",
+                "items"
+            ],
+            "properties": {
+                "label": ref_schema("ClassificationLabel"),
+                "v1_action": { "type": "string" },
+                "recommended_action": ref_schema("ColumnAction"),
+                "column_count": { "type": "integer", "minimum": 0 },
+                "items": { "type": "array", "items": ref_schema("RecommendedColumnRule") }
+            }
+        }),
+    );
+    add(
+        "PolicyPrivacySummaryResponse",
+        json!({
+            "type": "object",
+            "required": [
+                "policy_id",
+                "snapshot_id",
+                "environment",
+                "total_columns",
+                "at_risk_columns",
+                "protected_columns",
+                "not_sensitive_columns",
+                "at_risk_pct",
+                "protected_pct",
+                "not_sensitive_pct",
+                "tables",
+                "recommendation_groups",
+                "total_recommendations"
+            ],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "environment": ref_schema("PolicyEnvironment"),
+                "total_columns": { "type": "integer", "minimum": 0 },
+                "at_risk_columns": { "type": "integer", "minimum": 0 },
+                "protected_columns": { "type": "integer", "minimum": 0 },
+                "not_sensitive_columns": { "type": "integer", "minimum": 0 },
+                "at_risk_pct": { "type": "number" },
+                "protected_pct": { "type": "number" },
+                "not_sensitive_pct": { "type": "number" },
+                "tables": { "type": "array", "items": ref_schema("TablePrivacySummary") },
+                "recommendation_groups": { "type": "array", "items": ref_schema("SensitivityRecommendationGroup") },
+                "total_recommendations": { "type": "integer", "minimum": 0 }
             }
         }),
     );

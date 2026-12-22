@@ -1231,6 +1231,16 @@ pub trait MetadataStore: Send + Sync {
         req: &crate::models::PolicyPreviewRequest,
     ) -> Result<crate::preview::PolicyPreviewContext>;
 
+    /// Compute policy-wide Privacy Hub coverage metrics and grouped recommended column rules
+    /// for either an unsaved draft `PolicyDefinition` or a saved `PolicyVersion`.
+    ///
+    /// Never accesses or returns raw or unmasked sample values.
+    async fn compute_policy_privacy_summary(
+        &self,
+        policy_id: Uuid,
+        req: &crate::models::PolicyPrivacySummaryRequest,
+    ) -> Result<crate::models::PolicyPrivacySummaryResponse>;
+
     /// List all pipelines.
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>>;
 

@@ -1665,6 +1665,8 @@ pub struct ClassificationSuggestion {
     pub column_name: String,
     /// Suggested sensitivity label.
     pub suggested_label: ClassificationLabel,
+    /// Recommended v1 policy action from `unbak_classify::recommended_v1_action`.
+    pub recommended_action: String,
     /// Detector or profiler name.
     pub detector: String,
     /// Confidence score in `[0.0, 1.0]`.
@@ -2305,6 +2307,123 @@ pub struct PolicyPreviewResponse {
     pub columns: Vec<ColumnPreviewResult>,
     /// Hash-chained audit entry ID recorded when `use_unmasked` accessed stored unmasked samples.
     pub audit_entry_id: Option<Uuid>,
+}
+
+/// Request body for `POST /api/policies/{id}/privacy-summary`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyPrivacySummaryRequest {
+    /// Optional unsaved draft policy definition to evaluate instead of a saved policy version.
+    #[serde(default)]
+    pub definition: Option<PolicyDefinition>,
+    /// Optional snapshot ID override (defaults to the latest discovered snapshot for the policy connection).
+    #[serde(default)]
+    pub snapshot_id: Option<Uuid>,
+    /// Optional saved policy version number to evaluate when `definition` is omitted (defaults to latest version).
+    #[serde(default)]
+    pub version: Option<u32>,
+}
+
+/// Per-table protection coverage breakdown returned by `POST /api/policies/{id}/privacy-summary`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TablePrivacySummary {
+    /// Source schema name (for example `"dbo"`).
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Schema-qualified table reference (`"schema.table"`).
+    pub table_ref: String,
+    /// Whether the table is currently included in the policy allow-list.
+    pub included: bool,
+    /// Total catalog columns in the table.
+    pub total_columns: u32,
+    /// Number of sensitive columns left on `keep` or missing in this included table.
+    pub at_risk_columns: u32,
+    /// Number of sensitive columns protected by a non-`keep` action (or excluded table).
+    pub protected_columns: u32,
+    /// Number of public or unclassified columns.
+    pub not_sensitive_columns: u32,
+    /// Column names currently At-Risk in this table.
+    pub at_risk_column_names: Vec<String>,
+}
+
+/// A single recommended column rule for an unprotected sensitive column.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RecommendedColumnRule {
+    /// Source schema name.
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Schema-qualified table reference (`"schema.table"`).
+    pub table_ref: String,
+    /// Column name.
+    pub column_name: String,
+    /// Canonical `unbak-types` logical type string.
+    pub logical_type: String,
+    /// Effective sensitivity classification label.
+    pub label: ClassificationLabel,
+    /// Provenance of the effective label (`"approved"`, `"suggested"`, or `"policy"`).
+    pub label_source: String,
+    /// Current active policy action (`None` if column rule is missing, `Some(ColumnAction::Keep)` if kept).
+    pub current_action: Option<ColumnAction>,
+    /// Canonical v1 recommendation category from `unbak_classify::recommended_v1_action`.
+    pub v1_action: String,
+    /// Concrete proposed [`ColumnAction`] resolved for this column's type and policy environment.
+    pub recommended_action: ColumnAction,
+    /// Detector or profiler identifier when backed by a classification suggestion.
+    pub detector: Option<String>,
+    /// Detector confidence score in `[0.0, 1.0]`, if backed by a classification suggestion.
+    pub confidence_score: Option<f64>,
+    /// Non-sensitive human-readable rationale explaining the proposed action.
+    pub rationale: String,
+}
+
+/// Group of recommended column rules sharing a sensitivity label.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SensitivityRecommendationGroup {
+    /// Sensitivity label shared by all items in this group.
+    pub label: ClassificationLabel,
+    /// Canonical v1 recommendation category from `unbak_classify::recommended_v1_action`.
+    pub v1_action: String,
+    /// Default concrete [`ColumnAction`] for this group.
+    pub recommended_action: ColumnAction,
+    /// Number of recommended columns in this group.
+    pub column_count: u32,
+    /// Individual recommended column rules sorted by `(table_ref, column_name)`.
+    pub items: Vec<RecommendedColumnRule>,
+}
+
+/// Policy-wide Privacy Hub coverage summary and grouped rule recommendations returned by
+/// `POST /api/policies/{id}/privacy-summary`.
+///
+/// Never contains raw or unmasked sample cell values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PolicyPrivacySummaryResponse {
+    /// Target policy ID.
+    pub policy_id: Uuid,
+    /// Resolved snapshot ID used for catalog metadata and classifications, if any.
+    pub snapshot_id: Option<Uuid>,
+    /// Policy environment governing action recommendations.
+    pub environment: PolicyEnvironment,
+    /// Total catalog columns evaluated across the resolved snapshot.
+    pub total_columns: u32,
+    /// Sensitive columns in included tables with action `keep` or missing rule.
+    pub at_risk_columns: u32,
+    /// Sensitive columns protected by a non-`keep` action or excluded table.
+    pub protected_columns: u32,
+    /// Public or unclassified columns.
+    pub not_sensitive_columns: u32,
+    /// Percentage of total columns currently At-Risk (`0.0..=100.0`).
+    pub at_risk_pct: f64,
+    /// Percentage of total columns currently Protected (`0.0..=100.0`).
+    pub protected_pct: f64,
+    /// Percentage of total columns that are Not Sensitive (`0.0..=100.0`).
+    pub not_sensitive_pct: f64,
+    /// Per-table protection coverage breakdown.
+    pub tables: Vec<TablePrivacySummary>,
+    /// Unprotected sensitive column recommendations grouped by sensitivity label.
+    pub recommendation_groups: Vec<SensitivityRecommendationGroup>,
+    /// Total count of recommended column rules across all groups.
+    pub total_recommendations: u32,
 }
 
 /// Pipeline schema-drift execution gate policy.

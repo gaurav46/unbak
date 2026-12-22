@@ -3651,6 +3651,10 @@ impl InMemoryStore {
                     table_ref: reported.table_ref,
                     column_name: reported.column_name,
                     suggested_label: reported.suggested_label,
+                    recommended_action: unbak_classify::recommended_v1_action(
+                        reported.suggested_label,
+                    )
+                    .to_owned(),
                     detector: reported.detector,
                     score: reported.score.clamp(0.0, 1.0),
                     match_rate: reported.match_rate.map(|r| r.clamp(0.0, 1.0)),
@@ -5964,6 +5968,8 @@ impl MetadataStore for InMemoryStore {
             table_ref: suggestion.table_ref,
             column_name: suggestion.column_name,
             suggested_label: suggestion.suggested_label,
+            recommended_action: unbak_classify::recommended_v1_action(suggestion.suggested_label)
+                .to_owned(),
             detector: suggestion.detector,
             score: suggestion.score,
             match_rate: suggestion.match_rate,
@@ -5995,25 +6001,35 @@ impl MetadataStore for InMemoryStore {
                 entries
                     .iter()
                     .filter_map(|(_, _, suggestion_id)| guard.suggestions.get(suggestion_id))
-                    .map(|s| ClassificationSuggestion {
-                        id: s.id,
-                        snapshot_id: s.snapshot_id,
-                        column_id: s.column_id,
-                        table_ref: s.table_ref.clone(),
-                        column_name: s.column_name.clone(),
-                        suggested_label: s.suggested_label,
-                        detector: s.detector.clone(),
-                        score: s.score,
-                        match_rate: s.match_rate,
-                        evidence_hash: s.evidence_hash.clone(),
-                        masked_samples: if include_masked_samples {
-                            s.masked_samples.clone()
-                        } else {
-                            Vec::new()
-                        },
-                        status: s.status,
-                        approved_classification: guard
-                            .latest_classification_for_column(s.column_id),
+                    .map(|s| {
+                        let approved_classification =
+                            guard.latest_classification_for_column(s.column_id);
+                        let effective_label = approved_classification
+                            .as_ref()
+                            .map_or(s.suggested_label, |rec| rec.label);
+                        ClassificationSuggestion {
+                            id: s.id,
+                            snapshot_id: s.snapshot_id,
+                            column_id: s.column_id,
+                            table_ref: s.table_ref.clone(),
+                            column_name: s.column_name.clone(),
+                            suggested_label: s.suggested_label,
+                            recommended_action: unbak_classify::recommended_v1_action(
+                                effective_label,
+                            )
+                            .to_owned(),
+                            detector: s.detector.clone(),
+                            score: s.score,
+                            match_rate: s.match_rate,
+                            evidence_hash: s.evidence_hash.clone(),
+                            masked_samples: if include_masked_samples {
+                                s.masked_samples.clone()
+                            } else {
+                                Vec::new()
+                            },
+                            status: s.status,
+                            approved_classification,
+                        }
                     })
                     .collect()
             })
@@ -7644,6 +7660,113 @@ impl MetadataStore for InMemoryStore {
             column_samples,
             audit_entry_id,
         })
+    }
+
+    async fn compute_policy_privacy_summary(
+        &self,
+        policy_id: Uuid,
+        req: &crate::models::PolicyPrivacySummaryRequest,
+    ) -> Result<crate::models::PolicyPrivacySummaryResponse> {
+        let guard = self.read()?;
+        let policy = guard
+            .policies
+            .get(&policy_id)
+            .ok_or(ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            })?;
+
+        let snapshot_id = match req.snapshot_id {
+            Some(sid) => {
+                let Some(snap) = guard.snapshots.get(&sid) else {
+                    return Err(ServerError::NotFound {
+                        resource: "snapshot",
+                        id: sid.to_string(),
+                    });
+                };
+                if snap.connection_id != policy.connection_id {
+                    return Err(ServerError::Validation(format!(
+                        "snapshot `{sid}` does not belong to policy connection `{}`",
+                        policy.connection_id
+                    )));
+                }
+                Some(sid)
+            }
+            None => guard.latest_snapshot_id_for_connection(policy.connection_id),
+        };
+
+        let resolved_definition = if let Some(ref draft) = req.definition {
+            draft.clone()
+        } else if let Some(ver) = req.version {
+            guard
+                .policy_versions
+                .get(&(policy_id, ver))
+                .map(|pv| pv.definition.clone())
+                .ok_or(ServerError::NotFound {
+                    resource: "policy_version",
+                    id: format!("{policy_id}:v{ver}"),
+                })?
+        } else if policy.latest_version > 0 {
+            guard
+                .policy_versions
+                .get(&(policy_id, policy.latest_version))
+                .map(|pv| pv.definition.clone())
+                .unwrap_or(crate::models::PolicyDefinition { tables: Vec::new() })
+        } else {
+            crate::models::PolicyDefinition { tables: Vec::new() }
+        };
+
+        let catalog_tables: &[CatalogTableDto] = snapshot_id
+            .and_then(|sid| guard.catalog_tables.get(&sid))
+            .map_or(&[], |tables| tables.as_slice());
+
+        let mut approved_labels: BTreeMap<Uuid, ClassificationLabel> = BTreeMap::new();
+        for table in catalog_tables {
+            for col in &table.columns {
+                if let Some(approved) = guard.latest_classification_for_column(col.id) {
+                    approved_labels.insert(col.id, approved.label);
+                }
+            }
+        }
+
+        // Collect only suggestion metadata (never sample values) for the resolved snapshot.
+        let suggestions: Vec<ClassificationSuggestion> = snapshot_id
+            .and_then(|sid| guard.suggestions_by_snapshot.get(&sid))
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|(_, _, sug_id)| guard.suggestions.get(sug_id))
+                    .map(|s| ClassificationSuggestion {
+                        id: s.id,
+                        snapshot_id: s.snapshot_id,
+                        column_id: s.column_id,
+                        table_ref: s.table_ref.clone(),
+                        column_name: s.column_name.clone(),
+                        suggested_label: s.suggested_label,
+                        recommended_action: s.recommended_action.clone(),
+                        detector: s.detector.clone(),
+                        score: s.score,
+                        match_rate: s.match_rate,
+                        evidence_hash: s.evidence_hash.clone(),
+                        masked_samples: Vec::new(),
+                        status: s.status,
+                        approved_classification: None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(crate::privacy::compute_policy_privacy_summary(
+            &crate::privacy::PolicyPrivacySummaryInput {
+                policy_id,
+                snapshot_id,
+                environment: policy.environment,
+                definition: &resolved_definition,
+                catalog_tables,
+                approved_labels: &approved_labels,
+                suggestions: &suggestions,
+            },
+        ))
     }
 
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>> {

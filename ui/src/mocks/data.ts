@@ -1094,6 +1094,23 @@ export interface MockState {
   auditCount: number;
 }
 
+export function recommendedV1Action(label: ClassificationLabel): string {
+  switch (label) {
+    case 'secret':
+    case 'free_text_possible_phi':
+      return 'drop';
+    case 'phi.direct':
+    case 'pii':
+      return 'tokenize_or_fake';
+    case 'phi.quasi':
+      return 'generalize_or_date_shift';
+    case 'confidential':
+      return 'review';
+    case 'public':
+      return 'keep';
+  }
+}
+
 function buildSuggestions(
   snapshotId: string,
   catalog: MockCatalog,
@@ -1114,6 +1131,7 @@ function buildSuggestions(
       table_ref: seed.table,
       column_name: seed.column,
       suggested_label: seed.label,
+      recommended_action: recommendedV1Action(seed.label),
       detector: seed.detector,
       score: seed.score,
       match_rate: seed.matchRate,
