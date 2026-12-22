@@ -19,6 +19,14 @@ export interface WorkerHubOptions {
   maxReconnectDelayMs?: number;
   /** Number of consecutive unacknowledged `port_ping` ticks before a silent tab port is pruned. */
   maxMissedPortPongs?: number;
+  /** Number of consecutive pre-open WebSocket closures before probing REST reachability. */
+  maxPreOpenFailures?: number;
+  /**
+   * Optional REST reachability probe invoked after `maxPreOpenFailures` consecutive pre-open
+   * WebSocket closures to distinguish an origin/proxy block (REST responds) from an unreachable
+   * server.
+   */
+  checkRestReachable?: (wsUrl: string, token: string) => Promise<boolean>;
 }
 
 interface SessionChannel {
@@ -32,6 +40,9 @@ interface SessionChannel {
   socket: WebSocketLike | null;
   state: RealtimeConnectionState;
   reconnectAttempt: number;
+  consecutivePreOpenFailures: number;
+  restProbeSeq: number;
+  checkingRest: boolean;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   heartbeatTimer: ReturnType<typeof setInterval> | null;
   closedIntentionally: boolean;
@@ -41,6 +52,47 @@ const DEFAULT_HEARTBEAT_MS = 25_000;
 const DEFAULT_BASE_RECONNECT_MS = 1_000;
 const DEFAULT_MAX_RECONNECT_MS = 15_000;
 const DEFAULT_MAX_MISSED_PORT_PONGS = 2;
+const DEFAULT_MAX_PRE_OPEN_FAILURES = 3;
+
+function buildRestProbeUrl(wsUrl: string): string | null {
+  try {
+    const parsed = new URL(wsUrl);
+    if (parsed.protocol === 'ws:') {
+      parsed.protocol = 'http:';
+    } else if (parsed.protocol === 'wss:') {
+      parsed.protocol = 'https:';
+    } else if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    parsed.pathname = parsed.pathname.replace(/\/events\/ws\/?$/, '/auth/me');
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+async function defaultCheckRestReachable(wsUrl: string, token: string): Promise<boolean> {
+  if (typeof fetch !== 'function') return false;
+  const probeUrl = buildRestProbeUrl(wsUrl);
+  if (!probeUrl) return false;
+  try {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const response = await fetch(probeUrl, {
+      method: 'GET',
+      headers,
+      credentials: 'same-origin',
+      cache: 'no-store',
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * User-keyed WebSocket multiplexer that runs inside `sharedWorker.ts` (sharing one WebSocket
@@ -55,6 +107,8 @@ export class SharedWorkerHub {
   private readonly baseReconnectDelayMs: number;
   private readonly maxReconnectDelayMs: number;
   private readonly maxMissedPortPongs: number;
+  private readonly maxPreOpenFailures: number;
+  private readonly checkRestReachable: (wsUrl: string, token: string) => Promise<boolean>;
 
   private readonly channels = new Map<string, SessionChannel>();
   private readonly portSession = new Map<PortLike, string>();
@@ -69,6 +123,11 @@ export class SharedWorkerHub {
       1,
       options.maxMissedPortPongs ?? DEFAULT_MAX_MISSED_PORT_PONGS,
     );
+    this.maxPreOpenFailures = Math.max(
+      1,
+      options.maxPreOpenFailures ?? DEFAULT_MAX_PRE_OPEN_FAILURES,
+    );
+    this.checkRestReachable = options.checkRestReachable ?? defaultCheckRestReachable;
   }
 
   /** Attach a browser tab's `MessagePort` (or an in-process port in direct-WS fallback mode). */
@@ -107,6 +166,9 @@ export class SharedWorkerHub {
       case 'connect':
         this.connectPort(port, message.sessionKey, message.wsUrl, message.token);
         break;
+      case 'retry':
+        this.retryPort(port);
+        break;
       case 'disconnect':
       case 'port_closing':
         this.detachPort(port);
@@ -140,6 +202,9 @@ export class SharedWorkerHub {
         socket: null,
         state: 'connecting',
         reconnectAttempt: 0,
+        consecutivePreOpenFailures: 0,
+        restProbeSeq: 0,
+        checkingRest: false,
         reconnectTimer: null,
         heartbeatTimer: null,
         closedIntentionally: false,
@@ -170,9 +235,39 @@ export class SharedWorkerHub {
       transport: this.transport,
     });
 
-    if (!channel.socket && channel.reconnectTimer === null) {
+    if (
+      !channel.socket &&
+      channel.reconnectTimer === null &&
+      channel.state !== 'blocked' &&
+      !channel.checkingRest
+    ) {
       this.openSocket(channel);
     }
+  }
+
+  private retryPort(port: PortLike): void {
+    const sessionKey = this.portSession.get(port);
+    if (!sessionKey) return;
+    const channel = this.channels.get(sessionKey);
+    if (!channel || channel.closedIntentionally || channel.ports.size === 0) return;
+
+    channel.restProbeSeq += 1;
+    channel.checkingRest = false;
+    channel.consecutivePreOpenFailures = 0;
+    channel.reconnectAttempt = 0;
+    this.clearTimers(channel);
+
+    if (channel.socket) {
+      const oldSocket = channel.socket;
+      channel.socket = null;
+      try {
+        oldSocket.close(1000, 'client retry');
+      } catch {
+        // Socket may already be closing or closed.
+      }
+    }
+
+    this.openSocket(channel);
   }
 
   private detachPort(port: PortLike): void {
@@ -216,13 +311,17 @@ export class SharedWorkerHub {
     try {
       ws = this.createWebSocket(channel.wsUrl);
     } catch {
-      this.scheduleReconnect(channel);
+      channel.consecutivePreOpenFailures += 1;
+      this.handlePreOpenFailure(channel);
       return;
     }
     channel.socket = ws;
+    let opened = false;
 
     ws.onopen = () => {
       if (channel.socket !== ws || channel.closedIntentionally) return;
+      opened = true;
+      channel.consecutivePreOpenFailures = 0;
       // In-band ML-DSA-65 bearer authentication (zero bearer tokens in URL query parameters).
       const authFrame: WsClientFrame = { type: 'auth', token: channel.token };
       ws.send(JSON.stringify(authFrame));
@@ -260,8 +359,56 @@ export class SharedWorkerHub {
         return;
       }
 
+      if (!opened) {
+        channel.consecutivePreOpenFailures += 1;
+        this.handlePreOpenFailure(channel);
+        return;
+      }
+
+      channel.consecutivePreOpenFailures = 0;
       this.scheduleReconnect(channel);
     };
+  }
+
+  private handlePreOpenFailure(channel: SessionChannel): void {
+    if (channel.closedIntentionally || channel.ports.size === 0) return;
+    if (channel.consecutivePreOpenFailures < this.maxPreOpenFailures) {
+      this.scheduleReconnect(channel);
+      return;
+    }
+
+    const seq = ++channel.restProbeSeq;
+    channel.checkingRest = true;
+    void this.checkRestReachable(channel.wsUrl, channel.token)
+      .then((restReachable) => {
+        if (
+          channel.closedIntentionally ||
+          channel.ports.size === 0 ||
+          this.channels.get(channel.sessionKey) !== channel ||
+          channel.restProbeSeq !== seq
+        ) {
+          return;
+        }
+        channel.checkingRest = false;
+        if (restReachable) {
+          this.clearTimers(channel);
+          this.setChannelState(channel, 'blocked');
+          return;
+        }
+        this.scheduleReconnect(channel);
+      })
+      .catch(() => {
+        if (
+          channel.closedIntentionally ||
+          channel.ports.size === 0 ||
+          this.channels.get(channel.sessionKey) !== channel ||
+          channel.restProbeSeq !== seq
+        ) {
+          return;
+        }
+        channel.checkingRest = false;
+        this.scheduleReconnect(channel);
+      });
   }
 
   private handleChannelUnauthorized(channel: SessionChannel, reason: string): void {
@@ -309,6 +456,9 @@ export class SharedWorkerHub {
     channel.activeTokenPort = nextPort;
     channel.token = nextToken;
     channel.reconnectAttempt = 0;
+    channel.consecutivePreOpenFailures = 0;
+    channel.restProbeSeq += 1;
+    channel.checkingRest = false;
     this.openSocket(channel);
   }
 
@@ -390,6 +540,8 @@ export class SharedWorkerHub {
 
   private teardownChannel(channel: SessionChannel): void {
     channel.closedIntentionally = true;
+    channel.restProbeSeq += 1;
+    channel.checkingRest = false;
     this.clearTimers(channel);
     if (channel.socket) {
       const sock = channel.socket;

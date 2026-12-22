@@ -53,6 +53,7 @@ while IFS= read -r -d '' path; do
         .github/CODEOWNERS \
         | .github/scripts/check_doc_sync.py \
         | ui/src/screens/* \
+        | ui/vite.config.ts \
         | crates/unbak-core/src/classification.rs \
         | crates/unbak-server/src/main.rs \
         | crates/unbak-server/src/models.rs \
@@ -110,7 +111,7 @@ if [ "$check_ui" -eq 1 ]; then
     fi
     if ! (cd ui && npm run lint); then
         echo "pre-commit: UI lint check failed." >&2
-        echo "Fix lint errors and re-verify with: (cd ui && npm run lint)" >&2
+        echo "Fix lint errors and warnings and re-verify with: (cd ui && npm run lint)" >&2
         exit 1
     fi
 fi

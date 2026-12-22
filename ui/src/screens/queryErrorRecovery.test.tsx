@@ -469,7 +469,7 @@ describe('Secondary query error recovery and retry controls', () => {
     await screen.findByText('v3');
     await user.click(await screen.findByRole('button', { name: /^preview mrn$/i }));
 
-    const drawer = await screen.findByRole('complementary', { name: /column preview/i });
+    const drawer = await screen.findByRole('dialog', { name: /column preview/i });
     const errorBanner = await within(drawer).findByTestId('column-preview-error');
     expect(errorBanner).toHaveAttribute('role', 'alert');
     expect(errorBanner).toHaveTextContent('Unable to load column preview.');

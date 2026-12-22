@@ -446,6 +446,71 @@ describe('ApprovalsScreen', () => {
     expect(new URLSearchParams(window.location.search).get('policyId')).toBe(POLICY_CLINICAL);
   });
 
+  it('announces verification hash copy success and failure via the polite live announcer', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
+    renderAppAs('morgan.approver', 'approvals');
+
+    const peer = await screen.findByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 3/i,
+    });
+
+    const auditToggle = within(peer).getByRole('button', { name: /audit details/i });
+    await user.click(auditToggle);
+
+    const copyHashBtn = within(peer).getByRole('button', { name: /copy hash/i });
+    await user.click(copyHashBtn);
+
+    expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/^fnv1a:/));
+    expect(within(peer).getByRole('button', { name: /^copied$/i })).toBeInTheDocument();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /copied verification hash for lower-env clinical de-id v3/i,
+    );
+  });
+
+  it('announces an error and keeps Copy hash unchanged when clipboard write fails or is unavailable', async () => {
+    const user = userEvent.setup();
+    const writeText = vi
+      .spyOn(navigator.clipboard, 'writeText')
+      .mockRejectedValue(new DOMException('Permission denied', 'NotAllowedError'));
+    renderAppAs('morgan.approver', 'approvals');
+
+    const peer = await screen.findByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 3/i,
+    });
+
+    await user.click(within(peer).getByRole('button', { name: /audit details/i }));
+
+    const copyHashBtn = within(peer).getByRole('button', { name: /copy hash/i });
+    await user.click(copyHashBtn);
+
+    expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/^fnv1a:/));
+    expect(within(peer).getByRole('button', { name: /copy hash/i })).toBeInTheDocument();
+    expect(within(peer).queryByRole('button', { name: /^copied$/i })).not.toBeInTheDocument();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /unable to copy verification hash\./i,
+    );
+
+    // Also verify missing navigator.clipboard (e.g. non-secure HTTP context) announces failure.
+    const originalDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
+    try {
+      await user.click(within(peer).getByRole('button', { name: /copy hash/i }));
+      expect(within(peer).getByRole('button', { name: /copy hash/i })).toBeInTheDocument();
+      expect(within(peer).queryByRole('button', { name: /^copied$/i })).not.toBeInTheDocument();
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+        /unable to copy verification hash\./i,
+      );
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(navigator, 'clipboard', originalDescriptor);
+      }
+    }
+  });
+
   it('shows resolved author/approver names without calling /api/users, formats timestamps, and hides hash inside Audit details', async () => {
     const user = userEvent.setup();
     const userGets: string[] = [];
@@ -621,6 +686,232 @@ describe('ApprovalsScreen', () => {
     expect(within(card).getByText(/redact/i)).toBeInTheDocument();
   });
 
+  it('guards previous baseline loading and HTTP 500 error with QueryErrorBanner, retry recovery, and approved fallback', async () => {
+    const user = userEvent.setup();
+    const policyId = '00000000-0000-4000-8008-000000000078';
+    const policyObj: Policy = {
+      id: policyId,
+      name: 'Resubmitted Policy Error Case',
+      description: 'v1 approved, v2 rejected, v3 in review',
+      environment: 'lower-env',
+      target_mode: 'raw',
+      connection_id: '00000000-0000-4000-8002-000000000001',
+      sink_id: '00000000-0000-4000-8003-000000000001',
+      latest_version: 3,
+      latest_version_state: 'in_review',
+      latest_approved_version: 1,
+      created_by: '00000000-0000-4000-8001-000000000002',
+      created_at: '2026-11-10T09:00:00Z',
+    };
+
+    const mkExport = (
+      ver: number,
+      state: 'approved' | 'rejected' | 'in_review',
+      action: 'redact' | 'null' | 'generalize',
+    ) => ({
+      export_version: '1',
+      policy: policyObj,
+      version: {
+        id: `00000000-0000-4000-8009-00000000008${ver}`,
+        policy_id: policyId,
+        version: ver,
+        state,
+        author_id: '00000000-0000-4000-8001-000000000002',
+        author_display_name: 'Alex Steward',
+        author_username: 'alex.steward',
+        definition: {
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              columns: [{ column: 'zip_code', classification: 'phi.quasi', action }],
+              rows: [],
+            },
+          ],
+        },
+        definition_hash: `hash-err-v${ver}`,
+        created_at: `2026-12-0${ver}T09:00:00Z`,
+        submitted_at: `2026-12-0${ver}T10:00:00Z`,
+        finalized_at: state === 'in_review' ? null : `2026-12-0${ver}T11:00:00Z`,
+      },
+      approvals: [],
+    });
+
+    let shouldFailV2 = true;
+    let firstV2Blocked = false;
+    let resolveFirstV2!: () => void;
+    let resolveRetryV2!: () => void;
+
+    server.use(
+      http.get(`${API_BASE}/approvals/queue`, () =>
+        HttpResponse.json([
+          {
+            policy: policyObj,
+            current: mkExport(3, 'in_review', 'null'),
+            previous: mkExport(1, 'approved', 'generalize'),
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/policies/${policyId}/export`, async ({ request }) => {
+        const ver = Number(new URL(request.url).searchParams.get('version') ?? '3');
+        if (ver === 1) return HttpResponse.json(mkExport(1, 'approved', 'generalize'));
+        if (ver === 2) {
+          if (shouldFailV2) {
+            if (!firstV2Blocked) {
+              firstV2Blocked = true;
+              await new Promise<void>((r) => {
+                resolveFirstV2 = r;
+              });
+            }
+            return HttpResponse.json({ error: 'Internal server error' }, { status: 500 });
+          }
+          await new Promise<void>((r) => {
+            resolveRetryV2 = r;
+          });
+          return HttpResponse.json(mkExport(2, 'rejected', 'redact'));
+        }
+        return HttpResponse.json(mkExport(3, 'in_review', 'null'));
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'approvals');
+    const card = await screen.findByRole('article', {
+      name: /approval review for Resubmitted Policy Error Case version 3/i,
+    });
+
+    expect(within(card).getByText('Diff v1 → v3')).toBeInTheDocument();
+    expect(
+      within(card).getByRole('tab', { name: 'Changes vs approved v1 (1)' }),
+    ).toBeInTheDocument();
+
+    // 1. Pending loading state: header and tab stay stable, no "Initial version" or fabricated table.
+    await user.click(within(card).getByRole('button', { name: /v2 \(previous\)/i }));
+    expect(await within(card).findByText('Loading v2 for comparison…')).toBeInTheDocument();
+    expect(within(card).getByText('Diff v2 → v3')).toBeInTheDocument();
+    expect(within(card).queryByText(/initial version/i)).not.toBeInTheDocument();
+    expect(within(card).getByRole('tab', { name: 'Changes vs v2' })).toBeInTheDocument();
+    expect(within(card).queryByRole('table')).not.toBeInTheDocument();
+
+    // 2. HTTP 500 error state: shows QueryErrorBanner, suppresses fabricated diff table.
+    resolveFirstV2();
+    const alert = await within(card).findByRole('alert');
+    expect(alert).toHaveTextContent('Unable to load v2 for comparison.');
+    expect(alert).toHaveTextContent(/request failed with status 500/i);
+    expect(within(card).getByText('Diff v2 → v3')).toBeInTheDocument();
+    expect(within(card).queryByText(/initial version/i)).not.toBeInTheDocument();
+    expect(within(card).getByRole('tab', { name: 'Changes vs v2' })).toBeInTheDocument();
+    expect(within(card).queryByRole('table')).not.toBeInTheDocument();
+
+    // 3. Clicking Retry keeps header/tab stable while refetching, then recovers on success.
+    shouldFailV2 = false;
+    await user.click(within(card).getByRole('button', { name: /^retry$/i }));
+
+    expect(await within(card).findByText('Loading v2 for comparison…')).toBeInTheDocument();
+    expect(within(card).getByText('Diff v2 → v3')).toBeInTheDocument();
+    expect(within(card).getByRole('tab', { name: 'Changes vs v2' })).toBeInTheDocument();
+    expect(within(card).queryByRole('table')).not.toBeInTheDocument();
+
+    resolveRetryV2();
+    expect(await within(card).findByRole('table')).toBeInTheDocument();
+    expect(within(card).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(card).getByText('Diff v2 → v3')).toBeInTheDocument();
+    expect(within(card).getByRole('tab', { name: 'Changes vs v2 (1)' })).toBeInTheDocument();
+    expect(within(card).getByText(/redact/i)).toBeInTheDocument();
+  });
+
+  it('clears previous baseline error immediately when switching back to the approved baseline', async () => {
+    const user = userEvent.setup();
+    const policyId = '00000000-0000-4000-8008-000000000079';
+    const policyObj: Policy = {
+      id: policyId,
+      name: 'Resubmitted Policy Fallback Case',
+      description: 'v1 approved, v2 rejected, v3 in review',
+      environment: 'lower-env',
+      target_mode: 'raw',
+      connection_id: '00000000-0000-4000-8002-000000000001',
+      sink_id: '00000000-0000-4000-8003-000000000001',
+      latest_version: 3,
+      latest_version_state: 'in_review',
+      latest_approved_version: 1,
+      created_by: '00000000-0000-4000-8001-000000000002',
+      created_at: '2026-11-10T09:00:00Z',
+    };
+
+    const mkExport = (
+      ver: number,
+      state: 'approved' | 'rejected' | 'in_review',
+      action: 'redact' | 'null' | 'generalize',
+    ) => ({
+      export_version: '1',
+      policy: policyObj,
+      version: {
+        id: `00000000-0000-4000-8009-00000000009${ver}`,
+        policy_id: policyId,
+        version: ver,
+        state,
+        author_id: '00000000-0000-4000-8001-000000000002',
+        author_display_name: 'Alex Steward',
+        author_username: 'alex.steward',
+        definition: {
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              columns: [{ column: 'zip_code', classification: 'phi.quasi', action }],
+              rows: [],
+            },
+          ],
+        },
+        definition_hash: `hash-fallback-v${ver}`,
+        created_at: `2026-12-0${ver}T09:00:00Z`,
+        submitted_at: `2026-12-0${ver}T10:00:00Z`,
+        finalized_at: state === 'in_review' ? null : `2026-12-0${ver}T11:00:00Z`,
+      },
+      approvals: [],
+    });
+
+    server.use(
+      http.get(`${API_BASE}/approvals/queue`, () =>
+        HttpResponse.json([
+          {
+            policy: policyObj,
+            current: mkExport(3, 'in_review', 'null'),
+            previous: mkExport(1, 'approved', 'generalize'),
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/policies/${policyId}/export`, ({ request }) => {
+        const ver = Number(new URL(request.url).searchParams.get('version') ?? '3');
+        if (ver === 1) return HttpResponse.json(mkExport(1, 'approved', 'generalize'));
+        if (ver === 2)
+          return HttpResponse.json({ error: 'Internal server error' }, { status: 500 });
+        return HttpResponse.json(mkExport(3, 'in_review', 'null'));
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'approvals');
+    const card = await screen.findByRole('article', {
+      name: /approval review for Resubmitted Policy Fallback Case version 3/i,
+    });
+
+    // Switch to v2 (Previous) and observe error banner.
+    await user.click(within(card).getByRole('button', { name: /v2 \(previous\)/i }));
+    const alert = await within(card).findByRole('alert');
+    expect(alert).toHaveTextContent('Unable to load v2 for comparison.');
+    expect(within(card).queryByRole('table')).not.toBeInTheDocument();
+
+    // Switch back to v1 (Approved): error clears immediately and approved diff is restored.
+    await user.click(within(card).getByRole('button', { name: /v1 \(approved\)/i }));
+    expect(within(card).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(card).getByText('Diff v1 → v3')).toBeInTheDocument();
+    expect(within(card).getByText('Approved baseline')).toBeInTheDocument();
+    expect(
+      within(card).getByRole('tab', { name: 'Changes vs approved v1 (1)' }),
+    ).toBeInTheDocument();
+    expect(within(card).getByRole('table')).toBeInTheDocument();
+    expect(within(card).getByText(/generalize/i)).toBeInTheDocument();
+  });
+
   it('resolves approval baseline with fallback when latest_approved_version is omitted', () => {
     const base: Policy = {
       id: POLICY_CLINICAL,
@@ -677,7 +968,10 @@ describe('ApprovalsScreen', () => {
     });
     await user.click(diffPreviewBtn);
 
-    const drawer = await screen.findByRole('complementary', { name: /column preview/i });
+    const drawer = await screen.findByRole('dialog', { name: /column preview/i });
+    expect(drawer).toHaveAttribute('aria-modal', 'true');
+    const closeBtn = within(drawer).getByRole('button', { name: /close column preview/i });
+    expect(closeBtn).toHaveFocus();
     expect(within(drawer).getByTestId('column-preview-target')).toHaveTextContent(
       'dbo.Patients.zip_code',
     );
@@ -686,11 +980,18 @@ describe('ApprovalsScreen', () => {
       /masked catalog samples/i,
     );
 
+    // Tab and Shift+Tab wrap inside the modal drawer without reaching obscured background controls.
+    const unmaskToggle = within(drawer).getByRole('button', { name: /preview unmasked/i });
+    await user.tab();
+    expect(unmaskToggle).toHaveFocus();
+    await user.tab();
+    expect(closeBtn).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(unmaskToggle).toHaveFocus();
+
     // Close drawer via Close button -> focus returns to triggering Preview button.
-    await user.click(within(drawer).getByRole('button', { name: /close column preview/i }));
-    expect(
-      screen.queryByRole('complementary', { name: /column preview/i }),
-    ).not.toBeInTheDocument();
+    await user.click(closeBtn);
+    expect(screen.queryByRole('dialog', { name: /column preview/i })).not.toBeInTheDocument();
     expect(document.activeElement).toBe(diffPreviewBtn);
 
     // 2. Switch to Full policy tab and verify all tables, columns, bindings, keys, and row rules.
@@ -710,16 +1011,14 @@ describe('ApprovalsScreen', () => {
       name: /preview dbo\.Patients\.mrn/i,
     });
     await user.click(fullPreviewBtn);
-    const mrnDrawer = await screen.findByRole('complementary', { name: /column preview/i });
+    const mrnDrawer = await screen.findByRole('dialog', { name: /column preview/i });
     expect(within(mrnDrawer).getByTestId('column-preview-target')).toHaveTextContent(
       'dbo.Patients.mrn',
     );
     expect(await within(mrnDrawer).findByText('MRN-****-4821')).toBeInTheDocument();
 
     await user.keyboard('{Escape}');
-    expect(
-      screen.queryByRole('complementary', { name: /column preview/i }),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: /column preview/i })).not.toBeInTheDocument();
     expect(document.activeElement).toBe(fullPreviewBtn);
   });
 

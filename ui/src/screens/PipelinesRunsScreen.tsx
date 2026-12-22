@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useState, type SubmitEvent } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -60,7 +60,16 @@ import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import { EmptyState } from '../components/EmptyState';
-import { ActionButton, OutlinedButton, Select, TextInput } from '../components/FormControls';
+import {
+  ActionButton,
+  FormErrorSummary,
+  FormField,
+  OutlinedButton,
+  Select,
+  Switch,
+  TextInput,
+  focusFieldById,
+} from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
@@ -775,237 +784,282 @@ export function PipelinesRunsScreen({
               const isEditingSchedule = editingScheduleId === pipe.id;
               const isSelected = selectedPipelineIds.has(pipe.id);
               return (
-                <div
+                <InlineDisclosure
                   key={pipe.id}
-                  className={`rounded-xl border bg-white p-4 sm:p-5 shadow-xs space-y-3 ${
-                    isSelected ? 'border-indigo-500 ring-1 ring-indigo-500/30' : 'border-slate-200'
-                  }`}
+                  open={isEditing}
+                  onOpenChange={(nextOpen) => {
+                    setActionError(null);
+                    if (nextOpen) {
+                      setEditingScheduleId(null);
+                      setEditingPipelineId(pipe.id);
+                    } else {
+                      setEditingPipelineId((cur) => (cur === pipe.id ? null : cur));
+                    }
+                  }}
                 >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-start gap-2.5 min-w-0">
-                      <input
-                        type="checkbox"
-                        checked={isSelected}
-                        disabled={!canCreate}
-                        title={
-                          !canCreate
-                            ? 'Managing pipeline schedules requires the Operator or Admin role.'
-                            : undefined
+                  {({
+                    open: isEditOpen,
+                    triggerRef: editTriggerRef,
+                    triggerProps: editTriggerProps,
+                    panelProps: editPanelProps,
+                    toggle: toggleEdit,
+                  }) => (
+                    <InlineDisclosure
+                      open={canCreate && isEditingSchedule}
+                      onOpenChange={(nextOpen) => {
+                        if (nextOpen) {
+                          setEditingPipelineId(null);
+                          setEditingScheduleId(pipe.id);
+                        } else {
+                          setEditingScheduleId((cur) => (cur === pipe.id ? null : cur));
                         }
-                        aria-label={`Select pipeline ${pipe.name}`}
-                        onChange={() => togglePipelineSelection(pipe.id)}
-                        className="mt-0.5 h-4 w-4 shrink-0 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
-                      />
-                      <div className="min-w-0 space-y-1.5">
-                        <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
-                          {pipe.name}
-                        </h3>
-                        <p className="text-xs text-slate-600">
-                          {nameOf(connections, pipe.connection_id)} → policy{' '}
-                          <strong>
-                            {nameOf(policies, pipe.policy_id)} v{pipe.policy_version}
-                          </strong>{' '}
-                          → {nameOf(sinks, pipe.sink_id)} ({pipe.target_mode})
-                        </p>
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-                          <span
-                            data-testid={`pipeline-drift-policy-${pipe.id}`}
-                            className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
-                              pipe.drift_policy === 'warn'
-                                ? 'border-slate-300 bg-slate-50 text-slate-700'
-                                : 'border-indigo-200 bg-indigo-50 text-indigo-800'
-                            }`}
-                          >
-                            Drift gate: {formatDriftPolicy(pipe.drift_policy)}
-                          </span>
-                          {pipe.schedule_cron ? (
-                            <>
-                              <span
-                                className={
-                                  pipe.schedule_enabled
-                                    ? 'inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800'
-                                    : 'inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800'
+                      }}
+                      fallbackFocusRef={editTriggerRef}
+                    >
+                      {({
+                        open: isScheduleOpen,
+                        triggerProps: scheduleTriggerProps,
+                        panelProps: schedulePanelProps,
+                        toggle: toggleSchedule,
+                      }) => (
+                        <div
+                          className={`rounded-xl border bg-white p-4 sm:p-5 shadow-xs space-y-3 ${
+                            isSelected
+                              ? 'border-indigo-500 ring-1 ring-indigo-500/30'
+                              : 'border-slate-200'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex items-start gap-2.5 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={isSelected}
+                                disabled={!canCreate}
+                                title={
+                                  !canCreate
+                                    ? 'Managing pipeline schedules requires the Operator or Admin role.'
+                                    : undefined
                                 }
-                              >
-                                <span
-                                  className={
-                                    pipe.schedule_enabled
-                                      ? 'h-1.5 w-1.5 rounded-full bg-emerald-600'
-                                      : 'h-1.5 w-1.5 rounded-full bg-amber-600'
-                                  }
-                                  aria-hidden="true"
-                                />
-                                {pipe.schedule_enabled ? 'Active' : 'Paused'}
-                              </span>
-                              <span className="inline-flex items-center gap-1 font-mono text-slate-700">
-                                <Clock className="h-3 w-3 text-slate-500" aria-hidden="true" />
-                                {pipe.schedule_cron} ({pipe.schedule_timezone ?? 'UTC'})
-                              </span>
-                              {pipe.schedule_enabled && pipe.next_run_at ? (
-                                <span className="text-slate-500">
-                                  · Next run:{' '}
-                                  {formatScheduleTime(pipe.next_run_at, pipe.schedule_timezone)}
-                                </span>
-                              ) : (
-                                <span className="text-slate-500">· Schedule paused</span>
-                              )}
-                            </>
-                          ) : (
-                            <>
-                              <span className="text-slate-500">Manual only</span>
-                              {canCreate && (
-                                <>
-                                  <span className="text-slate-500" aria-hidden="true">
-                                    ·
-                                  </span>
-                                  <button
-                                    type="button"
-                                    aria-expanded={isEditingSchedule}
-                                    aria-label={`Add schedule for ${pipe.name}`}
-                                    onClick={() => {
-                                      setEditingPipelineId(null);
-                                      setEditingScheduleId(isEditingSchedule ? null : pipe.id);
-                                    }}
-                                    className="font-medium text-indigo-700 hover:underline focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 rounded"
+                                aria-label={`Select pipeline ${pipe.name}`}
+                                onChange={() => togglePipelineSelection(pipe.id)}
+                                className="mt-0.5 h-4 w-4 shrink-0 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
+                              />
+                              <div className="min-w-0 space-y-1.5">
+                                <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
+                                  {pipe.name}
+                                </h3>
+                                <p className="text-xs text-slate-600">
+                                  {nameOf(connections, pipe.connection_id)} → policy{' '}
+                                  <strong>
+                                    {nameOf(policies, pipe.policy_id)} v{pipe.policy_version}
+                                  </strong>{' '}
+                                  → {nameOf(sinks, pipe.sink_id)} ({pipe.target_mode})
+                                </p>
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                                  <span
+                                    data-testid={`pipeline-drift-policy-${pipe.id}`}
+                                    className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                                      pipe.drift_policy === 'warn'
+                                        ? 'border-slate-300 bg-slate-50 text-slate-700'
+                                        : 'border-indigo-200 bg-indigo-50 text-indigo-800'
+                                    }`}
                                   >
-                                    Add Schedule
-                                  </button>
-                                </>
-                              )}
-                            </>
+                                    Drift gate: {formatDriftPolicy(pipe.drift_policy)}
+                                  </span>
+                                  {pipe.schedule_cron ? (
+                                    <>
+                                      <span
+                                        className={
+                                          pipe.schedule_enabled
+                                            ? 'inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800'
+                                            : 'inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800'
+                                        }
+                                      >
+                                        <span
+                                          className={
+                                            pipe.schedule_enabled
+                                              ? 'h-1.5 w-1.5 rounded-full bg-emerald-600'
+                                              : 'h-1.5 w-1.5 rounded-full bg-amber-600'
+                                          }
+                                          aria-hidden="true"
+                                        />
+                                        {pipe.schedule_enabled ? 'Active' : 'Paused'}
+                                      </span>
+                                      <span className="inline-flex items-center gap-1 font-mono text-slate-700">
+                                        <Clock
+                                          className="h-3 w-3 text-slate-500"
+                                          aria-hidden="true"
+                                        />
+                                        {pipe.schedule_cron} ({pipe.schedule_timezone ?? 'UTC'})
+                                      </span>
+                                      {pipe.schedule_enabled && pipe.next_run_at ? (
+                                        <span className="text-slate-500">
+                                          · Next run:{' '}
+                                          {formatScheduleTime(
+                                            pipe.next_run_at,
+                                            pipe.schedule_timezone,
+                                          )}
+                                        </span>
+                                      ) : (
+                                        <span className="text-slate-500">· Schedule paused</span>
+                                      )}
+                                    </>
+                                  ) : (
+                                    <>
+                                      <span className="text-slate-500">Manual only</span>
+                                      {canCreate && (
+                                        <>
+                                          <span className="text-slate-500" aria-hidden="true">
+                                            ·
+                                          </span>
+                                          <button
+                                            {...scheduleTriggerProps}
+                                            type="button"
+                                            aria-label={`Add schedule for ${pipe.name}`}
+                                            onClick={toggleSchedule}
+                                            className="font-medium text-indigo-700 hover:underline focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 rounded"
+                                          >
+                                            Add Schedule
+                                          </button>
+                                        </>
+                                      )}
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <OutlinedButton
+                                disabled={!canCreate}
+                                disabledReason="Cloning pipelines requires the Operator or Admin role."
+                                onClick={() => {
+                                  setActionError(null);
+                                  setCloneSource(pipe);
+                                }}
+                                aria-label={`Clone ${pipe.name}`}
+                                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium"
+                              >
+                                <Copy className="h-3 w-3" aria-hidden="true" />
+                                Clone
+                              </OutlinedButton>
+                              <OutlinedButton
+                                {...editTriggerProps}
+                                disabled={!canCreate}
+                                disabledReason="Editing pipelines requires the Operator or Admin role."
+                                onClick={toggleEdit}
+                                aria-label={`Edit ${pipe.name}`}
+                                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium ${
+                                  isEditOpen ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''
+                                }`}
+                              >
+                                <Pencil className="h-3 w-3" aria-hidden="true" />
+                                Edit
+                              </OutlinedButton>
+                              <OutlinedButton
+                                tone="danger"
+                                disabled={!canCreate}
+                                disabledReason="Deleting pipelines requires the Operator or Admin role."
+                                onClick={() => {
+                                  setDeleteError(null);
+                                  setDeleteTarget({ id: pipe.id, name: pipe.name });
+                                }}
+                                aria-label={`Delete ${pipe.name}`}
+                                className="inline-flex items-center justify-center rounded-full p-1.5"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              </OutlinedButton>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            <ActionButton
+                              tone="outlined"
+                              disabled={!canDryRun}
+                              disabledReason={DRY_RUN_DISABLED_REASON}
+                              pending={isPlanning}
+                              pendingLabel="Planning…"
+                              onClick={() => handleDryRun(pipe)}
+                              aria-label={
+                                isPlanning
+                                  ? `Planning dry run ${pipe.name}`
+                                  : `Dry run (plan) ${pipe.name}`
+                              }
+                              icon={<ScanSearch className="h-3.5 w-3.5" aria-hidden="true" />}
+                              className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                            >
+                              Dry Run (Plan)
+                            </ActionButton>
+                            <ActionButton
+                              disabled={!canStart}
+                              disabledReason="Starting a run requires the Operator or Admin role."
+                              pending={isStarting}
+                              pendingLabel="Starting…"
+                              onClick={() => handleStart(pipe)}
+                              aria-label={
+                                isStarting ? `Starting run ${pipe.name}` : `Start run ${pipe.name}`
+                              }
+                              icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
+                              className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                            >
+                              Start Run
+                            </ActionButton>
+                            {canCreate && pipe.schedule_cron && (
+                              <>
+                                <ActionButton
+                                  tone="outlined"
+                                  pending={isTogglingSchedule}
+                                  pendingLabel={pipe.schedule_enabled ? 'Pausing…' : 'Resuming…'}
+                                  onClick={() => handleToggleSchedule(pipe)}
+                                  aria-label={
+                                    pipe.schedule_enabled
+                                      ? `Pause schedule for ${pipe.name}`
+                                      : `Resume schedule for ${pipe.name}`
+                                  }
+                                  icon={
+                                    pipe.schedule_enabled ? (
+                                      <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                                    ) : (
+                                      <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                                    )
+                                  }
+                                  className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                                >
+                                  {pipe.schedule_enabled ? 'Pause' : 'Resume'}
+                                </ActionButton>
+                                <OutlinedButton
+                                  {...scheduleTriggerProps}
+                                  aria-label={`Edit schedule for ${pipe.name}`}
+                                  onClick={toggleSchedule}
+                                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                                  Edit Schedule
+                                </OutlinedButton>
+                              </>
+                            )}
+                          </div>
+                          {isEditOpen && (
+                            <div {...editPanelProps}>
+                              <EditPipelineForm
+                                key={pipe.id}
+                                pipeline={pipe}
+                                onDone={() => setEditingPipelineId(null)}
+                              />
+                            </div>
+                          )}
+                          {isScheduleOpen && (
+                            <div {...schedulePanelProps}>
+                              <InlineScheduleEditor
+                                key={pipe.id}
+                                pipeline={pipe}
+                                onClose={() => setEditingScheduleId(null)}
+                              />
+                            </div>
                           )}
                         </div>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <OutlinedButton
-                        disabled={!canCreate}
-                        disabledReason="Cloning pipelines requires the Operator or Admin role."
-                        onClick={() => {
-                          setActionError(null);
-                          setCloneSource(pipe);
-                        }}
-                        aria-label={`Clone ${pipe.name}`}
-                        className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium"
-                      >
-                        <Copy className="h-3 w-3" aria-hidden="true" />
-                        Clone
-                      </OutlinedButton>
-                      <OutlinedButton
-                        disabled={!canCreate}
-                        disabledReason="Editing pipelines requires the Operator or Admin role."
-                        onClick={() => {
-                          setActionError(null);
-                          setEditingScheduleId(null);
-                          setEditingPipelineId(isEditing ? null : pipe.id);
-                        }}
-                        aria-label={`Edit ${pipe.name}`}
-                        aria-expanded={isEditing}
-                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium ${
-                          isEditing ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''
-                        }`}
-                      >
-                        <Pencil className="h-3 w-3" aria-hidden="true" />
-                        Edit
-                      </OutlinedButton>
-                      <OutlinedButton
-                        tone="danger"
-                        disabled={!canCreate}
-                        disabledReason="Deleting pipelines requires the Operator or Admin role."
-                        onClick={() => {
-                          setDeleteError(null);
-                          setDeleteTarget({ id: pipe.id, name: pipe.name });
-                        }}
-                        aria-label={`Delete ${pipe.name}`}
-                        className="inline-flex items-center justify-center rounded-full p-1.5"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </OutlinedButton>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <ActionButton
-                      tone="outlined"
-                      disabled={!canDryRun}
-                      disabledReason={DRY_RUN_DISABLED_REASON}
-                      pending={isPlanning}
-                      pendingLabel="Planning…"
-                      onClick={() => handleDryRun(pipe)}
-                      aria-label={
-                        isPlanning ? `Planning dry run ${pipe.name}` : `Dry run (plan) ${pipe.name}`
-                      }
-                      icon={<ScanSearch className="h-3.5 w-3.5" aria-hidden="true" />}
-                      className="rounded-full px-3 py-1.5 text-xs font-semibold"
-                    >
-                      Dry Run (Plan)
-                    </ActionButton>
-                    <ActionButton
-                      disabled={!canStart}
-                      disabledReason="Starting a run requires the Operator or Admin role."
-                      pending={isStarting}
-                      pendingLabel="Starting…"
-                      onClick={() => handleStart(pipe)}
-                      aria-label={
-                        isStarting ? `Starting run ${pipe.name}` : `Start run ${pipe.name}`
-                      }
-                      icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
-                      className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-                    >
-                      Start Run
-                    </ActionButton>
-                    {canCreate && pipe.schedule_cron && (
-                      <>
-                        <ActionButton
-                          tone="outlined"
-                          pending={isTogglingSchedule}
-                          pendingLabel={pipe.schedule_enabled ? 'Pausing…' : 'Resuming…'}
-                          onClick={() => handleToggleSchedule(pipe)}
-                          aria-label={
-                            pipe.schedule_enabled
-                              ? `Pause schedule for ${pipe.name}`
-                              : `Resume schedule for ${pipe.name}`
-                          }
-                          icon={
-                            pipe.schedule_enabled ? (
-                              <Pause className="h-3.5 w-3.5" aria-hidden="true" />
-                            ) : (
-                              <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                            )
-                          }
-                          className="rounded-full px-3 py-1.5 text-xs font-semibold"
-                        >
-                          {pipe.schedule_enabled ? 'Pause' : 'Resume'}
-                        </ActionButton>
-                        <OutlinedButton
-                          aria-expanded={isEditingSchedule}
-                          aria-label={`Edit schedule for ${pipe.name}`}
-                          onClick={() => {
-                            setEditingPipelineId(null);
-                            setEditingScheduleId(isEditingSchedule ? null : pipe.id);
-                          }}
-                          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
-                        >
-                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                          Edit Schedule
-                        </OutlinedButton>
-                      </>
-                    )}
-                  </div>
-                  {isEditing && (
-                    <EditPipelineForm
-                      key={pipe.id}
-                      pipeline={pipe}
-                      onDone={() => setEditingPipelineId(null)}
-                    />
+                      )}
+                    </InlineDisclosure>
                   )}
-                  {canCreate && isEditingSchedule && (
-                    <InlineScheduleEditor
-                      key={pipe.id}
-                      pipeline={pipe}
-                      onClose={() => setEditingScheduleId(null)}
-                    />
-                  )}
-                </div>
+                </InlineDisclosure>
               );
             })}
           </div>
@@ -1085,7 +1139,7 @@ export function PipelinesRunsScreen({
             </Select>
             <form
               className="flex flex-wrap items-center gap-1.5 flex-1 sm:flex-none"
-              onSubmit={(e: FormEvent<HTMLFormElement>) => {
+              onSubmit={(e: SubmitEvent<HTMLFormElement>) => {
                 e.preventDefault();
                 const trimmed = lookupId.trim();
                 if (trimmed) {
@@ -1316,6 +1370,7 @@ const SCHEDULE_MODE_TABS: readonly { id: ScheduleMode; label: string }[] = [
 const QUICK_PICK_PRESETS = SCHEDULE_INTERVAL_PRESETS.filter((preset) => preset.quickPick);
 
 function ScheduleEditorFields({
+  cronFieldId,
   mode,
   cron,
   timezone,
@@ -1323,6 +1378,7 @@ function ScheduleEditorFields({
   onCronChange,
   onTimezoneChange,
 }: {
+  cronFieldId: string;
   mode: ScheduleMode;
   cron: string;
   timezone: string;
@@ -1335,7 +1391,7 @@ function ScheduleEditorFields({
     mode !== 'manual' && trimmedCron
       ? validateCronExpression(trimmedCron, undefined, timezone)
       : null;
-  const isCronInvalid = validation !== null && !validation.valid;
+  const cronError = validation !== null && !validation.valid ? validation.error : null;
   const tzOptions = getTimeZoneOptions(timezone);
   const selectedPreset = findSchedulePreset(trimmedCron);
 
@@ -1444,16 +1500,23 @@ function ScheduleEditorFields({
 
       {mode === 'cron' && (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label className="block space-y-1">
-            <span className="font-medium text-slate-700">Cron expression (5-field)</span>
-            <TextInput
-              value={cron}
-              onChange={(e) => onCronChange(e.target.value)}
-              placeholder="0 2 * * *"
-              aria-invalid={isCronInvalid}
-              className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
-            />
-          </label>
+          <FormField
+            id={cronFieldId}
+            label="Cron expression (5-field)"
+            error={cronError}
+            errorLive="polite"
+            labelClassName="font-medium text-slate-700"
+          >
+            {(fieldProps) => (
+              <TextInput
+                {...fieldProps}
+                value={cron}
+                onChange={(e) => onCronChange(e.target.value)}
+                placeholder="0 2 * * *"
+                className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+              />
+            )}
+          </FormField>
           <label className="block space-y-1">
             <span className="font-medium text-slate-700">Time zone</span>
             <Select
@@ -1481,9 +1544,9 @@ function ScheduleEditorFields({
                 · Next: {formatScheduleTime(validation.nextRunAt, timezone)}
               </span>
             </p>
-          ) : (
+          ) : mode !== 'cron' ? (
             <p className="text-rose-700 font-medium">{validation.error}</p>
-          )
+          ) : null
         ) : (
           <p className="text-slate-500">
             Enter a 5-field cron expression (minute hour day-of-month month day-of-week).
@@ -1521,6 +1584,7 @@ function ClonePipelineModal({
     () => source?.schedule_timezone ?? 'UTC',
   );
   const [scheduleEnabled, setScheduleEnabled] = useState(false);
+  const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const availablePolicies = policies.filter(
@@ -1547,9 +1611,19 @@ function ClonePipelineModal({
 
   if (!source) return null;
 
-  const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!name.trim() || effectiveVersion === null || isCronInvalid) return;
+    if (!name.trim()) {
+      setNameError('Pipeline name is required.');
+      focusFieldById('clone-pipeline-name');
+      return;
+    }
+    setNameError(null);
+    if (isCronInvalid) {
+      focusFieldById('clone-pipeline-schedule-cron');
+      return;
+    }
+    if (effectiveVersion === null) return;
     setError(null);
     clonePipeline.mutate(
       {
@@ -1582,7 +1656,7 @@ function ClonePipelineModal({
       preventClose={clonePipeline.isPending}
       className="w-full max-w-lg rounded-xl border border-slate-200 bg-white shadow-xl"
     >
-      <form onSubmit={handleSubmit} className="p-5 space-y-4 text-xs">
+      <form onSubmit={handleSubmit} noValidate className="p-5 space-y-4 text-xs">
         <div className="flex items-start justify-between gap-3">
           <div>
             <h2 id="clone-pipeline-title" className="text-base font-semibold text-slate-900">
@@ -1605,18 +1679,27 @@ function ClonePipelineModal({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label className="block sm:col-span-2">
-            <span className="font-medium text-slate-700">New pipeline name</span>
-            <TextInput
-              required
-              value={name}
-              onChange={(e) => {
-                setName(e.target.value);
-                setError(null);
-              }}
-              className="mt-1 w-full rounded-md px-2.5 py-1.5"
-            />
-          </label>
+          <FormField
+            id="clone-pipeline-name"
+            label="New pipeline name"
+            error={nameError}
+            className="sm:col-span-2"
+            labelClassName="font-medium text-slate-700"
+          >
+            {(fieldProps) => (
+              <TextInput
+                {...fieldProps}
+                required
+                value={name}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  setNameError(null);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5"
+              />
+            )}
+          </FormField>
 
           <label className="block">
             <span className="font-medium text-slate-700">Policy</span>
@@ -1695,6 +1778,7 @@ function ClonePipelineModal({
 
           <div className="sm:col-span-2">
             <ScheduleEditorFields
+              cronFieldId="clone-pipeline-schedule-cron"
               mode={scheduleMode}
               cron={scheduleCron}
               timezone={scheduleTimezone}
@@ -1733,14 +1817,7 @@ function ClonePipelineModal({
           </div>
         </div>
 
-        {error && (
-          <div
-            role="alert"
-            className="rounded-lg border border-rose-600 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-          >
-            {error}
-          </div>
-        )}
+        <FormErrorSummary error={error} />
 
         <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
           <OutlinedButton
@@ -1779,6 +1856,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   );
   const [scheduleCron, setScheduleCron] = useState(pipeline.schedule_cron ?? '');
   const [scheduleTimezone, setScheduleTimezone] = useState(pipeline.schedule_timezone ?? 'UTC');
+  const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const versionOptions = approvedVersions.some((pv) => pv.version === pipeline.policy_version)
@@ -1800,9 +1878,18 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
     (scheduleMode === 'cron' && trimmedCron === '') ||
     (cronValidation !== null && !cronValidation.valid);
 
-  const submit = (e: FormEvent<HTMLFormElement>) => {
+  const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (isCronInvalid) return;
+    if (!name.trim()) {
+      setNameError('Pipeline name is required.');
+      focusFieldById(`edit-pipeline-name-${pipeline.id}`);
+      return;
+    }
+    setNameError(null);
+    if (isCronInvalid) {
+      focusFieldById(`edit-pipeline-schedule-cron-${pipeline.id}`);
+      return;
+    }
     setError(null);
     update.mutate(
       {
@@ -1825,19 +1912,30 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   return (
     <form
       onSubmit={submit}
+      noValidate
       aria-label={`Edit pipeline ${pipeline.name}`}
       className="rounded-xl border border-slate-200 bg-slate-50/90 p-4 space-y-3 text-xs"
     >
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <label className="block">
-          <span className="font-medium text-slate-700">Pipeline name</span>
-          <TextInput
-            required
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            className="mt-1 w-full rounded-md px-2 py-1"
-          />
-        </label>
+        <FormField
+          id={`edit-pipeline-name-${pipeline.id}`}
+          label="Pipeline name"
+          error={nameError}
+          labelClassName="font-medium text-slate-700"
+        >
+          {(fieldProps) => (
+            <TextInput
+              {...fieldProps}
+              required
+              value={name}
+              onChange={(e) => {
+                setName(e.target.value);
+                setNameError(null);
+              }}
+              className="w-full rounded-md px-2 py-1"
+            />
+          )}
+        </FormField>
         <label className="block">
           <span className="font-medium text-slate-700">Policy version (approved)</span>
           <Select
@@ -1873,6 +1971,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
         </label>
         <div className="sm:col-span-2">
           <ScheduleEditorFields
+            cronFieldId={`edit-pipeline-schedule-cron-${pipeline.id}`}
             mode={scheduleMode}
             cron={scheduleCron}
             timezone={scheduleTimezone}
@@ -1902,14 +2001,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
         </div>
       )}
 
-      {error && (
-        <div
-          role="alert"
-          className="rounded-lg border border-rose-600 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-        >
-          {error}
-        </div>
-      )}
+      <FormErrorSummary error={error} />
 
       <div className="flex items-center justify-end gap-2">
         <OutlinedButton
@@ -1950,10 +2042,14 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
       : null;
   const canSave = mode === 'manual' || Boolean(trimmedCron && validation?.valid);
   const effectiveEnabled = trimmedCron !== '' && enabled;
+  const cronFieldId = `inline-schedule-cron-${pipeline.id}`;
 
-  const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!canSave) return;
+    if (!canSave) {
+      focusFieldById(cronFieldId);
+      return;
+    }
     setError(null);
     updateSchedule.mutate(
       {
@@ -1974,10 +2070,12 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   return (
     <form
       onSubmit={handleSubmit}
+      noValidate
       aria-label={`Edit schedule for ${pipeline.name}`}
       className="rounded-lg border border-outline bg-slate-50 p-3.5 space-y-3 text-xs"
     >
       <ScheduleEditorFields
+        cronFieldId={cronFieldId}
         mode={mode}
         cron={cronInput}
         timezone={timezone}
@@ -1999,31 +2097,16 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         <span id={`schedule-active-label-${pipeline.id}`} className="font-medium text-slate-700">
           Schedule active
         </span>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={effectiveEnabled}
+        <Switch
+          size="sm"
+          checked={effectiveEnabled}
           aria-labelledby={`schedule-active-label-${pipeline.id}`}
           disabled={trimmedCron === ''}
           onClick={() => setEnabled((prev) => !prev)}
-          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-40 ${
-            effectiveEnabled ? 'bg-indigo-600' : 'bg-slate-300'
-          }`}
-        >
-          <span
-            aria-hidden="true"
-            className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
-              effectiveEnabled ? 'translate-x-4.5' : 'translate-x-1'
-            }`}
-          />
-        </button>
+        />
       </div>
 
-      {error && (
-        <div role="alert" className="text-rose-700 font-medium">
-          {error}
-        </div>
-      )}
+      <FormErrorSummary error={error} />
 
       <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t border-slate-200">
         <OutlinedButton
@@ -2081,6 +2164,7 @@ function CreatePipelineForm({
   const [scheduleTimezone, setScheduleTimezone] = useState('UTC');
   const [targetMode, setTargetMode] = useState<TargetMode | ''>('');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
+  const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const missingPolicies = !policiesQuery.isLoading && policies.length === 0;
@@ -2106,9 +2190,19 @@ function CreatePipelineForm({
     (scheduleMode === 'cron' && trimmedCron === '') ||
     (cronValidation !== null && !cronValidation.valid);
 
-  const submit = (e: FormEvent<HTMLFormElement>) => {
+  const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!policy || effectiveVersion === null || isCronInvalid) return;
+    if (!name.trim()) {
+      setNameError('Pipeline name is required.');
+      focusFieldById('create-pipeline-name');
+      return;
+    }
+    setNameError(null);
+    if (isCronInvalid) {
+      focusFieldById('create-pipeline-schedule-cron');
+      return;
+    }
+    if (!policy || effectiveVersion === null) return;
     setError(null);
     create.mutate(
       {
@@ -2129,6 +2223,7 @@ function CreatePipelineForm({
   return (
     <form
       onSubmit={submit}
+      noValidate
       aria-label="Create pipeline"
       className="rounded-xl border border-slate-200 bg-slate-50 p-4 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs"
     >
@@ -2153,15 +2248,25 @@ function CreatePipelineForm({
           )}
         </div>
       )}
-      <label className="block">
-        <span className="font-medium text-slate-700">Pipeline name</span>
-        <TextInput
-          required
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          className="mt-1 w-full rounded-md px-2 py-1"
-        />
-      </label>
+      <FormField
+        id="create-pipeline-name"
+        label="Pipeline name"
+        error={nameError}
+        labelClassName="font-medium text-slate-700"
+      >
+        {(fieldProps) => (
+          <TextInput
+            {...fieldProps}
+            required
+            value={name}
+            onChange={(e) => {
+              setName(e.target.value);
+              setNameError(null);
+            }}
+            className="w-full rounded-md px-2 py-1"
+          />
+        )}
+      </FormField>
       <label className="block">
         <span className="font-medium text-slate-700">Policy</span>
         <Select
@@ -2240,6 +2345,7 @@ function CreatePipelineForm({
       </label>
       <div className="sm:col-span-2">
         <ScheduleEditorFields
+          cronFieldId="create-pipeline-schedule-cron"
           mode={scheduleMode}
           cron={cron}
           timezone={scheduleTimezone}
@@ -2291,11 +2397,7 @@ function CreatePipelineForm({
       <p className="sm:col-span-2 text-slate-500">
         The source connection and sink come from the selected policy.
       </p>
-      {error && (
-        <div role="alert" className="sm:col-span-2 text-rose-700">
-          {error}
-        </div>
-      )}
+      <FormErrorSummary error={error} className="sm:col-span-2" />
       <div className="sm:col-span-2">
         <ActionButton
           type="submit"

@@ -5,6 +5,7 @@ import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { useCurrentUser, useSession } from '../context/SessionContext';
+import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import type { AccessTab } from '../lib/router';
 import { RolesTab } from './user-management/RolesTab';
 import { UsersTab } from './user-management/UsersTab';
@@ -15,6 +16,8 @@ export interface UserManagementScreenProps {
   selectedRoleId?: string | null;
   onSelectTab?: (tab: AccessTab) => void;
   onSelectRole?: (roleId: string | null) => void;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
 }
 
 export function UserManagementScreen({
@@ -23,6 +26,8 @@ export function UserManagementScreen({
   selectedRoleId = null,
   onSelectTab,
   onSelectRole,
+  onRegisterDirtyGuard,
+  onRequestNavigation,
 }: UserManagementScreenProps = {}) {
   const currentUser = useCurrentUser();
   const { hasPermission } = useSession();
@@ -48,10 +53,18 @@ export function UserManagementScreen({
       : (availableTabs[0]?.id ?? null);
 
   const handleTabChange = (tab: AccessTab) => {
-    if (onSelectTab) {
-      onSelectTab(tab);
+    if (tab === activeTab) return;
+    const apply = () => {
+      if (onSelectTab) {
+        onSelectTab(tab);
+      } else {
+        setLocalTab(tab);
+      }
+    };
+    if (onRequestNavigation) {
+      onRequestNavigation(apply);
     } else {
-      setLocalTab(tab);
+      apply();
     }
   };
 
@@ -97,6 +110,8 @@ export function UserManagementScreen({
                       callerPermissions={currentUser.permissions}
                       permissions={permissions}
                       selectedUserId={selectedUserId}
+                      onRegisterDirtyGuard={onRegisterDirtyGuard}
+                      onRequestNavigation={onRequestNavigation}
                     />
                   );
                 }
@@ -106,6 +121,8 @@ export function UserManagementScreen({
                       permissions={permissions}
                       selectedRoleId={selectedRoleId}
                       onSelectRole={onSelectRole}
+                      onRegisterDirtyGuard={onRegisterDirtyGuard}
+                      onRequestNavigation={onRequestNavigation}
                     />
                   );
                 }

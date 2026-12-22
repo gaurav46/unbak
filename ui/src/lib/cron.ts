@@ -180,7 +180,6 @@ export function findSchedulePreset(cron: string | null | undefined): ScheduleInt
 export function isValidTimeZone(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 128) return false;
-  // eslint-disable-next-line no-control-regex
   if (!/^[\x20-\x7E]+$/.test(trimmed)) return false;
   try {
     new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
