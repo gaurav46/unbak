@@ -59,7 +59,7 @@ pub use openapi::{build_openapi_spec, openapi_json_pretty};
 pub use probes::ProbePolicy;
 pub use scheduler::{DEFAULT_SCHEDULER_TICK_INTERVAL, run_scheduler_tick, spawn_scheduler};
 pub use store::{
-    ALLOWED_CREDENTIAL_SECRET_PURPOSES, AuditExportResult, AuditListParams,
+    ALLOWED_CREDENTIAL_SECRET_PURPOSES, AuditExportResult, AuditListParams, AuditSortOrder,
     DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT,
     MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_ERROR_DETAIL_CHARS,
     MAX_RUNS_PAGE_LIMIT, MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion,

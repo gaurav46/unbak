@@ -131,56 +131,77 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
 
   it('paginates the audit log and warns when client-side verification checks only a partial page', async () => {
     const user = userEvent.setup();
-    const seenQueries: { limit: string | null; offset: string | null }[] = [];
+    const seenQueries: { limit: string | null; offset: string | null; order: string | null }[] = [];
 
     server.use(
       http.get(`${API_BASE}/audit`, ({ request }) => {
         const url = new URL(request.url);
         const limit = Number.parseInt(url.searchParams.get('limit') ?? '100', 10);
         const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
+        const order = url.searchParams.get('order');
         seenQueries.push({
           limit: url.searchParams.get('limit'),
           offset: url.searchParams.get('offset'),
+          order,
         });
         const total = 150;
         const pageEntries =
-          offset === 0
+          order === 'asc'
             ? [
                 {
-                  id: 'audit-page-1-entry',
+                  id: 'audit-asc-page-1-entry',
                   seq: 1,
                   actor_id: null,
                   actor_role: 'admin',
-                  action: 'audit.page1.event',
+                  action: 'audit.oldest.event',
                   resource_kind: 'doc',
-                  resource_id: 'dbo.page1_doc',
+                  resource_id: 'dbo.oldest_doc',
                   metadata: {},
                   prev_hash: '0'.repeat(64),
-                  entry_hash: 'a'.repeat(64),
+                  entry_hash: 'c'.repeat(64),
                   pqc_key_id: null,
                   pqc_algorithm: null,
                   pqc_signature_b64: null,
-                  occurred_at: '2026-12-07T09:00:00Z',
+                  occurred_at: '2026-12-07T08:00:00Z',
                 },
               ]
-            : [
-                {
-                  id: 'audit-page-2-entry',
-                  seq: 101,
-                  actor_id: null,
-                  actor_role: 'admin',
-                  action: 'audit.page2.event',
-                  resource_kind: 'doc',
-                  resource_id: 'dbo.page2_doc',
-                  metadata: {},
-                  prev_hash: 'a'.repeat(64),
-                  entry_hash: 'b'.repeat(64),
-                  pqc_key_id: null,
-                  pqc_algorithm: null,
-                  pqc_signature_b64: null,
-                  occurred_at: '2026-12-07T10:00:00Z',
-                },
-              ];
+            : offset === 0
+              ? [
+                  {
+                    id: 'audit-page-1-entry',
+                    seq: 150,
+                    actor_id: null,
+                    actor_role: 'admin',
+                    action: 'audit.page1.event',
+                    resource_kind: 'doc',
+                    resource_id: 'dbo.page1_doc',
+                    metadata: {},
+                    prev_hash: '0'.repeat(64),
+                    entry_hash: 'a'.repeat(64),
+                    pqc_key_id: null,
+                    pqc_algorithm: null,
+                    pqc_signature_b64: null,
+                    occurred_at: '2026-12-07T09:00:00Z',
+                  },
+                ]
+              : [
+                  {
+                    id: 'audit-page-2-entry',
+                    seq: 50,
+                    actor_id: null,
+                    actor_role: 'admin',
+                    action: 'audit.page2.event',
+                    resource_kind: 'doc',
+                    resource_id: 'dbo.page2_doc',
+                    metadata: {},
+                    prev_hash: 'a'.repeat(64),
+                    entry_hash: 'b'.repeat(64),
+                    pqc_key_id: null,
+                    pqc_algorithm: null,
+                    pqc_signature_b64: null,
+                    occurred_at: '2026-12-07T10:00:00Z',
+                  },
+                ];
 
         return HttpResponse.json({
           chain_valid: true,
@@ -202,8 +223,10 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     ).toBeInTheDocument();
 
     const paginationNav = screen.getByRole('navigation', { name: /audit log pagination/i });
-    expect(within(paginationNav).getByRole('button', { name: /^previous$/i })).toBeDisabled();
-    expect(within(paginationNav).getByRole('button', { name: /^next$/i })).toBeEnabled();
+    expect(within(paginationNav).getByRole('button', { name: /^newest$/i })).toBeDisabled();
+    expect(within(paginationNav).getByRole('button', { name: /^newer$/i })).toBeDisabled();
+    expect(within(paginationNav).getByRole('button', { name: /^older$/i })).toBeEnabled();
+    expect(within(paginationNav).getByRole('button', { name: /^oldest$/i })).toBeEnabled();
 
     await user.click(
       screen.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i }),
@@ -214,16 +237,31 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       ),
     ).toBeInTheDocument();
 
-    await user.click(within(paginationNav).getByRole('button', { name: /^next$/i }));
+    await user.click(within(paginationNav).getByRole('button', { name: /^older$/i }));
     expect(await screen.findByText('audit.page2.event')).toBeInTheDocument();
     expect(
       screen.queryByText(/audit signatures on this page verified locally in browser/i),
     ).not.toBeInTheDocument();
     const page2Nav = screen.getByRole('navigation', { name: /audit log pagination/i });
-    expect(within(page2Nav).getByRole('button', { name: /^previous$/i })).toBeEnabled();
-    expect(within(page2Nav).getByRole('button', { name: /^next$/i })).toBeDisabled();
-    expect(seenQueries).toContainEqual({ limit: '100', offset: '0' });
-    expect(seenQueries).toContainEqual({ limit: '100', offset: '100' });
+    expect(within(page2Nav).getByRole('button', { name: /^newer$/i })).toBeEnabled();
+    expect(within(page2Nav).getByRole('button', { name: /^older$/i })).toBeDisabled();
+    expect(seenQueries).toContainEqual({ limit: '100', offset: '0', order: 'desc' });
+    expect(seenQueries).toContainEqual({ limit: '100', offset: '100', order: 'desc' });
+
+    // Switching Sort order to Oldest first resets offset to 0 and aligns pagination labels.
+    await user.selectOptions(screen.getByLabelText(/^sort order$/i), 'asc');
+    expect(await screen.findByText('audit.oldest.event')).toBeInTheDocument();
+    expect(seenQueries).toContainEqual({ limit: '100', offset: '0', order: 'asc' });
+    const ascNav = screen.getByRole('navigation', { name: /audit log pagination/i });
+    expect(within(ascNav).getByRole('button', { name: /^oldest$/i })).toBeDisabled();
+    expect(within(ascNav).getByRole('button', { name: /^previous$/i })).toBeDisabled();
+    expect(within(ascNav).getByRole('button', { name: /^next$/i })).toBeEnabled();
+    expect(within(ascNav).getByRole('button', { name: /^newest$/i })).toBeEnabled();
+
+    // Reset filters restores Newest first sort order.
+    await user.click(screen.getByRole('button', { name: /reset filters/i }));
+    expect(screen.getByLabelText(/^sort order$/i)).toHaveValue('desc');
+    expect(await screen.findByText('audit.page1.event')).toBeInTheDocument();
   });
 
   it('hides partial-page range and banner while page 2 is loading or fails with 429', async () => {
@@ -285,7 +323,7 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     expect(await screen.findByText('audit.page1.event')).toBeInTheDocument();
     const paginationNav = screen.getByRole('navigation', { name: /audit log pagination/i });
 
-    await user.click(within(paginationNav).getByRole('button', { name: /^next$/i }));
+    await user.click(within(paginationNav).getByRole('button', { name: /^older$/i }));
 
     expect(await screen.findByText(/loading audit log/i)).toBeInTheDocument();
     expect(screen.queryByText(/showing 0–100 of 0 entries/i)).not.toBeInTheDocument();
@@ -801,21 +839,29 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     await user.click(within(drawer).getByRole('button', { name: /copy resource id/i }));
     expect(writeTextMock).toHaveBeenLastCalledWith(longResourceId);
 
-    // Quick filter actions populate the filter bar.
+    // Quick filter actions populate the filter bar and close the stale drawer.
     await user.click(within(drawer).getByRole('button', { name: /filter by resource/i }));
     expect(within(auditSection).getByLabelText(/^resource$/i)).toHaveValue('policy_version');
     expect(within(auditSection).getByLabelText(/^resource id$/i)).toHaveValue(longResourceId);
+    expect(within(auditSection).queryByTestId('audit-event-detail-drawer')).not.toBeInTheDocument();
 
-    await user.click(within(drawer).getByRole('button', { name: /filter by actor/i }));
+    const approveRowForActor = await within(auditSection).findByRole('button', {
+      name: /policy\.version\.approve/i,
+    });
+    await user.click(approveRowForActor);
+    const reopenedForActor = await within(auditSection).findByTestId('audit-event-detail-drawer');
+    await user.click(within(reopenedForActor).getByRole('button', { name: /filter by actor/i }));
     expect(within(auditSection).getByLabelText(/^actor$/i)).toHaveValue(actorUuid);
+    expect(within(auditSection).queryByTestId('audit-event-detail-drawer')).not.toBeInTheDocument();
 
     // Select system entry to verify null actor_id and empty {} metadata fallbacks.
     const systemRow = within(auditSection).getByRole('button', {
       name: /system\.pqc\.bootstrap/i,
     });
     await user.click(systemRow);
-    expect(within(drawer).getByText(/system \(no actor uuid\)/i)).toBeInTheDocument();
-    expect(within(drawer).getByText(/no event metadata recorded/i)).toBeInTheDocument();
+    const systemDrawer = await within(auditSection).findByTestId('audit-event-detail-drawer');
+    expect(within(systemDrawer).getByText(/system \(no actor uuid\)/i)).toBeInTheDocument();
+    expect(within(systemDrawer).getByText(/no event metadata recorded/i)).toBeInTheDocument();
 
     // Pressing Escape dismisses the drawer.
     await user.keyboard('{Escape}');
@@ -1075,22 +1121,6 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
           pqc_verified: true,
           entries: [
             {
-              id: 'audit-expand-1',
-              seq: 1,
-              actor_id: null,
-              actor_role: 'system',
-              action: 'system.noop',
-              resource_kind: 'system',
-              resource_id: 'sys-01',
-              metadata: null,
-              prev_hash: '0'.repeat(64),
-              entry_hash: 'c'.repeat(64),
-              pqc_key_id: null,
-              pqc_algorithm: null,
-              pqc_signature_b64: null,
-              occurred_at: '2026-12-07T08:00:00Z',
-            },
-            {
               id: 'audit-expand-2',
               seq: 2,
               actor_id: 'morgan.approver-uuid-1234',
@@ -1109,6 +1139,22 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
               pqc_algorithm: 'ML-DSA-65',
               pqc_signature_b64: null,
               occurred_at: '2026-12-07T09:00:00Z',
+            },
+            {
+              id: 'audit-expand-1',
+              seq: 1,
+              actor_id: null,
+              actor_role: 'system',
+              action: 'system.noop',
+              resource_kind: 'system',
+              resource_id: 'sys-01',
+              metadata: null,
+              prev_hash: '0'.repeat(64),
+              entry_hash: 'c'.repeat(64),
+              pqc_key_id: null,
+              pqc_algorithm: null,
+              pqc_signature_b64: null,
+              occurred_at: '2026-12-07T08:00:00Z',
             },
           ],
           total: 2,
@@ -1287,5 +1333,155 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     expect(metadataPre.tagName).toBe('PRE');
     expect(metadataPre).not.toHaveClass('overflow-x-auto');
     expect(metadataPre).toHaveTextContent('"audit_signing"');
+  });
+
+  it('renders resolved actor usernames with full UUID tooltips and falls back to shortened UUIDs when unknown', async () => {
+    const adminUser = issueMockSession('casey.admin').user;
+    const unknownActorUuid = '00000000-0000-4000-8000-000000009999';
+
+    server.use(
+      http.get(`${API_BASE}/audit`, () =>
+        HttpResponse.json({
+          chain_valid: true,
+          pqc_verified: true,
+          entries: [
+            {
+              id: 'audit-actor-known',
+              seq: 2,
+              actor_id: adminUser.id,
+              actor_role: 'admin',
+              action: 'auth.login',
+              resource_kind: 'session',
+              resource_id: 'sess-1',
+              metadata: {},
+              prev_hash: '1'.repeat(64),
+              entry_hash: '2'.repeat(64),
+              pqc_key_id: 'pqc-audit-v1',
+              pqc_algorithm: 'ML-DSA-65',
+              pqc_signature_b64: null,
+              occurred_at: '2026-12-07T10:00:00Z',
+            },
+            {
+              id: 'audit-actor-unknown',
+              seq: 1,
+              actor_id: unknownActorUuid,
+              actor_role: 'approver',
+              action: 'policy.version.approve',
+              resource_kind: 'policy',
+              resource_id: 'pol-1',
+              metadata: {},
+              prev_hash: '0'.repeat(64),
+              entry_hash: '1'.repeat(64),
+              pqc_key_id: 'pqc-audit-v1',
+              pqc_algorithm: 'ML-DSA-65',
+              pqc_signature_b64: null,
+              occurred_at: '2026-12-07T09:00:00Z',
+            },
+          ],
+          total: 2,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+        }),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    const auditSection = await screen.findByRole('region', {
+      name: /post-quantum signed audit log/i,
+    });
+
+    const knownActorSpan = await within(auditSection).findByTitle(adminUser.id);
+    expect(knownActorSpan).toHaveTextContent('casey.admin');
+
+    const unknownActorSpan = within(auditSection).getByTitle(unknownActorUuid);
+    expect(unknownActorSpan).toHaveTextContent('00000000…9999');
+  });
+
+  it('closes the detail drawer on filter changes, sort order changes, reset, and pagination, and surfaces clipboard errors', async () => {
+    const user = userEvent.setup();
+    const writeTextMock = vi.fn().mockRejectedValue(new DOMException('Denied', 'NotAllowedError'));
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+
+    server.use(
+      http.get(`${API_BASE}/audit`, ({ request }) => {
+        const url = new URL(request.url);
+        const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
+        return HttpResponse.json({
+          chain_valid: true,
+          pqc_verified: true,
+          entries: [
+            {
+              id: offset === 0 ? 'audit-drawer-p1' : 'audit-drawer-p2',
+              seq: offset === 0 ? 150 : 50,
+              actor_id: '00000000-0000-4000-8000-000000000111',
+              actor_role: 'admin',
+              action: offset === 0 ? 'policy.version.approve' : 'auth.login',
+              resource_kind: 'policy',
+              resource_id: 'pol-150',
+              metadata: { reason: 'Compliance sign-off' },
+              prev_hash: '0'.repeat(64),
+              entry_hash: 'a'.repeat(64),
+              pqc_key_id: 'pqc-audit-v1',
+              pqc_algorithm: 'ML-DSA-65',
+              pqc_signature_b64: null,
+              occurred_at: '2026-12-07T10:00:00Z',
+            },
+          ],
+          total: 150,
+          limit: 100,
+          offset,
+          has_more: offset === 0,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    const auditSection = await screen.findByRole('region', {
+      name: /post-quantum signed audit log/i,
+    });
+
+    // Open drawer and trigger a clipboard write failure.
+    await user.click(
+      await within(auditSection).findByRole('button', { name: /policy\.version\.approve/i }),
+    );
+    const drawer = await within(auditSection).findByTestId('audit-event-detail-drawer');
+    await user.click(within(drawer).getByRole('button', { name: /copy actor id/i }));
+
+    const alert = await within(drawer).findByRole('alert');
+    expect(alert).toHaveTextContent(/clipboard unavailable/i);
+    expect(alert).toHaveTextContent(/select and copy/i);
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(/clipboard unavailable/i);
+
+    // Changing a filter closes the stale drawer.
+    await user.type(within(auditSection).getByLabelText(/^action$/i), 'policy.');
+    expect(within(auditSection).queryByTestId('audit-event-detail-drawer')).not.toBeInTheDocument();
+
+    // Re-open drawer, then Reset filters closes it.
+    await user.click(
+      await within(auditSection).findByRole('button', { name: /policy\.version\.approve/i }),
+    );
+    expect(
+      await within(auditSection).findByTestId('audit-event-detail-drawer'),
+    ).toBeInTheDocument();
+    await user.click(within(auditSection).getByRole('button', { name: /reset filters/i }));
+    expect(within(auditSection).queryByTestId('audit-event-detail-drawer')).not.toBeInTheDocument();
+
+    // Re-open drawer, then switching pages closes it.
+    await user.click(
+      await within(auditSection).findByRole('button', { name: /policy\.version\.approve/i }),
+    );
+    expect(
+      await within(auditSection).findByTestId('audit-event-detail-drawer'),
+    ).toBeInTheDocument();
+    const paginationNav = within(auditSection).getByRole('navigation', {
+      name: /audit log pagination/i,
+    });
+    await user.click(within(paginationNav).getByRole('button', { name: /^older$/i }));
+    expect(within(auditSection).queryByTestId('audit-event-detail-drawer')).not.toBeInTheDocument();
+    expect(await within(auditSection).findByText('auth.login')).toBeInTheDocument();
   });
 });

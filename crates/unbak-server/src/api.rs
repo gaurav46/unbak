@@ -72,7 +72,7 @@ use crate::probes::{
     partial_timeout_response, preflight_connection_probe_for_user, preflight_sink_probe_for_user,
 };
 use crate::store::{
-    AuditListParams, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MetadataStore,
+    AuditListParams, AuditSortOrder, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MetadataStore,
     PipelineListParams, RunListParams, SchemaChangeListParams, extract_secret_target_binding,
     is_allowed_credential_secret_purpose, validate_password_strength,
 };
@@ -3311,6 +3311,7 @@ async fn get_lake_duckdb_views(
 struct AuditListQuery {
     limit: Option<usize>,
     offset: Option<usize>,
+    order: Option<String>,
     actor_id: Option<Uuid>,
     actor_role: Option<String>,
     action: Option<String>,
@@ -3326,12 +3327,25 @@ async fn list_audit(
     ApiQuery(query): ApiQuery<AuditListQuery>,
 ) -> Result<Json<AuditListResponse>> {
     user.require_permission(Permission::AuditRead)?;
+    let order = match query.order.as_deref() {
+        None => AuditSortOrder::Asc,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "asc" => AuditSortOrder::Asc,
+            "desc" => AuditSortOrder::Desc,
+            _ => {
+                return Err(ServerError::BadRequest(
+                    "unsupported audit sort order; expected `asc` or `desc`".to_owned(),
+                ));
+            }
+        },
+    };
     Ok(Json(
         state
             .store
             .list_audit(AuditListParams {
                 limit: query.limit,
                 offset: query.offset,
+                order,
                 actor_id: query.actor_id,
                 actor_role: query.actor_role,
                 action: query.action,
@@ -3533,6 +3547,7 @@ async fn export_audit(
     let params = AuditListParams {
         limit: query.limit,
         offset: Some(0),
+        order: AuditSortOrder::Asc,
         actor_id: query.actor_id,
         actor_role: query.actor_role,
         action: query.action,

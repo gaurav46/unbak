@@ -627,6 +627,16 @@ pub fn validate_api_token_request(name: &str, expires_in_days: u16) -> Result<(S
     Ok((trimmed.to_owned(), i64::from(expires_in_days) * 24))
 }
 
+/// Sort direction for [`MetadataStore::list_audit`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AuditSortOrder {
+    /// Chronological oldest-first order (default, ascending by `seq`).
+    #[default]
+    Asc,
+    /// Reverse-chronological newest-first order (descending by `seq`).
+    Desc,
+}
+
 /// Filter and pagination parameters for [`MetadataStore::list_audit`] and
 /// [`MetadataStore::list_audit_export`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -635,6 +645,8 @@ pub struct AuditListParams {
     pub limit: Option<usize>,
     /// Zero-based starting offset into the ordered audit log.
     pub offset: Option<usize>,
+    /// Sort direction for listing (`Asc` oldest-first by default, or `Desc` newest-first).
+    pub order: AuditSortOrder,
     /// Optional exact actor user UUID filter.
     pub actor_id: Option<Uuid>,
     /// Optional case-insensitive actor role filter (e.g. `"admin"`, `"approver"`).
@@ -671,6 +683,7 @@ impl AuditListParams {
         Ok(Self {
             limit: self.limit,
             offset: self.offset,
+            order: self.order,
             actor_id: self.actor_id,
             actor_role: clean(&self.actor_role),
             action: clean(&self.action),
