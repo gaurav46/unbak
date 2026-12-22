@@ -975,6 +975,14 @@ pub trait MetadataStore: Send + Sync {
     /// List envelope-encrypted secret references (never returns plaintext).
     async fn list_secrets(&self) -> Result<Vec<SecretRef>>;
 
+    /// List envelope-encrypted secret references permitted for connection/sink credentials
+    /// (never returns plaintext).
+    async fn list_credential_secrets(&self) -> Result<Vec<SecretRef>>;
+
+    /// Fetch metadata for a single envelope-encrypted secret by ID without computing
+    /// `used_by` references (never returns plaintext).
+    async fn get_secret_metadata(&self, secret_id: Uuid) -> Result<Option<SecretRef>>;
+
     /// Register or generate an envelope-encrypted secret (ADR 0008) and append an audit entry.
     async fn create_secret(&self, actor: &AuthUser, req: CreateSecretRequest) -> Result<SecretRef>;
 

@@ -1087,68 +1087,65 @@ async fn check_secret_reference(
 ) -> ProbeStepResult {
     let step_start = Instant::now();
     match secret_id {
-        Some(id) => match store.list_secrets().await {
-            Ok(secrets) => {
-                if let Some(found) = secrets.into_iter().find(|s| s.id == id) {
-                    if !is_allowed_credential_secret_purpose_for_target(
-                        target_kind,
-                        kind,
-                        &found.purpose,
-                    ) {
-                        let expected =
-                            allowed_credential_secret_purposes_for_target(target_kind, kind)
-                                .iter()
-                                .map(|p| format!("`{p}`"))
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                        let message = if can_read_keys {
-                            format!(
-                                "Secret `{}` (v{}) has purpose `{}` which is not permitted for `{kind}` credentials; expected one of {expected}",
-                                found.name, found.version, found.purpose
-                            )
-                        } else {
-                            format!(
-                                "Referenced secret is not permitted for `{kind}` credentials; expected one of {expected}"
-                            )
-                        };
-                        return ProbeStepResult {
-                            name: "Secret reference".to_owned(),
-                            status: ProbeStepStatus::Fatal,
-                            message,
-                            hint: Some(format!(
-                                "Attach a permitted credential secret ({expected}) rather than a de-identification or signing key."
-                            )),
-                            latency_ms: Some(elapsed_ms(step_start)),
-                        };
-                    }
+        Some(id) => match store.get_secret_metadata(id).await {
+            Ok(Some(found)) => {
+                if !is_allowed_credential_secret_purpose_for_target(
+                    target_kind,
+                    kind,
+                    &found.purpose,
+                ) {
+                    let expected =
+                        allowed_credential_secret_purposes_for_target(target_kind, kind)
+                            .iter()
+                            .map(|p| format!("`{p}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
                     let message = if can_read_keys {
                         format!(
-                            "Envelope-encrypted key `{}` (v{}) verified",
-                            found.name, found.version
+                            "Secret `{}` (v{}) has purpose `{}` which is not permitted for `{kind}` credentials; expected one of {expected}",
+                            found.name, found.version, found.purpose
                         )
                     } else {
-                        "Envelope-encrypted credential key verified".to_owned()
+                        format!(
+                            "Referenced secret is not permitted for `{kind}` credentials; expected one of {expected}"
+                        )
                     };
-                    ProbeStepResult {
-                        name: "Secret reference".to_owned(),
-                        status: ProbeStepStatus::Pass,
-                        message,
-                        hint: None,
-                        latency_ms: Some(elapsed_ms(step_start)),
-                    }
-                } else {
-                    ProbeStepResult {
+                    return ProbeStepResult {
                         name: "Secret reference".to_owned(),
                         status: ProbeStepStatus::Fatal,
-                        message: "Secret reference was not found in Keys".to_owned(),
-                        hint: Some(
-                            "Select an existing credential key from the Secret Key dropdown or register one in Keys before saving."
-                                .to_owned(),
-                        ),
+                        message,
+                        hint: Some(format!(
+                            "Attach a permitted credential secret ({expected}) rather than a de-identification or signing key."
+                        )),
                         latency_ms: Some(elapsed_ms(step_start)),
-                    }
+                    };
+                }
+                let message = if can_read_keys {
+                    format!(
+                        "Envelope-encrypted key `{}` (v{}) verified",
+                        found.name, found.version
+                    )
+                } else {
+                    "Envelope-encrypted credential key verified".to_owned()
+                };
+                ProbeStepResult {
+                    name: "Secret reference".to_owned(),
+                    status: ProbeStepStatus::Pass,
+                    message,
+                    hint: None,
+                    latency_ms: Some(elapsed_ms(step_start)),
                 }
             }
+            Ok(None) => ProbeStepResult {
+                name: "Secret reference".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: "Secret reference was not found in Keys".to_owned(),
+                hint: Some(
+                    "Select an existing credential key from the Secret Key dropdown or register one in Keys before saving."
+                        .to_owned(),
+                ),
+                latency_ms: Some(elapsed_ms(step_start)),
+            },
             Err(_) => ProbeStepResult {
                 name: "Secret reference".to_owned(),
                 status: ProbeStepStatus::Fatal,
@@ -2130,5 +2127,142 @@ mod tests {
             .expect("Read Access placeholder");
         assert_eq!(read_access.status, ProbeStepStatus::Skipped);
         assert!(read_access.message.contains("worker-local-1"));
+    }
+
+    #[tokio::test]
+    async fn check_secret_reference_uses_direct_metadata_lookup_and_preserves_messages() {
+        use crate::auth::AuthUser;
+        use crate::models::{CreateSecretRequest, Role};
+        use crate::store::{MetadataStore, NewUser};
+        use crate::store_memory::InMemoryStore;
+
+        let store = InMemoryStore::new();
+        let profile = store
+            .create_user(NewUser {
+                username: "probe-ref-admin".to_owned(),
+                display_name: "Probe Ref Admin".to_owned(),
+                password_hash: "not-used".to_owned(),
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("create user");
+        let admin = AuthUser { profile };
+
+        let cred_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "pg-cred-secret".to_owned(),
+                    purpose: "connection_auth".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create credential secret");
+        let tok_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "tok-non-cred".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create tokenization secret");
+
+        // None -> Warning
+        let none_res = check_secret_reference(
+            &store,
+            None,
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            true,
+        )
+        .await;
+        assert_eq!(none_res.status, ProbeStepStatus::Warning);
+        assert_eq!(none_res.message, "No Secret Key attached for `postgres`");
+
+        // Unknown UUID -> Fatal missing message
+        let missing_res = check_secret_reference(
+            &store,
+            Some(Uuid::new_v4()),
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            true,
+        )
+        .await;
+        assert_eq!(missing_res.status, ProbeStepStatus::Fatal);
+        assert_eq!(
+            missing_res.message,
+            "Secret reference was not found in Keys"
+        );
+
+        // Wrong purpose with can_read_keys = true -> Fatal with name/version/purpose
+        let wrong_admin = check_secret_reference(
+            &store,
+            Some(tok_secret.id),
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            true,
+        )
+        .await;
+        assert_eq!(wrong_admin.status, ProbeStepStatus::Fatal);
+        assert!(wrong_admin.message.contains("tok-non-cred"));
+        assert!(wrong_admin.message.contains("v1"));
+        assert!(wrong_admin.message.contains("tokenization"));
+
+        // Wrong purpose with can_read_keys = false -> Fatal redacted
+        let wrong_redacted = check_secret_reference(
+            &store,
+            Some(tok_secret.id),
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            false,
+        )
+        .await;
+        assert_eq!(wrong_redacted.status, ProbeStepStatus::Fatal);
+        assert!(!wrong_redacted.message.contains("tok-non-cred"));
+        assert!(
+            wrong_redacted
+                .message
+                .starts_with("Referenced secret is not permitted for `postgres` credentials")
+        );
+
+        // Valid credential purpose with can_read_keys = true -> Pass with name/version
+        let ok_admin = check_secret_reference(
+            &store,
+            Some(cred_secret.id),
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            true,
+        )
+        .await;
+        assert_eq!(ok_admin.status, ProbeStepStatus::Pass);
+        assert_eq!(
+            ok_admin.message,
+            "Envelope-encrypted key `pg-cred-secret` (v1) verified"
+        );
+
+        // Valid credential purpose with can_read_keys = false -> Pass redacted
+        let ok_redacted = check_secret_reference(
+            &store,
+            Some(cred_secret.id),
+            ProbeJobTargetKind::Connection,
+            "postgres",
+            false,
+        )
+        .await;
+        assert_eq!(ok_redacted.status, ProbeStepStatus::Pass);
+        assert_eq!(
+            ok_redacted.message,
+            "Envelope-encrypted credential key verified"
+        );
     }
 }

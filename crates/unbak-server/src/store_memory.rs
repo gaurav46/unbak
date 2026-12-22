@@ -99,17 +99,17 @@ use crate::store::{
     SchemaChangeListParams, SecretTargetBinding, allowed_credential_secret_purposes_for_target,
     builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
     extract_secret_target_binding, format_schema_drift_warning, has_full_admin_permissions,
-    hash_policy_definition, is_allowed_credential_secret_purpose_for_target,
-    is_allowed_webhook_secret_purpose, is_builtin_rule_pack_id, is_builtin_transform_preset_id,
-    is_server_generated_secret_purpose, policy_definition_references_change,
-    reject_credential_keys_in_config, render_duckdb_views_sql, sanitize_error_detail,
-    sanitize_text_bounded_bytes, target_endpoint_changed, validate_api_token_request,
-    validate_connection_config, validate_custom_rule_pack, validate_custom_transform_preset,
-    validate_notification_channel_name, validate_notification_environments,
-    validate_notification_events, validate_notification_pipeline_ids,
-    validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
-    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
-    validate_username,
+    hash_policy_definition, is_allowed_credential_secret_purpose,
+    is_allowed_credential_secret_purpose_for_target, is_allowed_webhook_secret_purpose,
+    is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_server_generated_secret_purpose,
+    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
+    sanitize_error_detail, sanitize_text_bounded_bytes, target_endpoint_changed,
+    validate_api_token_request, validate_connection_config, validate_custom_rule_pack,
+    validate_custom_transform_preset, validate_notification_channel_name,
+    validate_notification_environments, validate_notification_events,
+    validate_notification_pipeline_ids, validate_notification_webhook_url,
+    validate_object_store_url, validate_password_strength, validate_policy_definition,
+    validate_policy_definition_with_lookup, validate_role_slug, validate_username,
 };
 
 struct CredentialSecretRefCheck<'a> {
@@ -278,10 +278,22 @@ fn validate_notification_secret_reference(
     Ok(())
 }
 
+fn sort_secret_usage_refs(refs: &mut [SecretUsageRef]) {
+    refs.sort_by(|a, b| {
+        a.resource_kind
+            .cmp(&b.resource_kind)
+            .then_with(|| a.resource_name.cmp(&b.resource_name))
+            .then_with(|| a.resource_id.cmp(&b.resource_id))
+    });
+}
+
 fn policy_versions_referencing_key_name(guard: &StoreInner, key_name: &str) -> Vec<SecretUsageRef> {
     let mut seen_policies = BTreeSet::new();
     let mut refs = Vec::new();
     for ((policy_id, _version), pv) in &guard.policy_versions {
+        if seen_policies.contains(policy_id) {
+            continue;
+        }
         let references_key = pv.definition.tables.iter().any(|t| {
             t.columns
                 .iter()
@@ -301,6 +313,141 @@ fn policy_versions_referencing_key_name(guard: &StoreInner, key_name: &str) -> V
         }
     }
     refs
+}
+
+fn compute_secrets_used_by(
+    guard: &StoreInner,
+    secrets: &[SecretRef],
+) -> HashMap<Uuid, Vec<SecretUsageRef>> {
+    if secrets.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut requested_ids = HashSet::with_capacity(secrets.len());
+    let mut name_to_ids: HashMap<&str, Vec<Uuid>> = HashMap::with_capacity(secrets.len());
+    for secret in secrets {
+        requested_ids.insert(secret.id);
+        name_to_ids
+            .entry(secret.name.as_str())
+            .or_default()
+            .push(secret.id);
+    }
+
+    let mut usage_by_secret: HashMap<Uuid, Vec<SecretUsageRef>> =
+        HashMap::with_capacity(requested_ids.len());
+
+    for conn in guard.connections.values() {
+        if let Some(secret_id) = conn.secret_id
+            && requested_ids.contains(&secret_id)
+        {
+            usage_by_secret
+                .entry(secret_id)
+                .or_default()
+                .push(SecretUsageRef {
+                    resource_kind: "connection".to_owned(),
+                    resource_id: conn.id,
+                    resource_name: conn.name.clone(),
+                });
+        }
+    }
+
+    for sink in guard.sinks.values() {
+        if let Some(secret_id) = sink.secret_id
+            && requested_ids.contains(&secret_id)
+        {
+            usage_by_secret
+                .entry(secret_id)
+                .or_default()
+                .push(SecretUsageRef {
+                    resource_kind: "sink".to_owned(),
+                    resource_id: sink.id,
+                    resource_name: sink.name.clone(),
+                });
+        }
+    }
+
+    for ch in guard.notification_channels.values() {
+        if let Some(secret_id) = ch.secret_id
+            && requested_ids.contains(&secret_id)
+        {
+            usage_by_secret
+                .entry(secret_id)
+                .or_default()
+                .push(SecretUsageRef {
+                    resource_kind: "notification_channel".to_owned(),
+                    resource_id: ch.id,
+                    resource_name: ch.name.clone(),
+                });
+        }
+    }
+
+    for entry in guard.probe_jobs.values() {
+        if let Some(secret_id) = entry.target.secret_id
+            && matches!(
+                entry.job.status,
+                ProbeJobStatus::Pending | ProbeJobStatus::Leased
+            )
+            && requested_ids.contains(&secret_id)
+        {
+            usage_by_secret
+                .entry(secret_id)
+                .or_default()
+                .push(SecretUsageRef {
+                    resource_kind: "probe_job".to_owned(),
+                    resource_id: entry.job.id,
+                    resource_name: format!("{} ({})", entry.target.connector_kind, entry.job.id),
+                });
+        }
+    }
+
+    let mut current_policy_id: Option<Uuid> = None;
+    let mut current_policy_name: Option<String> = None;
+    let mut seen_secrets_for_policy: HashSet<Uuid> = HashSet::new();
+    for ((policy_id, _version), pv) in &guard.policy_versions {
+        if current_policy_id != Some(*policy_id) {
+            current_policy_id = Some(*policy_id);
+            current_policy_name = None;
+            seen_secrets_for_policy.clear();
+        }
+        if seen_secrets_for_policy.len() == requested_ids.len() {
+            continue;
+        }
+        for table in &pv.definition.tables {
+            for col in &table.columns {
+                if let Some(key_name) = col.key_name.as_deref()
+                    && let Some(secret_ids) = name_to_ids.get(key_name)
+                {
+                    for &secret_id in secret_ids {
+                        if seen_secrets_for_policy.insert(secret_id) {
+                            let resource_name = current_policy_name
+                                .get_or_insert_with(|| {
+                                    guard
+                                        .policies
+                                        .get(policy_id)
+                                        .map(|p| p.name.clone())
+                                        .unwrap_or_else(|| policy_id.to_string())
+                                })
+                                .clone();
+                            usage_by_secret
+                                .entry(secret_id)
+                                .or_default()
+                                .push(SecretUsageRef {
+                                    resource_kind: "policy".to_owned(),
+                                    resource_id: *policy_id,
+                                    resource_name,
+                                });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for refs in usage_by_secret.values_mut() {
+        sort_secret_usage_refs(refs);
+    }
+
+    usage_by_secret
 }
 
 fn compute_secret_used_by(guard: &StoreInner, secret_id: Uuid) -> Vec<SecretUsageRef> {
@@ -359,12 +506,7 @@ fn compute_secret_used_by(guard: &StoreInner, secret_id: Uuid) -> Vec<SecretUsag
             &stored.meta.name,
         ));
     }
-    refs.sort_by(|a, b| {
-        a.resource_kind
-            .cmp(&b.resource_kind)
-            .then_with(|| a.resource_name.cmp(&b.resource_name))
-            .then_with(|| a.resource_id.cmp(&b.resource_id))
-    });
+    sort_secret_usage_refs(&mut refs);
     refs
 }
 
@@ -3810,6 +3952,24 @@ impl InMemoryStore {
         })
         .await
     }
+
+    fn list_secrets_matching(
+        &self,
+        predicate: impl Fn(&SecretRef) -> bool,
+    ) -> Result<Vec<SecretRef>> {
+        let guard = self.read()?;
+        let mut secrets: Vec<SecretRef> = guard
+            .secrets
+            .values()
+            .filter(|s| predicate(&s.meta))
+            .map(|s| s.meta.clone())
+            .collect();
+        let mut usage_by_secret = compute_secrets_used_by(&guard, &secrets);
+        for meta in &mut secrets {
+            meta.used_by = usage_by_secret.remove(&meta.id).unwrap_or_default();
+        }
+        Ok(secrets)
+    }
 }
 
 #[async_trait]
@@ -4510,16 +4670,16 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn list_secrets(&self) -> Result<Vec<SecretRef>> {
+        self.list_secrets_matching(|_| true)
+    }
+
+    async fn list_credential_secrets(&self) -> Result<Vec<SecretRef>> {
+        self.list_secrets_matching(|meta| is_allowed_credential_secret_purpose(&meta.purpose))
+    }
+
+    async fn get_secret_metadata(&self, secret_id: Uuid) -> Result<Option<SecretRef>> {
         let guard = self.read()?;
-        Ok(guard
-            .secrets
-            .values()
-            .map(|s| {
-                let mut meta = s.meta.clone();
-                meta.used_by = compute_secret_used_by(&guard, meta.id);
-                meta
-            })
-            .collect())
+        Ok(guard.secrets.get(&secret_id).map(|s| s.meta.clone()))
     }
 
     async fn create_secret(&self, actor: &AuthUser, req: CreateSecretRequest) -> Result<SecretRef> {
@@ -22239,5 +22399,610 @@ mod tests {
             .await
             .expect("list runs");
         assert_eq!(runs.runs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_secrets_and_credential_secrets_match_single_secret_usage_and_edge_cases() {
+        use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule, TableMode};
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "usage-admin", vec![Role::Admin]).await;
+
+        let tok_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "tok-key-alpha".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create tokenization secret");
+        let conn_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "pg-cred-key".to_owned(),
+                    purpose: "connection_auth".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create connection_auth secret");
+        let sink_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "ch-sink-key".to_owned(),
+                    purpose: "sink_credential".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create sink_credential secret");
+        let webhook_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "webhook-sign-key".to_owned(),
+                    purpose: "webhook_signing".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create webhook_signing secret");
+        let unused_cred_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "unused-conn-cred".to_owned(),
+                    purpose: "connection_credential".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create connection_credential secret");
+
+        // Connection referencing conn_secret.
+        let conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "pg-primary".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
+                    secret_id: Some(conn_secret.id),
+                },
+            )
+            .await
+            .expect("create connection");
+
+        // Sink referencing sink_secret.
+        let sink = store
+            .create_sink(
+                &admin,
+                CreateSinkRequest {
+                    name: "ch-analytics".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    config: json!({"url": "https://ch.example.com:8443", "database": "lake"}),
+                    object_store_url: None,
+                    secret_id: Some(sink_secret.id),
+                },
+            )
+            .await
+            .expect("create sink");
+
+        // Notification channel referencing webhook_secret.
+        let channel = store
+            .create_notification_channel(
+                &admin,
+                CreateNotificationChannelRequest {
+                    name: "ops-webhook".to_owned(),
+                    kind: NotificationChannelKind::GenericWebhook,
+                    url: "https://hooks.example.com/ops".to_owned(),
+                    events: vec![crate::events::RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: Some(webhook_secret.id),
+                },
+            )
+            .await
+            .expect("create channel");
+
+        // Probe jobs referencing conn_secret: one Pending, one Leased, one Failed (must be excluded).
+        let pending_job = store
+            .enqueue_probe_job(
+                &admin,
+                ProbeJobTargetSpec {
+                    target_kind: ProbeJobTargetKind::Connection,
+                    target_id: Some(conn.id),
+                    connector_kind: "postgres".to_owned(),
+                    config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
+                    object_store_url: None,
+                    secret_id: Some(conn_secret.id),
+                },
+                vec![],
+            )
+            .await
+            .expect("enqueue pending probe job");
+
+        let leased_job = store
+            .enqueue_probe_job(
+                &admin,
+                ProbeJobTargetSpec {
+                    target_kind: ProbeJobTargetKind::Connection,
+                    target_id: Some(conn.id),
+                    connector_kind: "postgres".to_owned(),
+                    config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
+                    object_store_url: None,
+                    secret_id: Some(conn_secret.id),
+                },
+                vec![],
+            )
+            .await
+            .expect("enqueue leased probe job");
+
+        let failed_job = store
+            .enqueue_probe_job(
+                &admin,
+                ProbeJobTargetSpec {
+                    target_kind: ProbeJobTargetKind::Connection,
+                    target_id: Some(conn.id),
+                    connector_kind: "postgres".to_owned(),
+                    config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
+                    object_store_url: None,
+                    secret_id: Some(conn_secret.id),
+                },
+                vec![],
+            )
+            .await
+            .expect("enqueue failed probe job");
+
+        {
+            let mut guard = store.write().expect("write lock");
+            guard
+                .probe_jobs
+                .get_mut(&leased_job.id)
+                .expect("leased job")
+                .job
+                .status = ProbeJobStatus::Leased;
+            guard
+                .probe_jobs
+                .get_mut(&failed_job.id)
+                .expect("failed job")
+                .job
+                .status = ProbeJobStatus::Failed;
+        }
+
+        // Policy A: two versions and two columns referencing tok_secret (must emit only one policy entry).
+        let policy_a = store
+            .create_policy(
+                &admin,
+                CreatePolicyRequest {
+                    name: "Policy Alpha".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy A");
+        let make_def = |key_opt: Option<&str>| PolicyDefinition {
+            subsetting: None,
+            tables: vec![PolicyTableRule {
+                mode: TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "ssn".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Tokenize,
+                        entity_type: Some("patient".to_owned()),
+                        key_name: key_opt.map(str::to_owned),
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                    PolicyColumnRule {
+                        column: "mrn".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Tokenize,
+                        entity_type: Some("patient".to_owned()),
+                        key_name: key_opt.map(str::to_owned),
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                ],
+                rows: Vec::new(),
+            }],
+        };
+        store
+            .create_policy_version(
+                &admin,
+                policy_a.id,
+                CreatePolicyVersionRequest {
+                    definition: make_def(Some(&tok_secret.name)),
+                },
+            )
+            .await
+            .expect("policy A v1");
+        store
+            .create_policy_version(
+                &admin,
+                policy_a.id,
+                CreatePolicyVersionRequest {
+                    definition: make_def(Some(&tok_secret.name)),
+                },
+            )
+            .await
+            .expect("policy A v2");
+
+        // Policy B: v1 does NOT reference tok_secret, v2 DOES (tests early-skip doesn't skip unmatched policies).
+        let policy_b = store
+            .create_policy(
+                &admin,
+                CreatePolicyRequest {
+                    name: "Policy Beta".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy B");
+        store
+            .create_policy_version(
+                &admin,
+                policy_b.id,
+                CreatePolicyVersionRequest {
+                    definition: make_def(None),
+                },
+            )
+            .await
+            .expect("policy B v1");
+        store
+            .create_policy_version(
+                &admin,
+                policy_b.id,
+                CreatePolicyVersionRequest {
+                    definition: make_def(Some(&tok_secret.name)),
+                },
+            )
+            .await
+            .expect("policy B v2");
+
+        // Orphan policy version whose policy record is missing from guard.policies -> falls back to policy_id.to_string().
+        let orphan_policy_id = Uuid::new_v4();
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.policy_versions.insert(
+                (orphan_policy_id, 1),
+                PolicyVersion {
+                    id: Uuid::new_v4(),
+                    policy_id: orphan_policy_id,
+                    version: 1,
+                    state: PolicyVersionState::Draft,
+                    author_id: admin.id(),
+                    author_display_name: None,
+                    author_username: None,
+                    definition: make_def(Some(&tok_secret.name)),
+                    definition_hash: "orphan-hash".to_owned(),
+                    created_at: Timestamp::now(),
+                    submitted_at: None,
+                    finalized_at: None,
+                },
+            );
+        }
+
+        // Verify list_secrets matches compute_secret_used_by for every secret.
+        let all_secrets = store.list_secrets().await.expect("list_secrets");
+        {
+            let guard = store.read().expect("read lock");
+            for secret in &all_secrets {
+                assert_eq!(
+                    secret.used_by,
+                    compute_secret_used_by(&guard, secret.id),
+                    "single-pass used_by must match compute_secret_used_by for {}",
+                    secret.name
+                );
+            }
+            // Also check policy_versions_referencing_key_name directly.
+            let direct_policy_refs = policy_versions_referencing_key_name(&guard, &tok_secret.name);
+            assert_eq!(direct_policy_refs.len(), 3);
+            assert!(
+                direct_policy_refs
+                    .iter()
+                    .any(|r| r.resource_id == orphan_policy_id
+                        && r.resource_name == orphan_policy_id.to_string())
+            );
+        }
+
+        let by_id: HashMap<Uuid, &SecretRef> = all_secrets.iter().map(|s| (s.id, s)).collect();
+
+        // Tokenization secret has exactly 3 policy refs (Policy Alpha, Policy Beta, orphan UUID fallback).
+        let tok_refs = &by_id[&tok_secret.id].used_by;
+        assert_eq!(tok_refs.len(), 3);
+        assert!(tok_refs.iter().all(|r| r.resource_kind == "policy"));
+        assert!(
+            tok_refs
+                .iter()
+                .any(|r| r.resource_id == policy_a.id && r.resource_name == "Policy Alpha")
+        );
+        assert!(
+            tok_refs
+                .iter()
+                .any(|r| r.resource_id == policy_b.id && r.resource_name == "Policy Beta")
+        );
+        assert!(tok_refs.iter().any(|r| r.resource_id == orphan_policy_id
+            && r.resource_name == orphan_policy_id.to_string()));
+
+        // Connection secret has connection + Pending probe job + Leased probe job (and NOT Failed).
+        let conn_refs = &by_id[&conn_secret.id].used_by;
+        assert_eq!(conn_refs.len(), 3);
+        assert!(
+            conn_refs
+                .iter()
+                .any(|r| r.resource_kind == "connection" && r.resource_id == conn.id)
+        );
+        assert!(
+            conn_refs
+                .iter()
+                .any(|r| r.resource_kind == "probe_job" && r.resource_id == pending_job.id)
+        );
+        assert!(
+            conn_refs
+                .iter()
+                .any(|r| r.resource_kind == "probe_job" && r.resource_id == leased_job.id)
+        );
+        assert!(!conn_refs.iter().any(|r| r.resource_id == failed_job.id));
+
+        // Sink and notification channel refs.
+        assert_eq!(by_id[&sink_secret.id].used_by.len(), 1);
+        assert_eq!(by_id[&sink_secret.id].used_by[0].resource_kind, "sink");
+        assert_eq!(by_id[&sink_secret.id].used_by[0].resource_id, sink.id);
+
+        assert_eq!(by_id[&webhook_secret.id].used_by.len(), 1);
+        assert_eq!(
+            by_id[&webhook_secret.id].used_by[0].resource_kind,
+            "notification_channel"
+        );
+        assert_eq!(by_id[&webhook_secret.id].used_by[0].resource_id, channel.id);
+
+        // Unused credential secret has empty used_by.
+        assert!(by_id[&unused_cred_secret.id].used_by.is_empty());
+
+        // list_credential_secrets matches list_secrets filtered by is_allowed_credential_secret_purpose.
+        let cred_secrets = store
+            .list_credential_secrets()
+            .await
+            .expect("list_credential_secrets");
+        let expected_cred_secrets: Vec<SecretRef> = all_secrets
+            .iter()
+            .filter(|s| is_allowed_credential_secret_purpose(&s.purpose))
+            .cloned()
+            .collect();
+        assert_eq!(cred_secrets, expected_cred_secrets);
+        assert_eq!(cred_secrets.len(), 3);
+
+        // get_secret_metadata returns metadata without computing used_by, and None for unknown ID.
+        let meta = store
+            .get_secret_metadata(conn_secret.id)
+            .await
+            .expect("get_secret_metadata")
+            .expect("existing secret");
+        assert_eq!(meta.id, conn_secret.id);
+        assert_eq!(meta.name, conn_secret.name);
+        assert_eq!(meta.purpose, conn_secret.purpose);
+        assert_eq!(meta.version, conn_secret.version);
+        assert!(
+            meta.used_by.is_empty(),
+            "get_secret_metadata must not compute used_by"
+        );
+        assert!(
+            store
+                .get_secret_metadata(Uuid::new_v4())
+                .await
+                .expect("unknown secret lookup")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn list_secrets_single_pass_scales_linearly_with_50_secrets_and_200_policy_versions() {
+        use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule, TableMode};
+        use std::time::Instant;
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "perf-admin", vec![Role::Admin]).await;
+
+        let mut secret_names = Vec::with_capacity(50);
+        for i in 0..50 {
+            let purpose = if i % 5 == 0 {
+                "connection_auth"
+            } else {
+                "tokenization"
+            };
+            let (ct, dek) = if purpose == "connection_auth" {
+                (Some("deadbeef".to_owned()), Some("cafebabe".to_owned()))
+            } else {
+                (None, None)
+            };
+            let s = store
+                .create_secret(
+                    &admin,
+                    CreateSecretRequest {
+                        name: format!("scale-secret-{i:02}"),
+                        purpose: purpose.to_owned(),
+                        kek_id: Some("default".to_owned()),
+                        ciphertext_hex: ct,
+                        wrapped_dek_hex: dek,
+                        pqc_encrypted_secret: None,
+                    },
+                )
+                .await
+                .expect("create secret");
+            secret_names.push(s.name);
+        }
+
+        // Seed 200 historical policy versions (20 policies x 10 versions, 5 tables x 8 columns each).
+        {
+            let mut guard = store.write().expect("write lock");
+            for p_idx in 0..20usize {
+                let policy_id = Uuid::new_v4();
+                guard.policies.insert(
+                    policy_id,
+                    Policy {
+                        id: policy_id,
+                        name: format!("Scale Policy {p_idx:02}"),
+                        description: String::new(),
+                        connection_id: Uuid::new_v4(),
+                        sink_id: Uuid::new_v4(),
+                        environment: PolicyEnvironment::ProdAnalytics,
+                        target_mode: TargetMode::Lake,
+                        created_by: admin.id(),
+                        created_at: Timestamp::now(),
+                        latest_version: 10,
+                        latest_version_state: Some(PolicyVersionState::Approved),
+                        latest_approved_version: Some(10),
+                        archived_at: None,
+                        archived_by: None,
+                    },
+                );
+                for version in 1..=10u32 {
+                    let tables = (0..5usize)
+                        .map(|t_idx| {
+                            let columns = (0..8usize)
+                                .map(|c_idx| {
+                                    let key_idx = (p_idx + t_idx + c_idx) % secret_names.len();
+                                    PolicyColumnRule {
+                                        column: format!("col_{c_idx}"),
+                                        classification: Some(ClassificationLabel::PhiDirect),
+                                        action: ColumnAction::Tokenize,
+                                        entity_type: Some("patient".to_owned()),
+                                        key_name: Some(secret_names[key_idx].clone()),
+                                        transform_params: None,
+                                        preset_id: None,
+                                    }
+                                })
+                                .collect();
+                            PolicyTableRule {
+                                mode: TableMode::DeIdentify,
+                                schema_name: "dbo".to_owned(),
+                                table_name: format!("table_{t_idx}"),
+                                entity_type: None,
+                                entity_key_column: None,
+                                columns,
+                                rows: Vec::new(),
+                            }
+                        })
+                        .collect();
+                    guard.policy_versions.insert(
+                        (policy_id, version),
+                        PolicyVersion {
+                            id: Uuid::new_v4(),
+                            policy_id,
+                            version,
+                            state: PolicyVersionState::Approved,
+                            author_id: admin.id(),
+                            author_display_name: None,
+                            author_username: None,
+                            definition: PolicyDefinition {
+                                subsetting: None,
+                                tables,
+                            },
+                            definition_hash: format!("hash-{p_idx}-{version}"),
+                            created_at: Timestamp::now(),
+                            submitted_at: Some(Timestamp::now()),
+                            finalized_at: Some(Timestamp::now()),
+                        },
+                    );
+                }
+            }
+        }
+
+        // Verify exact parity between single-pass list_secrets and legacy per-secret loop.
+        let single_pass_result = store.list_secrets().await.expect("list_secrets");
+        let legacy_result: Vec<SecretRef> = {
+            let guard = store.read().expect("read lock");
+            guard
+                .secrets
+                .values()
+                .map(|s| {
+                    let mut meta = s.meta.clone();
+                    meta.used_by = compute_secret_used_by(&guard, meta.id);
+                    meta
+                })
+                .collect()
+        };
+        assert_eq!(single_pass_result, legacy_result);
+
+        // Measure before-and-after read-lock hold time across 10 iterations.
+        const ITERS: u32 = 10;
+        let legacy_start = Instant::now();
+        for _ in 0..ITERS {
+            let guard = store.read().expect("read lock");
+            let _: Vec<SecretRef> = guard
+                .secrets
+                .values()
+                .map(|s| {
+                    let mut meta = s.meta.clone();
+                    meta.used_by = compute_secret_used_by(&guard, meta.id);
+                    meta
+                })
+                .collect();
+        }
+        let legacy_elapsed = legacy_start.elapsed();
+
+        let single_pass_start = Instant::now();
+        for _ in 0..ITERS {
+            let _ = store.list_secrets().await.expect("list_secrets");
+        }
+        let single_pass_elapsed = single_pass_start.elapsed();
+
+        let target_id = single_pass_result[0].id;
+        let lookup_start = Instant::now();
+        for _ in 0..ITERS {
+            let found = store
+                .get_secret_metadata(target_id)
+                .await
+                .expect("get_secret_metadata");
+            assert!(found.is_some());
+        }
+        let lookup_elapsed = lookup_start.elapsed();
+
+        eprintln!(
+            "50 secrets x 200 policy versions ({ITERS} iters): legacy={legacy_elapsed:?}, single_pass={single_pass_elapsed:?}, get_secret_metadata={lookup_elapsed:?}"
+        );
+        assert!(
+            single_pass_elapsed < legacy_elapsed,
+            "expected single-pass list_secrets ({single_pass_elapsed:?}) to be faster than per-secret scan ({legacy_elapsed:?})"
+        );
+        assert!(
+            lookup_elapsed < single_pass_elapsed,
+            "expected O(1) get_secret_metadata ({lookup_elapsed:?}) to be faster than list_secrets ({single_pass_elapsed:?})"
+        );
     }
 }
