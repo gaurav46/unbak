@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use clap::{ArgGroup, Parser};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 use unbak_core::{Sensitive, Zeroizing};
-use unbak_keys::FileKekProvider;
+use unbak_keys::{FileKekProvider, KekProvider};
 use unbak_server::models::PartitionWriteManifest;
 use unbak_server::probes::ProbePolicy;
 use unbak_worker::{HttpLeaseClient, LoginRetryPolicy, WorkerConfig, WorkerRunner};
@@ -108,22 +108,8 @@ async fn run_worker(
     cfg.byte_budget_bytes = args.memory_limit_bytes;
     cfg.poll_interval = Duration::from_millis(args.poll_interval_ms);
     cfg.allowed_backup_dir = args.allowed_backup_dir;
-    if let Some(kek_path) = args.kek_file {
-        let provider = FileKekProvider::from_path(&kek_path, true)
-            .with_context(|| format!("failed to load KEK file `{}`", kek_path.display()))?;
-        cfg.kek_provider = Some(Arc::new(provider));
-    } else {
-        match FileKekProvider::from_env() {
-            Ok(provider) => {
-                cfg.kek_provider = Some(Arc::new(provider));
-            }
-            Err(unbak_keys::KeyError::MissingEnvVar { .. }) => {}
-            Err(err) => {
-                return Err(anyhow::anyhow!(err))
-                    .context("failed to load KEK file from UNBAK_KEK_FILE");
-            }
-        }
-    }
+    cfg.kek_provider =
+        resolve_worker_kek_provider(args.kek_file.as_deref(), FileKekProvider::from_env)?;
     cfg.probe_policy = ProbePolicy {
         allow_private_networks: args.allow_private_probe_networks,
         allow_loopback: false,
@@ -150,6 +136,34 @@ async fn run_worker(
 
     tracing::info!(completed_items = completed, "unbak-worker stopped cleanly");
     Ok(completed)
+}
+
+fn resolve_worker_kek_provider<F>(
+    kek_file: Option<&Path>,
+    env_loader: F,
+) -> anyhow::Result<Option<Arc<dyn KekProvider>>>
+where
+    F: FnOnce() -> unbak_keys::Result<FileKekProvider>,
+{
+    if let Some(kek_path) = kek_file {
+        let provider = FileKekProvider::from_path(kek_path, true)
+            .with_context(|| format!("failed to load KEK file `{}`", kek_path.display()))?;
+        return Ok(Some(Arc::new(provider)));
+    }
+
+    match env_loader() {
+        Ok(provider) => Ok(Some(Arc::new(provider))),
+        Err(unbak_keys::KeyError::MissingEnvVar { .. }) => {
+            tracing::warn!(
+                env_var = unbak_keys::UNBAK_KEK_FILE_ENV,
+                "neither --kek-file nor UNBAK_KEK_FILE is set; secret-backed probes will fail until both unbak-worker (--kek-file or UNBAK_KEK_FILE) and unbak-server (UNBAK_KEK_FILE) share the same KEK file"
+            );
+            Ok(None)
+        }
+        Err(err) => {
+            Err(anyhow::anyhow!(err)).context("failed to load KEK file from UNBAK_KEK_FILE")
+        }
+    }
 }
 
 #[tokio::main]
@@ -462,6 +476,114 @@ mod tests {
             .expect("run_worker with credentials");
         assert_eq!(completed, 1);
         server_task.await.expect("server join");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[derive(Clone)]
+    struct SharedLogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedLogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("lock log buffer")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogBuffer {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn resolve_worker_kek_provider_warns_when_unset_and_fails_closed_on_invalid_file() {
+        let tmp_dir = std::env::temp_dir().join(format!("unbak-worker-kek-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+
+        // 1. Neither --kek-file nor UNBAK_KEK_FILE set -> returns None and emits startup warning.
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(SharedLogBuffer(Arc::clone(&buf)))
+            .finish();
+        let resolved = tracing::subscriber::with_default(subscriber, || {
+            resolve_worker_kek_provider(None, || {
+                Err(unbak_keys::KeyError::MissingEnvVar {
+                    var: unbak_keys::UNBAK_KEK_FILE_ENV,
+                })
+            })
+        })
+        .expect("missing env var should succeed with None");
+        assert!(resolved.is_none());
+        let logged = String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8");
+        assert!(
+            logged.contains("WARN")
+                && logged.contains("secret-backed probes")
+                && logged.contains("--kek-file")
+                && logged.contains("UNBAK_KEK_FILE")
+                && logged.contains("unbak-server"),
+            "expected startup warning mentioning secret-backed probes and shared KEK config, got: {logged}"
+        );
+
+        // 2. Missing explicit --kek-file fails closed.
+        let missing_path = tmp_dir.join("missing.kek");
+        let err = resolve_worker_kek_provider(Some(&missing_path), || {
+            Err(unbak_keys::KeyError::MissingEnvVar {
+                var: unbak_keys::UNBAK_KEK_FILE_ENV,
+            })
+        })
+        .err()
+        .expect("missing --kek-file must fail closed");
+        assert!(err.to_string().contains("failed to load KEK file"));
+
+        // 3. Valid --kek-file loads without emitting a warning or leaking key material.
+        let valid_path = tmp_dir.join("valid.kek");
+        let synthetic_key_hex = "5a".repeat(unbak_keys::KEK_LEN);
+        std::fs::write(
+            &valid_path,
+            format!(
+                "{{\"active_kek_id\":\"dev-kek-01\",\"keys\":{{\"dev-kek-01\":\"{synthetic_key_hex}\"}}}}"
+            ),
+        )
+        .expect("write valid kek");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o400))
+                .expect("chmod 0400");
+        }
+        let valid_buf = Arc::new(Mutex::new(Vec::new()));
+        let valid_sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(SharedLogBuffer(Arc::clone(&valid_buf)))
+            .finish();
+        let loaded = tracing::subscriber::with_default(valid_sub, || {
+            resolve_worker_kek_provider(Some(&valid_path), || {
+                Err(unbak_keys::KeyError::MissingEnvVar {
+                    var: unbak_keys::UNBAK_KEK_FILE_ENV,
+                })
+            })
+        })
+        .expect("valid --kek-file must load");
+        assert!(loaded.is_some());
+        let valid_logged =
+            String::from_utf8(valid_buf.lock().expect("lock").clone()).expect("utf8");
+        assert!(
+            valid_logged.is_empty(),
+            "expected no warning when valid KEK file is loaded, got: {valid_logged}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

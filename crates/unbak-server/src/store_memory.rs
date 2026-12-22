@@ -512,7 +512,13 @@ where
 {
     match loader() {
         Ok(provider) => Ok(Arc::new(provider)),
-        Err(KeyError::MissingEnvVar { .. }) => Ok(Arc::new(EphemeralKekProvider::new())),
+        Err(KeyError::MissingEnvVar { .. }) => {
+            tracing::warn!(
+                env_var = unbak_keys::UNBAK_KEK_FILE_ENV,
+                "UNBAK_KEK_FILE is unset; using ephemeral in-memory KEK provider. External unbak-worker processes cannot unwrap secret-backed probes until both unbak-server (UNBAK_KEK_FILE) and unbak-worker (--kek-file or UNBAK_KEK_FILE) share the same KEK file."
+            );
+            Ok(Arc::new(EphemeralKekProvider::new()))
+        }
         Err(err) => Err(err),
     }
 }
@@ -16275,6 +16281,95 @@ mod tests {
                 "default"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[derive(Clone)]
+    struct SharedLogBuffer(Arc<StdMutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedLogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("lock log buffer")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogBuffer {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn resolve_kek_provider_emits_warning_only_on_ephemeral_fallback() {
+        let buf = Arc::new(StdMutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(SharedLogBuffer(Arc::clone(&buf)))
+            .finish();
+        let _ephemeral = tracing::subscriber::with_default(subscriber, || {
+            resolve_kek_provider_with(|| {
+                Err(KeyError::MissingEnvVar {
+                    var: unbak_keys::UNBAK_KEK_FILE_ENV,
+                })
+            })
+        })
+        .expect("MissingEnvVar must fall back to EphemeralKekProvider");
+
+        let logged = String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8");
+        assert!(
+            logged.contains("WARN")
+                && logged.contains("ephemeral")
+                && logged.contains("unbak-worker")
+                && logged.contains("UNBAK_KEK_FILE"),
+            "expected startup warning mentioning ephemeral keys and external worker probes, got: {logged}"
+        );
+
+        let tmp = std::env::temp_dir().join(format!("unbak-store-kek-warn-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let valid_path = tmp.join("valid.kek");
+        let synthetic_key_hex = "42".repeat(KEK_LEN);
+        std::fs::write(
+            &valid_path,
+            format!(
+                "{{\"active_kek_id\":\"kek-v1\",\"keys\":{{\"kek-v1\":\"{synthetic_key_hex}\"}}}}"
+            ),
+        )
+        .expect("write valid kek");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o400))
+                .expect("chmod 0400");
+        }
+
+        let valid_buf = Arc::new(StdMutex::new(Vec::new()));
+        let valid_sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(SharedLogBuffer(Arc::clone(&valid_buf)))
+            .finish();
+        let _loaded = tracing::subscriber::with_default(valid_sub, || {
+            resolve_kek_provider_with(|| FileKekProvider::from_path(&valid_path, true))
+        })
+        .expect("valid KEK file must load");
+        let valid_logged =
+            String::from_utf8(valid_buf.lock().expect("lock").clone()).expect("utf8");
+        assert!(
+            valid_logged.is_empty(),
+            "expected no warning when valid KEK file is loaded, got: {valid_logged}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
