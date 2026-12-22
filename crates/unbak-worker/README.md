@@ -15,8 +15,19 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   [`tokio_util::sync::CancellationToken`].
 - **Deterministic & idempotent:** N concurrent workers executing a partitioned source produce
   byte-identical sink output to a single worker, sorted deterministically by [`unbak_core::PartitionId`].
-- **Value-free diagnostics:** logs, errors, checkpoints, and lineage reports record table/column/partition
-  identifiers and counts — never row values or key bytes.
+- **Value-free diagnostics & bounded partition log shipping (`runner.rs`):** logs, errors,
+  checkpoints, and lineage reports record table/column/partition identifiers and counts — never row
+  values or key bytes. `PartitionLogShipper` buffers structured partition log entries scrubbed
+  through `sanitize_run_log_stage` and `sanitize_run_log_message`, caps batches at
+  `MAX_RUN_LOG_BATCH_ENTRIES` and `MAX_RUN_LOG_BATCH_BYTES`, and ships them fail-open to
+  `POST /api/worker/partitions/{id}/logs` so upload failures never abort partition execution or
+  delay heartbeats.
+- **Multi-table FK-graph subsetting execution (`subset.rs`):** `WorkerRunner::run_policy_plan`
+  executes a compiled `CompiledPolicyPlan` in topological wave order while preserving deterministic
+  `PartitionId` commit ordering via `WorkerRunner::run_coordinated_pool`. Root and dependent tables
+  pass compact kept-key sets across waves through a memory-bounded, disk-spilling `KeptKeyStore`,
+  while tables configured with `TableMode::Truncate` skip `source.plan` and `source.read` entirely,
+  preparing the sink with the exact compiled Arrow output schema and committing zero rows.
 - **Confined local `mssql-bak` discovery (`--allowed-backup-dir`, fail-closed):** local `mssql-bak`
   discovery fails closed unless `unbak-worker` is started with `--allowed-backup-dir`
   (`WorkerConfig::allowed_backup_dir`). Before reading, the worker rejects traversal (`..`,

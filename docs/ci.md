@@ -4,9 +4,9 @@
 
 | Workflow | Trigger | What it does | Active now? |
 |---|---|---|---|
-| `ci.yml` · **detect** | PR, push to `main`, merge queue | Finds which parts exist (`Cargo.toml`, `fuzz/`, `ui/`), discovers `fuzz/Cargo.toml` targets so CI stays green on a docs-only tree, and selects `GPXMacbookProMax` (macOS ARM64) when online, idle, and trusted, falling back to `ubuntu-latest` otherwise | Yes |
+| `ci.yml` · **detect** | PR, push to `main`, merge queue | Finds which parts exist (`Cargo.toml`, `fuzz/`, `ui/`), discovers `fuzz/Cargo.toml` targets so CI stays green on a docs-only tree, and selects `GPXMacbookProMax` (macOS ARM64) for **rust** when online, idle, and trusted, falling back to `ubuntu-latest` otherwise and exposing `use_self_hosted` | Yes |
 | `ci.yml` · **rust** | same | `cargo fmt --check`, `clippy -D warnings` (root and `fuzz/`), `cargo test`, `cargo doc -D warnings` (all `--locked`, pinned to Rust `1.100.1`) | Yes |
-| `ci.yml` · **integration-smoke** | same | Docker-backed `#[ignore]` tests named `smoke_*` (factory smoke set, ClickHouse round-trip); reuses the shared `rust-workspace` `Swatinem/rust-cache` from **rust** (`save-if: false`) and caches `~/.cache/unbak-testdata/p0` keyed on `testdata/factory/**` | Yes |
+| `ci.yml` · **integration-smoke** | same | Docker-backed `#[ignore]` tests named `smoke_*` (factory smoke set, ClickHouse round-trip); uses the shared `rust-workspace` `Swatinem/rust-cache` with `save-if: ${{ needs.detect.outputs.use_self_hosted == 'true' }}` (refreshing the Linux x64 cache when **rust** runs on macOS and reusing **rust**'s cache without duplicate saves when **rust** runs on `ubuntu-latest`) and caches `~/.cache/unbak-testdata/p0` keyed on `testdata/factory/**` | Yes |
 | `ci.yml` · **deny** | same | `cargo-deny` (root and `fuzz/`): licence allow-list (no GPL/AGPL), RustSec advisories, banned crates (`openssl`), crates.io only | Yes |
 | `ci.yml` · **fuzz-smoke-target** & **fuzz-smoke** | same | Runs each discovered `cargo-fuzz` target in a parallel `fail-fast: false` matrix for 60 s (`--target x86_64-unknown-linux-gnu`), uploading crash inputs per target as `fuzz-artifacts-<target>` (14-day retention), aggregated by the stable `Fuzz smoke (60 s per target)` summary check | Yes |
 | `ci.yml` · **ui** | same | `npm ci`, `npm run gen:api:check`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, `npm run test:e2e` (Playwright) | Yes |
@@ -61,16 +61,23 @@ values (PR titles, SHAs) through `env`, never interpolated into scripts.
 **Self-hosted runner routing and fallback.** The `detect` job always runs on `ubuntu-latest` and
 invokes `.github/scripts/select_runner.py` to check whether the `GPXMacbookProMax` macOS ARM64
 self-hosted runner is `online` and not `busy` (for trusted non-fork events only). It fails open to
-`"ubuntu-latest"` whenever the event is a fork PR, `RUNNER_CHECK_TOKEN` is unset, the runner is
-offline or busy, or the GitHub API request fails — so CI never hangs waiting for an unavailable
-runner.
+`"ubuntu-latest"` (with `use_self_hosted=false`) whenever the event is a fork PR,
+`RUNNER_CHECK_TOKEN` is unset, the runner is offline or busy, or the GitHub API request fails — so
+CI never hangs waiting for an unavailable runner.
 
-- **Dynamic (`GPXMacbookProMax` when available, else `ubuntu-latest`)**: `rust`, `ui`, `helm`,
-  `workflows`, `deploy-scripts`, `dco`, `internal-terms`.
-- **Always `ubuntu-latest`**: `detect` (performs runner selection), `docs` (`lycheeverse/lychee-action`
-  downloads a Linux binary and uses GNU `install` flags), `deny` (`EmbarkStudios/cargo-deny-action`
-  is a Linux-only Docker container action), `fuzz-smoke-target` (`--target x86_64-unknown-linux-gnu`),
+- **Dynamic (`GPXMacbookProMax` when available, else `ubuntu-latest`)**: `rust` only. Routing only
+  `rust` to the single-slot macOS runner lets it start immediately after `detect` without queuing
+  behind `ui` or lightweight checks and avoids mutating host Python packages.
+- **Always `ubuntu-latest`**: `detect` (performs runner selection), `ui`, `helm`, `workflows`,
+  `deploy-scripts`, `dco`, `internal-terms`, `docs` (`lycheeverse/lychee-action` downloads a Linux
+  binary and uses GNU `install` flags), `deny` (`EmbarkStudios/cargo-deny-action` is a Linux-only
+  Docker container action), `fuzz-smoke-target` (`--target x86_64-unknown-linux-gnu`),
   `fuzz-smoke`, `integration-smoke`, `compose`, and `containers` (Docker-backed jobs).
+- **Linux Rust cache refresh**: `Swatinem/rust-cache` embeds runner OS and architecture in cache
+  keys, so macOS `rust` builds cannot populate the Linux x64 `rust-workspace` cache.
+  `integration-smoke` therefore sets `save-if: ${{ needs.detect.outputs.use_self_hosted == 'true' }}`
+  so it populates and refreshes the Linux x64 cache when `rust` runs on macOS and skips duplicate
+  saves when `rust` runs on `ubuntu-latest`.
 - **Security on a public repo**: `select_runner.py` always routes fork PRs to `ubuntu-latest` and
   `ci.yml` withholds `RUNNER_CHECK_TOKEN` from them, but a fork PR can edit workflow files itself.
   Keep **Require approval for all outside collaborators** enabled under **Settings → Actions →

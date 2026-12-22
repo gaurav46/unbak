@@ -76,8 +76,8 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     (including `discovery_job_updated`, `probe_job_updated`, `schema_drift_detected`,
     `policy_updated`, `policy_archived`, `policy_restored`, `pipeline_updated`,
     `pipeline_deleted`, and `classification_rule_pack_{created,updated,deleted}`, carrying typed
-    `route_context` deep-link metadata and routing `key_created` / `key_rotated` to `"keys"` and
-    `pqc_keys_rotated` to `"security"`), never emits sample values or secrets, performs full `ML-DSA-65` verification on
+    `route_context` deep-link metadata and routing `key_created` / `key_updated` / `key_deleted` /
+    `key_rotated` to `"keys"` and `pqc_keys_rotated` to `"security"`), never emits sample values or secrets, performs full `ML-DSA-65` verification on
     initial auth and in-band `Auth` rotations, and re-validates steady-state sessions in O(1) via
     the stored SHA-256 `token_hash` on targeted auth mutations (with `RoleUpdated`/`RoleDeleted`
     scoped to assigned users), `RecvError::Lagged` (before `Resync`), `Ping`, and periodic
@@ -86,11 +86,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     pushes immediate `session_revoked` + close `4401` on revocation/expiry/downgrade (or `1011` on
     transient store errors), and observes a `CancellationToken` to close active sockets with
     `1001 Going Away` during graceful shutdown.
-- **In-process UTC cron scheduler (`cron`, `scheduler`, `PATCH /api/pipelines/{id}/schedule`):**
+- **In-process timezone-aware cron scheduler (`cron`, `scheduler`, `PATCH /api/pipelines/{id}/schedule`):**
   - `POST /api/pipelines`, `PATCH /api/pipelines/{id}`, and `PATCH /api/pipelines/{id}/schedule`
     (`pipelines:manage`) validate standard 5-field cron expressions
     (`minute hour day-of-month month day-of-week`, evaluated in optional IANA `schedule_timezone`
-    or UTC when omitted), rejecting malformed or unreachable schedules
+    with UTC fallback when omitted), rejecting malformed or unreachable schedules
     with HTTP `400 Bad Request` and computing `next_run_at`. Operators can also duplicate existing
     pipelines via `POST /api/pipelines/{id}/clone` (`pipelines:manage`, emitting `pipeline_created`)
     and pause or resume schedules across multiple pipelines via `POST /api/pipelines/bulk-schedule`
@@ -102,6 +102,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     both scheduled starts and skipped ticks (`active_run_overlap`, `policy_not_approved`,
     `schema_drift_blocked`), broadcasts `run_started` and `pipeline_updated` events, and stops
     cleanly when `shutdown_token` cancels.
+  - **Pipeline failure warning & auto-pause tracking:** pipelines track consecutive terminal run
+    failures via `consecutive_failures`, `first_failure_at`, `failure_warning_sent_at`,
+    `auto_disabled_at`, and `auto_disable_reason`, governed by configurable thresholds
+    `failure_warning_count`, `failure_warning_window_hours` (default `96` / 4 days),
+    `failure_auto_disable_count`, and `failure_auto_disable_window_hours` (default `168` / 7 days).
 - **End-to-end NIST Post-Quantum Cryptography:**
   - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
     retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly
@@ -116,11 +121,13 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     MAC key, clears consumed nonces, and resets the eviction watermark so all pre-rotation
     challenges are immediately invalidated.
   - `POST /api/auth/login`, `POST /api/auth/change-password`, `POST /api/users`,
-    `POST /api/users/{id}/reset-password`, and `POST /api/keys` (`pqc_encrypted_secret`) require
-    `PqcEncryptedEnvelope.challenge` and bind it into AAD as `<op>:<principal>:<challenge>`
-    (`auth.login:<username>:<challenge>`, `auth.change-password.current:<user_id>:<challenge>`,
+    `POST /api/users/{id}/reset-password`, `POST /api/keys` (`pqc_encrypted_secret`), and
+    `PATCH /api/keys/{id}` (`pqc_encrypted_secret`) require `PqcEncryptedEnvelope.challenge` and
+    bind it into AAD as `<op>:<principal>:<challenge>` (`auth.login:<username>:<challenge>`,
+    `auth.change-password.current:<user_id>:<challenge>`,
     `auth.change-password.new:<user_id>:<challenge>`, `users.create:<username>:<challenge>`,
-    `users.reset-password:<user_id>:<challenge>`, `keys.create:<name>:<purpose>:<challenge>`). Each
+    `users.reset-password:<user_id>:<challenge>`, `keys.create:<name>:<purpose>:<challenge>`,
+    `keys.update:<secret_id>:<purpose>:<challenge>`). Each
     challenge is atomically consumed on first use and validated against a bounded envelope replay
     cache (`SHA-256` length-prefixed digest of `(key_id, kem_ciphertext, nonce)`, 600-second TTL,
     max 8,192 entries) managed behind a dedicated mutex decoupled from the global store `RwLock`,
@@ -179,6 +186,18 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   in `Sensitive<Zeroizing<Vec<String>>>`, validate requests before recording a
   `sample.preview_unmasked` audit event (metadata only), and never broadcast sample values over
   real-time events.
+- **Policy privacy summary (`POST /api/policies/{id}/privacy-summary`):** requires `catalog:read`
+  (request body capped at `PRIVACY_SUMMARY_MAX_BODY_BYTES`) and computes a metadata-only
+  `PolicyPrivacySummaryResponse` summarizing classification coverage and de-identification posture
+  for a policy.
+- **Reusable transform presets (`/api/transform-presets`, `/api/transform-presets/{id}`):**
+  `GET /api/transform-presets` (`catalog:read`) lists reusable transform presets;
+  `POST /api/transform-presets`, `PATCH /api/transform-presets/{id}`, and
+  `DELETE /api/transform-presets/{id}` (`policies:author`) create, update, and delete presets and
+  emit realtime events. Presets carry typed `TransformParams` fields scoped by transform action:
+  `redact` (`mask_char`, `keep_last`), `tokenize` (`format_preserving`), `fake` (`kind`),
+  `date_shift` (`max_days`, `generalize_over_89`), `generalize` (`mode`), and `cast`
+  (`target_type`).
 - **Policy-binding validation:** `validate_policy_bindings` requires pipeline `connection_id`,
   `sink_id`, and `target_mode` to match the bound policy.
 - **Lineage edge deduplication:** lineage edges are deduplicated per run on
@@ -198,7 +217,8 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   hash-chained entry with a detached FIPS 204 `ML-DSA-65` signature verifiable via
   [`audit::verify_chain_with_pqc`] and `GET /api/audit/verify`.
   - `GET /api/audit` supports pagination (`limit` default `100` / max `500`, `offset` default `0`,
-    returning `total`, `limit`, `offset`, and `has_more`), optional server-side filters
+    returning `total`, `limit`, `offset`, and `has_more`), `order` sorting (`AuditSortOrder`: `Asc`
+    oldest-first default or `Desc` newest-first), optional server-side filters
     (`actor_id`, `actor_role`, `action` prefix, `resource_kind`, `from`, `to`), and incremental
     verified-prefix checkpointing so repeated reads verify only newly appended entries while
     preserving global SHA-256 + `ML-DSA-65` chain status across filtered views. `GET /api/audit/verify`
@@ -225,6 +245,15 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     exposing raw key bytes.
   - `POST /api/keys` (`keys:manage`) treats `CreateSecretRequest.kek_id` as optional: when omitted,
     `null`, or blank, the server defaults to its active KEK ID.
+  - `PATCH /api/keys/{id}` (`keys:manage`) updates logical secret metadata, re-wraps under a target
+    KEK, or replaces user-supplied secret material sealed with `ML-KEM-768` (`pqc_encrypted_secret`,
+    AAD `keys.update:<secret_id>:<purpose>:<challenge>`) and broadcasts `key_updated`;
+    `DELETE /api/keys/{id}` (`keys:manage`) deletes unreferenced secrets and broadcasts
+    `key_deleted`.
+  - `GET /api/connections/credential-keys` (`connections:manage` or `keys:read`) lists only
+    credential-purpose secrets (`ALLOWED_CREDENTIAL_SECRET_PURPOSES`) so operators can bind
+    connector credentials without full `keys:read` visibility into de-identification or signing
+    keys.
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres
   `FOR UPDATE SKIP LOCKED`), heartbeat renewal, expired-lease reclaim, and idempotent completion.
   - `GET /api/runs` (`catalog:read`) lists persisted runs ordered by `started_at DESC, id DESC` with
@@ -234,6 +263,13 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     metadata (`RunListResponse`: `runs`, `total`, `limit`, `offset`, `has_more`).
   - `POST /api/runs/{id}/retry-failed` (`runs:execute`) requeues failed partitions on an existing
     run in place and broadcasts `run_updated`.
+  - **Bounded run logs:** workers ship value-free, sanitized partition log batches via
+    `POST /api/worker/partitions/{id}/logs` (`runs:execute`). Operators inspect bounded run logs
+    via `GET /api/runs/{id}/logs` (`catalog:read`, supporting `partition_id`, `attempt`, `level`
+    (`info`, `warn`, `error`), `q`, `cursor`, and `limit` query filters) and download them via
+    `GET /api/runs/{id}/logs/download` (`catalog:read`, supporting `text` or `jsonl` format,
+    capped at `MAX_RUN_LOG_BYTES_PER_RUN`, and signaling truncation via the
+    `X-Run-Logs-Truncated` response header).
   - `RunPartition.error_detail` is sanitized and bounded on persistence via
     [`store::sanitize_error_detail`] (stripping control characters, scrubbing URI userinfo,
     `Bearer`/`Basic` tokens, `unbak_tok_`/`unbak_pqt_` tokens, and credential key-value pairs, and
@@ -324,5 +360,10 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `POST /api/notifications/deliveries/{id}/retry`) are bounded by `probe_semaphore` (returning
     HTTP `429 Too Many Requests` when saturated), SSRF-checked against `ProbePolicy`, and recorded
     in the signed audit log (including `notification.delivery.retry`).
+  - **Webhook signing secret hardening (ADR 0008 / ADR 0012):** attaching `secret_id` is permitted
+    only on `generic_webhook` notification channels and only for secrets whose `purpose` is in
+    `ALLOWED_WEBHOOK_SECRET_PURPOSES` (`webhook_signing`). Attaching or changing a signing secret,
+    or changing the destination URL of a signed notification channel, additionally requires
+    `keys:manage` (returning HTTP `403 Forbidden` otherwise).
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so
   `ui/` generates TypeScript types directly from the server contract.

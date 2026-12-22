@@ -121,7 +121,7 @@ fi
 
 if [ "$check_workflows" -eq 1 ] || [ "$check_toolchain_sync" -eq 1 ] || [ "$check_helm" -eq 1 ]; then
     require_pyyaml
-elif [ "$check_release_version" -eq 1 ]; then
+elif [ "$check_release_version" -eq 1 ] || [ "$check_rust" -eq 1 ]; then
     require_cmd python3 "Install Python 3.10+ (see docs/DEVELOPMENT.md)."
 fi
 
@@ -138,6 +138,15 @@ if [ "$check_release_version" -eq 1 ] || [ "$check_workflows" -eq 1 ]; then
     if ! python3 .github/scripts/check_release_version.py; then
         echo "pre-push: release manifest version check failed." >&2
         echo "Fix manifest version mismatch and re-run: python3 .github/scripts/check_release_version.py" >&2
+        exit 1
+    fi
+fi
+
+if [ "$check_rust" -eq 1 ] || [ "$check_workflows" -eq 1 ]; then
+    echo "pre-push: checking #[ignore] test policy..."
+    if ! python3 .github/scripts/check_ignored_tests.py; then
+        echo "pre-push: #[ignore] test policy check failed." >&2
+        echo "Move benchmarks/timing harnesses to crates/<crate>/benches/ and re-run: python3 .github/scripts/check_ignored_tests.py" >&2
         exit 1
     fi
 fi

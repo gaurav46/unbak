@@ -27,10 +27,11 @@ streams without restoring the backup to a running SQL Server instance:
 - **Columnstore segments & dictionaries** (`columnstore`): clean-room `CSSG` / `CSDC` segment and
   dictionary reader supporting RLE and bit-packed encodings, decoded in bounded row slices under
   `ByteBudget` with deterministic `PartitionSpec::Columnstore` rowgroup partitioning.
-- **Row-overflow & in-row LOBs** (`lob`): 24-byte `RowOverflowPointer` and `InRowLobRoot`
+- **Row-overflow & in-row LOBs** (`lob`, `source`): 24-byte `RowOverflowPointer` and `InRowLobRoot`
   multi-chunk reassembly over `TextMix` (`3`) / `TextTree` (`4`) pages with cycle detection,
-  bomb caps, `ByteBudget` reservation, zero fetches for unselected columns, and two-phase
-  on-demand resolution during `sample()`.
+  bomb caps, `ByteBudget` reservation, zero fetches for unselected columns, and on-demand
+  resolution via `LazyLobResolver` during both `sample()` and streaming `read()` using a bounded
+  LRU page cache (`LobPageLruCache`) and pre-reserved `ByteBudget` permits.
 - **Selective mode** (`selective`): `IAM` (`10`) and `PFS` (`11`) page filtering, `0x2c` seek-index
   chunk location, and selective compressed-chunk decompression skipping non-target chunks.
 - **Fuzzy-backup measurement** (`fuzzy`): page-LSN span tracking (`min_lsn`, `max_lsn`) against
@@ -45,9 +46,10 @@ streams without restoring the backup to a running SQL Server instance:
 - **`Source` contract** (`source`): `MssqlBakSource` (including `MssqlBakSource::from_reader`
   accepting `Arc<dyn BakReadAt>` for positioned range reads without `unsafe` code or `mmap`)
   implementing `unbak_core::Source` with mandatory projection pushdown (ADR 0006), deterministic
-  `PartitionId` planning (ADR 0010), indexed leaf data-page sampling with lazy LOB resolution,
-  bounded `tokio::sync::mpsc` streaming with per-batch `ByteBudget` backpressure, and
-  `CancellationToken` cooperation.
+  `PartitionId` planning (ADR 0010), indexed leaf data-page sampling and streaming `read()` with
+  partition-local `LazyLobResolver` on-demand LOB resolution (bounded `LobPageLruCache` and
+  pre-reserved `ByteBudget` permits), bounded `tokio::sync::mpsc` streaming with per-batch
+  `ByteBudget` backpressure, and `CancellationToken` cooperation.
 
 ## Safety and Security Invariants
 

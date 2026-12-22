@@ -42,11 +42,18 @@ Enable the versioned native Git hooks once per clone with `git config core.hooks
 (`cargo fmt --all --check` for workspace and `fuzz/`, `cd ui && npm run format:check && npm run lint`,
 `docs/deck/build.py` freshness, `deploy/dev` Python unit tests, `check_doc_sync.py`, and required offline
 `lychee` for Markdown commits), enforce DCO `Signed-off-by` on `commit-msg`, and run path-scoped static
-checks on `pre-push` (`cargo clippy`, `cargo deny check`, and
+checks on `pre-push` (`python3 .github/scripts/check_ignored_tests.py` on Rust or workflow/script
+changes; `cargo clippy`, `cargo deny --all-features --locked check`, and
 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`; `fuzz/` `clippy`
-and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes; `cd ui && npm run typecheck`;
-`.github/scripts/` workflow/container/release policy checks and unit tests; and
-`python3 deploy/helm/verify_render.py`).
+and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes; non-mutating UI OpenAPI
+schema verification (`openapi-typescript` and `cmp -s` against `ui/src/api/generated/schema.ts`,
+remediated with `(cd ui && npm run gen:api)`) when `ui/src/api/openapi.json`,
+`ui/src/api/generated/schema.ts`, `ui/package.json`, or `ui/package-lock.json` change and
+`cd ui && npm run typecheck`; `.github/scripts/` workflow/container/release policy checks and unit
+tests; `python3 .github/scripts/check_toolchain_sync.py` on `rust-toolchain.toml`, `Cargo.toml`,
+`Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, or workflow/script changes;
+`docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` on
+`deploy/docker-compose.yml` changes; and `python3 deploy/helm/verify_render.py`).
 
 PR titles use Conventional Commits (CI checks this). Before pushing, run the canonical CI-enforced
 checks in [AGENTS.md](AGENTS.md#checks-before-every-pr) and
@@ -59,7 +66,7 @@ workflow/container pin, toolchain sync, manifest version, and `#[ignore]` policy
 `deploy/dev` Python unit tests, deck build, `check_doc_sync.py`, and offline `lychee` link checks).
 
 Docker-backed tests are `#[ignore]` and named `smoke_*` when quick: `cargo test --workspace --all-features --locked -- --ignored smoke_`.
-Tagged `v*` releases (and manual `workflow_dispatch` dry-runs) run `.github/workflows/release.yml`: `prepare` validates `Cargo.toml` (`[workspace.package].version` and internal `crates/` `[workspace.dependencies]` pins), `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, and `ui/package-lock.json` via `check_release_version.py`; `build-binaries`, `sbom`, and read-only `build-containers` build cross-platform archives, Rust CycloneDX SBOMs, and multi-arch (`linux/amd64`, `linux/arm64`) OCI archives + container SPDX SBOMs in parallel; gated `publish-containers` pushes, signs, and attests GHCR images (`ghcr.io/gaurav46/unbak-server`, `unbak-worker`) only after all builds succeed; and `publish-release` stages all binary archives and all five SBOMs flat in `dist/` with unified `SHA256SUMS`, keyless `cosign` signatures, and SLSA build provenance (`sha256sum -c SHA256SUMS`, `cosign verify-blob`, and `gh attestation verify` cover every archive and SBOM).
+Tagged `v*` releases (and manual `workflow_dispatch` dry-runs) run `.github/workflows/release.yml`: `prepare` validates `Cargo.toml` (`[workspace.package].version` and internal `crates/` `[workspace.dependencies]` pins), `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, and `ui/package-lock.json` via `check_release_version.py`; `build-binaries`, `sbom`, read-only `build-containers`, and `package-helm` build cross-platform archives, Rust CycloneDX SBOMs, multi-arch (`linux/amd64`, `linux/arm64`) OCI archives + container SPDX SBOMs, and the validated `unbak-<version>.tgz` Helm chart archive in parallel; gated `publish-containers` and `publish-helm-oci` push, sign with keyless `cosign`, and attest SLSA provenance for GHCR images (`ghcr.io/gaurav46/unbak-server`, `unbak-worker`) and the Helm chart (`oci://ghcr.io/gaurav46/charts/unbak`) only after all builds succeed; `bundle-dry-run` (on manual dry-runs) and `publish-release` (on `v*` tags) stage all binary archives, `unbak-<version>.tgz`, and all five SBOMs flat in `dist/` with unified `SHA256SUMS`, and `publish-release` adds keyless `cosign` signing and SLSA build provenance (`sha256sum -c SHA256SUMS`, `cosign verify-blob`, and `gh attestation verify` cover every binary archive, `unbak-<version>.tgz`, and all five SBOMs).
 Commits are signed off (`git commit -s`).
 
 ## Subagents
