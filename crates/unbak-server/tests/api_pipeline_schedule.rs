@@ -24,7 +24,7 @@ use unbak_server::models::{
     AuditListResponse, AuditVerifyResponse, DEFAULT_FAILURE_AUTO_DISABLE_COUNT,
     DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS, DEFAULT_FAILURE_WARNING_COUNT,
     DEFAULT_FAILURE_WARNING_WINDOW_HOURS, FailPartitionRequest, LeasePartitionRequest,
-    LoginResponse, Pipeline, PipelineFailureAlert, Role, RunListResponse, RunStatus,
+    LoginResponse, Pipeline, PipelineFailureAlert, Role, Run, RunListResponse, RunStatus,
     ScheduledTickOutcome,
 };
 use unbak_server::{
@@ -115,11 +115,14 @@ async fn setup_fixture() -> TestFixture {
     let events = EventHub::new();
     let app = build_router(AppState::new(store.clone()).with_events(events.clone()));
 
+    let operator_pw = format!("pw-{}!Aa1", Uuid::new_v4());
+    let approver_pw = format!("pw-{}!Aa1", Uuid::new_v4());
+    let viewer_pw = format!("pw-{}!Aa1", Uuid::new_v4());
     let operator_tok = create_and_login(
         &app,
         &store,
         "operator.sched",
-        "SyntheticPass!1234",
+        &operator_pw,
         vec![Role::Operator, Role::DataSteward],
     )
     .await;
@@ -127,18 +130,12 @@ async fn setup_fixture() -> TestFixture {
         &app,
         &store,
         "approver.sched",
-        "SyntheticPass!1234",
+        &approver_pw,
         vec![Role::Approver],
     )
     .await;
-    let viewer_tok = create_and_login(
-        &app,
-        &store,
-        "viewer.sched",
-        "SyntheticPass!1234",
-        vec![Role::Viewer],
-    )
-    .await;
+    let viewer_tok =
+        create_and_login(&app, &store, "viewer.sched", &viewer_pw, vec![Role::Viewer]).await;
 
     let (st, conn_body) = send_json(
         &app,
@@ -647,6 +644,7 @@ async fn patch_pipeline_validates_cron_and_recomputes_schedule_state() {
     assert_eq!(st, StatusCode::OK, "clear via patch: {cleared_body}");
     let cleared: Pipeline = serde_json::from_value(cleared_body).expect("cleared pipeline");
     assert_eq!(cleared.schedule_cron, None);
+    assert_eq!(cleared.schedule_timezone, None);
     assert!(!cleared.schedule_enabled);
     assert_eq!(cleared.next_run_at, None);
 }
@@ -1172,9 +1170,29 @@ async fn failure_thresholds_validation_explicit_disable_and_http_events() {
         kinds_after.contains(&RealtimeEventKind::PipelineAutoDisabled),
         "expected PipelineAutoDisabled event, got {kinds_after:?}"
     );
-}
 
-assert_eq!(cleared.schedule_timezone, None);
+    // Clearing schedule_cron to null (manual mode) clears auto-disable state cleanly.
+    let (st, cleared_body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "schedule_cron": null })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "clear auto-disabled cron: {cleared_body}"
+    );
+    let cleared: Pipeline = serde_json::from_value(cleared_body).expect("cleared pipeline");
+    assert_eq!(cleared.schedule_cron, None);
+    assert_eq!(cleared.schedule_timezone, None);
+    assert!(!cleared.schedule_enabled);
+    assert_eq!(cleared.next_run_at, None);
+    assert_eq!(cleared.auto_disabled_at, None);
+    assert_eq!(cleared.auto_disable_reason, None);
+}
 
 #[tokio::test]
 async fn pipeline_schedule_supports_iana_timezones_and_clears_on_manual() {

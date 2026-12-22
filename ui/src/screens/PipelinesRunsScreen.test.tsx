@@ -2659,7 +2659,7 @@ describe('PipelinesRunsScreen', () => {
 
     let downloadRequested = false;
     server.use(
-      http.get(`${API_BASE}/runs`, () => HttpResponse.json([sampleRun])),
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([sampleRun]))),
       http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(sampleRun)),
       http.get(`${API_BASE}/runs/${runId}/logs`, ({ request }) => {
         const url = new URL(request.url);

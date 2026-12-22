@@ -21,6 +21,7 @@ use unbak_server::{
     AppState, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
     secret_string,
 };
+use uuid::Uuid;
 
 async fn send_json(
     app: &Router,
@@ -93,11 +94,14 @@ async fn transform_presets_crud_rbac_immutability_and_audit() {
     let store = Arc::new(InMemoryStore::new());
     let app = build_router(AppState::new(store.clone()));
 
+    let viewer_pw = format!("pw-{}!Aa1", Uuid::new_v4());
+    let steward_pw = format!("pw-{}!Aa1", Uuid::new_v4());
+    let auditor_pw = format!("pw-{}!Aa1", Uuid::new_v4());
     let viewer_tok = create_and_login(
         &app,
         &store,
         "preset-viewer",
-        "ViewerPass!12345",
+        &viewer_pw,
         vec![Role::Viewer],
     )
     .await;
@@ -105,7 +109,7 @@ async fn transform_presets_crud_rbac_immutability_and_audit() {
         &app,
         &store,
         "preset-steward",
-        "StewardPass!12345",
+        &steward_pw,
         vec![Role::DataSteward],
     )
     .await;
@@ -113,7 +117,7 @@ async fn transform_presets_crud_rbac_immutability_and_audit() {
         &app,
         &store,
         "preset-auditor",
-        "AuditorPass!12345",
+        &auditor_pw,
         vec![Role::Admin],
     )
     .await;
@@ -339,19 +343,15 @@ async fn policy_validation_and_preview_use_explicit_transform_params_and_snapsho
     let store = Arc::new(InMemoryStore::new());
     let app = build_router(AppState::new(store.clone()));
 
-    let admin_tok = create_and_login(
-        &app,
-        &store,
-        "params-admin",
-        "AdminPass!12345",
-        vec![Role::Admin],
-    )
-    .await;
+    let admin_pw = format!("pw-{}!Aa1", Uuid::new_v4());
+    let steward_pw = format!("pw-{}!Aa1", Uuid::new_v4());
+    let admin_tok =
+        create_and_login(&app, &store, "params-admin", &admin_pw, vec![Role::Admin]).await;
     let steward_tok = create_and_login(
         &app,
         &store,
         "params-steward",
-        "StewardPass!12345",
+        &steward_pw,
         vec![Role::DataSteward],
     )
     .await;
@@ -690,6 +690,42 @@ async fn policy_validation_and_preview_use_explicit_transform_params_and_snapsho
                     "classification": "phi.direct",
                     "action": "redact",
                     "transform_params": { "mask_char": "too-long", "keep_last": 2 }
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // TransformParams rejects unknown JSON fields (deny_unknown_fields), e.g., camelCase keepLast.
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/transform-presets",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "Reject Unknown Field",
+            "action": "redact",
+            "transform_params": { "keepLast": 0 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{}/preview", policy.id),
+        Some(&steward_tok),
+        Some(json!({
+            "table_rule": {
+                "schema_name": "dbo",
+                "table_name": "Patients",
+                "columns": [{
+                    "column": "ssn",
+                    "classification": "phi.direct",
+                    "action": "redact",
+                    "transform_params": { "keepLast": 0 }
                 }]
             }
         })),

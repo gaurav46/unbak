@@ -3910,22 +3910,25 @@ function TableRuleEditor({
                       </div>
                       <div role="cell" aria-colindex={6} className="pr-2 min-w-0">
                         {col ? (
-                          <button
-                            type="button"
-                            aria-label={`Configure parameters for ${name}`}
-                            aria-pressed={isConfiguring}
-                            title={summarizeColumnParams(col, presetsById)}
-                            onClick={(e) => onConfigureColumn?.(name, e.currentTarget)}
-                            className={`inline-flex max-w-full items-center truncate rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                              isConfiguring
-                                ? 'border-indigo-300 bg-indigo-100 text-indigo-950'
-                                : 'border-slate-200 bg-slate-100 text-slate-700 hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-900'
-                            }`}
-                          >
-                            <span className="truncate">
-                              {summarizeColumnParams(col, presetsById)}
-                            </span>
-                          </button>
+                          (() => {
+                            const paramsSummary = summarizeColumnParams(col, presetsById);
+                            return (
+                              <button
+                                type="button"
+                                aria-label={`Configure parameters for ${name}: ${paramsSummary}`}
+                                aria-pressed={isConfiguring}
+                                title={paramsSummary}
+                                onClick={(e) => onConfigureColumn?.(name, e.currentTarget)}
+                                className={`inline-flex max-w-full items-center truncate rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                                  isConfiguring
+                                    ? 'border-primary bg-indigo-100 text-indigo-950'
+                                    : 'border-outline bg-slate-100 text-slate-700 hover:border-primary hover:bg-indigo-50 hover:text-indigo-900'
+                                }`}
+                              >
+                                <span className="truncate">{paramsSummary}</span>
+                              </button>
+                            );
+                          })()
                         ) : (
                           <span className="text-slate-500" aria-hidden="true">
                             —

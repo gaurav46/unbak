@@ -884,6 +884,12 @@
           "schedule_enabled": {
             "type": "boolean"
           },
+          "schedule_timezone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "sink_id": {
             "format": "uuid",
             "type": "string"
@@ -1602,6 +1608,12 @@
               "null"
             ]
           },
+          "schedule_timezone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "sink_id": {
             "format": "uuid",
             "type": "string"
@@ -1760,6 +1772,40 @@
         ],
         "type": "object"
       },
+      "CreateTransformPresetRequest": {
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "description": {
+            "type": "string"
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "action"
+        ],
+        "type": "object"
+      },
       "CreateUserRequest": {
         "properties": {
           "display_name": {
@@ -1913,6 +1959,22 @@
         },
         "required": [
           "sink_id",
+          "deleted"
+        ],
+        "type": "object"
+      },
+      "DeleteTransformPresetResponse": {
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
           "deleted"
         ],
         "type": "object"
@@ -2232,6 +2294,45 @@
         ],
         "type": "object"
       },
+      "FakeKind": {
+        "enum": [
+          "first_name",
+          "last_name",
+          "full_name",
+          "email",
+          "phone",
+          "address",
+          "mrn",
+          "city",
+          "company"
+        ],
+        "type": "string"
+      },
+      "GeneralizeMode": {
+        "oneOf": [
+          {
+            "enum": [
+              "zip3_safe_harbor",
+              "year_only"
+            ],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "bucket": {
+                "format": "int64",
+                "minimum": 2,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "bucket"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "HealthResponse": {
         "properties": {
           "status": {
@@ -2502,6 +2603,75 @@
           "created_at"
         ],
         "type": "object"
+      },
+      "LogicalTypeParam": {
+        "oneOf": [
+          {
+            "enum": [
+              "boolean",
+              "int8",
+              "int16",
+              "int32",
+              "int64",
+              "u_int8",
+              "float32",
+              "float64",
+              "utf8",
+              "large_utf8",
+              "binary",
+              "large_binary",
+              "date32",
+              "time64_nanosecond",
+              "timestamp_microsecond",
+              "timestamp_nanosecond",
+              "uuid"
+            ],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "decimal": {
+                "additionalProperties": false,
+                "properties": {
+                  "precision": {
+                    "maximum": 38,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "scale": {
+                    "maximum": 38,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "precision",
+                  "scale"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "decimal"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "fixed_size_binary": {
+                "format": "int32",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "fixed_size_binary"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "LoginRequest": {
         "properties": {
@@ -2869,9 +3039,26 @@
       },
       "Pipeline": {
         "properties": {
+          "auto_disable_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "auto_disabled_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "connection_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "consecutive_failures": {
+            "minimum": 0,
+            "type": "integer"
           },
           "created_at": {
             "format": "date-time",
@@ -2883,6 +3070,42 @@
           },
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
+          },
+          "failure_auto_disable_count": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failure_auto_disable_window_hours": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "failure_warning_count": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failure_warning_sent_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failure_warning_window_hours": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "first_failure_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "id": {
             "format": "uuid",
@@ -2922,6 +3145,12 @@
           "schedule_enabled": {
             "type": "boolean"
           },
+          "schedule_timezone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "sink_id": {
             "format": "uuid",
             "type": "string"
@@ -2940,6 +3169,9 @@
           "target_mode",
           "drift_policy",
           "schedule_enabled",
+          "consecutive_failures",
+          "failure_warning_window_hours",
+          "failure_auto_disable_window_hours",
           "created_by",
           "created_at"
         ],
@@ -3077,6 +3309,23 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "preset_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
             ]
           }
         },
@@ -3892,6 +4141,74 @@
         ],
         "type": "string"
       },
+      "PushPartitionLogItem": {
+        "properties": {
+          "level": {
+            "$ref": "#/components/schemas/RunLogLevel"
+          },
+          "message": {
+            "type": "string"
+          },
+          "stage": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "level",
+          "stage",
+          "message"
+        ],
+        "type": "object"
+      },
+      "PushPartitionLogsRequest": {
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/PushPartitionLogItem"
+            },
+            "maxItems": 200,
+            "type": "array"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker_id",
+          "entries"
+        ],
+        "type": "object"
+      },
+      "PushPartitionLogsResponse": {
+        "properties": {
+          "accepted": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_retained": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "accepted",
+          "truncated",
+          "total_retained"
+        ],
+        "type": "object"
+      },
       "RealtimeEvent": {
         "properties": {
           "actor_id": {
@@ -3997,6 +4314,9 @@
           "classification_rule_pack_created",
           "classification_rule_pack_updated",
           "classification_rule_pack_deleted",
+          "transform_preset_created",
+          "transform_preset_updated",
+          "transform_preset_deleted",
           "sample_unmasked",
           "policy_created",
           "policy_updated",
@@ -4009,6 +4329,8 @@
           "pipeline_created",
           "pipeline_updated",
           "pipeline_deleted",
+          "pipeline_failure_warning",
+          "pipeline_auto_disabled",
           "run_started",
           "run_updated",
           "run_committed",
@@ -4649,6 +4971,128 @@
         ],
         "type": "object"
       },
+      "RunLogEntry": {
+        "properties": {
+          "attempt": {
+            "format": "uint32",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "level": {
+            "$ref": "#/components/schemas/RunLogLevel"
+          },
+          "message": {
+            "type": "string"
+          },
+          "partition_id": {
+            "type": "string"
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "seq": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "stage": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "seq",
+          "timestamp",
+          "run_id",
+          "partition_id",
+          "attempt",
+          "worker_id",
+          "level",
+          "stage",
+          "message"
+        ],
+        "type": "object"
+      },
+      "RunLogLevel": {
+        "enum": [
+          "info",
+          "warn",
+          "error"
+        ],
+        "type": "string"
+      },
+      "RunLogsResponse": {
+        "properties": {
+          "available_attempts": {
+            "items": {
+              "format": "uint32",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "available_partitions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "dropped_count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/RunLogEntry"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "total_matching": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_retained": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "run_id",
+          "entries",
+          "total_retained",
+          "total_matching",
+          "truncated",
+          "dropped_count",
+          "available_partitions",
+          "available_attempts"
+        ],
+        "type": "object"
+      },
       "RunPartition": {
         "properties": {
           "attempts": {
@@ -5263,6 +5707,144 @@
         ],
         "type": "object"
       },
+      "TransformParams": {
+        "additionalProperties": false,
+        "properties": {
+          "format_preserving": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "generalize_over_89": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "keep_last": {
+            "maximum": 8,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FakeKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mask_char": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_days": {
+            "maximum": 65535,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GeneralizeMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target_type": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LogicalTypeParam"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "TransformPresetRecord": {
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "built_in": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "updated_by": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "description",
+          "action",
+          "built_in",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
       "UnmaskSampleRequest": {
         "properties": {
           "reason": {
@@ -5462,6 +6044,12 @@
               "null"
             ]
           },
+          "schedule_timezone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "sink_id": {
             "format": "uuid",
             "type": "string"
@@ -5474,6 +6062,28 @@
       },
       "UpdatePipelineScheduleRequest": {
         "properties": {
+          "failure_auto_disable_count": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failure_auto_disable_window_hours": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "failure_warning_count": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failure_warning_window_hours": {
+            "minimum": 1,
+            "type": "integer"
+          },
           "schedule_cron": {
             "type": [
               "string",
@@ -5482,6 +6092,12 @@
           },
           "schedule_enabled": {
             "type": "boolean"
+          },
+          "schedule_timezone": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -5622,6 +6238,49 @@
             "type": [
               "string",
               "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "UpdateTransformPresetRequest": {
+        "properties": {
+          "action": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ColumnAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
             ]
           }
         },
@@ -11166,7 +11825,7 @@
                 }
               }
             },
-            "description": "Validation error"
+            "description": "Invalid failure threshold configuration (e.g. warning count >= auto-disable count)"
           }
         },
         "security": [
@@ -13644,6 +14303,293 @@
         ]
       }
     },
+    "/api/runs/{id}/logs": {
+      "get": {
+        "operationId": "listRunLogs",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "partition_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "attempt",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "level",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/RunLogLevel"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunLogsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid log level filter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List paginated, filtered, redacted structured execution logs for a run (catalog:read)",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/api/runs/{id}/logs/download": {
+      "get": {
+        "operationId": "downloadRunLogs",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "enum": [
+                "text",
+                "jsonl"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Redacted unioned run logs attachment (capped at 1 MiB)",
+            "headers": {
+              "Content-Disposition": {
+                "description": "Attachment filename (`unbak-run-<short_id>.log` or `.jsonl`)",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Run-Logs-Truncated": {
+                "description": "`true` if the per-run ring buffer or 1 MiB download cap truncated older or trailing entries",
+                "schema": {
+                  "enum": [
+                    "true",
+                    "false"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unsupported download format"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Download unioned, redacted execution logs across all partition attempts for a run up to 1 MiB (catalog:read)",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
     "/api/runs/{id}/retry-failed": {
       "post": {
         "operationId": "retryFailedPartitions",
@@ -14819,6 +15765,363 @@
         "summary": "List classification suggestions (catalog:read; masked samples require samples:view_masked)",
         "tags": [
           "classification"
+        ]
+      }
+    },
+    "/api/transform-presets": {
+      "get": {
+        "operationId": "listTransformPresets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/TransformPresetRecord"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List read-only built-in and custom workspace transform presets (catalog:read)",
+        "tags": [
+          "policies"
+        ]
+      },
+      "post": {
+        "operationId": "createTransformPreset",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTransformPresetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransformPresetRecord"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Validate and create a custom workspace transform preset (policies:author)",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
+    "/api/transform-presets/{id}": {
+      "delete": {
+        "operationId": "deleteTransformPreset",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteTransformPresetResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete a custom workspace transform preset (policies:author)",
+        "tags": [
+          "policies"
+        ]
+      },
+      "patch": {
+        "operationId": "updateTransformPreset",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateTransformPresetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransformPresetRecord"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Validate and update a custom workspace transform preset (policies:author)",
+        "tags": [
+          "policies"
         ]
       }
     },
@@ -16142,6 +17445,106 @@
           }
         ],
         "summary": "Extend a partition lease and persist value-free checkpoint (runs:execute)",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/worker/partitions/{id}/logs": {
+      "post": {
+        "operationId": "pushPartitionLogs",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PushPartitionLogsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushPartitionLogsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Ingest a bounded batch of structured, redacted execution logs for an actively leased partition (runs:execute)",
         "tags": [
           "worker"
         ]

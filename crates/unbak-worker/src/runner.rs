@@ -1420,4 +1420,102 @@ mod tests {
             "bearer token must never appear in warn logs"
         );
     }
+
+    #[tokio::test]
+    async fn partition_log_shipper_flush_caps_bytes_with_dropped_marker() {
+        struct CaptureLogClient {
+            batches: Mutex<Vec<Vec<PushPartitionLogItem>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl PartitionLeaseClient for CaptureLogClient {
+            async fn lease_next(
+                &self,
+                _worker_id: &str,
+                _run_id: Option<uuid::Uuid>,
+                _lease_ttl_secs: i64,
+            ) -> Result<Option<unbak_server::models::RunPartition>> {
+                unreachable!("unused")
+            }
+
+            async fn heartbeat(
+                &self,
+                _partition_row_id: uuid::Uuid,
+                _worker_id: &str,
+                _lease_ttl_secs: i64,
+                _checkpoint: Option<serde_json::Value>,
+            ) -> Result<unbak_server::models::RunPartition> {
+                unreachable!("unused")
+            }
+
+            async fn complete(
+                &self,
+                _partition_row_id: uuid::Uuid,
+                _worker_id: &str,
+                _write_manifest: unbak_server::models::PartitionWriteManifest,
+                _lineage_edges: Vec<unbak_server::models::ReportedLineageEdge>,
+            ) -> Result<unbak_server::models::RunPartition> {
+                unreachable!("unused")
+            }
+
+            async fn fail(
+                &self,
+                _partition_row_id: uuid::Uuid,
+                _worker_id: &str,
+                _error_kind: &str,
+                _error_detail: &str,
+                _retryable: bool,
+            ) -> Result<unbak_server::models::RunPartition> {
+                unreachable!("unused")
+            }
+
+            async fn push_partition_logs(
+                &self,
+                _partition_row_id: uuid::Uuid,
+                _worker_id: &str,
+                entries: Vec<PushPartitionLogItem>,
+            ) -> Result<unbak_server::models::PushPartitionLogsResponse> {
+                let count = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+                self.batches.lock().expect("batches lock").push(entries);
+                Ok(unbak_server::models::PushPartitionLogsResponse {
+                    accepted: count,
+                    truncated: false,
+                    total_retained: count,
+                })
+            }
+        }
+
+        let client = CaptureLogClient {
+            batches: Mutex::new(Vec::new()),
+        };
+        let mut shipper = PartitionLogShipper::new(uuid::Uuid::new_v4(), "w-byte-cap");
+        shipper.dropped_batches = 2;
+
+        // Fill right up to MAX_RUN_LOG_BATCH_BYTES (64 KiB) within the per-message truncation
+        // cap so prepending the dropped-batch marker would exceed the cap unless trailing entries
+        // are trimmed first.
+        let stage = "s";
+        let payload = "a".repeat(1023);
+        for _ in 0..64 {
+            shipper.record(RunLogLevel::Info, stage, &payload);
+        }
+        assert_eq!(shipper.pending_bytes, MAX_RUN_LOG_BATCH_BYTES);
+        assert_eq!(shipper.pending.len(), 64);
+
+        shipper.flush(&client).await;
+
+        let batches = client.batches.lock().expect("batches lock");
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        assert!(batch.len() <= MAX_RUN_LOG_BATCH_ENTRIES);
+        assert!(batch.len() < 65, "trailing entry should have been trimmed");
+        assert_eq!(batch[0].stage, "log_shipper");
+        assert_eq!(batch[0].level, RunLogLevel::Warn);
+        assert!(batch[0].message.contains("dropped 2"));
+
+        let total_bytes: usize = batch.iter().fold(0usize, |acc, item| {
+            acc + item.stage.len() + item.message.len()
+        });
+        assert!(total_bytes <= MAX_RUN_LOG_BATCH_BYTES);
+    }
 }

@@ -1981,8 +1981,8 @@ function ScheduleEditorFields({
                   onClick={() => onCronChange(preset.cron)}
                   className={`rounded-full border px-2.5 py-0.5 text-[11px] transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600 ${
                     active
-                      ? 'border-indigo-300 bg-indigo-50 font-semibold text-indigo-800'
-                      : 'border-slate-200 bg-white font-medium text-slate-600 hover:border-slate-300 hover:text-slate-900'
+                      ? 'border-primary bg-indigo-50 font-semibold text-indigo-800'
+                      : 'border-outline bg-white font-medium text-slate-600 hover:border-primary hover:text-slate-900'
                   }`}
                 >
                   {preset.shortLabel}
@@ -3389,7 +3389,8 @@ function RunDetail({
                   <tbody className="divide-y divide-slate-100">
                     {run.partitions.map((p) => {
                       const isFailed = p.status === 'failed';
-                      const canRetryRow = isFailed && (run.status === 'failed' || run.status === 'running');
+                      const canRetryRow =
+                        isFailed && (run.status === 'failed' || run.status === 'running');
                       return (
                         <tr key={p.id} className={isFailed ? 'bg-rose-50/70' : undefined}>
                           <td className="px-3 py-2 font-mono">{p.partition_id}</td>
@@ -3427,18 +3428,14 @@ function RunDetail({
                             {canRetryRow ? (
                               <ActionButton
                                 tone="outlined-primary"
-                                disabled={!canExecute || !run.stage_id || retryFailed.isPending}
+                                disabled={!canExecute || !hasActiveStage || retryFailed.isPending}
+                                disabledReason={retryDisabledReason}
                                 pending={
                                   retryFailed.isPending && retryingPartitionId === p.partition_id
                                 }
                                 pendingLabel="Retrying…"
                                 onClick={() => handleRetryPartition(p.partition_id)}
                                 aria-label={`Retry partition ${p.partition_id}`}
-                                title={
-                                  !run.stage_id
-                                    ? 'Cannot retry because this run has no active stage.'
-                                    : undefined
-                                }
                                 className="rounded-full px-2.5 py-1 text-xs font-semibold"
                               >
                                 Retry

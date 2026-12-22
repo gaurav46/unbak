@@ -213,7 +213,10 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
 
     // Restore valid action `tokenize`, add a row rule, save draft v4, and submit for approval.
     await page.getByLabel('Action for mrn').selectOption('tokenize');
-    await page.getByLabel('Key name for mrn').fill('patient-token-key');
+    await page.getByRole('button', { name: /configure parameters for mrn/i }).click();
+    const mrnDrawer = page.getByRole('complementary', { name: /transform and preset/i });
+    await mrnDrawer.getByLabel(/transform key name/i).fill('patient-token-key');
+    await mrnDrawer.getByRole('button', { name: /close transform/i }).click();
     await page.getByLabel('Row rule expression').fill("facility_code = 'BH99'");
     await page.getByRole('button', { name: /^add rule$/i }).click();
     await expect(page.getByText("exclude when facility_code = 'BH99'")).toBeVisible();
@@ -336,7 +339,13 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
       page.getByRole('heading', { name: /column allow-list \(99 of 1,040 allowed\)/i }),
     ).toBeVisible();
     await expect(page.getByLabel('Action for measure_0001')).toHaveValue('tokenize');
-    await expect(page.getByLabel('Key name for measure_0001')).toHaveValue('wide-measure-key');
+    const measureParamsBtn = page.getByRole('button', {
+      name: /configure parameters for measure_0001/i,
+    });
+    await expect(measureParamsBtn).toContainText(/wide-measure-key/i);
+    await measureParamsBtn.click();
+    const measureDrawer = page.getByRole('complementary', { name: /transform and preset/i });
+    await expect(measureDrawer.getByLabel(/transform key name/i)).toHaveValue('wide-measure-key');
   });
 
   test('Classification Queue filters by table, label, and score, prunes selections on tab switch, and bulk overrides', async ({
