@@ -6,15 +6,21 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
 
 ## Purpose
 
-- Defines the canonical policy model (`PolicySpec`, `TablePolicy`, `ColumnPolicy`, `ColumnRule`,
-  `RowRule`, `EntityBinding`, `EnvironmentTag`, `EntityType`, `PolicyState`) and re-exports
-  `ClassificationLabel` from `unbak-core`, with deterministic JSON and YAML serialization.
+- Defines the canonical policy model (`PolicySpec`, `TablePolicy`, `TableMode` (`de_identify`,
+  `truncate`), `ColumnPolicy`, `ColumnRule`, `RowRule`, `EntityBinding`, `EnvironmentTag`,
+  `EntityType`, `PolicyState`, `SubsettingConfig`, `LookupTableMode` (`full`, `referenced_only`),
+  and `CycleBreakEdge`) and re-exports `ClassificationLabel` from `unbak-core`, with deterministic
+  JSON and YAML serialization.
 - Implements a bounded, recursive-descent `RowPredicate` parser and Arrow `RecordBatch` evaluator
   supporting `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `NOT`, `IS NULL`, `IS NOT NULL`,
   `IN (...)`, `NOT IN (...)`, and ReDoS-safe `RLIKE 'regex'` (finite-automaton `regex` with strict
   compiled size limits).
-- Implements `PolicyCompiler::compile` producing a `CompiledTablePlan` with the minimal
-  `unbak_core::Selection` required from the source.
+- Implements single-table compilation (`PolicyCompiler::compile` producing a `CompiledTablePlan`
+  with the minimal `unbak_core::Selection` required from the source) and multi-table FK-graph
+  subsetting compilation (`subset.rs`: `PolicyCompiler::compile_policy` for `PolicyState::Approved`
+  policies and `PolicyCompiler::compile_policy_preview` for preview/validation regardless of state),
+  producing a `CompiledPolicyPlan` with ordered topological `ExecutionWave`s derived from
+  discovered foreign keys.
 
 ## Invariants
 
