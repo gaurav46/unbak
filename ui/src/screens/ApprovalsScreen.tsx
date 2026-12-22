@@ -395,6 +395,7 @@ function ApprovalCard({
   onDecided,
 }: ApprovalCardProps) {
   const { hasPermission } = useSession();
+  const announce = useLiveAnnounce();
   const decision = usePolicyDecision();
   const [activeTab, setActiveTab] = useState<'changes' | 'full'>('changes');
   const [comment, setComment] = useState('');
@@ -476,14 +477,18 @@ function ApprovalCard({
 
   const handleCopyHash = async () => {
     try {
-      await navigator.clipboard?.writeText(version.definition_hash);
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard API unavailable');
+      }
+      await navigator.clipboard.writeText(version.definition_hash);
       setHashCopied(true);
+      announce(`Copied verification hash for ${policy.name} v${version.version}`);
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
       copyTimerRef.current = window.setTimeout(() => setHashCopied(false), 2000);
     } catch {
-      // Ignore clipboard permission errors in restricted contexts.
+      announce('Unable to copy verification hash.');
     }
   };
   const diff = useMemo(
