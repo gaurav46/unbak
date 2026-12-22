@@ -34,7 +34,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import type { RegisterDirtyGuard, RequestNavigation, WorkspaceDirtyGuard } from '../lib/dirtyGuard';
+import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import {
   latestSnapshot,
   useArchivePolicy,
@@ -188,8 +188,6 @@ function defaultColumnAction(
   }
   return 'keep';
 }
-
-export type PolicyDirtyGuard = WorkspaceDirtyGuard;
 
 export interface PolicyEditorScreenProps {
   selectedPolicyId?: string | null;

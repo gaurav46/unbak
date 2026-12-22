@@ -7,7 +7,7 @@ export interface TabItem<T extends string> {
   badge?: ReactNode;
 }
 
-export type TabsVariant = 'pills' | 'segmented';
+type TabsVariant = 'pills' | 'segmented';
 
 export interface TabsProps<T extends string> {
   tabs: readonly TabItem<T>[];

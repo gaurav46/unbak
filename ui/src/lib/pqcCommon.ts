@@ -69,7 +69,7 @@ export function toArrayBufferView(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
   return copy;
 }
 
-export const WEB_CRYPTO_REQUIRED_MESSAGE =
+const WEB_CRYPTO_REQUIRED_MESSAGE =
   'Web Crypto API (HTTPS or localhost secure context with CSPRNG) is required for encrypted operations.';
 
 /**

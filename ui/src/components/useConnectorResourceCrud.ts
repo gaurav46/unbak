@@ -4,7 +4,7 @@ import type { ConnectionTestResponse } from '../api/types';
 import type { RequestNavigation } from '../lib/dirtyGuard';
 import { focusFieldById } from './FormControls';
 
-export interface ConnectorMutationLike<TData, TVariables> {
+interface ConnectorMutationLike<TData, TVariables> {
   isPending: boolean;
   mutate: (
     variables: TVariables,
@@ -16,7 +16,7 @@ export interface ConnectorMutationLike<TData, TVariables> {
   ) => void;
 }
 
-export interface ConnectorAsyncMutationLike<TData, TVariables> extends ConnectorMutationLike<
+interface ConnectorAsyncMutationLike<TData, TVariables> extends ConnectorMutationLike<
   TData,
   TVariables
 > {
@@ -25,7 +25,7 @@ export interface ConnectorAsyncMutationLike<TData, TVariables> extends Connector
 
 export type ConnectorFieldErrors = Partial<Record<string, string>>;
 
-export type ConnectorValidationResult<TCreate, TTest, TUpdate = TCreate> =
+type ConnectorValidationResult<TCreate, TTest, TUpdate = TCreate> =
   | {
       error?: string;
       fieldErrors?: ConnectorFieldErrors;
