@@ -10,12 +10,10 @@
 //! 3. **SSRF hostname policy pre-check** — enforces [`ProbePolicy`] against configured hosts
 //!    without opening data-plane sockets or reading local filesystems on the control plane.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use tokio::net::{TcpStream, lookup_host};
-use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::models::{
@@ -27,12 +25,6 @@ use crate::store::{
     is_allowed_credential_secret_purpose_for_target, reject_credential_keys_in_config,
     validate_connection_config as validate_store_connection_config, validate_object_store_url,
 };
-
-/// Hard upper bound on total wall-clock execution time for bounded direct probe helpers (5 seconds).
-pub const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Maximum duration allocated to DNS resolution + TCP connect attempts within a probe.
-const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Network policy governing control-plane pre-flight hostname checks and probe targets (SSRF and
 /// DNS-rebinding defense).
@@ -137,7 +129,7 @@ pub async fn preflight_connection_probe_for_user(
 
     let mut ssrf_fatal = false;
     if !config_fatal
-        && let Some(ProbeTarget::Tcp { host, label, .. }) = target
+        && let Some(ProbeTarget { host, label }) = target
         && let Err(rejection) = validate_probe_hostname_classified(&host, policy)
     {
         ssrf_fatal = true;
@@ -203,7 +195,7 @@ pub async fn preflight_sink_probe_for_user(
 
     let mut ssrf_fatal = false;
     if !config_fatal
-        && let Some(ProbeTarget::Tcp { host, label, .. }) = target
+        && let Some(ProbeTarget { host, label }) = target
         && let Err(rejection) = validate_probe_hostname_classified(&host, policy)
     {
         ssrf_fatal = true;
@@ -361,179 +353,9 @@ pub fn partial_leased_timeout_response(
     finalize_response_with_meta(steps, elapsed, Some(job.id), job.lease_owner)
 }
 
-/// Run a bounded synchronous multi-step test probe for a source connection configuration using the
-/// strict default [`ProbePolicy`].
-pub async fn probe_connection(
-    store: &dyn MetadataStore,
-    req: &TestConnectionRequest,
-) -> ConnectionTestResponse {
-    probe_connection_with_policy(store, req, ProbePolicy::strict()).await
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ProbeMessages {
-    timeout_subject: &'static str,
-    timeout_hint: &'static str,
-    skipped_reachability_hint: &'static str,
-    no_probe_message: &'static str,
-}
-
-const CONNECTION_PROBE_MESSAGES: ProbeMessages = ProbeMessages {
-    timeout_subject: "connection",
-    timeout_hint: "Verify network firewall rules and endpoint responsiveness; unreachable hosts that drop packets will time out.",
-    skipped_reachability_hint: "Fix the required configuration fields above and re-run the test.",
-    no_probe_message: "No network endpoint probe required for this configuration",
-};
-
-const SINK_PROBE_MESSAGES: ProbeMessages = ProbeMessages {
-    timeout_subject: "sink",
-    timeout_hint: "Verify sink endpoint reachability and network egress rules.",
-    skipped_reachability_hint: "Fix the required sink configuration fields above and re-run the test.",
-    no_probe_message: "No network endpoint probe required for this sink configuration",
-};
-
-/// Run a bounded synchronous multi-step test probe for a source connection configuration under an
-/// explicit [`ProbePolicy`].
-pub async fn probe_connection_with_policy(
-    store: &dyn MetadataStore,
-    req: &TestConnectionRequest,
-    policy: ProbePolicy,
-) -> ConnectionTestResponse {
-    run_probe_with_policy(
-        store,
-        ProbeJobTargetKind::Connection,
-        req.kind.as_str(),
-        req.secret_id,
-        policy,
-        CONNECTION_PROBE_MESSAGES,
-        || validate_connection_config(&req.kind, &req.config, store.allowed_backup_dir()),
-    )
-    .await
-}
-
-/// Run a bounded synchronous multi-step test probe for a target sink configuration using the
-/// strict default [`ProbePolicy`].
-pub async fn probe_sink(
-    store: &dyn MetadataStore,
-    req: &TestSinkRequest,
-) -> ConnectionTestResponse {
-    probe_sink_with_policy(store, req, ProbePolicy::strict()).await
-}
-
-/// Run a bounded synchronous multi-step test probe for a target sink configuration under an
-/// explicit [`ProbePolicy`].
-pub async fn probe_sink_with_policy(
-    store: &dyn MetadataStore,
-    req: &TestSinkRequest,
-    policy: ProbePolicy,
-) -> ConnectionTestResponse {
-    run_probe_with_policy(
-        store,
-        ProbeJobTargetKind::Sink,
-        req.kind.as_str(),
-        req.secret_id,
-        policy,
-        SINK_PROBE_MESSAGES,
-        || {
-            let (config_step, target) =
-                validate_sink_config(&req.kind, req.object_store_url.as_deref(), &req.config);
-            (config_step, None, target)
-        },
-    )
-    .await
-}
-
-async fn run_probe_with_policy<F>(
-    store: &dyn MetadataStore,
-    target_kind: ProbeJobTargetKind,
-    kind: &str,
-    secret_id: Option<Uuid>,
-    policy: ProbePolicy,
-    messages: ProbeMessages,
-    validate_config: F,
-) -> ConnectionTestResponse
-where
-    F: FnOnce() -> (
-        ProbeStepResult,
-        Option<ProbeStepResult>,
-        Option<ProbeTarget>,
-    ),
-{
-    let started = Instant::now();
-    let probe_future = async {
-        let mut steps = Vec::with_capacity(4);
-
-        // Step 1: Configuration schema + ADR 0008 credential check + lexical backup path confinement
-        let (config_step, discovery_step, target) = validate_config();
-        let config_ok = config_step.status != ProbeStepStatus::Fatal;
-        steps.push(config_step);
-
-        // Step 2: Secret reference verification
-        let secret_step = check_secret_reference(store, secret_id, target_kind, kind, false).await;
-        steps.push(secret_step);
-
-        // Step 3 (when configuration is valid for connections): Worker discovery readiness
-        if let Some(step) = discovery_step {
-            steps.push(step);
-        }
-
-        // Step 4: Network / storage reachability
-        let reachability_step = if !config_ok {
-            ProbeStepResult {
-                name: "Network reachable".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: "Skipped reachability check because configuration validation failed"
-                    .to_owned(),
-                hint: Some(messages.skipped_reachability_hint.to_owned()),
-                latency_ms: Some(0),
-            }
-        } else if let Some(target) = target {
-            probe_target(target, policy, remaining_budget(started)).await
-        } else {
-            ProbeStepResult {
-                name: "Network reachable".to_owned(),
-                status: ProbeStepStatus::Pass,
-                message: messages.no_probe_message.to_owned(),
-                hint: None,
-                latency_ms: Some(0),
-            }
-        };
-        steps.push(reachability_step);
-
-        steps
-    };
-
-    match timeout(PROBE_TOTAL_TIMEOUT, probe_future).await {
-        Ok(steps) => finalize_response(steps, started),
-        Err(_) => finalize_response(vec![timeout_step(messages, elapsed_ms(started))], started),
-    }
-}
-
-fn timeout_step(messages: ProbeMessages, elapsed: u64) -> ProbeStepResult {
-    ProbeStepResult {
-        name: "Probe timeout".to_owned(),
-        status: ProbeStepStatus::Fatal,
-        message: format!(
-            "Synchronous {} test exceeded the {} s timeout cap",
-            messages.timeout_subject,
-            PROBE_TOTAL_TIMEOUT.as_secs()
-        ),
-        hint: Some(messages.timeout_hint.to_owned()),
-        latency_ms: Some(elapsed),
-    }
-}
-
-enum ProbeTarget {
-    Tcp {
-        host: String,
-        port: u16,
-        label: String,
-    },
-    LocalFile,
-    CloudUri {
-        scheme: String,
-        bucket: String,
-    },
+struct ProbeTarget {
+    host: String,
+    label: String,
 }
 
 fn is_local_mssql_bak_location(location: &str) -> bool {
@@ -669,9 +491,8 @@ fn validate_connection_config(
                     ),
                     latency_ms: Some(0),
                 }),
-                Some(ProbeTarget::Tcp {
+                Some(ProbeTarget {
                     host: host.to_owned(),
-                    port,
                     label: format!("{host}:{port}"),
                 }),
             )
@@ -731,10 +552,9 @@ fn validate_connection_config(
                 .filter(|s| !s.is_empty())
             {
                 match parse_http_host_port(endpoint_url) {
-                    Some((host, port)) => Some(ProbeTarget::Tcp {
+                    Some((host, port)) => Some(ProbeTarget {
                         label: format!("{host}:{port}"),
                         host,
-                        port,
                     }),
                     None => {
                         return (
@@ -939,10 +759,9 @@ fn validate_sink_config(
                     hint: None,
                     latency_ms: Some(0),
                 },
-                Some(ProbeTarget::Tcp {
+                Some(ProbeTarget {
                     label: format!("{host}:{port}"),
                     host,
-                    port,
                 }),
             )
         }
@@ -992,10 +811,9 @@ fn validate_sink_config(
                 .filter(|s| !s.is_empty())
             {
                 match parse_http_host_port(catalog_uri) {
-                    Some((host, port)) => Some(ProbeTarget::Tcp {
+                    Some((host, port)) => Some(ProbeTarget {
                         label: format!("{host}:{port}"),
                         host,
-                        port,
                     }),
                     None => {
                         return (
@@ -1023,10 +841,9 @@ fn validate_sink_config(
                 .filter(|s| !s.is_empty())
             {
                 match parse_http_host_port(endpoint_url) {
-                    Some((host, port)) => Some(ProbeTarget::Tcp {
+                    Some((host, port)) => Some(ProbeTarget {
                         label: format!("{host}:{port}"),
                         host,
-                        port,
                     }),
                     None => {
                         return (
@@ -1492,193 +1309,6 @@ pub fn validate_probe_hostname_classified(
     Ok(())
 }
 
-async fn probe_target(
-    target: ProbeTarget,
-    policy: ProbePolicy,
-    budget: Duration,
-) -> ProbeStepResult {
-    let step_start = Instant::now();
-    let connect_budget = budget.min(PROBE_CONNECT_TIMEOUT);
-
-    match target {
-        ProbeTarget::Tcp { host, port, label } => {
-            if let Err(rejection) = validate_probe_hostname_classified(&host, policy) {
-                return ProbeStepResult {
-                    name: "Network reachable".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!(
-                        "Target `{label}` is blocked by SSRF policy ({})",
-                        rejection.reason
-                    ),
-                    hint: Some(ssrf_rejection_hint(rejection.kind)),
-                    latency_ms: Some(elapsed_ms(step_start)),
-                };
-            }
-            if connect_budget.is_zero() {
-                return ProbeStepResult {
-                    name: "Network reachable".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!("Timed out before connecting to `{label}`"),
-                    hint: Some(
-                        "Check network latency and firewall rules for the target host.".to_owned(),
-                    ),
-                    latency_ms: Some(elapsed_ms(step_start)),
-                };
-            }
-
-            // Resolve DNS first within the probe timeout budget, validate every resolved IP, and
-            // connect directly to a validated SocketAddr so DNS rebinding cannot redirect the TCP
-            // handshake to an internal or cloud-metadata address.
-            let resolved_addrs: Vec<SocketAddr> =
-                match timeout(connect_budget, lookup_host((host.as_str(), port))).await {
-                    Ok(Ok(addrs)) => addrs.collect(),
-                    Ok(Err(io_err)) => {
-                        return ProbeStepResult {
-                            name: "Network reachable".to_owned(),
-                            status: ProbeStepStatus::Fatal,
-                            message: format!(
-                                "DNS resolution for `{label}` failed ({})",
-                                io_err.kind()
-                            ),
-                            hint: Some(
-                                "Verify the hostname spelling and control-plane DNS configuration."
-                                    .to_owned(),
-                            ),
-                            latency_ms: Some(elapsed_ms(step_start)),
-                        };
-                    }
-                    Err(_) => {
-                        return ProbeStepResult {
-                            name: "Network reachable".to_owned(),
-                            status: ProbeStepStatus::Fatal,
-                            message: format!(
-                                "DNS resolution for `{label}` timed out after {} ms",
-                                elapsed_ms(step_start)
-                            ),
-                            hint: Some(
-                                "Verify DNS responsiveness from the control-plane network."
-                                    .to_owned(),
-                            ),
-                            latency_ms: Some(elapsed_ms(step_start)),
-                        };
-                    }
-                };
-
-            if resolved_addrs.is_empty() {
-                return ProbeStepResult {
-                    name: "Network reachable".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!("DNS resolution for `{label}` returned no addresses"),
-                    hint: Some(
-                        "Verify the hostname has a valid A or AAAA DNS record.".to_owned(),
-                    ),
-                    latency_ms: Some(elapsed_ms(step_start)),
-                };
-            }
-
-            for addr in &resolved_addrs {
-                if let Err(rejection) = validate_probe_ip_classified(addr.ip(), policy) {
-                    return ProbeStepResult {
-                        name: "Network reachable".to_owned(),
-                        status: ProbeStepStatus::Fatal,
-                        message: format!(
-                            "Target `{label}` resolved to a blocked address ({})",
-                            rejection.reason
-                        ),
-                        hint: Some(ssrf_rejection_hint(rejection.kind)),
-                        latency_ms: Some(elapsed_ms(step_start)),
-                    };
-                }
-            }
-
-            let mut last_err_kind: Option<std::io::ErrorKind> = None;
-            let mut timed_out = false;
-            for addr in resolved_addrs {
-                let remaining = connect_budget.saturating_sub(step_start.elapsed());
-                if remaining.is_zero() {
-                    timed_out = true;
-                    break;
-                }
-                match timeout(remaining, TcpStream::connect(addr)).await {
-                    Ok(Ok(_stream)) => {
-                        return ProbeStepResult {
-                            name: "Network reachable".to_owned(),
-                            status: ProbeStepStatus::Pass,
-                            message: format!(
-                                "TCP handshake to `{label}` succeeded in {} ms",
-                                elapsed_ms(step_start)
-                            ),
-                            hint: None,
-                            latency_ms: Some(elapsed_ms(step_start)),
-                        };
-                    }
-                    Ok(Err(io_err)) => {
-                        last_err_kind = Some(io_err.kind());
-                    }
-                    Err(_) => {
-                        timed_out = true;
-                        break;
-                    }
-                }
-            }
-
-            if timed_out {
-                ProbeStepResult {
-                    name: "Network reachable".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!(
-                        "TCP connection to `{label}` timed out after {} ms",
-                        elapsed_ms(step_start)
-                    ),
-                    hint: Some(
-                        "Verify the host is reachable from the control plane and no firewall is dropping SYN packets."
-                            .to_owned(),
-                    ),
-                    latency_ms: Some(elapsed_ms(step_start)),
-                }
-            } else {
-                ProbeStepResult {
-                    name: "Network reachable".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!(
-                        "TCP connection to `{label}` failed ({})",
-                        last_err_kind.unwrap_or(std::io::ErrorKind::Other)
-                    ),
-                    hint: Some(
-                        "Verify the hostname, port, DNS resolution, and firewall/security-group rules."
-                            .to_owned(),
-                    ),
-                    latency_ms: Some(elapsed_ms(step_start)),
-                }
-            }
-        }
-        ProbeTarget::LocalFile => ProbeStepResult {
-            name: "Storage reachable".to_owned(),
-            status: ProbeStepStatus::Warning,
-            message:
-                "Local backup path parsed; local files are verified by workers at discovery time"
-                    .to_owned(),
-            hint: Some(
-                "Ensure worker nodes have read permissions inside --allowed-backup-dir; the control plane does not probe local filesystems."
-                    .to_owned(),
-            ),
-            latency_ms: Some(elapsed_ms(step_start)),
-        },
-        ProbeTarget::CloudUri { scheme, bucket } => ProbeStepResult {
-            name: "Storage reachable".to_owned(),
-            status: ProbeStepStatus::Warning,
-            message: format!(
-                "Object-store URI parsed (`{scheme}://{bucket}`); bucket access is verified by workers at discovery time"
-            ),
-            hint: Some(
-                "Ensure worker workload identity or the attached Secret Key has read/write permissions for this bucket."
-                    .to_owned(),
-            ),
-            latency_ms: Some(elapsed_ms(step_start)),
-        },
-    }
-}
-
 fn parse_optional_port(
     val: Option<&serde_json::Value>,
     default_port: u16,
@@ -1749,36 +1379,11 @@ pub fn parse_http_host_port(url: &str) -> Option<(String, u16)> {
 }
 
 fn parse_uri_probe_target(uri: &str) -> Option<ProbeTarget> {
-    let trimmed = uri.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if !trimmed.contains("://") {
-        return Some(ProbeTarget::LocalFile);
-    }
-    if let Some((host, port)) = parse_http_host_port(trimmed) {
-        return Some(ProbeTarget::Tcp {
-            label: format!("{host}:{port}"),
-            host,
-            port,
-        });
-    }
-    let (scheme, rest) = trimmed.split_once("://")?;
-    if scheme.eq_ignore_ascii_case("file") {
-        return Some(ProbeTarget::LocalFile);
-    }
-    let bucket = rest.split('/').next().unwrap_or("").trim();
-    if bucket.is_empty() {
-        return None;
-    }
-    Some(ProbeTarget::CloudUri {
-        scheme: scheme.to_ascii_lowercase(),
-        bucket: bucket.to_owned(),
+    let (host, port) = parse_http_host_port(uri)?;
+    Some(ProbeTarget {
+        label: format!("{host}:{port}"),
+        host,
     })
-}
-
-fn remaining_budget(started: Instant) -> Duration {
-    PROBE_TOTAL_TIMEOUT.saturating_sub(started.elapsed())
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -1824,169 +1429,12 @@ pub fn finalize_response_with_meta(
     }
 }
 
-fn finalize_response(steps: Vec<ProbeStepResult>, started: Instant) -> ConnectionTestResponse {
-    finalize_response_with_meta(steps, elapsed_ms(started), None, None)
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
     use crate::store_memory::InMemoryStore;
-
-    #[tokio::test]
-    async fn connection_probe_skips_reachability_on_config_failure_and_checks_secret() {
-        let store = InMemoryStore::new();
-        let req = TestConnectionRequest {
-            name: None,
-            kind: "postgres".to_owned(),
-            config: json!({ "database": "claims" }),
-            secret_id: None,
-        };
-
-        let resp = probe_connection_with_policy(&store, &req, ProbePolicy::strict()).await;
-
-        assert!(!resp.ok);
-        assert_eq!(resp.status, ProbeStepStatus::Fatal);
-        assert_eq!(resp.steps.len(), 3);
-        assert_eq!(resp.steps[0].name, "Configuration valid");
-        assert_eq!(resp.steps[0].status, ProbeStepStatus::Fatal);
-        assert_eq!(resp.steps[1].name, "Secret reference");
-        assert_eq!(resp.steps[1].status, ProbeStepStatus::Warning);
-        assert_eq!(resp.steps[2].name, "Network reachable");
-        assert_eq!(resp.steps[2].status, ProbeStepStatus::Fatal);
-        assert_eq!(
-            resp.steps[2].message,
-            "Skipped reachability check because configuration validation failed"
-        );
-        assert_eq!(
-            resp.steps[2].hint.as_deref(),
-            Some("Fix the required configuration fields above and re-run the test.")
-        );
-        assert_eq!(resp.steps[2].latency_ms, Some(0));
-    }
-
-    #[tokio::test]
-    async fn sink_probe_skips_reachability_on_config_failure_and_checks_secret() {
-        let store = InMemoryStore::new();
-        let req = TestSinkRequest {
-            name: None,
-            kind: "clickhouse".to_owned(),
-            object_store_url: None,
-            config: json!({ "database": "clinical" }),
-            secret_id: None,
-        };
-
-        let resp = probe_sink_with_policy(&store, &req, ProbePolicy::strict()).await;
-
-        assert!(!resp.ok);
-        assert_eq!(resp.status, ProbeStepStatus::Fatal);
-        assert_eq!(resp.steps.len(), 3);
-        assert_eq!(resp.steps[0].name, "Configuration valid");
-        assert_eq!(resp.steps[0].status, ProbeStepStatus::Fatal);
-        assert_eq!(resp.steps[1].name, "Secret reference");
-        assert_eq!(resp.steps[1].status, ProbeStepStatus::Warning);
-        assert_eq!(resp.steps[2].name, "Network reachable");
-        assert_eq!(resp.steps[2].status, ProbeStepStatus::Fatal);
-        assert_eq!(
-            resp.steps[2].message,
-            "Skipped reachability check because configuration validation failed"
-        );
-        assert_eq!(
-            resp.steps[2].hint.as_deref(),
-            Some("Fix the required sink configuration fields above and re-run the test.")
-        );
-        assert_eq!(resp.steps[2].latency_ms, Some(0));
-    }
-
-    #[tokio::test]
-    async fn orchestrator_passes_reachability_when_no_target_is_required() {
-        let store = InMemoryStore::new();
-        let cases = [
-            (
-                ProbeJobTargetKind::Connection,
-                CONNECTION_PROBE_MESSAGES,
-                "No network endpoint probe required for this configuration",
-            ),
-            (
-                ProbeJobTargetKind::Sink,
-                SINK_PROBE_MESSAGES,
-                "No network endpoint probe required for this sink configuration",
-            ),
-        ];
-
-        for (target_kind, messages, expected_message) in cases {
-            let resp = run_probe_with_policy(
-                &store,
-                target_kind,
-                "synthetic",
-                None,
-                ProbePolicy::strict(),
-                messages,
-                || {
-                    (
-                        ProbeStepResult {
-                            name: "Configuration valid".to_owned(),
-                            status: ProbeStepStatus::Pass,
-                            message: "Valid".to_owned(),
-                            hint: None,
-                            latency_ms: Some(0),
-                        },
-                        None,
-                        None,
-                    )
-                },
-            )
-            .await;
-
-            assert!(!resp.ok);
-            assert_eq!(resp.status, ProbeStepStatus::Warning);
-            assert_eq!(resp.steps.len(), 3);
-            assert_eq!(resp.steps[2].name, "Network reachable");
-            assert_eq!(resp.steps[2].status, ProbeStepStatus::Pass);
-            assert_eq!(resp.steps[2].message, expected_message);
-            assert_eq!(resp.steps[2].hint, None);
-            assert_eq!(resp.steps[2].latency_ms, Some(0));
-        }
-    }
-
-    #[test]
-    fn timeout_step_preserves_connection_and_sink_messages() {
-        let conn_step = timeout_step(CONNECTION_PROBE_MESSAGES, 5000);
-        assert_eq!(conn_step.name, "Probe timeout");
-        assert_eq!(conn_step.status, ProbeStepStatus::Fatal);
-        assert_eq!(
-            conn_step.message,
-            format!(
-                "Synchronous connection test exceeded the {} s timeout cap",
-                PROBE_TOTAL_TIMEOUT.as_secs()
-            )
-        );
-        assert_eq!(
-            conn_step.hint.as_deref(),
-            Some(
-                "Verify network firewall rules and endpoint responsiveness; unreachable hosts that drop packets will time out."
-            )
-        );
-        assert_eq!(conn_step.latency_ms, Some(5000));
-
-        let sink_step = timeout_step(SINK_PROBE_MESSAGES, 5000);
-        assert_eq!(sink_step.name, "Probe timeout");
-        assert_eq!(sink_step.status, ProbeStepStatus::Fatal);
-        assert_eq!(
-            sink_step.message,
-            format!(
-                "Synchronous sink test exceeded the {} s timeout cap",
-                PROBE_TOTAL_TIMEOUT.as_secs()
-            )
-        );
-        assert_eq!(
-            sink_step.hint.as_deref(),
-            Some("Verify sink endpoint reachability and network egress rules.")
-        );
-        assert_eq!(sink_step.latency_ms, Some(5000));
-    }
 
     #[tokio::test]
     async fn preflight_connection_probe_preserves_worker_discovery_step() {
