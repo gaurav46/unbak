@@ -958,6 +958,15 @@ mod tests {
             }
         }
 
+        // Ensure tracing's global max-level / callsite interest cache cannot drop
+        // WARN events when parallel tests hit build_app without a subscriber.
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+
         let logs = SharedBuf::default();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)
