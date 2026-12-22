@@ -443,7 +443,7 @@ If you edited `docs/deck/source/`, rebuild the deck and commit the result (CI ch
 python3 docs/deck/build.py
 ```
 
-Check doc-sync contracts (`.github/CODEOWNERS` paths, `ui/README.md` screen inventory, and documented `unbak-server` / `unbak-worker` CLI flags) the way CI does:
+Check doc-sync contracts (`.github/CODEOWNERS` paths, UI screen inventory and screen counts in `ui/README.md`, plan docs, and deck slides, classification labels, RBAC permissions, realtime event kinds, superseded engine/crate terms, deploy toolchain pins, stale probe wording, and documented `unbak-server` / `unbak-worker` CLI flags) the way CI does:
 
 ```bash
 python3 .github/scripts/check_doc_sync.py
