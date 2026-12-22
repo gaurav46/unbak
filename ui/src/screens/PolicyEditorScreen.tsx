@@ -115,6 +115,7 @@ import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
+import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
 import { pipelineHandoff } from '../lib/pipelineHandoff';
 import { formatNumber, formatTimestamp } from '../lib/format';
 import {
@@ -223,6 +224,8 @@ export function PolicyEditorScreen({
   const { user, hasPermission } = useSession();
   const canReadCatalog = hasPermission('catalog:read');
   const canAuthor = hasPermission('policies:author');
+  const governanceReadiness = useGovernanceStageReadiness({ enabled: canReadCatalog });
+  const handleSelectStage = resolveStageSelectHandler(onSelectScreen, onNavigate);
 
   const [showArchived, setShowArchived] = useState(false);
   const policiesQuery = usePolicies(canReadCatalog, { includeArchived: showArchived });
@@ -313,7 +316,12 @@ export function PolicyEditorScreen({
 
   return (
     <div className="space-y-4">
-      <StageHandoffBar activeStage="policies" action={stageAction} />
+      <StageHandoffBar
+        activeStage="policies"
+        completedStages={governanceReadiness.completedStages}
+        onSelectStage={handleSelectStage}
+        action={stageAction}
+      />
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <aside
           aria-label="Policies"

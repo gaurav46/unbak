@@ -375,4 +375,147 @@ describe('Governance stage handoffs', () => {
     expect(window.location.pathname).toBe('/approvals');
     expect(new URLSearchParams(window.location.search).get('policyId')).toBe(POLICY_PROD);
   });
+
+  it('renders zero completion checkmarks on empty workspaces across downstream governance screens', async () => {
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+    );
+
+    const downstreamScreens = [
+      { screen: 'catalog' as const, stage: 'Catalog' },
+      { screen: 'classifications' as const, stage: 'Classification' },
+      { screen: 'policies' as const, stage: 'Policy' },
+      { screen: 'approvals' as const, stage: 'Approvals' },
+      { screen: 'pipelines' as const, stage: 'Pipelines' },
+    ];
+
+    for (const item of downstreamScreens) {
+      window.history.replaceState(null, '', '/');
+      const { unmount } = renderAppAs('casey.admin', item.screen);
+      const bar = await screen.findByTestId('stage-handoff-bar');
+      expect(within(bar).getByText(item.stage)).toHaveAttribute('aria-current', 'step');
+      expect(within(bar).getByTestId('stage-handoff-summary')).toHaveTextContent('0 of 6 complete');
+      expect(bar.querySelectorAll('svg.lucide-check')).toHaveLength(0);
+      if (item.screen === 'pipelines') {
+        expect(
+          await within(bar).findByRole('button', { name: /start with connections/i }),
+        ).toBeInTheDocument();
+      }
+      unmount();
+    }
+  });
+
+  it('navigates between governance stages by clicking stage buttons and respects unsaved-changes guards', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'pipelines');
+
+    const bar = await screen.findByTestId('stage-handoff-bar');
+    await user.click(within(bar).getByRole('button', { name: 'Policy' }));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /policy editor/i }),
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/policies');
+
+    // Dirty the policy form, then click a stage button in StageHandoffBar.
+    const entityInput = await screen.findByLabelText(/entity type/i);
+    await user.clear(entityInput);
+    await user.type(entityInput, 'patient_dirty_stage_nav');
+
+    const policyBar = screen.getByTestId('stage-handoff-bar');
+    await user.click(within(policyBar).getByRole('button', { name: 'Connections' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent(/unsaved/i);
+
+    await user.click(within(dialog).getByRole('button', { name: /discard/i }));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /connections & snapshots/i }),
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/connections');
+  });
+
+  it('gates Open Catalog on Connections until a snapshot exists and marks Connections and Catalog complete once discovered', async () => {
+    // 1. Empty workspace: Open Catalog is disabled and 0 of 6 complete.
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+    );
+
+    const { unmount } = renderAppAs('casey.admin', 'connections');
+    const emptyBar = await screen.findByTestId('stage-handoff-bar');
+    const disabledOpenCatalog = within(emptyBar).getByRole('button', { name: /open catalog/i });
+    expect(disabledOpenCatalog).toBeDisabled();
+    expect(disabledOpenCatalog).toHaveAttribute(
+      'title',
+      expect.stringMatching(/register a source connection and discover a snapshot/i),
+    );
+    expect(emptyBar.querySelectorAll('svg.lucide-check')).toHaveLength(0);
+    unmount();
+
+    // 2. Source registered + snapshot discovered (no policies/pipelines yet):
+    // Connections and Catalog are marked complete, and Open Catalog is enabled.
+    const discoveredConn = {
+      id: CONN_CLINICAL,
+      name: 'clinical-backups-s3',
+      kind: 'mssql-bak',
+      config: { uri: 's3://synthetic-backups/clinical/' },
+      secret_id: null,
+      created_by: '00000000-0000-4000-8001-000000000001',
+      created_at: '2026-12-01T00:00:00Z',
+    };
+    const discoveredSnap = {
+      id: SNAP_CLINICAL_FULL,
+      connection_id: CONN_CLINICAL,
+      snapshot_key: 'ClinicalDW_full_20261201.bak',
+      database_name: 'ClinicalDW',
+      discovered_at: '2026-12-01T01:00:00Z',
+    };
+    server.resetHandlers();
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: discoveredConn,
+            snapshots: [discoveredSnap],
+            discovery_jobs: [],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([discoveredConn])),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () =>
+        HttpResponse.json([discoveredSnap]),
+      ),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+    );
+    window.history.replaceState(null, '', '/');
+
+    renderAppAs('casey.admin', 'connections');
+    const readyBar = await screen.findByTestId('stage-handoff-bar');
+    await waitFor(() =>
+      expect(within(readyBar).getByTestId('stage-handoff-summary')).toHaveTextContent(
+        '2 of 6 complete',
+      ),
+    );
+    expect(readyBar.querySelector('[data-stage-id="connections"]')).toHaveAttribute(
+      'data-stage-status',
+      'complete',
+    );
+    expect(readyBar.querySelector('[data-stage-id="catalog"]')).toHaveAttribute(
+      'data-stage-status',
+      'complete',
+    );
+    expect(readyBar.querySelector('[data-stage-id="classifications"]')).toHaveAttribute(
+      'data-stage-status',
+      'incomplete',
+    );
+    expect(readyBar.querySelectorAll('svg.lucide-check')).toHaveLength(2);
+    expect(within(readyBar).getByRole('button', { name: /open catalog/i })).toBeEnabled();
+  });
 });

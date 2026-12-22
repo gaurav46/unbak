@@ -67,6 +67,7 @@ import { useConnectorResourceCrud } from '../components/useConnectorResourceCrud
 import { useSession } from '../context/SessionContext';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { formatShortHash } from '../lib/format';
+import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import {
   computeOnboardingState,
@@ -174,6 +175,12 @@ export function ConnectionsSnapshotsScreen({
   const hasPolicies = policies.length > 0;
   const hasPipelines = pipelines.length > 0;
   const snapshotsSettled = snapshotQueries.every((q) => !q.isLoading);
+  const governanceReadiness = useGovernanceStageReadiness({
+    enabled: canReadCatalog,
+    hasConnectionsOverride: hasConnections,
+    hasSnapshotsOverride: hasSnapshots,
+  });
+  const handleSelectStage = resolveStageSelectHandler(onSelectScreen, onNavigate);
 
   const onboarding = useMemo(
     () =>
@@ -530,8 +537,21 @@ export function ConnectionsSnapshotsScreen({
     <div className="space-y-6">
       <StageHandoffBar
         activeStage="connections"
+        completedStages={governanceReadiness.completedStages}
+        onSelectStage={handleSelectStage}
         action={
-          onNavigate || onSelectScreen ? { label: 'Open Catalog', onClick: openCatalog } : undefined
+          onNavigate || onSelectScreen
+            ? {
+                label: 'Open Catalog',
+                onClick: openCatalog,
+                disabled: !hasSnapshots,
+                title: hasSnapshots
+                  ? undefined
+                  : hasConnections
+                    ? 'Discover a snapshot on a registered source before opening the catalog'
+                    : 'Register a source connection and discover a snapshot before opening the catalog',
+              }
+            : undefined
         }
       />
       {!canRegister && (

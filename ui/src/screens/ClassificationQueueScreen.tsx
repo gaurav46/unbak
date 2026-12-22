@@ -65,6 +65,7 @@ import { Tabs, type TabItem } from '../components/Tabs';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { formatPercent } from '../lib/format';
+import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import { formatClassificationLabel } from '../lib/presentation';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
@@ -362,6 +363,15 @@ export function ClassificationQueueScreen({
   });
 
   const allSuggestions = useMemo(() => suggestionsQuery.data ?? [], [suggestionsQuery.data]);
+  const hasReviewedClassifications = useMemo(
+    () => allSuggestions.some((s) => s.status !== 'pending'),
+    [allSuggestions],
+  );
+  const governanceReadiness = useGovernanceStageReadiness({
+    enabled: canReadCatalog,
+    hasReviewedClassifications,
+  });
+  const handleSelectStage = resolveStageSelectHandler(onSelectScreen, onNavigate);
 
   const suggestionsById = useMemo(() => {
     const map = new Map<string, ClassificationSuggestion>();
@@ -846,6 +856,8 @@ export function ClassificationQueueScreen({
     <div className="space-y-5">
       <StageHandoffBar
         activeStage="classifications"
+        completedStages={governanceReadiness.completedStages}
+        onSelectStage={handleSelectStage}
         action={
           onNavigate || onSelectScreen
             ? { label: 'Open Policy Editor', onClick: openPolicyEditor }
