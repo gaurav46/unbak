@@ -268,6 +268,31 @@ class SelectRunnerTest(unittest.TestCase):
             self.assertEqual(json.loads(lines[0].split("=", 1)[1]), "ubuntu-latest")
             self.assertEqual(lines[1], "use_self_hosted=false")
 
+    def test_ignores_github_builtin_runner_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_file = Path(tmpdir) / "github_output"
+            code = select_runner.main(
+                env={
+                    "GITHUB_REPOSITORY": "gaurav46/unbak",
+                    "RUNNER_CHECK_TOKEN": "tok",
+                    "IS_TRUSTED_EVENT": "true",
+                    "RUNNER_NAME": "GitHub Actions 1000010477",
+                    "TARGET_RUNNER_NAME": "GPXMacbookProMax",
+                    "GITHUB_OUTPUT": str(out_file),
+                },
+                fetcher=lambda _u, _t, _to: {
+                    "total_count": 1,
+                    "runners": [_make_runner(labels=["self-hosted", "macOS", "ARM64", "GPXMacbookProMax"])],
+                },
+            )
+            self.assertEqual(code, 0)
+            lines = out_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                lines[0],
+                'runner=["self-hosted","macOS","ARM64","GPXMacbookProMax"]',
+            )
+            self.assertEqual(lines[1], "use_self_hosted=true")
+
 
 if __name__ == "__main__":
     unittest.main()
