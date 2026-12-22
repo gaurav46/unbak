@@ -1615,4 +1615,86 @@ describe('ConnectionsSnapshotsScreen', () => {
       queryClient.getQueryState(['connections', deletedConnId, 'discovery-jobs']),
     ).toBeUndefined();
   });
+
+  it('wires aria-controls and restores focus on Cancel/Escape for source and sink inline editors, TestResultBox dismiss, and Getting Started dismiss', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={issueMockSession('riley.operator')}>
+          <RealtimeProvider>
+            <ConnectionsSnapshotsScreen onInspectSnapshot={() => {}} />
+          </RealtimeProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
+    const sinksSection = await screen.findByRole('region', { name: /target sinks/i });
+
+    // Source inline editor: aria-controls matches open panel id, Cancel and Escape restore focus.
+    const editSourceBtn = await within(sourcesSection).findByRole('button', {
+      name: /^edit clinical-backups-s3$/i,
+    });
+    expect(editSourceBtn).toHaveAttribute('aria-expanded', 'false');
+    const sourcePanelId = editSourceBtn.getAttribute('aria-controls');
+    expect(sourcePanelId).toBeTruthy();
+
+    await user.click(editSourceBtn);
+    expect(editSourceBtn).toHaveAttribute('aria-expanded', 'true');
+    const sourceEditForm = within(sourcesSection).getByRole('form', {
+      name: /edit source connection clinical-backups-s3/i,
+    });
+    expect(document.getElementById(sourcePanelId!)).toContainElement(sourceEditForm);
+
+    await user.click(within(sourceEditForm).getByRole('button', { name: /^cancel$/i }));
+    expect(editSourceBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editSourceBtn).toHaveFocus();
+
+    await user.click(editSourceBtn);
+    await user.keyboard('{Escape}');
+    expect(editSourceBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editSourceBtn).toHaveFocus();
+
+    // Sink inline editor: aria-controls matches open panel id, Cancel and Escape restore focus.
+    const editSinkBtn = await within(sinksSection).findByRole('button', {
+      name: /^edit clickhouse-lower-env$/i,
+    });
+    expect(editSinkBtn).toHaveAttribute('aria-expanded', 'false');
+    const sinkPanelId = editSinkBtn.getAttribute('aria-controls');
+    expect(sinkPanelId).toBeTruthy();
+
+    await user.click(editSinkBtn);
+    expect(editSinkBtn).toHaveAttribute('aria-expanded', 'true');
+    const sinkEditForm = within(sinksSection).getByRole('form', {
+      name: /edit target sink clickhouse-lower-env/i,
+    });
+    expect(document.getElementById(sinkPanelId!)).toContainElement(sinkEditForm);
+
+    await user.keyboard('{Escape}');
+    expect(editSinkBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editSinkBtn).toHaveFocus();
+
+    // TestResultBox dismiss restores focus to the row Test button instead of document.body.
+    const testSourceBtn = within(sourcesSection).getByRole('button', {
+      name: /^test clinical-backups-s3$/i,
+    });
+    await user.click(testSourceBtn);
+    const dismissTestResultBtn = await within(sourcesSection).findByRole('button', {
+      name: /dismiss test result/i,
+    });
+    await user.click(dismissTestResultBtn);
+    expect(testSourceBtn).toHaveFocus();
+
+    // Getting Started dismiss moves focus to Source Connections heading instead of BODY.
+    const dismissGettingStarted = await screen.findByRole('button', {
+      name: /dismiss getting started/i,
+    });
+    await user.click(dismissGettingStarted);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.getElementById('connections-heading')).toHaveFocus();
+  });
 });

@@ -1373,11 +1373,19 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
     });
   };
 
+  const rulePacksHeadingRef = useRef<HTMLHeadingElement | null>(null);
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-bold text-slate-900">Custom Sensitivity Rule Packs</h2>
+          <h2
+            ref={rulePacksHeadingRef}
+            tabIndex={-1}
+            className="text-lg font-bold text-slate-900 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+          >
+            Custom Sensitivity Rule Packs
+          </h2>
           <p className="mt-0.5 text-sm text-slate-600">
             Extend built-in HIPAA-18 and secrets detectors with organization-specific column name
             rules.
@@ -1409,6 +1417,7 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
         message={statusMessage}
         tone={statusTone}
         testId="rule-packs-status-region"
+        returnFocusRef={rulePacksHeadingRef}
         onDismiss={() => setStatusMessage(null)}
       />
 

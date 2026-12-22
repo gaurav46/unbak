@@ -8,6 +8,7 @@ import type {
   PolicyTableRule,
 } from '../api/types';
 import { OutlinedButton, TextInput } from './FormControls';
+import { InlineDisclosure } from './InlineDisclosure';
 import { LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { useSession } from '../context/SessionContext';
@@ -60,22 +61,16 @@ export function ColumnPreviewDrawer({
     drawerRef.current?.focus();
   }, []);
 
-  // Dismiss inline unmask form first, then close drawer on Escape; ignore already-handled events.
+  // Close drawer on Escape when no nested disclosure handled it first.
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
-      if (showUnmaskForm) {
-        event.preventDefault();
-        setShowUnmaskForm(false);
-        setReasonError(null);
-        return;
-      }
       event.preventDefault();
       onClose();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onClose, showUnmaskForm]);
+  }, [onClose]);
 
   const effectiveUnmaskedReason = canUnmask ? unmaskedReason : null;
 
@@ -376,82 +371,89 @@ export function ColumnPreviewDrawer({
         )}
 
         {canUnmask && (
-          <section
-            aria-label="Audited unmasked preview"
-            className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/60 p-3 text-xs"
+          <InlineDisclosure
+            open={showUnmaskForm && unmaskedReason === null}
+            onOpenChange={(nextOpen) => {
+              setShowUnmaskForm(nextOpen);
+              setReasonError(null);
+            }}
+            fallbackFocusRef={drawerRef}
           >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 font-medium text-slate-800">
-                <Lock className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
-                <span>Audited unmasked preview</span>
-              </div>
-              {unmaskedReason !== null ? (
-                <button
-                  type="button"
-                  onClick={handleReturnToMasked}
-                  className="font-medium text-indigo-700 hover:underline"
-                >
-                  Use masked samples
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  aria-expanded={showUnmaskForm}
-                  onClick={() => {
-                    setShowUnmaskForm((v) => !v);
-                    setReasonError(null);
-                  }}
-                  className="inline-flex items-center gap-1 font-medium text-indigo-700 hover:underline"
-                >
-                  <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                  {showUnmaskForm ? 'Cancel' : 'Preview unmasked'}
-                </button>
-              )}
-            </div>
-            <p id={unmaskHelpId} className="text-[11px] text-slate-600">
-              Requires a business reason and records a tamper-evident{' '}
-              <span className="font-mono">sample.preview_unmasked</span> audit entry.
-            </p>
-            {showUnmaskForm && unmaskedReason === null && (
-              <form onSubmit={handleUnmaskSubmit} className="space-y-2 pt-1">
-                <label className="block">
-                  <span className="font-medium text-slate-700">Business reason</span>
-                  <TextInput
-                    aria-describedby={unmaskHelpId}
-                    value={reasonInput}
-                    onChange={(e) => {
-                      setReasonInput(e.target.value);
-                      setReasonError(null);
-                    }}
-                    placeholder="e.g. Approver verification of MRN tokenization format"
-                    className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-                  />
-                </label>
-                {reasonError && (
-                  <div role="alert" className="text-rose-700">
-                    {reasonError}
+            {({ open: isUnmaskOpen, triggerProps, panelProps, toggle, close }) => (
+              <section
+                aria-label="Audited unmasked preview"
+                className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/60 p-3 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-medium text-slate-800">
+                    <Lock className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
+                    <span>Audited unmasked preview</span>
+                  </div>
+                  {unmaskedReason !== null ? (
+                    <button
+                      type="button"
+                      onClick={handleReturnToMasked}
+                      className="font-medium text-indigo-700 hover:underline"
+                    >
+                      Use masked samples
+                    </button>
+                  ) : (
+                    <button
+                      {...triggerProps}
+                      type="button"
+                      onClick={toggle}
+                      className="inline-flex items-center gap-1 font-medium text-indigo-700 hover:underline"
+                    >
+                      <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                      {isUnmaskOpen ? 'Cancel' : 'Preview unmasked'}
+                    </button>
+                  )}
+                </div>
+                <p id={unmaskHelpId} className="text-[11px] text-slate-600">
+                  Requires a business reason and records a tamper-evident{' '}
+                  <span className="font-mono">sample.preview_unmasked</span> audit entry.
+                </p>
+                {isUnmaskOpen && (
+                  <div {...panelProps}>
+                    <form onSubmit={handleUnmaskSubmit} className="space-y-2 pt-1">
+                      <label className="block">
+                        <span className="font-medium text-slate-700">Business reason</span>
+                        <TextInput
+                          aria-describedby={unmaskHelpId}
+                          value={reasonInput}
+                          onChange={(e) => {
+                            setReasonInput(e.target.value);
+                            setReasonError(null);
+                          }}
+                          placeholder="e.g. Approver verification of MRN tokenization format"
+                          className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+                        />
+                      </label>
+                      {reasonError && (
+                        <div role="alert" className="text-rose-700">
+                          {reasonError}
+                        </div>
+                      )}
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="submit"
+                          className="rounded-full bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-700"
+                        >
+                          Run audited preview
+                        </button>
+                        <OutlinedButton
+                          onClick={close}
+                          className="rounded-full px-2.5 py-1 text-xs font-medium"
+                        >
+                          Cancel
+                        </OutlinedButton>
+                      </div>
+                    </form>
                   </div>
                 )}
-                <div className="flex items-center gap-2">
-                  <button
-                    type="submit"
-                    className="rounded-full bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-700"
-                  >
-                    Run audited preview
-                  </button>
-                  <OutlinedButton
-                    onClick={() => {
-                      setShowUnmaskForm(false);
-                      setReasonError(null);
-                    }}
-                    className="rounded-full px-2.5 py-1 text-xs font-medium"
-                  >
-                    Cancel
-                  </OutlinedButton>
-                </div>
-              </form>
+              </section>
             )}
-          </section>
+          </InlineDisclosure>
         )}
       </div>
 

@@ -45,6 +45,7 @@ export function KeysSecretsScreen() {
   const [rotateReason, setRotateReason] = useState('');
   const [rotateError, setRotateError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const keysHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const rotateKekInputRef = useRef<HTMLInputElement | null>(null);
 
   const closeRotateModal = useCallback(() => {
@@ -122,6 +123,7 @@ export function KeysSecretsScreen() {
             tone="success"
             testId="keys-status-region"
             className="mb-6"
+            returnFocusRef={keysHeadingRef}
             onDismiss={() => setStatusMessage(null)}
           />
 
@@ -133,7 +135,12 @@ export function KeysSecretsScreen() {
               <div className="flex items-center gap-2.5 min-w-0">
                 <KeyRound className="h-5 w-5 text-indigo-600 shrink-0" aria-hidden="true" />
                 <div className="min-w-0">
-                  <h2 id="keys-heading" className="text-base font-semibold text-slate-900">
+                  <h2
+                    id="keys-heading"
+                    ref={keysHeadingRef}
+                    tabIndex={-1}
+                    className="text-base font-semibold text-slate-900 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                  >
                     Envelope-Encrypted Keys &amp; Secrets
                   </h2>
                   <p className="text-xs text-slate-500">

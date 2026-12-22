@@ -16,7 +16,7 @@ import type { ApiTokenStatus, ApiTokenSummary, CreateApiTokenResponse } from '..
 import { EmptyState } from '../components/EmptyState';
 import { ActionButton, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
-import { LoadingStatus } from '../components/LiveStatusRegion';
+import { LoadingStatus, restoreFocusOrFallback } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
@@ -418,7 +418,7 @@ export function AccountScreen() {
   function handleDismissBanner() {
     if (hasCopied) {
       clearRevealedToken();
-      tokensHeadingRef.current?.focus();
+      restoreFocusOrFallback(tokensHeadingRef);
       return;
     }
     setConfirmingDismiss(true);
@@ -435,7 +435,7 @@ export function AccountScreen() {
 
   function handleConfirmDismiss() {
     clearRevealedToken();
-    tokensHeadingRef.current?.focus();
+    restoreFocusOrFallback(tokensHeadingRef);
   }
 
   function handleDismissGroupKeyDown(event: KeyboardEvent<HTMLDivElement>) {

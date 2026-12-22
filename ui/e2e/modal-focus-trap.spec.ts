@@ -141,4 +141,114 @@ test.describe('ModalDialog keyboard focus trap and restoration', () => {
     await expect(unsavedDialog).toBeHidden();
     await expect(catalogNav).toBeFocused();
   });
+
+  test('ChangePasswordDialog, inline editors, and dismissible status banners preserve focus without dropping to BODY', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await signIn(page, 'casey.admin');
+
+    // 1. ChangePasswordDialog opened from desktop account menu restores focus to the menu button.
+    const accountMenuBtn = page
+      .getByRole('region', { name: /signed-in user/i })
+      .getByRole('button', { name: /account menu/i });
+    await accountMenuBtn.click();
+    await page.getByRole('menuitem', { name: /change password/i }).click();
+
+    const changePwDialog = page.getByRole('dialog');
+    await expect(changePwDialog).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(changePwDialog).toBeHidden();
+    await expect(accountMenuBtn).toBeFocused();
+
+    // 2. Source & Sink inline editors + TestResultBox dismiss on /connections.
+    const sourceEditBtn = page.getByRole('button', { name: /^edit clinical-backups-s3$/i });
+    await expect(sourceEditBtn).toHaveAttribute('aria-expanded', 'false');
+    await sourceEditBtn.click();
+    await expect(sourceEditBtn).toHaveAttribute('aria-expanded', 'true');
+    const sourcePanelId = await sourceEditBtn.getAttribute('aria-controls');
+    expect(sourcePanelId).toBeTruthy();
+    await expect(page.locator(`#${sourcePanelId}`)).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(sourceEditBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(sourceEditBtn).toBeFocused();
+
+    const sinkEditBtn = page.getByRole('button', { name: /^edit clickhouse-lower-env$/i });
+    await expect(sinkEditBtn).toHaveAttribute('aria-expanded', 'false');
+    await sinkEditBtn.click();
+    await expect(sinkEditBtn).toHaveAttribute('aria-expanded', 'true');
+    const sinkPanelId = await sinkEditBtn.getAttribute('aria-controls');
+    expect(sinkPanelId).toBeTruthy();
+    await expect(page.locator(`#${sinkPanelId}`)).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(sinkEditBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(sinkEditBtn).toBeFocused();
+
+    const testSourceBtn = page.getByRole('button', { name: /^test clinical-backups-s3$/i });
+    await testSourceBtn.click();
+    const dismissTestBtn = page.getByRole('button', { name: /^dismiss test result$/i });
+    await expect(dismissTestBtn).toBeVisible();
+    await dismissTestBtn.click();
+    await expect(dismissTestBtn).toBeHidden();
+    await expect(testSourceBtn).toBeFocused();
+
+    // 3. Pipeline & Schedule inline editors on /pipelines.
+    await page
+      .getByRole('navigation', { name: 'Primary navigation' })
+      .getByRole('link', { name: /pipelines & runs/i })
+      .click();
+
+    const pipelineEditBtn = page.getByRole('button', { name: /^edit/i }).first();
+    await expect(pipelineEditBtn).toHaveAttribute('aria-expanded', 'false');
+    await pipelineEditBtn.click();
+    await expect(pipelineEditBtn).toHaveAttribute('aria-expanded', 'true');
+    const pipelinePanelId = await pipelineEditBtn.getAttribute('aria-controls');
+    expect(pipelinePanelId).toBeTruthy();
+    await expect(page.locator(`#${pipelinePanelId}`)).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(pipelineEditBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(pipelineEditBtn).toBeFocused();
+
+    const scheduleBtn = page.getByRole('button', { name: /edit schedule|add schedule/i }).first();
+    await expect(scheduleBtn).toHaveAttribute('aria-expanded', 'false');
+    await scheduleBtn.click();
+    await expect(scheduleBtn).toHaveAttribute('aria-expanded', 'true');
+    const schedulePanelId = await scheduleBtn.getAttribute('aria-controls');
+    expect(schedulePanelId).toBeTruthy();
+    await expect(page.locator(`#${schedulePanelId}`)).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(scheduleBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(scheduleBtn).toBeFocused();
+  });
+
+  test('ColumnPreviewDrawer unmask disclosure exposes aria-controls and Escape closes only the form', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await signIn(page, 'morgan.approver');
+
+    await page
+      .getByRole('navigation', { name: 'Primary navigation' })
+      .getByRole('link', { name: /policy editor/i })
+      .click();
+    await page.getByRole('button', { name: /^preview mrn$/i }).click();
+
+    const drawer = page.getByRole('complementary', { name: /column preview/i });
+    await expect(drawer).toBeVisible();
+    const unmaskTrigger = drawer.getByRole('button', { name: /preview unmasked/i });
+    await expect(unmaskTrigger).toHaveAttribute('aria-expanded', 'false');
+    const unmaskPanelId = await unmaskTrigger.getAttribute('aria-controls');
+    expect(unmaskPanelId).toBeTruthy();
+
+    const triggerByControls = drawer.locator(`button[aria-controls="${unmaskPanelId}"]`);
+    await unmaskTrigger.click();
+    await expect(triggerByControls).toHaveAttribute('aria-expanded', 'true');
+    await expect(page.locator(`#${unmaskPanelId}`)).toBeVisible();
+
+    // Escape closes only the unmask disclosure and keeps the drawer open.
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeVisible();
+    await expect(triggerByControls).toHaveAttribute('aria-expanded', 'false');
+    await expect(unmaskTrigger).toBeFocused();
+  });
 });

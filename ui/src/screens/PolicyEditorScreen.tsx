@@ -81,6 +81,7 @@ import { InlineDisclosure } from '../components/InlineDisclosure';
 import {
   LiveStatusRegion,
   LoadingStatus,
+  restoreFocusOrFallback,
   type LiveStatusAction,
 } from '../components/LiveStatusRegion';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
@@ -208,6 +209,7 @@ export function PolicyEditorScreen({
     text: string;
     action?: LiveStatusAction;
   } | null>(null);
+  const policiesHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const effectivePolicyId = onSelectPolicy ? routePolicyId : localPolicyId;
   const policy = policies.find((p) => p.id === effectivePolicyId) ?? policies[0];
   const activeVersionQuery = usePolicyVersion(
@@ -296,7 +298,13 @@ export function PolicyEditorScreen({
             {({ open, triggerProps, panelProps, toggle }) => (
               <>
                 <div className="border-b border-slate-200 px-4 py-3 flex items-center justify-between gap-2">
-                  <h2 className="text-sm font-semibold text-slate-900">Policies</h2>
+                  <h2
+                    ref={policiesHeadingRef}
+                    tabIndex={-1}
+                    className="text-sm font-semibold text-slate-900 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                  >
+                    Policies
+                  </h2>
                   <ActionButton
                     {...triggerProps}
                     disabled={!canAuthor}
@@ -429,6 +437,7 @@ export function PolicyEditorScreen({
             testId="policy-status-region"
             alertTestId="policy-status-alert"
             className="mb-4"
+            returnFocusRef={policiesHeadingRef}
             onDismiss={() => setScreenMessage(null)}
           />
           {policy ? (
@@ -797,6 +806,23 @@ function PolicyVersionEditor({
     loadPolicyDraft(user.id, policy.id),
   );
   const [pendingUndo, setPendingUndo] = useState<PendingUndoState | null>(null);
+  const wasPendingUndoVisibleRef = useRef(false);
+  const pendingUndoDismissFocusRef = useRef(false);
+
+  useEffect(() => {
+    const wasVisible = wasPendingUndoVisibleRef.current;
+    const isVisible = pendingUndo !== null;
+    wasPendingUndoVisibleRef.current = isVisible;
+
+    if (wasVisible && !isVisible) {
+      const shouldRestore = pendingUndoDismissFocusRef.current;
+      pendingUndoDismissFocusRef.current = false;
+      const active = document.activeElement;
+      if (shouldRestore && (active === null || active === document.body)) {
+        restoreFocusOrFallback();
+      }
+    }
+  }, [pendingUndo]);
   const setMessage = useCallback(
     (next: { tone: 'ok' | 'error'; text: string; action?: LiveStatusAction } | null) => {
       onScreenMessage?.(next);
@@ -1682,7 +1708,10 @@ function PolicyVersionEditor({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setPendingUndo(null)}
+                  onClick={() => {
+                    pendingUndoDismissFocusRef.current = true;
+                    setPendingUndo(null);
+                  }}
                   className="min-h-8 rounded-full border border-amber-600 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100 transition-colors"
                 >
                   Dismiss
