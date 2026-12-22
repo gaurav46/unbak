@@ -328,7 +328,7 @@ pub async fn poll_probe_once<C: ProbeLeaseClient>(
         .map_err(|_| WorkerError::InvalidConfig("probe semaphore closed".to_owned()))?;
 
     let started = Instant::now();
-    let probe_fut = execute_leased_probe(client, worker_id, &lease, runtime);
+    let probe_fut = run_worker_stages(&lease, runtime, Some((client, worker_id)));
     let outcome = tokio::select! {
         () = cancel.cancelled() => {
             tracing::info!(
@@ -427,7 +427,7 @@ pub async fn execute_probe_job(
     runtime: &WorkerProbeRuntime,
 ) -> ConnectionTestResponse {
     let started = Instant::now();
-    let steps = run_worker_stages(lease, runtime, None::<(&dyn Fn(&[ProbeStepResult]),)>).await;
+    let steps = run_worker_stages(lease, runtime, None).await;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     finalize_response_with_meta(
         steps,
@@ -437,15 +437,12 @@ pub async fn execute_probe_job(
     )
 }
 
-async fn execute_leased_probe<C: ProbeLeaseClient>(
-    client: &C,
-    worker_id: &str,
+async fn run_worker_stages(
     lease: &LeasedProbeJob,
     runtime: &WorkerProbeRuntime,
+    progress: Option<(&dyn ProbeLeaseClient, &str)>,
 ) -> Vec<ProbeStepResult> {
     let mut steps = lease.job.steps.clone();
-    let job_id = lease.job.id;
-
     let creds = match unwrap_lease_credentials(lease, runtime).await {
         Ok(c) => c,
         Err(step) => {
@@ -461,9 +458,11 @@ async fn execute_leased_probe<C: ProbeLeaseClient>(
     let stage1 = execute_stage_one(lease, creds.as_ref(), runtime).await;
     let stage1_ok = stage1.step.status == ProbeStepStatus::Pass;
     steps.push(stage1.step);
-    let _ = client
-        .report_probe_progress(job_id, worker_id, steps.clone())
-        .await;
+    if let Some((client, worker_id)) = progress {
+        let _ = client
+            .report_probe_progress(lease.job.id, worker_id, steps.clone())
+            .await;
+    }
 
     let stage2 = if stage1_ok {
         execute_stage_two(lease, creds.as_ref(), runtime, stage1.pg_session).await
@@ -476,41 +475,6 @@ async fn execute_leased_probe<C: ProbeLeaseClient>(
     steps.push(stage2);
 
     // `creds` drops here, zeroizing all unwrapped secret bytes before returning.
-    drop(creds);
-    steps
-}
-
-async fn run_worker_stages<T>(
-    lease: &LeasedProbeJob,
-    runtime: &WorkerProbeRuntime,
-    _unused: Option<T>,
-) -> Vec<ProbeStepResult> {
-    let mut steps = lease.job.steps.clone();
-    let creds = match unwrap_lease_credentials(lease, runtime).await {
-        Ok(c) => c,
-        Err(step) => {
-            steps.push(step);
-            steps.push(skipped_stage(read_stage_name(
-                &lease.target.connector_kind,
-                lease.job.target_kind,
-            )));
-            return steps;
-        }
-    };
-
-    let stage1 = execute_stage_one(lease, creds.as_ref(), runtime).await;
-    let stage1_ok = stage1.step.status == ProbeStepStatus::Pass;
-    steps.push(stage1.step);
-
-    let stage2 = if stage1_ok {
-        execute_stage_two(lease, creds.as_ref(), runtime, stage1.pg_session).await
-    } else {
-        skipped_stage(read_stage_name(
-            &lease.target.connector_kind,
-            lease.job.target_kind,
-        ))
-    };
-    steps.push(stage2);
     drop(creds);
     steps
 }
@@ -3166,5 +3130,203 @@ mod tests {
 
         assert_eq!(pinned.host, "127.0.0.1");
         assert_eq!(pinned.port, 8443);
+    }
+
+    struct MockProbeLeaseClient {
+        queued_lease: std::sync::Mutex<Option<LeasedProbeJob>>,
+        progress_reports: std::sync::Mutex<Vec<(Uuid, String, Vec<ProbeStepResult>)>>,
+        completed_jobs: std::sync::Mutex<Vec<(Uuid, CompleteProbeJobRequest)>>,
+        fail_progress: bool,
+    }
+
+    impl MockProbeLeaseClient {
+        fn new(lease: Option<LeasedProbeJob>, fail_progress: bool) -> Self {
+            Self {
+                queued_lease: std::sync::Mutex::new(lease),
+                progress_reports: std::sync::Mutex::new(Vec::new()),
+                completed_jobs: std::sync::Mutex::new(Vec::new()),
+                fail_progress,
+            }
+        }
+
+        fn progress_reports(&self) -> Vec<(Uuid, String, Vec<ProbeStepResult>)> {
+            self.progress_reports.lock().unwrap().clone()
+        }
+
+        fn completed_jobs(&self) -> Vec<(Uuid, CompleteProbeJobRequest)> {
+            self.completed_jobs.lock().unwrap().clone()
+        }
+    }
+
+    fn stub_probe_job(job_id: Uuid, steps: Vec<ProbeStepResult>) -> ProbeJob {
+        let now = jiff::Timestamp::now();
+        ProbeJob {
+            id: job_id,
+            target_kind: ProbeJobTargetKind::Connection,
+            target_id: None,
+            connector_kind: "unsupported".to_owned(),
+            status: ProbeJobStatus::Leased,
+            requested_by: None,
+            lease_owner: Some("worker-unit-test".to_owned()),
+            lease_expires_at: None,
+            steps,
+            result: None,
+            error_detail: None,
+            created_at: now,
+            started_at: Some(now),
+            finished_at: None,
+        }
+    }
+
+    #[async_trait]
+    impl ProbeLeaseClient for MockProbeLeaseClient {
+        async fn lease_next_probe(
+            &self,
+            _worker_id: &str,
+            _lease_ttl_secs: i64,
+        ) -> Result<Option<LeasedProbeJob>> {
+            Ok(self.queued_lease.lock().unwrap().take())
+        }
+
+        async fn report_probe_progress(
+            &self,
+            job_id: Uuid,
+            worker_id: &str,
+            steps: Vec<ProbeStepResult>,
+        ) -> Result<ProbeJob> {
+            self.progress_reports.lock().unwrap().push((
+                job_id,
+                worker_id.to_owned(),
+                steps.clone(),
+            ));
+            if self.fail_progress {
+                return Err(WorkerError::InvalidConfig(
+                    "simulated progress failure".to_owned(),
+                ));
+            }
+            Ok(stub_probe_job(job_id, steps))
+        }
+
+        async fn complete_probe(
+            &self,
+            job_id: Uuid,
+            req: CompleteProbeJobRequest,
+        ) -> Result<ProbeJob> {
+            let steps = req.steps.clone();
+            self.completed_jobs.lock().unwrap().push((job_id, req));
+            Ok(stub_probe_job(job_id, steps))
+        }
+
+        async fn fail_probe(&self, job_id: Uuid, req: FailProbeJobRequest) -> Result<ProbeJob> {
+            Ok(stub_probe_job(job_id, req.steps))
+        }
+    }
+
+    fn make_unsupported_lease_with_preflight() -> LeasedProbeJob {
+        let preflight = ProbeStepResult {
+            name: "Pre-flight".to_owned(),
+            status: ProbeStepStatus::Pass,
+            message: "ok".to_owned(),
+            hint: None,
+            latency_ms: Some(1),
+        };
+        let mut job = stub_probe_job(Uuid::new_v4(), vec![preflight]);
+        job.connector_kind = "unsupported".to_owned();
+        LeasedProbeJob {
+            job,
+            target: ProbeJobTargetSpec {
+                target_kind: ProbeJobTargetKind::Connection,
+                target_id: None,
+                connector_kind: "unsupported".to_owned(),
+                config: json!({}),
+                object_store_url: None,
+                secret_id: None,
+            },
+            wrapped_secret: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn run_worker_stages_reports_stage_one_progress_and_ignores_progress_errors() {
+        let lease = make_unsupported_lease_with_preflight();
+        let expected_job_id = lease.job.id;
+        let runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2);
+        let client = MockProbeLeaseClient::new(None, true);
+
+        let steps = run_worker_stages(&lease, &runtime, Some((&client, "worker-progress"))).await;
+
+        assert_eq!(steps.len(), 3, "expected pre-flight, stage 1, and stage 2");
+        assert_eq!(steps[0].name, "Pre-flight");
+        assert_eq!(steps[1].name, "TLS & Credentials");
+        assert_eq!(steps[1].status, ProbeStepStatus::Fatal);
+        assert_eq!(steps[2].name, "Data-Plane Access");
+        assert_eq!(steps[2].status, ProbeStepStatus::Skipped);
+
+        let reports = client.progress_reports();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].0, expected_job_id);
+        assert_eq!(reports[0].1, "worker-progress");
+        assert_eq!(
+            reports[0].2.len(),
+            2,
+            "progress report must contain pre-flight and stage 1 before stage 2 runs"
+        );
+        assert_eq!(reports[0].2[0].name, "Pre-flight");
+        assert_eq!(reports[0].2[1].name, "TLS & Credentials");
+    }
+
+    #[tokio::test]
+    async fn run_worker_stages_omits_progress_report_on_unwrap_failure() {
+        let server_kek: Arc<dyn KekProvider> = Arc::new(StaticKekProvider::new("dev-kek-01", 0x44));
+        let cipher = EnvelopeCipher::new(server_kek);
+        let wrapped = cipher
+            .wrap_secret(
+                "sec-progress-skip",
+                "connection_credential",
+                br#"{"username":"u","password":"p"}"#,
+            )
+            .await
+            .expect("wrap credential");
+        let lease = make_secret_lease(wrapped);
+        let runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2);
+        let client = MockProbeLeaseClient::new(None, false);
+
+        let steps =
+            run_worker_stages(&lease, &runtime, Some((&client, "worker-unwrap-fail"))).await;
+
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].status, ProbeStepStatus::Fatal);
+        assert_eq!(steps[1].name, "Read Access");
+        assert_eq!(steps[1].status, ProbeStepStatus::Skipped);
+        assert!(
+            client.progress_reports().is_empty(),
+            "report_probe_progress must not be called when credential unwrapping fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_probe_once_reports_progress_and_completes_via_shared_stage_runner() {
+        let lease = make_unsupported_lease_with_preflight();
+        let expected_job_id = lease.job.id;
+        let runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2);
+        let client = MockProbeLeaseClient::new(Some(lease), false);
+        let cancel = CancellationToken::new();
+
+        let processed = poll_probe_once(&client, "worker-poll", 30, &runtime, &cancel)
+            .await
+            .expect("poll_probe_once should succeed");
+
+        assert!(processed);
+        let reports = client.progress_reports();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].0, expected_job_id);
+        assert_eq!(reports[0].1, "worker-poll");
+        assert_eq!(reports[0].2.len(), 2);
+
+        let completed = client.completed_jobs();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].0, expected_job_id);
+        assert_eq!(completed[0].1.worker_id, "worker-poll");
+        assert_eq!(completed[0].1.steps.len(), 3);
     }
 }
