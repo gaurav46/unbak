@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify factual sync contracts across CODEOWNERS, UI screen docs, classification labels, RBAC permissions, realtime events, legacy engine/crate terms, deploy toolchain pins, and Rust CLI flags."""
+"""Verify factual sync contracts across CODEOWNERS, UI screen docs, classification labels, RBAC permissions, realtime events, legacy engine/crate terms, probe secret purposes, tracked server routes, deploy toolchain pins, and Rust CLI flags."""
 
 from __future__ import annotations
 
@@ -74,6 +74,20 @@ STALE_PROBE_DOC_PATHS = CORE_CLI_DOC_PATHS + (
 STALE_SYNCHRONOUS_PROBE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsynchronous\b[^.\n]{0,60}\btest\s+probes?\b", re.IGNORECASE),
     re.compile(r"\bsynchronous\s+probes?\b", re.IGNORECASE),
+)
+PROBE_SECRET_PURPOSE_DOC_PATHS: tuple[str, ...] = (
+    "crates/unbak-server/README.md",
+    "crates/unbak-worker/README.md",
+)
+TRACKED_SERVER_README_ROUTES: tuple[str, ...] = (
+    "/api/pipelines/bulk-schedule",
+    "/api/pipelines/{id}/clone",
+    "/api/runs/{id}/retry-failed",
+    "/api/notifications/channels",
+    "/api/notifications/channels/{id}",
+    "/api/notifications/channels/{id}/test",
+    "/api/notifications/deliveries",
+    "/api/notifications/deliveries/{id}/retry",
 )
 BACKTICK_FLAG_RE = re.compile(r"`(--[a-z][a-z0-9-]*)`")
 RAW_FLAG_RE = re.compile(r"(?:^|\s)(--[a-z][a-z0-9-]*)(?:=|\s|$)")
@@ -1128,6 +1142,115 @@ def check_stale_probe_docs(repo_root: Path) -> tuple[int, list[str]]:
     return scanned, errors
 
 
+def extract_allowed_credential_secret_purposes_from_source(
+    source: str, source_label: str = "<source>"
+) -> list[str]:
+    """Parse string literals from ALLOWED_CREDENTIAL_SECRET_PURPOSES in store.rs."""
+    match = re.search(
+        r"pub\s+const\s+ALLOWED_CREDENTIAL_SECRET_PURPOSES\s*:\s*&\[&str\]\s*=\s*&\[(?P<body>.*?)\];",
+        source,
+        re.DOTALL,
+    )
+    if not match:
+        raise ValueError(
+            f"could not locate ALLOWED_CREDENTIAL_SECRET_PURPOSES in {source_label}"
+        )
+    cleaned = re.sub(r"//[^\n]*", "", match.group("body"))
+    cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.DOTALL)
+    purposes = re.findall(r'"([^"]+)"', cleaned)
+    if not purposes:
+        raise ValueError(
+            f"no purposes found in ALLOWED_CREDENTIAL_SECRET_PURPOSES in {source_label}"
+        )
+    return purposes
+
+
+def check_probe_secret_purposes(repo_root: Path) -> tuple[int, list[str]]:
+    """Verify server and worker READMEs list every purpose in ALLOWED_CREDENTIAL_SECRET_PURPOSES."""
+    store_rs = repo_root / "crates" / "unbak-server" / "src" / "store.rs"
+    if not store_rs.is_file():
+        return 0, [f"{store_rs}: file does not exist"]
+
+    try:
+        purposes = extract_allowed_credential_secret_purposes_from_source(
+            store_rs.read_text(encoding="utf-8"), str(store_rs)
+        )
+    except (OSError, ValueError) as exc:
+        return 0, [str(exc)]
+
+    errors: list[str] = []
+    source_desc = "ALLOWED_CREDENTIAL_SECRET_PURPOSES in crates/unbak-server/src/store.rs"
+    for rel_path in PROBE_SECRET_PURPOSE_DOC_PATHS:
+        doc_path = repo_root / rel_path
+        if not doc_path.is_file():
+            errors.append(f"{rel_path}: file does not exist")
+            continue
+        doc_text = doc_path.read_text(encoding="utf-8")
+        for purpose in purposes:
+            if f"`{purpose}`" not in doc_text:
+                errors.append(
+                    f"{rel_path}: missing allowed credential secret purpose '{purpose}' "
+                    f"(from {source_desc})"
+                )
+
+    return len(purposes), errors
+
+
+def extract_registered_routes_from_source(
+    source: str, source_label: str = "<source>"
+) -> set[str]:
+    """Parse Axum `.route(\"...\", ...)` paths registered in api.rs."""
+    cleaned = re.sub(r"//[^\n]*", "", source)
+    cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.DOTALL)
+    routes = set(re.findall(r'\.route\(\s*"([^"]+)"', cleaned))
+    if not routes:
+        raise ValueError(f"no .route(...) registrations found in {source_label}")
+    return routes
+
+
+def check_server_readme_routes(repo_root: Path) -> tuple[int, list[str]]:
+    """Verify crates/unbak-server/README.md documents tracked Wave 7 and Wave 9 API routes."""
+    api_rs = repo_root / "crates" / "unbak-server" / "src" / "api.rs"
+    readme_rel = "crates/unbak-server/README.md"
+    readme_path = repo_root / readme_rel
+
+    if not api_rs.is_file():
+        return 0, [f"{api_rs}: file does not exist"]
+    if not readme_path.is_file():
+        return 0, [f"{readme_rel}: file does not exist"]
+
+    try:
+        api_source = api_rs.read_text(encoding="utf-8")
+        registered_routes = extract_registered_routes_from_source(api_source, str(api_rs))
+    except (OSError, ValueError) as exc:
+        return 0, [str(exc)]
+
+    readme_text = readme_path.read_text(encoding="utf-8")
+    errors: list[str] = []
+    for route in TRACKED_SERVER_README_ROUTES:
+        if route not in registered_routes:
+            errors.append(
+                f"crates/unbak-server/src/api.rs: tracked route '{route}' is not registered"
+            )
+            continue
+        route_re = re.compile(
+            rf"(?<![A-Za-z0-9_/\-{{}}]){re.escape(route)}(?![A-Za-z0-9_/\-{{}}])"
+        )
+        if not route_re.search(readme_text):
+            errors.append(
+                f"{readme_rel}: missing tracked route '{route}' "
+                "(registered in crates/unbak-server/src/api.rs)"
+            )
+
+    if "include_partitions" in api_source and "include_partitions" not in readme_text:
+        errors.append(
+            f"{readme_rel}: missing query option 'include_partitions' "
+            "(supported by GET /api/runs in crates/unbak-server/src/api.rs)"
+        )
+
+    return len(TRACKED_SERVER_README_ROUTES), errors
+
+
 def _strip_js_comments(source: str) -> str:
     """Remove JS/TS // and /* ... */ comments while preserving quoted string literals."""
     return JS_STRING_OR_COMMENT_RE.sub(lambda m: m.group("str") or "", source)
@@ -1417,6 +1540,12 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
     stale_probe_docs, stale_probe_errors = check_stale_probe_docs(repo_root)
     errors.extend(stale_probe_errors)
 
+    probe_secret_purposes, probe_purpose_errors = check_probe_secret_purposes(repo_root)
+    errors.extend(probe_purpose_errors)
+
+    tracked_server_routes, server_route_errors = check_server_readme_routes(repo_root)
+    errors.extend(server_route_errors)
+
     deploy_toolchain_pins, deploy_toolchain_errors = check_deploy_toolchain_sync(repo_root)
     errors.extend(deploy_toolchain_errors)
 
@@ -1434,6 +1563,8 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
         "realtime_events": realtime_events,
         "banned_term_docs": banned_term_docs,
         "stale_probe_docs": stale_probe_docs,
+        "probe_secret_purposes": probe_secret_purposes,
+        "tracked_server_routes": tracked_server_routes,
         "deploy_toolchain_pins": deploy_toolchain_pins,
         "server_flags": server_flags,
         "worker_flags": worker_flags,
@@ -1470,6 +1601,8 @@ def main(argv: list[str] | None = None) -> int:
         f"{stats['realtime_events']} realtime event kind(s), "
         f"{stats['banned_term_docs']} doc file(s) scanned for legacy engine/crate terms, "
         f"{stats['stale_probe_docs']} file(s) scanned for stale synchronous probe wording, "
+        f"{stats['probe_secret_purposes']} probe secret purpose(s), "
+        f"{stats['tracked_server_routes']} tracked server route(s), "
         f"{stats['deploy_toolchain_pins']} deploy toolchain pin(s), "
         f"{stats['server_flags']} server flag(s), "
         f"{stats['worker_flags']} worker flag(s), "
