@@ -57,9 +57,9 @@ use crate::models::{
     CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
     DeleteClassificationRulePackResponse, DeleteConnectionResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
-    DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob,
-    DiscoveryJobStatus, DocEntry, DocObjectKind, DriftPolicy, DryRunResponse, EntityType,
-    FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest,
+    DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
+    DiscoveryJob, DiscoveryJobStatus, DocEntry, DocObjectKind, DriftPolicy, DryRunResponse,
+    EntityType, FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest,
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob, LeasedProbeJob, LineageEdge,
     LogoutResponse, NotificationChannel, NotificationDelivery, PartitionStatus, Permission,
@@ -70,56 +70,87 @@ use crate::models::{
     ProbeStepResult, ProbeStepStatus, ReportProbeProgressRequest, ReportedLineageEdge,
     ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
     ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition, RunStatus,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode,
-    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunPartition,
+    RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity,
+    SchemaChangeStatus, SecretRef, SecretUsageRef, SinkRecord, SourceSnapshot, StartRunRequest,
+    SuggestionStatus, TargetMode, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest,
-    UserProfile,
+    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpsertDocRequest, UserProfile,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::store::{
-    ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
-    DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
+    ActivePolicyContext, AuditExportResult, AuditListParams, AuditSortOrder,
+    DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
     DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
     MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS,
     MAX_NOTIFICATION_CHANNELS, MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
     MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
     MAX_RUNS_PAGE_LIMIT, MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion,
     NewUser, PasswordChangeRevocations, PipelineListParams, RunListParams, SchemaChangeListParams,
-    SecretTargetBinding, builtin_classification_rule_packs, builtin_transform_presets,
-    compute_schema_drift, extract_secret_target_binding, format_schema_drift_warning,
-    has_full_admin_permissions, hash_policy_definition, is_allowed_credential_secret_purpose,
-    is_builtin_rule_pack_id, is_builtin_transform_preset_id, policy_definition_references_change,
-    reject_credential_keys_in_config, render_duckdb_views_sql, sanitize_error_detail,
-    sanitize_text_bounded_bytes, target_endpoint_changed, validate_api_token_request,
-    validate_connection_config, validate_custom_rule_pack, validate_custom_transform_preset,
-    validate_notification_channel_name, validate_notification_environments,
-    validate_notification_events, validate_notification_pipeline_ids,
-    validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
-    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
-    validate_username,
+    SecretTargetBinding, allowed_credential_secret_purposes_for_target,
+    builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
+    extract_secret_target_binding, format_schema_drift_warning, has_full_admin_permissions,
+    hash_policy_definition, is_allowed_credential_secret_purpose_for_target,
+    is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_server_generated_secret_purpose,
+    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
+    sanitize_error_detail, sanitize_text_bounded_bytes, target_endpoint_changed,
+    validate_api_token_request, validate_connection_config, validate_custom_rule_pack,
+    validate_custom_transform_preset, validate_notification_channel_name,
+    validate_notification_environments, validate_notification_events,
+    validate_notification_pipeline_ids, validate_notification_webhook_url,
+    validate_object_store_url, validate_password_strength, validate_policy_definition,
+    validate_policy_definition_with_lookup, validate_role_slug, validate_username,
 };
+
+struct CredentialSecretRefCheck<'a> {
+    target_kind: ProbeJobTargetKind,
+    connector_kind: &'a str,
+    target_binding: Option<&'a SecretTargetBinding>,
+    existing_resource: Option<(ProbeJobTargetKind, Uuid)>,
+    existing_secret_id: Option<Uuid>,
+    target_changed: bool,
+}
 
 fn validate_credential_secret_reference(
     guard: &StoreInner,
     actor: &AuthUser,
     secret_id: Uuid,
-    target_binding: Option<&SecretTargetBinding>,
-    existing_resource: Option<(ProbeJobTargetKind, Uuid)>,
-    existing_secret_id: Option<Uuid>,
-    target_changed: bool,
+    check: CredentialSecretRefCheck<'_>,
 ) -> Result<()> {
+    let CredentialSecretRefCheck {
+        target_kind,
+        connector_kind,
+        target_binding,
+        existing_resource,
+        existing_secret_id,
+        target_changed,
+    } = check;
     let stored = guard.secrets.get(&secret_id).ok_or_else(|| {
         ServerError::Validation("secret_id does not reference an existing key in Keys".to_owned())
     })?;
-    if !is_allowed_credential_secret_purpose(&stored.meta.purpose) {
-        return Err(ServerError::Validation(
-            "secret_id references a secret whose purpose is not permitted for connection or sink credentials; use a credential-purpose secret (`connection_credential`, `sink_credential`, or `backup_cert`)"
-                .to_owned(),
-        ));
+    if !is_allowed_credential_secret_purpose_for_target(
+        target_kind,
+        connector_kind,
+        &stored.meta.purpose,
+    ) {
+        let expected = allowed_credential_secret_purposes_for_target(target_kind, connector_kind)
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let message = if actor.has_permission(Permission::KeysRead) {
+            format!(
+                "secret_id references a secret with purpose `{}` which is not permitted for `{connector_kind}` credentials; expected one of {expected}",
+                stored.meta.purpose
+            )
+        } else {
+            format!(
+                "secret_id references a secret whose purpose is not permitted for `{connector_kind}` credentials; expected one of {expected}"
+            )
+        };
+        return Err(ServerError::Validation(message));
     }
     if actor.has_permission(Permission::KeysManage) {
         return Ok(());
@@ -189,6 +220,96 @@ fn record_secret_target_binding(
     if let (Some(stored), Some(binding)) = (guard.secrets.get_mut(&secret_id), target_binding) {
         stored.bound_target = Some(binding);
     }
+}
+
+fn policy_versions_referencing_key_name(guard: &StoreInner, key_name: &str) -> Vec<SecretUsageRef> {
+    let mut seen_policies = BTreeSet::new();
+    let mut refs = Vec::new();
+    for ((policy_id, _version), pv) in &guard.policy_versions {
+        let references_key = pv.definition.tables.iter().any(|t| {
+            t.columns
+                .iter()
+                .any(|c| c.key_name.as_deref() == Some(key_name))
+        });
+        if references_key && seen_policies.insert(*policy_id) {
+            let name = guard
+                .policies
+                .get(policy_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| policy_id.to_string());
+            refs.push(SecretUsageRef {
+                resource_kind: "policy".to_owned(),
+                resource_id: *policy_id,
+                resource_name: name,
+            });
+        }
+    }
+    refs
+}
+
+fn compute_secret_used_by(guard: &StoreInner, secret_id: Uuid) -> Vec<SecretUsageRef> {
+    let mut refs: Vec<SecretUsageRef> = guard
+        .connections
+        .values()
+        .filter(|conn| conn.secret_id == Some(secret_id))
+        .map(|conn| SecretUsageRef {
+            resource_kind: "connection".to_owned(),
+            resource_id: conn.id,
+            resource_name: conn.name.clone(),
+        })
+        .chain(
+            guard
+                .sinks
+                .values()
+                .filter(|sink| sink.secret_id == Some(secret_id))
+                .map(|sink| SecretUsageRef {
+                    resource_kind: "sink".to_owned(),
+                    resource_id: sink.id,
+                    resource_name: sink.name.clone(),
+                }),
+        )
+        .chain(
+            guard
+                .notification_channels
+                .values()
+                .filter(|ch| ch.secret_id == Some(secret_id))
+                .map(|ch| SecretUsageRef {
+                    resource_kind: "notification_channel".to_owned(),
+                    resource_id: ch.id,
+                    resource_name: ch.name.clone(),
+                }),
+        )
+        .chain(
+            guard
+                .probe_jobs
+                .values()
+                .filter(|entry| {
+                    entry.target.secret_id == Some(secret_id)
+                        && matches!(
+                            entry.job.status,
+                            ProbeJobStatus::Pending | ProbeJobStatus::Leased
+                        )
+                })
+                .map(|entry| SecretUsageRef {
+                    resource_kind: "probe_job".to_owned(),
+                    resource_id: entry.job.id,
+                    resource_name: format!("{} ({})", entry.target.connector_kind, entry.job.id),
+                }),
+        )
+        .collect();
+    if let Some(stored) = guard.secrets.get(&secret_id) {
+        refs.extend(policy_versions_referencing_key_name(
+            guard,
+            &stored.meta.name,
+        ));
+    }
+    refs.sort_by(|a, b| {
+        a.resource_kind
+            .cmp(&b.resource_kind)
+            .then_with(|| a.resource_name.cmp(&b.resource_name))
+            .then_with(|| a.resource_id.cmp(&b.resource_id))
+    });
+    refs
 }
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -450,6 +571,34 @@ enum StoredSecretMaterial {
     },
 }
 
+/// Secret purpose tag required for generic HTTPS webhook HMAC-SHA256 signing secrets.
+const WEBHOOK_SIGNING_SECRET_PURPOSE: &str = "webhook_signing";
+
+fn validate_webhook_signing_secret(
+    secrets: &BTreeMap<Uuid, StoredSecret>,
+    actor: &AuthUser,
+    secret_id: Uuid,
+) -> Result<()> {
+    let stored = secrets
+        .get(&secret_id)
+        .ok_or_else(|| ServerError::NotFound {
+            resource: "secret",
+            id: secret_id.to_string(),
+        })?;
+    if stored.meta.purpose != WEBHOOK_SIGNING_SECRET_PURPOSE {
+        let message = if actor.has_permission(Permission::KeysRead) {
+            format!(
+                "webhook signing requires a `{WEBHOOK_SIGNING_SECRET_PURPOSE}` secret (secret `{secret_id}` has purpose `{}`)",
+                stored.meta.purpose
+            )
+        } else {
+            format!("webhook signing requires a `{WEBHOOK_SIGNING_SECRET_PURPOSE}` secret")
+        };
+        return Err(ServerError::Validation(message));
+    }
+    Ok(())
+}
+
 struct StoredSecret {
     meta: SecretRef,
     material: StoredSecretMaterial,
@@ -515,7 +664,13 @@ where
 {
     match loader() {
         Ok(provider) => Ok(Arc::new(provider)),
-        Err(KeyError::MissingEnvVar { .. }) => Ok(Arc::new(EphemeralKekProvider::new())),
+        Err(KeyError::MissingEnvVar { .. }) => {
+            tracing::warn!(
+                env_var = unbak_keys::UNBAK_KEK_FILE_ENV,
+                "UNBAK_KEK_FILE is unset; using ephemeral in-memory KEK provider. External unbak-worker processes cannot unwrap secret-backed probes until both unbak-server (UNBAK_KEK_FILE) and unbak-worker (--kek-file or UNBAK_KEK_FILE) share the same KEK file."
+            );
+            Ok(Arc::new(EphemeralKekProvider::new()))
+        }
         Err(err) => Err(err),
     }
 }
@@ -1151,6 +1306,7 @@ struct StoreInner {
     doc_entries: BTreeMap<String, DocEntry>,
     suggestions: BTreeMap<Uuid, ClassificationSuggestion>,
     suggestions_by_snapshot: BTreeMap<Uuid, BTreeSet<SuggestionOrderKey>>,
+    classification_sample_secret_ids: BTreeMap<Uuid, Uuid>,
     unmasked_samples: BTreeMap<Uuid, Sensitive<Zeroizing<Vec<String>>>>,
     classifications: BTreeMap<Uuid, Vec<ClassificationRecord>>,
     custom_rule_packs: BTreeMap<Uuid, ClassificationRulePackRecord>,
@@ -1270,6 +1426,7 @@ impl StoreInner {
             doc_entries: BTreeMap::new(),
             suggestions: BTreeMap::new(),
             suggestions_by_snapshot: BTreeMap::new(),
+            classification_sample_secret_ids: BTreeMap::new(),
             unmasked_samples: BTreeMap::new(),
             classifications: BTreeMap::new(),
             custom_rule_packs: BTreeMap::new(),
@@ -1783,7 +1940,9 @@ impl StoreInner {
         change.status = status;
         change.resolved_by = resolved_by;
         change.resolved_at = resolved_at;
-        change.resolution_note = resolution_note;
+        if let Some(note) = resolution_note {
+            change.resolution_note = Some(note);
+        }
         let updated = change.clone();
 
         if status == SchemaChangeStatus::Unresolved {
@@ -2883,9 +3042,11 @@ impl InMemoryStore {
         );
 
         let definition = PolicyDefinition {
+            subsetting: None,
             tables: vec![PolicyTableRule {
                 schema_name: "dbo".to_owned(),
                 table_name: "items".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
@@ -3511,6 +3672,10 @@ impl InMemoryStore {
                     table_ref: reported.table_ref,
                     column_name: reported.column_name,
                     suggested_label: reported.suggested_label,
+                    recommended_action: unbak_classify::recommended_v1_action(
+                        reported.suggested_label,
+                    )
+                    .to_owned(),
                     detector: reported.detector,
                     score: reported.score.clamp(0.0, 1.0),
                     match_rate: reported.match_rate.map(|r| r.clamp(0.0, 1.0)),
@@ -3785,10 +3950,14 @@ impl MetadataStore for InMemoryStore {
                     guard,
                     actor,
                     secret_id,
-                    target_binding.as_ref(),
-                    None,
-                    None,
-                    false,
+                    CredentialSecretRefCheck {
+                        target_kind: ProbeJobTargetKind::Connection,
+                        connector_kind: &req.kind,
+                        target_binding: target_binding.as_ref(),
+                        existing_resource: None,
+                        existing_secret_id: None,
+                        target_changed: false,
+                    },
                 )?;
                 record_secret_target_binding(guard, secret_id, target_binding);
             }
@@ -3898,10 +4067,14 @@ impl MetadataStore for InMemoryStore {
                     guard,
                     actor,
                     secret_id,
-                    target_binding.as_ref(),
-                    Some((ProbeJobTargetKind::Connection, connection_id)),
-                    existing.secret_id,
-                    target_changed,
+                    CredentialSecretRefCheck {
+                        target_kind: ProbeJobTargetKind::Connection,
+                        connector_kind: &next_kind,
+                        target_binding: target_binding.as_ref(),
+                        existing_resource: Some((ProbeJobTargetKind::Connection, connection_id)),
+                        existing_secret_id: existing.secret_id,
+                        target_changed,
+                    },
                 )?;
                 record_secret_target_binding(guard, secret_id, target_binding);
             }
@@ -4050,10 +4223,14 @@ impl MetadataStore for InMemoryStore {
                     guard,
                     actor,
                     secret_id,
-                    target_binding.as_ref(),
-                    None,
-                    None,
-                    false,
+                    CredentialSecretRefCheck {
+                        target_kind: ProbeJobTargetKind::Sink,
+                        connector_kind: &req.kind,
+                        target_binding: target_binding.as_ref(),
+                        existing_resource: None,
+                        existing_secret_id: None,
+                        target_changed: false,
+                    },
                 )?;
                 record_secret_target_binding(guard, secret_id, target_binding);
             }
@@ -4167,10 +4344,14 @@ impl MetadataStore for InMemoryStore {
                     guard,
                     actor,
                     secret_id,
-                    target_binding.as_ref(),
-                    Some((ProbeJobTargetKind::Sink, sink_id)),
-                    existing.secret_id,
-                    target_changed,
+                    CredentialSecretRefCheck {
+                        target_kind: ProbeJobTargetKind::Sink,
+                        connector_kind: &next_kind,
+                        target_binding: target_binding.as_ref(),
+                        existing_resource: Some((ProbeJobTargetKind::Sink, sink_id)),
+                        existing_secret_id: existing.secret_id,
+                        target_changed,
+                    },
                 )?;
                 record_secret_target_binding(guard, secret_id, target_binding);
             }
@@ -4260,7 +4441,15 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_secrets(&self) -> Result<Vec<SecretRef>> {
         let guard = self.read()?;
-        Ok(guard.secrets.values().map(|s| s.meta.clone()).collect())
+        Ok(guard
+            .secrets
+            .values()
+            .map(|s| {
+                let mut meta = s.meta.clone();
+                meta.used_by = compute_secret_used_by(&guard, meta.id);
+                meta
+            })
+            .collect())
     }
 
     async fn create_secret(&self, actor: &AuthUser, req: CreateSecretRequest) -> Result<SecretRef> {
@@ -4377,6 +4566,7 @@ impl MetadataStore for InMemoryStore {
                     created_by: Some(actor.id()),
                     created_at: Timestamp::now(),
                     rotated_at: None,
+                    used_by: Vec::new(),
                 };
                 guard.secrets.insert(
                     meta.id,
@@ -4398,6 +4588,320 @@ impl MetadataStore for InMemoryStore {
 }).await
     }
 
+    async fn update_secret(
+        &self,
+        actor: &AuthUser,
+        secret_id: Uuid,
+        req: UpdateSecretRequest,
+    ) -> Result<SecretRef> {
+        let reason = req.reason.trim().to_owned();
+        if reason.is_empty() {
+            return Err(ServerError::Validation(
+                "reason must be non-empty".to_owned(),
+            ));
+        }
+
+        let next_name = match req.name.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(ServerError::Validation(
+                        "secret name must be non-empty".to_owned(),
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+
+        let requested_kek_id = match req.kek_id.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(ServerError::Validation(
+                        "kek_id must be non-empty when provided".to_owned(),
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+
+        if next_name.is_none() && requested_kek_id.is_none() && req.pqc_encrypted_secret.is_none() {
+            return Err(ServerError::Validation(
+                "at least one of name, kek_id, or pqc_encrypted_secret must be provided".to_owned(),
+            ));
+        }
+
+        let (existing_name, existing_purpose, existing_kek_id, expected_version, existing_envelope) = {
+            let guard = self.read()?;
+            let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
+                resource: "secret",
+                id: secret_id.to_string(),
+            })?;
+            if let Some(ref candidate_name) = next_name {
+                if guard
+                    .secrets
+                    .values()
+                    .any(|s| s.meta.id != secret_id && s.meta.name == *candidate_name)
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "secret `{candidate_name}` already exists",
+                    )));
+                }
+                if *candidate_name != stored.meta.name {
+                    let policy_refs =
+                        policy_versions_referencing_key_name(&guard, &stored.meta.name);
+                    if !policy_refs.is_empty() {
+                        let names = policy_refs
+                            .into_iter()
+                            .map(|r| format!("policy: {}", r.resource_name))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(ServerError::Conflict(format!(
+                            "secret `{}` is referenced by {} and cannot be renamed",
+                            stored.meta.name, names
+                        )));
+                    }
+                }
+            }
+            let envelope = match &stored.material {
+                StoredSecretMaterial::Envelope(w) => Some(w.expose_secret().clone()),
+                StoredSecretMaterial::PreWrapped { .. } => None,
+            };
+            (
+                stored.meta.name.clone(),
+                stored.meta.purpose.clone(),
+                stored.meta.kek_id.clone(),
+                stored.meta.version,
+                envelope,
+            )
+        };
+
+        let target_kek_id = requested_kek_id
+            .clone()
+            .unwrap_or_else(|| existing_kek_id.clone());
+
+        let (updated_material, value_updated, kek_changed) = if let Some(envelope) =
+            req.pqc_encrypted_secret.as_ref()
+        {
+            if is_server_generated_secret_purpose(&existing_purpose) {
+                return Err(ServerError::Validation(format!(
+                    "secret purpose `{existing_purpose}` is server-generated and does not accept uploaded secret values; use rotate for KEK re-wrapping or update only the logical name",
+                )));
+            }
+            let challenge = envelope
+                .challenge
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| {
+                    ServerError::Validation(
+                        "pqc_encrypted_secret requires a single-use challenge from POST /api/crypto/pqc-challenge"
+                            .to_owned(),
+                    )
+                })?;
+            let secret_id_str = secret_id.to_string();
+            let aad = format!("keys.update:{secret_id_str}:{existing_purpose}:{challenge}");
+            let decrypted = self
+                .decrypt_pqc_credential(&aad, challenge, envelope)
+                .await?;
+            if decrypted.expose_secret().is_empty() {
+                return Err(ServerError::Validation(
+                    "decrypted secret value must be non-empty".to_owned(),
+                ));
+            }
+            let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+            let wrapped = cipher
+                .wrap_secret(
+                    &secret_id_str,
+                    &existing_purpose,
+                    decrypted.expose_secret().as_bytes(),
+                )
+                .await
+                .map_err(map_key_error)?;
+            (
+                Some(StoredSecretMaterial::Envelope(Sensitive::new(wrapped))),
+                true,
+                target_kek_id != existing_kek_id,
+            )
+        } else if target_kek_id != existing_kek_id {
+            let rewrapped = if let Some(wrapped) = existing_envelope {
+                let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+                let next = cipher
+                    .rewrap_dek(&wrapped, Some(&target_kek_id))
+                    .await
+                    .map_err(map_key_error)?;
+                Some(StoredSecretMaterial::Envelope(Sensitive::new(next)))
+            } else {
+                None
+            };
+            (rewrapped, false, true)
+        } else {
+            (None, false, false)
+        };
+
+        let mut fallback_prewrapped_dek = Zeroizing::new(vec![0u8; 48]);
+        if kek_changed && !value_updated && updated_material.is_none() {
+            getrandom::fill(&mut fallback_prewrapped_dek)
+                .map_err(|e| ServerError::Crypto(format!("CSPRNG failed: {e}")))?;
+        }
+
+        self.audited_write(|guard| {
+            if let Some(ref candidate_name) = next_name {
+                if guard
+                    .secrets
+                    .values()
+                    .any(|s| s.meta.id != secret_id && s.meta.name == *candidate_name)
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "secret `{candidate_name}` already exists",
+                    )));
+                }
+                if *candidate_name != existing_name {
+                    let policy_refs = policy_versions_referencing_key_name(guard, &existing_name);
+                    if !policy_refs.is_empty() {
+                        let names = policy_refs
+                            .into_iter()
+                            .map(|r| format!("policy: {}", r.resource_name))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(ServerError::Conflict(format!(
+                            "secret `{existing_name}` is referenced by {names} and cannot be renamed",
+                        )));
+                    }
+                }
+            }
+
+            let (updated_meta, previous_name) = {
+                let stored = guard.secrets.get_mut(&secret_id).ok_or(ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                })?;
+                if (value_updated || kek_changed) && stored.meta.version != expected_version {
+                    return Err(ServerError::Conflict(format!(
+                        "secret `{}` was concurrently modified (expected version {expected_version}, found {}); retry the update",
+                        stored.meta.name, stored.meta.version
+                    )));
+                }
+                let previous_name = stored.meta.name.clone();
+                if let Some(ref new_name) = next_name {
+                    stored.meta.name = new_name.clone();
+                }
+                if value_updated || kek_changed {
+                    stored.meta.kek_id = target_kek_id.clone();
+                    stored.meta.version = stored.meta.version.checked_add(1).ok_or_else(|| {
+                        ServerError::Internal("secret version overflow".to_owned())
+                    })?;
+                    stored.meta.rotated_at = Some(Timestamp::now());
+                    if let Some(new_mat) = updated_material {
+                        stored.material = new_mat;
+                    } else if let StoredSecretMaterial::PreWrapped { _wrapped_dek, .. } =
+                        &mut stored.material
+                    {
+                        *_wrapped_dek = Sensitive::new(fallback_prewrapped_dek);
+                    }
+                }
+                (stored.meta.clone(), previous_name)
+            };
+
+            let mut updated = updated_meta;
+            updated.used_by = compute_secret_used_by(guard, secret_id);
+
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "key.update".to_owned(),
+                resource_kind: "secret".to_owned(),
+                resource_id: updated.id.to_string(),
+                metadata: json!({
+                    "name": updated.name,
+                    "previous_name": if previous_name != updated.name { Some(previous_name) } else { None },
+                    "purpose": updated.purpose,
+                    "kek_id": updated.kek_id,
+                    "version": updated.version,
+                    "value_updated": value_updated,
+                    "reason": reason,
+                }),
+            };
+            Ok((updated, audit_event))
+        })
+        .await
+    }
+
+    async fn delete_secret(
+        &self,
+        actor: &AuthUser,
+        secret_id: Uuid,
+    ) -> Result<DeleteSecretResponse> {
+        self.audited_write(|guard| {
+            let existing = guard
+                .secrets
+                .get(&secret_id)
+                .map(|s| s.meta.clone())
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                })?;
+
+            let mut blocking_refs: Vec<String> = compute_secret_used_by(guard, secret_id)
+                .into_iter()
+                .map(|usage| format!("{}: {}", usage.resource_kind, usage.resource_name))
+                .collect();
+
+            let mut sample_refs: Vec<String> = guard
+                .classification_sample_secret_ids
+                .iter()
+                .filter(|(_, sid)| **sid == secret_id)
+                .map(|(suggestion_id, _)| {
+                    guard
+                        .suggestions
+                        .get(suggestion_id)
+                        .map(|s| {
+                            format!(
+                                "classification_suggestion: {}.{}",
+                                s.table_ref, s.column_name
+                            )
+                        })
+                        .unwrap_or_else(|| format!("classification_suggestion: {suggestion_id}"))
+                })
+                .collect();
+            sample_refs.sort();
+            blocking_refs.extend(sample_refs);
+
+            if !blocking_refs.is_empty() {
+                return Err(ServerError::Conflict(format!(
+                    "secret `{}` is referenced by {} and cannot be deleted",
+                    existing.name,
+                    blocking_refs.join(", "),
+                )));
+            }
+
+            guard.secrets.remove(&secret_id);
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "key.delete".to_owned(),
+                resource_kind: "secret".to_owned(),
+                resource_id: secret_id.to_string(),
+                metadata: json!({
+                    "name": existing.name,
+                    "purpose": existing.purpose,
+                    "kek_id": existing.kek_id,
+                    "version": existing.version,
+                }),
+            };
+            Ok((
+                DeleteSecretResponse {
+                    secret_id,
+                    deleted: true,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
     async fn rotate_secret(
         &self,
         actor: &AuthUser,
@@ -4411,16 +4915,17 @@ impl MetadataStore for InMemoryStore {
             ));
         }
 
-        let existing_envelope = {
+        let (expected_version, existing_envelope) = {
             let guard = self.read()?;
             let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
                 resource: "secret",
                 id: secret_id.to_string(),
             })?;
-            match &stored.material {
+            let envelope = match &stored.material {
                 StoredSecretMaterial::Envelope(w) => Some(w.expose_secret().clone()),
                 StoredSecretMaterial::PreWrapped { .. } => None,
-            }
+            };
+            (stored.meta.version, envelope)
         };
 
         let rotated_material = if let Some(wrapped) = existing_envelope {
@@ -4441,18 +4946,21 @@ impl MetadataStore for InMemoryStore {
         }
 
         self.audited_write(|guard| {
-                let stored = guard
-                    .secrets
-                    .get_mut(&secret_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "secret",
-                        id: secret_id.to_string(),
-                    })?;
+            let mut updated = {
+                let stored = guard.secrets.get_mut(&secret_id).ok_or(ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                })?;
+                if stored.meta.version != expected_version {
+                    return Err(ServerError::Conflict(format!(
+                        "secret `{}` was concurrently modified (expected version {expected_version}, found {}); retry the rotation",
+                        stored.meta.name, stored.meta.version
+                    )));
+                }
                 stored.meta.kek_id = new_kek_id;
-                stored.meta.version =
-                    stored.meta.version.checked_add(1).ok_or_else(|| {
-                        ServerError::Internal("secret version overflow".to_owned())
-                    })?;
+                stored.meta.version = stored.meta.version.checked_add(1).ok_or_else(|| {
+                    ServerError::Internal("secret version overflow".to_owned())
+                })?;
                 stored.meta.rotated_at = Some(Timestamp::now());
                 if let Some(new_mat) = rotated_material {
                     stored.material = new_mat;
@@ -4461,17 +4969,20 @@ impl MetadataStore for InMemoryStore {
                 {
                     *_wrapped_dek = Sensitive::new(new_wrapped_dek);
                 }
-                let updated = stored.meta.clone();
-                let audit_event = AuditEvent {
-                    actor_id: Some(actor.id()),
-                    actor_role: actor.primary_role_label(),
-                    action: "key.rotate".to_owned(),
-                    resource_kind: "secret".to_owned(),
-                    resource_id: updated.id.to_string(),
-                    metadata: json!({"name": updated.name, "kek_id": updated.kek_id, "version": updated.version, "reason": req.reason}),
-                };
-                Ok((updated, audit_event))
-}).await
+                stored.meta.clone()
+            };
+            updated.used_by = compute_secret_used_by(guard, secret_id);
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "key.rotate".to_owned(),
+                resource_kind: "secret".to_owned(),
+                resource_id: updated.id.to_string(),
+                metadata: json!({"name": updated.name, "kek_id": updated.kek_id, "version": updated.version, "reason": req.reason}),
+            };
+            Ok((updated, audit_event))
+        })
+        .await
     }
 
     async fn register_snapshot(
@@ -4978,15 +5489,23 @@ impl MetadataStore for InMemoryStore {
         guard.probe_lease_expiries.insert((new_exp, job_id));
 
         // Deliver ONLY the KEK-wrapped envelope payload required for this probe job (never plaintext),
-        // and only when the secret's purpose is in the credential allow-list.
+        // and only when the secret's purpose is permitted for this connector target.
         let wrapped_secret = target.secret_id.and_then(|sid| {
             guard
                 .secrets
                 .get(&sid)
-                .filter(|stored| is_allowed_credential_secret_purpose(&stored.meta.purpose))
+                .filter(|stored| {
+                    is_allowed_credential_secret_purpose_for_target(
+                        target.target_kind,
+                        &target.connector_kind,
+                        &stored.meta.purpose,
+                    )
+                })
                 .and_then(|stored| match &stored.material {
                     StoredSecretMaterial::Envelope(wrapped)
-                        if is_allowed_credential_secret_purpose(
+                        if is_allowed_credential_secret_purpose_for_target(
+                            target.target_kind,
+                            &target.connector_kind,
                             &wrapped.expose_secret().purpose,
                         ) =>
                     {
@@ -5361,7 +5880,20 @@ impl MetadataStore for InMemoryStore {
             ));
         }
 
-        self.audited_write(|guard| {
+        self.audited_write_optional(|guard| {
+            let existing = guard
+                .schema_changes
+                .get(&change_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "schema_change",
+                    id: change_id.to_string(),
+                })?;
+            if req.status == SchemaChangeStatus::Acknowledged
+                && existing.status == SchemaChangeStatus::Acknowledged
+                && clean_note.is_none()
+            {
+                return Ok((existing.clone(), None));
+            }
             let now = Timestamp::now();
             let updated = guard
                 .set_schema_change_status(
@@ -5393,7 +5925,7 @@ impl MetadataStore for InMemoryStore {
                     "note": clean_note,
                 }),
             };
-            Ok((updated, audit_event))
+            Ok((updated, Some(audit_event)))
         })
         .await
     }
@@ -5465,6 +5997,8 @@ impl MetadataStore for InMemoryStore {
             table_ref: suggestion.table_ref,
             column_name: suggestion.column_name,
             suggested_label: suggestion.suggested_label,
+            recommended_action: unbak_classify::recommended_v1_action(suggestion.suggested_label)
+                .to_owned(),
             detector: suggestion.detector,
             score: suggestion.score,
             match_rate: suggestion.match_rate,
@@ -5496,25 +6030,35 @@ impl MetadataStore for InMemoryStore {
                 entries
                     .iter()
                     .filter_map(|(_, _, suggestion_id)| guard.suggestions.get(suggestion_id))
-                    .map(|s| ClassificationSuggestion {
-                        id: s.id,
-                        snapshot_id: s.snapshot_id,
-                        column_id: s.column_id,
-                        table_ref: s.table_ref.clone(),
-                        column_name: s.column_name.clone(),
-                        suggested_label: s.suggested_label,
-                        detector: s.detector.clone(),
-                        score: s.score,
-                        match_rate: s.match_rate,
-                        evidence_hash: s.evidence_hash.clone(),
-                        masked_samples: if include_masked_samples {
-                            s.masked_samples.clone()
-                        } else {
-                            Vec::new()
-                        },
-                        status: s.status,
-                        approved_classification: guard
-                            .latest_classification_for_column(s.column_id),
+                    .map(|s| {
+                        let approved_classification =
+                            guard.latest_classification_for_column(s.column_id);
+                        let effective_label = approved_classification
+                            .as_ref()
+                            .map_or(s.suggested_label, |rec| rec.label);
+                        ClassificationSuggestion {
+                            id: s.id,
+                            snapshot_id: s.snapshot_id,
+                            column_id: s.column_id,
+                            table_ref: s.table_ref.clone(),
+                            column_name: s.column_name.clone(),
+                            suggested_label: s.suggested_label,
+                            recommended_action: unbak_classify::recommended_v1_action(
+                                effective_label,
+                            )
+                            .to_owned(),
+                            detector: s.detector.clone(),
+                            score: s.score,
+                            match_rate: s.match_rate,
+                            evidence_hash: s.evidence_hash.clone(),
+                            masked_samples: if include_masked_samples {
+                                s.masked_samples.clone()
+                            } else {
+                                Vec::new()
+                            },
+                            status: s.status,
+                            approved_classification,
+                        }
                     })
                     .collect()
             })
@@ -7386,6 +7930,119 @@ impl MetadataStore for InMemoryStore {
         })
     }
 
+    async fn compute_policy_privacy_summary(
+        &self,
+        policy_id: Uuid,
+        req: &crate::models::PolicyPrivacySummaryRequest,
+    ) -> Result<crate::models::PolicyPrivacySummaryResponse> {
+        let guard = self.read()?;
+        let policy = guard
+            .policies
+            .get(&policy_id)
+            .ok_or(ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            })?;
+
+        let snapshot_id = match req.snapshot_id {
+            Some(sid) => {
+                let Some(snap) = guard.snapshots.get(&sid) else {
+                    return Err(ServerError::NotFound {
+                        resource: "snapshot",
+                        id: sid.to_string(),
+                    });
+                };
+                if snap.connection_id != policy.connection_id {
+                    return Err(ServerError::Validation(format!(
+                        "snapshot `{sid}` does not belong to policy connection `{}`",
+                        policy.connection_id
+                    )));
+                }
+                Some(sid)
+            }
+            None => guard.latest_snapshot_id_for_connection(policy.connection_id),
+        };
+
+        let resolved_definition = if let Some(ref draft) = req.definition {
+            draft.clone()
+        } else if let Some(ver) = req.version {
+            guard
+                .policy_versions
+                .get(&(policy_id, ver))
+                .map(|pv| pv.definition.clone())
+                .ok_or(ServerError::NotFound {
+                    resource: "policy_version",
+                    id: format!("{policy_id}:v{ver}"),
+                })?
+        } else if policy.latest_version > 0 {
+            guard
+                .policy_versions
+                .get(&(policy_id, policy.latest_version))
+                .map(|pv| pv.definition.clone())
+                .unwrap_or(crate::models::PolicyDefinition {
+                    tables: Vec::new(),
+                    subsetting: None,
+                })
+        } else {
+            crate::models::PolicyDefinition {
+                tables: Vec::new(),
+                subsetting: None,
+            }
+        };
+
+        let catalog_tables: &[CatalogTableDto] = snapshot_id
+            .and_then(|sid| guard.catalog_tables.get(&sid))
+            .map_or(&[], |tables| tables.as_slice());
+
+        let mut approved_labels: BTreeMap<Uuid, ClassificationLabel> = BTreeMap::new();
+        for table in catalog_tables {
+            for col in &table.columns {
+                if let Some(approved) = guard.latest_classification_for_column(col.id) {
+                    approved_labels.insert(col.id, approved.label);
+                }
+            }
+        }
+
+        // Collect only suggestion metadata (never sample values) for the resolved snapshot.
+        let suggestions: Vec<ClassificationSuggestion> = snapshot_id
+            .and_then(|sid| guard.suggestions_by_snapshot.get(&sid))
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|(_, _, sug_id)| guard.suggestions.get(sug_id))
+                    .map(|s| ClassificationSuggestion {
+                        id: s.id,
+                        snapshot_id: s.snapshot_id,
+                        column_id: s.column_id,
+                        table_ref: s.table_ref.clone(),
+                        column_name: s.column_name.clone(),
+                        suggested_label: s.suggested_label,
+                        recommended_action: s.recommended_action.clone(),
+                        detector: s.detector.clone(),
+                        score: s.score,
+                        match_rate: s.match_rate,
+                        evidence_hash: s.evidence_hash.clone(),
+                        masked_samples: Vec::new(),
+                        status: s.status,
+                        approved_classification: None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(crate::privacy::compute_policy_privacy_summary(
+            &crate::privacy::PolicyPrivacySummaryInput {
+                policy_id,
+                snapshot_id,
+                environment: policy.environment,
+                definition: &resolved_definition,
+                catalog_tables,
+                approved_labels: &approved_labels,
+                suggestions: &suggestions,
+            },
+        ))
+    }
+
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>> {
         self.list_pipelines_filtered(PipelineListParams::default())
             .await
@@ -8470,6 +9127,21 @@ impl MetadataStore for InMemoryStore {
                     )));
                 }
 
+                if let Some(sid) = req.snapshot_id {
+                    let Some(snap) = guard.snapshots.get(&sid) else {
+                        return Err(ServerError::NotFound {
+                            resource: "snapshot",
+                            id: sid.to_string(),
+                        });
+                    };
+                    if snap.connection_id != pipeline.connection_id {
+                        return Err(ServerError::Validation(format!(
+                            "snapshot `{sid}` does not belong to pipeline connection `{}`",
+                            pipeline.connection_id
+                        )));
+                    }
+                }
+
                 let run_id = Uuid::new_v4();
                 let stage_id = format!("stage_{}", run_id.simple());
                 let planned = guard.plan_and_index_run_partitions(
@@ -8519,7 +9191,8 @@ impl MetadataStore for InMemoryStore {
 }).await
     }
 
-    async fn list_runs(&self, params: RunListParams) -> Result<Vec<Run>> {
+    async fn list_runs(&self, params: RunListParams) -> Result<RunListResponse> {
+        let params = params.normalized()?;
         let limit = params
             .limit
             .unwrap_or(DEFAULT_RUNS_PAGE_LIMIT)
@@ -8531,24 +9204,56 @@ impl MetadataStore for InMemoryStore {
             None => Some(&guard.runs_by_started_at),
         };
         let Some(index) = index else {
-            return Ok(Vec::new());
+            return Ok(RunListResponse {
+                runs: Vec::new(),
+                total: 0,
+                limit: u64::try_from(limit).unwrap_or(u64::MAX),
+                offset: u64::try_from(offset).unwrap_or(u64::MAX),
+                has_more: false,
+            });
         };
         let include_partitions = params.include_partitions.unwrap_or(true);
-        let mut page: Vec<Run> = index
-            .iter()
-            .rev()
-            .filter_map(|(_, run_id)| guard.runs.get(run_id))
-            .filter(|run| params.status.is_none_or(|status| run.status == status))
-            .skip(offset)
-            .take(limit)
-            .cloned()
-            .collect();
+        let mut total: usize = 0;
+        let mut page: Vec<Run> = Vec::with_capacity(limit.min(index.len()));
+        for (_, run_id) in index.iter().rev() {
+            let Some(run) = guard.runs.get(run_id) else {
+                continue;
+            };
+            if let Some(status) = params.status
+                && run.status != status
+            {
+                continue;
+            }
+            if let Some(from) = params.from
+                && run.started_at < from
+            {
+                continue;
+            }
+            if let Some(to) = params.to
+                && run.started_at > to
+            {
+                continue;
+            }
+            if total >= offset && page.len() < limit {
+                page.push(run.clone());
+            }
+            total += 1;
+        }
         if include_partitions {
             for run in &mut page {
                 run.partitions = guard.run_partitions_for(run.id);
             }
         }
-        Ok(page)
+        let start = offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+        let has_more = end < total;
+        Ok(RunListResponse {
+            runs: page,
+            total: u64::try_from(total).unwrap_or(u64::MAX),
+            limit: u64::try_from(limit).unwrap_or(u64::MAX),
+            offset: u64::try_from(offset).unwrap_or(u64::MAX),
+            has_more,
+        })
     }
 
     async fn get_run(&self, run_id: Uuid) -> Result<Run> {
@@ -8964,7 +9669,7 @@ impl MetadataStore for InMemoryStore {
                         resource: "run",
                         id: run_id.to_string(),
                     })?;
-                    if run.status != RunStatus::Failed {
+                    if !matches!(run.status, RunStatus::Failed | RunStatus::Running) {
                         return Err(ServerError::Conflict(format!(
                             "cannot retry failed partitions for run `{run_id}` in status {:?}",
                             run.status
@@ -9107,10 +9812,18 @@ impl MetadataStore for InMemoryStore {
                         }
                     }
                 }
-                let requeued_pending_count = pending_to_index.len();
+                let pending_before = guard
+                    .pending_by_run
+                    .get(&run_id)
+                    .map_or(0, BTreeSet::len);
                 for (partition_id, row_id) in pending_to_index {
                     guard.index_pending_partition(run_id, partition_id, row_id);
                 }
+                let requeued_pending_count = guard
+                    .pending_by_run
+                    .get(&run_id)
+                    .map_or(0, BTreeSet::len)
+                    .saturating_sub(pending_before);
                 for key in active_leases_to_index {
                     guard.lease_expiries.insert(key);
                 }
@@ -9399,6 +10112,46 @@ impl MetadataStore for InMemoryStore {
                     insert_lineage_edge_if_absent(entries, run_id, pvid, edge);
                 }
             }
+
+            let (has_active_partition, has_failed_partition) = guard
+                .partitions_by_run
+                .get(&run_id)
+                .map(|entries| {
+                    let mut has_active = false;
+                    let mut has_failed = false;
+                    for (_, row_id) in entries {
+                        if let Some(part) = guard.partitions.get(row_id) {
+                            match part.status {
+                                PartitionStatus::Pending | PartitionStatus::Leased => {
+                                    has_active = true;
+                                }
+                                PartitionStatus::Failed => {
+                                    has_failed = true;
+                                }
+                                PartitionStatus::Completed => {}
+                            }
+                        }
+                    }
+                    (has_active, has_failed)
+                })
+                .unwrap_or((false, false));
+
+            if !has_active_partition && has_failed_partition {
+                let should_deactivate = if let Some(run) = guard.runs.get_mut(&run_id) {
+                    if matches!(run.status, RunStatus::Running | RunStatus::Planned) {
+                        run.status = RunStatus::Failed;
+                        run.finished_at = Some(Timestamp::now());
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if should_deactivate {
+                    guard.deactivate_run_indexes(run_id);
+                }
+            }
         }
 
         Ok(completed)
@@ -9478,11 +10231,19 @@ impl MetadataStore for InMemoryStore {
         let (entries, total, has_more, checkpoint, captured_epoch, suffix) = {
             let log = self.audit_read()?;
             let full_total = log.entries.len();
-            let matching: Vec<&AuditEntry> = log
-                .entries
-                .iter()
-                .filter(|entry| matches_audit_filters(entry, &params))
-                .collect();
+            let matching: Vec<&AuditEntry> = match params.order {
+                AuditSortOrder::Asc => log
+                    .entries
+                    .iter()
+                    .filter(|entry| matches_audit_filters(entry, &params))
+                    .collect(),
+                AuditSortOrder::Desc => log
+                    .entries
+                    .iter()
+                    .rev()
+                    .filter(|entry| matches_audit_filters(entry, &params))
+                    .collect(),
+            };
             let total = matching.len();
             let start = offset.min(total);
             let end = start.saturating_add(limit).min(total);
@@ -11050,13 +11811,8 @@ Ok((summary, audit_event))
                     "maximum of {MAX_NOTIFICATION_CHANNELS} notification channels reached"
                 )));
             }
-            if let Some(secret_id) = req.secret_id
-                && !guard.secrets.contains_key(&secret_id)
-            {
-                return Err(ServerError::NotFound {
-                    resource: "secret",
-                    id: secret_id.to_string(),
-                });
+            if let Some(secret_id) = req.secret_id {
+                validate_webhook_signing_secret(&guard.secrets, actor, secret_id)?;
             }
             for &pipeline_id in &pipeline_ids {
                 if !guard.pipelines.contains_key(&pipeline_id) {
@@ -11147,13 +11903,8 @@ Ok((summary, audit_event))
                     id: channel_id.to_string(),
                 });
             }
-            if let Some(Some(secret_id)) = req.secret_id
-                && !guard.secrets.contains_key(&secret_id)
-            {
-                return Err(ServerError::NotFound {
-                    resource: "secret",
-                    id: secret_id.to_string(),
-                });
+            if let Some(Some(secret_id)) = req.secret_id {
+                validate_webhook_signing_secret(&guard.secrets, actor, secret_id)?;
             }
             if let Some(ref pipeline_ids) = next_pipeline_ids {
                 for &pipeline_id in pipeline_ids {
@@ -11564,7 +12315,9 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: PolicyDefinition {
+                        subsetting: None,
                         tables: vec![PolicyTableRule {
+                            mode: crate::models::TableMode::DeIdentify,
                             schema_name: "dbo".to_owned(),
                             table_name: "patients".to_owned(),
                             entity_type: Some("patient".to_owned()),
@@ -12330,6 +13083,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_audit_desc_order_slices_newest_first_while_export_stays_ascending() {
+        let store = InMemoryStore::new();
+        let admin = mk_user(&store, "order_admin", vec![Role::Admin]).await;
+
+        for idx in 1..=150 {
+            store
+                .append_audit(AuditEvent {
+                    actor_id: Some(admin.id()),
+                    actor_role: "admin".to_owned(),
+                    action: format!("audit.event.{idx}"),
+                    resource_kind: "policy".to_owned(),
+                    resource_id: format!("pol-{idx}"),
+                    metadata: json!({ "idx": idx }),
+                })
+                .await
+                .expect("append audit entry");
+        }
+
+        let desc_page1 = store
+            .list_audit(AuditListParams {
+                limit: Some(100),
+                offset: Some(0),
+                order: AuditSortOrder::Desc,
+                ..Default::default()
+            })
+            .await
+            .expect("desc page 1");
+        assert!(desc_page1.chain_valid);
+        assert!(desc_page1.pqc_verified);
+        assert_eq!(desc_page1.total, 150);
+        assert_eq!(desc_page1.limit, 100);
+        assert_eq!(desc_page1.offset, 0);
+        assert!(desc_page1.has_more);
+        assert_eq!(desc_page1.entries.len(), 100);
+        assert_eq!(desc_page1.entries.first().map(|e| e.seq), Some(150));
+        assert_eq!(desc_page1.entries.last().map(|e| e.seq), Some(51));
+
+        let desc_page2 = store
+            .list_audit(AuditListParams {
+                limit: Some(100),
+                offset: Some(100),
+                order: AuditSortOrder::Desc,
+                ..Default::default()
+            })
+            .await
+            .expect("desc page 2");
+        assert!(!desc_page2.has_more);
+        assert_eq!(desc_page2.entries.len(), 50);
+        assert_eq!(desc_page2.entries.first().map(|e| e.seq), Some(50));
+        assert_eq!(desc_page2.entries.last().map(|e| e.seq), Some(1));
+
+        let asc_page1 = store
+            .list_audit(AuditListParams {
+                limit: Some(100),
+                offset: Some(0),
+                ..Default::default()
+            })
+            .await
+            .expect("asc page 1");
+        assert_eq!(asc_page1.entries.first().map(|e| e.seq), Some(1));
+        assert_eq!(asc_page1.entries.last().map(|e| e.seq), Some(100));
+
+        let exported = store
+            .list_audit_export(
+                AuditListParams {
+                    order: AuditSortOrder::Desc,
+                    ..Default::default()
+                },
+                150,
+            )
+            .await
+            .expect("export");
+        assert_eq!(exported.entries.len(), 150);
+        assert_eq!(exported.entries.first().map(|e| e.seq), Some(1));
+        assert_eq!(exported.entries.last().map(|e| e.seq), Some(150));
+    }
+
+    #[tokio::test]
     async fn list_audit_filters_and_export_preserve_global_chain_integrity() {
         let store = InMemoryStore::new();
         let admin = mk_user(&store, "filter_admin", vec![Role::Admin]).await;
@@ -12384,6 +13215,7 @@ mod tests {
             .list_audit(AuditListParams {
                 limit: Some(1),
                 offset: Some(0),
+                order: AuditSortOrder::Asc,
                 actor_id: Some(admin.id()),
                 actor_role: Some("ADMIN".to_owned()),
                 action: Some("policy.".to_owned()),
@@ -12712,7 +13544,9 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: PolicyDefinition {
+                        subsetting: None,
                         tables: vec![PolicyTableRule {
+                            mode: crate::models::TableMode::DeIdentify,
                             schema_name: "dbo".to_owned(),
                             table_name: "patients".to_owned(),
                             entity_type: None,
@@ -12872,9 +13706,11 @@ mod tests {
 
     fn mk_table_policy_def(tables: &[(&str, &str)]) -> PolicyDefinition {
         PolicyDefinition {
+            subsetting: None,
             tables: tables
                 .iter()
                 .map(|(schema, table)| PolicyTableRule {
+                    mode: crate::models::TableMode::DeIdentify,
                     schema_name: (*schema).to_owned(),
                     table_name: (*table).to_owned(),
                     entity_type: None,
@@ -13916,7 +14752,10 @@ mod tests {
                 &steward,
                 policy.id,
                 CreatePolicyVersionRequest {
-                    definition: PolicyDefinition { tables },
+                    definition: PolicyDefinition {
+                        tables,
+                        subsetting: None,
+                    },
                 },
             )
             .await
@@ -13972,6 +14811,7 @@ mod tests {
         let (op, pipeline) = setup_lineage_test_pipeline(
             &store,
             vec![PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -14139,6 +14979,7 @@ mod tests {
             &store,
             vec![
                 PolicyTableRule {
+                    mode: crate::models::TableMode::DeIdentify,
                     schema_name: "dbo".to_owned(),
                     table_name: "visits".to_owned(),
                     entity_type: None,
@@ -14175,6 +15016,7 @@ mod tests {
                     rows: vec![],
                 },
                 PolicyTableRule {
+                    mode: crate::models::TableMode::DeIdentify,
                     schema_name: "dbo".to_owned(),
                     table_name: "accounts".to_owned(),
                     entity_type: None,
@@ -14355,6 +15197,7 @@ mod tests {
 
     fn simple_public_table_rules() -> Vec<PolicyTableRule> {
         vec![PolicyTableRule {
+            mode: crate::models::TableMode::DeIdentify,
             schema_name: "dbo".to_owned(),
             table_name: "events".to_owned(),
             entity_type: None,
@@ -15438,7 +16281,9 @@ mod tests {
         use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule};
 
         PolicyDefinition {
+            subsetting: None,
             tables: vec![PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
                 schema_name: schema_name.to_owned(),
                 table_name: table_name.to_owned(),
                 entity_type: None,
@@ -15931,10 +16776,12 @@ mod tests {
             })
             .await
             .expect("list_runs include_partitions=false");
-        assert_eq!(slim.len(), 1);
-        assert!(slim[0].partitions.is_empty());
-        assert_eq!(slim[0].partitions_total, 3);
-        assert_eq!(slim[0].partitions_completed, 1);
+        assert_eq!(slim.runs.len(), 1);
+        assert_eq!(slim.total, 1);
+        assert!(!slim.has_more);
+        assert!(slim.runs[0].partitions.is_empty());
+        assert_eq!(slim.runs[0].partitions_total, 3);
+        assert_eq!(slim.runs[0].partitions_completed, 1);
 
         // Default (None) and Some(true) hydrate partitions and return matching counts.
         for flag in [None, Some(true)] {
@@ -15946,10 +16793,12 @@ mod tests {
                 })
                 .await
                 .expect("list_runs full");
-            assert_eq!(full.len(), 1);
-            assert_eq!(full[0].partitions.len(), 3);
-            assert_eq!(full[0].partitions_total, 3);
-            assert_eq!(full[0].partitions_completed, 1);
+            assert_eq!(full.runs.len(), 1);
+            assert_eq!(full.total, 1);
+            assert!(!full.has_more);
+            assert_eq!(full.runs[0].partitions.len(), 3);
+            assert_eq!(full.runs[0].partitions_total, 3);
+            assert_eq!(full.runs[0].partitions_completed, 1);
         }
 
         // get_run still hydrates full partitions with matching counts.
@@ -16277,15 +17126,16 @@ mod tests {
                             limit: Some(limit),
                             offset: Some(offset),
                             include_partitions: None,
+                            ..Default::default()
                         })
                         .await
                         .expect("list_runs");
-                    let actual_ids: Vec<Uuid> = actual.iter().map(|r| r.id).collect();
+                    let actual_ids: Vec<Uuid> = actual.runs.iter().map(|r| r.id).collect();
                     assert_eq!(
                         actual_ids, expected,
                         "mismatch for pipeline_id={pipeline_id:?}, status={status:?}, limit={limit}, offset={offset}"
                     );
-                    for run in &actual {
+                    for run in &actual.runs {
                         assert!(
                             !run.partitions.is_empty(),
                             "returned page run {} must have hydrated partitions",
@@ -16306,6 +17156,7 @@ mod tests {
             .await
             .expect("list all");
         let tied_ids: Vec<Uuid> = all_runs
+            .runs
             .iter()
             .filter(|r| r.started_at == tied_ts)
             .map(|r| r.id)
@@ -16425,9 +17276,13 @@ mod tests {
             })
             .await
             .expect("list_runs page");
-        let page_ids: Vec<Uuid> = page.iter().map(|r| r.id).collect();
+        let page_ids: Vec<Uuid> = page.runs.iter().map(|r| r.id).collect();
         assert_eq!(page_ids, expected_newest_first[2..5]);
-        for run in &page {
+        assert_eq!(page.total, 21);
+        assert_eq!(page.limit, 3);
+        assert_eq!(page.offset, 2);
+        assert!(page.has_more);
+        for run in &page.runs {
             assert_eq!(run.partitions.len(), 1_024);
         }
 
@@ -16543,6 +17398,95 @@ mod tests {
                 "default"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[derive(Clone)]
+    struct SharedLogBuffer(Arc<StdMutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedLogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("lock log buffer")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogBuffer {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn resolve_kek_provider_emits_warning_only_on_ephemeral_fallback() {
+        let buf = Arc::new(StdMutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(SharedLogBuffer(Arc::clone(&buf)))
+            .finish();
+        let _ephemeral = tracing::subscriber::with_default(subscriber, || {
+            resolve_kek_provider_with(|| {
+                Err(KeyError::MissingEnvVar {
+                    var: unbak_keys::UNBAK_KEK_FILE_ENV,
+                })
+            })
+        })
+        .expect("MissingEnvVar must fall back to EphemeralKekProvider");
+
+        let logged = String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8");
+        assert!(
+            logged.contains("WARN")
+                && logged.contains("ephemeral")
+                && logged.contains("unbak-worker")
+                && logged.contains("UNBAK_KEK_FILE"),
+            "expected startup warning mentioning ephemeral keys and external worker probes, got: {logged}"
+        );
+
+        let tmp = std::env::temp_dir().join(format!("unbak-store-kek-warn-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let valid_path = tmp.join("valid.kek");
+        let synthetic_key_hex = "42".repeat(KEK_LEN);
+        std::fs::write(
+            &valid_path,
+            format!(
+                "{{\"active_kek_id\":\"kek-v1\",\"keys\":{{\"kek-v1\":\"{synthetic_key_hex}\"}}}}"
+            ),
+        )
+        .expect("write valid kek");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o400))
+                .expect("chmod 0400");
+        }
+
+        let valid_buf = Arc::new(StdMutex::new(Vec::new()));
+        let valid_sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(SharedLogBuffer(Arc::clone(&valid_buf)))
+            .finish();
+        let _loaded = tracing::subscriber::with_default(valid_sub, || {
+            resolve_kek_provider_with(|| FileKekProvider::from_path(&valid_path, true))
+        })
+        .expect("valid KEK file must load");
+        let valid_logged =
+            String::from_utf8(valid_buf.lock().expect("lock").clone()).expect("utf8");
+        assert!(
+            valid_logged.is_empty(),
+            "expected no warning when valid KEK file is loaded, got: {valid_logged}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -17426,6 +18370,7 @@ mod tests {
         let preview_req = PolicyPreviewRequest {
             snapshot_id: None,
             table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -17864,6 +18809,7 @@ mod tests {
         let preview_req = PolicyPreviewRequest {
             snapshot_id: None,
             table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -18502,6 +19448,379 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn complete_partition_reconciles_run_back_to_failed_when_other_partitions_remain_failed()
+    {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-seq", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-seq", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "seq").await;
+        let t0 = Timestamp::now();
+
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect("start run");
+
+        // Lease both partitions and fail both terminally.
+        let p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w1".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p0")
+            .expect("p0");
+        let p1 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w2".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p1")
+            .expect("p1");
+
+        for (part, worker) in [(&p0, "w1"), (&p1, "w2")] {
+            store
+                .fail_partition(
+                    part.id,
+                    FailPartitionRequest {
+                        worker_id: worker.to_owned(),
+                        error_kind: "transient".to_owned(),
+                        error_detail: "write timeout".to_owned(),
+                        retryable: false,
+                    },
+                )
+                .await
+                .expect("fail partition");
+        }
+
+        // Retry only p0 -> run moves to Running while p1 remains Failed.
+        let after_first_retry = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![p0.partition_id.clone()]),
+                    additional_attempts: None,
+                },
+            )
+            .await
+            .expect("retry p0");
+        assert_eq!(after_first_retry.status, RunStatus::Running);
+        assert!(after_first_retry.finished_at.is_none());
+
+        // Lease and complete p0 -> zero Pending/Leased remain while p1 is still Failed.
+        let p0_retried = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w3".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease retried p0")
+            .expect("p0_retried");
+        assert_eq!(p0_retried.id, p0.id);
+
+        store
+            .complete_partition(
+                p0_retried.id,
+                CompletePartitionRequest {
+                    worker_id: "w3".to_owned(),
+                    write_manifest: crate::models::PartitionWriteManifest {
+                        partition_id: p0.partition_id.clone(),
+                        rows_in: 120,
+                        rows_out: 120,
+                        bytes_written: 1024,
+                        artifact_ids: vec!["blk-p0".to_owned()],
+                    },
+                    lineage_edges: vec![],
+                },
+            )
+            .await
+            .expect("complete p0");
+
+        // Run must reconcile back to Failed with finished_at set and indexes deactivated.
+        let reconciled = store.get_run(run.id).await.expect("get reconciled run");
+        assert_eq!(reconciled.status, RunStatus::Failed);
+        assert!(reconciled.finished_at.is_some());
+        {
+            let guard = store.read().expect("read lock");
+            assert!(!guard.pending_by_run.contains_key(&run.id));
+        }
+
+        // Commit is still blocked while p1 is Failed.
+        let commit_err = store
+            .commit_run(
+                &op,
+                run.id,
+                CommitRunRequest {
+                    commit_id: "commit-premature".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                },
+            )
+            .await
+            .expect_err("cannot commit with failed partition");
+        assert!(matches!(commit_err, ServerError::Conflict(_)));
+
+        // Retry remaining failed partition p1, complete it, and commit successfully.
+        let after_second_retry = store
+            .retry_failed_partitions(&op, run.id, RetryFailedPartitionsRequest::default())
+            .await
+            .expect("retry p1");
+        assert_eq!(after_second_retry.status, RunStatus::Running);
+        assert!(after_second_retry.finished_at.is_none());
+
+        let p1_retried = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w4".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease retried p1")
+            .expect("p1_retried");
+        assert_eq!(p1_retried.id, p1.id);
+
+        store
+            .complete_partition(
+                p1_retried.id,
+                CompletePartitionRequest {
+                    worker_id: "w4".to_owned(),
+                    write_manifest: crate::models::PartitionWriteManifest {
+                        partition_id: p1.partition_id.clone(),
+                        rows_in: 80,
+                        rows_out: 80,
+                        bytes_written: 512,
+                        artifact_ids: vec!["blk-p1".to_owned()],
+                    },
+                    lineage_edges: vec![],
+                },
+            )
+            .await
+            .expect("complete p1");
+
+        let committed = store
+            .commit_run(
+                &op,
+                run.id,
+                CommitRunRequest {
+                    commit_id: "commit-seq-1".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                },
+            )
+            .await
+            .expect("commit after sequential recovery");
+        assert_eq!(committed.status, RunStatus::Committed);
+        assert_eq!(committed.rows_in, 200);
+        assert_eq!(committed.rows_out, 200);
+        assert_eq!(committed.bytes_written, 1536);
+    }
+
+    #[tokio::test]
+    async fn retry_failed_partitions_allows_retrying_remaining_failed_while_running() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-conc", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-conc", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "conc").await;
+        let t0 = Timestamp::now();
+
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect("start run");
+
+        let p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w1".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p0")
+            .expect("p0");
+        let p1 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w2".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p1")
+            .expect("p1");
+
+        for (part, worker) in [(&p0, "w1"), (&p1, "w2")] {
+            store
+                .fail_partition(
+                    part.id,
+                    FailPartitionRequest {
+                        worker_id: worker.to_owned(),
+                        error_kind: "transient".to_owned(),
+                        error_detail: "io timeout".to_owned(),
+                        retryable: false,
+                    },
+                )
+                .await
+                .expect("fail partition");
+        }
+
+        // Retry p0 and lease it so the run is Running with p0 Leased and p1 Failed.
+        store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![p0.partition_id.clone()]),
+                    additional_attempts: None,
+                },
+            )
+            .await
+            .expect("retry p0");
+        let p0_leased = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w3".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p0")
+            .expect("p0_leased");
+        assert_eq!(p0_leased.id, p0.id);
+
+        // Targeting the already-leased partition still fails with 409 Conflict.
+        let err = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![p0.partition_id.clone()]),
+                    additional_attempts: None,
+                },
+            )
+            .await
+            .expect_err("cannot retry leased partition");
+        assert!(matches!(err, ServerError::Conflict(_)));
+
+        // Retry p1 while the run is Running and p0 is still Leased.
+        let after_concurrent_retry = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![p1.partition_id.clone()]),
+                    additional_attempts: Some(2),
+                },
+            )
+            .await
+            .expect("retry p1 while running");
+        assert_eq!(after_concurrent_retry.status, RunStatus::Running);
+        assert!(after_concurrent_retry.finished_at.is_none());
+        let p0_state = after_concurrent_retry
+            .partitions
+            .iter()
+            .find(|p| p.id == p0.id)
+            .expect("p0 present");
+        let p1_state = after_concurrent_retry
+            .partitions
+            .iter()
+            .find(|p| p.id == p1.id)
+            .expect("p1 present");
+        assert_eq!(p0_state.status, PartitionStatus::Leased);
+        assert_eq!(p1_state.status, PartitionStatus::Pending);
+        assert_eq!(p1_state.max_attempts, DEFAULT_MAX_ATTEMPTS + 2);
+
+        // Lease p1, complete both p0 and p1, and commit the run.
+        let p1_leased = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w4".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p1")
+            .expect("p1_leased");
+        assert_eq!(p1_leased.id, p1.id);
+
+        for (part, worker) in [(&p0_leased, "w3"), (&p1_leased, "w4")] {
+            store
+                .complete_partition(
+                    part.id,
+                    CompletePartitionRequest {
+                        worker_id: worker.to_owned(),
+                        write_manifest: crate::models::PartitionWriteManifest {
+                            partition_id: part.partition_id.clone(),
+                            rows_in: 50,
+                            rows_out: 50,
+                            bytes_written: 512,
+                            artifact_ids: vec![format!("blk-{}", part.partition_id)],
+                        },
+                        lineage_edges: vec![],
+                    },
+                )
+                .await
+                .expect("complete partition");
+        }
+
+        let committed = store
+            .commit_run(
+                &op,
+                run.id,
+                CommitRunRequest {
+                    commit_id: "commit-conc-1".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                },
+            )
+            .await
+            .expect("commit after concurrent recovery");
+        assert_eq!(committed.status, RunStatus::Committed);
+        assert_eq!(committed.rows_in, 100);
+        assert_eq!(committed.rows_out, 100);
+        assert_eq!(committed.bytes_written, 1024);
+    }
+
+    #[tokio::test]
     async fn list_policies_populates_latest_approved_version_across_lifecycle() {
         let store = InMemoryStore::new();
         let author = mk_fast_user(&store, "steward", vec![Role::DataSteward]).await;
@@ -18812,7 +20131,9 @@ mod tests {
             .await
             .expect("create policy");
         let v1_def = PolicyDefinition {
+            subsetting: None,
             tables: vec![PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -19009,6 +20330,136 @@ mod tests {
             .await
             .expect("list conn_a after delete");
         assert_eq!(after_del_a.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn resolve_schema_change_preserves_notes_and_skips_redundant_acknowledge() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op", vec![Role::Operator]).await;
+        let steward_a = mk_fast_user(&store, "steward_a", vec![Role::DataSteward]).await;
+        let steward_b = mk_fast_user(&store, "steward_b", vec![Role::DataSteward]).await;
+        let conn = mk_discovery_connection(&store, &op, "note-preserve-conn").await;
+
+        let tables_v1 = vec![mk_catalog_table(
+            "dbo",
+            "patients",
+            vec![(Uuid::new_v4(), "id", Some("public"))],
+        )];
+        let _snap1 =
+            run_discovery_snapshot(&store, &op, conn.id, "w1", "np-1.bak", tables_v1).await;
+
+        let tables_v2 = vec![mk_catalog_table(
+            "dbo",
+            "patients",
+            vec![
+                (Uuid::new_v4(), "id", Some("public")),
+                (Uuid::new_v4(), "preferred_name", Some("public")),
+            ],
+        )];
+        let snap2 = run_discovery_snapshot(&store, &op, conn.id, "w1", "np-2.bak", tables_v2).await;
+        assert_eq!(snap2.schema_changes_detected, 1);
+
+        let changes = store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: Some(conn.id),
+                ..Default::default()
+            })
+            .await
+            .expect("list changes");
+        let change_id = changes[0].id;
+
+        let acked = store
+            .resolve_schema_change(
+                &steward_a,
+                change_id,
+                ResolveSchemaChangeRequest {
+                    status: SchemaChangeStatus::Acknowledged,
+                    note: Some("Excluded by deny-by-default".to_owned()),
+                },
+            )
+            .await
+            .expect("initial ack");
+        assert_eq!(acked.status, SchemaChangeStatus::Acknowledged);
+        assert_eq!(acked.resolved_by, Some(steward_a.id()));
+        assert_eq!(
+            acked.resolution_note.as_deref(),
+            Some("Excluded by deny-by-default")
+        );
+        let audit_after_ack = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("list audit after ack")
+            .entries
+            .len();
+
+        let noop_none = store
+            .resolve_schema_change(
+                &steward_b,
+                change_id,
+                ResolveSchemaChangeRequest {
+                    status: SchemaChangeStatus::Acknowledged,
+                    note: None,
+                },
+            )
+            .await
+            .expect("noop ack with None");
+        assert_eq!(noop_none.status, SchemaChangeStatus::Acknowledged);
+        assert_eq!(noop_none.resolved_by, Some(steward_a.id()));
+        assert_eq!(noop_none.resolved_at, acked.resolved_at);
+        assert_eq!(
+            noop_none.resolution_note.as_deref(),
+            Some("Excluded by deny-by-default")
+        );
+
+        let noop_blank = store
+            .resolve_schema_change(
+                &steward_b,
+                change_id,
+                ResolveSchemaChangeRequest {
+                    status: SchemaChangeStatus::Acknowledged,
+                    note: Some("   ".to_owned()),
+                },
+            )
+            .await
+            .expect("noop ack with blank");
+        assert_eq!(noop_blank.resolved_by, Some(steward_a.id()));
+        assert_eq!(noop_blank.resolved_at, acked.resolved_at);
+        assert_eq!(
+            noop_blank.resolution_note.as_deref(),
+            Some("Excluded by deny-by-default")
+        );
+        let audit_after_noops = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("list audit after noops")
+            .entries
+            .len();
+        assert_eq!(audit_after_noops, audit_after_ack);
+
+        let resolved = store
+            .resolve_schema_change(
+                &steward_b,
+                change_id,
+                ResolveSchemaChangeRequest {
+                    status: SchemaChangeStatus::Resolved,
+                    note: None,
+                },
+            )
+            .await
+            .expect("resolve without note");
+        assert_eq!(resolved.status, SchemaChangeStatus::Resolved);
+        assert_eq!(resolved.resolved_by, Some(steward_b.id()));
+        assert_eq!(
+            resolved.resolution_note.as_deref(),
+            Some("Excluded by deny-by-default")
+        );
+        let audit_after_resolve = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("list audit after resolve")
+            .entries
+            .len();
+        assert_eq!(audit_after_resolve, audit_after_ack + 1);
     }
 
     #[tokio::test]
@@ -19695,5 +21146,424 @@ mod tests {
             sanitized[1].hint.as_deref(),
             Some("Verify the Iceberg catalog authentication token and endpoint URL.")
         );
+    }
+
+    #[tokio::test]
+    async fn update_secret_reencrypts_under_fresh_dek_and_redacts_debug() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "sec-admin", vec![Role::Admin]).await;
+
+        let pqc_keys = store.pqc_public_keys().await.expect("pqc keys");
+        let kem_pk = base64::engine::general_purpose::STANDARD
+            .decode(&pqc_keys.credential_kem.public_key_b64)
+            .expect("decode kem pk");
+
+        let ch1 = store.issue_pqc_challenge().await.expect("challenge 1");
+        let mut env1 = unbak_keys::encapsulate_seal(
+            &kem_pk,
+            &pqc_keys.credential_kem.key_id,
+            format!(
+                "keys.create:pg-cred:connection_credential:{}",
+                ch1.challenge
+            )
+            .as_bytes(),
+            b"initial-synthetic-pass-001",
+        )
+        .expect("seal 1");
+        env1.challenge = Some(ch1.challenge);
+
+        let created = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "pg-cred".to_owned(),
+                    purpose: "connection_credential".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: Some(env1),
+                },
+            )
+            .await
+            .expect("create_secret");
+        assert_eq!(
+            store
+                .unwrap_secret_for_test(created.id)
+                .await
+                .expect("unwrap 1")
+                .expose_secret(),
+            b"initial-synthetic-pass-001"
+        );
+
+        let ch2 = store.issue_pqc_challenge().await.expect("challenge 2");
+        let mut env2 = unbak_keys::encapsulate_seal(
+            &kem_pk,
+            &pqc_keys.credential_kem.key_id,
+            format!(
+                "keys.update:{}:connection_credential:{}",
+                created.id, ch2.challenge
+            )
+            .as_bytes(),
+            b"rotated-synthetic-pass-002",
+        )
+        .expect("seal 2");
+        env2.challenge = Some(ch2.challenge);
+
+        let req = UpdateSecretRequest {
+            name: Some("pg-cred-v2".to_owned()),
+            kek_id: None,
+            pqc_encrypted_secret: Some(env2.clone()),
+            reason: "Quarterly rotation".to_owned(),
+        };
+        let debug_str = format!("{req:?}");
+        assert!(debug_str.contains("UpdateSecretRequest"));
+        assert!(!debug_str.contains(&env2.ciphertext_b64));
+        assert!(!debug_str.contains(&env2.kem_ciphertext_b64));
+
+        let updated = store
+            .update_secret(&admin, created.id, req)
+            .await
+            .expect("update_secret");
+        assert_eq!(updated.name, "pg-cred-v2");
+        assert_eq!(updated.version, 2);
+        assert!(updated.rotated_at.is_some());
+        assert_eq!(
+            store
+                .unwrap_secret_for_test(created.id)
+                .await
+                .expect("unwrap 2")
+                .expose_secret(),
+            b"rotated-synthetic-pass-002"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_secret_and_rename_block_all_dependent_references() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "del-admin", vec![Role::Admin]).await;
+
+        let created = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "sample-mask-key".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create_secret");
+
+        // 1. classification_sample_secret_ids blocks delete.
+        let fake_suggestion_id = Uuid::new_v4();
+        {
+            let mut guard = store.write().expect("write lock");
+            guard
+                .classification_sample_secret_ids
+                .insert(fake_suggestion_id, created.id);
+        }
+        let err = store.delete_secret(&admin, created.id).await.unwrap_err();
+        assert!(
+            matches!(err, ServerError::Conflict(ref msg) if msg.contains("classification_suggestion"))
+        );
+        {
+            let mut guard = store.write().expect("write lock");
+            guard
+                .classification_sample_secret_ids
+                .remove(&fake_suggestion_id);
+        }
+
+        // 2. notification_channels blocks delete and appears in used_by.
+        let channel = store
+            .create_notification_channel(
+                &admin,
+                CreateNotificationChannelRequest {
+                    name: "Signed Webhook".to_owned(),
+                    kind: crate::models::NotificationChannelKind::GenericWebhook,
+                    url: "https://hooks.example.com/signed".to_owned(),
+                    events: vec![crate::events::RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create channel");
+        {
+            let mut guard = store.write().expect("write lock");
+            guard
+                .notification_channels
+                .get_mut(&channel.id)
+                .unwrap()
+                .secret_id = Some(created.id);
+        }
+        let err = store.delete_secret(&admin, created.id).await.unwrap_err();
+        assert!(
+            matches!(err, ServerError::Conflict(ref msg) if msg.contains("notification_channel"))
+        );
+        {
+            let mut guard = store.write().expect("write lock");
+            guard
+                .notification_channels
+                .get_mut(&channel.id)
+                .unwrap()
+                .secret_id = None;
+        }
+
+        // 3. Active probe_job blocks delete.
+        let job = store
+            .enqueue_probe_job(
+                &admin,
+                ProbeJobTargetSpec {
+                    target_kind: ProbeJobTargetKind::Connection,
+                    target_id: None,
+                    connector_kind: "postgres".to_owned(),
+                    config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
+                    object_store_url: None,
+                    secret_id: Some(created.id),
+                },
+                vec![],
+            )
+            .await
+            .expect("enqueue probe job");
+        let err = store.delete_secret(&admin, created.id).await.unwrap_err();
+        assert!(matches!(err, ServerError::Conflict(ref msg) if msg.contains("probe_job")));
+        store
+            .fail_probe_job(
+                &admin,
+                job.id,
+                FailProbeJobRequest {
+                    worker_id: "w-1".to_owned(),
+                    error_detail: "done".to_owned(),
+                    steps: vec![],
+                    total_latency_ms: 0,
+                },
+            )
+            .await
+            .ok();
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.probe_jobs.get_mut(&job.id).unwrap().job.status = ProbeJobStatus::Failed;
+        }
+
+        // 4. Policy version referencing key_name blocks BOTH delete AND rename.
+        let policy_id = Uuid::new_v4();
+        let pv = PolicyVersion {
+            id: Uuid::new_v4(),
+            policy_id,
+            version: 1,
+            state: PolicyVersionState::Approved,
+            author_id: admin.id(),
+            author_display_name: None,
+            author_username: None,
+            definition: PolicyDefinition {
+                tables: vec![PolicyTableRule {
+                    schema_name: "dbo".to_owned(),
+                    table_name: "patients".to_owned(),
+                    mode: crate::models::TableMode::DeIdentify,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "mrn".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Tokenize,
+                        entity_type: None,
+                        key_name: Some("sample-mask-key".to_owned()),
+                        transform_params: None,
+                        preset_id: None,
+                    }],
+                    rows: vec![],
+                }],
+                subsetting: None,
+            },
+            definition_hash: "hash".to_owned(),
+            created_at: Timestamp::now(),
+            submitted_at: None,
+            finalized_at: None,
+        };
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.policies.insert(
+                policy_id,
+                Policy {
+                    id: policy_id,
+                    name: "Patient Policy".to_owned(),
+                    description: String::new(),
+                    connection_id: Uuid::new_v4(),
+                    sink_id: Uuid::new_v4(),
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                    created_by: admin.id(),
+                    created_at: Timestamp::now(),
+                    latest_version: 1,
+                    latest_version_state: Some(PolicyVersionState::Approved),
+                    latest_approved_version: Some(1),
+                    archived_at: None,
+                    archived_by: None,
+                },
+            );
+            guard.policy_versions.insert((policy_id, 1), pv);
+        }
+        let rename_err = store
+            .update_secret(
+                &admin,
+                created.id,
+                UpdateSecretRequest {
+                    name: Some("renamed-mask-key".to_owned()),
+                    kek_id: None,
+                    pqc_encrypted_secret: None,
+                    reason: "attempt rename".to_owned(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(rename_err, ServerError::Conflict(ref msg) if msg.contains("Patient Policy"))
+        );
+        let del_err = store.delete_secret(&admin, created.id).await.unwrap_err();
+        assert!(
+            matches!(del_err, ServerError::Conflict(ref msg) if msg.contains("Patient Policy"))
+        );
+
+        // 5. Internal PQC purposes reject uploaded secret values.
+        for internal_purpose in ["audit_signing", "token_signing", "credential_kem"] {
+            assert!(is_server_generated_secret_purpose(internal_purpose));
+        }
+
+        // Remove policy reference and verify deletion succeeds.
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.policy_versions.remove(&(policy_id, 1));
+        }
+        let deleted = store
+            .delete_secret(&admin, created.id)
+            .await
+            .expect("delete_secret after unlinking");
+        assert_eq!(deleted.secret_id, created.id);
+        assert!(deleted.deleted);
+    }
+
+    #[tokio::test]
+    async fn start_run_validates_snapshot_ownership() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(
+            &store,
+            vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "patient_id".to_owned(),
+                    classification: Some(ClassificationLabel::Public),
+                    action: ColumnAction::Keep,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: None,
+                    preset_id: None,
+                }],
+                rows: vec![],
+            }],
+        )
+        .await;
+
+        let valid_snapshot = store
+            .register_snapshot(
+                pipeline.connection_id,
+                "pipeline_conn_full_20261201.bak".to_owned(),
+                Some("ClinicalDW".to_owned()),
+                Some("42000000010000001".to_owned()),
+                vec![],
+            )
+            .await
+            .expect("register snapshot on pipeline connection");
+
+        let other_conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "other-source".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create second connection");
+        let other_snapshot = store
+            .register_snapshot(
+                other_conn.id,
+                "other_conn_20261201".to_owned(),
+                Some("claims".to_owned()),
+                None,
+                vec![],
+            )
+            .await
+            .expect("register snapshot on other connection");
+
+        // Valid snapshot belonging to the pipeline's connection is accepted.
+        let run = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: Some(valid_snapshot.id),
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect("start_run with valid snapshot");
+        assert_eq!(run.snapshot_id, Some(valid_snapshot.id));
+        assert_eq!(run.partitions_total, 2);
+
+        // Unknown snapshot ID is rejected with NotFound before planning partitions.
+        let unknown_id = Uuid::new_v4();
+        let err = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: Some(unknown_id),
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect_err("unknown snapshot must fail");
+        assert!(
+            matches!(err, ServerError::NotFound { resource: "snapshot", ref id } if id == &unknown_id.to_string()),
+            "expected NotFound for unknown snapshot, got {err:?}"
+        );
+
+        // Snapshot belonging to a different connection is rejected with Validation.
+        let err = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: Some(other_snapshot.id),
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect_err("cross-connection snapshot must fail");
+        assert!(
+            matches!(err, ServerError::Validation(ref msg) if msg.contains(&other_snapshot.id.to_string()) && msg.contains(&pipeline.connection_id.to_string())),
+            "expected Validation for cross-connection snapshot, got {err:?}"
+        );
+
+        // Ensure neither rejected call created an extra run or orphaned partitions.
+        let runs = store
+            .list_runs(RunListParams {
+                pipeline_id: Some(pipeline.id),
+                ..Default::default()
+            })
+            .await
+            .expect("list runs");
+        assert_eq!(runs.runs.len(), 1);
     }
 }

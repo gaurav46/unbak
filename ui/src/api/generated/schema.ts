@@ -263,6 +263,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/connections/credential-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List credential-purpose secret metadata references usable for source connections and target sinks (connections:manage or keys:read; metadata only per ADR 0008) */
+        get: operations["listConnectionCredentialKeys"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/connections/overview": {
         parameters: {
             query?: never;
@@ -484,6 +501,24 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/keys/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete an unreferenced secret (keys:manage; returns 409 Conflict if referenced) */
+        delete: operations["deleteKey"];
+        options?: never;
+        head?: never;
+        /** Update an envelope-encrypted secret's name, KEK, or credential material in place (keys:manage) */
+        patch: operations["updateKey"];
         trace?: never;
     };
     "/api/keys/{id}/rotate": {
@@ -865,6 +900,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/policies/{id}/privacy-summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Compute policy-wide Privacy Hub protection coverage counts, per-table risk counts, and grouped recommended column rules for a saved version or unsaved draft (catalog:read; never returns sample values) */
+        post: operations["getPolicyPrivacySummary"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/policies/{id}/restore": {
         parameters: {
             query?: never;
@@ -1011,7 +1063,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List historical and active pipeline runs sorted newest first with optional filters */
+        /** List historical and active pipeline runs sorted newest first with optional filters and pagination metadata */
         get: operations["listRuns"];
         put?: never;
         post?: never;
@@ -1816,6 +1868,7 @@ export interface components {
             id: string;
             masked_samples: string[];
             match_rate?: number | null;
+            recommended_action: string;
             score: number;
             /** Format: uuid */
             snapshot_id: string;
@@ -2087,6 +2140,11 @@ export interface components {
             /** Format: uuid */
             role_id: string;
         };
+        DeleteSecretResponse: {
+            deleted: boolean;
+            /** Format: uuid */
+            secret_id: string;
+        };
         DeleteSinkResponse: {
             deleted: boolean;
             /** Format: uuid */
@@ -2278,6 +2336,8 @@ export interface components {
         LogoutResponse: {
             logged_out: boolean;
         };
+        /** @enum {string} */
+        LookupTableMode: "full" | "referenced_only";
         NotificationChannel: {
             /** Format: date-time */
             created_at: string;
@@ -2408,11 +2468,17 @@ export interface components {
             preset_id?: string | null;
             transform_params?: components["schemas"]["TransformParams"] | null;
         };
+        PolicyCycleBreakEdge: {
+            constraint_name: string;
+            from_schema: string;
+            from_table: string;
+        };
         PolicyDecisionResponse: {
             approval: components["schemas"]["ApprovalRecord"];
             policy_version: components["schemas"]["PolicyVersion"];
         };
         PolicyDefinition: {
+            subsetting?: components["schemas"]["PolicySubsettingConfig"] | null;
             tables: components["schemas"]["PolicyTableRule"][];
         };
         /** @enum {string} */
@@ -2442,6 +2508,29 @@ export interface components {
             snapshot_id: string | null;
             table_name: string;
         };
+        PolicyPrivacySummaryRequest: {
+            definition?: components["schemas"]["PolicyDefinition"] | null;
+            /** Format: uuid */
+            snapshot_id?: string | null;
+            version?: number | null;
+        };
+        PolicyPrivacySummaryResponse: {
+            at_risk_columns: number;
+            at_risk_pct: number;
+            environment: components["schemas"]["PolicyEnvironment"];
+            not_sensitive_columns: number;
+            not_sensitive_pct: number;
+            /** Format: uuid */
+            policy_id: string;
+            protected_columns: number;
+            protected_pct: number;
+            recommendation_groups: components["schemas"]["SensitivityRecommendationGroup"][];
+            /** Format: uuid */
+            snapshot_id: string | null;
+            tables: components["schemas"]["TablePrivacySummary"][];
+            total_columns: number;
+            total_recommendations: number;
+        };
         PolicyRowRule: {
             column_overrides?: {
                 [key: string]: components["schemas"]["ColumnAction"];
@@ -2449,10 +2538,20 @@ export interface components {
             exclude_when?: string | null;
             when?: string | null;
         };
+        PolicySubsettingConfig: {
+            cycle_break_edges?: components["schemas"]["PolicyCycleBreakEdge"][];
+            lookup_mode?: components["schemas"]["LookupTableMode"];
+            root_predicate?: string | null;
+            sample_percent: number;
+            seed_ref: string;
+            target_schema: string;
+            target_table: string;
+        };
         PolicyTableRule: {
             columns: components["schemas"]["PolicyColumnRule"][];
             entity_key_column?: string | null;
             entity_type?: string | null;
+            mode?: components["schemas"]["TableMode"];
             rows?: components["schemas"]["PolicyRowRule"][];
             schema_name: string;
             table_name: string;
@@ -2589,7 +2688,7 @@ export interface components {
             summary: string;
         };
         /** @enum {string} */
-        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "discovery_job_updated" | "probe_job_updated" | "schema_drift_detected" | "catalog_doc_updated" | "classification_reviewed" | "classification_rule_pack_created" | "classification_rule_pack_updated" | "classification_rule_pack_deleted" | "transform_preset_created" | "transform_preset_updated" | "transform_preset_deleted" | "sample_unmasked" | "policy_created" | "policy_updated" | "policy_archived" | "policy_restored" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "pipeline_updated" | "pipeline_deleted" | "run_started" | "run_updated" | "run_committed" | "run_failed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_rotated" | "pqc_keys_rotated";
+        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "discovery_job_updated" | "probe_job_updated" | "schema_drift_detected" | "catalog_doc_updated" | "classification_reviewed" | "classification_rule_pack_created" | "classification_rule_pack_updated" | "classification_rule_pack_deleted" | "transform_preset_created" | "transform_preset_updated" | "transform_preset_deleted" | "sample_unmasked" | "policy_created" | "policy_updated" | "policy_archived" | "policy_restored" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "pipeline_updated" | "pipeline_deleted" | "run_started" | "run_updated" | "run_committed" | "run_failed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_updated" | "key_deleted" | "key_rotated" | "pqc_keys_rotated" | "notification_channel_created" | "notification_channel_updated" | "notification_channel_deleted" | "notification_delivery_recorded";
         RealtimeEventRouteContext: {
             column?: string | null;
             /** Format: uuid */
@@ -2600,6 +2699,22 @@ export interface components {
             /** Format: uuid */
             snapshot_id?: string | null;
             table?: string | null;
+        };
+        RecommendedColumnRule: {
+            column_name: string;
+            confidence_score: number | null;
+            current_action: components["schemas"]["ColumnAction"] | null;
+            detector: string | null;
+            label: components["schemas"]["ClassificationLabel"];
+            /** @enum {string} */
+            label_source: "approved" | "suggested" | "policy";
+            logical_type: string;
+            rationale: string;
+            recommended_action: components["schemas"]["ColumnAction"];
+            schema_name: string;
+            table_name: string;
+            table_ref: string;
+            v1_action: string;
         };
         ReportProbeProgressRequest: {
             steps: components["schemas"]["ProbeStepResult"][];
@@ -2715,6 +2830,13 @@ export interface components {
             /** Format: uuid */
             triggered_by: string;
         };
+        RunListResponse: {
+            has_more: boolean;
+            limit: number;
+            offset: number;
+            runs: components["schemas"]["Run"][];
+            total: number;
+        };
         RunPartition: {
             attempts: number;
             checkpoint?: unknown;
@@ -2790,7 +2912,21 @@ export interface components {
             purpose: string;
             /** Format: date-time */
             rotated_at?: string | null;
+            used_by: components["schemas"]["SecretUsageRef"][];
             version: number;
+        };
+        SecretUsageRef: {
+            /** Format: uuid */
+            resource_id: string;
+            resource_kind: string;
+            resource_name: string;
+        };
+        SensitivityRecommendationGroup: {
+            column_count: number;
+            items: components["schemas"]["RecommendedColumnRule"][];
+            label: components["schemas"]["ClassificationLabel"];
+            recommended_action: components["schemas"]["ColumnAction"];
+            v1_action: string;
         };
         SinkRecord: {
             config: unknown;
@@ -2825,6 +2961,19 @@ export interface components {
         };
         /** @enum {string} */
         SuggestionStatus: "pending" | "accepted" | "rejected" | "overridden";
+        /** @enum {string} */
+        TableMode: "de_identify" | "truncate";
+        TablePrivacySummary: {
+            at_risk_column_names: string[];
+            at_risk_columns: number;
+            included: boolean;
+            not_sensitive_columns: number;
+            protected_columns: number;
+            schema_name: string;
+            table_name: string;
+            table_ref: string;
+            total_columns: number;
+        };
         /** @enum {string} */
         TargetMode: "raw" | "lake";
         TestConnectionRequest: {
@@ -2938,6 +3087,12 @@ export interface components {
             description?: string | null;
             display_name?: string | null;
             permissions?: components["schemas"]["Permission"][] | null;
+        };
+        UpdateSecretRequest: {
+            kek_id?: string | null;
+            name?: string | null;
+            pqc_encrypted_secret?: components["schemas"]["PqcEncryptedEnvelope"] | null;
+            reason: string;
         };
         UpdateSinkRequest: {
             config?: unknown;
@@ -3075,6 +3230,8 @@ export interface operations {
                 limit?: number;
                 /** @description Zero-based starting offset into the ordered audit log (default 0) */
                 offset?: number;
+                /** @description Sort order for returned entries (`asc` oldest-first default, or `desc` newest-first) */
+                order?: "asc" | "desc";
                 /** @description Filter by exact actor user UUID */
                 actor_id?: string;
                 /** @description Filter by actor role (case-insensitive, e.g. admin, approver) */
@@ -4523,6 +4680,78 @@ export interface operations {
             };
         };
     };
+    listConnectionCredentialKeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretRef"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     listConnectionsOverview: {
         parameters: {
             query?: never;
@@ -5601,6 +5830,160 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["KeyMetadataResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    deleteKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteSecretResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    updateKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateSecretRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretRef"];
                 };
             };
             /** @description Unauthorized */
@@ -7739,6 +8122,92 @@ export interface operations {
             };
         };
     };
+    getPolicyPrivacySummary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PolicyPrivacySummaryRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PolicyPrivacySummaryResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Payload Too Large (privacy summary request body exceeds 1 MiB limit; empty body) */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     restorePolicy: {
         parameters: {
             query?: never;
@@ -8600,6 +9069,10 @@ export interface operations {
                 offset?: number;
                 /** @description Whether to hydrate full RunPartition rows on each returned run (default true). Pass false to return empty partitions arrays alongside partitions_total and partitions_completed. */
                 include_partitions?: boolean;
+                /** @description Inclusive lower bound UTC timestamp on started_at (RFC 3339) */
+                from?: string;
+                /** @description Inclusive upper bound UTC timestamp on started_at (RFC 3339) */
+                to?: string;
             };
             header?: never;
             path?: never;
@@ -8613,7 +9086,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Run"][];
+                    "application/json": components["schemas"]["RunListResponse"];
+                };
+            };
+            /** @description Invalid query parameter or date range (from > to) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Unauthorized */
@@ -8659,7 +9141,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Validation error */
+            /** @description Malformed query parameter (invalid UUID, RFC 3339 timestamp, boolean, or integer) */
             422: {
                 headers: {
                     [name: string]: unknown;

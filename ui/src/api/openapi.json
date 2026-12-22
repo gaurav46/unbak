@@ -819,6 +819,9 @@
               "null"
             ]
           },
+          "recommended_action": {
+            "type": "string"
+          },
           "score": {
             "type": "number"
           },
@@ -843,6 +846,7 @@
           "table_ref",
           "column_name",
           "suggested_label",
+          "recommended_action",
           "detector",
           "score",
           "evidence_hash",
@@ -1915,6 +1919,22 @@
         ],
         "type": "object"
       },
+      "DeleteSecretResponse": {
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "secret_id",
+          "deleted"
+        ],
+        "type": "object"
+      },
       "DeleteSinkResponse": {
         "properties": {
           "deleted": {
@@ -2712,6 +2732,13 @@
         ],
         "type": "object"
       },
+      "LookupTableMode": {
+        "enum": [
+          "full",
+          "referenced_only"
+        ],
+        "type": "string"
+      },
       "NotificationChannel": {
         "properties": {
           "created_at": {
@@ -3234,6 +3261,25 @@
         ],
         "type": "object"
       },
+      "PolicyCycleBreakEdge": {
+        "properties": {
+          "constraint_name": {
+            "type": "string"
+          },
+          "from_schema": {
+            "type": "string"
+          },
+          "from_table": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "from_schema",
+          "from_table",
+          "constraint_name"
+        ],
+        "type": "object"
+      },
       "PolicyDecisionResponse": {
         "properties": {
           "approval": {
@@ -3251,6 +3297,16 @@
       },
       "PolicyDefinition": {
         "properties": {
+          "subsetting": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicySubsettingConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "tables": {
             "items": {
               "$ref": "#/components/schemas/PolicyTableRule"
@@ -3372,6 +3428,110 @@
         ],
         "type": "object"
       },
+      "PolicyPrivacySummaryRequest": {
+        "properties": {
+          "definition": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicyDefinition"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "snapshot_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PolicyPrivacySummaryResponse": {
+        "properties": {
+          "at_risk_columns": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "at_risk_pct": {
+            "type": "number"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/PolicyEnvironment"
+          },
+          "not_sensitive_columns": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "not_sensitive_pct": {
+            "type": "number"
+          },
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "protected_columns": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "protected_pct": {
+            "type": "number"
+          },
+          "recommendation_groups": {
+            "items": {
+              "$ref": "#/components/schemas/SensitivityRecommendationGroup"
+            },
+            "type": "array"
+          },
+          "snapshot_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tables": {
+            "items": {
+              "$ref": "#/components/schemas/TablePrivacySummary"
+            },
+            "type": "array"
+          },
+          "total_columns": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_recommendations": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "policy_id",
+          "snapshot_id",
+          "environment",
+          "total_columns",
+          "at_risk_columns",
+          "protected_columns",
+          "not_sensitive_columns",
+          "at_risk_pct",
+          "protected_pct",
+          "not_sensitive_pct",
+          "tables",
+          "recommendation_groups",
+          "total_recommendations"
+        ],
+        "type": "object"
+      },
       "PolicyRowRule": {
         "properties": {
           "column_overrides": {
@@ -3395,6 +3555,46 @@
         },
         "type": "object"
       },
+      "PolicySubsettingConfig": {
+        "properties": {
+          "cycle_break_edges": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyCycleBreakEdge"
+            },
+            "type": "array"
+          },
+          "lookup_mode": {
+            "$ref": "#/components/schemas/LookupTableMode"
+          },
+          "root_predicate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sample_percent": {
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "seed_ref": {
+            "type": "string"
+          },
+          "target_schema": {
+            "type": "string"
+          },
+          "target_table": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_schema",
+          "target_table",
+          "sample_percent",
+          "seed_ref"
+        ],
+        "type": "object"
+      },
       "PolicyTableRule": {
         "properties": {
           "columns": {
@@ -3414,6 +3614,9 @@
               "string",
               "null"
             ]
+          },
+          "mode": {
+            "$ref": "#/components/schemas/TableMode"
           },
           "rows": {
             "items": {
@@ -3998,8 +4201,14 @@
           "role_updated",
           "role_deleted",
           "key_created",
+          "key_updated",
+          "key_deleted",
           "key_rotated",
-          "pqc_keys_rotated"
+          "pqc_keys_rotated",
+          "notification_channel_created",
+          "notification_channel_updated",
+          "notification_channel_deleted",
+          "notification_delivery_recorded"
         ],
         "type": "string"
       },
@@ -4049,6 +4258,83 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "RecommendedColumnRule": {
+        "properties": {
+          "column_name": {
+            "type": "string"
+          },
+          "confidence_score": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "current_action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ColumnAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "detector": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "$ref": "#/components/schemas/ClassificationLabel"
+          },
+          "label_source": {
+            "enum": [
+              "approved",
+              "suggested",
+              "policy"
+            ],
+            "type": "string"
+          },
+          "logical_type": {
+            "type": "string"
+          },
+          "rationale": {
+            "type": "string"
+          },
+          "recommended_action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "table_name": {
+            "type": "string"
+          },
+          "table_ref": {
+            "type": "string"
+          },
+          "v1_action": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_name",
+          "table_name",
+          "table_ref",
+          "column_name",
+          "logical_type",
+          "label",
+          "label_source",
+          "current_action",
+          "v1_action",
+          "recommended_action",
+          "detector",
+          "confidence_score",
+          "rationale"
+        ],
         "type": "object"
       },
       "ReportProbeProgressRequest": {
@@ -4508,6 +4794,39 @@
         ],
         "type": "object"
       },
+      "RunListResponse": {
+        "properties": {
+          "has_more": {
+            "type": "boolean"
+          },
+          "limit": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/Run"
+            },
+            "type": "array"
+          },
+          "total": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "runs",
+          "total",
+          "limit",
+          "offset",
+          "has_more"
+        ],
+        "type": "object"
+      },
       "RunPartition": {
         "properties": {
           "attempts": {
@@ -4808,6 +5127,12 @@
               "null"
             ]
           },
+          "used_by": {
+            "items": {
+              "$ref": "#/components/schemas/SecretUsageRef"
+            },
+            "type": "array"
+          },
           "version": {
             "minimum": 1,
             "type": "integer"
@@ -4820,7 +5145,59 @@
           "kek_id",
           "algorithm",
           "version",
-          "created_at"
+          "created_at",
+          "used_by"
+        ],
+        "type": "object"
+      },
+      "SecretUsageRef": {
+        "properties": {
+          "resource_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "resource_kind": {
+            "type": "string"
+          },
+          "resource_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "resource_kind",
+          "resource_id",
+          "resource_name"
+        ],
+        "type": "object"
+      },
+      "SensitivityRecommendationGroup": {
+        "properties": {
+          "column_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RecommendedColumnRule"
+            },
+            "type": "array"
+          },
+          "label": {
+            "$ref": "#/components/schemas/ClassificationLabel"
+          },
+          "recommended_action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "v1_action": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "v1_action",
+          "recommended_action",
+          "column_count",
+          "items"
         ],
         "type": "object"
       },
@@ -4943,6 +5320,63 @@
           "overridden"
         ],
         "type": "string"
+      },
+      "TableMode": {
+        "enum": [
+          "de_identify",
+          "truncate"
+        ],
+        "type": "string"
+      },
+      "TablePrivacySummary": {
+        "properties": {
+          "at_risk_column_names": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "at_risk_columns": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "included": {
+            "type": "boolean"
+          },
+          "not_sensitive_columns": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "protected_columns": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "table_name": {
+            "type": "string"
+          },
+          "table_ref": {
+            "type": "string"
+          },
+          "total_columns": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_name",
+          "table_name",
+          "table_ref",
+          "included",
+          "total_columns",
+          "at_risk_columns",
+          "protected_columns",
+          "not_sensitive_columns",
+          "at_risk_column_names"
+        ],
+        "type": "object"
       },
       "TargetMode": {
         "enum": [
@@ -5444,6 +5878,39 @@
         },
         "type": "object"
       },
+      "UpdateSecretRequest": {
+        "properties": {
+          "kek_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pqc_encrypted_secret": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PqcEncryptedEnvelope"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
       "UpdateSinkRequest": {
         "properties": {
           "config": {},
@@ -5802,6 +6269,20 @@
             "schema": {
               "minimum": 0,
               "type": "integer"
+            }
+          },
+          {
+            "description": "Sort order for returned entries (`asc` oldest-first default, or `desc` newest-first)",
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "default": "asc",
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "type": "string"
             }
           },
           {
@@ -7614,6 +8095,88 @@
         ]
       }
     },
+    "/api/connections/credential-keys": {
+      "get": {
+        "operationId": "listConnectionCredentialKeys",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/SecretRef"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List credential-purpose secret metadata references usable for source connections and target sinks (connections:manage or keys:read; metadata only per ADR 0008)",
+        "tags": [
+          "connections"
+        ]
+      }
+    },
     "/api/connections/overview": {
       "get": {
         "operationId": "listConnectionsOverview",
@@ -8922,6 +9485,194 @@
           }
         ],
         "summary": "Get active KEK metadata (keys:read or keys:manage; never exposes key bytes)",
+        "tags": [
+          "keys"
+        ]
+      }
+    },
+    "/api/keys/{id}": {
+      "delete": {
+        "operationId": "deleteKey",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteSecretResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete an unreferenced secret (keys:manage; returns 409 Conflict if referenced)",
+        "tags": [
+          "keys"
+        ]
+      },
+      "patch": {
+        "operationId": "updateKey",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSecretRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretRef"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Update an envelope-encrypted secret's name, KEK, or credential material in place (keys:manage)",
         "tags": [
           "keys"
         ]
@@ -11460,6 +12211,109 @@
         ]
       }
     },
+    "/api/policies/{id}/privacy-summary": {
+      "post": {
+        "operationId": "getPolicyPrivacySummary",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PolicyPrivacySummaryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyPrivacySummaryResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "413": {
+            "description": "Payload Too Large (privacy summary request body exceeds 1 MiB limit; empty body)"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Compute policy-wide Privacy Hub protection coverage counts, per-table risk counts, and grouped recommended column rules for a saved version or unsaved draft (catalog:read; never returns sample values)",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
     "/api/policies/{id}/restore": {
       "post": {
         "operationId": "restorePolicy",
@@ -12567,6 +13421,26 @@
               "default": true,
               "type": "boolean"
             }
+          },
+          {
+            "description": "Inclusive lower bound UTC timestamp on started_at (RFC 3339)",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inclusive upper bound UTC timestamp on started_at (RFC 3339)",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -12574,14 +13448,21 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/Run"
-                  },
-                  "type": "array"
+                  "$ref": "#/components/schemas/RunListResponse"
                 }
               }
             },
             "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid query parameter or date range (from > to)"
           },
           "401": {
             "content": {
@@ -12634,7 +13515,7 @@
                 }
               }
             },
-            "description": "Validation error"
+            "description": "Malformed query parameter (invalid UUID, RFC 3339 timestamp, boolean, or integer)"
           }
         },
         "security": [
@@ -12642,7 +13523,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List historical and active pipeline runs sorted newest first with optional filters",
+        "summary": "List historical and active pipeline runs sorted newest first with optional filters and pagination metadata",
         "tags": [
           "runs"
         ]

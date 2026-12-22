@@ -86,6 +86,7 @@ async fn setup_bench_pipeline(store: &InMemoryStore) -> (AuthUser, Pipeline) {
     let tables = vec![PolicyTableRule {
         schema_name: "dbo".to_owned(),
         table_name: "events".to_owned(),
+        mode: unbak_server::models::TableMode::DeIdentify,
         entity_type: None,
         entity_key_column: None,
         columns: vec![PolicyColumnRule {
@@ -104,7 +105,10 @@ async fn setup_bench_pipeline(store: &InMemoryStore) -> (AuthUser, Pipeline) {
             &steward,
             policy.id,
             CreatePolicyVersionRequest {
-                definition: PolicyDefinition { tables },
+                definition: PolicyDefinition {
+                    tables,
+                    subsetting: None,
+                },
             },
         )
         .await

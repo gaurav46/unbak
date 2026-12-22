@@ -44,38 +44,40 @@ use crate::models::{
     CreateSinkRequest, CreateTransformPresetRequest, CreateUserRequest,
     DeleteClassificationRulePackResponse, DeleteConnectionResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
-    DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
-    DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest,
-    HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest, KeyMetadataResponse,
-    LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
-    LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LineageEdge, LoginRequest,
-    LoginResponse, LogoutResponse, NotificationChannel, NotificationDelivery, PartitionStatus,
-    Permission, PermissionInfo, Pipeline, PipelineScheduleStatus, Policy, PolicyDecisionResponse,
-    PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepStatus, ReportProbeProgressRequest, ResetPasswordRequest, ResolveSchemaChangeRequest,
+    DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
+    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
+    FailProbeJobRequest, HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    KeyMetadataResponse, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse,
+    LeasePartitionRequest, LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse,
+    LineageEdge, LoginRequest, LoginResponse, LogoutResponse, NotificationChannel,
+    NotificationDelivery, PartitionStatus, Permission, PermissionInfo, Pipeline,
+    PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
+    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
+    ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepStatus,
+    ReportProbeProgressRequest, ResetPasswordRequest, ResolveSchemaChangeRequest,
     RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
     RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
-    RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SinkRecord, SourceSnapshot, StartRunRequest, TestConnectionRequest, TestSinkRequest,
-    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest,
-    UserProfile,
+    RunListResponse, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
+    SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
+    TestConnectionRequest, TestSinkRequest, TransformPresetRecord, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::notifications::{
-    NotificationDispatcherConfig, replay_notification_delivery, send_test_notification,
+    NotificationDispatcherConfig, publish_delivery_recorded_event, replay_notification_delivery,
+    send_test_notification,
 };
 use crate::openapi::build_openapi_spec;
 use crate::probes::{
-    ProbePolicy, finalize_response_with_meta, partial_timeout_response,
-    preflight_connection_probe_for_user, preflight_sink_probe_for_user,
+    ProbePolicy, finalize_response_with_meta, partial_leased_timeout_response,
+    partial_timeout_response, preflight_connection_probe_for_user, preflight_sink_probe_for_user,
 };
 use crate::store::{
-    AuditListParams, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MetadataStore,
+    AuditListParams, AuditSortOrder, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MetadataStore,
     PipelineListParams, RunListParams, SchemaChangeListParams, extract_secret_target_binding,
-    validate_password_strength,
+    is_allowed_credential_secret_purpose, validate_password_strength,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -89,6 +91,9 @@ pub const LOGIN_MAX_BODY_BYTES: usize = 16 * 1024;
 
 /// Maximum JSON request body size accepted by `POST /api/policies/{id}/preview`.
 pub const PREVIEW_MAX_BODY_BYTES: usize = 128 * 1024;
+
+/// Maximum JSON request body size accepted by `POST /api/policies/{id}/privacy-summary` (1 MiB).
+pub const PRIVACY_SUMMARY_MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// Maximum request body size accepted by `POST /api/crypto/pqc-challenge` (1 KiB).
 ///
@@ -441,6 +446,18 @@ pub fn build_router(mut state: AppState) -> Router {
             state.request_timeout,
         ));
 
+    let privacy_summary_route = Router::new()
+        .route(
+            "/api/policies/{id}/privacy-summary",
+            post(policy_privacy_summary),
+        )
+        .layer(DefaultBodyLimit::max(PRIVACY_SUMMARY_MAX_BODY_BYTES))
+        .layer(RequestBodyLimitLayer::new(PRIVACY_SUMMARY_MAX_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            state.request_timeout,
+        ));
+
     let pqc_challenge_route = Router::new()
         .route("/api/crypto/pqc-challenge", post(issue_pqc_challenge))
         .layer(DefaultBodyLimit::max(PQC_CHALLENGE_MAX_BODY_BYTES))
@@ -474,6 +491,10 @@ pub fn build_router(mut state: AppState) -> Router {
             get(list_connections).post(create_connection),
         )
         .route("/api/connections/overview", get(list_connections_overview))
+        .route(
+            "/api/connections/credential-keys",
+            get(list_connection_credential_keys),
+        )
         .route("/api/connections/test", post(test_connection_draft))
         .route(
             "/api/connections/{id}",
@@ -610,6 +631,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/worker/probes/{job_id}/fail", post(fail_probe_job))
         .route("/api/keys", get(list_keys).post(create_key))
         .route("/api/keys/metadata", get(get_key_metadata))
+        .route("/api/keys/{id}", patch(update_key).delete(delete_key))
         .route("/api/keys/{id}/rotate", post(rotate_key))
         .route("/api/lake/{sink}/duckdb.sql", get(get_lake_duckdb_views))
         .route("/api/audit", get(list_audit))
@@ -644,6 +666,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .merge(login_route)
         .merge(auth_tokens_route)
         .merge(preview_route)
+        .merge(privacy_summary_route)
         .merge(pqc_challenge_route)
         .merge(http_routes)
         .merge(ws_routes)
@@ -1352,15 +1375,17 @@ async fn dispatch_and_wait_probe(
     );
 
     let deadline = tokio::time::Instant::now() + state.probe_long_poll_timeout;
+    let mut latest_job: Option<ProbeJob> = None;
     loop {
-        if let Ok(current) = state.store.get_probe_job(job_id).await
-            && matches!(
+        if let Ok(current) = state.store.get_probe_job(job_id).await {
+            if matches!(
                 current.status,
                 ProbeJobStatus::Completed | ProbeJobStatus::Failed
-            )
-            && let Some(result) = current.result
-        {
-            return Ok(result);
+            ) && let Some(result) = current.result
+            {
+                return Ok(result);
+            }
+            latest_job = Some(current);
         }
 
         let now = tokio::time::Instant::now();
@@ -1373,6 +1398,25 @@ async fn dispatch_and_wait_probe(
             Ok(Ok(_)) => continue,
             Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
             Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
+        }
+    }
+
+    let current_job = state.store.get_probe_job(job_id).await.ok().or(latest_job);
+    if let Some(current) = current_job {
+        if matches!(
+            current.status,
+            ProbeJobStatus::Completed | ProbeJobStatus::Failed
+        ) && let Some(result) = current.result
+        {
+            return Ok(result);
+        }
+        if current.status == ProbeJobStatus::Leased {
+            return Ok(partial_leased_timeout_response(
+                current,
+                preflight.steps,
+                target.target_kind,
+                started,
+            ));
         }
     }
 
@@ -2491,6 +2535,21 @@ async fn preview_policy_columns(
     Ok(Json(resp))
 }
 
+async fn policy_privacy_summary(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<crate::models::PolicyPrivacySummaryRequest>,
+) -> Result<Json<crate::models::PolicyPrivacySummaryResponse>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(
+        state
+            .store
+            .compute_policy_privacy_summary(policy_id, &req)
+            .await?,
+    ))
+}
+
 #[derive(Debug, Deserialize)]
 struct PipelineListQuery {
     q: Option<String>,
@@ -2732,13 +2791,15 @@ struct RunListQuery {
     limit: Option<usize>,
     offset: Option<usize>,
     include_partitions: Option<bool>,
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
 }
 
 async fn list_runs(
     user: AuthUser,
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<RunListQuery>,
-) -> Result<Json<Vec<Run>>> {
+) -> Result<Json<RunListResponse>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(
         state
@@ -2749,6 +2810,8 @@ async fn list_runs(
                 limit: query.limit,
                 offset: query.offset,
                 include_partitions: query.include_partitions,
+                from: query.from,
+                to: query.to,
             })
             .await?,
     ))
@@ -3243,6 +3306,27 @@ async fn list_keys(user: AuthUser, State(state): State<AppState>) -> Result<Json
     Ok(Json(state.store.list_secrets().await?))
 }
 
+async fn list_connection_credential_keys(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<SecretRef>>> {
+    if !user.has_permission(Permission::ConnectionsManage)
+        && !user.has_permission(Permission::KeysRead)
+    {
+        return Err(ServerError::Forbidden(
+            "endpoint requires permission `connections:manage` or `keys:read`".to_owned(),
+        ));
+    }
+    let keys = state
+        .store
+        .list_secrets()
+        .await?
+        .into_iter()
+        .filter(|secret| is_allowed_credential_secret_purpose(&secret.purpose))
+        .collect();
+    Ok(Json(keys))
+}
+
 async fn create_key(
     user: AuthUser,
     State(state): State<AppState>,
@@ -3265,6 +3349,55 @@ async fn create_key(
         EventSeverity::Success,
     );
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_key(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(secret_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateSecretRequest>,
+) -> Result<Json<SecretRef>> {
+    user.require_permission(Permission::KeysManage)?;
+    let updated = state.store.update_secret(&user, secret_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::KeyUpdated,
+        "secret",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated envelope key \"{}\" (v{})",
+            user.profile.username, updated.name, updated.version
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
+async fn delete_key(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(secret_id): ApiPath<Uuid>,
+) -> Result<Json<DeleteSecretResponse>> {
+    user.require_permission(Permission::KeysManage)?;
+    let deleted = state.store.delete_secret(&user, secret_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::KeyDeleted,
+        "secret",
+        secret_id.to_string(),
+        None,
+        format!(
+            "{} deleted envelope key {}",
+            user.profile.username, secret_id
+        ),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(deleted))
 }
 
 async fn rotate_key(
@@ -3315,6 +3448,7 @@ async fn get_lake_duckdb_views(
 struct AuditListQuery {
     limit: Option<usize>,
     offset: Option<usize>,
+    order: Option<String>,
     actor_id: Option<Uuid>,
     actor_role: Option<String>,
     action: Option<String>,
@@ -3330,12 +3464,25 @@ async fn list_audit(
     ApiQuery(query): ApiQuery<AuditListQuery>,
 ) -> Result<Json<AuditListResponse>> {
     user.require_permission(Permission::AuditRead)?;
+    let order = match query.order.as_deref() {
+        None => AuditSortOrder::Asc,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "asc" => AuditSortOrder::Asc,
+            "desc" => AuditSortOrder::Desc,
+            _ => {
+                return Err(ServerError::BadRequest(
+                    "unsupported audit sort order; expected `asc` or `desc`".to_owned(),
+                ));
+            }
+        },
+    };
     Ok(Json(
         state
             .store
             .list_audit(AuditListParams {
                 limit: query.limit,
                 offset: query.offset,
+                order,
                 actor_id: query.actor_id,
                 actor_role: query.actor_role,
                 action: query.action,
@@ -3537,6 +3684,7 @@ async fn export_audit(
     let params = AuditListParams {
         limit: query.limit,
         offset: Some(0),
+        order: AuditSortOrder::Asc,
         actor_id: query.actor_id,
         actor_role: query.actor_role,
         action: query.action,
@@ -3694,6 +3842,22 @@ async fn create_notification_channel(
 ) -> Result<(StatusCode, Json<NotificationChannel>)> {
     user.require_permission(Permission::NotificationsManage)?;
     let created = state.store.create_notification_channel(&user, req).await?;
+    state.events.publish(RealtimeEventDraft {
+        kind: RealtimeEventKind::NotificationChannelCreated,
+        actor_id: Some(user.id()),
+        actor_username: user.profile.username.clone(),
+        actor_role: user.primary_role_label(),
+        resource_kind: "notification_channel".to_owned(),
+        resource_id: created.id.to_string(),
+        parent_id: None,
+        route_context: None,
+        summary: format!(
+            "{} created alert channel {}",
+            user.profile.username, created.id
+        ),
+        affected_user_ids: None,
+        severity: EventSeverity::Success,
+    });
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -3708,6 +3872,22 @@ async fn update_notification_channel(
         .store
         .update_notification_channel(&user, channel_id, req)
         .await?;
+    state.events.publish(RealtimeEventDraft {
+        kind: RealtimeEventKind::NotificationChannelUpdated,
+        actor_id: Some(user.id()),
+        actor_username: user.profile.username.clone(),
+        actor_role: user.primary_role_label(),
+        resource_kind: "notification_channel".to_owned(),
+        resource_id: updated.id.to_string(),
+        parent_id: None,
+        route_context: None,
+        summary: format!(
+            "{} updated alert channel {}",
+            user.profile.username, updated.id
+        ),
+        affected_user_ids: None,
+        severity: EventSeverity::Info,
+    });
     Ok(Json(updated))
 }
 
@@ -3721,6 +3901,22 @@ async fn delete_notification_channel(
         .store
         .delete_notification_channel(&user, channel_id)
         .await?;
+    state.events.publish(RealtimeEventDraft {
+        kind: RealtimeEventKind::NotificationChannelDeleted,
+        actor_id: Some(user.id()),
+        actor_username: user.profile.username.clone(),
+        actor_role: user.primary_role_label(),
+        resource_kind: "notification_channel".to_owned(),
+        resource_id: deleted.id.to_string(),
+        parent_id: None,
+        route_context: None,
+        summary: format!(
+            "{} deleted alert channel {}",
+            user.profile.username, deleted.id
+        ),
+        affected_user_ids: None,
+        severity: EventSeverity::Warning,
+    });
     Ok(Json(deleted))
 }
 
@@ -3747,6 +3943,13 @@ async fn test_notification_channel(
         NotificationDispatcherConfig::production(state.probe_policy),
     )
     .await;
+    publish_delivery_recorded_event(
+        &state.events,
+        &delivery,
+        Some(user.id()),
+        user.profile.username.clone(),
+        user.primary_role_label(),
+    );
     Ok(Json(delivery))
 }
 
@@ -3788,6 +3991,13 @@ async fn retry_notification_delivery(
         NotificationDispatcherConfig::production(state.probe_policy),
     )
     .await?;
+    publish_delivery_recorded_event(
+        &state.events,
+        &replayed,
+        Some(user.id()),
+        user.profile.username.clone(),
+        user.primary_role_label(),
+    );
     state
         .store
         .append_audit(AuditEvent {

@@ -649,11 +649,16 @@ fn collect_compiler_warnings(
     };
 
     let spec = PolicySpec {
+        subsetting: None,
         id: ctx.policy_id.to_string(),
         version: 0,
         state: PolicyState::Draft,
         environment: env,
         tables: vec![TablePolicy {
+            mode: match table_rule.mode {
+                crate::models::TableMode::DeIdentify => unbak_policy::TableMode::DeIdentify,
+                crate::models::TableMode::Truncate => unbak_policy::TableMode::Truncate,
+            },
             table: table_id,
             entity_binding,
             extra_entity_keys: BTreeMap::new(),
@@ -1439,6 +1444,7 @@ mod tests {
         let req = PolicyPreviewRequest {
             snapshot_id: ctx.snapshot_id,
             table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -1543,6 +1549,7 @@ mod tests {
             let req = PolicyPreviewRequest {
                 snapshot_id: ctx.snapshot_id,
                 table_rule: PolicyTableRule {
+                    mode: crate::models::TableMode::DeIdentify,
                     schema_name: "dbo".to_owned(),
                     table_name: "Patients".to_owned(),
                     entity_type: Some("patient".to_owned()),
@@ -1602,6 +1609,7 @@ mod tests {
         let warn_req = PolicyPreviewRequest {
             snapshot_id: ctx.snapshot_id,
             table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -1647,6 +1655,7 @@ mod tests {
         let req = PolicyPreviewRequest {
             snapshot_id: ctx.snapshot_id,
             table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: None,
@@ -1678,6 +1687,7 @@ mod tests {
         let req = PolicyPreviewRequest {
             snapshot_id: ctx.snapshot_id,
             table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -1727,6 +1737,7 @@ mod tests {
             let req = PolicyPreviewRequest {
                 snapshot_id: ctx.snapshot_id,
                 table_rule: PolicyTableRule {
+                    mode: crate::models::TableMode::DeIdentify,
                     schema_name: "dbo".to_owned(),
                     table_name: "Patients".to_owned(),
                     entity_type: Some("patient".to_owned()),
@@ -1802,6 +1813,7 @@ mod tests {
         let too_many = PolicyPreviewRequest {
             snapshot_id: None,
             table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
                 schema_name: "dbo".to_owned(),
                 table_name: "Wide".to_owned(),
                 entity_type: None,
@@ -1821,6 +1833,7 @@ mod tests {
         let dup = PolicyPreviewRequest {
             snapshot_id: None,
             table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
                 schema_name: "dbo".to_owned(),
                 table_name: "Dup".to_owned(),
                 entity_type: None,
@@ -1838,6 +1851,7 @@ mod tests {
         let empty_col = PolicyPreviewRequest {
             snapshot_id: None,
             table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
                 schema_name: "dbo".to_owned(),
                 table_name: "Empty".to_owned(),
                 entity_type: None,
@@ -1855,6 +1869,7 @@ mod tests {
         let long_reason = PolicyPreviewRequest {
             snapshot_id: None,
             table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: None,

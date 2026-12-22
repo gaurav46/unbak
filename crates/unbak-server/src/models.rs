@@ -944,6 +944,17 @@ pub struct LogoutResponse {
     pub logged_out: bool,
 }
 
+/// Resource referencing an envelope-encrypted secret (computed on read; never contains plaintext).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecretUsageRef {
+    /// Dependent resource kind (`"connection"` or `"sink"`).
+    pub resource_kind: String,
+    /// Dependent resource identifier.
+    pub resource_id: Uuid,
+    /// Dependent resource human-readable name.
+    pub resource_name: String,
+}
+
 /// Envelope-encrypted secret reference returned by APIs (ADR 0008 — NEVER contains plaintext).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SecretRef {
@@ -965,6 +976,9 @@ pub struct SecretRef {
     pub created_at: Timestamp,
     /// Last rotation timestamp, if rotated.
     pub rotated_at: Option<Timestamp>,
+    /// Dependent connections and sinks currently referencing this secret.
+    #[serde(default)]
+    pub used_by: Vec<SecretUsageRef>,
 }
 
 /// Non-sensitive KEK metadata returned by `GET /api/keys/metadata` (ADR 0008).
@@ -1020,6 +1034,52 @@ impl fmt::Debug for CreateSecretRequest {
             )
             .finish()
     }
+}
+
+/// Request body for `PATCH /api/keys/{id}` to update a secret's logical name, KEK, or credential value.
+///
+/// Custom [`fmt::Debug`] redacts `pqc_encrypted_secret` payload bytes (ADR 0008).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct UpdateSecretRequest {
+    /// Optional updated logical secret name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional target KEK identifier used to wrap the DEK.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kek_id: Option<String>,
+    /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated replacement credential sealed in
+    /// the browser against `GET /api/crypto/pqc-keys` (`credential_kem`) using a single-use
+    /// challenge from `POST /api/crypto/pqc-challenge` with AAD
+    /// `keys.update:<secret_id>:<purpose>:<challenge>`.
+    ///
+    /// Rejected for server-generated key purposes (`tokenization`, `date_shift`, `fake_seed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_encrypted_secret: Option<PqcEncryptedEnvelope>,
+    /// Human-readable audit reason for this update.
+    pub reason: String,
+}
+
+impl fmt::Debug for UpdateSecretRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateSecretRequest")
+            .field("name", &self.name)
+            .field("kek_id", &self.kek_id)
+            .field(
+                "pqc_encrypted_secret",
+                &self.pqc_encrypted_secret.as_ref().map(|e| &e.key_id),
+            )
+            .field("reason", &self.reason)
+            .finish()
+    }
+}
+
+/// Response returned by `DELETE /api/keys/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteSecretResponse {
+    /// Deleted secret ID.
+    pub secret_id: Uuid,
+    /// Always `true`.
+    pub deleted: bool,
 }
 
 /// Request body for `POST /api/keys/{id}/rotate`.
@@ -1607,6 +1667,8 @@ pub struct ClassificationSuggestion {
     pub column_name: String,
     /// Suggested sensitivity label.
     pub suggested_label: ClassificationLabel,
+    /// Recommended v1 policy action from `unbak_classify::recommended_v1_action`.
+    pub recommended_action: String,
     /// Detector or profiler name.
     pub detector: String,
     /// Confidence score in `[0.0, 1.0]`.
@@ -2090,6 +2152,61 @@ pub struct PolicyRowRule {
     pub column_overrides: BTreeMap<String, ColumnAction>,
 }
 
+/// Table execution mode within a [`PolicyTableRule`].
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TableMode {
+    /// Read, filter, and de-identify rows according to column and row rules (default).
+    #[default]
+    DeIdentify,
+    /// Skip source row scanning and emit an empty table matching the allow-listed output schema.
+    Truncate,
+}
+
+/// Strategy for upstream lookup tables referenced by subsetted tables.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LookupTableMode {
+    /// Retain all rows in upstream lookup tables (default reference mode).
+    #[default]
+    Full,
+    /// Retain only rows whose referenced key is matched by kept child rows.
+    ReferencedOnly,
+}
+
+/// Steward-confirmed foreign-key edge ignored to break a cycle during subsetting.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyCycleBreakEdge {
+    /// Referencing (child) schema name.
+    pub from_schema: String,
+    /// Referencing (child) table name.
+    pub from_table: String,
+    /// Foreign-key constraint name on `from_schema.from_table`.
+    pub constraint_name: String,
+}
+
+/// Policy-level FK-graph percentage subsetting configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicySubsettingConfig {
+    /// Target root table schema name.
+    pub target_schema: String,
+    /// Target root table name.
+    pub target_table: String,
+    /// Deterministic sample percentage in `1..=100`.
+    pub sample_percent: u8,
+    /// Optional root filter predicate applied before percentage sampling.
+    #[serde(default)]
+    pub root_predicate: Option<String>,
+    /// Deterministic seed reference controlling row-hash membership across retries and workers.
+    pub seed_ref: String,
+    /// Strategy for upstream lookup tables referenced by subsetted tables.
+    #[serde(default)]
+    pub lookup_mode: LookupTableMode,
+    /// Steward-confirmed foreign-key edges excluded to break cyclic foreign-key references.
+    #[serde(default)]
+    pub cycle_break_edges: Vec<PolicyCycleBreakEdge>,
+}
+
 /// Table selection and transformation rules within a policy definition.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyTableRule {
@@ -2097,6 +2214,9 @@ pub struct PolicyTableRule {
     pub schema_name: String,
     /// Source table name.
     pub table_name: String,
+    /// Table execution mode (`de_identify` by default, or `truncate` for schema-only zero rows).
+    #[serde(default)]
+    pub mode: TableMode,
     /// Optional primary entity type name.
     pub entity_type: Option<String>,
     /// Optional entity key column name.
@@ -2113,6 +2233,9 @@ pub struct PolicyTableRule {
 pub struct PolicyDefinition {
     /// Selected tables and column/row rules (must be non-empty).
     pub tables: Vec<PolicyTableRule>,
+    /// Optional policy-level FK-graph percentage subsetting configuration.
+    #[serde(default)]
+    pub subsetting: Option<PolicySubsettingConfig>,
 }
 
 /// Lifecycle state of an immutable [`PolicyVersion`].
@@ -2468,6 +2591,123 @@ pub struct PolicyPreviewResponse {
     pub columns: Vec<ColumnPreviewResult>,
     /// Hash-chained audit entry ID recorded when `use_unmasked` accessed stored unmasked samples.
     pub audit_entry_id: Option<Uuid>,
+}
+
+/// Request body for `POST /api/policies/{id}/privacy-summary`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyPrivacySummaryRequest {
+    /// Optional unsaved draft policy definition to evaluate instead of a saved policy version.
+    #[serde(default)]
+    pub definition: Option<PolicyDefinition>,
+    /// Optional snapshot ID override (defaults to the latest discovered snapshot for the policy connection).
+    #[serde(default)]
+    pub snapshot_id: Option<Uuid>,
+    /// Optional saved policy version number to evaluate when `definition` is omitted (defaults to latest version).
+    #[serde(default)]
+    pub version: Option<u32>,
+}
+
+/// Per-table protection coverage breakdown returned by `POST /api/policies/{id}/privacy-summary`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TablePrivacySummary {
+    /// Source schema name (for example `"dbo"`).
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Schema-qualified table reference (`"schema.table"`).
+    pub table_ref: String,
+    /// Whether the table is currently included in the policy allow-list.
+    pub included: bool,
+    /// Total catalog columns in the table.
+    pub total_columns: u32,
+    /// Number of sensitive columns left on `keep` or missing in this included table.
+    pub at_risk_columns: u32,
+    /// Number of sensitive columns protected by a non-`keep` action (or excluded table).
+    pub protected_columns: u32,
+    /// Number of public or unclassified columns.
+    pub not_sensitive_columns: u32,
+    /// Column names currently At-Risk in this table.
+    pub at_risk_column_names: Vec<String>,
+}
+
+/// A single recommended column rule for an unprotected sensitive column.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RecommendedColumnRule {
+    /// Source schema name.
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Schema-qualified table reference (`"schema.table"`).
+    pub table_ref: String,
+    /// Column name.
+    pub column_name: String,
+    /// Canonical `unbak-types` logical type string.
+    pub logical_type: String,
+    /// Effective sensitivity classification label.
+    pub label: ClassificationLabel,
+    /// Provenance of the effective label (`"approved"`, `"suggested"`, or `"policy"`).
+    pub label_source: String,
+    /// Current active policy action (`None` if column rule is missing, `Some(ColumnAction::Keep)` if kept).
+    pub current_action: Option<ColumnAction>,
+    /// Canonical v1 recommendation category from `unbak_classify::recommended_v1_action`.
+    pub v1_action: String,
+    /// Concrete proposed [`ColumnAction`] resolved for this column's type and policy environment.
+    pub recommended_action: ColumnAction,
+    /// Detector or profiler identifier when backed by a classification suggestion.
+    pub detector: Option<String>,
+    /// Detector confidence score in `[0.0, 1.0]`, if backed by a classification suggestion.
+    pub confidence_score: Option<f64>,
+    /// Non-sensitive human-readable rationale explaining the proposed action.
+    pub rationale: String,
+}
+
+/// Group of recommended column rules sharing a sensitivity label.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SensitivityRecommendationGroup {
+    /// Sensitivity label shared by all items in this group.
+    pub label: ClassificationLabel,
+    /// Canonical v1 recommendation category from `unbak_classify::recommended_v1_action`.
+    pub v1_action: String,
+    /// Default concrete [`ColumnAction`] for this group.
+    pub recommended_action: ColumnAction,
+    /// Number of recommended columns in this group.
+    pub column_count: u32,
+    /// Individual recommended column rules sorted by `(table_ref, column_name)`.
+    pub items: Vec<RecommendedColumnRule>,
+}
+
+/// Policy-wide Privacy Hub coverage summary and grouped rule recommendations returned by
+/// `POST /api/policies/{id}/privacy-summary`.
+///
+/// Never contains raw or unmasked sample cell values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PolicyPrivacySummaryResponse {
+    /// Target policy ID.
+    pub policy_id: Uuid,
+    /// Resolved snapshot ID used for catalog metadata and classifications, if any.
+    pub snapshot_id: Option<Uuid>,
+    /// Policy environment governing action recommendations.
+    pub environment: PolicyEnvironment,
+    /// Total catalog columns evaluated across the resolved snapshot.
+    pub total_columns: u32,
+    /// Sensitive columns in included tables with action `keep` or missing rule.
+    pub at_risk_columns: u32,
+    /// Sensitive columns protected by a non-`keep` action or excluded table.
+    pub protected_columns: u32,
+    /// Public or unclassified columns.
+    pub not_sensitive_columns: u32,
+    /// Percentage of total columns currently At-Risk (`0.0..=100.0`).
+    pub at_risk_pct: f64,
+    /// Percentage of total columns currently Protected (`0.0..=100.0`).
+    pub protected_pct: f64,
+    /// Percentage of total columns that are Not Sensitive (`0.0..=100.0`).
+    pub not_sensitive_pct: f64,
+    /// Per-table protection coverage breakdown.
+    pub tables: Vec<TablePrivacySummary>,
+    /// Unprotected sensitive column recommendations grouped by sensitivity label.
+    pub recommendation_groups: Vec<SensitivityRecommendationGroup>,
+    /// Total count of recommended column rules across all groups.
+    pub total_recommendations: u32,
 }
 
 /// Pipeline schema-drift execution gate policy.
@@ -2875,6 +3115,25 @@ pub struct Run {
     pub partitions_completed: u32,
     /// Partition rows belonging to this run.
     pub partitions: Vec<RunPartition>,
+}
+
+/// Paginated response returned by `GET /api/runs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunListResponse {
+    /// Runs for the requested page, ordered newest first (`started_at DESC, id DESC`).
+    pub runs: Vec<Run>,
+    /// Total number of runs matching the active filters prior to pagination.
+    #[serde(default)]
+    pub total: u64,
+    /// Effective page size limit applied to this response.
+    #[serde(default)]
+    pub limit: u64,
+    /// Zero-based starting offset applied to this response.
+    #[serde(default)]
+    pub offset: u64,
+    /// Whether additional matching runs exist beyond `offset + runs.len()`.
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 /// Request body for `POST /api/pipelines/{id}/runs`.

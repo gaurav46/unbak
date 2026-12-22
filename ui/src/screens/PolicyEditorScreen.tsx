@@ -45,6 +45,7 @@ import {
   useCreatePolicyVersion,
   useKeys,
   usePolicies,
+  usePolicyPrivacySummary,
   usePolicyVersion,
   usePolicyVersions,
   useRestorePolicy,
@@ -64,9 +65,11 @@ import type {
   PolicyDefinition,
   PolicyEnvironment,
   PolicyRowRule,
+  PolicySubsettingConfig,
   PolicyTableRule,
   PolicyVersion,
   SchemaChange,
+  TableMode,
   TargetMode,
   TransformPresetRecord,
 } from '../api/types';
@@ -98,11 +101,17 @@ import { PermissionNotice } from '../components/PermissionNotice';
 import { PolicyDiffTable } from '../components/PolicyDiffTable';
 import { PolicyVersionHistoryDrawer } from '../components/PolicyVersionHistoryDrawer';
 import { PreSubmitDiffDialog } from '../components/PreSubmitDiffDialog';
+import { PrivacyHubSummaryStrip } from '../components/PrivacyHubSummaryStrip';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import {
+  RecommendedRulesDrawer,
+  type AppliedRecommendedRule,
+} from '../components/RecommendedRulesDrawer';
 import { formatChangeKindLabel, SchemaDriftInlineBadge } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { StageHandoffBar } from '../components/StageHandoffBar';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
+import { SubsettingPanel } from '../components/SubsettingPanel';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
@@ -137,7 +146,7 @@ import {
 } from '../lib/policyJson';
 import { formatActorName, formatClassificationLabel } from '../lib/presentation';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
-import type { AppRoute } from '../lib/router';
+import type { AppRoute, PolicyPanel } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import {
   actionSupportsKeyName,
@@ -185,8 +194,10 @@ export type PolicyDirtyGuard = WorkspaceDirtyGuard;
 export interface PolicyEditorScreenProps {
   selectedPolicyId?: string | null;
   selectedTable?: string | null;
+  initialPanel?: PolicyPanel | null;
   onSelectPolicy?: (policyId: string) => void;
   onSelectTable?: (policyId: string, tableKey: string | null) => void;
+  onConsumePanel?: () => void;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   onRequestNavigation?: RequestNavigation;
   onOpenKeys?: () => void;
@@ -197,8 +208,10 @@ export interface PolicyEditorScreenProps {
 export function PolicyEditorScreen({
   selectedPolicyId: routePolicyId = null,
   selectedTable = null,
+  initialPanel = null,
   onSelectPolicy,
   onSelectTable,
+  onConsumePanel,
   onRegisterDirtyGuard,
   onRequestNavigation,
   onOpenKeys,
@@ -446,6 +459,8 @@ export function PolicyEditorScreen({
               routeTable={selectedTable}
               onSelectPolicy={handleSelectPolicy}
               onSelectTable={onSelectTable}
+              initialPanel={initialPanel}
+              onConsumePanel={onConsumePanel}
               onRegisterDirtyGuard={onRegisterDirtyGuard}
               onOpenKeys={onOpenKeys}
               onNavigate={onNavigate}
@@ -728,8 +743,10 @@ function CreatePolicyForm({
 interface PolicyVersionEditorProps {
   policy: Policy;
   routeTable: string | null;
+  initialPanel?: PolicyPanel | null;
   onSelectPolicy?: (policyId: string) => void;
   onSelectTable?: (policyId: string, tableKey: string | null) => void;
+  onConsumePanel?: () => void;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   onOpenKeys?: () => void;
   onNavigate?: (route: AppRoute) => boolean;
@@ -741,14 +758,17 @@ interface PolicyVersionEditorProps {
 function PolicyVersionEditor({
   policy,
   routeTable,
+  initialPanel = null,
   onSelectPolicy,
   onSelectTable,
+  onConsumePanel,
   onRegisterDirtyGuard,
   onOpenKeys,
   onNavigate,
   onScreenMessage,
 }: PolicyVersionEditorProps) {
   const user = useCurrentUser();
+  const announce = useLiveAnnounce();
   const { hasPermission } = useSession();
   const canAuthor = hasPermission('policies:author');
   const isArchived = Boolean(policy.archived_at);
@@ -996,20 +1016,96 @@ function PolicyVersionEditor({
   }, [dirty]);
 
   const editable = canAuthor && !isViewingHistory && !isArchived;
+  const [atRiskOnly, setAtRiskOnly] = useState(false);
+  const [recommendationsOpen, setRecommendationsOpen] = useState(false);
+  const [recommendationsOpenKey, setRecommendationsOpenKey] = useState(0);
+  const [panelDismissed, setPanelDismissed] = useState(false);
+
+  const privacySummaryRequest = useMemo(() => {
+    if (isViewingHistory) {
+      return {
+        version: viewedVersionNumber,
+        definition: viewedVersion?.definition,
+        snapshot_id: snapshot?.id ?? null,
+      };
+    }
+    const resolvedDef = dirty ? draft : latest?.definition;
+    return {
+      ...(resolvedDef ? { definition: resolvedDef } : {}),
+      snapshot_id: snapshot?.id ?? null,
+    };
+  }, [
+    isViewingHistory,
+    viewedVersionNumber,
+    viewedVersion?.definition,
+    dirty,
+    draft,
+    latest?.definition,
+    snapshot?.id,
+  ]);
+  const privacySummaryQuery = usePolicyPrivacySummary(policy.id, privacySummaryRequest);
+  const privacySummary = privacySummaryQuery.data;
+
+  const tablePrivacyByRef = useMemo(() => {
+    const map = new Map<string, { atRisk: number; atRiskColumns: ReadonlySet<string> }>();
+    for (const tbl of privacySummary?.tables ?? []) {
+      map.set(tbl.table_ref, {
+        atRisk: tbl.at_risk_columns,
+        atRiskColumns: new Set(tbl.at_risk_column_names),
+      });
+    }
+    return map;
+  }, [privacySummary]);
+
+  const effectiveRecommendationsOpen =
+    recommendationsOpen ||
+    (initialPanel === 'recommendations' &&
+      !panelDismissed &&
+      Boolean(privacySummary && privacySummary.total_recommendations > 0));
+
+  const openRecommendationsDrawer = () => {
+    setRecommendationsOpenKey((k) => k + 1);
+    setRecommendationsOpen(true);
+  };
+
+  const closeRecommendationsDrawer = () => {
+    setRecommendationsOpen(false);
+    setPanelDismissed(true);
+    onConsumePanel?.();
+  };
+
   const allTableKeys = useMemo(() => {
     const keys = new Set(catalogTables.map(tableKey));
     for (const t of displayedDefinition.tables) keys.add(tableKey(t));
     return [...keys];
   }, [catalogTables, displayedDefinition.tables]);
+  const visibleTableKeys = useMemo(
+    () =>
+      atRiskOnly
+        ? allTableKeys.filter((key) => (tablePrivacyByRef.get(key)?.atRisk ?? 0) > 0)
+        : allTableKeys,
+    [allTableKeys, atRiskOnly, tablePrivacyByRef],
+  );
   const filteredTableKeys = useMemo(() => {
     const term = tableSearch.trim().toLowerCase();
-    if (!term) return allTableKeys;
-    return allTableKeys.filter((key) => key.toLowerCase().includes(term));
-  }, [allTableKeys, tableSearch]);
+    if (!term) return visibleTableKeys;
+    return visibleTableKeys.filter((key) => key.toLowerCase().includes(term));
+  }, [visibleTableKeys, tableSearch]);
   const firstIncluded = displayedDefinition.tables[0];
   const selectedTable = onSelectTable ? routeTable : localSelectedTable;
-  const activeKey =
+  const baseActiveKey =
     selectedTable ?? (firstIncluded ? tableKey(firstIncluded) : (allTableKeys[0] ?? null));
+  const activeKey =
+    atRiskOnly && baseActiveKey && !visibleTableKeys.includes(baseActiveKey)
+      ? (visibleTableKeys[0] ?? baseActiveKey)
+      : baseActiveKey;
+  const activeAtRiskColumns = useMemo(
+    () =>
+      activeKey
+        ? (tablePrivacyByRef.get(activeKey)?.atRiskColumns ?? new Set<string>())
+        : new Set<string>(),
+    [activeKey, tablePrivacyByRef],
+  );
 
   const handleSelectTable = (key: string) => {
     setEditorViewMode('table');
@@ -1033,7 +1129,27 @@ function PolicyVersionEditor({
         baseVersionNumber: hasActiveDraft
           ? prev.baseVersionNumber
           : (latest?.version ?? policy.latest_version),
-        draft: { tables: mutator(current.tables) },
+        draft: { ...current, tables: mutator(current.tables) },
+        updatedAt: new Date().toISOString(),
+      };
+    });
+    setMessage(null);
+  };
+
+  const updateSubsetting = (nextSubsetting: PolicySubsettingConfig | null) => {
+    setPendingUndo(null);
+    setEditState((prev) => {
+      const hasActiveDraft = prev !== null && prev.policyId === policy.id;
+      const current = hasActiveDraft
+        ? prev.draft
+        : structuredClone(latest?.definition ?? { tables: [] });
+      return {
+        policyId: policy.id,
+        baseVersionId: hasActiveDraft ? prev.baseVersionId : (latest?.id ?? null),
+        baseVersionNumber: hasActiveDraft
+          ? prev.baseVersionNumber
+          : (latest?.version ?? policy.latest_version),
+        draft: { ...current, subsetting: nextSubsetting },
         updatedAt: new Date().toISOString(),
       };
     });
@@ -1056,7 +1172,7 @@ function PolicyVersionEditor({
         baseVersionNumber: hasActiveDraft
           ? prev.baseVersionNumber
           : (latest?.version ?? policy.latest_version),
-        draft: { tables: mutator(current.tables) },
+        draft: { ...current, tables: mutator(current.tables) },
         updatedAt: new Date().toISOString(),
       };
     });
@@ -1090,6 +1206,7 @@ function PolicyVersionEditor({
           ? prev.baseVersionNumber
           : (latest?.version ?? policy.latest_version),
         draft: {
+          ...current,
           tables: current.tables.map((t) => (tableKey(t) === tableKeyToUpdate ? nextRule : t)),
         },
         updatedAt: new Date().toISOString(),
@@ -1114,6 +1231,54 @@ function PolicyVersionEditor({
     if (editorViewMode === 'table') {
       handleSelectTable(key);
     }
+  };
+
+  const handleApplyRecommendedRules = (rules: readonly AppliedRecommendedRule[]) => {
+    if (!editable || rules.length === 0) return;
+    const byTable = new Map<string, AppliedRecommendedRule[]>();
+    for (const rule of rules) {
+      const key = `${rule.schema_name}.${rule.table_name}`;
+      const list = byTable.get(key) ?? [];
+      list.push(rule);
+      byTable.set(key, list);
+    }
+
+    update((tables) =>
+      tables.map((tbl) => {
+        const key = tableKey(tbl);
+        const tableUpdates = byTable.get(key);
+        if (!tableUpdates) return tbl;
+        const updateByCol = new Map(tableUpdates.map((u) => [u.column_name, u]));
+        const seen = new Set<string>();
+        const nextColumns: PolicyColumnRule[] = tbl.columns.map((col) => {
+          const applied = updateByCol.get(col.column);
+          if (!applied) return col;
+          seen.add(col.column);
+          return {
+            ...col,
+            classification: applied.label,
+            action: applied.action,
+            key_name: applied.action === 'tokenize' ? applied.key_name : null,
+          };
+        });
+        for (const applied of tableUpdates) {
+          if (seen.has(applied.column_name)) continue;
+          nextColumns.push({
+            column: applied.column_name,
+            classification: applied.label,
+            action: applied.action,
+            entity_type: tbl.entity_type ?? null,
+            key_name: applied.action === 'tokenize' ? applied.key_name : null,
+          });
+        }
+        return { ...tbl, columns: nextColumns };
+      }),
+    );
+
+    closeRecommendationsDrawer();
+    const summaryText = `Applied ${rules.length} recommended ${rules.length === 1 ? 'rule' : 'rules'} to draft. Save to persist a new policy version.`;
+    setMessage({ tone: 'ok', text: summaryText });
+    announce(summaryText);
   };
 
   const discardDraft = useCallback(() => {
@@ -2428,6 +2593,26 @@ function PolicyVersionEditor({
         </section>
       )}
 
+      <PrivacyHubSummaryStrip
+        summary={privacySummary}
+        isLoading={privacySummaryQuery.isLoading}
+        isFetching={privacySummaryQuery.isFetching}
+        error={privacySummaryQuery.error}
+        onRetry={() => void privacySummaryQuery.refetch()}
+        atRiskOnly={atRiskOnly}
+        onToggleAtRiskOnly={() => setAtRiskOnly((v) => !v)}
+        onOpenRecommendations={openRecommendationsDrawer}
+        canAuthor={canAuthor}
+      />
+
+      <SubsettingPanel
+        tables={displayedDefinition.tables}
+        catalogTables={catalogTables}
+        subsetting={displayedDefinition.subsetting}
+        editable={editable}
+        onChange={updateSubsetting}
+      />
+
       <div className="grid grid-cols-1 2xl:grid-cols-12 gap-4">
         <section
           aria-label="Table allow-list"
@@ -2491,7 +2676,7 @@ function PolicyVersionEditor({
           <AsyncSection
             isLoading={snapshotsQuery.isLoading || (Boolean(snapshot) && catalogQuery.isLoading)}
             error={snapshotsQuery.error ?? catalogQuery.error}
-            isEmpty={allTableKeys.length === 0}
+            isEmpty={visibleTableKeys.length === 0}
             onRetry={() =>
               void (snapshotsQuery.error ? snapshotsQuery.refetch() : catalogQuery.refetch())
             }
@@ -2510,11 +2695,19 @@ function PolicyVersionEditor({
               <div className="p-3">
                 <EmptyState
                   compact
-                  title={snapshot ? 'No tables in this snapshot' : 'No snapshot discovered'}
+                  title={
+                    atRiskOnly && allTableKeys.length > 0
+                      ? 'No at-risk tables'
+                      : snapshot
+                        ? 'No tables in this snapshot'
+                        : 'No snapshot discovered'
+                  }
                   description={
-                    snapshot
-                      ? 'This snapshot has no cataloged tables yet.'
-                      : 'Scan this source connection to discover tables for policy authoring.'
+                    atRiskOnly && allTableKeys.length > 0
+                      ? 'All included tables have zero unprotected sensitive columns.'
+                      : snapshot
+                        ? 'This snapshot has no cataloged tables yet.'
+                        : 'Scan this source connection to discover tables for policy authoring.'
                   }
                 />
               </div>
@@ -2527,9 +2720,12 @@ function PolicyVersionEditor({
             ) : (
               <ul className="p-2 space-y-1">
                 {filteredTableKeys.map((key) => {
-                  const included = displayedDefinition.tables.some((t) => tableKey(t) === key);
+                  const includedRule = displayedDefinition.tables.find((t) => tableKey(t) === key);
+                  const included = Boolean(includedRule);
+                  const isTruncate = includedRule?.mode === 'truncate';
                   const tableDrift = unresolvedDriftByTable.get(key) ?? [];
                   const hasBreakingDrift = tableDrift.some((d) => d.severity === 'breaking');
+                  const tableAtRisk = tablePrivacyByRef.get(key)?.atRisk ?? 0;
                   const isActiveTable = editorViewMode === 'table' && activeKey === key;
                   return (
                     <li
@@ -2552,6 +2748,20 @@ function PolicyVersionEditor({
                       >
                         {key}
                       </button>
+                      {isTruncate && (
+                        <span className="shrink-0 rounded-full border border-amber-200 bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                          Truncate
+                        </span>
+                      )}
+                      {tableAtRisk > 0 && (
+                        <span
+                          data-testid={`table-at-risk-badge-${key}`}
+                          title={`${tableAtRisk} at-risk sensitive ${tableAtRisk === 1 ? 'column' : 'columns'}`}
+                          className="shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 tabular-nums"
+                        >
+                          {tableAtRisk} at risk
+                        </span>
+                      )}
                       {tableDrift.length > 0 && (
                         <span
                           title={`${tableDrift.length} unresolved schema change(s)`}
@@ -2583,6 +2793,8 @@ function PolicyVersionEditor({
               editable={editable}
               canPreview={canPreview}
               previewTarget={previewTarget}
+              atRiskOnly={atRiskOnly}
+              tablePrivacyByRef={tablePrivacyByRef}
               onPreviewColumn={handlePreviewColumnForTable}
               onSelectTable={handleSelectTable}
               onOpenKeys={onOpenKeys}
@@ -2600,6 +2812,8 @@ function PolicyVersionEditor({
               previewColumn={activePreviewColumn?.column ?? null}
               activeParamColumn={activeParamColumn?.column ?? null}
               transformPresets={transformPresets}
+              atRiskOnly={atRiskOnly}
+              atRiskColumnNames={activeAtRiskColumns}
               onPreviewColumn={handlePreviewColumn}
               onConfigureColumn={handleConfigureColumn}
               onOpenKeys={onOpenKeys}
@@ -2673,6 +2887,22 @@ function PolicyVersionEditor({
         onOpenPreSubmitDiff={openPreSubmitDialog}
       />
 
+      {privacySummary && (
+        <RecommendedRulesDrawer
+          open={effectiveRecommendationsOpen}
+          openKey={recommendationsOpenKey}
+          policy={policy}
+          snapshotId={snapshot?.id ?? null}
+          definition={displayedDefinition}
+          summary={privacySummary}
+          canAuthor={canAuthor}
+          editable={editable}
+          canPreview={canPreview}
+          onClose={closeRecommendationsDrawer}
+          onApplyRules={handleApplyRecommendedRules}
+        />
+      )}
+
       {latest && (
         <PreSubmitDiffDialog
           open={preSubmitOpen}
@@ -2698,6 +2928,8 @@ interface TableRuleEditorProps {
   previewColumn: string | null;
   activeParamColumn: string | null;
   transformPresets: readonly TransformPresetRecord[];
+  atRiskOnly?: boolean;
+  atRiskColumnNames?: ReadonlySet<string>;
   onPreviewColumn?: (column: string) => void;
   onConfigureColumn?: (column: string, trigger?: HTMLButtonElement | null) => void;
   onOpenKeys?: () => void;
@@ -2832,6 +3064,8 @@ function TableRuleEditor({
   previewColumn,
   activeParamColumn,
   transformPresets,
+  atRiskOnly = false,
+  atRiskColumnNames,
   onPreviewColumn,
   onConfigureColumn,
   onOpenKeys,
@@ -2874,9 +3108,25 @@ function TableRuleEditor({
     [catalog, rule.columns],
   );
 
+  const isRowAtRisk = useCallback(
+    (row: ColumnRowView) => !atRiskColumnNames || atRiskColumnNames.has(row.name),
+    [atRiskColumnNames],
+  );
+
   const visible = useMemo(
-    () => filterColumnRows(rows, filter, classificationFilter, allowStateFilter, actionFilter),
-    [rows, filter, classificationFilter, allowStateFilter, actionFilter],
+    () =>
+      filterColumnRows(
+        rows,
+        filter,
+        classificationFilter,
+        allowStateFilter,
+        actionFilter,
+        '',
+        false,
+        atRiskOnly,
+        isRowAtRisk,
+      ),
+    [rows, filter, classificationFilter, allowStateFilter, actionFilter, atRiskOnly, isRowAtRisk],
   );
 
   const visibleNameSet = useMemo(() => new Set(visible.map((r) => r.name)), [visible]);
@@ -2914,7 +3164,17 @@ function TableRuleEditor({
   ) => {
     if (selectedColumns.size === 0) return;
     const nextVisible = new Set(
-      filterColumnRows(rows, nextFilter, nextCls, nextAllow, nextAct).map((r) => r.name),
+      filterColumnRows(
+        rows,
+        nextFilter,
+        nextCls,
+        nextAllow,
+        nextAct,
+        '',
+        false,
+        atRiskOnly,
+        isRowAtRisk,
+      ).map((r) => r.name),
     );
     pruneSelectionToVisible(nextVisible);
   };
@@ -2923,9 +3183,17 @@ function TableRuleEditor({
     if (selectedColumns.size === 0) return;
     const nextRows = buildColumnRows(catalog?.columns, nextColumns);
     const nextVisible = new Set(
-      filterColumnRows(nextRows, filter, classificationFilter, allowStateFilter, actionFilter).map(
-        (r) => r.name,
-      ),
+      filterColumnRows(
+        nextRows,
+        filter,
+        classificationFilter,
+        allowStateFilter,
+        actionFilter,
+        '',
+        false,
+        atRiskOnly,
+        isRowAtRisk,
+      ).map((r) => r.name),
     );
     pruneSelectionToVisible(nextVisible);
   };
@@ -3196,6 +3464,33 @@ function TableRuleEditor({
 
   return (
     <>
+      <section
+        aria-labelledby="table-mode-heading"
+        className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-2"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 id="table-mode-heading" className="text-sm font-semibold text-slate-900">
+            Table mode · {tableKey(rule)}
+          </h3>
+          <Select
+            aria-label={`Table mode for ${tableKey(rule)}`}
+            disabled={!editable}
+            value={rule.mode ?? 'de_identify'}
+            onChange={(e) => onChange({ ...rule, mode: e.target.value as TableMode })}
+            className="rounded-md px-2.5 py-1 text-xs"
+          >
+            <option value="de_identify">De-identify (full)</option>
+            <option value="truncate">Truncate (schema only, 0 rows)</option>
+          </Select>
+        </div>
+        {rule.mode === 'truncate' && (
+          <p className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">
+            Truncate mode skips source row scanning and emits an empty output table matching the
+            allow-listed output schema.
+          </p>
+        )}
+      </section>
+
       <section
         aria-labelledby="entity-binding-heading"
         className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-2"
@@ -3807,6 +4102,8 @@ interface AllColumnsRuleEditorProps {
   editable: boolean;
   canPreview: boolean;
   previewTarget: { tableKey: string; column: string } | null;
+  atRiskOnly?: boolean;
+  tablePrivacyByRef?: ReadonlyMap<string, { atRisk: number; atRiskColumns: ReadonlySet<string> }>;
   onPreviewColumn?: (targetTableKey: string, column: string) => void;
   onSelectTable: (targetTableKey: string) => void;
   onOpenKeys?: () => void;
@@ -3882,6 +4179,8 @@ function AllColumnsRuleEditor({
   editable,
   canPreview,
   previewTarget,
+  atRiskOnly = false,
+  tablePrivacyByRef,
   onPreviewColumn,
   onSelectTable,
   onOpenKeys,
@@ -3921,6 +4220,13 @@ function AllColumnsRuleEditor({
     [allTableKeys, tables, catalogTables, unresolvedDriftByTable],
   );
 
+  const isCrossTableRowAtRisk = useCallback(
+    (row: CrossTableColumnRow) =>
+      !tablePrivacyByRef ||
+      Boolean(tablePrivacyByRef.get(row.tableKey)?.atRiskColumns.has(row.name)),
+    [tablePrivacyByRef],
+  );
+
   const visible = useMemo(
     () =>
       filterColumnRows(
@@ -3931,6 +4237,8 @@ function AllColumnsRuleEditor({
         actionFilter,
         tableFilter,
         includedTablesOnly,
+        atRiskOnly,
+        isCrossTableRowAtRisk,
       ),
     [
       rows,
@@ -3940,6 +4248,8 @@ function AllColumnsRuleEditor({
       actionFilter,
       tableFilter,
       includedTablesOnly,
+      atRiskOnly,
+      isCrossTableRowAtRisk,
     ],
   );
 
@@ -3998,6 +4308,8 @@ function AllColumnsRuleEditor({
         nextAct,
         nextTableFilter,
         nextIncludedOnly,
+        atRiskOnly,
+        isCrossTableRowAtRisk,
       ).map((r) => r.rowKey),
     );
     pruneSelectionToVisible(nextVisible);
@@ -4020,6 +4332,8 @@ function AllColumnsRuleEditor({
         actionFilter,
         tableFilter,
         includedTablesOnly,
+        atRiskOnly,
+        isCrossTableRowAtRisk,
       ).map((r) => r.rowKey),
     );
     pruneSelectionToVisible(nextVisible);

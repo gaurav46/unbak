@@ -472,11 +472,13 @@ fn build_patients_policy(keep_ssn: bool, state: PolicyState) -> PolicySpec {
     };
 
     PolicySpec {
+        subsetting: None,
         id: "pol-p1-e2e-lower-env".to_owned(),
         version: 1,
         state,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: table_id.clone(),
             columns: vec![
                 ColumnPolicy::new(

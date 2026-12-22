@@ -512,9 +512,23 @@ function validateTableRule(
     }
   }
 
+  const mode =
+    raw.mode === undefined
+      ? undefined
+      : raw.mode === 'de_identify' || raw.mode === 'truncate'
+        ? raw.mode
+        : null;
+  if (mode === null) {
+    return {
+      ok: false,
+      error: `Invalid mode for table ${key}: expected "de_identify" or "truncate".`,
+    };
+  }
+
   const rule: PolicyTableRule = {
     schema_name: schemaName,
     table_name: tableName,
+    ...(mode !== undefined ? { mode } : {}),
     ...(raw.entity_type !== undefined ? { entity_type: raw.entity_type } : {}),
     ...(raw.entity_key_column !== undefined ? { entity_key_column: raw.entity_key_column } : {}),
     columns,
@@ -624,5 +638,93 @@ export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
     tables.push(tableResult.rule);
   }
 
-  return { ok: true, definition: { tables } };
+  let subsetting: PolicyDefinition['subsetting'];
+  if (definitionCandidate.subsetting !== undefined && definitionCandidate.subsetting !== null) {
+    const rawSub = definitionCandidate.subsetting;
+    if (!isRecord(rawSub)) {
+      return { ok: false, error: 'Invalid subsetting configuration: expected an object or null.' };
+    }
+    if (!isNonEmptyString(rawSub.target_schema) || !isNonEmptyString(rawSub.target_table)) {
+      return {
+        ok: false,
+        error: 'Invalid subsetting: target_schema and target_table must be non-empty strings.',
+      };
+    }
+    if (
+      typeof rawSub.sample_percent !== 'number' ||
+      !Number.isInteger(rawSub.sample_percent) ||
+      rawSub.sample_percent < 1 ||
+      rawSub.sample_percent > 100
+    ) {
+      return {
+        ok: false,
+        error: 'Invalid subsetting: sample_percent must be an integer between 1 and 100.',
+      };
+    }
+    if (!isNonEmptyString(rawSub.seed_ref)) {
+      return { ok: false, error: 'Invalid subsetting: seed_ref must be a non-empty string.' };
+    }
+    if (!isOptionalNullableString(rawSub.root_predicate)) {
+      return { ok: false, error: 'Invalid subsetting: root_predicate must be a string or null.' };
+    }
+    const lookupMode =
+      rawSub.lookup_mode === undefined
+        ? 'full'
+        : rawSub.lookup_mode === 'full' || rawSub.lookup_mode === 'referenced_only'
+          ? rawSub.lookup_mode
+          : null;
+    if (lookupMode === null) {
+      return {
+        ok: false,
+        error: 'Invalid subsetting: lookup_mode must be "full" or "referenced_only".',
+      };
+    }
+    const cycleBreakEdges: NonNullable<
+      NonNullable<PolicyDefinition['subsetting']>['cycle_break_edges']
+    > = [];
+    if (rawSub.cycle_break_edges !== undefined) {
+      if (!Array.isArray(rawSub.cycle_break_edges)) {
+        return {
+          ok: false,
+          error: 'Invalid subsetting: cycle_break_edges must be an array.',
+        };
+      }
+      for (const edge of rawSub.cycle_break_edges) {
+        if (
+          !isRecord(edge) ||
+          !isNonEmptyString(edge.from_schema) ||
+          !isNonEmptyString(edge.from_table) ||
+          !isNonEmptyString(edge.constraint_name)
+        ) {
+          return {
+            ok: false,
+            error:
+              'Invalid subsetting: each cycle_break_edges entry must have non-empty from_schema, from_table, and constraint_name.',
+          };
+        }
+        cycleBreakEdges.push({
+          from_schema: edge.from_schema.trim(),
+          from_table: edge.from_table.trim(),
+          constraint_name: edge.constraint_name.trim(),
+        });
+      }
+    }
+    subsetting = {
+      target_schema: rawSub.target_schema.trim(),
+      target_table: rawSub.target_table.trim(),
+      sample_percent: rawSub.sample_percent,
+      seed_ref: rawSub.seed_ref.trim(),
+      ...(rawSub.root_predicate !== undefined ? { root_predicate: rawSub.root_predicate } : {}),
+      lookup_mode: lookupMode,
+      cycle_break_edges: cycleBreakEdges,
+    };
+  }
+
+  return {
+    ok: true,
+    definition: {
+      tables,
+      ...(subsetting !== undefined ? { subsetting } : {}),
+    },
+  };
 }

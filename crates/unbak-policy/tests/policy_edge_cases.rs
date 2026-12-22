@@ -193,11 +193,13 @@ fn model_serde_roundtrips_all_logical_types_and_table_id_variants_and_errors() {
         .collect();
 
     let policy = PolicySpec {
+        subsetting: None,
         id: "all-types-serde".to_owned(),
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::ProdAnalytics,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: TableId::new("dbo", "all_types"),
             columns: cols,
             row_rules: vec![],
@@ -286,6 +288,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
     let cls = rich_classifications();
 
     let make_policy = |env: EnvironmentTag, tp: TablePolicy| PolicySpec {
+        subsetting: None,
         id: "pol-val".to_owned(),
         version: 1,
         state: PolicyState::Approved,
@@ -294,6 +297,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
     };
 
     let base_tp = |columns: Vec<ColumnPolicy>| TablePolicy {
+        mode: unbak_policy::TableMode::DeIdentify,
         table: tbl.id.clone(),
         columns,
         row_rules: vec![],
@@ -344,6 +348,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
 
     // 2. DuplicateTable
     let dup_table = PolicySpec {
+        subsetting: None,
         id: "dup-tbl".to_owned(),
         version: 1,
         state: PolicyState::Approved,
@@ -510,6 +515,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
 
     // 7. MissingEntityBinding (no primary binding, or unbound entity override)
     let no_binding = TablePolicy {
+        mode: unbak_policy::TableMode::DeIdentify,
         table: tbl.id.clone(),
         columns: vec![ColumnPolicy::new(
             "name",

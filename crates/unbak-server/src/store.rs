@@ -29,24 +29,25 @@ use crate::models::{
     CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
     DeleteClassificationRulePackResponse, DeleteConnectionResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
-    DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
-    DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest, FakeKind,
-    GeneralizeMode, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob, LeasedProbeJob, LineageEdge,
-    LogoutResponse, NotificationChannel, NotificationDelivery, Permission, PermissionOverride,
-    Pipeline, PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyDefinition,
-    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepResult, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
-    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
-    Run, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
-    StartRunRequest, TransformParams, TransformPresetRecord, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
-    UpdateUserRequest, UpsertDocRequest, UserProfile,
+    DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
+    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
+    FailProbeJobRequest, FakeKind, GeneralizeMode, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob,
+    LeasedProbeJob, LineageEdge, LogoutResponse, NotificationChannel, NotificationDelivery,
+    Permission, PermissionOverride, Pipeline, PipelineScheduleStatus, Policy,
+    PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion,
+    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
+    ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ReportProbeProgressRequest,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, RulePack, Run, RunListResponse, RunPartition, RunStatus,
+    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, TransformParams, TransformPresetRecord,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest,
+    UserProfile,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -91,6 +92,66 @@ pub const ALLOWED_CREDENTIAL_SECRET_PURPOSES: &[&str] = &[
 pub fn is_allowed_credential_secret_purpose(purpose: &str) -> bool {
     let trimmed = purpose.trim();
     ALLOWED_CREDENTIAL_SECRET_PURPOSES.contains(&trimmed)
+}
+
+/// Returns the explicit allow-list of credential secret `purpose` tags permitted for a given
+/// connector target kind and connector engine kind (ADR 0008).
+///
+/// - `mssql-bak` source connections accept `connection_credential`, `backup_cert`, and
+///   `connection_auth`.
+/// - Other source connections (such as `postgres`) accept `connection_credential` and
+///   `connection_auth`.
+/// - Target sinks (`clickhouse`, `iceberg`) accept `connection_credential`, `sink_credential`,
+///   and `connection_auth`.
+#[must_use]
+pub fn allowed_credential_secret_purposes_for_target(
+    target_kind: ProbeJobTargetKind,
+    connector_kind: &str,
+) -> &'static [&'static str] {
+    match target_kind {
+        ProbeJobTargetKind::Connection => {
+            if connector_kind.trim().eq_ignore_ascii_case("mssql-bak") {
+                &["connection_credential", "backup_cert", "connection_auth"]
+            } else {
+                &["connection_credential", "connection_auth"]
+            }
+        }
+        ProbeJobTargetKind::Sink => &[
+            "connection_credential",
+            "sink_credential",
+            "connection_auth",
+        ],
+    }
+}
+
+/// Returns `true` if `purpose` is allowed for the specified connector target and engine kind.
+#[must_use]
+pub fn is_allowed_credential_secret_purpose_for_target(
+    target_kind: ProbeJobTargetKind,
+    connector_kind: &str,
+    purpose: &str,
+) -> bool {
+    let trimmed = purpose.trim();
+    allowed_credential_secret_purposes_for_target(target_kind, connector_kind).contains(&trimmed)
+}
+
+/// Secret `purpose` tags whose key material is generated or managed server-side and must not
+/// accept user-uploaded credential payloads on `PATCH /api/keys/{id}` (ADR 0008).
+pub const SERVER_GENERATED_SECRET_PURPOSES: &[&str] = &[
+    "tokenization",
+    "date_shift",
+    "fake_seed",
+    "audit_signing",
+    "token_signing",
+    "credential_kem",
+];
+
+/// Returns `true` if `purpose` is a server-generated or internal PQC key purpose that must reject
+/// user-uploaded secret payloads.
+#[must_use]
+pub fn is_server_generated_secret_purpose(purpose: &str) -> bool {
+    let trimmed = purpose.trim();
+    SERVER_GENERATED_SECRET_PURPOSES.contains(&trimmed)
 }
 
 /// Canonical endpoint identity binding a credential secret to an authorized connector target.
@@ -570,6 +631,16 @@ pub fn validate_api_token_request(name: &str, expires_in_days: u16) -> Result<(S
     Ok((trimmed.to_owned(), i64::from(expires_in_days) * 24))
 }
 
+/// Sort direction for [`MetadataStore::list_audit`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AuditSortOrder {
+    /// Chronological oldest-first order (default, ascending by `seq`).
+    #[default]
+    Asc,
+    /// Reverse-chronological newest-first order (descending by `seq`).
+    Desc,
+}
+
 /// Filter and pagination parameters for [`MetadataStore::list_audit`] and
 /// [`MetadataStore::list_audit_export`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -578,6 +649,8 @@ pub struct AuditListParams {
     pub limit: Option<usize>,
     /// Zero-based starting offset into the ordered audit log.
     pub offset: Option<usize>,
+    /// Sort direction for listing (`Asc` oldest-first by default, or `Desc` newest-first).
+    pub order: AuditSortOrder,
     /// Optional exact actor user UUID filter.
     pub actor_id: Option<Uuid>,
     /// Optional case-insensitive actor role filter (e.g. `"admin"`, `"approver"`).
@@ -614,6 +687,7 @@ impl AuditListParams {
         Ok(Self {
             limit: self.limit,
             offset: self.offset,
+            order: self.order,
             actor_id: self.actor_id,
             actor_role: clean(&self.actor_role),
             action: clean(&self.action),
@@ -664,6 +738,24 @@ pub struct RunListParams {
     pub offset: Option<usize>,
     /// Whether to hydrate full [`RunPartition`] rows on each returned run (default: `true`).
     pub include_partitions: Option<bool>,
+    /// Optional inclusive lower bound on `started_at` (UTC timestamp).
+    pub from: Option<Timestamp>,
+    /// Optional inclusive upper bound on `started_at` (UTC timestamp).
+    pub to: Option<Timestamp>,
+}
+
+impl RunListParams {
+    /// Validate filter invariants (such as `from <= to`) and return a normalized copy.
+    pub fn normalized(&self) -> Result<Self> {
+        if let (Some(from), Some(to)) = (self.from, self.to)
+            && from > to
+        {
+            return Err(ServerError::BadRequest(
+                "`from` timestamp must be less than or equal to `to` timestamp".to_owned(),
+            ));
+        }
+        Ok(*self)
+    }
 }
 
 /// Default number of schema changes returned by `GET /api/schema-changes` when `limit` is omitted.
@@ -827,6 +919,26 @@ pub trait MetadataStore: Send + Sync {
 
     /// Register or generate an envelope-encrypted secret (ADR 0008) and append an audit entry.
     async fn create_secret(&self, actor: &AuthUser, req: CreateSecretRequest) -> Result<SecretRef>;
+
+    /// Update an envelope-encrypted secret's logical name, KEK, or credential material in place
+    /// (ADR 0008) and append a signed `key.update` audit entry.
+    async fn update_secret(
+        &self,
+        actor: &AuthUser,
+        secret_id: Uuid,
+        req: UpdateSecretRequest,
+    ) -> Result<SecretRef>;
+
+    /// Delete an unreferenced secret and append a signed `key.delete` audit entry.
+    ///
+    /// Returns [`ServerError::Conflict`] listing blocking resources if referenced by any
+    /// connection, sink, notification channel, policy version, active probe job, or
+    /// classification suggestion sample.
+    async fn delete_secret(
+        &self,
+        actor: &AuthUser,
+        secret_id: Uuid,
+    ) -> Result<DeleteSecretResponse>;
 
     /// Rotate an envelope-encrypted secret's KEK/version and append an audit entry.
     async fn rotate_secret(
@@ -1148,6 +1260,16 @@ pub trait MetadataStore: Send + Sync {
         req: &crate::models::PolicyPreviewRequest,
     ) -> Result<crate::preview::PolicyPreviewContext>;
 
+    /// Compute policy-wide Privacy Hub coverage metrics and grouped recommended column rules
+    /// for either an unsaved draft `PolicyDefinition` or a saved `PolicyVersion`.
+    ///
+    /// Never accesses or returns raw or unmasked sample values.
+    async fn compute_policy_privacy_summary(
+        &self,
+        policy_id: Uuid,
+        req: &crate::models::PolicyPrivacySummaryRequest,
+    ) -> Result<crate::models::PolicyPrivacySummaryResponse>;
+
     /// List all pipelines.
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>>;
 
@@ -1219,7 +1341,7 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<Run>;
 
     /// List pipeline runs sorted by `started_at` descending with optional filters and pagination.
-    async fn list_runs(&self, params: RunListParams) -> Result<Vec<Run>>;
+    async fn list_runs(&self, params: RunListParams) -> Result<RunListResponse>;
 
     /// Fetch a run with its current partition states.
     async fn get_run(&self, run_id: Uuid) -> Result<Run>;
@@ -1870,6 +1992,56 @@ pub(crate) fn validate_policy_definition_with_lookup(
                         label.as_str()
                     )));
                 }
+            }
+        }
+    }
+
+    if let Some(ref sub) = definition.subsetting {
+        if !(1..=100).contains(&sub.sample_percent) {
+            return Err(ServerError::Validation(format!(
+                "subsetting sample_percent must be between 1 and 100 (got {})",
+                sub.sample_percent
+            )));
+        }
+        if sub.seed_ref.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "subsetting seed_ref must be non-empty".to_owned(),
+            ));
+        }
+        if sub.target_schema.trim().is_empty() || sub.target_table.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "subsetting target_schema and target_table must be non-empty".to_owned(),
+            ));
+        }
+        let target_key = format!("{}.{}", sub.target_schema, sub.target_table);
+        let Some(target_rule) = definition
+            .tables
+            .iter()
+            .find(|t| t.schema_name == sub.target_schema && t.table_name == sub.target_table)
+        else {
+            return Err(ServerError::Validation(format!(
+                "subsetting target table `{target_key}` must be selected in the policy"
+            )));
+        };
+        if target_rule.mode == crate::models::TableMode::Truncate {
+            return Err(ServerError::Validation(format!(
+                "subsetting target table `{target_key}` cannot use `truncate` mode"
+            )));
+        }
+        for edge in &sub.cycle_break_edges {
+            if edge.from_schema.trim().is_empty()
+                || edge.from_table.trim().is_empty()
+                || edge.constraint_name.trim().is_empty()
+            {
+                return Err(ServerError::Validation(
+                    "subsetting cycle_break_edges entries must have non-empty from_schema, from_table, and constraint_name".to_owned(),
+                ));
+            }
+            let edge_key = format!("{}.{}", edge.from_schema, edge.from_table);
+            if !seen_tables.contains(&edge_key) {
+                return Err(ServerError::Validation(format!(
+                    "subsetting cycle-breaking edge references unselected table `{edge_key}`"
+                )));
             }
         }
     }
@@ -3850,7 +4022,9 @@ mod tests {
         action: ColumnAction,
     ) -> PolicyDefinition {
         PolicyDefinition {
+            subsetting: None,
             tables: vec![PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -4200,7 +4374,10 @@ mod tests {
         assert!(
             validate_policy_definition(
                 PolicyEnvironment::ProdAnalytics,
-                &PolicyDefinition { tables: vec![] }
+                &PolicyDefinition {
+                    tables: vec![],
+                    subsetting: None
+                }
             )
             .is_err()
         );
@@ -4239,6 +4416,90 @@ mod tests {
         let dup_col = dup_cols.tables[0].columns[0].clone();
         dup_cols.tables[0].columns.push(dup_col);
         assert!(validate_policy_definition(PolicyEnvironment::ProdAnalytics, &dup_cols).is_err());
+
+        // Subsetting and table mode validation.
+        {
+            use crate::models::{
+                LookupTableMode, PolicyCycleBreakEdge, PolicySubsettingConfig, TableMode,
+            };
+            let mut sub_def = PolicyDefinition {
+                tables: vec![
+                    PolicyTableRule {
+                        schema_name: "dbo".to_owned(),
+                        table_name: "customers".to_owned(),
+                        mode: TableMode::DeIdentify,
+                        entity_type: None,
+                        entity_key_column: None,
+                        columns: vec![PolicyColumnRule {
+                            column: "customer_id".to_owned(),
+                            classification: Some(ClassificationLabel::Public),
+                            action: ColumnAction::Keep,
+                            entity_type: None,
+                            key_name: None,
+                            transform_params: None,
+                            preset_id: None,
+                        }],
+                        rows: vec![],
+                    },
+                    PolicyTableRule {
+                        schema_name: "dbo".to_owned(),
+                        table_name: "audit_logs".to_owned(),
+                        mode: TableMode::Truncate,
+                        entity_type: None,
+                        entity_key_column: None,
+                        columns: vec![PolicyColumnRule {
+                            column: "log_id".to_owned(),
+                            classification: Some(ClassificationLabel::Public),
+                            action: ColumnAction::Keep,
+                            entity_type: None,
+                            key_name: None,
+                            transform_params: None,
+                            preset_id: None,
+                        }],
+                        rows: vec![],
+                    },
+                ],
+                subsetting: Some(PolicySubsettingConfig {
+                    target_schema: "dbo".to_owned(),
+                    target_table: "customers".to_owned(),
+                    sample_percent: 10,
+                    root_predicate: None,
+                    seed_ref: "staging-seed".to_owned(),
+                    lookup_mode: LookupTableMode::Full,
+                    cycle_break_edges: vec![],
+                }),
+            };
+            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_ok());
+
+            sub_def.subsetting.as_mut().unwrap().sample_percent = 0;
+            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
+            sub_def.subsetting.as_mut().unwrap().sample_percent = 101;
+            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
+            sub_def.subsetting.as_mut().unwrap().sample_percent = 10;
+
+            sub_def.subsetting.as_mut().unwrap().seed_ref = "   ".to_owned();
+            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
+            sub_def.subsetting.as_mut().unwrap().seed_ref = "staging-seed".to_owned();
+
+            sub_def.subsetting.as_mut().unwrap().target_table = "audit_logs".to_owned();
+            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
+
+            sub_def.subsetting.as_mut().unwrap().target_table = "missing".to_owned();
+            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
+
+            sub_def.subsetting.as_mut().unwrap().target_table = "customers".to_owned();
+            sub_def
+                .subsetting
+                .as_mut()
+                .unwrap()
+                .cycle_break_edges
+                .push(PolicyCycleBreakEdge {
+                    from_schema: "dbo".to_owned(),
+                    from_table: "unlisted".to_owned(),
+                    constraint_name: "fk_bad".to_owned(),
+                });
+            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
+        }
 
         // validate_sql_ident error paths: empty, >128 chars, leading digit, disallowed symbol.
         assert!(validate_sql_ident("table", "").is_err());
@@ -4617,11 +4878,13 @@ mod tests {
             archived_by: None,
         };
         let definition = PolicyDefinition {
+            subsetting: None,
             tables: tables
                 .into_iter()
                 .map(|(schema_name, table_name, cols)| PolicyTableRule {
                     schema_name: schema_name.to_owned(),
                     table_name: table_name.to_owned(),
+                    mode: crate::models::TableMode::DeIdentify,
                     entity_type: None,
                     entity_key_column: None,
                     columns: cols

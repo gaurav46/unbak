@@ -2,6 +2,7 @@ import type {
   PolicyColumnRule,
   PolicyDefinition,
   PolicyRowRule,
+  PolicySubsettingConfig,
   PolicyTableRule,
 } from '../api/types';
 import { formatClassificationLabel, formatColumnAction } from './presentation';
@@ -12,13 +13,27 @@ export type ChangeType = 'added' | 'removed' | 'changed';
 export interface PolicyDiffEntry {
   changeType: ChangeType;
   table: string;
-  /** What changed within the table: `table`, `column <name>`, `row rule` or `entity binding`. */
+  /** What changed within the table: `table`, `table mode`, `subsetting`, `column <name>`, `row rule` or `entity binding`. */
   target: string;
   before: string | null;
   after: string | null;
 }
 
 const key = (t: PolicyTableRule) => `${t.schema_name}.${t.table_name}`;
+
+function describeSubsetting(s: PolicySubsettingConfig | null | undefined): string | null {
+  if (!s) return null;
+  const parts = [
+    `${s.target_schema}.${s.target_table} @ ${s.sample_percent}%`,
+    `seed=${s.seed_ref}`,
+    `lookup=${s.lookup_mode ?? 'full'}`,
+  ];
+  if (s.root_predicate) parts.push(`where ${s.root_predicate}`);
+  if ((s.cycle_break_edges ?? []).length > 0) {
+    parts.push(`breaks=${(s.cycle_break_edges ?? []).length}`);
+  }
+  return parts.join(' · ');
+}
 
 function describeColumn(c: PolicyColumnRule): string {
   const parts = [formatColumnAction(c.action), formatClassificationLabel(c.classification)];
@@ -64,6 +79,18 @@ export function diffPolicyDefinitions(
     }
   }
 
+  const beforeSub = describeSubsetting(before?.subsetting);
+  const afterSub = describeSubsetting(after.subsetting);
+  if (beforeSub !== afterSub) {
+    entries.push({
+      changeType: beforeSub && afterSub ? 'changed' : afterSub ? 'added' : 'removed',
+      table: '(policy)',
+      target: 'subsetting',
+      before: beforeSub,
+      after: afterSub,
+    });
+  }
+
   for (const [name, t] of afterTables) {
     const prev = beforeTables.get(name);
     if (!prev) {
@@ -74,6 +101,18 @@ export function diffPolicyDefinitions(
         before: null,
         after: `${t.columns.length} columns`,
       });
+    } else {
+      const prevMode = prev.mode ?? 'de_identify';
+      const nextMode = t.mode ?? 'de_identify';
+      if (prevMode !== nextMode) {
+        entries.push({
+          changeType: 'changed',
+          table: name,
+          target: 'table mode',
+          before: prevMode,
+          after: nextMode,
+        });
+      }
     }
 
     const prevCols = new Map((prev?.columns ?? []).map((c) => [c.column, c]));
