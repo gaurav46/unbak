@@ -137,7 +137,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     ).toBeInTheDocument();
   });
 
-  it('disables inline + New Secret when user has keys:read but lacks keys:manage', async () => {
+  it('disables inline + New Secret and signing secret select when user has keys:read but lacks keys:manage', async () => {
     const user = userEvent.setup();
     const baseSession = issueMockSession('casey.admin');
     const limitedSession = {
@@ -156,9 +156,11 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
     const newSecretBtn = within(formRegion).getByRole('button', { name: /\+ new secret/i });
     expect(newSecretBtn).toBeDisabled();
+    const secretSelect = await within(formRegion).findByLabelText(/signing secret/i);
+    expect(secretSelect).toBeDisabled();
   });
 
-  it('defaults Operator directly to Alert Channels & Webhooks and lets them attach and clear a signing secret UUID without keys:read', async () => {
+  it('defaults Operator to Alert Channels & Webhooks, hides editable secret UUID input, locks URL on signed channels, and allows clearing a signing secret', async () => {
     const user = userEvent.setup();
     renderAppAs('riley.operator', 'security');
 
@@ -168,53 +170,137 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       name: /configured alert channels/i,
     });
     expect(await within(channelsRegion).findByText('Slack #data-platform-ops')).toBeInTheDocument();
+    expect(within(channelsRegion).getByText('PagerDuty Security Webhook')).toBeInTheDocument();
 
-    // Operator sees Signing secret ID (optional UUID) text input instead of a select dropdown.
+    // Operator does NOT see an editable UUID secret input or + New Secret button.
     const formRegion = screen.getByRole('region', { name: /new alert channel/i });
     await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
     expect(
       within(formRegion).queryByRole('button', { name: /\+ new secret/i }),
     ).not.toBeInTheDocument();
+    expect(
+      within(formRegion).queryByLabelText(/signing secret id/i),
+    ).not.toBeInTheDocument();
+    expect(within(formRegion).getByText(/keys:manage/i)).toBeInTheDocument();
 
-    const secretUuidInput = within(formRegion).getByLabelText(
-      /signing secret id \(optional uuid\)/i,
-    );
-    expect(secretUuidInput.tagName).toBe('INPUT');
-
+    // Operator can create an unsigned Generic HTTPS channel.
     await user.type(within(formRegion).getByLabelText(/^name$/i), 'SIEM Incident Webhook');
     await user.type(
       within(formRegion).getByLabelText(/endpoint url/i),
       'https://hooks.example.com/unbak-alerts',
     );
-    await user.type(secretUuidInput, SECRET_PAGERDUTY_WEBHOOK);
     await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
 
     expect(
       await within(formRegion).findByText(/saved alert channel "siem incident webhook"/i),
     ).toBeInTheDocument();
-
-    // Newly created channel displays HMAC-SHA256 signed badge.
     const siemHeading = await within(channelsRegion).findByText('SIEM Incident Webhook');
     const siemCard = siemHeading.closest('li')!;
-    expect(within(siemCard).getByText(/hmac-sha256 signed/i)).toBeInTheDocument();
+    expect(within(siemCard).queryByText(/hmac-sha256 signed/i)).not.toBeInTheDocument();
 
-    // Operator can edit the channel and clear the signing secret UUID via the inline Clear button.
-    await user.click(within(siemCard).getByRole('button', { name: /^edit$/i }));
+    // Editing a signed channel locks the Endpoint URL input and shows no editable UUID input.
+    const pagerDutyCard = within(channelsRegion)
+      .getByText('PagerDuty Security Webhook')
+      .closest('li')!;
+    expect(within(pagerDutyCard).getByText(/hmac-sha256 signed/i)).toBeInTheDocument();
+    await user.click(within(pagerDutyCard).getByRole('button', { name: /^edit$/i }));
+
     const editForm = screen.getByRole('region', { name: /edit alert channel/i });
-    const editSecretInput = within(editForm).getByLabelText(/signing secret id \(optional uuid\)/i);
-    expect(editSecretInput).toHaveValue(SECRET_PAGERDUTY_WEBHOOK);
+    expect(within(editForm).queryByLabelText(/signing secret id/i)).not.toBeInTheDocument();
+    const editUrlInput = within(editForm).getByLabelText(/endpoint url/i);
+    expect(editUrlInput).toBeDisabled();
 
-    await user.click(within(editForm).getByRole('button', { name: /clear signing secret id/i }));
-    expect(editSecretInput).toHaveValue('');
+    // Operator can still rename a signed channel without changing URL or secret.
+    const editNameInput = within(editForm).getByLabelText(/^name$/i);
+    await user.clear(editNameInput);
+    await user.type(editNameInput, 'PagerDuty Security Webhook (Ops)');
     await user.click(within(editForm).getByRole('button', { name: /update channel/i }));
-
     expect(
-      await within(editForm).findByText(/updated alert channel "siem incident webhook"/i),
+      await within(screen.getByRole('region', { name: /new alert channel/i })).findByText(
+        /updated alert channel "pagerduty security webhook \(ops\)"/i,
+      ),
     ).toBeInTheDocument();
+    const renamedCard = within(channelsRegion)
+      .getByText('PagerDuty Security Webhook (Ops)')
+      .closest('li')!;
+    expect(within(renamedCard).getByText(/hmac-sha256 signed/i)).toBeInTheDocument();
+
+    // Operator can clear the signing secret, unlocking the URL input and saving as unsigned.
+    await user.click(within(renamedCard).getByRole('button', { name: /^edit$/i }));
+    const editFormAgain = screen.getByRole('region', { name: /edit alert channel/i });
+    expect(within(editFormAgain).getByLabelText(/endpoint url/i)).toBeDisabled();
+    await user.click(
+      within(editFormAgain).getByRole('button', { name: /clear signing secret/i }),
+    );
+    expect(within(editFormAgain).getByLabelText(/endpoint url/i)).toBeEnabled();
+    await user.click(within(editFormAgain).getByRole('button', { name: /update channel/i }));
+
     await waitFor(() => {
-      const updatedCard = within(channelsRegion).getByText('SIEM Incident Webhook').closest('li')!;
+      const updatedCard = within(channelsRegion)
+        .getByText('PagerDuty Security Webhook (Ops)')
+        .closest('li')!;
       expect(within(updatedCard).queryByText(/hmac-sha256 signed/i)).not.toBeInTheDocument();
     });
+  });
+
+  it('MSW handlers mirror keys:manage RBAC and slack_webhook secret_id validation', async () => {
+    const adminSession = issueMockSession('casey.admin');
+    const operatorSession = issueMockSession('riley.operator');
+
+    // Operator cannot attach a secret_id on POST -> 403 Forbidden
+    const opPostRes = await fetch(buildApiUrl('/notifications/channels'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${operatorSession.accessToken}`,
+      },
+      body: JSON.stringify({
+        name: 'Op Signed Hook',
+        kind: 'generic_webhook',
+        url: 'https://hooks.example.com/op-signed',
+        events: ['run_failed'],
+        secret_id: SECRET_PAGERDUTY_WEBHOOK,
+      }),
+    });
+    expect(opPostRes.status).toBe(403);
+
+    // Admin cannot attach a secret_id to a slack_webhook -> 422 Unprocessable Entity
+    const slackSecretRes = await fetch(buildApiUrl('/notifications/channels'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminSession.accessToken}`,
+      },
+      body: JSON.stringify({
+        name: 'Signed Slack Hook',
+        kind: 'slack_webhook',
+        url: 'https://hooks.slack.com/services/T000/B000/XXX',
+        events: ['run_failed'],
+        secret_id: SECRET_PAGERDUTY_WEBHOOK,
+      }),
+    });
+    expect(slackSecretRes.status).toBe(422);
+
+    // Operator cannot change URL on a seeded signed channel -> 403 Forbidden
+    const listRes = await fetch(buildApiUrl('/notifications/channels'), {
+      headers: { Authorization: `Bearer ${operatorSession.accessToken}` },
+    });
+    const channels = (await listRes.json()) as { id: string; secret_id: string | null }[];
+    const signedChannel = channels.find((c) => c.secret_id !== null);
+    expect(signedChannel).toBeDefined();
+
+    const opUrlPatchRes = await fetch(
+      buildApiUrl(`/notifications/channels/${signedChannel!.id}`),
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${operatorSession.accessToken}`,
+        },
+        body: JSON.stringify({ url: 'https://attacker.example.com/exfil' }),
+      },
+    );
+    expect(opUrlPatchRes.status).toBe(403);
   });
 
   it('renders the Recent Deliveries table inside a keyboard-focusable ScrollableRegion landmark', async () => {

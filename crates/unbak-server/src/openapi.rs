@@ -1542,7 +1542,7 @@ fn build_paths() -> Value {
             "post": op(
                 "createNotificationChannel",
                 "notifications",
-                "Create an outbound Slack or signed HTTPS webhook alert channel (notifications:manage)",
+                "Create an outbound Slack or signed HTTPS webhook alert channel (notifications:manage; attaching secret_id requires keys:manage and a webhook_signing secret on generic_webhook)",
                 true,
                 json!([]),
                 Some(json_content(ref_schema("CreateNotificationChannelRequest"))),
@@ -1557,7 +1557,7 @@ fn build_paths() -> Value {
             "patch": op(
                 "updateNotificationChannel",
                 "notifications",
-                "Update or toggle an outbound alert channel (notifications:manage)",
+                "Update or toggle an outbound alert channel (notifications:manage; attaching/changing secret_id or changing url on a signed channel requires keys:manage)",
                 true,
                 json!([{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }]),
                 Some(json_content(ref_schema("UpdateNotificationChannelRequest"))),
@@ -4201,7 +4201,11 @@ fn build_schemas() -> Value {
                 "pipeline_ids": { "type": "array", "items": { "type": "string", "format": "uuid" }, "default": [] },
                 "environments": { "type": "array", "items": ref_schema("PolicyEnvironment"), "default": [] },
                 "enabled": { "type": "boolean", "default": true },
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": {
+                    "type": ["string", "null"],
+                    "format": "uuid",
+                    "description": "Optional webhook_signing secret UUID for HMAC-SHA256 signing on generic_webhook channels (rejected on slack_webhook; requires keys:manage)"
+                }
             }
         }),
     );
@@ -4212,12 +4216,20 @@ fn build_schemas() -> Value {
             "properties": {
                 "name": { "type": ["string", "null"] },
                 "kind": { "oneOf": [ref_schema("NotificationChannelKind"), { "type": "null" }] },
-                "url": { "type": ["string", "null"], "format": "uri" },
+                "url": {
+                    "type": ["string", "null"],
+                    "format": "uri",
+                    "description": "Updated HTTPS webhook URL (changing url while retaining a secret_id requires keys:manage)"
+                },
                 "events": { "type": ["array", "null"], "items": ref_schema("RealtimeEventKind") },
                 "pipeline_ids": { "type": ["array", "null"], "items": { "type": "string", "format": "uuid" } },
                 "environments": { "type": ["array", "null"], "items": ref_schema("PolicyEnvironment") },
                 "enabled": { "type": ["boolean", "null"] },
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": {
+                    "type": ["string", "null"],
+                    "format": "uuid",
+                    "description": "Optional webhook_signing secret UUID for generic_webhook channels (rejected on slack_webhook; attaching/changing requires keys:manage; null clears the signing secret)"
+                }
             }
         }),
     );

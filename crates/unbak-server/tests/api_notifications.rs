@@ -807,8 +807,8 @@ async fn notification_channel_secret_purpose_and_keys_manage_rbac() {
     let admin_tok = login(&app, "admin.notif", &test_pass).await;
     let op_tok = login(&app, "operator.notif", &test_pass).await;
 
-    // Create secrets with webhook_signing, connection_credential, and tokenization purposes
-    let create_secret = |name: &'static str, purpose: &'static str| {
+    // Create keys with webhook_signing, connection_credential, and tokenization purposes
+    let create_key_ref = |name: &'static str, purpose: &'static str| {
         let app = app.clone();
         let admin_tok = admin_tok.clone();
         async move {
@@ -824,15 +824,15 @@ async fn notification_channel_secret_purpose_and_keys_manage_rbac() {
                 })),
             )
             .await;
-            assert_eq!(st, StatusCode::CREATED, "create secret {name}: {body}");
-            serde_json::from_value::<Uuid>(body["id"].clone()).expect("secret id")
+            assert_eq!(st, StatusCode::CREATED);
+            serde_json::from_value::<Uuid>(body["id"].clone()).expect("key ref id")
         }
     };
 
-    let webhook_secret_1 = create_secret("webhook-signing-1", "webhook_signing").await;
-    let webhook_secret_2 = create_secret("webhook-signing-2", "webhook_signing").await;
-    let conn_secret = create_secret("db-conn-secret", "connection_credential").await;
-    let tok_secret = create_secret("tok-hmac-secret", "tokenization").await;
+    let webhook_secret_1 = create_key_ref("webhook-signing-1", "webhook_signing").await;
+    let webhook_secret_2 = create_key_ref("webhook-signing-2", "webhook_signing").await;
+    let conn_secret = create_key_ref("db-conn-secret", "connection_credential").await;
+    let tok_secret = create_key_ref("tok-hmac-secret", "tokenization").await;
 
     // Creating a channel with non-webhook secret purposes fails with 422 Validation
     for (idx, bad_secret_id) in [conn_secret, tok_secret].into_iter().enumerate() {

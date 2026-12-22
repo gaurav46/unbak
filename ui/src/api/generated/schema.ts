@@ -565,7 +565,7 @@ export interface paths {
         /** List configured outbound Slack and HTTPS webhook alert channels (notifications:manage) */
         get: operations["listNotificationChannels"];
         put?: never;
-        /** Create an outbound Slack or signed HTTPS webhook alert channel (notifications:manage) */
+        /** Create an outbound Slack or signed HTTPS webhook alert channel (notifications:manage; attaching secret_id requires keys:manage and a webhook_signing secret on generic_webhook) */
         post: operations["createNotificationChannel"];
         delete?: never;
         options?: never;
@@ -587,7 +587,7 @@ export interface paths {
         delete: operations["deleteNotificationChannel"];
         options?: never;
         head?: never;
-        /** Update or toggle an outbound alert channel (notifications:manage) */
+        /** Update or toggle an outbound alert channel (notifications:manage; attaching/changing secret_id or changing url on a signed channel requires keys:manage) */
         patch: operations["updateNotificationChannel"];
         trace?: never;
     };
@@ -2098,7 +2098,10 @@ export interface components {
             name: string;
             /** @default [] */
             pipeline_ids: string[];
-            /** Format: uuid */
+            /**
+             * Format: uuid
+             * @description Optional webhook_signing secret UUID for HMAC-SHA256 signing on generic_webhook channels (rejected on slack_webhook; requires keys:manage)
+             */
             secret_id?: string | null;
             /** Format: uri */
             url: string;
@@ -3169,9 +3172,15 @@ export interface components {
             kind?: components["schemas"]["NotificationChannelKind"] | null;
             name?: string | null;
             pipeline_ids?: string[] | null;
-            /** Format: uuid */
+            /**
+             * Format: uuid
+             * @description Optional webhook_signing secret UUID for generic_webhook channels (rejected on slack_webhook; attaching/changing requires keys:manage; null clears the signing secret)
+             */
             secret_id?: string | null;
-            /** Format: uri */
+            /**
+             * Format: uri
+             * @description Updated HTTPS webhook URL (changing url while retaining a secret_id requires keys:manage)
+             */
             url?: string | null;
         };
         UpdatePipelineRequest: {

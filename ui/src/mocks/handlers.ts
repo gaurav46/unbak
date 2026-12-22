@@ -6332,16 +6332,25 @@ export const handlers: HttpHandler[] = [
       if (state.notificationChannels.some((c) => c.name.toLowerCase() === name.toLowerCase())) {
         throw conflict(`notification channel named \`${name}\` already exists`);
       }
-      if (body.secret_id) {
-        const secret = state.secrets.find((s) => s.id === body.secret_id);
+      const nextSecretId = body.secret_id ?? null;
+      if (nextSecretId !== null) {
+        if (body.kind !== 'generic_webhook') {
+          throw validation(
+            'secret_id is only supported for `generic_webhook` notification channels; Slack incoming webhooks do not use HMAC signing',
+          );
+        }
+        if (!caller.permissions.includes('keys:manage')) {
+          throw forbidden(
+            'attaching or changing a notification channel signing secret requires `keys:manage` permission',
+          );
+        }
+        const secret = state.secrets.find((s) => s.id === nextSecretId);
         if (!secret) {
-          throw notFound('secret', body.secret_id);
+          throw notFound('secret', nextSecretId);
         }
         if (secret.purpose !== 'webhook_signing') {
           throw validation(
-            caller.permissions.includes('keys:read')
-              ? `webhook signing requires a \`webhook_signing\` secret (secret \`${secret.id}\` has purpose \`${secret.purpose}\`)`
-              : 'webhook signing requires a `webhook_signing` secret',
+            'secret_id references a secret whose purpose is not permitted for webhook signing; use a `webhook_signing` secret',
           );
         }
       }
@@ -6362,7 +6371,7 @@ export const handlers: HttpHandler[] = [
         pipeline_ids: pipelineIds,
         environments,
         enabled: body.enabled ?? true,
-        secret_id: body.secret_id ?? null,
+        secret_id: nextSecretId,
         created_at: now,
         updated_at: now,
       };
@@ -6383,8 +6392,10 @@ export const handlers: HttpHandler[] = [
     const channel = state.notificationChannels.find((c) => c.id === params.id);
     if (!channel) throw notFound('notification_channel', params.id ?? '');
     const body = await jsonBody<UpdateNotificationChannelRequest>(request);
+
+    let nextName = channel.name;
     if (body.name !== undefined && body.name !== null) {
-      const nextName = body.name.trim();
+      nextName = body.name.trim();
       if (!nextName) throw validation('notification channel name must not be empty');
       if (
         state.notificationChannels.some(
@@ -6393,24 +6404,28 @@ export const handlers: HttpHandler[] = [
       ) {
         throw conflict(`notification channel named \`${nextName}\` already exists`);
       }
-      channel.name = nextName;
     }
-    if (body.kind !== undefined && body.kind !== null) {
-      channel.kind = body.kind;
-    }
+
+    const nextKind = body.kind !== undefined && body.kind !== null ? body.kind : channel.kind;
+
+    let nextUrl = channel.url;
     if (body.url !== undefined && body.url !== null) {
-      const nextUrl = body.url.trim();
+      nextUrl = body.url.trim();
       if (!nextUrl.startsWith('https://')) {
         throw validation('notification webhook URL must use https://');
       }
-      channel.url = nextUrl;
     }
+    const urlChanged = nextUrl !== channel.url;
+
+    let nextEvents = channel.events;
     if (body.events !== undefined && body.events !== null) {
       if (body.events.length === 0) {
         throw validation('notification channel must subscribe to at least one event');
       }
-      channel.events = [...new Set(body.events)];
+      nextEvents = [...new Set(body.events)];
     }
+
+    let nextPipelineIds = channel.pipeline_ids;
     if (body.pipeline_ids !== undefined && body.pipeline_ids !== null) {
       const pipelineIds = [...new Set(body.pipeline_ids)];
       for (const pid of pipelineIds) {
@@ -6418,30 +6433,58 @@ export const handlers: HttpHandler[] = [
           throw notFound('pipeline', pid);
         }
       }
-      channel.pipeline_ids = pipelineIds;
+      nextPipelineIds = pipelineIds;
     }
-    if (body.environments !== undefined && body.environments !== null) {
-      channel.environments = [...new Set(body.environments)];
-    }
-    if (body.enabled !== undefined && body.enabled !== null) {
-      channel.enabled = body.enabled;
-    }
-    if (body.secret_id !== undefined) {
-      if (body.secret_id !== null) {
-        const secret = state.secrets.find((s) => s.id === body.secret_id);
-        if (!secret) {
-          throw notFound('secret', body.secret_id);
+
+    const nextEnvironments =
+      body.environments !== undefined && body.environments !== null
+        ? [...new Set(body.environments)]
+        : channel.environments;
+
+    const nextEnabled =
+      body.enabled !== undefined && body.enabled !== null ? body.enabled : channel.enabled;
+
+    const existingSecretId = channel.secret_id ?? null;
+    const nextSecretId = body.secret_id !== undefined ? body.secret_id : existingSecretId;
+
+    if (nextSecretId !== null) {
+      if (nextKind !== 'generic_webhook') {
+        throw validation(
+          'secret_id is only supported for `generic_webhook` notification channels; Slack incoming webhooks do not use HMAC signing',
+        );
+      }
+      const secretChanged = existingSecretId !== nextSecretId;
+      if (!caller.permissions.includes('keys:manage')) {
+        if (secretChanged) {
+          throw forbidden(
+            'attaching or changing a notification channel signing secret requires `keys:manage` permission',
+          );
         }
-        if (secret.purpose !== 'webhook_signing') {
-          throw validation(
-            caller.permissions.includes('keys:read')
-              ? `webhook signing requires a \`webhook_signing\` secret (secret \`${secret.id}\` has purpose \`${secret.purpose}\`)`
-              : 'webhook signing requires a `webhook_signing` secret',
+        if (urlChanged) {
+          throw forbidden(
+            'changing the URL of a signed notification channel requires `keys:manage` permission',
           );
         }
       }
-      channel.secret_id = body.secret_id;
+      const secret = state.secrets.find((s) => s.id === nextSecretId);
+      if (!secret) {
+        throw notFound('secret', nextSecretId);
+      }
+      if (secret.purpose !== 'webhook_signing') {
+        throw validation(
+          'secret_id references a secret whose purpose is not permitted for webhook signing; use a `webhook_signing` secret',
+        );
+      }
     }
+
+    channel.name = nextName;
+    channel.kind = nextKind;
+    channel.url = nextUrl;
+    channel.events = nextEvents;
+    channel.pipeline_ids = nextPipelineIds;
+    channel.environments = nextEnvironments;
+    channel.enabled = nextEnabled;
+    channel.secret_id = nextSecretId;
     channel.updated_at = new Date().toISOString();
     emitMockEvent(caller, {
       kind: 'notification_channel_updated',

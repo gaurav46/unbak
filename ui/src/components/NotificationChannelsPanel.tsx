@@ -320,6 +320,13 @@ export function NotificationChannelsPanel({
   const secrets = keysQuery.data ?? [];
   const webhookSigningSecrets = secrets.filter((sec) => sec.purpose === 'webhook_signing');
   const trimmedSecretId = secretId.trim();
+  const isRetainingExistingSecret = Boolean(
+    editingId &&
+      editBaseline?.secretId &&
+      kind === 'generic_webhook' &&
+      trimmedSecretId === editBaseline.secretId,
+  );
+  const isUrlLockedBySigningSecret = !canManageKeys && isRetainingExistingSecret;
   const hasSelectedSecretInList =
     trimmedSecretId === '' || webhookSigningSecrets.some((sec) => sec.id === trimmedSecretId);
   const legacySelectedSecret = !hasSelectedSecretInList
@@ -1002,10 +1009,18 @@ export function NotificationChannelsPanel({
               label="Endpoint URL"
               labelClassName="block text-xs font-semibold text-slate-700"
               hint={
-                <>
-                  Must use <code className="font-mono">https://</code>. Loopback, link-local,
-                  metadata, and private IPs are blocked by server policy.
-                </>
+                isUrlLockedBySigningSecret ? (
+                  <>
+                    Changing the endpoint URL on a signed channel requires{' '}
+                    <code className="font-mono">keys:manage</code> permission. Clear the signing
+                    secret first or ask an administrator.
+                  </>
+                ) : (
+                  <>
+                    Must use <code className="font-mono">https://</code>. Loopback, link-local,
+                    metadata, and private IPs are blocked by server policy.
+                  </>
+                )
               }
               error={fieldErrors.url}
               className="space-y-1.5"
@@ -1015,13 +1030,14 @@ export function NotificationChannelsPanel({
                   {...controlProps}
                   type="url"
                   value={url}
+                  disabled={isUrlLockedBySigningSecret}
                   onChange={(ev) => {
                     setUrl(ev.target.value);
                     if (fieldErrors.url) {
                       setFieldErrors((prev) => ({ ...prev, url: undefined }));
                     }
                   }}
-                  className="w-full rounded-lg px-3 py-2 text-xs"
+                  className="w-full rounded-lg px-3 py-2 text-xs disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500"
                   placeholder={
                     kind === 'slack_webhook'
                       ? 'https://hooks.slack.com/services/T000/B000/XXX'
@@ -1042,18 +1058,29 @@ export function NotificationChannelsPanel({
                     >
                       Signing secret (HMAC-SHA256)
                     </label>
-                    <OutlinedButton
-                      disabled={!canManageKeys}
-                      onClick={() => setCreateSecretOpen(true)}
-                      title={
-                        canManageKeys
-                          ? 'Create a new envelope-encrypted webhook signing secret'
-                          : 'Creating secrets requires keys:manage (Admin role)'
-                      }
-                      className="shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
-                    >
-                      + New Secret
-                    </OutlinedButton>
+                    <div className="flex items-center gap-1.5">
+                      {!canManageKeys && trimmedSecretId && (
+                        <OutlinedButton
+                          onClick={() => setSecretId('')}
+                          aria-label="Clear signing secret"
+                          className="shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-medium whitespace-nowrap"
+                        >
+                          Clear secret
+                        </OutlinedButton>
+                      )}
+                      <OutlinedButton
+                        disabled={!canManageKeys}
+                        onClick={() => setCreateSecretOpen(true)}
+                        title={
+                          canManageKeys
+                            ? 'Create a new envelope-encrypted webhook signing secret'
+                            : 'Creating secrets requires keys:manage (Admin role)'
+                        }
+                        className="shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
+                      >
+                        + New Secret
+                      </OutlinedButton>
+                    </div>
                   </div>
                   {keysQuery.isLoading ? (
                     <LoadingStatus className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
@@ -1080,8 +1107,9 @@ export function NotificationChannelsPanel({
                     <Select
                       id="notif-channel-secret"
                       value={secretId}
+                      disabled={!canManageKeys}
                       onChange={(ev) => setSecretId(ev.target.value)}
-                      className="w-full rounded-lg px-3 py-2 text-xs"
+                      className="w-full rounded-lg px-3 py-2 text-xs disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500"
                     >
                       <option value="">None (unsigned)</option>
                       {webhookSigningSecrets.map((sec) => (
@@ -1099,12 +1127,21 @@ export function NotificationChannelsPanel({
                     </Select>
                   )}
                   <p className="text-[11px] text-slate-500">
-                    Select a <code className="font-mono">webhook_signing</code> secret. Adds{' '}
-                    <code className="font-mono">X-Unbak-Timestamp</code> and{' '}
-                    <code className="font-mono">X-Unbak-Signature-256</code> headers.
+                    {canManageKeys ? (
+                      <>
+                        Select a <code className="font-mono">webhook_signing</code> secret. Adds{' '}
+                        <code className="font-mono">X-Unbak-Timestamp</code> and{' '}
+                        <code className="font-mono">X-Unbak-Signature-256</code> headers.
+                      </>
+                    ) : (
+                      <>
+                        Attaching or changing a signing secret requires{' '}
+                        <code className="font-mono">keys:manage</code> permission.
+                      </>
+                    )}
                   </p>
                 </div>
-              ) : (
+              ) : canManageKeys ? (
                 <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2">
                   <label
                     htmlFor="notif-channel-secret"
@@ -1136,9 +1173,51 @@ export function NotificationChannelsPanel({
                   </div>
                   <p className="text-[11px] text-slate-500">
                     Paste a <code className="font-mono text-slate-700">webhook_signing</code> secret
-                    UUID from an administrator. Adds{' '}
-                    <code className="font-mono text-slate-700">X-Unbak-Timestamp</code> and{' '}
-                    <code className="font-mono text-slate-700">X-Unbak-Signature-256</code> headers.
+                    UUID. Adds <code className="font-mono text-slate-700">X-Unbak-Timestamp</code>{' '}
+                    and <code className="font-mono text-slate-700">X-Unbak-Signature-256</code>{' '}
+                    headers.
+                  </p>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="block text-xs font-semibold text-slate-700">
+                      Signing secret (HMAC-SHA256)
+                    </span>
+                    {editingId && trimmedSecretId ? (
+                      <OutlinedButton
+                        onClick={() => setSecretId('')}
+                        aria-label="Clear signing secret"
+                        className="shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-medium whitespace-nowrap"
+                      >
+                        Clear signing secret
+                      </OutlinedButton>
+                    ) : editingId && editBaseline?.secretId ? (
+                      <OutlinedButton
+                        onClick={() => setSecretId(editBaseline.secretId)}
+                        className="shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-medium whitespace-nowrap"
+                      >
+                        Keep existing secret
+                      </OutlinedButton>
+                    ) : null}
+                  </div>
+                  {editingId && trimmedSecretId ? (
+                    <div className="flex items-center gap-1.5 text-xs text-slate-700">
+                      <Lock className="h-3.5 w-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
+                      <span>This channel is signed with an administrator-managed secret.</span>
+                    </div>
+                  ) : editingId && editBaseline?.secretId ? (
+                    <p className="text-xs text-amber-800">
+                      Signing secret will be removed when you save. URL edits are now unlocked.
+                    </p>
+                  ) : (
+                    <p className="text-xs text-slate-600">Unsigned channel.</p>
+                  )}
+                  <p className="text-[11px] text-slate-500">
+                    Attaching or changing a{' '}
+                    <code className="font-mono text-slate-700">webhook_signing</code> secret
+                    requires <code className="font-mono text-slate-700">keys:manage</code>{' '}
+                    permission (Admin role).
                   </p>
                 </div>
               ))}

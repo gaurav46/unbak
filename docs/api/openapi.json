@@ -1563,6 +1563,7 @@
             "type": "array"
           },
           "secret_id": {
+            "description": "Optional webhook_signing secret UUID for HMAC-SHA256 signing on generic_webhook channels (rejected on slack_webhook; requires keys:manage)",
             "format": "uuid",
             "type": [
               "string",
@@ -6005,6 +6006,7 @@
             ]
           },
           "secret_id": {
+            "description": "Optional webhook_signing secret UUID for generic_webhook channels (rejected on slack_webhook; attaching/changing requires keys:manage; null clears the signing secret)",
             "format": "uuid",
             "type": [
               "string",
@@ -6012,6 +6014,7 @@
             ]
           },
           "url": {
+            "description": "Updated HTTPS webhook URL (changing url while retaining a secret_id requires keys:manage)",
             "format": "uri",
             "type": [
               "string",
@@ -10301,7 +10304,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Create an outbound Slack or signed HTTPS webhook alert channel (notifications:manage)",
+        "summary": "Create an outbound Slack or signed HTTPS webhook alert channel (notifications:manage; attaching secret_id requires keys:manage and a webhook_signing secret on generic_webhook)",
         "tags": [
           "notifications"
         ]
@@ -10488,7 +10491,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Update or toggle an outbound alert channel (notifications:manage)",
+        "summary": "Update or toggle an outbound alert channel (notifications:manage; attaching/changing secret_id or changing url on a signed channel requires keys:manage)",
         "tags": [
           "notifications"
         ]
