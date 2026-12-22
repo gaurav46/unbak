@@ -77,7 +77,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `policy_updated`, `policy_archived`, `policy_restored`, `pipeline_updated`,
     `pipeline_deleted`, and `classification_rule_pack_{created,updated,deleted}`, carrying typed
     `route_context` deep-link metadata and routing `key_created` / `key_rotated` to `"keys"` and
-    `pqc_keys_rotated` to `"users"`), never emits sample values or secrets, performs full `ML-DSA-65` verification on
+    `pqc_keys_rotated` to `"security"`), never emits sample values or secrets, performs full `ML-DSA-65` verification on
     initial auth and in-band `Auth` rotations, and re-validates steady-state sessions in O(1) via
     the stored SHA-256 `token_hash` on targeted auth mutations (with `RoleUpdated`/`RoleDeleted`
     scoped to assigned users), `RecvError::Lagged` (before `Resync`), `Ping`, and periodic
@@ -246,7 +246,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   are rejected unless `--allowed-backup-dir` is configured on `unbak-server` and the normalized path
   falls strictly inside that prefix. Local discovery fails closed on the worker unless the worker is
   also started with `--allowed-backup-dir`.
-- **Connection & sink CRUD and SSRF-hardened synchronous test probes:**
+- **Connection & sink CRUD and worker-dispatched test probes:**
   - `PATCH /api/connections/{id}`, `DELETE /api/connections/{id}`, `PATCH /api/sinks/{id}`, and
     `DELETE /api/sinks/{id}` (`connections:manage`) support double-option `null` clearing for
     optional fields (`secret_id`, `object_store_url`), trim stored `name`/`kind`, enforce ADR 0008
@@ -255,16 +255,24 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `sink_updated`, `sink_deleted`), and block deletion with HTTP `409 Conflict` when referenced by
     snapshots, pipelines, policies, or active (`pending`/`leased`) discovery jobs.
   - `POST /api/connections/test`, `POST /api/connections/{id}/test`, `POST /api/sinks/test`, and
-    `POST /api/sinks/{id}/test` (`connections:manage`) run 3-step probes capped at `5 s` total
-    behind a bounded concurrency semaphore (`DEFAULT_PROBE_MAX_CONCURRENCY = 8`, returning HTTP
-    `429 Too Many Requests` when saturated).
-  - **SSRF & DNS-rebinding defense (`probes::ProbePolicy`):** TCP probes resolve DNS first within
-    the probe timeout, validate every resolved IP against a strict denylist (unconditionally
-    blocking cloud metadata `169.254.169.254`/`fd00:ec2::254`, link-local, loopback, unspecified,
-    multicast, broadcast, reserved, and IPv4-mapped/compatible IPv6 equivalents; blocking RFC 1918,
-    CGNAT `100.64.0.0/10`, and IPv6 ULA `fc00::/7` by default unless `--probe-allow-private-networks`
-    is set), and connect directly to the validated `SocketAddr`. Local `file://` URIs are never
-    probed via `std::fs::metadata` on the control plane; they return an advisory `warning` noting
-    worker-side verification.
+    `POST /api/sinks/{id}/test` (`connections:manage`) run control-plane-only pre-flight validation
+    (`preflight_connection_probe` and `preflight_sink_probe`: configuration syntax, ADR 0008
+    inline-credential rejection, secret reference existence without unwrapping, and SSRF hostname
+    policy checks — never opening data-plane sockets or reading local filesystems) behind a bounded
+    concurrency semaphore (`DEFAULT_PROBE_MAX_CONCURRENCY = 8`, returning HTTP `429 Too Many
+    Requests` when saturated). When pre-flight passes, the server enqueues a `ProbeJob`, emits
+    `RealtimeEventKind::ProbeJobUpdated`, and long-polls for up to `DEFAULT_PROBE_LONG_POLL_TIMEOUT`
+    (`5 s`) for an active worker to finish before returning a partial response containing `job_id`
+    for follow-up via `GET /api/probe-jobs/{job_id}` (`connections:manage`). Workers execute live
+    authenticated data-plane probes and report status via `/api/worker/probes/lease`,
+    `/api/worker/probes/{job_id}/progress`, `/api/worker/probes/{job_id}/complete`, and
+    `/api/worker/probes/{job_id}/fail` (`runs:execute`).
+  - **Control-plane SSRF policy (`probes::ProbePolicy` & `--probe-allow-private-networks`):**
+    unconditionally blocks cloud metadata (`169.254.169.254`/`fd00:ec2::254`), link-local,
+    loopback, unspecified, multicast, broadcast, reserved, and IPv4-mapped/compatible IPv6
+    equivalents; blocks RFC 1918, CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`) by default
+    unless `--probe-allow-private-networks` is set. On `unbak-server`,
+    `--probe-allow-private-networks` governs control-plane pre-flight hostname checks and outbound
+    notification webhooks; live data-plane probe egress is enforced independently on `unbak-worker`.
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so
   `ui/` generates TypeScript types directly from the server contract.

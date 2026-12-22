@@ -401,4 +401,26 @@ describe('AppShell sticky header offset', () => {
 
     expect(document.documentElement.style.getPropertyValue('--app-header-offset')).toBe('');
   });
+
+  it('marks restricted navigation rail items with lock cues and "(restricted)" accessible labels', async () => {
+    renderAppAs('pat.viewer', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const nav = screen.getByRole('navigation', { name: /primary navigation/i });
+    const connectionsLink = within(nav).getByRole('link', { name: /connections & snapshots/i });
+    expect(connectionsLink).not.toHaveAttribute('data-restricted');
+    expect(screen.queryByTestId('nav-restricted-lock-connections')).not.toBeInTheDocument();
+
+    const keysLink = within(nav).getByRole('link', { name: 'Keys & Secrets (restricted)' });
+    expect(keysLink).toHaveAttribute('data-restricted', 'true');
+    expect(within(keysLink).getByTestId('nav-restricted-lock-keys')).toBeInTheDocument();
+
+    const usersLink = within(nav).getByRole('link', { name: 'Users & Access (restricted)' });
+    expect(usersLink).toHaveAttribute('data-restricted', 'true');
+    expect(within(usersLink).getByTestId('nav-restricted-lock-users')).toBeInTheDocument();
+
+    const securityLink = within(nav).getByRole('link', { name: 'Security & Audit (restricted)' });
+    expect(securityLink).toHaveAttribute('data-restricted', 'true');
+    expect(within(securityLink).getByTestId('nav-restricted-lock-security')).toBeInTheDocument();
+  });
 });

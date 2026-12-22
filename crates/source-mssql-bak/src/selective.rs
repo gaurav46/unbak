@@ -31,8 +31,12 @@ const IAM_SINGLE_SLOTS_OFFSET: usize = 46;
 /// Minimum length of IAM slot 0 (`46 + 48 = 94` bytes).
 const IAM_HEADER_RECORD_MIN_LEN: usize = IAM_SINGLE_SLOTS_OFFSET + IAM_SINGLE_PAGE_SLOTS * 6;
 
+/// Maximum extent-bitmap payload bytes in slot 1 of an allocation-map page (IAM / DCM:
+/// `7,988` bytes = `63,904` extents ≈ 4 GiB GAM interval).
+pub(crate) const EXTENT_BITMAP_MAX_BYTES: usize = 7988;
+
 /// Maximum extent-bitmap bytes in IAM slot 1 (`7988` bytes = `63,904` extents ≈ 4 GiB GAM interval).
-pub const IAM_BITMAP_MAX_BYTES: usize = 7988;
+pub const IAM_BITMAP_MAX_BYTES: usize = EXTENT_BITMAP_MAX_BYTES;
 
 /// Number of pages tracked by a single SQL Server `PFS` page (`m_type == 11`).
 pub const PFS_INTERVAL_PAGES: i32 = 8088;
@@ -175,8 +179,16 @@ impl IamPage {
             page_id: hdr.page_id,
             detail: "IAM page slot 1 (extent bitmap) is empty",
         })?;
-        let allocated_extents =
-            parse_iam_extent_bitmap(slot1, base_page_num, hdr.file_id, hdr.page_id)?;
+        let iam_page_id = PageId::new(hdr.file_id, hdr.page_id);
+        let base_extent = start_page.extent_id().unwrap_or(0);
+        let mut allocated_extents = Vec::new();
+        decode_slot1_extent_bitmap(
+            slot1,
+            base_extent,
+            iam_page_id,
+            &IAM_BITMAP_LABELS,
+            &mut allocated_extents,
+        )?;
 
         let next_iam_page = if hdr.next_file_id > 0 && hdr.next_page_id > 0 {
             Some(PageId::new(hdr.next_file_id, hdr.next_page_id))
@@ -186,7 +198,7 @@ impl IamPage {
 
         Ok(Self {
             allocation_unit_id: hdr.allocation_unit_id(),
-            iam_page_id: PageId::new(hdr.file_id, hdr.page_id),
+            iam_page_id,
             next_iam_page,
             start_page,
             single_page_slots,
@@ -195,32 +207,46 @@ impl IamPage {
     }
 }
 
-fn parse_iam_extent_bitmap(
+/// Static error labels for [`decode_slot1_extent_bitmap`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExtentBitmapLabels {
+    pub(crate) short_header_detail: &'static str,
+    pub(crate) extent_bit_context: &'static str,
+    pub(crate) extent_u64_context: &'static str,
+    pub(crate) global_extent_context: &'static str,
+}
+
+const IAM_BITMAP_LABELS: ExtentBitmapLabels = ExtentBitmapLabels {
+    short_header_detail: "IAM slot 1 shorter than 4-byte record header",
+    extent_bit_context: "iam_extent_bit",
+    extent_u64_context: "iam_extent_u64",
+    global_extent_context: "iam_global_extent",
+};
+
+/// Decode a SQL Server allocation-map (IAM / DCM) slot 1 extent bitmap into `out` in ascending
+/// global extent order.
+pub(crate) fn decode_slot1_extent_bitmap(
     slot1: &[u8],
-    base_page_num: i32,
-    file_id: i16,
-    page_id: i32,
-) -> BakResult<Vec<u64>> {
+    base_extent: u64,
+    page_id: PageId,
+    labels: &ExtentBitmapLabels,
+    out: &mut impl Extend<u64>,
+) -> BakResult<()> {
     let slot1_hdr = slot1.get(0..4).ok_or(BakError::InvalidPage {
-        file_id,
-        page_id,
-        detail: "IAM slot 1 shorter than 4-byte record header",
+        file_id: page_id.file_id,
+        page_id: page_id.page_id,
+        detail: labels.short_header_detail,
     })?;
-    let slot1_len = usize::from(u16::from_le_bytes([slot1_hdr[2], slot1_hdr[3]]));
-    let bitmap_end = slot1_len.min(slot1.len()).min(4 + IAM_BITMAP_MAX_BYTES);
+    let declared_len = usize::from(u16::from_le_bytes([slot1_hdr[2], slot1_hdr[3]]));
+    let bitmap_end = declared_len
+        .min(slot1.len())
+        .min(4 + EXTENT_BITMAP_MAX_BYTES);
     let bitmap = if bitmap_end > 4 {
         slot1.get(4..bitmap_end).unwrap_or(&[])
     } else {
         &[]
     };
 
-    let base_extent = if base_page_num >= 0 {
-        u64::try_from(base_page_num / PAGES_PER_EXTENT).unwrap_or(0)
-    } else {
-        0
-    };
-
-    let mut allocated_extents = Vec::new();
     for (byte_idx, &byte) in bitmap.iter().enumerate() {
         if byte == 0 {
             continue;
@@ -231,23 +257,22 @@ fn parse_iam_extent_bitmap(
                     .checked_mul(8)
                     .and_then(|v| v.checked_add(bit))
                     .ok_or(BakError::Overflow {
-                        context: "iam_extent_bit",
+                        context: labels.extent_bit_context,
                     })?;
-                let local_ext_u64 = u64::try_from(local_ext).map_err(|_| BakError::Overflow {
-                    context: "iam_extent_u64",
+                let local_u64 = u64::try_from(local_ext).map_err(|_| BakError::Overflow {
+                    context: labels.extent_u64_context,
                 })?;
-                let global_ext =
-                    base_extent
-                        .checked_add(local_ext_u64)
-                        .ok_or(BakError::Overflow {
-                            context: "iam_global_extent",
-                        })?;
-                allocated_extents.push(global_ext);
+                let global_ext = base_extent
+                    .checked_add(local_u64)
+                    .ok_or(BakError::Overflow {
+                        context: labels.global_extent_context,
+                    })?;
+                out.extend(std::iter::once(global_ext));
             }
         }
     }
 
-    Ok(allocated_extents)
+    Ok(())
 }
 
 /// Parsed SQL Server Page Free Space (`PFS`, `m_type == 11`) page.
@@ -1458,6 +1483,74 @@ mod tests {
         assert!(matches!(
             PfsPage::parse(&Page::parse(&bad_pfs).expect("page")),
             Err(BakError::InvalidPage { .. })
+        ));
+    }
+
+    #[test]
+    fn iam_slot1_extent_bitmap_handles_header_clamp_and_zero_skip() {
+        // 1. Truncated slot 1 header (< 4 bytes before the 2-slot array at 8188).
+        let mut short_hdr = craft_iam_page(1, 239, 222, 256, PageId::new(1, 0), &[], &[]);
+        short_hdr[PAGE_SIZE - 4..PAGE_SIZE - 2].copy_from_slice(&8185u16.to_le_bytes());
+        assert!(matches!(
+            IamPage::parse(&Page::parse(&short_hdr).expect("page")),
+            Err(BakError::InvalidPage {
+                file_id: 1,
+                page_id: 239,
+                detail: "IAM slot 1 shorter than 4-byte record header",
+            })
+        ));
+
+        // 2. declared_len <= 4 returns an empty extent list even when trailing bytes are non-zero.
+        for declared_len in [0u16, 3, 4] {
+            let mut empty_len = craft_iam_page(1, 239, 222, 256, PageId::new(1, 0), &[], &[0, 9]);
+            empty_len[192..194].copy_from_slice(&declared_len.to_le_bytes());
+            let iam = IamPage::parse(&Page::parse(&empty_len).expect("page")).expect("iam");
+            assert_eq!(iam.allocated_extents, Vec::<u64>::new());
+        }
+
+        // 3. Payloads exceeding 7988 bytes are clamped to 4 + EXTENT_BITMAP_MAX_BYTES, while
+        //    sparse zero bytes between set bits are skipped in ascending order.
+        let last_valid_extent = IAM_BITMAP_MAX_BYTES * 8 - 1;
+        let mut clamped = craft_iam_page(
+            1,
+            239,
+            222,
+            256,
+            PageId::new(1, 16), // base_extent = 2
+            &[],
+            &[1, 80, last_valid_extent],
+        );
+        clamped[192..194].copy_from_slice(&u16::MAX.to_le_bytes());
+        // Set bits in bytes beyond the 7988-byte limit (194 + 7988 = 8182 < 8188).
+        clamped[194 + IAM_BITMAP_MAX_BYTES] = 0xFF;
+        clamped[194 + IAM_BITMAP_MAX_BYTES + 1] = 0xFF;
+        let iam = IamPage::parse(&Page::parse(&clamped).expect("page")).expect("iam");
+        assert_eq!(
+            iam.allocated_extents,
+            vec![3, 82, 2 + last_valid_extent as u64]
+        );
+    }
+
+    #[test]
+    fn decode_slot1_extent_bitmap_rejects_global_extent_overflow_with_iam_label() {
+        let mut slot1 = vec![0u8; 4 + EXTENT_BITMAP_MAX_BYTES + 8];
+        slot1[2..4].copy_from_slice(&u16::MAX.to_le_bytes());
+        // Set bit 3 (local_ext = 3) so base_extent = u64::MAX - 2 overflows.
+        slot1[4] = 1u8 << 3;
+        let mut out = Vec::new();
+        let err = decode_slot1_extent_bitmap(
+            &slot1,
+            u64::MAX - 2,
+            PageId::new(1, 239),
+            &IAM_BITMAP_LABELS,
+            &mut out,
+        )
+        .expect_err("expected global_ext overflow");
+        assert!(matches!(
+            err,
+            BakError::Overflow {
+                context: "iam_global_extent"
+            }
         ));
     }
 }

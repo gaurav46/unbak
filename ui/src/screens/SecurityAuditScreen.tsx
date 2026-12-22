@@ -84,6 +84,7 @@ const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'notification.channel.create',
   'notification.channel.delete',
   'notification.channel.update',
+  'notification.delivery.retry',
   'pipeline.create',
   'pipeline.delete',
   'pipeline.schedule.skipped',

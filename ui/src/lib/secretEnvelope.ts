@@ -9,7 +9,11 @@
  * Fails closed when browser CSPRNG (`crypto.getRandomValues`) or Web Crypto (`crypto.subtle`) is
  * unavailable — never falls back to deterministic or non-AEAD masking.
  */
-import type { PqcChallengedEnvelope, PqcKemPublicKey } from './pqcCommon';
+import {
+  requireWebCryptoSubtle,
+  type PqcChallengedEnvelope,
+  type PqcKemPublicKey,
+} from './pqcCommon';
 
 /**
  * Construct the canonical AAD prefix binding a sealed secret upload to its logical name and purpose.
@@ -32,15 +36,7 @@ export async function sealSecretForUpload(
   challenge: string,
   plaintext: string,
 ): Promise<PqcChallengedEnvelope> {
-  if (
-    typeof globalThis.crypto === 'undefined' ||
-    typeof globalThis.crypto.getRandomValues !== 'function' ||
-    typeof globalThis.crypto.subtle === 'undefined'
-  ) {
-    throw new Error(
-      'Web Crypto API (HTTPS/secure context with CSPRNG) is required to seal secrets before upload.',
-    );
-  }
+  requireWebCryptoSubtle('to seal secrets before upload');
   const { encapsulateChallengedPassword } = await import('./pqcKem');
   return encapsulateChallengedPassword(
     kemKey,

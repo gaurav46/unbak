@@ -2387,6 +2387,93 @@ pub struct UpdatePipelineScheduleRequest {
     pub schedule_enabled: Option<bool>,
 }
 
+/// Schedule status filter for `GET /api/pipelines`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineScheduleStatus {
+    /// Pipelines with a cron schedule that is currently active.
+    Active,
+    /// Pipelines with a cron schedule that is currently paused.
+    Paused,
+    /// Manual-only pipelines without a cron schedule.
+    Manual,
+}
+
+/// Request body for `POST /api/pipelines/{id}/clone`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClonePipelineRequest {
+    /// Unique pipeline name for the clone.
+    pub name: String,
+    /// Optional source connection ID override (defaults to source pipeline's connection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<Uuid>,
+    /// Optional target sink ID override (defaults to source pipeline's sink).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink_id: Option<Uuid>,
+    /// Optional policy ID override (defaults to source pipeline's policy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<Uuid>,
+    /// Optional approved policy version override (defaults to source pipeline's version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u32>,
+    /// Optional target write mode override (defaults to source pipeline's target mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_mode: Option<TargetMode>,
+    /// Optional schema-drift gate override (defaults to source pipeline's drift policy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_policy: Option<DriftPolicy>,
+    /// Optional 5-field UTC cron schedule override (`null` or empty clears to manual-only; omitted inherits source).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub schedule_cron: Option<Option<String>>,
+    /// Whether automated recurring runs are active on the clone (defaults to `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_enabled: Option<bool>,
+}
+
+/// Request body for `POST /api/pipelines/bulk-schedule`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BulkPipelineScheduleRequest {
+    /// Pipeline UUIDs to pause or resume.
+    pub pipeline_ids: Vec<Uuid>,
+    /// Target active (`true`) or paused (`false`) schedule state.
+    pub schedule_enabled: bool,
+}
+
+/// A pipeline skipped during `POST /api/pipelines/bulk-schedule`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BulkPipelineScheduleSkipped {
+    /// Skipped pipeline UUID.
+    pub pipeline_id: Uuid,
+    /// Human-readable reason the pipeline was skipped.
+    pub reason: String,
+}
+
+/// A pipeline error recorded during `POST /api/pipelines/bulk-schedule`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BulkPipelineScheduleError {
+    /// Failed pipeline UUID.
+    pub pipeline_id: Uuid,
+    /// Machine-readable error code (e.g. `not_found`, `bad_request`).
+    pub code: String,
+    /// Human-readable error message.
+    pub message: String,
+}
+
+/// Response returned by `POST /api/pipelines/bulk-schedule`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BulkPipelineScheduleResponse {
+    /// Pipelines whose schedule state was updated.
+    pub updated: Vec<Pipeline>,
+    /// Pipelines skipped (for example, manual-only pipelines or pipelines already in the requested state).
+    pub skipped: Vec<BulkPipelineScheduleSkipped>,
+    /// Pipelines that could not be processed (for example, unknown pipeline IDs).
+    pub errors: Vec<BulkPipelineScheduleError>,
+}
+
 /// Outcome recorded by the in-process cron scheduler for a single due pipeline.
 #[derive(Debug, Clone)]
 pub enum ScheduledTickOutcome {
@@ -2557,6 +2644,12 @@ pub struct Run {
     pub started_at: Timestamp,
     /// Run completion timestamp.
     pub finished_at: Option<Timestamp>,
+    /// Total number of partitions planned for this run.
+    #[serde(default)]
+    pub partitions_total: u32,
+    /// Number of partitions that have completed for this run.
+    #[serde(default)]
+    pub partitions_completed: u32,
     /// Partition rows belonging to this run.
     pub partitions: Vec<RunPartition>,
 }
@@ -3172,6 +3265,12 @@ pub struct NotificationChannel {
     pub url: String,
     /// Subscribed real-time event kinds that trigger outbound delivery on this channel.
     pub events: Vec<crate::events::RealtimeEventKind>,
+    /// Optional pipeline ID scope filter (empty means all pipelines).
+    #[serde(default)]
+    pub pipeline_ids: Vec<Uuid>,
+    /// Optional policy environment scope filter (empty means all environments).
+    #[serde(default)]
+    pub environments: Vec<PolicyEnvironment>,
     /// Whether outbound delivery is currently enabled for this channel.
     pub enabled: bool,
     /// Optional envelope-encrypted secret reference used for HMAC-SHA256 signing of generic webhooks.
@@ -3191,6 +3290,8 @@ impl fmt::Debug for NotificationChannel {
             .field("kind", &self.kind)
             .field("url", &redact_webhook_url_for_debug(&self.url))
             .field("events", &self.events)
+            .field("pipeline_ids", &self.pipeline_ids)
+            .field("environments", &self.environments)
             .field("enabled", &self.enabled)
             .field("secret_id", &self.secret_id)
             .field("created_at", &self.created_at)
@@ -3210,6 +3311,12 @@ pub struct CreateNotificationChannelRequest {
     pub url: String,
     /// Subscribed real-time event kinds (must be non-empty).
     pub events: Vec<crate::events::RealtimeEventKind>,
+    /// Optional pipeline ID scope filter (empty means all pipelines).
+    #[serde(default)]
+    pub pipeline_ids: Vec<Uuid>,
+    /// Optional policy environment scope filter (empty means all environments).
+    #[serde(default)]
+    pub environments: Vec<PolicyEnvironment>,
     /// Whether the channel starts enabled (defaults to `true`).
     #[serde(default = "default_notification_enabled")]
     pub enabled: bool,
@@ -3225,6 +3332,8 @@ impl fmt::Debug for CreateNotificationChannelRequest {
             .field("kind", &self.kind)
             .field("url", &redact_webhook_url_for_debug(&self.url))
             .field("events", &self.events)
+            .field("pipeline_ids", &self.pipeline_ids)
+            .field("environments", &self.environments)
             .field("enabled", &self.enabled)
             .field("secret_id", &self.secret_id)
             .finish()
@@ -3246,6 +3355,12 @@ pub struct UpdateNotificationChannelRequest {
     /// Optional replacement list of subscribed event kinds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<Vec<crate::events::RealtimeEventKind>>,
+    /// Optional replacement list of scoped pipeline IDs (empty clears to workspace-wide).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_ids: Option<Vec<Uuid>>,
+    /// Optional replacement list of scoped policy environments (empty clears to workspace-wide).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environments: Option<Vec<PolicyEnvironment>>,
     /// Optional updated enabled toggle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
@@ -3266,6 +3381,8 @@ impl fmt::Debug for UpdateNotificationChannelRequest {
             .field("kind", &self.kind)
             .field("url", &redacted_url)
             .field("events", &self.events)
+            .field("pipeline_ids", &self.pipeline_ids)
+            .field("environments", &self.environments)
             .field("enabled", &self.enabled)
             .field("secret_id", &self.secret_id)
             .finish()
@@ -3293,8 +3410,8 @@ pub enum NotificationDeliveryStatus {
     Blocked,
 }
 
-/// Recent outbound notification delivery record returned by `GET /api/notifications/deliveries`
-/// and `POST /api/notifications/channels/{id}/test`.
+/// Recent outbound notification delivery record returned by `GET /api/notifications/deliveries`,
+/// `POST /api/notifications/channels/{id}/test`, and `POST /api/notifications/deliveries/{id}/retry`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationDelivery {
     /// Unique delivery UUID (also sent in `X-Unbak-Delivery`).
@@ -3321,6 +3438,21 @@ pub struct NotificationDelivery {
     /// Sanitized error or policy message when `status != delivered` (never contains secrets/PHI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_detail: Option<String>,
+    /// Redacted, metadata-only JSON preview of the outbound request payload (bounded to 4 KiB UTF-8;
+    /// never contains raw PHI, secrets, or HMAC signatures).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_payload_preview: Option<String>,
+    /// Sanitized, size-bounded snippet of the remote receiver's HTTP response body (bounded to
+    /// 1 KiB UTF-8; never contains raw credentials or control characters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_body_snippet: Option<String>,
+    /// Original delivery UUID when this record was created via manual replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed_from_delivery_id: Option<Uuid>,
+    /// Internal metadata-only event context persisted in the store so manual retries can rebuild
+    /// the outbound payload without re-running the underlying pipeline.
+    #[serde(skip_serializing, default)]
+    pub replay_event: Option<crate::events::RealtimeEvent>,
     /// UTC timestamp when the final delivery attempt completed.
     pub attempted_at: Timestamp,
 }

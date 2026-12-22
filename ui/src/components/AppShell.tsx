@@ -35,6 +35,7 @@ import { ThemeSwitcher } from './ThemeSwitcher';
 import { UserAvatar } from './UserAvatar';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
+import { canAccessScreen } from '../lib/screenAccess';
 import { getScreenMeta, NAV_SCREEN_META, type ScreenId, type ScreenMeta } from '../lib/screenMeta';
 
 const ChangePasswordDialog = lazy(() =>
@@ -412,31 +413,40 @@ export function AppShell({
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const isActive = item.id === activeScreen;
+                const isRestricted = !canAccessScreen(item.id, user.permissions);
                 const href = hrefForScreen
                   ? hrefForScreen(item.id)
                   : serializeRoute({ screen: item.id, params: {} });
-                const showDriftBadge = item.id === 'catalog' && unresolvedDriftCount > 0;
+                const showDriftBadge =
+                  !isRestricted && item.id === 'catalog' && unresolvedDriftCount > 0;
                 const shortIndex = item.label.indexOf(item.shortLabel);
                 const labelPrefix = shortIndex > 0 ? item.label.slice(0, shortIndex).trim() : '';
                 const labelSuffix =
                   shortIndex >= 0
                     ? item.label.slice(shortIndex + item.shortLabel.length).trim()
                     : '';
+                const restrictedLabel = `${item.label} (restricted)`;
                 return (
                   <a
                     key={item.id}
                     href={href}
                     aria-current={isActive ? 'page' : undefined}
-                    title={item.label}
+                    aria-label={isRestricted ? restrictedLabel : undefined}
+                    data-restricted={isRestricted ? 'true' : undefined}
+                    title={isRestricted ? restrictedLabel : item.label}
                     onClick={(event) => {
                       if (isModifiedClick(event)) return;
                       event.preventDefault();
                       onSelectScreen(item.id);
                     }}
                     className={`group relative flex w-[76px] sm:w-20 lg:w-full shrink-0 flex-col items-center justify-center gap-1 rounded-xl min-h-11 py-1 lg:min-h-0 lg:py-0.5 text-center text-[11px] leading-tight transition-colors ${
-                      isActive
-                        ? 'font-bold text-on-surface'
-                        : 'font-medium text-on-surface-variant hover:text-on-surface'
+                      isRestricted
+                        ? isActive
+                          ? 'font-semibold text-on-surface-variant'
+                          : 'font-medium text-slate-500 hover:text-on-surface'
+                        : isActive
+                          ? 'font-bold text-on-surface'
+                          : 'font-medium text-on-surface-variant hover:text-on-surface'
                     }`}
                   >
                     <span className="order-2">
@@ -455,12 +465,24 @@ export function AppShell({
                     </span>{' '}
                     <span
                       className={`relative order-1 flex h-8 w-14 items-center justify-center rounded-full transition-colors ${
-                        isActive
-                          ? 'bg-secondary-container text-on-secondary-container'
-                          : 'group-hover:bg-surface-container-high'
+                        isRestricted
+                          ? isActive
+                            ? 'bg-secondary-container/80 text-on-surface-variant'
+                            : 'group-hover:bg-surface-container-high/70'
+                          : isActive
+                            ? 'bg-secondary-container text-on-secondary-container'
+                            : 'group-hover:bg-surface-container-high'
                       }`}
                     >
                       <Icon className="h-5 w-5" aria-hidden="true" />
+                      {isRestricted && (
+                        <span
+                          data-testid={`nav-restricted-lock-${item.id}`}
+                          className="absolute -top-0.5 right-1 flex h-4 w-4 items-center justify-center rounded-full bg-surface-container-low text-slate-500 ring-1 ring-surface-container-low"
+                        >
+                          <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                        </span>
+                      )}
                       {showDriftBadge && (
                         <CountBadge
                           count={unresolvedDriftCount}

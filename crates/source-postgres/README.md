@@ -49,4 +49,4 @@ Streams governed, projected, filtered snapshots from PostgreSQL using `COPY (SEL
 
 ## Owner
 
-Agent role: `architect` (`.claude/agents/architect.md`).
+Agent role: `mssql-format` (`.claude/agents/mssql-format.md`).
