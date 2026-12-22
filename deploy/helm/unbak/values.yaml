@@ -18,7 +18,9 @@ commonAnnotations: {}
 imagePullSecrets: []
 
 global:
-  # Optional image registry prefix override (for example "registry.example.com").
+  # Optional image registry override (for example "registry.example.com" or
+  # "registry.example.com/mirror"). Replaces any leading registry host in
+  # `server.image.repository` and `worker.image.repository` (such as `ghcr.io`).
   imageRegistry: ""
 
 # ------------------------------------------------------------------------------
