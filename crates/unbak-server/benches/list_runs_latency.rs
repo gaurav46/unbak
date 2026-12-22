@@ -138,6 +138,7 @@ async fn setup_bench_pipeline(store: &InMemoryStore) -> (AuthUser, Pipeline) {
                 target_mode: TargetMode::Lake,
                 drift_policy: None,
                 schedule_cron: None,
+                schedule_timezone: None,
             },
         )
         .await

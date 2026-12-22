@@ -97,6 +97,14 @@ pub const MIGRATION_0012_UP: &str = include_str!("../../../migrations/0012_polic
 pub const MIGRATION_0012_DOWN: &str =
     include_str!("../../../migrations/0012_policy_archive.down.sql");
 
+/// Embedded SQL for `migrations/0013_pipeline_schedule_timezone.up.sql`.
+pub const MIGRATION_0013_UP: &str =
+    include_str!("../../../migrations/0013_pipeline_schedule_timezone.up.sql");
+
+/// Embedded SQL for `migrations/0013_pipeline_schedule_timezone.down.sql`.
+pub const MIGRATION_0013_DOWN: &str =
+    include_str!("../../../migrations/0013_pipeline_schedule_timezone.down.sql");
+
 /// List all persisted custom sensitivity rule packs in deterministic creation order.
 pub const LIST_CUSTOM_RULE_PACKS_SQL: &str = r#"
 SELECT id, name, version, description, rules, enabled,
@@ -830,6 +838,10 @@ mod tests {
         assert!(MIGRATION_0012_UP.contains("WHERE archived_at IS NULL"));
         assert!(MIGRATION_0012_DOWN.contains("DROP INDEX IF EXISTS uq_policies_active_name;"));
         assert!(MIGRATION_0012_DOWN.contains("DROP COLUMN IF EXISTS archived_at;"));
+
+        // Migration 0013: optional IANA schedule timezone on pipelines.
+        assert!(MIGRATION_0013_UP.contains("ADD COLUMN schedule_timezone TEXT"));
+        assert!(MIGRATION_0013_DOWN.contains("DROP COLUMN IF EXISTS schedule_timezone;"));
     }
 
     #[test]

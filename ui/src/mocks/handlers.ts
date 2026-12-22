@@ -88,7 +88,7 @@ import type {
   UpdateUserRequest,
   UserProfile,
 } from '../api/types';
-import { validateCronExpression } from '../lib/cron';
+import { isValidTimeZone, validateCronExpression } from '../lib/cron';
 import { toCsv } from '../lib/export';
 import {
   base64ToBytes,
@@ -4382,7 +4382,11 @@ export const handlers: HttpHandler[] = [
           });
           continue;
         }
-        const validated = validateCronExpression(pipe.schedule_cron);
+        const validated = validateCronExpression(
+          pipe.schedule_cron,
+          new Date(),
+          pipe.schedule_timezone,
+        );
         if (!validated.valid) {
           errors.push({
             pipeline_id: pipelineId,
@@ -4486,12 +4490,26 @@ export const handlers: HttpHandler[] = [
       }
 
       let nextCron = source.schedule_cron;
+      let nextTimezone = source.schedule_timezone ?? null;
+      if (Object.prototype.hasOwnProperty.call(body, 'schedule_timezone')) {
+        const rawTz = body.schedule_timezone;
+        if (rawTz === null || rawTz === undefined || rawTz.trim() === '') {
+          nextTimezone = null;
+        } else {
+          const trimmedTz = rawTz.trim();
+          if (!isValidTimeZone(trimmedTz)) {
+            throw badRequest(`invalid IANA timezone \`${trimmedTz}\``);
+          }
+          nextTimezone = trimmedTz;
+        }
+      }
       if (Object.prototype.hasOwnProperty.call(body, 'schedule_cron')) {
         const raw = body.schedule_cron;
         if (raw === null || raw === undefined || raw.trim() === '') {
           nextCron = null;
+          nextTimezone = null;
         } else {
-          const validated = validateCronExpression(raw);
+          const validated = validateCronExpression(raw, new Date(), nextTimezone);
           if (!validated.valid) throw badRequest(validated.error);
           nextCron = validated.normalized;
         }
@@ -4503,7 +4521,7 @@ export const handlers: HttpHandler[] = [
       }
       let nextRunAt: string | null = null;
       if (desiredEnabled && nextCron) {
-        const validated = validateCronExpression(nextCron);
+        const validated = validateCronExpression(nextCron, new Date(), nextTimezone);
         if (!validated.valid) throw badRequest(validated.error);
         nextRunAt = validated.nextRunIso;
       }
@@ -4518,6 +4536,7 @@ export const handlers: HttpHandler[] = [
         target_mode: targetMode,
         drift_policy: driftPolicy,
         schedule_cron: nextCron,
+        schedule_timezone: nextCron ? nextTimezone : null,
         schedule_enabled: desiredEnabled,
         next_run_at: nextRunAt,
         last_scheduled_at: null,
@@ -4566,12 +4585,18 @@ export const handlers: HttpHandler[] = [
           `pipeline must reference an approved policy version (v${pv.version} is ${pv.state})`,
         );
       }
+      const rawTz = body.schedule_timezone?.trim() ?? '';
+      if (rawTz && !isValidTimeZone(rawTz)) {
+        throw badRequest(`invalid IANA timezone \`${rawTz}\``);
+      }
       const trimmedCron = body.schedule_cron?.trim() ?? '';
       let normalizedCron: string | null = null;
+      let normalizedTimezone: string | null = null;
       let scheduleEnabled = false;
       let nextRunAt: string | null = null;
       if (trimmedCron) {
-        const validated = validateCronExpression(trimmedCron);
+        normalizedTimezone = rawTz || null;
+        const validated = validateCronExpression(trimmedCron, new Date(), normalizedTimezone);
         if (!validated.valid) {
           throw badRequest(validated.error);
         }
@@ -4591,6 +4616,7 @@ export const handlers: HttpHandler[] = [
         target_mode: body.target_mode,
         drift_policy: driftPolicy,
         schedule_cron: normalizedCron,
+        schedule_timezone: normalizedTimezone,
         schedule_enabled: scheduleEnabled,
         next_run_at: nextRunAt,
         last_scheduled_at: null,
@@ -4643,22 +4669,52 @@ export const handlers: HttpHandler[] = [
     const nextPolicyVersion = body.policy_version ?? existing.policy_version;
     const nextTargetMode = body.target_mode ?? existing.target_mode;
     let nextScheduleCron = existing.schedule_cron;
+    let nextScheduleTimezone = existing.schedule_timezone ?? null;
     let nextScheduleEnabled = existing.schedule_enabled;
     let nextRunAt = existing.next_run_at;
+    let tzProvided = false;
+    if (Object.prototype.hasOwnProperty.call(body, 'schedule_timezone')) {
+      tzProvided = true;
+      const rawTz = body.schedule_timezone;
+      if (rawTz === null || rawTz === undefined || rawTz.trim() === '') {
+        nextScheduleTimezone = null;
+      } else {
+        const trimmedTz = rawTz.trim();
+        if (!isValidTimeZone(trimmedTz)) {
+          throw badRequest(`invalid IANA timezone \`${trimmedTz}\``);
+        }
+        nextScheduleTimezone = trimmedTz;
+      }
+    }
     if (body.schedule_cron !== undefined) {
       const trimmedCron = body.schedule_cron?.trim() ?? '';
       if (!trimmedCron) {
         nextScheduleCron = null;
+        nextScheduleTimezone = null;
         nextScheduleEnabled = false;
         nextRunAt = null;
       } else {
-        const validated = validateCronExpression(trimmedCron);
+        const validated = validateCronExpression(trimmedCron, new Date(), nextScheduleTimezone);
         if (!validated.valid) {
           throw badRequest(validated.error);
         }
         nextScheduleCron = validated.normalized;
         nextScheduleEnabled = existing.schedule_cron === null ? true : existing.schedule_enabled;
         nextRunAt = nextScheduleEnabled ? validated.nextRunIso : null;
+      }
+    } else if (tzProvided) {
+      if (!nextScheduleCron) {
+        nextScheduleTimezone = null;
+      } else if (nextScheduleEnabled) {
+        const validated = validateCronExpression(
+          nextScheduleCron,
+          new Date(),
+          nextScheduleTimezone,
+        );
+        if (!validated.valid) {
+          throw badRequest(validated.error);
+        }
+        nextRunAt = validated.nextRunIso;
       }
     }
 
@@ -4698,6 +4754,7 @@ export const handlers: HttpHandler[] = [
     existing.policy_version = nextPolicyVersion;
     existing.target_mode = nextTargetMode;
     existing.schedule_cron = nextScheduleCron;
+    existing.schedule_timezone = nextScheduleTimezone;
     existing.schedule_enabled = nextScheduleEnabled;
     existing.next_run_at = nextRunAt;
 
@@ -4776,6 +4833,20 @@ export const handlers: HttpHandler[] = [
     if (!pipe) throw notFound('pipeline', id);
     const body = await jsonBody<UpdatePipelineScheduleRequest>(request);
 
+    let nextTimezone = pipe.schedule_timezone ?? null;
+    if (Object.prototype.hasOwnProperty.call(body, 'schedule_timezone')) {
+      const rawTz = body.schedule_timezone;
+      if (rawTz === null || rawTz === undefined || rawTz.trim() === '') {
+        nextTimezone = null;
+      } else {
+        const trimmedTz = rawTz.trim();
+        if (!isValidTimeZone(trimmedTz)) {
+          throw badRequest(`invalid IANA timezone \`${trimmedTz}\``);
+        }
+        nextTimezone = trimmedTz;
+      }
+    }
+
     let nextCron = pipe.schedule_cron;
     let cronProvided = false;
     if (Object.prototype.hasOwnProperty.call(body, 'schedule_cron')) {
@@ -4783,8 +4854,9 @@ export const handlers: HttpHandler[] = [
       const raw = body.schedule_cron;
       if (raw === null || raw === undefined || raw.trim() === '') {
         nextCron = null;
+        nextTimezone = null;
       } else {
-        const validated = validateCronExpression(raw);
+        const validated = validateCronExpression(raw, new Date(), nextTimezone);
         if (!validated.valid) {
           throw badRequest(validated.error);
         }
@@ -4798,6 +4870,7 @@ export const handlers: HttpHandler[] = [
         throw badRequest('cannot enable schedule without a valid cron expression');
       }
       nextEnabled = false;
+      nextTimezone = null;
     } else if (typeof body.schedule_enabled === 'boolean') {
       nextEnabled = body.schedule_enabled;
     } else if (cronProvided) {
@@ -4808,7 +4881,7 @@ export const handlers: HttpHandler[] = [
 
     let nextRunAt: string | null = null;
     if (nextCron && nextEnabled) {
-      const validated = validateCronExpression(nextCron);
+      const validated = validateCronExpression(nextCron, new Date(), nextTimezone);
       if (!validated.valid) {
         throw badRequest(validated.error);
       }
@@ -4816,6 +4889,7 @@ export const handlers: HttpHandler[] = [
     }
 
     pipe.schedule_cron = nextCron;
+    pipe.schedule_timezone = nextTimezone;
     pipe.schedule_enabled = nextEnabled;
     pipe.next_run_at = nextRunAt;
 

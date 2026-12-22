@@ -880,6 +880,12 @@
           "schedule_enabled": {
             "type": "boolean"
           },
+          "schedule_timezone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "sink_id": {
             "format": "uuid",
             "type": "string"
@@ -1593,6 +1599,12 @@
             "type": "integer"
           },
           "schedule_cron": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schedule_timezone": {
             "type": [
               "string",
               "null"
@@ -2894,6 +2906,12 @@
           },
           "schedule_enabled": {
             "type": "boolean"
+          },
+          "schedule_timezone": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "sink_id": {
             "format": "uuid",
@@ -5028,6 +5046,12 @@
               "null"
             ]
           },
+          "schedule_timezone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "sink_id": {
             "format": "uuid",
             "type": "string"
@@ -5048,6 +5072,12 @@
           },
           "schedule_enabled": {
             "type": "boolean"
+          },
+          "schedule_timezone": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"

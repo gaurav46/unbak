@@ -2289,8 +2289,11 @@ pub struct Pipeline {
     pub target_mode: TargetMode,
     /// Schema-drift gate enforced before starting runs (`warn`, `block_breaking`, or `block_all`).
     pub drift_policy: DriftPolicy,
-    /// Optional 5-field UTC cron schedule.
+    /// Optional 5-field cron schedule (evaluated in `schedule_timezone`, or UTC when `None`).
     pub schedule_cron: Option<String>,
+    /// Optional IANA timezone identifier for evaluating `schedule_cron` (defaults to `UTC` when `None`).
+    #[serde(default)]
+    pub schedule_timezone: Option<String>,
     /// Whether automated recurring runs are currently active for this pipeline.
     #[serde(default)]
     pub schedule_enabled: bool,
@@ -2325,8 +2328,11 @@ pub struct CreatePipelineRequest {
     /// Defaults to `block_breaking` for `lower-env` policies and `warn` otherwise.
     #[serde(default)]
     pub drift_policy: Option<DriftPolicy>,
-    /// Optional 5-field UTC cron schedule.
+    /// Optional 5-field cron schedule.
     pub schedule_cron: Option<String>,
+    /// Optional IANA timezone identifier for evaluating `schedule_cron` (defaults to `UTC` when `None`).
+    #[serde(default)]
+    pub schedule_timezone: Option<String>,
 }
 
 /// Request body for `PATCH /api/pipelines/{id}`.
@@ -2350,13 +2356,20 @@ pub struct UpdatePipelineRequest {
     /// Optional updated target write mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_mode: Option<TargetMode>,
-    /// Optional updated 5-field UTC cron schedule (`null` clears; omitted leaves unchanged).
+    /// Optional updated 5-field cron schedule (`null` clears; omitted leaves unchanged).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_double_option"
     )]
     pub schedule_cron: Option<Option<String>>,
+    /// Optional updated IANA timezone identifier (`null` resets to UTC; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub schedule_timezone: Option<Option<String>>,
 }
 
 /// Response returned by `DELETE /api/pipelines/{id}`.
@@ -2371,17 +2384,24 @@ pub struct DeletePipelineResponse {
 /// Request body for `PATCH /api/pipelines/{id}/schedule`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdatePipelineScheduleRequest {
-    /// Optional 5-field UTC cron expression.
+    /// Optional 5-field cron expression.
     ///
     /// - Omitted: preserve the pipeline's existing `schedule_cron`.
-    /// - `null` or empty string: clear the schedule to manual-only (`schedule_enabled = false`, `next_run_at = null`).
-    /// - Non-empty string: validate 5-field UTC cron syntax and update `schedule_cron`.
+    /// - `null` or empty string: clear the schedule to manual-only (`schedule_enabled = false`, `next_run_at = null`, `schedule_timezone = null`).
+    /// - Non-empty string: validate 5-field cron syntax and update `schedule_cron`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_double_option"
     )]
     pub schedule_cron: Option<Option<String>>,
+    /// Optional IANA timezone identifier (`null` or empty resets to UTC; omitted preserves existing).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub schedule_timezone: Option<Option<String>>,
     /// Whether automated recurring runs are active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_enabled: Option<bool>,
@@ -2422,13 +2442,20 @@ pub struct ClonePipelineRequest {
     /// Optional schema-drift gate override (defaults to source pipeline's drift policy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift_policy: Option<DriftPolicy>,
-    /// Optional 5-field UTC cron schedule override (`null` or empty clears to manual-only; omitted inherits source).
+    /// Optional 5-field cron schedule override (`null` or empty clears to manual-only; omitted inherits source).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_double_option"
     )]
     pub schedule_cron: Option<Option<String>>,
+    /// Optional IANA timezone override (`null` or empty resets to UTC; omitted inherits source).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub schedule_timezone: Option<Option<String>>,
     /// Whether automated recurring runs are active on the clone (defaults to `false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_enabled: Option<bool>,

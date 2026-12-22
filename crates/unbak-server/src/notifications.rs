@@ -1888,6 +1888,7 @@ mod tests {
                     target_mode: TargetMode::Raw,
                     drift_policy: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
@@ -1904,6 +1905,7 @@ mod tests {
                     target_mode: TargetMode::Raw,
                     drift_policy: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await

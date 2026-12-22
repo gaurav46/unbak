@@ -43,7 +43,8 @@ describe('PipelinesRunsScreen', () => {
     await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
     await waitFor(() => expect(versionSelect).toHaveValue('2'));
     await user.selectOptions(within(form).getByLabelText(/target mode/i), 'lake');
-    await user.type(within(form).getByLabelText(/schedule/i), '0 3 * * *');
+    await user.click(within(form).getByRole('tab', { name: /^cron$/i }));
+    await user.type(within(form).getByLabelText(/cron expression/i), '0 3 * * *');
     await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
 
     expect(
@@ -1209,10 +1210,11 @@ describe('PipelinesRunsScreen', () => {
       name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
     });
     const nameInput = within(form).getByLabelText(/pipeline name/i);
-    const cronInput = within(form).getByLabelText(/schedule \(cron, optional\)/i);
 
     await user.clear(nameInput);
     await user.type(nameInput, 'clinical-lowerenv-v2-renamed');
+    await user.click(within(form).getByRole('tab', { name: /^cron$/i }));
+    const cronInput = within(form).getByLabelText(/cron expression/i);
     await user.clear(cronInput);
     await user.type(cronInput, '0 3 * * *');
     await user.click(within(form).getByRole('button', { name: /save changes/i }));
@@ -1442,7 +1444,8 @@ describe('PipelinesRunsScreen', () => {
     await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
     await waitFor(() => expect(within(form).getByLabelText(/policy version/i)).toHaveValue('2'));
 
-    const cronInput = within(form).getByLabelText(/schedule/i);
+    await user.click(within(form).getByRole('tab', { name: /^cron$/i }));
+    const cronInput = within(form).getByLabelText(/cron expression/i);
     await user.type(cronInput, 'not a cron');
     expect(within(form).getByText(/expected 5 fields/i)).toBeInTheDocument();
     expect(within(form).getByRole('button', { name: /^create pipeline$/i })).toBeDisabled();
@@ -1451,6 +1454,63 @@ describe('PipelinesRunsScreen', () => {
     await user.type(cronInput, '0 2 * * *');
     expect(within(form).getByText(/valid cron · daily at 02:00 utc/i)).toBeInTheDocument();
     expect(within(form).getByRole('button', { name: /^create pipeline$/i })).toBeEnabled();
+  });
+
+  it('supports interval presets and IANA timezone selection in CreatePipelineForm and InlineScheduleEditor', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+
+    // Edit schedule on claims-to-iceberg-lake using preset chips and America/New_York timezone.
+    await user.click(
+      screen.getByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
+    );
+    const scheduleForm = screen.getByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    expect(within(scheduleForm).getByRole('tab', { name: /^scheduled$/i })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    expect(within(scheduleForm).getByLabelText(/^interval preset$/i)).toHaveValue('0 2 * * *');
+
+    await user.selectOptions(within(scheduleForm).getByLabelText(/time zone/i), 'America/New_York');
+    expect(
+      within(scheduleForm).getByText(/valid schedule · daily at 02:00 america\/new_york · next:/i),
+    ).toBeInTheDocument();
+
+    await user.click(within(scheduleForm).getByRole('button', { name: /^6h$/i }));
+    expect(within(scheduleForm).getByLabelText(/^interval preset$/i)).toHaveValue('0 */6 * * *');
+    expect(
+      within(scheduleForm).getByText(/every 6 hours \(america\/new_york\)/i),
+    ).toBeInTheDocument();
+
+    await user.click(within(scheduleForm).getByRole('button', { name: /^save schedule$/i }));
+    await waitFor(() =>
+      expect(screen.getByText('0 */6 * * * (America/New_York)')).toBeInTheDocument(),
+    );
+
+    // Create a new pipeline using Scheduled preset + Europe/London timezone.
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm = screen.getByRole('form', { name: /create pipeline/i });
+    await within(createForm).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+    await user.type(within(createForm).getByLabelText(/pipeline name/i), 'london-hourly-sync');
+    await user.selectOptions(within(createForm).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+    await waitFor(() =>
+      expect(within(createForm).getByLabelText(/policy version/i)).toHaveValue('2'),
+    );
+
+    await user.click(within(createForm).getByRole('tab', { name: /^scheduled$/i }));
+    await user.selectOptions(within(createForm).getByLabelText(/^interval preset$/i), '0 * * * *');
+    await user.selectOptions(within(createForm).getByLabelText(/time zone/i), 'Europe/London');
+    expect(
+      within(createForm).getByText(/valid schedule · hourly at :00 europe\/london · next:/i),
+    ).toBeInTheDocument();
+
+    await user.click(within(createForm).getByRole('button', { name: /^create pipeline$/i }));
+    expect(await screen.findByRole('heading', { name: 'london-hourly-sync' })).toBeInTheDocument();
+    expect(screen.getByText('0 * * * * (Europe/London)')).toBeInTheDocument();
   });
 
   it('supports pause/resume, adding, editing, and clearing schedules inline', async () => {
@@ -1474,29 +1534,27 @@ describe('PipelinesRunsScreen', () => {
     );
     await waitFor(() => expect(screen.getByText('Active')).toBeInTheDocument());
 
-    // Add a schedule to the manual-only clinical-lowerenv-to-clickhouse pipeline.
+    // Add a schedule to the manual-only clinical-lowerenv-to-clickhouse pipeline via quick-pick chip.
     await user.click(
       screen.getByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
     );
     const addForm = screen.getByRole('form', {
       name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
     });
-    const addCron = within(addForm).getByLabelText(/cron expression/i);
-    await user.type(addCron, '*/15 * * * *');
+    await user.click(within(addForm).getByRole('button', { name: /^15m$/i }));
     expect(within(addForm).getByText(/every 15 minutes \(utc\)/i)).toBeInTheDocument();
     await user.click(within(addForm).getByRole('button', { name: /^save schedule$/i }));
 
     await waitFor(() => expect(screen.getByText('*/15 * * * * (UTC)')).toBeInTheDocument());
 
-    // Edit and clear back to manual-only.
+    // Edit and clear back to manual-only via the Manual tab.
     await user.click(
       screen.getByRole('button', { name: /edit schedule for clinical-lowerenv-to-clickhouse/i }),
     );
     const editForm = screen.getByRole('form', {
       name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
     });
-    const editCron = within(editForm).getByLabelText(/cron expression/i);
-    await user.clear(editCron);
+    await user.click(within(editForm).getByRole('tab', { name: /^manual$/i }));
     await user.click(within(editForm).getByRole('button', { name: /^save schedule$/i }));
 
     await waitFor(() => expect(screen.queryByText('*/15 * * * * (UTC)')).not.toBeInTheDocument());
@@ -2026,7 +2084,12 @@ describe('PipelinesRunsScreen', () => {
     expect(within(dialog).getByLabelText(/new pipeline name/i)).toHaveValue(
       'claims-to-iceberg-lake (Copy)',
     );
-    expect(within(dialog).getByLabelText(/schedule \(5-field utc cron/i)).toHaveValue('0 2 * * *');
+    expect(within(dialog).getByRole('tab', { name: /^scheduled$/i })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    expect(within(dialog).getByLabelText(/^interval preset$/i)).toHaveValue('0 2 * * *');
+    expect(within(dialog).getByLabelText(/time zone/i)).toHaveValue('UTC');
     expect(within(dialog).getByLabelText(/enable schedule immediately/i)).not.toBeChecked();
 
     await user.click(within(dialog).getByRole('button', { name: /^clone pipeline$/i }));

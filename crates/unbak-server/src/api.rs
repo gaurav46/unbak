@@ -2522,13 +2522,14 @@ async fn update_pipeline_schedule(
         .store
         .update_pipeline_schedule(&user, pipeline_id, req)
         .await?;
+    let tz_label = updated.schedule_timezone.as_deref().unwrap_or("UTC");
     let summary = match (&updated.schedule_cron, updated.schedule_enabled) {
         (Some(cron), true) => format!(
-            "{} enabled schedule ({cron} UTC) on pipeline \"{}\"",
+            "{} enabled schedule ({cron} {tz_label}) on pipeline \"{}\"",
             user.profile.username, updated.name
         ),
         (Some(cron), false) => format!(
-            "{} paused schedule ({cron} UTC) on pipeline \"{}\"",
+            "{} paused schedule ({cron} {tz_label}) on pipeline \"{}\"",
             user.profile.username, updated.name
         ),
         (None, _) => format!(

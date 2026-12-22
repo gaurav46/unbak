@@ -15,6 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -39,7 +40,7 @@ use crate::auth::{
     hash_bearer_token, mint_pqc_bearer_token, resolve_effective_permissions, secret_string,
     token_hashes_equal, verify_pqc_bearer_token_decoded,
 };
-use crate::cron::CronSchedule;
+use crate::cron::{CronSchedule, parse_timezone};
 use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, ApiTokenStatus, ApiTokenSummary, ApprovalDecision, ApprovalDecisionRequest,
@@ -7057,7 +7058,8 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         let now = Timestamp::now();
-        let (schedule_cron, schedule_enabled, next_run_at) = match req
+        let incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone.map(Some))?;
+        let (schedule_cron, schedule_timezone, schedule_enabled, next_run_at) = match req
             .schedule_cron
             .as_deref()
             .map(str::trim)
@@ -7066,12 +7068,21 @@ impl MetadataStore for InMemoryStore {
             Some(raw_cron) => {
                 let parsed = CronSchedule::parse(raw_cron)
                     .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+                let (tz_name, tz) = match incoming_tz {
+                    Some(Some((name, tz))) => (Some(name), tz),
+                    _ => (None, TimeZone::UTC),
+                };
                 let next = parsed
-                    .next_run_after(now)
+                    .next_run_after_in_tz(now, &tz)
                     .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-                (Some(parsed.expression().to_owned()), true, Some(next))
+                (
+                    Some(parsed.expression().to_owned()),
+                    tz_name,
+                    true,
+                    Some(next),
+                )
             }
-            None => (None, false, None),
+            None => (None, None, false, None),
         };
         let audit_permit = self.reserve_audit_slot().await?;
         let (result, audit_rx) = {
@@ -7141,6 +7152,7 @@ impl MetadataStore for InMemoryStore {
                     target_mode: req.target_mode,
                     drift_policy,
                     schedule_cron,
+                    schedule_timezone,
                     schedule_enabled,
                     next_run_at,
                     last_scheduled_at: None,
@@ -7160,6 +7172,7 @@ impl MetadataStore for InMemoryStore {
                         "policy_version": pipeline.policy_version,
                         "drift_policy": pipeline.drift_policy.as_str(),
                         "schedule_cron": pipeline.schedule_cron,
+                        "schedule_timezone": pipeline.schedule_timezone,
                         "schedule_enabled": pipeline.schedule_enabled,
                         "next_run_at": pipeline.next_run_at,
                     }),
@@ -7186,6 +7199,7 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         let parsed_incoming_cron = parse_incoming_schedule_cron(req.schedule_cron)?;
+        let parsed_incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone)?;
         let now = Timestamp::now();
         let audit_permit = self.reserve_audit_slot().await?;
         let (result, audit_rx) = {
@@ -7252,52 +7266,72 @@ impl MetadataStore for InMemoryStore {
 
                 // Default schedule_enabled to false on clones unless explicitly enabled.
                 let desired_enabled = req.schedule_enabled.unwrap_or(false);
-                let (schedule_cron, schedule_enabled, next_run_at) = match parsed_incoming_cron {
-                    Some(None) => {
-                        if desired_enabled {
-                            return Err(ServerError::BadRequest(
-                                "cannot enable schedule without a cron expression".to_owned(),
-                            ));
-                        }
-                        (None, false, None)
+                let (effective_tz_name, effective_tz) = match parsed_incoming_tz {
+                    Some(None) => (None, TimeZone::UTC),
+                    Some(Some((name, tz))) => (Some(name), tz),
+                    None => {
+                        let tz = resolve_stored_timezone(source.schedule_timezone.as_deref())?;
+                        (source.schedule_timezone.clone(), tz)
                     }
-                    Some(Some(parsed)) => {
-                        let next = if desired_enabled {
-                            Some(
-                                parsed
-                                    .next_run_after(now)
-                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?,
-                            )
-                        } else {
-                            None
-                        };
-                        (Some(parsed.expression().to_owned()), desired_enabled, next)
-                    }
-                    None => match source.schedule_cron.as_deref() {
-                        Some(existing_cron) => {
-                            let next = if desired_enabled {
-                                let parsed = CronSchedule::parse(existing_cron)
-                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-                                Some(
-                                    parsed
-                                        .next_run_after(now)
-                                        .map_err(|err| ServerError::BadRequest(err.to_string()))?,
-                                )
-                            } else {
-                                None
-                            };
-                            (Some(existing_cron.to_owned()), desired_enabled, next)
-                        }
-                        None => {
+                };
+                let (schedule_cron, schedule_timezone, schedule_enabled, next_run_at) =
+                    match parsed_incoming_cron {
+                        Some(None) => {
                             if desired_enabled {
                                 return Err(ServerError::BadRequest(
                                     "cannot enable schedule without a cron expression".to_owned(),
                                 ));
                             }
-                            (None, false, None)
+                            (None, None, false, None)
                         }
-                    },
-                };
+                        Some(Some(parsed)) => {
+                            let next = if desired_enabled {
+                                Some(
+                                    parsed
+                                        .next_run_after_in_tz(now, &effective_tz)
+                                        .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+                                )
+                            } else {
+                                None
+                            };
+                            (
+                                Some(parsed.expression().to_owned()),
+                                effective_tz_name,
+                                desired_enabled,
+                                next,
+                            )
+                        }
+                        None => match source.schedule_cron.as_deref() {
+                            Some(existing_cron) => {
+                                let next = if desired_enabled {
+                                    let parsed = CronSchedule::parse(existing_cron)
+                                        .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+                                    Some(
+                                        parsed.next_run_after_in_tz(now, &effective_tz).map_err(
+                                            |err| ServerError::BadRequest(err.to_string()),
+                                        )?,
+                                    )
+                                } else {
+                                    None
+                                };
+                                (
+                                    Some(existing_cron.to_owned()),
+                                    effective_tz_name,
+                                    desired_enabled,
+                                    next,
+                                )
+                            }
+                            None => {
+                                if desired_enabled {
+                                    return Err(ServerError::BadRequest(
+                                        "cannot enable schedule without a cron expression"
+                                            .to_owned(),
+                                    ));
+                                }
+                                (None, None, false, None)
+                            }
+                        },
+                    };
 
                 let pipeline = Pipeline {
                     id: Uuid::new_v4(),
@@ -7309,6 +7343,7 @@ impl MetadataStore for InMemoryStore {
                     target_mode,
                     drift_policy,
                     schedule_cron,
+                    schedule_timezone,
                     schedule_enabled,
                     next_run_at,
                     last_scheduled_at: None,
@@ -7329,6 +7364,7 @@ impl MetadataStore for InMemoryStore {
                         "policy_version": pipeline.policy_version,
                         "drift_policy": pipeline.drift_policy.as_str(),
                         "schedule_cron": pipeline.schedule_cron,
+                        "schedule_timezone": pipeline.schedule_timezone,
                         "schedule_enabled": pipeline.schedule_enabled,
                         "next_run_at": pipeline.next_run_at,
                     }),
@@ -7349,6 +7385,7 @@ impl MetadataStore for InMemoryStore {
         req: UpdatePipelineRequest,
     ) -> Result<Pipeline> {
         let parsed_incoming_cron = parse_incoming_schedule_cron(req.schedule_cron)?;
+        let parsed_incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone)?;
 
         let now = Timestamp::now();
         let audit_permit = self.reserve_audit_slot().await?;
@@ -7397,33 +7434,74 @@ impl MetadataStore for InMemoryStore {
                 let next_policy_id = req.policy_id.unwrap_or(existing.policy_id);
                 let next_policy_version = req.policy_version.unwrap_or(existing.policy_version);
                 let next_target_mode = req.target_mode.unwrap_or(existing.target_mode);
-                let (next_schedule_cron, next_schedule_enabled, next_run_at) =
-                    match parsed_incoming_cron {
-                        Some(None) => (None, false, None),
-                        Some(Some(parsed)) => {
-                            let was_manual = existing.schedule_cron.is_none();
-                            let enabled = if was_manual {
-                                true
-                            } else {
-                                existing.schedule_enabled
-                            };
-                            let next = if enabled {
+                let tz_updated = parsed_incoming_tz.is_some();
+                let (effective_tz_name, effective_tz) = match parsed_incoming_tz {
+                    Some(None) => (None, TimeZone::UTC),
+                    Some(Some((name, tz))) => (Some(name), tz),
+                    None => {
+                        let tz = resolve_stored_timezone(existing.schedule_timezone.as_deref())?;
+                        (existing.schedule_timezone.clone(), tz)
+                    }
+                };
+                let (
+                    next_schedule_cron,
+                    next_schedule_timezone,
+                    next_schedule_enabled,
+                    next_run_at,
+                ) = match parsed_incoming_cron {
+                    Some(None) => (None, None, false, None),
+                    Some(Some(parsed)) => {
+                        let was_manual = existing.schedule_cron.is_none();
+                        let enabled = if was_manual {
+                            true
+                        } else {
+                            existing.schedule_enabled
+                        };
+                        let next = if enabled {
+                            Some(
+                                parsed
+                                    .next_run_after_in_tz(now, &effective_tz)
+                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+                            )
+                        } else {
+                            None
+                        };
+                        (
+                            Some(parsed.expression().to_owned()),
+                            effective_tz_name,
+                            enabled,
+                            next,
+                        )
+                    }
+                    None => match existing.schedule_cron.as_deref() {
+                        Some(existing_cron) if tz_updated => {
+                            let next = if existing.schedule_enabled {
+                                let parsed = CronSchedule::parse(existing_cron)
+                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
                                 Some(
                                     parsed
-                                        .next_run_after(now)
+                                        .next_run_after_in_tz(now, &effective_tz)
                                         .map_err(|err| ServerError::BadRequest(err.to_string()))?,
                                 )
                             } else {
                                 None
                             };
-                            (Some(parsed.expression().to_owned()), enabled, next)
+                            (
+                                Some(existing_cron.to_owned()),
+                                effective_tz_name,
+                                existing.schedule_enabled,
+                                next,
+                            )
                         }
-                        None => (
-                            existing.schedule_cron.clone(),
+                        Some(existing_cron) => (
+                            Some(existing_cron.to_owned()),
+                            existing.schedule_timezone.clone(),
                             existing.schedule_enabled,
                             existing.next_run_at,
                         ),
-                    };
+                        None => (None, None, false, None),
+                    },
+                };
 
                 if !guard.connections.contains_key(&next_connection_id) {
                     return Err(ServerError::NotFound {
@@ -7481,6 +7559,7 @@ impl MetadataStore for InMemoryStore {
                     target_mode: next_target_mode,
                     drift_policy: existing.drift_policy,
                     schedule_cron: next_schedule_cron,
+                    schedule_timezone: next_schedule_timezone,
                     schedule_enabled: next_schedule_enabled,
                     next_run_at,
                     last_scheduled_at: existing.last_scheduled_at,
@@ -7502,6 +7581,7 @@ impl MetadataStore for InMemoryStore {
                         "sink_id": updated.sink_id,
                         "target_mode": target_mode_label(updated.target_mode),
                         "schedule_cron": updated.schedule_cron,
+                        "schedule_timezone": updated.schedule_timezone,
                         "schedule_enabled": updated.schedule_enabled,
                         "next_run_at": updated.next_run_at,
                     }),
@@ -7584,9 +7664,10 @@ impl MetadataStore for InMemoryStore {
         pipeline_id: Uuid,
         req: UpdatePipelineScheduleRequest,
     ) -> Result<Pipeline> {
-        // Parse any newly supplied cron expression before acquiring store locks so invalid
-        // syntax fails fast with HTTP 400.
+        // Parse any newly supplied cron expression and timezone before acquiring store locks so
+        // invalid syntax fails fast with HTTP 400.
         let parsed_incoming = parse_incoming_schedule_cron(req.schedule_cron)?;
+        let parsed_incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone)?;
 
         let now = Timestamp::now();
         let audit_permit = self.reserve_audit_slot().await?;
@@ -7602,6 +7683,15 @@ impl MetadataStore for InMemoryStore {
                             id: pipeline_id.to_string(),
                         })?;
 
+                let (effective_tz_name, effective_tz) = match parsed_incoming_tz {
+                    Some(None) => (None, TimeZone::UTC),
+                    Some(Some((name, tz))) => (Some(name), tz),
+                    None => {
+                        let tz = resolve_stored_timezone(pipeline.schedule_timezone.as_deref())?;
+                        (pipeline.schedule_timezone.clone(), tz)
+                    }
+                };
+
                 match parsed_incoming {
                     Some(None) => {
                         if req.schedule_enabled == Some(true) {
@@ -7610,6 +7700,7 @@ impl MetadataStore for InMemoryStore {
                             ));
                         }
                         pipeline.schedule_cron = None;
+                        pipeline.schedule_timezone = None;
                         pipeline.schedule_enabled = false;
                         pipeline.next_run_at = None;
                     }
@@ -7623,13 +7714,14 @@ impl MetadataStore for InMemoryStore {
                         let next_run_at = if enabled {
                             Some(
                                 parsed
-                                    .next_run_after(now)
+                                    .next_run_after_in_tz(now, &effective_tz)
                                     .map_err(|err| ServerError::BadRequest(err.to_string()))?,
                             )
                         } else {
                             None
                         };
                         pipeline.schedule_cron = Some(parsed.expression().to_owned());
+                        pipeline.schedule_timezone = effective_tz_name;
                         pipeline.schedule_enabled = enabled;
                         pipeline.next_run_at = next_run_at;
                     }
@@ -7644,11 +7736,17 @@ impl MetadataStore for InMemoryStore {
                             let parsed = CronSchedule::parse(existing)
                                 .map_err(|err| ServerError::BadRequest(err.to_string()))?;
                             let next_run_at = parsed
-                                .next_run_after(now)
+                                .next_run_after_in_tz(now, &effective_tz)
                                 .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+                            pipeline.schedule_timezone = effective_tz_name;
                             pipeline.schedule_enabled = true;
                             pipeline.next_run_at = Some(next_run_at);
                         } else {
+                            if pipeline.schedule_cron.is_some() {
+                                pipeline.schedule_timezone = effective_tz_name;
+                            } else {
+                                pipeline.schedule_timezone = None;
+                            }
                             pipeline.schedule_enabled = false;
                             pipeline.next_run_at = None;
                         }
@@ -7665,6 +7763,7 @@ impl MetadataStore for InMemoryStore {
                     metadata: json!({
                         "name": updated.name,
                         "schedule_cron": updated.schedule_cron,
+                        "schedule_timezone": updated.schedule_timezone,
                         "schedule_enabled": updated.schedule_enabled,
                         "next_run_at": updated.next_run_at,
                     }),
@@ -7768,9 +7867,14 @@ impl MetadataStore for InMemoryStore {
                     let Some(existing_cron) = pipeline.schedule_cron.as_deref() else {
                         continue;
                     };
-                    match CronSchedule::parse(existing_cron)
-                        .and_then(|parsed| parsed.next_run_after(now))
-                    {
+                    let tz_res = match pipeline.schedule_timezone.as_deref() {
+                        Some(name) => parse_timezone(name),
+                        None => Ok(TimeZone::UTC),
+                    };
+                    match tz_res.and_then(|tz| {
+                        CronSchedule::parse(existing_cron)
+                            .and_then(|parsed| parsed.next_run_after_in_tz(now, &tz))
+                    }) {
                         Ok(next_run_at) => {
                             pipeline.schedule_enabled = true;
                             pipeline.next_run_at = Some(next_run_at);
@@ -7893,8 +7997,26 @@ impl MetadataStore for InMemoryStore {
                         continue;
                     }
                 };
+                let tz = match pipeline_snapshot.schedule_timezone.as_deref() {
+                    Some(name) => match parse_timezone(name) {
+                        Ok(tz) => tz,
+                        Err(err) => {
+                            tracing::warn!(
+                                pipeline_id = %pipeline_id,
+                                error = %err,
+                                "disabling pipeline with invalid schedule timezone"
+                            );
+                            if let Some(p) = guard.pipelines.get_mut(&pipeline_id) {
+                                p.schedule_enabled = false;
+                                p.next_run_at = None;
+                            }
+                            continue;
+                        }
+                    },
+                    None => TimeZone::UTC,
+                };
                 let next_slot = parsed
-                    .next_run_after(now)
+                    .next_run_after_in_tz(now, &tz)
                     .map_err(|err| ServerError::Internal(err.to_string()))?;
 
                 // Governance check: bound policy must be active (not archived) and version Approved.
@@ -11094,6 +11216,32 @@ fn parse_incoming_schedule_cron(
     }
 }
 
+fn parse_incoming_schedule_timezone(
+    schedule_timezone: Option<Option<String>>,
+) -> Result<Option<Option<(String, TimeZone)>>> {
+    match schedule_timezone {
+        None => Ok(None),
+        Some(None) => Ok(Some(None)),
+        Some(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(Some(None))
+            } else {
+                let tz = parse_timezone(trimmed)
+                    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+                Ok(Some(Some((trimmed.to_owned(), tz))))
+            }
+        }
+    }
+}
+
+fn resolve_stored_timezone(schedule_timezone: Option<&str>) -> Result<TimeZone> {
+    match schedule_timezone {
+        Some(name) => parse_timezone(name).map_err(|err| ServerError::BadRequest(err.to_string())),
+        None => Ok(TimeZone::UTC),
+    }
+}
+
 fn validate_policy_bindings(
     policy: &Policy,
     connection_id: Uuid,
@@ -11276,6 +11424,7 @@ mod tests {
                     target_mode: TargetMode::Lake,
                     drift_policy: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
@@ -12410,6 +12559,7 @@ mod tests {
                     target_mode: TargetMode::Raw,
                     drift_policy: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
@@ -12475,6 +12625,7 @@ mod tests {
                     target_mode: TargetMode::Raw,
                     drift_policy: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
@@ -13595,6 +13746,7 @@ mod tests {
                     target_mode: TargetMode::Lake,
                     drift_policy: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
@@ -15603,6 +15755,7 @@ mod tests {
                 pipeline.id,
                 UpdatePipelineScheduleRequest {
                     schedule_cron: Some(Some("0 2 * * *".to_owned())),
+                    schedule_timezone: None,
                     schedule_enabled: Some(false),
                 },
             )
@@ -17523,6 +17676,7 @@ mod tests {
                     target_mode: TargetMode::Raw,
                     drift_policy: Some(DriftPolicy::Warn),
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
@@ -18997,6 +19151,7 @@ mod tests {
                     policy_version: pv1.version,
                     target_mode: TargetMode::Lake,
                     schedule_cron: None,
+                    schedule_timezone: None,
                     drift_policy: Some(DriftPolicy::BlockBreaking),
                 },
             )

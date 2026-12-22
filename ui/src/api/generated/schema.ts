@@ -1797,6 +1797,7 @@ export interface components {
             policy_version?: number;
             schedule_cron?: string | null;
             schedule_enabled?: boolean;
+            schedule_timezone?: string | null;
             /** Format: uuid */
             sink_id?: string;
             target_mode?: components["schemas"]["TargetMode"];
@@ -1971,6 +1972,7 @@ export interface components {
             policy_id: string;
             policy_version: number;
             schedule_cron?: string | null;
+            schedule_timezone?: string | null;
             /** Format: uuid */
             sink_id: string;
             target_mode: components["schemas"]["TargetMode"];
@@ -2304,6 +2306,7 @@ export interface components {
             policy_version: number;
             schedule_cron?: string | null;
             schedule_enabled: boolean;
+            schedule_timezone?: string | null;
             /** Format: uuid */
             sink_id: string;
             target_mode: components["schemas"]["TargetMode"];
@@ -2822,6 +2825,7 @@ export interface components {
             policy_id?: string;
             policy_version?: number;
             schedule_cron?: string | null;
+            schedule_timezone?: string | null;
             /** Format: uuid */
             sink_id?: string;
             target_mode?: components["schemas"]["TargetMode"];
@@ -2829,6 +2833,7 @@ export interface components {
         UpdatePipelineScheduleRequest: {
             schedule_cron?: string | null;
             schedule_enabled?: boolean;
+            schedule_timezone?: string | null;
         };
         UpdatePolicyRequest: {
             /** Format: uuid */
