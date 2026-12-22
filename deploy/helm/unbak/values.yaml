@@ -71,10 +71,12 @@ postgres:
   port: 5432
   # Maximum connections per unbak-server replica.
   maxConnections: 20
-  # Dedicated Postgres schema used by iceberg-rust SQL catalog (ADR 0004).
+  # Dedicated Postgres schema for unbak's LakeCatalog Iceberg v2 SQL catalog in
+  # crates/sink-iceberg (ADR 0004).
   icebergCatalogSchema: "iceberg"
-  # Run sqlx migrations automatically on server startup. For strict production
-  # change control, prefer running migrations in a dedicated pre-upgrade step.
+  # Run embedded raw SQL migrations (crates/unbak-server/src/sql.rs) automatically on
+  # server startup. For strict production change control, prefer running migrations in
+  # a dedicated pre-upgrade step.
   runMigrationsOnStartup: false
 
 # ------------------------------------------------------------------------------
