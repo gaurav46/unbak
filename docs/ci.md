@@ -12,7 +12,8 @@
 | `ci.yml` · **ui** | same | `npm ci`, `npm run gen:api:check`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, `npm run test:e2e` (Playwright) | Yes |
 | `ci.yml` · **docs** | same | Deck HTML matches `docs/deck/source/`; doc-sync contracts pass (`python3 .github/scripts/check_doc_sync.py`); relative Markdown links resolve (lychee, offline) | Yes |
 | `ci.yml` · **helm** | same | `helm lint` and `deploy/helm/verify_render.py` render/CLI contract checks | Yes |
-| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action is pinned to a 40-character commit SHA, every external container image in `Dockerfile` and `deploy/docker-compose.yml` is pinned to a `@sha256:` digest, release manifest versions (`Cargo.toml`, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`) stay consistent, and `#[ignore]` tests are reserved for Docker/factory integration rather than manual benchmarks | Yes |
+| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action is pinned to a 40-character commit SHA, every external container image in `Dockerfile` and `deploy/docker-compose.yml` is pinned to a `@sha256:` digest, Rust toolchain versions across `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, and non-nightly workflow steps match `rust-toolchain.toml` (and all `migrations/*.up.sql` files are mounted in Compose), release manifest versions (`Cargo.toml`, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`) stay consistent, and `#[ignore]` tests are reserved for Docker/factory integration rather than manual benchmarks | Yes |
+| `ci.yml` · **compose** | same | Validates `deploy/docker-compose.yml` across all profiles (`--profile app --profile ui config --quiet`) and starts the default infrastructure services (`postgres`, `clickhouse`, `minio`) until healthy within 120 s (applying all SQL init migrations), dumping logs on failure and tearing down volumes afterwards | Yes |
 | `ci.yml` · **deploy-scripts** | same | Runs Python unit tests under `deploy/dev/` (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) | Yes |
 | `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) with `--locked` without pushing | Yes |
 | `pr-title.yml` · **pr-title** | PR (open, edit, reopen, sync), merge queue | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
@@ -23,7 +24,7 @@
 | `codeql.yml` | PR, push, weekly | CodeQL for workflows, Rust and TypeScript | When `ENABLE_CODE_SCANNING=true` |
 | `scorecard.yml` | push, weekly | OpenSSF Scorecard supply-chain checks, published to the Security tab | When `ENABLE_CODE_SCANNING=true` |
 | `dependency-review.yml` | PR | Blocks new vulnerable (≥ moderate) or non-allow-listed-licence dependencies | When `ENABLE_CODE_SCANNING=true` |
-| `dependabot.yml` | weekly | Grouped updates for Cargo (`/` and `/fuzz`), npm (`/ui`), GitHub Actions, Docker (`/`), and Docker Compose (`/deploy`) | Yes |
+| `dependabot.yml` | weekly | Grouped updates for Cargo (`/` and `/fuzz`), npm (`/ui`), GitHub Actions, Docker (`/`), and Docker Compose (`/deploy`); ignores `rust` container image bumps so toolchain upgrades happen atomically with `rust-toolchain.toml` and workflows | Yes |
 
 **SHA-256 repository.** This repository uses SHA-256 object IDs. Every workflow sets
 `GIT_DEFAULT_HASH: sha256` so that `actions/checkout`'s `git init` can fetch 64-character commit
@@ -102,9 +103,18 @@ python3 deploy/helm/verify_render.py
 python3 .github/scripts/check_workflow_timeouts.py
 python3 .github/scripts/check_workflow_pins.py
 python3 .github/scripts/check_container_pins.py
+python3 .github/scripts/check_toolchain_sync.py
 python3 .github/scripts/check_release_version.py
 python3 .github/scripts/check_ignored_tests.py
 python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+```
+
+### Compose (`compose` job)
+
+```bash
+docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet
+docker compose -f deploy/docker-compose.yml up -d --wait --wait-timeout 120
+docker compose -f deploy/docker-compose.yml down -v
 ```
 
 ### Deploy scripts (`deploy-scripts` job)
