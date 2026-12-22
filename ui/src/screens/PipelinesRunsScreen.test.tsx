@@ -2098,4 +2098,212 @@ describe('PipelinesRunsScreen', () => {
       screen.queryByRole('region', { name: /bulk schedule actions/i }),
     ).not.toBeInTheDocument();
   });
+
+  it('supports switching to Job Log tab, filtering logs, showing truncation notice, and downloading logs', async () => {
+    const runId = '00000000-0000-4000-800c-000000000901';
+    const sampleRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000001',
+          run_id: runId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: { kind: 'full_table' },
+          status: 'failed',
+          lease_owner: 'worker-02',
+          lease_expires_at: null,
+          attempts: 2,
+          max_attempts: 3,
+          error_kind: 'sink_rejected',
+          error_detail: 'schema type mismatch on column encounter_ts',
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000002',
+          run_id: runId,
+          partition_id: 'dbo.Patients#1',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: { kind: 'full_table' },
+          status: 'completed',
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          attempts: 1,
+          max_attempts: 3,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: {
+            partition_id: 'dbo.Patients#1',
+            rows_in: 1200,
+            rows_out: 1200,
+            bytes_written: 64_000,
+            artifact_ids: [],
+          },
+        },
+      ],
+      rows_in: 1200,
+      rows_out: 1200,
+      bytes_written: 64_000,
+      commit_id: null,
+      stage_id: 'stage-1',
+      key_versions: {},
+      partitions_completed: 1,
+      partitions_total: 2,
+      triggered_by: 'riley.operator',
+      started_at: '2026-12-15T03:36:30Z',
+      finished_at: '2026-12-15T03:36:43Z',
+    };
+
+    const allEntries = [
+      {
+        seq: 1,
+        run_id: runId,
+        partition_id: 'dbo.Patients#0',
+        attempt: 1,
+        worker_id: 'worker-02',
+        level: 'info' as const,
+        stage: 'lease',
+        timestamp: '2026-12-15T03:36:31.104Z',
+        message: 'worker-02 leased partition dbo.Patients#0',
+      },
+      {
+        seq: 2,
+        run_id: runId,
+        partition_id: 'dbo.Patients#0',
+        attempt: 1,
+        worker_id: 'worker-02',
+        level: 'warn' as const,
+        stage: 'execute',
+        timestamp: '2026-12-15T03:36:38.012Z',
+        message: 'Transient sink timeout; retrying attempt 2/3',
+      },
+      {
+        seq: 3,
+        run_id: runId,
+        partition_id: 'dbo.Patients#0',
+        attempt: 2,
+        worker_id: 'worker-02',
+        level: 'error' as const,
+        stage: 'fail',
+        timestamp: '2026-12-15T03:36:42.671Z',
+        message: 'Sink write rejected: schema type mismatch on column encounter_ts [REDACTED]',
+      },
+      {
+        seq: 4,
+        run_id: runId,
+        partition_id: 'dbo.Patients#1',
+        attempt: 1,
+        worker_id: 'worker-01',
+        level: 'info' as const,
+        stage: 'complete',
+        timestamp: '2026-12-15T03:36:43.004Z',
+        message: 'Completed partition dbo.Patients#1 (1200 rows out)',
+      },
+    ];
+
+    let downloadRequested = false;
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json([sampleRun])),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(sampleRun)),
+      http.get(`${API_BASE}/runs/${runId}/logs`, ({ request }) => {
+        const url = new URL(request.url);
+        const partitionId = url.searchParams.get('partition_id');
+        const attempt = url.searchParams.get('attempt');
+        const level = url.searchParams.get('level');
+        const q = url.searchParams.get('q')?.toLowerCase() ?? '';
+        const filtered = allEntries.filter((e) => {
+          if (partitionId && e.partition_id !== partitionId) return false;
+          if (attempt && e.attempt !== Number(attempt)) return false;
+          if (level && e.level !== level) return false;
+          if (q && !`${e.message} ${e.stage} ${e.partition_id}`.toLowerCase().includes(q)) {
+            return false;
+          }
+          return true;
+        });
+        return HttpResponse.json({
+          run_id: runId,
+          entries: filtered,
+          total_retained: allEntries.length,
+          total_matching: filtered.length,
+          truncated: true,
+          dropped_count: 14,
+          next_cursor: null,
+          available_partitions: ['dbo.Patients#0', 'dbo.Patients#1'],
+          available_attempts: [1, 2],
+        });
+      }),
+      http.get(`${API_BASE}/runs/${runId}/logs/download`, () => {
+        downloadRequested = true;
+        return new HttpResponse('2026-12-15T03:36:31.104Z [INFO] dbo.Patients#0 #1 [lease] ok\n', {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="unbak-run-00000000.log"',
+            'X-Run-Logs-Truncated': 'true',
+          },
+        });
+      }),
+    );
+
+    const createObjectUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-log');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    try {
+      const user = userEvent.setup();
+      renderAppAs('riley.operator', 'pipelines');
+
+      const runArticle = await screen.findByRole('article', { name: `Run ${runId}` });
+      expect(within(runArticle).getByRole('tab', { name: /partitions \(2\)/i })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+
+      // Switch to Job Log tab.
+      await user.click(within(runArticle).getByRole('tab', { name: /^job log$/i }));
+      expect(
+        await within(runArticle).findByText(/worker-02 leased partition dbo\.Patients#0/i),
+      ).toBeInTheDocument();
+      expect(within(runArticle).getByText(/Redacted · 4 lines/i)).toBeInTheDocument();
+      expect(
+        within(runArticle).getByText(/log retention window reached.*14 older entries evicted/i),
+      ).toBeInTheDocument();
+
+      // Filter by level = error.
+      await user.selectOptions(within(runArticle).getByLabelText(/filter logs by level/i), 'error');
+      await waitFor(() => {
+        expect(within(runArticle).getByText(/Redacted · 1 line$/i)).toBeInTheDocument();
+      });
+      expect(within(runArticle).getByText(/Sink write rejected/i)).toBeInTheDocument();
+      expect(within(runArticle).queryByText(/worker-02 leased partition/i)).not.toBeInTheDocument();
+
+      // Reset level and filter by partition + search query.
+      await user.selectOptions(within(runArticle).getByLabelText(/filter logs by level/i), '');
+      await user.selectOptions(
+        within(runArticle).getByLabelText(/filter logs by partition/i),
+        'dbo.Patients#0',
+      );
+      await user.selectOptions(within(runArticle).getByLabelText(/filter logs by attempt/i), '1');
+      await user.type(within(runArticle).getByLabelText(/search job logs/i), 'timeout');
+
+      await waitFor(() => {
+        expect(within(runArticle).getByText(/Redacted · 1 line$/i)).toBeInTheDocument();
+      });
+      expect(within(runArticle).getByText(/Transient sink timeout/i)).toBeInTheDocument();
+
+      // Click Download Logs in the Run Detail header.
+      await user.click(within(runArticle).getByRole('button', { name: /download logs/i }));
+      await waitFor(() => expect(downloadRequested).toBe(true));
+      expect(createObjectUrlSpy).toHaveBeenCalled();
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+    }
+  });
 });

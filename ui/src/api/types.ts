@@ -93,6 +93,9 @@ export type RetryFailedPartitionsRequest = Schemas['RetryFailedPartitionsRequest
 export type Run = Schemas['Run'];
 export type RunStatus = Schemas['RunStatus'];
 export type RunPartition = Schemas['RunPartition'];
+export type RunLogLevel = Schemas['RunLogLevel'];
+export type RunLogEntry = Schemas['RunLogEntry'];
+export type RunLogsResponse = Schemas['RunLogsResponse'];
 export type ComplianceReport = Schemas['ComplianceReport'];
 export type LineageEdge = Schemas['LineageEdge'];
 

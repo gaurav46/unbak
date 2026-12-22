@@ -1044,12 +1044,93 @@ fn build_paths() -> Value {
         json!({ "get": op("getRunLineage", "runs", "Get column lineage edges recorded for a run", true, json!([id_param.clone()]), None, "200", json!({ "type": "array", "items": ref_schema("LineageEdge") })) }),
     );
     add(
+        "/api/runs/{id}/logs",
+        json!({
+            "get": with_400_response(
+                op(
+                    "listRunLogs",
+                    "runs",
+                    "List paginated, filtered, redacted structured execution logs for a run (catalog:read)",
+                    true,
+                    json!([
+                        id_param.clone(),
+                        { "name": "partition_id", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "attempt", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 } },
+                        { "name": "level", "in": "query", "required": false, "schema": ref_schema("RunLogLevel") },
+                        { "name": "q", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "cursor", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 } },
+                        { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 500 } }
+                    ]),
+                    None,
+                    "200",
+                    ref_schema("RunLogsResponse")
+                ),
+                "Invalid log level filter"
+            )
+        }),
+    );
+    let mut download_run_logs_responses = error_responses();
+    if let Value::Object(ref mut map) = download_run_logs_responses {
+        map.insert(
+            "200".to_owned(),
+            json!({
+                "description": "Redacted unioned run logs attachment (capped at 1 MiB)",
+                "headers": {
+                    "Content-Disposition": {
+                        "description": "Attachment filename (`unbak-run-<short_id>.log` or `.jsonl`)",
+                        "schema": { "type": "string" }
+                    },
+                    "X-Run-Logs-Truncated": {
+                        "description": "`true` if the per-run ring buffer or 1 MiB download cap truncated older or trailing entries",
+                        "schema": { "type": "string", "enum": ["true", "false"] }
+                    }
+                },
+                "content": {
+                    "text/plain": { "schema": { "type": "string" } },
+                    "application/x-ndjson": { "schema": { "type": "string" } }
+                }
+            }),
+        );
+        map.insert(
+            "400".to_owned(),
+            json!({
+                "description": "Unsupported download format",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
+    }
+    add(
+        "/api/runs/{id}/logs/download",
+        json!({
+            "get": {
+                "operationId": "downloadRunLogs",
+                "tags": ["runs"],
+                "summary": "Download unioned, redacted execution logs across all partition attempts for a run up to 1 MiB (catalog:read)",
+                "security": [{ "bearerAuth": [] }],
+                "parameters": [
+                    id_param.clone(),
+                    {
+                        "name": "format",
+                        "in": "query",
+                        "required": false,
+                        "schema": { "type": "string", "enum": ["text", "jsonl"] }
+                    }
+                ],
+                "responses": download_run_logs_responses
+            }
+        }),
+    );
+    add(
         "/api/worker/lease",
         json!({ "post": op("leasePartition", "worker", "Lease the next available partition via SKIP LOCKED semantics (runs:execute)", true, json!([]), Some(req_body("LeasePartitionRequest")), "200", ref_schema("LeasePartitionResponse")) }),
     );
     add(
         "/api/worker/partitions/{id}/heartbeat",
         json!({ "post": op("heartbeatPartition", "worker", "Extend a partition lease and persist value-free checkpoint (runs:execute)", true, json!([id_param.clone()]), Some(req_body("HeartbeatRequest")), "200", ref_schema("RunPartition")) }),
+    );
+    add(
+        "/api/worker/partitions/{id}/logs",
+        json!({ "post": op("pushPartitionLogs", "worker", "Ingest a bounded batch of structured, redacted execution logs for an actively leased partition (runs:execute)", true, json!([id_param.clone()]), Some(req_body("PushPartitionLogsRequest")), "200", ref_schema("PushPartitionLogsResponse")) }),
     );
     add(
         "/api/worker/partitions/{id}/complete",
@@ -3255,6 +3336,85 @@ fn build_schemas() -> Value {
                 "error_kind": { "type": "string" },
                 "error_detail": { "type": "string" },
                 "retryable": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "RunLogLevel",
+        json!({
+            "type": "string",
+            "enum": ["info", "warn", "error"]
+        }),
+    );
+    add(
+        "RunLogEntry",
+        json!({
+            "type": "object",
+            "required": ["seq", "timestamp", "run_id", "partition_id", "attempt", "worker_id", "level", "stage", "message"],
+            "properties": {
+                "seq": { "type": "integer", "format": "uint64", "minimum": 1 },
+                "timestamp": { "type": "string", "format": "date-time" },
+                "run_id": { "type": "string", "format": "uuid" },
+                "partition_id": { "type": "string" },
+                "attempt": { "type": "integer", "format": "uint32", "minimum": 1 },
+                "worker_id": { "type": "string" },
+                "level": ref_schema("RunLogLevel"),
+                "stage": { "type": "string" },
+                "message": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "PushPartitionLogItem",
+        json!({
+            "type": "object",
+            "required": ["level", "stage", "message"],
+            "properties": {
+                "timestamp": { "type": ["string", "null"], "format": "date-time" },
+                "level": ref_schema("RunLogLevel"),
+                "stage": { "type": "string" },
+                "message": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "PushPartitionLogsRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id", "entries"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "entries": { "type": "array", "maxItems": 200, "items": ref_schema("PushPartitionLogItem") }
+            }
+        }),
+    );
+    add(
+        "PushPartitionLogsResponse",
+        json!({
+            "type": "object",
+            "required": ["accepted", "truncated", "total_retained"],
+            "properties": {
+                "accepted": { "type": "integer", "format": "uint32", "minimum": 0 },
+                "truncated": { "type": "boolean" },
+                "total_retained": { "type": "integer", "format": "uint32", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "RunLogsResponse",
+        json!({
+            "type": "object",
+            "required": ["run_id", "entries", "total_retained", "total_matching", "truncated", "dropped_count", "available_partitions", "available_attempts"],
+            "properties": {
+                "run_id": { "type": "string", "format": "uuid" },
+                "entries": { "type": "array", "items": ref_schema("RunLogEntry") },
+                "total_retained": { "type": "integer", "format": "uint32", "minimum": 0 },
+                "total_matching": { "type": "integer", "format": "uint32", "minimum": 0 },
+                "truncated": { "type": "boolean" },
+                "dropped_count": { "type": "integer", "format": "uint64", "minimum": 0 },
+                "next_cursor": { "type": ["integer", "null"], "format": "uint64", "minimum": 1 },
+                "available_partitions": { "type": "array", "items": { "type": "string" } },
+                "available_attempts": { "type": "array", "items": { "type": "integer", "format": "uint32", "minimum": 1 } }
             }
         }),
     );

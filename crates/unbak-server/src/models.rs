@@ -2767,6 +2767,132 @@ pub struct FailPartitionRequest {
     pub retryable: bool,
 }
 
+/// Severity level for structured partition execution logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunLogLevel {
+    /// Informational lifecycle or progress milestone.
+    Info,
+    /// Recoverable warning, retry notice, or synthetic truncation marker.
+    Warn,
+    /// Error encountered during partition execution.
+    Error,
+}
+
+impl RunLogLevel {
+    /// Canonical lowercase label for storage and API responses.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+
+    /// Uppercase display label for plain-text log downloads.
+    #[must_use]
+    pub const fn as_upper_str(self) -> &'static str {
+        match self {
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+        }
+    }
+
+    /// Parse a case-insensitive log level label (`info`, `warn`, `error`).
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "info" => Some(Self::Info),
+            "warn" | "warning" => Some(Self::Warn),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+/// Single value-free, redacted structured log entry persisted for a pipeline run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunLogEntry {
+    /// Monotonically increasing per-run sequence number (1-based).
+    pub seq: u64,
+    /// UTC timestamp when the log event was emitted.
+    pub timestamp: Timestamp,
+    /// Parent pipeline run UUID.
+    pub run_id: Uuid,
+    /// Deterministic partition identifier (e.g. `dbo.Patients#0` or SHA-256 hex ID).
+    pub partition_id: String,
+    /// 1-based partition execution attempt number.
+    pub attempt: u32,
+    /// Worker instance identifier that emitted the log entry.
+    pub worker_id: String,
+    /// Severity level (`info`, `warn`, or `error`).
+    pub level: RunLogLevel,
+    /// Execution stage name (e.g. `lease`, `execute`, `complete`, `fail`).
+    pub stage: String,
+    /// Value-free, credential-scrubbed log message (capped at 1,024 characters).
+    pub message: String,
+}
+
+/// Single structured log item submitted by a worker in `POST /api/worker/partitions/{id}/logs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PushPartitionLogItem {
+    /// Optional UTC emission timestamp (defaults to control-plane receipt time when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<Timestamp>,
+    /// Severity level (`info`, `warn`, or `error`).
+    pub level: RunLogLevel,
+    /// Execution stage name (e.g. `lease`, `execute`, `complete`, `fail`).
+    pub stage: String,
+    /// Value-free log message (scrubbed and bounded by both worker and server).
+    pub message: String,
+}
+
+/// Request body for `POST /api/worker/partitions/{id}/logs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PushPartitionLogsRequest {
+    /// Worker ID that currently owns the active partition lease.
+    pub worker_id: String,
+    /// Bounded batch of structured log items (at most 200 entries and 64 KiB).
+    pub entries: Vec<PushPartitionLogItem>,
+}
+
+/// Response returned by `POST /api/worker/partitions/{id}/logs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PushPartitionLogsResponse {
+    /// Number of log entries accepted into the run's bounded ring buffer.
+    pub accepted: u32,
+    /// Whether the per-run ring buffer cap (5,000 entries or 1 MiB) has been exceeded.
+    pub truncated: bool,
+    /// Total number of log entries currently retained for this run.
+    pub total_retained: u32,
+}
+
+/// Paginated, filtered response returned by `GET /api/runs/{id}/logs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunLogsResponse {
+    /// Parent pipeline run UUID.
+    pub run_id: Uuid,
+    /// Filtered log entries in ascending `seq` order.
+    pub entries: Vec<RunLogEntry>,
+    /// Total number of log entries currently retained in the run's ring buffer.
+    pub total_retained: u32,
+    /// Total number of retained log entries matching the active filters.
+    pub total_matching: u32,
+    /// Whether older entries were evicted because the per-run cap (5,000 entries or 1 MiB) was exceeded.
+    pub truncated: bool,
+    /// Number of oldest entries evicted by the per-run ring buffer cap.
+    pub dropped_count: u64,
+    /// Cursor (`seq` of the last returned entry) to fetch the next page, if more matching entries exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<u64>,
+    /// Distinct partition IDs present in retained logs for filter dropdowns.
+    pub available_partitions: Vec<String>,
+    /// Distinct attempt numbers present in retained logs for filter dropdowns.
+    pub available_attempts: Vec<u32>,
+}
+
 /// Lifecycle state of an asynchronous worker-driven snapshot discovery job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

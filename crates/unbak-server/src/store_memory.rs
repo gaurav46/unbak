@@ -65,37 +65,39 @@ use crate::models::{
     PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
     PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus,
     ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
-    ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
-    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, RulePack, Run, RunPartition, RunStatus, ScheduledTickOutcome,
-    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest,
-    UserProfile,
+    PushPartitionLogsRequest, PushPartitionLogsResponse, ReportProbeProgressRequest,
+    ReportedLineageEdge, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse,
+    Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunLogEntry,
+    RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
     ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
-    DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
+    DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
     DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
     MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_NOTIFICATION_CHANNELS,
     MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
     MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
-    MAX_RUNS_PAGE_LIMIT, MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion,
-    NewUser, PasswordChangeRevocations, PipelineListParams, RunListParams, SchemaChangeListParams,
-    SecretTargetBinding, builtin_classification_rule_packs, compute_schema_drift,
-    extract_secret_target_binding, format_schema_drift_warning, has_full_admin_permissions,
-    hash_policy_definition, is_allowed_credential_secret_purpose, is_builtin_rule_pack_id,
-    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
-    sanitize_error_detail, sanitize_text_bounded_bytes, target_endpoint_changed,
-    validate_api_token_request, validate_connection_config, validate_custom_rule_pack,
-    validate_notification_channel_name, validate_notification_environments,
-    validate_notification_events, validate_notification_pipeline_ids,
-    validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
-    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
-    validate_username,
+    MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES, MAX_RUN_LOG_BYTES_PER_RUN,
+    MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
+    MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser,
+    PasswordChangeRevocations, PipelineListParams, RunListParams, RunLogListParams,
+    SchemaChangeListParams, SecretTargetBinding, builtin_classification_rule_packs,
+    compute_schema_drift, extract_secret_target_binding, format_schema_drift_warning,
+    has_full_admin_permissions, hash_policy_definition, is_allowed_credential_secret_purpose,
+    is_builtin_rule_pack_id, policy_definition_references_change, reject_credential_keys_in_config,
+    render_duckdb_views_sql, sanitize_error_detail, sanitize_text_bounded_bytes,
+    target_endpoint_changed, validate_api_token_request, validate_connection_config,
+    validate_custom_rule_pack, validate_notification_channel_name,
+    validate_notification_environments, validate_notification_events,
+    validate_notification_pipeline_ids, validate_notification_webhook_url,
+    validate_object_store_url, validate_password_strength, validate_policy_definition,
+    validate_policy_definition_with_lookup, validate_role_slug, validate_username,
 };
 
 fn validate_credential_secret_reference(
@@ -1111,6 +1113,36 @@ fn schema_change_order_key(change: &SchemaChange) -> SchemaChangeOrderKey {
     )
 }
 
+struct RunLogBuffer {
+    next_seq: u64,
+    entries: VecDeque<RunLogEntry>,
+    approx_bytes: usize,
+    truncated: bool,
+    dropped_count: u64,
+}
+
+impl Default for RunLogBuffer {
+    fn default() -> Self {
+        Self {
+            next_seq: 1,
+            entries: VecDeque::new(),
+            approx_bytes: 0,
+            truncated: false,
+            dropped_count: 0,
+        }
+    }
+}
+
+fn run_log_entry_byte_size(entry: &RunLogEntry) -> usize {
+    entry
+        .partition_id
+        .len()
+        .saturating_add(entry.worker_id.len())
+        .saturating_add(entry.stage.len())
+        .saturating_add(entry.message.len())
+        .saturating_add(64)
+}
+
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     users: BTreeMap<Uuid, StoredUser>,
@@ -1165,6 +1197,7 @@ struct StoreInner {
     lease_expiries: BTreeSet<(Timestamp, Uuid)>,
     lineage: BTreeMap<Uuid, BTreeMap<LineageEdgeKey, LineageEdge>>,
     compliance_reports: BTreeMap<Uuid, ComplianceReport>,
+    run_logs: BTreeMap<Uuid, RunLogBuffer>,
     notification_channels: BTreeMap<Uuid, NotificationChannel>,
 }
 
@@ -1281,6 +1314,7 @@ impl StoreInner {
             lease_expiries: BTreeSet::new(),
             lineage: BTreeMap::new(),
             compliance_reports: BTreeMap::new(),
+            run_logs: BTreeMap::new(),
             notification_channels: BTreeMap::new(),
         }
     }
@@ -9021,6 +9055,222 @@ impl MetadataStore for InMemoryStore {
         }
 
         Ok(updated)
+    }
+
+    async fn push_partition_logs(
+        &self,
+        partition_row_id: Uuid,
+        req: PushPartitionLogsRequest,
+        now: Timestamp,
+    ) -> Result<(Uuid, PushPartitionLogsResponse)> {
+        if req.worker_id.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must not be empty".to_owned(),
+            ));
+        }
+        if req.entries.len() > MAX_RUN_LOG_BATCH_ENTRIES {
+            return Err(ServerError::Validation(format!(
+                "log batch exceeds maximum of {MAX_RUN_LOG_BATCH_ENTRIES} entries"
+            )));
+        }
+        let batch_bytes: usize = req.entries.iter().fold(0usize, |acc, item| {
+            acc.saturating_add(item.stage.len())
+                .saturating_add(item.message.len())
+        });
+        if batch_bytes > MAX_RUN_LOG_BATCH_BYTES {
+            return Err(ServerError::Validation(format!(
+                "log batch exceeds maximum of {MAX_RUN_LOG_BATCH_BYTES} bytes"
+            )));
+        }
+
+        let mut guard = self.write()?;
+        let (run_id, partition_id, attempt) = {
+            let part = guard
+                .partitions
+                .get(&partition_row_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "run_partition",
+                    id: partition_row_id.to_string(),
+                })?;
+            if part.status != PartitionStatus::Leased
+                || part.lease_owner.as_deref() != Some(req.worker_id.as_str())
+            {
+                return Err(ServerError::Conflict(
+                    "partition lease is not owned by this worker".to_owned(),
+                ));
+            }
+            (part.run_id, part.partition_id.clone(), part.attempts.max(1))
+        };
+
+        let worker_id = crate::store::sanitize_run_log_stage(&req.worker_id);
+        let buf = guard.run_logs.entry(run_id).or_default();
+        let accepted = u32::try_from(req.entries.len()).unwrap_or(u32::MAX);
+
+        for item in req.entries {
+            let seq = buf.next_seq;
+            buf.next_seq = buf.next_seq.saturating_add(1);
+            let entry = RunLogEntry {
+                seq,
+                timestamp: item.timestamp.unwrap_or(now),
+                run_id,
+                partition_id: partition_id.clone(),
+                attempt,
+                worker_id: worker_id.clone(),
+                level: item.level,
+                stage: crate::store::sanitize_run_log_stage(&item.stage),
+                message: crate::store::sanitize_run_log_message(&item.message),
+            };
+            let entry_bytes = run_log_entry_byte_size(&entry);
+            buf.approx_bytes = buf.approx_bytes.saturating_add(entry_bytes);
+            buf.entries.push_back(entry);
+
+            while buf.entries.len() > MAX_RUN_LOGS_PER_RUN
+                || (buf.approx_bytes > MAX_RUN_LOG_BYTES_PER_RUN && buf.entries.len() > 1)
+            {
+                if let Some(evicted) = buf.entries.pop_front() {
+                    buf.approx_bytes = buf
+                        .approx_bytes
+                        .saturating_sub(run_log_entry_byte_size(&evicted));
+                    buf.truncated = true;
+                    buf.dropped_count = buf.dropped_count.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let resp = PushPartitionLogsResponse {
+            accepted,
+            truncated: buf.truncated,
+            total_retained: u32::try_from(buf.entries.len()).unwrap_or(u32::MAX),
+        };
+        Ok((run_id, resp))
+    }
+
+    async fn list_run_logs(
+        &self,
+        run_id: Uuid,
+        params: RunLogListParams,
+    ) -> Result<RunLogsResponse> {
+        let guard = self.read()?;
+        if !guard.runs.contains_key(&run_id) {
+            return Err(ServerError::NotFound {
+                resource: "run",
+                id: run_id.to_string(),
+            });
+        }
+
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_RUN_LOGS_PAGE_LIMIT)
+            .clamp(1, MAX_RUN_LOGS_PAGE_LIMIT);
+        let partition_filter = params
+            .partition_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let search_filter = params
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let Some(buf) = guard.run_logs.get(&run_id) else {
+            return Ok(RunLogsResponse {
+                run_id,
+                entries: Vec::new(),
+                total_retained: 0,
+                total_matching: 0,
+                truncated: false,
+                dropped_count: 0,
+                next_cursor: None,
+                available_partitions: Vec::new(),
+                available_attempts: Vec::new(),
+            });
+        };
+
+        let mut available_partitions = BTreeSet::new();
+        let mut available_attempts = BTreeSet::new();
+        let mut total_matching: u32 = 0;
+        let mut page = Vec::with_capacity(limit.min(buf.entries.len()));
+        let mut has_more = false;
+
+        for entry in &buf.entries {
+            available_partitions.insert(entry.partition_id.clone());
+            available_attempts.insert(entry.attempt);
+
+            if let Some(pid) = partition_filter
+                && entry.partition_id != pid
+            {
+                continue;
+            }
+            if let Some(att) = params.attempt
+                && entry.attempt != att
+            {
+                continue;
+            }
+            if let Some(lvl) = params.level
+                && entry.level != lvl
+            {
+                continue;
+            }
+            if let Some(ref q) = search_filter {
+                let matched = entry.message.to_ascii_lowercase().contains(q)
+                    || entry.stage.to_ascii_lowercase().contains(q)
+                    || entry.partition_id.to_ascii_lowercase().contains(q)
+                    || entry.worker_id.to_ascii_lowercase().contains(q);
+                if !matched {
+                    continue;
+                }
+            }
+
+            total_matching = total_matching.saturating_add(1);
+
+            if let Some(cursor) = params.cursor
+                && entry.seq <= cursor
+            {
+                continue;
+            }
+
+            if page.len() < limit {
+                page.push(entry.clone());
+            } else {
+                has_more = true;
+            }
+        }
+
+        let next_cursor = if has_more {
+            page.last().map(|e| e.seq)
+        } else {
+            None
+        };
+
+        Ok(RunLogsResponse {
+            run_id,
+            entries: page,
+            total_retained: u32::try_from(buf.entries.len()).unwrap_or(u32::MAX),
+            total_matching,
+            truncated: buf.truncated,
+            dropped_count: buf.dropped_count,
+            next_cursor,
+            available_partitions: available_partitions.into_iter().collect(),
+            available_attempts: available_attempts.into_iter().collect(),
+        })
+    }
+
+    async fn list_run_logs_for_download(&self, run_id: Uuid) -> Result<(Vec<RunLogEntry>, bool)> {
+        let guard = self.read()?;
+        if !guard.runs.contains_key(&run_id) {
+            return Err(ServerError::NotFound {
+                resource: "run",
+                id: run_id.to_string(),
+            });
+        }
+        let Some(buf) = guard.run_logs.get(&run_id) else {
+            return Ok((Vec::new(), false));
+        };
+        Ok((buf.entries.iter().cloned().collect(), buf.truncated))
     }
 
     async fn append_audit(&self, event: AuditEvent) -> Result<AuditEntry> {

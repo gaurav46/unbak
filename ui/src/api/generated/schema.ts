@@ -1106,6 +1106,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/runs/{id}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List paginated, filtered, redacted structured execution logs for a run (catalog:read) */
+        get: operations["listRunLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/runs/{id}/logs/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Download unioned, redacted execution logs across all partition attempts for a run up to 1 MiB (catalog:read) */
+        get: operations["downloadRunLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/runs/{id}/retry-failed": {
         parameters: {
             query?: never;
@@ -1478,6 +1512,23 @@ export interface paths {
         put?: never;
         /** Extend a partition lease and persist value-free checkpoint (runs:execute) */
         post: operations["heartbeatPartition"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/worker/partitions/{id}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Ingest a bounded batch of structured, redacted execution logs for an actively leased partition (runs:execute) */
+        post: operations["pushPartitionLogs"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2502,6 +2553,24 @@ export interface components {
         };
         /** @enum {string} */
         ProbeStepStatus: "pass" | "warning" | "skipped" | "fatal";
+        PushPartitionLogItem: {
+            level: components["schemas"]["RunLogLevel"];
+            message: string;
+            stage: string;
+            /** Format: date-time */
+            timestamp?: string | null;
+        };
+        PushPartitionLogsRequest: {
+            entries: components["schemas"]["PushPartitionLogItem"][];
+            worker_id: string;
+        };
+        PushPartitionLogsResponse: {
+            /** Format: uint32 */
+            accepted: number;
+            /** Format: uint32 */
+            total_retained: number;
+            truncated: boolean;
+        };
         RealtimeEvent: {
             /** Format: uuid */
             actor_id: string | null;
@@ -2648,6 +2717,39 @@ export interface components {
             status: components["schemas"]["RunStatus"];
             /** Format: uuid */
             triggered_by: string;
+        };
+        RunLogEntry: {
+            /** Format: uint32 */
+            attempt: number;
+            level: components["schemas"]["RunLogLevel"];
+            message: string;
+            partition_id: string;
+            /** Format: uuid */
+            run_id: string;
+            /** Format: uint64 */
+            seq: number;
+            stage: string;
+            /** Format: date-time */
+            timestamp: string;
+            worker_id: string;
+        };
+        /** @enum {string} */
+        RunLogLevel: "info" | "warn" | "error";
+        RunLogsResponse: {
+            available_attempts: number[];
+            available_partitions: string[];
+            /** Format: uint64 */
+            dropped_count: number;
+            entries: components["schemas"]["RunLogEntry"][];
+            /** Format: uint64 */
+            next_cursor?: number | null;
+            /** Format: uuid */
+            run_id: string;
+            /** Format: uint32 */
+            total_matching: number;
+            /** Format: uint32 */
+            total_retained: number;
+            truncated: boolean;
         };
         RunPartition: {
             attempts: number;
@@ -8952,6 +9054,188 @@ export interface operations {
             };
         };
     };
+    listRunLogs: {
+        parameters: {
+            query?: {
+                partition_id?: string;
+                attempt?: number;
+                level?: components["schemas"]["RunLogLevel"];
+                q?: string;
+                cursor?: number;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunLogsResponse"];
+                };
+            };
+            /** @description Invalid log level filter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    downloadRunLogs: {
+        parameters: {
+            query?: {
+                format?: "text" | "jsonl";
+            };
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Redacted unioned run logs attachment (capped at 1 MiB) */
+            200: {
+                headers: {
+                    /** @description Attachment filename (`unbak-run-<short_id>.log` or `.jsonl`) */
+                    "Content-Disposition"?: string;
+                    /** @description `true` if the per-run ring buffer or 1 MiB download cap truncated older or trailing entries */
+                    "X-Run-Logs-Truncated"?: "true" | "false";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-ndjson": string;
+                    "text/plain": string;
+                };
+            };
+            /** @description Unsupported download format */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     retryFailedPartitions: {
         parameters: {
             query?: never;
@@ -10917,6 +11201,85 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RunPartition"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    pushPartitionLogs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PushPartitionLogsRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PushPartitionLogsResponse"];
                 };
             };
             /** @description Unauthorized */

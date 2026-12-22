@@ -179,6 +179,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'run_updated':
       return [
         opTarget(['runs', event.resource_id], { exact: true }),
+        opTarget(['runs', event.resource_id, 'logs']),
         opTarget(['runs', 'list']),
         auditTarget(),
       ];
@@ -308,7 +309,18 @@ export class InvalidationCoalescer {
       const lane = this.lanes[target.lane];
       lane.pending.delete(target.dedupeKey);
       if (target.filter.queryKey && !target.filter.exact && !target.filter.predicate) {
-        lane.pending.delete(serializeInvalidationKey(target.filter.queryKey, true));
+        const prefix = target.filter.queryKey;
+        lane.pending.delete(serializeInvalidationKey(prefix, true));
+        for (const [pendingKey, pendingFilter] of lane.pending.entries()) {
+          const candidate = pendingFilter.queryKey;
+          if (
+            candidate &&
+            candidate.length >= prefix.length &&
+            prefix.every((segment, idx) => Object.is(candidate[idx], segment))
+          ) {
+            lane.pending.delete(pendingKey);
+          }
+        }
       }
       if (lane.pending.size === 0) {
         this.clearLaneTimers(lane);

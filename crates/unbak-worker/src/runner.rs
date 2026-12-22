@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use futures::{Stream, StreamExt};
+use jiff::Timestamp;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use unbak_core::{
@@ -17,8 +18,14 @@ use unbak_core::{
     StageHandle, Transform,
 };
 use unbak_keys::KekProvider;
-use unbak_server::models::{PartitionWriteManifest, ReportedLineageEdge};
+use unbak_server::models::{
+    PartitionWriteManifest, PushPartitionLogItem, ReportedLineageEdge, RunLogLevel,
+};
 use unbak_server::probes::ProbePolicy;
+use unbak_server::store::{
+    MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES, sanitize_run_log_message,
+    sanitize_run_log_stage,
+};
 
 use crate::client::{DiscoveryLeaseClient, PartitionLeaseClient, ProbeLeaseClient};
 use crate::discovery::poll_discovery_once;
@@ -471,6 +478,111 @@ enum LeaseErrorPolicy {
     Resilient,
 }
 
+/// Bounded, value-free, fail-open structured log shipper for a single leased partition execution.
+///
+/// Every recorded log message is scrubbed through `sanitize_run_log_message` before buffering,
+/// batches are capped at [`MAX_RUN_LOG_BATCH_ENTRIES`] and [`MAX_RUN_LOG_BATCH_BYTES`], and upload
+/// failures never abort partition execution or delay heartbeats.
+pub(crate) struct PartitionLogShipper<'a> {
+    partition_row_id: uuid::Uuid,
+    worker_id: &'a str,
+    pending: Vec<PushPartitionLogItem>,
+    pending_bytes: usize,
+    dropped_batches: u64,
+}
+
+impl<'a> PartitionLogShipper<'a> {
+    pub(crate) fn new(partition_row_id: uuid::Uuid, worker_id: &'a str) -> Self {
+        Self {
+            partition_row_id,
+            worker_id,
+            pending: Vec::new(),
+            pending_bytes: 0,
+            dropped_batches: 0,
+        }
+    }
+
+    pub(crate) fn record(&mut self, level: RunLogLevel, stage: &str, message: &str) {
+        let stage = sanitize_run_log_stage(stage);
+        let message = sanitize_run_log_message(message);
+        let item_bytes = stage.len().saturating_add(message.len());
+
+        if self.pending.len() >= MAX_RUN_LOG_BATCH_ENTRIES
+            || self.pending_bytes.saturating_add(item_bytes) > MAX_RUN_LOG_BATCH_BYTES
+        {
+            // Keep memory strictly bounded if caller records faster than flushes.
+            self.pending.clear();
+            self.pending_bytes = 0;
+            self.dropped_batches = self.dropped_batches.saturating_add(1);
+        }
+
+        self.pending_bytes = self.pending_bytes.saturating_add(item_bytes);
+        self.pending.push(PushPartitionLogItem {
+            timestamp: Some(Timestamp::now()),
+            level,
+            stage,
+            message,
+        });
+    }
+
+    pub(crate) async fn flush<C: PartitionLeaseClient>(&mut self, client: &C) {
+        if self.pending.is_empty() && self.dropped_batches == 0 {
+            return;
+        }
+
+        let mut batch = std::mem::take(&mut self.pending);
+        self.pending_bytes = 0;
+
+        if self.dropped_batches > 0 {
+            let marker = PushPartitionLogItem {
+                timestamp: Some(Timestamp::now()),
+                level: RunLogLevel::Warn,
+                stage: "log_shipper".to_owned(),
+                message: format!(
+                    "Worker dropped {} log batch(es) due to bounded buffer overflow or transient shipping failure",
+                    self.dropped_batches
+                ),
+            };
+            if batch.len() >= MAX_RUN_LOG_BATCH_ENTRIES {
+                batch.pop();
+            }
+            batch.insert(0, marker);
+        }
+
+        // Bounded retry (at most 2 attempts); fail-open so log shipping never aborts execution.
+        let mut last_err = None;
+        for attempt in 0..2 {
+            match client
+                .push_partition_logs(self.partition_row_id, self.worker_id, batch.clone())
+                .await
+            {
+                Ok(_) => {
+                    self.dropped_batches = 0;
+                    return;
+                }
+                Err(err) => {
+                    let retryable = err.is_retryable();
+                    last_err = Some(err);
+                    if !retryable || attempt == 1 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = last_err {
+            self.dropped_batches = self.dropped_batches.saturating_add(1);
+            tracing::warn!(
+                worker_id = %self.worker_id,
+                partition_row_id = %self.partition_row_id,
+                error_kind = err.kind_label(),
+                dropped_batches = self.dropped_batches,
+                "dropping partition log batch after bounded retry failure; continuing execution"
+            );
+        }
+    }
+}
+
 impl WorkerRunner {
     async fn execute_leased_partition<C, F, Fut>(
         &self,
@@ -485,6 +597,11 @@ impl WorkerRunner {
         Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
     {
         let row_id = part.id;
+        let partition_id = part.partition_id.clone();
+        let table_ref = format!("{}.{}", part.table_schema, part.table_name);
+        let attempt = part.attempts.max(1);
+        let max_attempts = part.max_attempts.max(1);
+
         let _ = client
             .heartbeat(
                 row_id,
@@ -494,8 +611,38 @@ impl WorkerRunner {
             )
             .await;
 
+        let mut log_shipper = PartitionLogShipper::new(row_id, &self.config.worker_id);
+        log_shipper.record(
+            RunLogLevel::Info,
+            "lease",
+            &format!(
+                "{} leased partition {} ({}, attempt {}/{})",
+                self.config.worker_id, partition_id, table_ref, attempt, max_attempts
+            ),
+        );
+        log_shipper.record(
+            RunLogLevel::Info,
+            "execute",
+            &format!("Starting partition execution for {partition_id} ({table_ref})"),
+        );
+        log_shipper.flush(client).await;
+
         match executor(part).await {
             Ok((manifest, lineage)) => {
+                log_shipper.record(
+                    RunLogLevel::Info,
+                    "complete",
+                    &format!(
+                        "Completed partition {} ({} rows in, {} rows out, {} bytes written, {} artifact(s))",
+                        partition_id,
+                        manifest.rows_in,
+                        manifest.rows_out,
+                        manifest.bytes_written,
+                        manifest.artifact_ids.len()
+                    ),
+                );
+                log_shipper.flush(client).await;
+
                 match client
                     .complete(row_id, &self.config.worker_id, manifest, lineage)
                     .await
@@ -516,6 +663,14 @@ impl WorkerRunner {
                 }
             }
             Err(WorkerError::Core(Error::Cancelled)) if policy == LeaseErrorPolicy::Resilient => {
+                log_shipper.record(
+                    RunLogLevel::Warn,
+                    "cancelled",
+                    &format!(
+                        "Partition {partition_id} execution cancelled; leaving lease to expire"
+                    ),
+                );
+                log_shipper.flush(client).await;
                 tracing::info!(
                     worker_id = %self.config.worker_id,
                     partition_row_id = %row_id,
@@ -524,6 +679,29 @@ impl WorkerRunner {
                 Ok(false)
             }
             Err(err) => {
+                let sanitized_err = sanitize_run_log_message(&err.to_string());
+                let retry_note = if err.is_retryable() && attempt < max_attempts {
+                    format!(
+                        "retryable error; will retry attempt {}/{}",
+                        attempt.saturating_add(1),
+                        max_attempts
+                    )
+                } else {
+                    format!("terminal error on attempt {attempt}/{max_attempts}")
+                };
+                log_shipper.record(
+                    RunLogLevel::Error,
+                    "fail",
+                    &format!(
+                        "Partition {} failed ({}, {}): {}",
+                        partition_id,
+                        err.kind_label(),
+                        retry_note,
+                        sanitized_err
+                    ),
+                );
+                log_shipper.flush(client).await;
+
                 let _ = client
                     .fail(
                         row_id,

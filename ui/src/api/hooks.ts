@@ -39,6 +39,7 @@ import type {
   RotatePqcKeysRequest,
   RotateSecretRequest,
   Run,
+  RunLogLevel,
   RunStatus,
   SchemaChangeSeverity,
   SchemaChangeStatus,
@@ -984,6 +985,54 @@ export function useRunLineage(runId: string | null, enabled: boolean) {
     enabled: Boolean(runId) && enabled,
     queryFn: ({ signal }) =>
       apiCall('get', '/runs/{id}/lineage', { path: { id: runId ?? '' }, signal }),
+  });
+}
+
+export interface RunLogsFilterParams {
+  partition_id?: string;
+  attempt?: number;
+  level?: RunLogLevel;
+  q?: string;
+  cursor?: number;
+  limit?: number;
+}
+
+export function useRunLogs(
+  runId: string | null,
+  filters: RunLogsFilterParams,
+  enabled: boolean,
+  isActiveRun: boolean,
+) {
+  const connectionState = useRealtimeConnectionState();
+  return useQuery({
+    queryKey: ['runs', runId, 'logs', filters],
+    enabled: Boolean(runId) && enabled,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/runs/{id}/logs', {
+        path: { id: runId ?? '' },
+        query: {
+          partition_id: filters.partition_id || undefined,
+          attempt: filters.attempt,
+          level: filters.level,
+          q: filters.q?.trim() || undefined,
+          cursor: filters.cursor,
+          limit: filters.limit,
+        },
+        signal,
+      }),
+    refetchInterval:
+      connectionState === 'connected' ? false : isActiveRun ? runPollIntervalMs : false,
+  });
+}
+
+export function useDownloadRunLogs() {
+  return useMutation({
+    mutationFn: ({ runId, format = 'text' }: { runId: string; format?: 'text' | 'jsonl' }) =>
+      apiDownload('get', '/runs/{id}/logs/download', {
+        path: { id: runId },
+        query: { format },
+        accept: format === 'jsonl' ? 'application/x-ndjson' : 'text/plain',
+      }),
   });
 }
 
