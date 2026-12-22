@@ -118,7 +118,8 @@ test.describe('Form validation accessibility (WCAG 2.2)', () => {
 
     await page.getByRole('button', { name: /new pipeline/i }).click();
     const createForm = page.getByRole('form', { name: /create pipeline/i });
-    const cronInput = createForm.getByLabel(/schedule \(5-field utc cron, optional\)/i);
+    await createForm.getByRole('tab', { name: /^cron$/i }).click();
+    const cronInput = createForm.getByLabel(/cron expression/i);
 
     // Polite live region is stably mounted before error text appears.
     const politeRegion = createForm.locator('[aria-live="polite"][aria-atomic="true"]');

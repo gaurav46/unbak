@@ -473,6 +473,8 @@ async fn privacy_summary_matches_between_saved_version_and_unsaved_draft_and_upd
         action: ColumnAction::DateShift,
         entity_type: None,
         key_name: None,
+        transform_params: None,
+        preset_id: None,
     });
     tbl.columns.push(unbak_server::models::PolicyColumnRule {
         column: "zip_code".to_owned(),
@@ -480,6 +482,8 @@ async fn privacy_summary_matches_between_saved_version_and_unsaved_draft_and_upd
         action: ColumnAction::Generalize,
         entity_type: None,
         key_name: None,
+        transform_params: None,
+        preset_id: None,
     });
     tbl.columns.push(unbak_server::models::PolicyColumnRule {
         column: "api_secret".to_owned(),
@@ -487,6 +491,8 @@ async fn privacy_summary_matches_between_saved_version_and_unsaved_draft_and_upd
         action: ColumnAction::Drop,
         entity_type: None,
         key_name: None,
+        transform_params: None,
+        preset_id: None,
     });
 
     let (status, after_body) = send_json(

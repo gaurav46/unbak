@@ -115,6 +115,10 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'classification_rule_pack_updated':
     case 'classification_rule_pack_deleted':
       return [opTarget(['classification-rules']), auditTarget()];
+    case 'transform_preset_created':
+    case 'transform_preset_updated':
+    case 'transform_preset_deleted':
+      return [opTarget(['transform-presets']), auditTarget()];
     case 'sample_unmasked':
       return [auditTarget()];
     case 'policy_created':
@@ -161,6 +165,8 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     }
     case 'pipeline_created':
     case 'pipeline_updated':
+    case 'pipeline_failure_warning':
+    case 'pipeline_auto_disabled':
       return [
         opTarget(['pipelines']),
         opTarget(['connections'], { exact: true }),
@@ -179,6 +185,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'run_updated':
       return [
         opTarget(['runs', event.resource_id], { exact: true }),
+        opTarget(['runs', event.resource_id, 'logs']),
         opTarget(['runs', 'list']),
         auditTarget(),
       ];
@@ -320,7 +327,18 @@ export class InvalidationCoalescer {
       const lane = this.lanes[target.lane];
       lane.pending.delete(target.dedupeKey);
       if (target.filter.queryKey && !target.filter.exact && !target.filter.predicate) {
-        lane.pending.delete(serializeInvalidationKey(target.filter.queryKey, true));
+        const prefix = target.filter.queryKey;
+        lane.pending.delete(serializeInvalidationKey(prefix, true));
+        for (const [pendingKey, pendingFilter] of lane.pending.entries()) {
+          const candidate = pendingFilter.queryKey;
+          if (
+            candidate &&
+            candidate.length >= prefix.length &&
+            prefix.every((segment, idx) => Object.is(candidate[idx], segment))
+          ) {
+            lane.pending.delete(pendingKey);
+          }
+        }
       }
       if (lane.pending.size === 0) {
         this.clearLaneTimers(lane);

@@ -95,6 +95,8 @@ async fn setup_bench_pipeline(store: &InMemoryStore) -> (AuthUser, Pipeline) {
             action: ColumnAction::Keep,
             entity_type: None,
             key_name: None,
+            transform_params: None,
+            preset_id: None,
         }],
         rows: vec![],
     }];
@@ -138,6 +140,7 @@ async fn setup_bench_pipeline(store: &InMemoryStore) -> (AuthUser, Pipeline) {
                 target_mode: TargetMode::Lake,
                 drift_policy: None,
                 schedule_cron: None,
+                schedule_timezone: None,
             },
         )
         .await

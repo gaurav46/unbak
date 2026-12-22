@@ -38,7 +38,7 @@ export function ColumnPreviewDrawer({
   tableRule,
   columnRule,
   onClose,
-  footerNote = 'Close preview to edit Action, Classification, Key name, or Entity type, then reopen to inspect updated output.',
+  footerNote = 'Close preview to edit Action, Transform parameters, Classification, Key name, or Entity type, then reopen to inspect updated output.',
 }: ColumnPreviewDrawerProps) {
   const titleId = useId();
   const unmaskHelpId = useId();

@@ -294,7 +294,9 @@ export async function apiDownload<R extends ApiRoute, M extends MethodOf<R>>(
     blob,
     filename: parseContentDispositionFilename(response.headers.get('Content-Disposition')),
     contentType: response.headers.get('Content-Type') ?? 'application/octet-stream',
-    truncated: response.headers.get('X-Audit-Export-Truncated')?.toLowerCase() === 'true',
+    truncated:
+      response.headers.get('X-Audit-Export-Truncated')?.toLowerCase() === 'true' ||
+      response.headers.get('X-Run-Logs-Truncated')?.toLowerCase() === 'true',
   };
 }
 

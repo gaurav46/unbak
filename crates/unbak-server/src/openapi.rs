@@ -675,6 +675,56 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/transform-presets",
+        json!({
+            "get": op(
+                "listTransformPresets",
+                "policies",
+                "List read-only built-in and custom workspace transform presets (catalog:read)",
+                true,
+                json!([]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("TransformPresetRecord") })
+            ),
+            "post": op(
+                "createTransformPreset",
+                "policies",
+                "Validate and create a custom workspace transform preset (policies:author)",
+                true,
+                json!([]),
+                Some(req_body("CreateTransformPresetRequest")),
+                "201",
+                ref_schema("TransformPresetRecord")
+            )
+        }),
+    );
+    add(
+        "/api/transform-presets/{id}",
+        json!({
+            "patch": op(
+                "updateTransformPreset",
+                "policies",
+                "Validate and update a custom workspace transform preset (policies:author)",
+                true,
+                json!([id_param.clone()]),
+                Some(req_body("UpdateTransformPresetRequest")),
+                "200",
+                ref_schema("TransformPresetRecord")
+            ),
+            "delete": op(
+                "deleteTransformPreset",
+                "policies",
+                "Delete a custom workspace transform preset (policies:author)",
+                true,
+                json!([id_param.clone()]),
+                None,
+                "200",
+                ref_schema("DeleteTransformPresetResponse")
+            )
+        }),
+    );
+    add(
         "/api/samples/{id}/unmask",
         json!({ "post": op("unmaskSample", "classification", "Unmask sample values (samples:unmask; mandatory reason, audited)", true, json!([id_param.clone()]), Some(req_body("UnmaskSampleRequest")), "200", ref_schema("UnmaskSampleResponse")) }),
     );
@@ -988,6 +1038,13 @@ fn build_paths() -> Value {
                 "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
             }),
         );
+        responses.insert(
+            "422".to_owned(),
+            json!({
+                "description": "Invalid failure threshold configuration (e.g. warning count >= auto-disable count)",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
     }
     add(
         "/api/pipelines/{id}/schedule",
@@ -1113,12 +1170,93 @@ fn build_paths() -> Value {
         json!({ "get": op("getRunLineage", "runs", "Get column lineage edges recorded for a run", true, json!([id_param.clone()]), None, "200", json!({ "type": "array", "items": ref_schema("LineageEdge") })) }),
     );
     add(
+        "/api/runs/{id}/logs",
+        json!({
+            "get": with_400_response(
+                op(
+                    "listRunLogs",
+                    "runs",
+                    "List paginated, filtered, redacted structured execution logs for a run (catalog:read)",
+                    true,
+                    json!([
+                        id_param.clone(),
+                        { "name": "partition_id", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "attempt", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 } },
+                        { "name": "level", "in": "query", "required": false, "schema": ref_schema("RunLogLevel") },
+                        { "name": "q", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "cursor", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 } },
+                        { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 500 } }
+                    ]),
+                    None,
+                    "200",
+                    ref_schema("RunLogsResponse")
+                ),
+                "Invalid log level filter"
+            )
+        }),
+    );
+    let mut download_run_logs_responses = error_responses();
+    if let Value::Object(ref mut map) = download_run_logs_responses {
+        map.insert(
+            "200".to_owned(),
+            json!({
+                "description": "Redacted unioned run logs attachment (capped at 1 MiB)",
+                "headers": {
+                    "Content-Disposition": {
+                        "description": "Attachment filename (`unbak-run-<short_id>.log` or `.jsonl`)",
+                        "schema": { "type": "string" }
+                    },
+                    "X-Run-Logs-Truncated": {
+                        "description": "`true` if the per-run ring buffer or 1 MiB download cap truncated older or trailing entries",
+                        "schema": { "type": "string", "enum": ["true", "false"] }
+                    }
+                },
+                "content": {
+                    "text/plain": { "schema": { "type": "string" } },
+                    "application/x-ndjson": { "schema": { "type": "string" } }
+                }
+            }),
+        );
+        map.insert(
+            "400".to_owned(),
+            json!({
+                "description": "Unsupported download format",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
+    }
+    add(
+        "/api/runs/{id}/logs/download",
+        json!({
+            "get": {
+                "operationId": "downloadRunLogs",
+                "tags": ["runs"],
+                "summary": "Download unioned, redacted execution logs across all partition attempts for a run up to 1 MiB (catalog:read)",
+                "security": [{ "bearerAuth": [] }],
+                "parameters": [
+                    id_param.clone(),
+                    {
+                        "name": "format",
+                        "in": "query",
+                        "required": false,
+                        "schema": { "type": "string", "enum": ["text", "jsonl"] }
+                    }
+                ],
+                "responses": download_run_logs_responses
+            }
+        }),
+    );
+    add(
         "/api/worker/lease",
         json!({ "post": op("leasePartition", "worker", "Lease the next available partition via SKIP LOCKED semantics (runs:execute)", true, json!([]), Some(req_body("LeasePartitionRequest")), "200", ref_schema("LeasePartitionResponse")) }),
     );
     add(
         "/api/worker/partitions/{id}/heartbeat",
         json!({ "post": op("heartbeatPartition", "worker", "Extend a partition lease and persist value-free checkpoint (runs:execute)", true, json!([id_param.clone()]), Some(req_body("HeartbeatRequest")), "200", ref_schema("RunPartition")) }),
+    );
+    add(
+        "/api/worker/partitions/{id}/logs",
+        json!({ "post": op("pushPartitionLogs", "worker", "Ingest a bounded batch of structured, redacted execution logs for an actively leased partition (runs:execute)", true, json!([id_param.clone()]), Some(req_body("PushPartitionLogsRequest")), "200", ref_schema("PushPartitionLogsResponse")) }),
     );
     add(
         "/api/worker/partitions/{id}/complete",
@@ -2627,6 +2765,175 @@ fn build_schemas() -> Value {
         json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast"] }),
     );
     add(
+        "FakeKind",
+        json!({
+            "type": "string",
+            "enum": [
+                "first_name",
+                "last_name",
+                "full_name",
+                "email",
+                "phone",
+                "address",
+                "mrn",
+                "city",
+                "company"
+            ]
+        }),
+    );
+    add(
+        "GeneralizeMode",
+        json!({
+            "oneOf": [
+                { "type": "string", "enum": ["zip3_safe_harbor", "year_only"] },
+                {
+                    "type": "object",
+                    "required": ["bucket"],
+                    "properties": {
+                        "bucket": { "type": "integer", "format": "int64", "minimum": 2 }
+                    },
+                    "additionalProperties": false
+                }
+            ]
+        }),
+    );
+    add(
+        "LogicalTypeParam",
+        json!({
+            "oneOf": [
+                {
+                    "type": "string",
+                    "enum": [
+                        "boolean",
+                        "int8",
+                        "int16",
+                        "int32",
+                        "int64",
+                        "u_int8",
+                        "float32",
+                        "float64",
+                        "utf8",
+                        "large_utf8",
+                        "binary",
+                        "large_binary",
+                        "date32",
+                        "time64_nanosecond",
+                        "timestamp_microsecond",
+                        "timestamp_nanosecond",
+                        "uuid"
+                    ]
+                },
+                {
+                    "type": "object",
+                    "required": ["decimal"],
+                    "properties": {
+                        "decimal": {
+                            "type": "object",
+                            "required": ["precision", "scale"],
+                            "properties": {
+                                "precision": { "type": "integer", "minimum": 1, "maximum": 38 },
+                                "scale": { "type": "integer", "minimum": 0, "maximum": 38 }
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "required": ["fixed_size_binary"],
+                    "properties": {
+                        "fixed_size_binary": { "type": "integer", "format": "int32", "minimum": 1 }
+                    },
+                    "additionalProperties": false
+                }
+            ]
+        }),
+    );
+    add(
+        "TransformParams",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "mask_char": { "type": ["string", "null"] },
+                "keep_last": { "type": ["integer", "null"], "minimum": 0, "maximum": 8 },
+                "format_preserving": { "type": ["boolean", "null"] },
+                "kind": { "oneOf": [ref_schema("FakeKind"), { "type": "null" }] },
+                "max_days": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
+                "generalize_over_89": { "type": ["boolean", "null"] },
+                "mode": { "oneOf": [ref_schema("GeneralizeMode"), { "type": "null" }] },
+                "target_type": { "oneOf": [ref_schema("LogicalTypeParam"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "TransformPresetRecord",
+        json!({
+            "type": "object",
+            "required": [
+                "id",
+                "name",
+                "description",
+                "action",
+                "built_in",
+                "created_at",
+                "updated_at"
+            ],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] },
+                "built_in": { "type": "boolean" },
+                "created_by": { "type": ["string", "null"], "format": "uuid" },
+                "updated_by": { "type": ["string", "null"], "format": "uuid" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CreateTransformPresetRequest",
+        json!({
+            "type": "object",
+            "required": ["name", "action"],
+            "properties": {
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "UpdateTransformPresetRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": ["string", "null"] },
+                "description": { "type": ["string", "null"] },
+                "action": { "oneOf": [ref_schema("ColumnAction"), { "type": "null" }] },
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "DeleteTransformPresetResponse",
+        json!({
+            "type": "object",
+            "required": ["id", "deleted"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "deleted": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
         "PolicyColumnRule",
         json!({
             "type": "object",
@@ -2636,7 +2943,9 @@ fn build_schemas() -> Value {
                 "classification": { "anyOf": [ref_schema("ClassificationLabel"), { "type": "null" }] },
                 "action": ref_schema("ColumnAction"),
                 "entity_type": { "type": ["string", "null"] },
-                "key_name": { "type": ["string", "null"] }
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] },
+                "preset_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -3194,7 +3503,22 @@ fn build_schemas() -> Value {
         "Pipeline",
         json!({
             "type": "object",
-            "required": ["id", "name", "connection_id", "sink_id", "policy_id", "policy_version", "target_mode", "drift_policy", "schedule_enabled", "created_by", "created_at"],
+            "required": [
+                "id",
+                "name",
+                "connection_id",
+                "sink_id",
+                "policy_id",
+                "policy_version",
+                "target_mode",
+                "drift_policy",
+                "schedule_enabled",
+                "consecutive_failures",
+                "failure_warning_window_hours",
+                "failure_auto_disable_window_hours",
+                "created_by",
+                "created_at"
+            ],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "name": { "type": "string" },
@@ -3205,9 +3529,19 @@ fn build_schemas() -> Value {
                 "target_mode": ref_schema("TargetMode"),
                 "drift_policy": ref_schema("DriftPolicy"),
                 "schedule_cron": { "type": ["string", "null"] },
+                "schedule_timezone": { "type": ["string", "null"] },
                 "schedule_enabled": { "type": "boolean" },
                 "next_run_at": { "type": ["string", "null"], "format": "date-time" },
                 "last_scheduled_at": { "type": ["string", "null"], "format": "date-time" },
+                "consecutive_failures": { "type": "integer", "minimum": 0 },
+                "first_failure_at": { "type": ["string", "null"], "format": "date-time" },
+                "failure_warning_sent_at": { "type": ["string", "null"], "format": "date-time" },
+                "auto_disabled_at": { "type": ["string", "null"], "format": "date-time" },
+                "auto_disable_reason": { "type": ["string", "null"] },
+                "failure_warning_count": { "type": ["integer", "null"], "minimum": 1 },
+                "failure_warning_window_hours": { "type": "integer", "minimum": 1 },
+                "failure_auto_disable_count": { "type": ["integer", "null"], "minimum": 1 },
+                "failure_auto_disable_window_hours": { "type": "integer", "minimum": 1 },
                 "created_by": { "type": "string", "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" }
             }
@@ -3226,7 +3560,8 @@ fn build_schemas() -> Value {
                 "policy_version": { "type": "integer", "minimum": 1 },
                 "target_mode": ref_schema("TargetMode"),
                 "drift_policy": ref_schema("DriftPolicy"),
-                "schedule_cron": { "type": ["string", "null"] }
+                "schedule_cron": { "type": ["string", "null"] },
+                "schedule_timezone": { "type": ["string", "null"] }
             }
         }),
     );
@@ -3241,7 +3576,8 @@ fn build_schemas() -> Value {
                 "policy_id": { "type": "string", "format": "uuid" },
                 "policy_version": { "type": "integer", "minimum": 1 },
                 "target_mode": ref_schema("TargetMode"),
-                "schedule_cron": { "type": ["string", "null"] }
+                "schedule_cron": { "type": ["string", "null"] },
+                "schedule_timezone": { "type": ["string", "null"] }
             }
         }),
     );
@@ -3262,7 +3598,12 @@ fn build_schemas() -> Value {
             "type": "object",
             "properties": {
                 "schedule_cron": { "type": ["string", "null"] },
-                "schedule_enabled": { "type": "boolean" }
+                "schedule_timezone": { "type": ["string", "null"] },
+                "schedule_enabled": { "type": "boolean" },
+                "failure_warning_count": { "type": ["integer", "null"], "minimum": 1 },
+                "failure_warning_window_hours": { "type": "integer", "minimum": 1 },
+                "failure_auto_disable_count": { "type": ["integer", "null"], "minimum": 1 },
+                "failure_auto_disable_window_hours": { "type": "integer", "minimum": 1 }
             }
         }),
     );
@@ -3284,6 +3625,7 @@ fn build_schemas() -> Value {
                 "target_mode": ref_schema("TargetMode"),
                 "drift_policy": ref_schema("DriftPolicy"),
                 "schedule_cron": { "type": ["string", "null"] },
+                "schedule_timezone": { "type": ["string", "null"] },
                 "schedule_enabled": { "type": "boolean" }
             }
         }),
@@ -3551,6 +3893,85 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "RunLogLevel",
+        json!({
+            "type": "string",
+            "enum": ["info", "warn", "error"]
+        }),
+    );
+    add(
+        "RunLogEntry",
+        json!({
+            "type": "object",
+            "required": ["seq", "timestamp", "run_id", "partition_id", "attempt", "worker_id", "level", "stage", "message"],
+            "properties": {
+                "seq": { "type": "integer", "format": "uint64", "minimum": 1 },
+                "timestamp": { "type": "string", "format": "date-time" },
+                "run_id": { "type": "string", "format": "uuid" },
+                "partition_id": { "type": "string" },
+                "attempt": { "type": "integer", "format": "uint32", "minimum": 1 },
+                "worker_id": { "type": "string" },
+                "level": ref_schema("RunLogLevel"),
+                "stage": { "type": "string" },
+                "message": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "PushPartitionLogItem",
+        json!({
+            "type": "object",
+            "required": ["level", "stage", "message"],
+            "properties": {
+                "timestamp": { "type": ["string", "null"], "format": "date-time" },
+                "level": ref_schema("RunLogLevel"),
+                "stage": { "type": "string" },
+                "message": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "PushPartitionLogsRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id", "entries"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "entries": { "type": "array", "maxItems": 200, "items": ref_schema("PushPartitionLogItem") }
+            }
+        }),
+    );
+    add(
+        "PushPartitionLogsResponse",
+        json!({
+            "type": "object",
+            "required": ["accepted", "truncated", "total_retained"],
+            "properties": {
+                "accepted": { "type": "integer", "format": "uint32", "minimum": 0 },
+                "truncated": { "type": "boolean" },
+                "total_retained": { "type": "integer", "format": "uint32", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "RunLogsResponse",
+        json!({
+            "type": "object",
+            "required": ["run_id", "entries", "total_retained", "total_matching", "truncated", "dropped_count", "available_partitions", "available_attempts"],
+            "properties": {
+                "run_id": { "type": "string", "format": "uuid" },
+                "entries": { "type": "array", "items": ref_schema("RunLogEntry") },
+                "total_retained": { "type": "integer", "format": "uint32", "minimum": 0 },
+                "total_matching": { "type": "integer", "format": "uint32", "minimum": 0 },
+                "truncated": { "type": "boolean" },
+                "dropped_count": { "type": "integer", "format": "uint64", "minimum": 0 },
+                "next_cursor": { "type": ["integer", "null"], "format": "uint64", "minimum": 1 },
+                "available_partitions": { "type": "array", "items": { "type": "string" } },
+                "available_attempts": { "type": "array", "items": { "type": "integer", "format": "uint32", "minimum": 1 } }
+            }
+        }),
+    );
+    add(
         "ComplianceColumnSummary",
         json!({
             "type": "object",
@@ -3677,6 +4098,9 @@ fn build_schemas() -> Value {
                 "classification_rule_pack_created",
                 "classification_rule_pack_updated",
                 "classification_rule_pack_deleted",
+                "transform_preset_created",
+                "transform_preset_updated",
+                "transform_preset_deleted",
                 "sample_unmasked",
                 "policy_created",
                 "policy_updated",
@@ -3689,6 +4113,8 @@ fn build_schemas() -> Value {
                 "pipeline_created",
                 "pipeline_updated",
                 "pipeline_deleted",
+                "pipeline_failure_warning",
+                "pipeline_auto_disabled",
                 "run_started",
                 "run_updated",
                 "run_committed",

@@ -589,6 +589,8 @@ mod tests {
                         action: ColumnAction::Keep,
                         entity_type: None,
                         key_name: None,
+                        transform_params: None,
+                        preset_id: None,
                     },
                     PolicyColumnRule {
                         column: "email".to_owned(),
@@ -596,6 +598,8 @@ mod tests {
                         action: ColumnAction::Keep,
                         entity_type: None,
                         key_name: None,
+                        transform_params: None,
+                        preset_id: None,
                     },
                     PolicyColumnRule {
                         column: "mrn".to_owned(),
@@ -603,6 +607,8 @@ mod tests {
                         action: ColumnAction::Tokenize,
                         entity_type: None,
                         key_name: Some("patient-hmac-v1".to_owned()),
+                        transform_params: None,
+                        preset_id: None,
                     },
                 ],
                 rows: Vec::new(),

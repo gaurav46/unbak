@@ -24,7 +24,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { errorMessage } from '../api/client';
+import { apiCall, errorMessage } from '../api/client';
 import {
   isRunActive,
   useAbortRun,
@@ -39,8 +39,10 @@ import {
   usePolicies,
   usePolicyVersions,
   useRetryFailedPartitions,
+  useDownloadRunLogs,
   useRun,
   useRunLineage,
+  useRunLogs,
   useRuns,
   useSinks,
   useSnapshots,
@@ -55,6 +57,8 @@ import type {
   Pipeline,
   PipelineScheduleStatus,
   Run,
+  RunLogEntry,
+  RunLogLevel,
   RunStatus,
   StartRunRequest,
   TargetMode,
@@ -84,9 +88,17 @@ import { ScrollableRegion } from '../components/ScrollableRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { StageHandoffBar } from '../components/StageHandoffBar';
 import { RunStatusBadge } from '../components/StatusBadge';
+import { Tabs, type TabItem } from '../components/Tabs';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
-import { formatUtcScheduleTime, validateCronExpression } from '../lib/cron';
+import {
+  DEFAULT_PRESET_CRON,
+  SCHEDULE_INTERVAL_PRESETS,
+  findSchedulePreset,
+  formatScheduleTime,
+  getTimeZoneOptions,
+  validateCronExpression,
+} from '../lib/cron';
 import {
   formatComplianceReportCsv,
   formatComplianceReportJson,
@@ -480,6 +492,30 @@ export function PipelinesRunsScreen({
     );
   };
 
+  const handleResetAndResume = (pipeline: Pipeline) => {
+    setActionError(null);
+    setPendingScheduleIds((prev) => new Set(prev).add(pipeline.id));
+    updateSchedule.mutate(
+      {
+        pipelineId: pipeline.id,
+        body: { schedule_enabled: true },
+      },
+      {
+        onSuccess: () => {
+          announce(`Reset failure streak and resumed schedule for ${pipeline.name}.`);
+        },
+        onError: (err) => setActionError(errorMessage(err)),
+        onSettled: () => {
+          setPendingScheduleIds((prev) => {
+            const next = new Set(prev);
+            next.delete(pipeline.id);
+            return next;
+          });
+        },
+      },
+    );
+  };
+
   const togglePipelineSelection = (pipelineId: string) => {
     setSelectedPipelineIds((prev) => {
       const next = new Set(prev);
@@ -833,6 +869,16 @@ export function PipelinesRunsScreen({
               const isEditing = editingPipelineId === pipe.id;
               const isTogglingSchedule = pendingScheduleIds.has(pipe.id);
               const isEditingSchedule = editingScheduleId === pipe.id;
+              const isAutoPaused = Boolean(pipe.auto_disabled_at);
+              const showWarningStreak =
+                !isAutoPaused &&
+                pipe.consecutive_failures > 0 &&
+                pipe.failure_warning_count !== null &&
+                pipe.failure_warning_count !== undefined;
+              const warningReached =
+                showWarningStreak &&
+                (Boolean(pipe.failure_warning_sent_at) ||
+                  pipe.consecutive_failures >= (pipe.failure_warning_count ?? 0));
               const isSelected = selectedPipelineIds.has(pipe.id);
               return (
                 <InlineDisclosure
@@ -921,34 +967,59 @@ export function PipelinesRunsScreen({
                                     <>
                                       <span
                                         className={
-                                          pipe.schedule_enabled
-                                            ? 'inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800'
-                                            : 'inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800'
+                                          isAutoPaused
+                                            ? 'inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800'
+                                            : pipe.schedule_enabled
+                                              ? 'inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800'
+                                              : 'inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800'
                                         }
                                       >
                                         <span
                                           className={
-                                            pipe.schedule_enabled
-                                              ? 'h-1.5 w-1.5 rounded-full bg-emerald-600'
-                                              : 'h-1.5 w-1.5 rounded-full bg-amber-600'
+                                            isAutoPaused
+                                              ? 'h-1.5 w-1.5 rounded-full bg-rose-600'
+                                              : pipe.schedule_enabled
+                                                ? 'h-1.5 w-1.5 rounded-full bg-emerald-600'
+                                                : 'h-1.5 w-1.5 rounded-full bg-amber-600'
                                           }
                                           aria-hidden="true"
                                         />
-                                        {pipe.schedule_enabled ? 'Active' : 'Paused'}
+                                        {isAutoPaused
+                                          ? 'Auto-paused'
+                                          : pipe.schedule_enabled
+                                            ? 'Active'
+                                            : 'Paused'}
                                       </span>
                                       <span className="inline-flex items-center gap-1 font-mono text-slate-700">
                                         <Clock
                                           className="h-3 w-3 text-slate-500"
                                           aria-hidden="true"
                                         />
-                                        {pipe.schedule_cron} (UTC)
+                                        {pipe.schedule_cron} ({pipe.schedule_timezone ?? 'UTC'})
                                       </span>
                                       {pipe.schedule_enabled && pipe.next_run_at ? (
                                         <span className="text-slate-500">
-                                          · Next run: {formatUtcScheduleTime(pipe.next_run_at)}
+                                          · Next run:{' '}
+                                          {formatScheduleTime(
+                                            pipe.next_run_at,
+                                            pipe.schedule_timezone,
+                                          )}
                                         </span>
-                                      ) : (
+                                      ) : !isAutoPaused ? (
                                         <span className="text-slate-500">· Schedule paused</span>
+                                      ) : null}
+                                      {showWarningStreak && (
+                                        <span
+                                          data-testid={`pipeline-failure-streak-${pipe.id}`}
+                                          className="font-medium text-rose-700"
+                                        >
+                                          {pipe.consecutive_failures} of{' '}
+                                          {pipe.failure_warning_count} failures (
+                                          {warningReached
+                                            ? 'warning threshold reached'
+                                            : 'warning threshold approaching'}
+                                          )
+                                        </span>
                                       )}
                                     </>
                                   ) : (
@@ -1068,27 +1139,29 @@ export function PipelinesRunsScreen({
                             </OutlinedButton>
                             {canCreate && pipe.schedule_cron && (
                               <>
-                                <ActionButton
-                                  tone="outlined"
-                                  pending={isTogglingSchedule}
-                                  pendingLabel={pipe.schedule_enabled ? 'Pausing…' : 'Resuming…'}
-                                  onClick={() => handleToggleSchedule(pipe)}
-                                  aria-label={
-                                    pipe.schedule_enabled
-                                      ? `Pause schedule for ${pipe.name}`
-                                      : `Resume schedule for ${pipe.name}`
-                                  }
-                                  icon={
-                                    pipe.schedule_enabled ? (
-                                      <Pause className="h-3.5 w-3.5" aria-hidden="true" />
-                                    ) : (
-                                      <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                                    )
-                                  }
-                                  className="rounded-full px-3 py-1.5 text-xs font-semibold"
-                                >
-                                  {pipe.schedule_enabled ? 'Pause' : 'Resume'}
-                                </ActionButton>
+                                {!isAutoPaused && (
+                                  <ActionButton
+                                    tone="outlined"
+                                    pending={isTogglingSchedule}
+                                    pendingLabel={pipe.schedule_enabled ? 'Pausing…' : 'Resuming…'}
+                                    onClick={() => handleToggleSchedule(pipe)}
+                                    aria-label={
+                                      pipe.schedule_enabled
+                                        ? `Pause schedule for ${pipe.name}`
+                                        : `Resume schedule for ${pipe.name}`
+                                    }
+                                    icon={
+                                      pipe.schedule_enabled ? (
+                                        <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                                      ) : (
+                                        <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                                      )
+                                    }
+                                    className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                                  >
+                                    {pipe.schedule_enabled ? 'Pause' : 'Resume'}
+                                  </ActionButton>
+                                )}
                                 <OutlinedButton
                                   {...scheduleTriggerProps}
                                   aria-label={`Edit schedule for ${pipe.name}`}
@@ -1101,6 +1174,36 @@ export function PipelinesRunsScreen({
                               </>
                             )}
                           </div>
+                          {isAutoPaused && (
+                            <div
+                              role="alert"
+                              data-testid={`pipeline-auto-paused-banner-${pipe.id}`}
+                              className="rounded-lg border border-rose-200 bg-rose-50/70 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                            >
+                              <div className="flex items-start gap-2.5 min-w-0">
+                                <AlertTriangle
+                                  className="h-4 w-4 text-rose-700 shrink-0 mt-0.5"
+                                  aria-hidden="true"
+                                />
+                                <p className="text-xs text-rose-900 leading-relaxed">
+                                  {pipe.auto_disable_reason ??
+                                    `Schedule auto-paused after ${pipe.consecutive_failures} consecutive failures.`}
+                                </p>
+                              </div>
+                              {canCreate && (
+                                <ActionButton
+                                  tone="outlined"
+                                  pending={isTogglingSchedule}
+                                  pendingLabel="Resuming…"
+                                  onClick={() => handleResetAndResume(pipe)}
+                                  aria-label={`Reset and resume schedule for ${pipe.name}`}
+                                  className="shrink-0 rounded-full border-rose-600 bg-white px-3.5 py-1.5 text-xs font-semibold text-rose-800 hover:bg-rose-50"
+                                >
+                                  Reset and Resume
+                                </ActionButton>
+                              )}
+                            </div>
+                          )}
                           {isEditOpen && (
                             <div {...editPanelProps}>
                               <EditPipelineForm
@@ -1736,6 +1839,218 @@ function RunOptionsModal({
   );
 }
 
+type ScheduleMode = 'manual' | 'scheduled' | 'cron';
+
+function initialScheduleMode(
+  cron: string | null | undefined,
+  defaultWhenEmpty: ScheduleMode = 'manual',
+): ScheduleMode {
+  const trimmed = cron?.trim() ?? '';
+  if (!trimmed) return defaultWhenEmpty;
+  return findSchedulePreset(trimmed) ? 'scheduled' : 'cron';
+}
+
+function serializeScheduleTimezone(mode: ScheduleMode, timezone: string): string | null {
+  if (mode === 'manual') return null;
+  const trimmed = timezone.trim();
+  return !trimmed || trimmed === 'UTC' ? null : trimmed;
+}
+
+const SCHEDULE_MODE_TABS: readonly { id: ScheduleMode; label: string }[] = [
+  { id: 'manual', label: 'Manual' },
+  { id: 'scheduled', label: 'Scheduled' },
+  { id: 'cron', label: 'Cron' },
+];
+
+const QUICK_PICK_PRESETS = SCHEDULE_INTERVAL_PRESETS.filter((preset) => preset.quickPick);
+
+function ScheduleEditorFields({
+  cronFieldId,
+  mode,
+  cron,
+  timezone,
+  onModeChange,
+  onCronChange,
+  onTimezoneChange,
+}: {
+  cronFieldId: string;
+  mode: ScheduleMode;
+  cron: string;
+  timezone: string;
+  onModeChange: (nextMode: ScheduleMode) => void;
+  onCronChange: (nextCron: string) => void;
+  onTimezoneChange: (nextTimezone: string) => void;
+}) {
+  const trimmedCron = cron.trim();
+  const validation =
+    mode !== 'manual' && trimmedCron
+      ? validateCronExpression(trimmedCron, undefined, timezone)
+      : null;
+  const cronError = validation !== null && !validation.valid ? validation.error : null;
+  const tzOptions = getTimeZoneOptions(timezone);
+  const selectedPreset = findSchedulePreset(trimmedCron);
+
+  const handleSelectMode = (nextMode: ScheduleMode) => {
+    onModeChange(nextMode);
+    if (nextMode === 'scheduled' && !findSchedulePreset(cron)) {
+      onCronChange(DEFAULT_PRESET_CRON);
+    }
+  };
+
+  return (
+    <div className="space-y-2.5">
+      <div className="space-y-1">
+        <span className="block font-medium text-slate-700">Schedule type</span>
+        <div
+          role="tablist"
+          aria-label="Schedule type"
+          className="inline-flex rounded-lg border border-slate-200 bg-slate-100/90 p-0.5"
+        >
+          {SCHEDULE_MODE_TABS.map((tab) => {
+            const active = mode === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => handleSelectMode(tab.id)}
+                className={`rounded-md px-3 py-1 text-xs font-semibold transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600 ${
+                  active
+                    ? 'bg-white text-indigo-700 shadow-xs ring-1 ring-slate-200/80'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {mode === 'manual' && (
+        <p className="text-slate-500">Manual-only execution (no scheduled runs).</p>
+      )}
+
+      {mode === 'scheduled' && (
+        <div className="space-y-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="block space-y-1">
+              <span className="font-medium text-slate-700">Interval preset</span>
+              <Select
+                value={selectedPreset?.cron ?? DEFAULT_PRESET_CRON}
+                onChange={(e) => onCronChange(e.target.value)}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs"
+              >
+                {SCHEDULE_INTERVAL_PRESETS.map((preset) => (
+                  <option key={preset.id} value={preset.cron}>
+                    {preset.label}
+                  </option>
+                ))}
+              </Select>
+            </label>
+            <label className="block space-y-1">
+              <span className="font-medium text-slate-700">Time zone</span>
+              <Select
+                value={timezone}
+                onChange={(e) => onTimezoneChange(e.target.value)}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs"
+              >
+                {tzOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </Select>
+            </label>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Quick interval presets"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            {QUICK_PICK_PRESETS.map((preset) => {
+              const active = trimmedCron === preset.cron;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  aria-pressed={active}
+                  title={preset.label}
+                  onClick={() => onCronChange(preset.cron)}
+                  className={`rounded-full border px-2.5 py-0.5 text-[11px] transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600 ${
+                    active
+                      ? 'border-primary bg-indigo-50 font-semibold text-indigo-800'
+                      : 'border-outline bg-white font-medium text-slate-600 hover:border-primary hover:text-slate-900'
+                  }`}
+                >
+                  {preset.shortLabel}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {mode === 'cron' && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <FormField
+            id={cronFieldId}
+            label="Cron expression (5-field)"
+            error={cronError}
+            errorLive="polite"
+            labelClassName="font-medium text-slate-700"
+          >
+            {(fieldProps) => (
+              <TextInput
+                {...fieldProps}
+                value={cron}
+                onChange={(e) => onCronChange(e.target.value)}
+                placeholder="0 2 * * *"
+                className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+              />
+            )}
+          </FormField>
+          <label className="block space-y-1">
+            <span className="font-medium text-slate-700">Time zone</span>
+            <Select
+              value={timezone}
+              onChange={(e) => onTimezoneChange(e.target.value)}
+              className="w-full rounded-md px-2.5 py-1.5 text-xs"
+            >
+              {tzOptions.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </Select>
+          </label>
+        </div>
+      )}
+
+      {mode !== 'manual' &&
+        (validation ? (
+          validation.valid ? (
+            <p className="flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
+              <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                {mode === 'scheduled' ? 'Valid schedule' : 'Valid cron'} · {validation.description}{' '}
+                · Next: {formatScheduleTime(validation.nextRunAt, timezone)}
+              </span>
+            </p>
+          ) : mode !== 'cron' ? (
+            <p className="text-rose-700 font-medium">{validation.error}</p>
+          ) : null
+        ) : (
+          <p className="text-slate-500">
+            Enter a 5-field cron expression (minute hour day-of-month month day-of-week).
+          </p>
+        ))}
+    </div>
+  );
+}
+
 function ClonePipelineModal({
   source,
   onClose,
@@ -1756,7 +2071,13 @@ function ClonePipelineModal({
   );
   const [targetMode, setTargetMode] = useState<TargetMode>(() => source?.target_mode ?? 'raw');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy>(() => source?.drift_policy ?? 'warn');
+  const [scheduleMode, setScheduleMode] = useState<ScheduleMode>(() =>
+    initialScheduleMode(source?.schedule_cron),
+  );
   const [scheduleCron, setScheduleCron] = useState(() => source?.schedule_cron ?? '');
+  const [scheduleTimezone, setScheduleTimezone] = useState(
+    () => source?.schedule_timezone ?? 'UTC',
+  );
   const [scheduleEnabled, setScheduleEnabled] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1773,10 +2094,14 @@ function ClonePipelineModal({
       : (approvedVersions[0]?.version ??
         (source && policyId === source.policy_id ? source.policy_version : null));
 
-  const trimmedCron = scheduleCron.trim();
-  const cronValidation = trimmedCron ? validateCronExpression(trimmedCron) : null;
-  const isCronInvalid = cronValidation !== null && !cronValidation.valid;
-  const cronError = isCronInvalid ? cronValidation.error : null;
+  const trimmedCron = scheduleMode === 'manual' ? '' : scheduleCron.trim();
+  const cronValidation =
+    scheduleMode !== 'manual' && trimmedCron
+      ? validateCronExpression(trimmedCron, undefined, scheduleTimezone)
+      : null;
+  const isCronInvalid =
+    (scheduleMode === 'cron' && trimmedCron === '') ||
+    (cronValidation !== null && !cronValidation.valid);
   const effectiveEnabled = trimmedCron !== '' && scheduleEnabled;
 
   if (!source) return null;
@@ -1807,6 +2132,7 @@ function ClonePipelineModal({
           target_mode: targetMode,
           drift_policy: driftPolicy,
           schedule_cron: trimmedCron || null,
+          schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
           schedule_enabled: effectiveEnabled,
         },
       },
@@ -1946,36 +2272,26 @@ function ClonePipelineModal({
           </label>
 
           <div className="sm:col-span-2">
-            <FormField
-              id="clone-pipeline-schedule-cron"
-              label="Schedule (5-field UTC cron, optional)"
-              error={cronError}
-              errorLive="polite"
-              labelClassName="font-medium text-slate-700"
-            >
-              {(fieldProps) => (
-                <TextInput
-                  {...fieldProps}
-                  value={scheduleCron}
-                  onChange={(e) => {
-                    setScheduleCron(e.target.value);
-                    if (!e.target.value.trim()) setScheduleEnabled(false);
-                    setError(null);
-                  }}
-                  placeholder="0 2 * * *"
-                  className="w-full rounded-md px-2.5 py-1.5 font-mono"
-                />
-              )}
-            </FormField>
-            {cronValidation?.valid && (
-              <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
-                <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>
-                  Valid cron · {cronValidation.description} · Next:{' '}
-                  {formatUtcScheduleTime(cronValidation.nextRunAt)}
-                </span>
-              </span>
-            )}
+            <ScheduleEditorFields
+              cronFieldId="clone-pipeline-schedule-cron"
+              mode={scheduleMode}
+              cron={scheduleCron}
+              timezone={scheduleTimezone}
+              onModeChange={(nextMode) => {
+                setScheduleMode(nextMode);
+                if (nextMode === 'manual') setScheduleEnabled(false);
+                setError(null);
+              }}
+              onCronChange={(nextCron) => {
+                setScheduleCron(nextCron);
+                if (!nextCron.trim()) setScheduleEnabled(false);
+                setError(null);
+              }}
+              onTimezoneChange={(nextTimezone) => {
+                setScheduleTimezone(nextTimezone);
+                setError(null);
+              }}
+            />
           </div>
 
           <div className="flex items-start gap-2 sm:col-span-2">
@@ -2030,7 +2346,11 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   const [name, setName] = useState(pipeline.name);
   const [policyVersion, setPolicyVersion] = useState<number>(pipeline.policy_version);
   const [targetMode, setTargetMode] = useState<TargetMode>(pipeline.target_mode);
+  const [scheduleMode, setScheduleMode] = useState<ScheduleMode>(() =>
+    initialScheduleMode(pipeline.schedule_cron),
+  );
   const [scheduleCron, setScheduleCron] = useState(pipeline.schedule_cron ?? '');
+  const [scheduleTimezone, setScheduleTimezone] = useState(pipeline.schedule_timezone ?? 'UTC');
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -2044,10 +2364,14 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
         },
       ];
 
-  const trimmedCron = scheduleCron.trim();
-  const cronValidation = trimmedCron ? validateCronExpression(trimmedCron) : null;
-  const isCronInvalid = cronValidation !== null && !cronValidation.valid;
-  const cronError = isCronInvalid ? cronValidation.error : null;
+  const trimmedCron = scheduleMode === 'manual' ? '' : scheduleCron.trim();
+  const cronValidation =
+    scheduleMode !== 'manual' && trimmedCron
+      ? validateCronExpression(trimmedCron, undefined, scheduleTimezone)
+      : null;
+  const isCronInvalid =
+    (scheduleMode === 'cron' && trimmedCron === '') ||
+    (cronValidation !== null && !cronValidation.valid);
 
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -2070,6 +2394,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
           policy_version: policyVersion,
           target_mode: targetMode,
           schedule_cron: trimmedCron || null,
+          schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
         },
       },
       {
@@ -2139,36 +2464,25 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
             <option value="lake">lake</option>
           </Select>
         </label>
-        <div>
-          <FormField
-            id={`edit-pipeline-schedule-cron-${pipeline.id}`}
-            label="Schedule (cron, optional)"
-            error={cronError}
-            errorLive="polite"
-            labelClassName="font-medium text-slate-700"
-          >
-            {(fieldProps) => (
-              <TextInput
-                {...fieldProps}
-                value={scheduleCron}
-                onChange={(e) => {
-                  setScheduleCron(e.target.value);
-                  setError(null);
-                }}
-                placeholder="0 3 * * *"
-                className="w-full rounded-md px-2 py-1 font-mono"
-              />
-            )}
-          </FormField>
-          {cronValidation?.valid && (
-            <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
-              <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>
-                Valid cron · {cronValidation.description} · Next:{' '}
-                {formatUtcScheduleTime(cronValidation.nextRunAt)}
-              </span>
-            </span>
-          )}
+        <div className="sm:col-span-2">
+          <ScheduleEditorFields
+            cronFieldId={`edit-pipeline-schedule-cron-${pipeline.id}`}
+            mode={scheduleMode}
+            cron={scheduleCron}
+            timezone={scheduleTimezone}
+            onModeChange={(nextMode) => {
+              setScheduleMode(nextMode);
+              setError(null);
+            }}
+            onCronChange={(nextCron) => {
+              setScheduleCron(nextCron);
+              setError(null);
+            }}
+            onTimezoneChange={(nextTimezone) => {
+              setScheduleTimezone(nextTimezone);
+              setError(null);
+            }}
+          />
         </div>
       </div>
 
@@ -2208,21 +2522,67 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
 
 function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClose: () => void }) {
   const updateSchedule = useUpdatePipelineSchedule();
-  const [cronInput, setCronInput] = useState(pipeline.schedule_cron ?? '');
+  const [mode, setMode] = useState<ScheduleMode>(() =>
+    initialScheduleMode(pipeline.schedule_cron, 'scheduled'),
+  );
+  const [cronInput, setCronInput] = useState(pipeline.schedule_cron ?? DEFAULT_PRESET_CRON);
+  const [timezone, setTimezone] = useState(pipeline.schedule_timezone ?? 'UTC');
   const [enabled, setEnabled] = useState(pipeline.schedule_cron ? pipeline.schedule_enabled : true);
+  const [warnCountInput, setWarnCountInput] = useState(
+    String(pipeline.failure_warning_count ?? 20),
+  );
+  const [warnDaysInput, setWarnDaysInput] = useState(
+    String(Math.max(1, Math.round((pipeline.failure_warning_window_hours ?? 96) / 24))),
+  );
+  const [autoPauseEnabled, setAutoPauseEnabled] = useState(
+    pipeline.failure_auto_disable_count !== null &&
+      pipeline.failure_auto_disable_count !== undefined,
+  );
+  const [pauseCountInput, setPauseCountInput] = useState(
+    String(pipeline.failure_auto_disable_count ?? 30),
+  );
+  const [pauseDaysInput, setPauseDaysInput] = useState(
+    String(Math.max(1, Math.round((pipeline.failure_auto_disable_window_hours ?? 168) / 24))),
+  );
   const [error, setError] = useState<string | null>(null);
 
-  const trimmedCron = cronInput.trim();
-  const validation = trimmedCron ? validateCronExpression(trimmedCron) : null;
+  const trimmedCron = mode === 'manual' ? '' : cronInput.trim();
+  const validation =
+    mode !== 'manual' && trimmedCron
+      ? validateCronExpression(trimmedCron, undefined, timezone)
+      : null;
   const cronError = validation && !validation.valid ? validation.error : null;
-  const canSave = trimmedCron === '' || Boolean(validation?.valid);
   const effectiveEnabled = trimmedCron !== '' && enabled;
   const cronFieldId = `inline-schedule-cron-${pipeline.id}`;
+
+  const parsedWarnCount = Number.parseInt(warnCountInput, 10);
+  const parsedWarnDays = Number.parseInt(warnDaysInput, 10);
+  const parsedPauseCount = Number.parseInt(pauseCountInput, 10);
+  const parsedPauseDays = Number.parseInt(pauseDaysInput, 10);
+
+  let guardrailError: string | null = null;
+  if (!Number.isInteger(parsedWarnCount) || parsedWarnCount < 1) {
+    guardrailError = 'Warning failure count must be at least 1.';
+  } else if (!Number.isInteger(parsedWarnDays) || parsedWarnDays < 1) {
+    guardrailError = 'Warning window must be at least 1 day.';
+  } else if (autoPauseEnabled) {
+    if (!Number.isInteger(parsedPauseCount) || parsedPauseCount < 1) {
+      guardrailError = 'Auto-pause failure count must be at least 1.';
+    } else if (!Number.isInteger(parsedPauseDays) || parsedPauseDays < 1) {
+      guardrailError = 'Auto-pause window must be at least 1 day.';
+    } else if (parsedWarnCount >= parsedPauseCount) {
+      guardrailError = 'Warning failure count must be strictly less than auto-pause failure count.';
+    }
+  }
+
+  const canSave = (trimmedCron === '' || Boolean(validation?.valid)) && guardrailError === null;
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!canSave) {
-      focusFieldById(cronFieldId);
+      if (cronError) {
+        focusFieldById(cronFieldId);
+      }
       return;
     }
     setError(null);
@@ -2231,7 +2591,12 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         pipelineId: pipeline.id,
         body: {
           schedule_cron: trimmedCron ? trimmedCron : null,
+          schedule_timezone: serializeScheduleTimezone(mode, timezone),
           schedule_enabled: effectiveEnabled,
+          failure_warning_count: parsedWarnCount,
+          failure_warning_window_hours: parsedWarnDays * 24,
+          failure_auto_disable_count: autoPauseEnabled ? parsedPauseCount : null,
+          failure_auto_disable_window_hours: parsedPauseDays * 24,
         },
       },
       {
@@ -2248,41 +2613,24 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
       aria-label={`Edit schedule for ${pipeline.name}`}
       className="rounded-lg border border-outline bg-slate-50 p-3.5 space-y-3 text-xs"
     >
-      <FormField
-        id={cronFieldId}
-        label="Cron expression (5-field UTC)"
-        hint={
-          !validation
-            ? 'Leave blank to switch to manual-only execution (no scheduled runs).'
-            : undefined
-        }
-        error={cronError}
-        errorLive="polite"
-        labelClassName="font-medium text-slate-700"
-      >
-        {(fieldProps) => (
-          <TextInput
-            {...fieldProps}
-            value={cronInput}
-            onChange={(e) => {
-              setCronInput(e.target.value);
-              setError(null);
-            }}
-            placeholder="0 2 * * *"
-            className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
-          />
-        )}
-      </FormField>
-
-      {validation?.valid && (
-        <p className="flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
-          <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          <span>
-            Valid cron · {validation.description} · Next:{' '}
-            {formatUtcScheduleTime(validation.nextRunAt)}
-          </span>
-        </p>
-      )}
+      <ScheduleEditorFields
+        cronFieldId={cronFieldId}
+        mode={mode}
+        cron={cronInput}
+        timezone={timezone}
+        onModeChange={(nextMode) => {
+          setMode(nextMode);
+          setError(null);
+        }}
+        onCronChange={(nextCron) => {
+          setCronInput(nextCron);
+          setError(null);
+        }}
+        onTimezoneChange={(nextTimezone) => {
+          setTimezone(nextTimezone);
+          setError(null);
+        }}
+      />
 
       <div className="flex items-center justify-between gap-3 pt-1">
         <span id={`schedule-active-label-${pipeline.id}`} className="font-medium text-slate-700">
@@ -2297,7 +2645,84 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         />
       </div>
 
-      <FormErrorSummary error={error} />
+      <div className="space-y-2.5 pt-2 border-t border-slate-200">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+            Failure Guardrails
+          </span>
+          <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={autoPauseEnabled}
+              onChange={(e) => {
+                setAutoPauseEnabled(e.target.checked);
+                setError(null);
+              }}
+              className="h-3.5 w-3.5 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+            />
+            Auto-pause enabled
+          </label>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5">
+          <label className="block space-y-1">
+            <span className="text-slate-600 font-medium">Warn after failures</span>
+            <TextInput
+              type="number"
+              min={1}
+              value={warnCountInput}
+              onChange={(e) => {
+                setWarnCountInput(e.target.value);
+                setError(null);
+              }}
+              className="w-full rounded-md px-2.5 py-1.5 text-xs"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className="text-slate-600 font-medium">Within days (warning)</span>
+            <TextInput
+              type="number"
+              min={1}
+              value={warnDaysInput}
+              onChange={(e) => {
+                setWarnDaysInput(e.target.value);
+                setError(null);
+              }}
+              className="w-full rounded-md px-2.5 py-1.5 text-xs"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className="text-slate-600 font-medium">Auto-pause after failures</span>
+            <TextInput
+              type="number"
+              min={2}
+              disabled={!autoPauseEnabled}
+              value={pauseCountInput}
+              onChange={(e) => {
+                setPauseCountInput(e.target.value);
+                setError(null);
+              }}
+              className="w-full rounded-md px-2.5 py-1.5 text-xs disabled:opacity-50"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className="text-slate-600 font-medium">Within days (auto-pause)</span>
+            <TextInput
+              type="number"
+              min={1}
+              disabled={!autoPauseEnabled}
+              value={pauseDaysInput}
+              onChange={(e) => {
+                setPauseDaysInput(e.target.value);
+                setError(null);
+              }}
+              className="w-full rounded-md px-2.5 py-1.5 text-xs disabled:opacity-50"
+            />
+          </label>
+        </div>
+      </div>
+
+      <FormErrorSummary error={guardrailError ?? error} />
 
       <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t border-slate-200">
         <OutlinedButton
@@ -2350,7 +2775,9 @@ function CreatePipelineForm({
       setSelectedVersion(null);
     }
   }
+  const [scheduleMode, setScheduleMode] = useState<ScheduleMode>('manual');
   const [cron, setCron] = useState('');
+  const [scheduleTimezone, setScheduleTimezone] = useState('UTC');
   const [targetMode, setTargetMode] = useState<TargetMode | ''>('');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
   const [nameError, setNameError] = useState<string | null>(null);
@@ -2370,10 +2797,14 @@ function CreatePipelineForm({
     !approvedVersionsQuery.error &&
     approvedVersions.length === 0;
 
-  const trimmedCron = cron.trim();
-  const cronValidation = trimmedCron ? validateCronExpression(trimmedCron) : null;
-  const isCronInvalid = cronValidation !== null && !cronValidation.valid;
-  const cronError = isCronInvalid ? cronValidation.error : null;
+  const trimmedCron = scheduleMode === 'manual' ? '' : cron.trim();
+  const cronValidation =
+    scheduleMode !== 'manual' && trimmedCron
+      ? validateCronExpression(trimmedCron, undefined, scheduleTimezone)
+      : null;
+  const isCronInvalid =
+    (scheduleMode === 'cron' && trimmedCron === '') ||
+    (cronValidation !== null && !cronValidation.valid);
 
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -2399,6 +2830,7 @@ function CreatePipelineForm({
         target_mode: targetMode || policy.target_mode,
         ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
         schedule_cron: trimmedCron || null,
+        schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
       },
       { onSuccess: onDone, onError: (err) => setError(errorMessage(err)) },
     );
@@ -2527,36 +2959,25 @@ function CreatePipelineForm({
           <option value="block_all">block_all (block any unresolved drift)</option>
         </Select>
       </label>
-      <div>
-        <FormField
-          id="create-pipeline-schedule-cron"
-          label="Schedule (5-field UTC cron, optional)"
-          error={cronError}
-          errorLive="polite"
-          labelClassName="font-medium text-slate-700"
-        >
-          {(fieldProps) => (
-            <TextInput
-              {...fieldProps}
-              value={cron}
-              onChange={(e) => {
-                setCron(e.target.value);
-                setError(null);
-              }}
-              placeholder="0 2 * * *"
-              className="w-full rounded-md px-2 py-1 font-mono"
-            />
-          )}
-        </FormField>
-        {cronValidation?.valid && (
-          <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
-            <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>
-              Valid cron · {cronValidation.description} · Next run:{' '}
-              {formatUtcScheduleTime(cronValidation.nextRunAt)}
-            </span>
-          </span>
-        )}
+      <div className="sm:col-span-2">
+        <ScheduleEditorFields
+          cronFieldId="create-pipeline-schedule-cron"
+          mode={scheduleMode}
+          cron={cron}
+          timezone={scheduleTimezone}
+          onModeChange={(nextMode) => {
+            setScheduleMode(nextMode);
+            setError(null);
+          }}
+          onCronChange={(nextCron) => {
+            setCron(nextCron);
+            setError(null);
+          }}
+          onTimezoneChange={(nextTimezone) => {
+            setScheduleTimezone(nextTimezone);
+            setError(null);
+          }}
+        />
       </div>
       {hasNoApprovedVersions && policy && (
         <div className="sm:col-span-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-amber-900 space-y-2">
@@ -2641,11 +3062,14 @@ function RunDetail({
   const abort = useAbortRun();
   const rerun = useStartRun();
   const retryFailed = useRetryFailedPartitions();
+  const downloadLogs = useDownloadRunLogs();
+  const [activeTab, setActiveTab] = useState<'partitions' | 'logs'>('partitions');
   const [abortReason, setAbortReason] = useState('');
   const [abortConfirming, setAbortConfirming] = useState(false);
   const [abortError, setAbortError] = useState<string | null>(null);
   const [rerunError, setRerunError] = useState<string | null>(null);
   const [retryError, setRetryError] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
   const [retryingPartitionId, setRetryingPartitionId] = useState<string | null>(null);
 
   if (runQuery.isLoading) {
@@ -2744,6 +3168,33 @@ function RunDetail({
     );
   };
 
+  const handleDownloadLogs = () => {
+    setDownloadError(null);
+    downloadLogs.mutate(
+      { runId: run.id, format: 'text' },
+      {
+        onSuccess: (file) => {
+          triggerBlobDownload(
+            file.blob,
+            file.filename ?? `unbak-run-${run.id.slice(0, 8)}.log`,
+            file.contentType ?? 'text/plain; charset=utf-8',
+          );
+          announce(
+            file.truncated
+              ? `Downloaded redacted logs for run ${run.id} (truncated to retention window)`
+              : `Downloaded redacted logs for run ${run.id}`,
+          );
+        },
+        onError: (err) => setDownloadError(errorMessage(err)),
+      },
+    );
+  };
+
+  const detailTabs: readonly TabItem<'partitions' | 'logs'>[] = [
+    { id: 'partitions', label: `Partitions (${total})` },
+    { id: 'logs', label: 'Job Log' },
+  ];
+
   return (
     <div className="space-y-4 print-run-report">
       <article
@@ -2794,6 +3245,14 @@ function RunDetail({
                   Copy link
                 </>
               )}
+            </OutlinedButton>
+            <OutlinedButton
+              disabled={downloadLogs.isPending}
+              onClick={handleDownloadLogs}
+              className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
+            >
+              <Download className="h-3 w-3 shrink-0" aria-hidden="true" />
+              {downloadLogs.isPending ? 'Downloading…' : 'Download Logs'}
             </OutlinedButton>
           </div>
           <div className="flex flex-wrap items-center gap-3">
@@ -2862,12 +3321,12 @@ function RunDetail({
           </div>
         )}
 
-        {(rerunError || retryError) && (
+        {(rerunError || retryError || downloadError) && (
           <div
             role="alert"
             className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
           >
-            {retryError ?? rerunError}
+            {retryError ?? rerunError ?? downloadError}
           </div>
         )}
 
@@ -2888,97 +3347,114 @@ function RunDetail({
           />
         </div>
 
-        <ScrollableRegion
-          ariaLabel="Run partitions table"
-          className="rounded-lg border border-slate-200"
-        >
-          <table className="min-w-full text-left text-xs">
-            <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
-              <tr>
-                <th scope="col" className="px-3 py-2">
-                  Partition
-                </th>
-                <th scope="col" className="px-3 py-2">
-                  Status
-                </th>
-                <th scope="col" className="px-3 py-2">
-                  Attempts
-                </th>
-                <th scope="col" className="px-3 py-2">
-                  Lease owner
-                </th>
-                <th scope="col" className="px-3 py-2">
-                  Error detail
-                </th>
-                <th scope="col" className="px-3 py-2 text-right">
-                  Rows out
-                </th>
-                <th scope="col" className="px-3 py-2 text-right">
-                  Actions
-                </th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {run.partitions.map((p) => {
-                const isFailed = p.status === 'failed';
-                const canRetryRow = isFailed && canRetryStatus;
-                return (
-                  <tr key={p.id} className={isFailed ? 'bg-rose-50/70' : undefined}>
-                    <td className="px-3 py-2 font-mono">{p.partition_id}</td>
-                    <td className="px-3 py-2 whitespace-nowrap">
-                      <span
-                        className={
-                          isFailed
-                            ? 'inline-flex items-center rounded-lg bg-rose-100 px-2 py-0.5 font-semibold text-rose-900'
-                            : p.status === 'completed'
-                              ? 'inline-flex items-center rounded-lg bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-900'
-                              : undefined
-                        }
-                      >
-                        {p.status}
-                        {p.error_kind ? ` (${p.error_kind})` : ''}
-                      </span>
-                    </td>
-                    <td className="px-3 py-2 tabular-nums">
-                      {p.attempts}/{p.max_attempts}
-                    </td>
-                    <td className="px-3 py-2 font-mono">{p.lease_owner ?? '—'}</td>
-                    <td
-                      className={
-                        p.error_detail
-                          ? 'px-3 py-2 font-mono text-rose-800 break-words max-w-md'
-                          : 'px-3 py-2 text-slate-500'
-                      }
-                    >
-                      {p.error_detail ?? '—'}
-                    </td>
-                    <td className="px-3 py-2 text-right tabular-nums">
-                      {p.write_manifest ? formatNumber(p.write_manifest.rows_out) : '—'}
-                    </td>
-                    <td className="px-3 py-2 text-right whitespace-nowrap">
-                      {canRetryRow ? (
-                        <ActionButton
-                          tone="outlined-primary"
-                          disabled={!canExecute || !hasActiveStage || retryFailed.isPending}
-                          disabledReason={retryDisabledReason}
-                          pending={retryFailed.isPending && retryingPartitionId === p.partition_id}
-                          pendingLabel="Retrying…"
-                          onClick={() => handleRetryPartition(p.partition_id)}
-                          aria-label={`Retry partition ${p.partition_id}`}
-                          className="rounded-full px-2.5 py-1 text-xs font-semibold"
-                        >
-                          Retry
-                        </ActionButton>
-                      ) : (
-                        <span className="text-slate-400">—</span>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </ScrollableRegion>
+        <Tabs
+          tabs={detailTabs}
+          activeTab={activeTab}
+          onTabChange={setActiveTab}
+          ariaLabel="Run details sections"
+          className="space-y-3"
+          tabListClassName="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2.5"
+          renderPanel={(tabId) =>
+            tabId === 'partitions' ? (
+              <ScrollableRegion
+                ariaLabel="Run partitions table"
+                className="rounded-lg border border-slate-200"
+              >
+                <table className="min-w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
+                    <tr>
+                      <th scope="col" className="px-3 py-2">
+                        Partition
+                      </th>
+                      <th scope="col" className="px-3 py-2">
+                        Status
+                      </th>
+                      <th scope="col" className="px-3 py-2">
+                        Attempts
+                      </th>
+                      <th scope="col" className="px-3 py-2">
+                        Lease owner
+                      </th>
+                      <th scope="col" className="px-3 py-2">
+                        Error detail
+                      </th>
+                      <th scope="col" className="px-3 py-2 text-right">
+                        Rows out
+                      </th>
+                      <th scope="col" className="px-3 py-2 text-right">
+                        Actions
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {run.partitions.map((p) => {
+                      const isFailed = p.status === 'failed';
+                      const canRetryRow =
+                        isFailed && (run.status === 'failed' || run.status === 'running');
+                      return (
+                        <tr key={p.id} className={isFailed ? 'bg-rose-50/70' : undefined}>
+                          <td className="px-3 py-2 font-mono">{p.partition_id}</td>
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            <span
+                              className={
+                                isFailed
+                                  ? 'inline-flex items-center rounded-lg bg-rose-100 px-2 py-0.5 font-semibold text-rose-900'
+                                  : p.status === 'completed'
+                                    ? 'inline-flex items-center rounded-lg bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-900'
+                                    : undefined
+                              }
+                            >
+                              {p.status}
+                              {p.error_kind ? ` (${p.error_kind})` : ''}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 tabular-nums">
+                            {p.attempts}/{p.max_attempts}
+                          </td>
+                          <td className="px-3 py-2 font-mono">{p.lease_owner ?? '—'}</td>
+                          <td
+                            className={
+                              p.error_detail
+                                ? 'px-3 py-2 font-mono text-rose-800 break-words max-w-md'
+                                : 'px-3 py-2 text-slate-500'
+                            }
+                          >
+                            {p.error_detail ?? '—'}
+                          </td>
+                          <td className="px-3 py-2 text-right tabular-nums">
+                            {p.write_manifest ? formatNumber(p.write_manifest.rows_out) : '—'}
+                          </td>
+                          <td className="px-3 py-2 text-right whitespace-nowrap">
+                            {canRetryRow ? (
+                              <ActionButton
+                                tone="outlined-primary"
+                                disabled={!canExecute || !hasActiveStage || retryFailed.isPending}
+                                disabledReason={retryDisabledReason}
+                                pending={
+                                  retryFailed.isPending && retryingPartitionId === p.partition_id
+                                }
+                                pendingLabel="Retrying…"
+                                onClick={() => handleRetryPartition(p.partition_id)}
+                                aria-label={`Retry partition ${p.partition_id}`}
+                                className="rounded-full px-2.5 py-1 text-xs font-semibold"
+                              >
+                                Retry
+                              </ActionButton>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </ScrollableRegion>
+            ) : (
+              <JobLogPanel key={run.id} run={run} />
+            )
+          }
+        />
 
         {canExecute && isRunActive(run) && (
           <div className="space-y-2 text-xs">
@@ -3261,6 +3737,306 @@ function RunDetail({
             </ul>
           </AsyncSection>
         </section>
+      )}
+    </div>
+  );
+}
+
+interface JobLogPanelProps {
+  run: Run;
+}
+
+function JobLogPanel({ run }: JobLogPanelProps) {
+  const [partitionFilter, setPartitionFilter] = useState('');
+  const [attemptFilter, setAttemptFilter] = useState('');
+  const [levelFilter, setLevelFilter] = useState<'' | RunLogLevel>('');
+  const [searchInput, setSearchInput] = useState('');
+  const [appendedPages, setAppendedPages] = useState<{
+    entries: RunLogEntry[];
+    nextCursor: number | null;
+  } | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+
+  const parsedAttempt = attemptFilter ? Number.parseInt(attemptFilter, 10) : undefined;
+  const activeFilters = {
+    partition_id: partitionFilter || undefined,
+    attempt:
+      parsedAttempt !== undefined && Number.isFinite(parsedAttempt) ? parsedAttempt : undefined,
+    level: levelFilter || undefined,
+    q: searchInput.trim() || undefined,
+    limit: 200,
+  };
+
+  const logsQuery = useRunLogs(run.id, activeFilters, true, isRunActive(run));
+  const data = logsQuery.data;
+
+  const resetPagination = () => {
+    setAppendedPages(null);
+    setLoadMoreError(null);
+  };
+
+  const partitionOptions = (() => {
+    const set = new Set<string>(data?.available_partitions ?? []);
+    for (const part of run.partitions) {
+      set.add(part.partition_id);
+    }
+    return [...set].sort();
+  })();
+
+  const attemptOptions = (() => {
+    const set = new Set<number>(data?.available_attempts ?? []);
+    for (const part of run.partitions) {
+      for (let i = 1; i <= part.attempts; i++) {
+        set.add(i);
+      }
+    }
+    return [...set].sort((a, b) => a - b);
+  })();
+
+  const allEntries = (() => {
+    const firstPage = data?.entries ?? [];
+    if (!appendedPages || appendedPages.entries.length === 0) {
+      return firstPage;
+    }
+    const seen = new Set(firstPage.map((e) => e.seq));
+    const merged = [...firstPage];
+    for (const entry of appendedPages.entries) {
+      if (!seen.has(entry.seq)) {
+        seen.add(entry.seq);
+        merged.push(entry);
+      }
+    }
+    return merged;
+  })();
+
+  const nextCursor = appendedPages ? appendedPages.nextCursor : (data?.next_cursor ?? null);
+  const totalMatching = data?.total_matching ?? 0;
+
+  const handleLoadMore = async () => {
+    if (nextCursor === null || loadingMore) return;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    try {
+      const page = await apiCall('get', '/runs/{id}/logs', {
+        path: { id: run.id },
+        query: {
+          partition_id: activeFilters.partition_id,
+          attempt: activeFilters.attempt,
+          level: activeFilters.level,
+          q: activeFilters.q,
+          cursor: nextCursor,
+          limit: activeFilters.limit,
+        },
+      });
+      setAppendedPages((prev) => ({
+        entries: [...(prev?.entries ?? []), ...page.entries],
+        nextCursor: page.next_cursor ?? null,
+      }));
+    } catch (err) {
+      setLoadMoreError(errorMessage(err));
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Select
+            aria-label="Filter logs by partition"
+            value={partitionFilter}
+            onChange={(e) => {
+              setPartitionFilter(e.target.value);
+              resetPagination();
+            }}
+            className="text-xs py-1.5"
+          >
+            <option value="">All partitions</option>
+            {partitionOptions.map((pid) => (
+              <option key={pid} value={pid}>
+                {pid}
+              </option>
+            ))}
+          </Select>
+
+          <Select
+            aria-label="Filter logs by attempt"
+            value={attemptFilter}
+            onChange={(e) => {
+              setAttemptFilter(e.target.value);
+              resetPagination();
+            }}
+            className="text-xs py-1.5"
+          >
+            <option value="">All attempts</option>
+            {attemptOptions.map((n) => (
+              <option key={n} value={String(n)}>
+                Attempt #{n}
+              </option>
+            ))}
+          </Select>
+
+          <Select
+            aria-label="Filter logs by level"
+            value={levelFilter}
+            onChange={(e) => {
+              setLevelFilter(e.target.value as '' | RunLogLevel);
+              resetPagination();
+            }}
+            className="text-xs py-1.5"
+          >
+            <option value="">All levels</option>
+            <option value="info">INFO</option>
+            <option value="warn">WARN</option>
+            <option value="error">ERROR</option>
+          </Select>
+
+          <div className="relative">
+            <Search
+              className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+              aria-hidden="true"
+            />
+            <TextInput
+              aria-label="Search job logs"
+              value={searchInput}
+              onChange={(e) => {
+                setSearchInput(e.target.value);
+                resetPagination();
+              }}
+              placeholder="Search logs…"
+              className="w-52 pl-8 pr-2.5 py-1.5 text-xs"
+            />
+          </div>
+        </div>
+
+        <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700 tabular-nums">
+          Redacted · {formatNumber(totalMatching)} {totalMatching === 1 ? 'line' : 'lines'}
+        </span>
+      </div>
+
+      {data?.truncated && (
+        <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950">
+          <AlertTriangle
+            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+            aria-hidden="true"
+          />
+          <p className="min-w-0">
+            Log retention window reached. Showing the newest {formatNumber(data.total_retained)}{' '}
+            retained lines ({formatNumber(data.dropped_count)} older{' '}
+            {data.dropped_count === 1 ? 'entry' : 'entries'} evicted).
+          </p>
+        </div>
+      )}
+
+      {logsQuery.isLoading ? (
+        <LoadingStatus as="p" className="py-4 text-xs text-slate-500">
+          Loading job logs…
+        </LoadingStatus>
+      ) : logsQuery.error ? (
+        <QueryErrorBanner
+          error={logsQuery.error}
+          title="Unable to load job logs."
+          onRetry={() => void logsQuery.refetch()}
+          isRetrying={logsQuery.isFetching}
+        />
+      ) : allEntries.length === 0 ? (
+        <EmptyState
+          compact
+          title="No log entries match the current filters"
+          description={
+            (data?.total_retained ?? 0) === 0
+              ? 'Workers have not shipped any structured log lines for this run yet.'
+              : 'Try broadening the partition, attempt, level, or search filter.'
+          }
+        />
+      ) : (
+        <>
+          <ScrollableRegion
+            axis="both"
+            ariaLabel="Job execution logs"
+            className="max-h-[420px] rounded-lg border border-slate-200 bg-slate-50/80 font-mono text-xs leading-relaxed"
+          >
+            <div className="divide-y divide-slate-200/70 min-w-[640px]">
+              {allEntries.map((entry) => {
+                const isError = entry.level === 'error';
+                const isWarn = entry.level === 'warn';
+                const rowClass = isError
+                  ? 'bg-rose-50/90 hover:bg-rose-100/60'
+                  : isWarn
+                    ? 'bg-amber-50/60 hover:bg-amber-50/90'
+                    : 'hover:bg-slate-100/70';
+                const levelBadgeClass = isError
+                  ? 'bg-rose-100 border border-rose-200 text-rose-800'
+                  : isWarn
+                    ? 'bg-amber-100 border border-amber-200 text-amber-900'
+                    : 'bg-slate-200/80 text-slate-700';
+                const partitionBadgeClass = isError
+                  ? 'bg-white border border-rose-200 text-rose-800'
+                  : isWarn
+                    ? 'bg-white border border-amber-200 text-slate-700'
+                    : 'bg-white border border-slate-200 text-slate-600';
+                return (
+                  <div
+                    key={entry.seq}
+                    className={`flex items-baseline gap-2.5 px-3 py-1.5 ${rowClass}`}
+                  >
+                    <span
+                      className={`shrink-0 tabular-nums ${
+                        isError ? 'text-rose-800/80' : 'text-slate-500'
+                      }`}
+                    >
+                      {entry.timestamp}
+                    </span>
+                    <span
+                      className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${levelBadgeClass}`}
+                    >
+                      {entry.level}
+                    </span>
+                    <span
+                      className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] ${partitionBadgeClass}`}
+                    >
+                      {entry.partition_id} · #{entry.attempt}
+                    </span>
+                    <span
+                      className={
+                        isError
+                          ? 'text-rose-900 font-medium break-words'
+                          : isWarn
+                            ? 'text-amber-950 break-words'
+                            : 'text-slate-800 break-words'
+                      }
+                    >
+                      {entry.message}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </ScrollableRegion>
+
+          {loadMoreError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+            >
+              {loadMoreError}
+            </div>
+          )}
+
+          {nextCursor !== null && (
+            <div className="flex justify-center">
+              <OutlinedButton
+                disabled={loadingMore}
+                onClick={() => void handleLoadMore()}
+                className="rounded-full px-4 py-1.5 text-xs font-semibold"
+              >
+                {loadingMore ? 'Loading more…' : 'Load more logs'}
+              </OutlinedButton>
+            </div>
+          )}
+        </>
       )}
     </div>
   );

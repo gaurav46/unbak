@@ -167,11 +167,19 @@ describe('PolicyEditorScreen', () => {
     await user.selectOptions(entityKey, 'mrn');
     expect(entityKey).toHaveValue('mrn');
 
-    // Edit tokenization key name and clear/re-enter it.
-    const keyInput = screen.getByLabelText(/key name for mrn/i);
+    // Edit tokenization key name via Transform & Preset drawer and verify summary pill updates.
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const presetDrawer = screen.getByRole('complementary', { name: /transform and preset/i });
+    const keyInput = within(presetDrawer).getByLabelText(/transform key name/i);
     await user.clear(keyInput);
     await user.type(keyInput, 'custom-mrn-key');
     expect(keyInput).toHaveValue('custom-mrn-key');
+    expect(screen.getByRole('button', { name: /configure parameters for mrn/i })).toHaveTextContent(
+      /custom-mrn-key/i,
+    );
+    await user.click(
+      within(presetDrawer).getByRole('button', { name: /close transform and preset panel/i }),
+    );
 
     // Toggle an allowed column off (removes column rule) and back on.
     const zipCheckbox = screen.getByRole('checkbox', { name: /allow column zip_code/i });
@@ -293,13 +301,18 @@ describe('PolicyEditorScreen', () => {
     renderAppAs('casey.admin', 'policies');
 
     await screen.findByText('v3');
-    const keySelect = await screen.findByLabelText(/key name for mrn/i);
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const presetDrawer = screen.getByRole('complementary', { name: /transform and preset/i });
+    const keySelect = await within(presetDrawer).findByLabelText(/transform key name/i);
     expect(keySelect.tagName).toBe('SELECT');
     await within(keySelect).findByRole('option', { name: /patient-token-key \(v1\)/i });
     await within(keySelect).findByRole('option', { name: /member-token-key \(v2\)/i });
 
     await user.selectOptions(keySelect, 'member-token-key');
     expect(keySelect).toHaveValue('member-token-key');
+    expect(screen.getByRole('button', { name: /configure parameters for mrn/i })).toHaveTextContent(
+      /member-token-key/i,
+    );
 
     // Clicking "Manage keys" respects the unsaved-changes guard and navigates to Keys & Secrets.
     const [firstManageButton] = screen.getAllByRole('button', { name: /manage keys/i });
@@ -348,7 +361,9 @@ describe('PolicyEditorScreen', () => {
 
     expect(screen.getByLabelText('Classification for measure_0001')).toHaveValue('phi.direct');
     expect(screen.getByLabelText('Action for measure_0001')).toHaveValue('tokenize');
-    expect(screen.getByLabelText('Key name for measure_0001')).toHaveValue('clinical-measure-key');
+    expect(
+      screen.getByRole('button', { name: /configure parameters for measure_0001/i }),
+    ).toHaveTextContent(/clinical-measure-key/i);
 
     // Filter by classification, allow state, and action.
     await user.click(screen.getByRole('button', { name: /clear filters/i }));
@@ -674,7 +689,9 @@ describe('PolicyEditorScreen', () => {
     await user.click(within(bulkBar).getByRole('button', { name: /^allow$/i }));
 
     expect(screen.getByLabelText('Action for mrn')).toHaveValue('tokenize');
-    expect(screen.getByLabelText('Key name for mrn')).toHaveValue('patient-token-key');
+    expect(screen.getByRole('button', { name: /configure parameters for mrn/i })).toHaveTextContent(
+      /patient-token-key/i,
+    );
     expect(screen.getByLabelText('Action for first_name')).toHaveValue('keep');
 
     // Verify free_text_possible_phi -> redact and secret -> null in lower-env via bulk classification + Apply.
@@ -833,28 +850,9 @@ describe('PolicyEditorScreen', () => {
       within(drawer).queryByRole('region', { name: /audited unmasked preview/i }),
     ).not.toBeInTheDocument();
 
-    // Close modal drawer before editing Key name, then reopen preview to verify updated token output.
+    // Close modal drawer before changing Action to `keep` on phi.direct in lower-env, then reopen to verify warnings.
     await user.click(within(drawer).getByRole('button', { name: /close column preview/i }));
     expect(screen.queryByRole('dialog', { name: /column preview/i })).not.toBeInTheDocument();
-
-    const keyInput = screen.getByLabelText(/key name for mrn/i);
-    await user.clear(keyInput);
-    await user.type(keyInput, 'alternate-mrn-key');
-    await user.click(previewMrnButton);
-    const updatedKeyDrawer = await screen.findByRole('dialog', { name: /column preview/i });
-    await waitFor(() => {
-      const updatedToken =
-        within(updatedKeyDrawer)
-          .getByTestId('column-preview-table')
-          .querySelector('tbody tr:first-child td:last-child')?.textContent ?? '';
-      expect(updatedToken).toMatch(/^tok_[0-9a-f]{12}$/);
-      expect(updatedToken).not.toBe(initialToken);
-    });
-
-    // Close modal drawer before changing Action to `keep` on phi.direct in lower-env, then reopen to verify warnings.
-    await user.click(
-      within(updatedKeyDrawer).getByRole('button', { name: /close column preview/i }),
-    );
     await user.selectOptions(screen.getByLabelText('Action for mrn'), 'keep');
     await user.click(previewMrnButton);
     const warningsDrawer = await screen.findByRole('dialog', { name: /column preview/i });
@@ -866,8 +864,21 @@ describe('PolicyEditorScreen', () => {
         .querySelector('tbody tr:first-child td:last-child'),
     ).toHaveTextContent('MRN-****-4821');
 
-    // Close modal drawer, then open date_of_birth (no cached samples) to verify deterministic synthetic fallback.
+    // Close modal drawer, switch back to tokenize, and edit Key name in Transform & Preset drawer to verify updated live preview.
     await user.click(within(warningsDrawer).getByRole('button', { name: /close column preview/i }));
+    await user.selectOptions(screen.getByLabelText('Action for mrn'), 'tokenize');
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const paramDrawer = screen.getByRole('complementary', { name: /transform and preset/i });
+    const keyInput = within(paramDrawer).getByLabelText(/transform key name/i);
+    await user.clear(keyInput);
+    await user.type(keyInput, 'alternate-mrn-key');
+    await waitFor(() => {
+      const previewCard = within(paramDrawer).getByTestId('transform-preset-live-preview');
+      expect(previewCard).toHaveTextContent(/tok_[0-9a-f]{12}/);
+      expect(previewCard.textContent).not.toContain(initialToken);
+    });
+
+    // Open date_of_birth (no cached samples) to verify deterministic synthetic fallback.
     await user.click(screen.getByRole('button', { name: /^preview date_of_birth$/i }));
     const dobDrawer = await screen.findByRole('dialog', { name: /column preview/i });
     expect(await within(dobDrawer).findByText('Synthetic Input')).toBeInTheDocument();
@@ -1051,7 +1062,7 @@ describe('PolicyEditorScreen', () => {
     );
   });
 
-  it('uses 2xl split with min-w-0 containers and responsive Key name sizing so allow-list fits at 1280px', async () => {
+  it('uses 2xl split with min-w-0 containers and responsive Parameters pill so allow-list fits at 1280px', async () => {
     renderAppAs('alex.steward', 'policies');
     await screen.findByText('v3');
 
@@ -1060,9 +1071,8 @@ describe('PolicyEditorScreen', () => {
     expect(tableList.parentElement).toHaveClass('2xl:grid-cols-12');
     expect(tableList.parentElement).not.toHaveClass('xl:grid-cols-12');
 
-    const keyInput = screen.getByLabelText(/key name for mrn/i);
-    expect(keyInput).toHaveClass('w-full', 'min-w-[7.5rem]');
-    expect(keyInput).not.toHaveClass('w-40');
+    const paramPill = screen.getByRole('button', { name: /configure parameters for mrn/i });
+    expect(paramPill).toHaveClass('max-w-full', 'truncate');
   });
 
   it('exports policy JSON (clean and with unsaved draft edits merged) and announces completion', async () => {
@@ -2017,6 +2027,97 @@ describe('PolicyEditorScreen', () => {
       ).toHaveTextContent(/v4/);
     });
     expect(screen.getByRole('button', { name: /submit v4 for approval/i })).toBeEnabled();
+  });
+
+  it('configures typed transform parameters, saves/edits/deletes a custom preset, and applies presets in bulk', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+
+    // Open Transform & Preset drawer for date_of_birth and apply built-in HIPAA Safe Harbor DOB Shift.
+    await user.click(
+      screen.getByRole('button', { name: /configure parameters for date_of_birth/i }),
+    );
+    const drawer = screen.getByRole('complementary', { name: /transform and preset/i });
+    expect(within(drawer).getByTestId('transform-preset-column-name')).toHaveTextContent(
+      'date_of_birth',
+    );
+
+    const presetSelect = within(drawer).getByLabelText(/workspace preset/i);
+    await within(presetSelect).findByRole('option', { name: /hipaa safe harbor dob shift/i });
+    await user.selectOptions(presetSelect, '00000000-0000-0000-0000-000000000301');
+
+    expect(within(drawer).getByLabelText(/max shift days/i)).toHaveValue(90);
+    expect(within(drawer).getByLabelText(/generalize age over 89/i)).toBeChecked();
+    expect(
+      screen.getByRole('button', { name: /configure parameters for date_of_birth/i }),
+    ).toHaveTextContent('±90d · Age > 89');
+
+    // Customize max shift days to 45 and save as a new custom workspace preset.
+    const maxDaysInput = within(drawer).getByLabelText(/max shift days/i);
+    await user.clear(maxDaysInput);
+    await user.type(maxDaysInput, '45');
+    expect(
+      screen.getByRole('button', { name: /configure parameters for date_of_birth/i }),
+    ).toHaveTextContent(/±45d/);
+
+    await user.click(within(drawer).getByRole('button', { name: /save as preset/i }));
+    const saveForm = within(drawer).getByTestId('preset-save-form');
+    await user.type(within(saveForm).getByLabelText(/preset name/i), 'Clinical DOB 45d');
+    await user.type(
+      within(saveForm).getByLabelText(/preset description/i),
+      'Tighter 45-day clinical shift',
+    );
+    await user.click(within(saveForm).getByRole('button', { name: /create preset/i }));
+
+    await waitFor(() => {
+      expect(within(drawer).queryByTestId('preset-save-form')).not.toBeInTheDocument();
+    });
+    expect(
+      await within(presetSelect).findByRole('option', { name: /clinical dob 45d/i }),
+    ).toBeInTheDocument();
+
+    // Edit the custom preset name and then delete it.
+    await user.click(within(drawer).getByRole('button', { name: /edit preset clinical dob 45d/i }));
+    const editForm = within(drawer).getByTestId('preset-save-form');
+    const nameField = within(editForm).getByLabelText(/preset name/i);
+    await user.clear(nameField);
+    await user.type(nameField, 'Clinical DOB 45d v2');
+    await user.click(within(editForm).getByRole('button', { name: /save changes/i }));
+
+    expect(
+      await within(presetSelect).findByRole('option', { name: /clinical dob 45d v2/i }),
+    ).toBeInTheDocument();
+
+    await user.click(
+      within(drawer).getByRole('button', { name: /delete preset clinical dob 45d v2/i }),
+    );
+    await waitFor(() => {
+      expect(
+        within(presetSelect).queryByRole('option', { name: /clinical dob 45d v2/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole('button', { name: /configure parameters for date_of_birth/i }),
+    ).toHaveTextContent(/±45d/);
+    await user.click(
+      within(drawer).getByRole('button', { name: /close transform and preset panel/i }),
+    );
+
+    // Apply a preset in bulk to selected columns via the bulk action bar.
+    await user.click(screen.getByRole('checkbox', { name: /select column zip_code/i }));
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    await user.selectOptions(
+      within(bulkBar).getByLabelText(/apply preset to selected columns/i),
+      '00000000-0000-0000-0000-000000000302',
+    );
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+
+    expect(screen.getByLabelText('Action for zip_code')).toHaveValue('generalize');
+    expect(
+      screen.getByRole('button', { name: /configure parameters for zip_code/i }),
+    ).toHaveTextContent(/zip3 safe harbor/i);
   });
 
   it('skips diffPolicyDefinitions while the baseline diff panel is collapsed and computes it when expanded', async () => {
