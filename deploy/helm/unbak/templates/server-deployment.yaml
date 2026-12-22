@@ -58,6 +58,9 @@ spec:
             - {{ printf "--bootstrap-worker-user=%s" .Values.server.bootstrap.worker.user | quote }}
             - {{ printf "--bootstrap-worker-password-file=%s" (clean .Values.server.bootstrap.worker.mountPath) | quote }}
             {{- end }}
+            {{- if and .Values.probes .Values.probes.allowPrivateNetworks }}
+            - "--probe-allow-private-networks"
+            {{- end }}
           securityContext:
             {{- toYaml .Values.server.securityContext | nindent 12 }}
           ports:

@@ -400,6 +400,10 @@ export function ConnectorResourceSection<
                       returnFocusRef={addTestButtonRef}
                       onRetry={crud.handleTestAdd}
                       retrying={crud.isTesting}
+                      onSaveWithoutLiveVerification={() =>
+                        void crud.handleCreateWithoutLiveVerification()
+                      }
+                      savingWithoutLiveVerification={crud.isCreating}
                     />
                   )}
                   <div className="flex flex-wrap justify-end gap-2">

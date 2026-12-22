@@ -67,6 +67,9 @@ spec:
             {{- end }}
             - {{ printf "--memory-limit-bytes=%d" (int64 .Values.worker.byteBudgetBytes) | quote }}
             - {{ printf "--poll-interval-ms=%d" (int64 (round (mulf .Values.worker.concurrency.leasePollIntervalSeconds 1000) 0)) | quote }}
+            {{- if and .Values.probes .Values.probes.allowPrivateNetworks }}
+            - "--allow-private-probe-networks"
+            {{- end }}
           securityContext:
             {{- toYaml .Values.worker.securityContext | nindent 12 }}
           env:

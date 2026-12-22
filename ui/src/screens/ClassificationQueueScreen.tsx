@@ -798,9 +798,21 @@ export function ClassificationQueueScreen({
     [runReviews],
   );
 
+  const hasSensitiveSuggestions = useMemo(
+    () =>
+      suggestions.some((s) => {
+        const effectiveLabel = s.approved_classification?.label ?? s.suggested_label;
+        return s.status !== 'rejected' && effectiveLabel !== 'public';
+      }),
+    [suggestions],
+  );
+
   const openPolicyEditor = () => {
     if (onNavigate) {
-      onNavigate({ screen: 'policies', params: {} });
+      onNavigate({
+        screen: 'policies',
+        params: hasSensitiveSuggestions ? { panel: 'recommendations' } : {},
+      });
     } else {
       onSelectScreen?.('policies');
     }

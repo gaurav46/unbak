@@ -42,6 +42,11 @@ const SECRET_PURPOSES = [
     label: 'Backup / TDE certificate (envelope-encrypted)',
     serverGenerated: false,
   },
+  {
+    value: 'webhook_signing',
+    label: 'Webhook signing secret (envelope-encrypted)',
+    serverGenerated: false,
+  },
 ] as const;
 
 export type SecretPurposeValue = (typeof SECRET_PURPOSES)[number]['value'];
@@ -230,7 +235,11 @@ export function CreateSecretDialog({
                 }
               }}
               placeholder={
-                isServerGenerated ? 'e.g. clinical-token-key' : 'e.g. s3-clinical-backups-cred'
+                isServerGenerated
+                  ? 'e.g. clinical-token-key'
+                  : purpose === 'webhook_signing'
+                    ? 'e.g. pagerduty-hmac-secret'
+                    : 'e.g. s3-clinical-backups-cred'
               }
               className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
             />
@@ -336,7 +345,11 @@ export function CreateSecretDialog({
                       setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
                     }
                   }}
-                  placeholder="Password, access key, or certificate secret"
+                  placeholder={
+                    purpose === 'webhook_signing'
+                      ? 'Shared HMAC-SHA256 signing secret'
+                      : 'Password, access key, or certificate secret'
+                  }
                   className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
                 />
               )

@@ -216,11 +216,17 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   secrets arrive sealed to the server's `ML-KEM-768` public key (`pqc_encrypted_secret`), are
   unwrapped into zeroizing buffers, and are re-encrypted under a fresh 256-bit DEK wrapped by the
   KEK. Plaintext is never returned, logged, or persisted in the metadata store.
+  - `GET /api/keys/metadata` (`keys:read` or `keys:manage`) returns `KeyMetadataResponse`
+    (`{ active_kek_id }`) so clients can discover the server's active KEK identifier without ever
+    exposing raw key bytes.
+  - `POST /api/keys` (`keys:manage`) treats `CreateSecretRequest.kek_id` as optional: when omitted,
+    `null`, or blank, the server defaults to its active KEK ID.
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres
   `FOR UPDATE SKIP LOCKED`), heartbeat renewal, expired-lease reclaim, and idempotent completion.
   - `GET /api/runs` (`catalog:read`) lists persisted runs ordered by `started_at DESC, id DESC` with
-    optional `pipeline_id` and `status` filters and clamped pagination (`limit` default `50` / max
-    `500`, `offset` default `0`).
+    optional `pipeline_id`, `status`, and inclusive UTC `from`/`to` (`started_at`) filters, clamped
+    pagination (`limit` default `50` / max `500`, `offset` default `0`), and pagination metadata
+    (`RunListResponse`: `runs`, `total`, `limit`, `offset`, `has_more`).
   - `RunPartition.error_detail` is sanitized and bounded on persistence via
     [`store::sanitize_error_detail`] (stripping control characters, scrubbing URI userinfo,
     `Bearer`/`Basic` tokens, `unbak_tok_`/`unbak_pqt_` tokens, and credential key-value pairs, and
@@ -267,12 +273,26 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     authenticated data-plane probes and report status via `/api/worker/probes/lease`,
     `/api/worker/probes/{job_id}/progress`, `/api/worker/probes/{job_id}/complete`, and
     `/api/worker/probes/{job_id}/fail` (`runs:execute`).
-  - **Control-plane SSRF policy (`probes::ProbePolicy` & `--probe-allow-private-networks`):**
+  - **Control-plane SSRF policy (`probes::ProbePolicy`, `--probe-allow-private-networks`, & dev-only `--probe-allow-loopback`):**
     unconditionally blocks cloud metadata (`169.254.169.254`/`fd00:ec2::254`), link-local,
-    loopback, unspecified, multicast, broadcast, reserved, and IPv4-mapped/compatible IPv6
-    equivalents; blocks RFC 1918, CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`) by default
-    unless `--probe-allow-private-networks` is set. On `unbak-server`,
-    `--probe-allow-private-networks` governs control-plane pre-flight hostname checks and outbound
-    notification webhooks; live data-plane probe egress is enforced independently on `unbak-worker`.
+    unspecified, multicast, broadcast, reserved, and IPv4-mapped/compatible IPv6 equivalents; blocks
+    loopback (`127.0.0.0/8`, `::1`, `localhost`) by default unless dev-only `--probe-allow-loopback`
+    is set; and blocks RFC 1918, CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`) by default
+    unless `--probe-allow-private-networks` is set. On `unbak-server`, these flags govern
+    control-plane pre-flight hostname checks and outbound notification webhooks; live data-plane
+    probe egress is enforced independently on `unbak-worker`.
+    Pre-flight rejections classify the blocked target via `probes::SsrfBlockKind` to emit targeted
+    deployment-neutral operator remediation hints:
+    - `PrivateNetwork`: advises starting `unbak-server` with `--probe-allow-private-networks` and
+      enabling private-network probes on `unbak-worker` (or setting
+      `probes.allowPrivateNetworks=true` in Helm) to probe private RFC 1918, CGNAT, or IPv6 ULA
+      addresses.
+    - `Loopback`: explains that probing loopback addresses (`localhost`, `127.0.0.0/8`, `::1`) is
+      blocked by security policy and advises starting `unbak-server` with `--probe-allow-loopback`
+      (and enabling loopback probes on `unbak-worker`) for native local development (dev-only),
+      using container service hostnames (`postgres`, `clickhouse`, `minio`) in Docker Compose, or
+      targeting a ClusterIP Service / VPC address in Helm.
+    - `AlwaysBlocked`: explains that probing link-local, cloud metadata, and reserved addresses is
+      unconditionally blocked by control-plane security policy.
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so
   `ui/` generates TypeScript types directly from the server contract.
