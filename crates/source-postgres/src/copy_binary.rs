@@ -213,129 +213,25 @@ pub fn decode_copy_binary(
     config: CopyBinaryConfig,
     cancel: &CancellationToken,
 ) -> PgResult<Vec<RecordBatch>> {
-    let expected_cols = schema.fields().len();
-    if expected_cols == 0 {
-        return Err(PgSourceError::Core(CoreError::data(
-            "decode_copy_binary",
-            "projected schema must contain at least one column",
-        )));
+    if cancel.is_cancelled() {
+        return Err(PgSourceError::Core(CoreError::Cancelled));
     }
 
-    let mut pos = parse_pgcopy_header(bytes)?;
-
-    let mut builders = ColumnBuilders::new(schema)?;
+    let mut decoder = PgCopyStreamDecoder::new(schema, config)?;
     let mut batches = Vec::new();
-    let mut total_rows = 0usize;
-    let mut cumulative_finished_bytes = 0usize;
-    let target_batch_bytes = config.target_batch_bytes.max(1);
 
-    loop {
-        if cancel.is_cancelled() {
-            return Err(PgSourceError::Core(CoreError::Cancelled));
-        }
-        if let Some(limit) = config.max_rows
-            && total_rows >= limit
-        {
+    for chunk in bytes.chunks(MAX_RETAINED_PENDING_CAPACITY) {
+        decoder.push_chunk_cancellable(chunk, &mut batches, cancel)?;
+        if decoder.is_stopped_at_max_rows() {
             break;
-        }
-
-        let tuple_offset = pos;
-        let Some(field_count_usize) =
-            read_tuple_field_count(bytes, &mut pos, total_rows, expected_cols)?
-        else {
-            break;
-        };
-        let _ = field_count_usize;
-
-        if total_rows >= MAX_ROWS_PER_STREAM {
-            return Err(PgSourceError::LimitExceeded {
-                offset: tuple_offset,
-                reason: format!("stream row count exceeded cap ({MAX_ROWS_PER_STREAM})"),
-            });
-        }
-
-        decode_tuple_fields(
-            bytes,
-            &mut pos,
-            expected_cols,
-            total_rows,
-            config.max_field_bytes,
-            &mut builders,
-        )?;
-        check_decoded_cap(
-            cumulative_finished_bytes.saturating_add(builders.estimated_bytes()),
-            config.max_decoded_bytes,
-        )?;
-
-        total_rows = total_rows
-            .checked_add(1)
-            .ok_or_else(|| PgSourceError::LimitExceeded {
-                offset: pos,
-                reason: "row count overflow".to_owned(),
-            })?;
-
-        if builders.estimated_bytes() >= target_batch_bytes {
-            let batch = builders.finish_batch()?;
-            cumulative_finished_bytes = add_finished_batch_bytes(
-                cumulative_finished_bytes,
-                &batch,
-                config.max_decoded_bytes,
-            )?;
-            batches.push(batch);
         }
     }
 
-    if builders.row_count() > 0 {
-        let batch = builders.finish_batch()?;
-        let _ =
-            add_finished_batch_bytes(cumulative_finished_bytes, &batch, config.max_decoded_bytes)?;
-        batches.push(batch);
+    if let Some(last) = decoder.finish()? {
+        batches.push(last);
     }
 
     Ok(batches)
-}
-
-fn read_tuple_field_count(
-    bytes: &[u8],
-    pos: &mut usize,
-    total_rows: usize,
-    expected_cols: usize,
-) -> PgResult<Option<usize>> {
-    let tuple_offset = *pos;
-    let field_count = read_i16_be(bytes, pos, "tuple field count")?;
-    if field_count == -1 {
-        if *pos != bytes.len() {
-            return Err(PgSourceError::MalformedTuple {
-                row_index: total_rows,
-                offset: *pos,
-                reason: "unexpected trailing bytes after PGCOPY EOF trailer".to_owned(),
-            });
-        }
-        return Ok(None);
-    }
-    if field_count < -1 {
-        return Err(PgSourceError::MalformedTuple {
-            row_index: total_rows,
-            offset: tuple_offset,
-            reason: format!("invalid negative tuple field count ({field_count})"),
-        });
-    }
-    let field_count_usize =
-        usize::try_from(field_count).map_err(|_| PgSourceError::MalformedTuple {
-            row_index: total_rows,
-            offset: tuple_offset,
-            reason: "tuple field count conversion failed".to_owned(),
-        })?;
-    if field_count_usize != expected_cols {
-        return Err(PgSourceError::MalformedTuple {
-            row_index: total_rows,
-            offset: tuple_offset,
-            reason: format!(
-                "tuple field count ({field_count_usize}) does not match projected schema column count ({expected_cols})"
-            ),
-        });
-    }
-    Ok(Some(field_count_usize))
 }
 
 fn check_decoded_cap(live_bytes: usize, max_decoded_bytes: Option<usize>) -> PgResult<()> {
@@ -363,67 +259,6 @@ fn add_finished_batch_bytes(
         })?;
     check_decoded_cap(next, max_decoded_bytes)?;
     Ok(next)
-}
-
-fn decode_tuple_fields(
-    bytes: &[u8],
-    pos: &mut usize,
-    expected_cols: usize,
-    row_index: usize,
-    max_field_bytes: usize,
-    builders: &mut ColumnBuilders,
-) -> PgResult<()> {
-    for col_idx in 0..expected_cols {
-        let field_offset = *pos;
-        let field_len = read_i32_be(bytes, pos, "field byte length")?;
-        if field_len == -1 {
-            builders.append_null(col_idx, row_index, field_offset)?;
-            continue;
-        }
-        if field_len < -1 {
-            return Err(PgSourceError::MalformedField {
-                row_index,
-                col_index: col_idx,
-                column: builders.column_name(col_idx).to_owned(),
-                offset: field_offset,
-                reason: format!("invalid negative field length ({field_len})"),
-            });
-        }
-
-        let len_usize = usize::try_from(field_len).map_err(|_| PgSourceError::MalformedField {
-            row_index,
-            col_index: col_idx,
-            column: builders.column_name(col_idx).to_owned(),
-            offset: field_offset,
-            reason: "field length exceeds usize".to_owned(),
-        })?;
-
-        if len_usize > max_field_bytes {
-            return Err(PgSourceError::LimitExceeded {
-                offset: field_offset,
-                reason: format!(
-                    "field byte length ({len_usize}) exceeds max_field_bytes ({max_field_bytes})"
-                ),
-            });
-        }
-
-        let payload_end = pos
-            .checked_add(len_usize)
-            .ok_or(PgSourceError::UnexpectedEof {
-                offset: *pos,
-                reason: "field length addition overflowed buffer bounds",
-            })?;
-        let payload = bytes
-            .get(*pos..payload_end)
-            .ok_or(PgSourceError::UnexpectedEof {
-                offset: *pos,
-                reason: "truncated field payload",
-            })?;
-        *pos = payload_end;
-
-        builders.append_value(col_idx, payload, row_index, field_offset)?;
-    }
-    Ok(())
 }
 
 /// Maximum carry-buffer capacity retained after draining all pending bytes (`64 KiB`).
@@ -1448,51 +1283,6 @@ fn validate_pgcopy_header_prefix(bytes: &[u8]) -> PgResult<usize> {
     }
 
     Ok(ext_len_usize)
-}
-
-fn parse_pgcopy_header(bytes: &[u8]) -> PgResult<usize> {
-    let ext_len_usize = validate_pgcopy_header_prefix(bytes)?;
-    let after_header =
-        PGCOPY_HEADER_LEN
-            .checked_add(ext_len_usize)
-            .ok_or(PgSourceError::InvalidCopyHeader {
-                offset: 15,
-                reason: "header extension offset overflow",
-            })?;
-    if bytes.get(PGCOPY_HEADER_LEN..after_header).is_none() {
-        return Err(PgSourceError::UnexpectedEof {
-            offset: PGCOPY_HEADER_LEN,
-            reason: "truncated PGCOPY header extension area",
-        });
-    }
-
-    Ok(after_header)
-}
-
-fn read_i16_be(bytes: &[u8], pos: &mut usize, what: &'static str) -> PgResult<i16> {
-    let end = pos.checked_add(2).ok_or(PgSourceError::UnexpectedEof {
-        offset: *pos,
-        reason: what,
-    })?;
-    let slice = bytes.get(*pos..end).ok_or(PgSourceError::UnexpectedEof {
-        offset: *pos,
-        reason: what,
-    })?;
-    *pos = end;
-    Ok(i16::from_be_bytes([slice[0], slice[1]]))
-}
-
-fn read_i32_be(bytes: &[u8], pos: &mut usize, what: &'static str) -> PgResult<i32> {
-    let end = pos.checked_add(4).ok_or(PgSourceError::UnexpectedEof {
-        offset: *pos,
-        reason: what,
-    })?;
-    let slice = bytes.get(*pos..end).ok_or(PgSourceError::UnexpectedEof {
-        offset: *pos,
-        reason: what,
-    })?;
-    *pos = end;
-    Ok(i32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 enum ColumnBuilder {
@@ -2652,8 +2442,14 @@ mod tests {
         ));
 
         // 2. Header errors: short buffer, ext_len > cap, truncated ext, valid non-empty ext.
+        let uncanceled = CancellationToken::new();
         assert!(matches!(
-            parse_pgcopy_header(b"PGCOPY"),
+            decode_copy_binary(
+                b"PGCOPY",
+                &simple_schema,
+                CopyBinaryConfig::default(),
+                &uncanceled
+            ),
             Err(PgSourceError::UnexpectedEof { .. })
         ));
         let mut huge_ext = Vec::new();
@@ -2663,7 +2459,12 @@ mod tests {
             &(u32::try_from(MAX_HEADER_EXTENSION_BYTES).unwrap() + 1).to_be_bytes(),
         );
         assert!(matches!(
-            parse_pgcopy_header(&huge_ext),
+            decode_copy_binary(
+                &huge_ext,
+                &simple_schema,
+                CopyBinaryConfig::default(),
+                &uncanceled
+            ),
             Err(PgSourceError::LimitExceeded { .. })
         ));
         let mut trunc_ext = Vec::new();
@@ -2672,7 +2473,12 @@ mod tests {
         trunc_ext.extend_from_slice(&16_u32.to_be_bytes());
         trunc_ext.extend_from_slice(&[0u8; 4]);
         assert!(matches!(
-            parse_pgcopy_header(&trunc_ext),
+            decode_copy_binary(
+                &trunc_ext,
+                &simple_schema,
+                CopyBinaryConfig::default(),
+                &uncanceled
+            ),
             Err(PgSourceError::UnexpectedEof { .. })
         ));
         let mut ok_ext = Vec::new();
@@ -2680,7 +2486,17 @@ mod tests {
         ok_ext.extend_from_slice(&0_u32.to_be_bytes());
         ok_ext.extend_from_slice(&4_u32.to_be_bytes());
         ok_ext.extend_from_slice(b"EXT!");
-        assert_eq!(parse_pgcopy_header(&ok_ext).expect("valid ext"), 23);
+        ok_ext.extend_from_slice(&(-1_i16).to_be_bytes());
+        assert_eq!(
+            decode_copy_binary(
+                &ok_ext,
+                &simple_schema,
+                CopyBinaryConfig::default(),
+                &uncanceled
+            )
+            .expect("valid ext"),
+            Vec::<RecordBatch>::new()
+        );
     }
 
     #[test]
