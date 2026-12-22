@@ -49,6 +49,17 @@ describe('KeysSecretsScreen', () => {
     expect(rotateBtn).toBeDisabled();
     expect(rotateBtn).toHaveAttribute('title', 'Rotating keys requires the Admin role.');
     expect(rotateBtn).toHaveAccessibleDescription('Rotating keys requires the Admin role.');
+
+    const editBtn = screen.getByRole('button', { name: /edit secret patient-token-key/i });
+    expect(editBtn).toBeDisabled();
+    expect(editBtn).toHaveAttribute('title', 'Editing keys and secrets requires the Admin role.');
+
+    const deleteBtn = screen.getByRole('button', { name: /delete secret patient-token-key/i });
+    expect(deleteBtn).toBeDisabled();
+    expect(deleteBtn).toHaveAttribute(
+      'title',
+      'Deleting keys and secrets requires the Admin role.',
+    );
   });
 
   it('lets admin generate tokenization keys, create envelope-encrypted secrets, and rotate with join-continuity warning', async () => {
@@ -339,5 +350,116 @@ describe('KeysSecretsScreen', () => {
     expect(statusRegion).toHaveTextContent(
       new RegExp(`copied secret id for "api-automation-key" \\(${createdId}\\)`, 'i'),
     );
+  });
+
+  it('renders Used By chips, edits credentials with ML-KEM-768, renames tokenization keys, shows Rotate impact, and enforces safe Delete', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'keys');
+
+    // Wait for table to render with Used By column and chips from mock connections.
+    expect(await screen.findByText('s3-clinical-backups-cred')).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: /used by/i })).toBeInTheDocument();
+    expect(screen.getByText(/conn: clinical-backups-s3/i)).toBeInTheDocument();
+    expect(screen.getAllByText('Unused').length).toBeGreaterThanOrEqual(2);
+
+    // 1. Rotate modal lists dependent resources for a referenced credential.
+    await user.click(screen.getByRole('button', { name: /rotate key s3-clinical-backups-cred/i }));
+    const rotateDialog = await screen.findByRole('dialog');
+    expect(within(rotateDialog).getByText(/dependent resources \(1\)/i)).toBeInTheDocument();
+    expect(within(rotateDialog).getByText(/conn: clinical-backups-s3/i)).toBeInTheDocument();
+    await user.click(within(rotateDialog).getByRole('button', { name: /cancel/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    // 2. Delete modal on a referenced secret warns and blocks deletion.
+    await user.click(
+      screen.getByRole('button', { name: /delete secret s3-clinical-backups-cred/i }),
+    );
+    const blockedDeleteDialog = await screen.findByRole('dialog');
+    expect(
+      within(blockedDeleteDialog).getByText(/cannot delete secret while referenced/i),
+    ).toBeInTheDocument();
+    expect(within(blockedDeleteDialog).getByText(/conn: clinical-backups-s3/i)).toBeInTheDocument();
+    expect(
+      within(blockedDeleteDialog).queryByRole('button', { name: /delete secret/i }),
+    ).not.toBeInTheDocument();
+    await user.click(within(blockedDeleteDialog).getByRole('button', { name: /close/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    // 3. Edit credential in place with ML-KEM-768 encapsulation; plaintext must never leak.
+    await user.click(screen.getByRole('button', { name: /edit secret s3-clinical-backups-cred/i }));
+    const editDialog = await screen.findByRole('dialog');
+    expect(within(editDialog).getByText(/used by 1 connection/i)).toBeInTheDocument();
+    expect(within(editDialog).getByText(/sealed in browser with ml-kem-768/i)).toBeInTheDocument();
+
+    const secretInput = within(editDialog).getByLabelText(/new secret value/i);
+    await user.type(secretInput, 'rotated-synthetic-db-secret-99');
+    await user.type(
+      within(editDialog).getByLabelText(/update reason/i),
+      'Quarterly database password rotation',
+    );
+    await user.click(within(editDialog).getByRole('button', { name: /save & encrypt/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByText(/rotated-synthetic-db-secret-99/)).not.toBeInTheDocument();
+    expect(screen.getByTestId('keys-status-region')).toHaveTextContent(
+      /updated "s3-clinical-backups-cred" to v2/i,
+    );
+
+    // 4. Policy-referenced tokenization key blocks delete and shows Policy chip.
+    await user.click(screen.getByRole('button', { name: /delete secret member-token-key/i }));
+    const policyBlockedDialog = await screen.findByRole('dialog');
+    expect(
+      within(policyBlockedDialog).getByText(/cannot delete secret while referenced/i),
+    ).toBeInTheDocument();
+    expect(within(policyBlockedDialog).getByText(/policy:/i)).toBeInTheDocument();
+    await user.click(within(policyBlockedDialog).getByRole('button', { name: /close/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    // 5. Create an unreferenced tokenization key, rename it (password input omitted), and delete it.
+    await user.click(screen.getByRole('button', { name: /new key \/ secret/i }));
+    const createDialog = await screen.findByRole('dialog');
+    await user.type(within(createDialog).getByLabelText(/secret name/i), 'scratch-token-key');
+    await user.click(within(createDialog).getByRole('button', { name: /generate key/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(await screen.findByText('scratch-token-key')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /edit secret scratch-token-key/i }));
+    const renameDialog = await screen.findByRole('dialog');
+    expect(within(renameDialog).queryByLabelText(/new secret value/i)).not.toBeInTheDocument();
+    const nameInput = within(renameDialog).getByLabelText(/secret name/i);
+    await user.clear(nameInput);
+    await user.type(nameInput, 'scratch-token-key-v2');
+    await user.type(within(renameDialog).getByLabelText(/update reason/i), 'Naming cleanup');
+    await user.click(within(renameDialog).getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(await screen.findByText('scratch-token-key-v2')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /delete secret scratch-token-key-v2/i }));
+    const deleteDialog = await screen.findByRole('dialog');
+    expect(within(deleteDialog).getByText(/confirm permanent deletion/i)).toBeInTheDocument();
+    await user.click(within(deleteDialog).getByRole('button', { name: /^delete secret$/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('keys-status-region')).toHaveTextContent(
+      /deleted "scratch-token-key-v2"/i,
+    );
+    await waitFor(() => {
+      expect(screen.queryByText('scratch-token-key-v2')).not.toBeInTheDocument();
+    });
   });
 });

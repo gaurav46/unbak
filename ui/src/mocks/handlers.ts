@@ -73,6 +73,7 @@ import type {
   Run,
   RunPartition,
   SecretRef,
+  SecretUsageRef,
   StartRunRequest,
   TestConnectionRequest,
   TestSinkRequest,
@@ -84,6 +85,7 @@ import type {
   UpdatePipelineScheduleRequest,
   UpdatePolicyRequest,
   UpdateRoleRequest,
+  UpdateSecretRequest,
   UpdateSinkRequest,
   UpdateUserRequest,
   UserProfile,
@@ -310,6 +312,8 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   role_updated: 'users',
   role_deleted: 'users',
   key_created: 'keys',
+  key_updated: 'keys',
+  key_deleted: 'keys',
   key_rotated: 'keys',
   pqc_keys_rotated: 'security',
   notification_channel_created: 'security',
@@ -317,6 +321,57 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   notification_channel_deleted: 'security',
   notification_delivery_recorded: 'security',
 };
+
+function computeMockSecretUsedBy(secretId: string): SecretUsageRef[] {
+  const secret = state.secrets.find((s) => s.id === secretId);
+  const refs: SecretUsageRef[] = [
+    ...state.connections
+      .filter((conn) => conn.secret_id === secretId)
+      .map((conn) => ({
+        resource_kind: 'connection',
+        resource_id: conn.id,
+        resource_name: conn.name,
+      })),
+    ...state.sinks
+      .filter((sink) => sink.secret_id === secretId)
+      .map((sink) => ({
+        resource_kind: 'sink',
+        resource_id: sink.id,
+        resource_name: sink.name,
+      })),
+    ...state.notificationChannels
+      .filter((ch) => ch.secret_id === secretId)
+      .map((ch) => ({
+        resource_kind: 'notification_channel',
+        resource_id: ch.id,
+        resource_name: ch.name,
+      })),
+  ];
+  if (secret) {
+    const seenPolicies = new Set<string>();
+    for (const pv of state.policyVersions) {
+      const referencesKey = pv.definition.tables.some((t) =>
+        t.columns.some((c) => c.key_name === secret.name),
+      );
+      if (referencesKey && !seenPolicies.has(pv.policy_id)) {
+        seenPolicies.add(pv.policy_id);
+        const policy = state.policies.find((p) => p.id === pv.policy_id);
+        refs.push({
+          resource_kind: 'policy',
+          resource_id: pv.policy_id,
+          resource_name: policy?.name ?? pv.policy_id,
+        });
+      }
+    }
+  }
+  refs.sort(
+    (a, b) =>
+      a.resource_kind.localeCompare(b.resource_kind) ||
+      a.resource_name.localeCompare(b.resource_name) ||
+      a.resource_id.localeCompare(b.resource_id),
+  );
+  return refs;
+}
 
 function emitMockEvent(
   caller: UserProfile,
@@ -3078,7 +3133,10 @@ export const handlers: HttpHandler[] = [
   }),
   route('get', '/keys', ({ caller }) => {
     requirePermission(caller, 'keys:read');
-    return state.secrets;
+    return state.secrets.map((secret) => ({
+      ...secret,
+      used_by: computeMockSecretUsedBy(secret.id),
+    }));
   }),
   route(
     'post',
@@ -3141,6 +3199,7 @@ export const handlers: HttpHandler[] = [
         created_by: caller.id,
         created_at: new Date().toISOString(),
         rotated_at: null,
+        used_by: [],
       };
       state.secrets.push(created);
       await appendMockAuditEntry(state, {
@@ -3198,7 +3257,134 @@ export const handlers: HttpHandler[] = [
       summary: `${caller.username} rotated envelope key "${secret.name}" to v${secret.version}`,
       severity: 'warning',
     });
-    return { ...secret };
+    return { ...secret, used_by: computeMockSecretUsedBy(secret.id) };
+  }),
+  route('patch', '/keys/{id}', async ({ request, params, caller }) => {
+    requirePermission(caller, 'keys:manage');
+    const body = await jsonBody<UpdateSecretRequest>(request);
+    const reason = body.reason?.trim() ?? '';
+    if (!reason) {
+      throw validation('reason must be non-empty');
+    }
+    const nextName = body.name != null ? body.name.trim() : null;
+    if (body.name != null && !nextName) {
+      throw validation('secret name must be non-empty');
+    }
+    const nextKekId = body.kek_id != null ? body.kek_id.trim() : null;
+    if (body.kek_id != null && !nextKekId) {
+      throw validation('kek_id must be non-empty when provided');
+    }
+    if (!nextName && !nextKekId && body.pqc_encrypted_secret == null) {
+      throw validation('at least one of name, kek_id, or pqc_encrypted_secret must be provided');
+    }
+    const secret = state.secrets.find((s) => s.id === params.id);
+    if (!secret) throw notFound('secret', params.id ?? '');
+    if (nextName && state.secrets.some((s) => s.id !== secret.id && s.name === nextName)) {
+      throw conflict(`secret "${nextName}" already exists`);
+    }
+    if (nextName && nextName !== secret.name) {
+      const policyRefs = computeMockSecretUsedBy(secret.id).filter(
+        (u) => u.resource_kind === 'policy',
+      );
+      if (policyRefs.length > 0) {
+        const names = policyRefs.map((u) => `policy: ${u.resource_name}`).join(', ');
+        throw conflict(`secret "${secret.name}" is referenced by ${names} and cannot be renamed`);
+      }
+    }
+    let valueUpdated = false;
+    if (body.pqc_encrypted_secret != null) {
+      if (
+        secret.purpose === 'tokenization' ||
+        secret.purpose === 'date_shift' ||
+        secret.purpose === 'fake_seed' ||
+        secret.purpose === 'audit_signing' ||
+        secret.purpose === 'token_signing' ||
+        secret.purpose === 'credential_kem'
+      ) {
+        throw validation(
+          `secret purpose "${secret.purpose}" is server-generated and does not accept uploaded secret values; use rotate for KEK re-wrapping or update only the logical name`,
+        );
+      }
+      const { password: plaintext } = await resolvePasswordInput(
+        `keys.update:${secret.id}:${secret.purpose}`,
+        body.pqc_encrypted_secret,
+        null,
+      );
+      if (!plaintext) {
+        throw validation('decrypted secret value must be non-empty');
+      }
+      valueUpdated = true;
+    }
+    const previousName = secret.name;
+    const kekChanged = nextKekId != null && nextKekId !== secret.kek_id;
+    if (nextName) {
+      secret.name = nextName;
+    }
+    if (valueUpdated || kekChanged) {
+      if (nextKekId) {
+        secret.kek_id = nextKekId;
+      }
+      secret.version += 1;
+      secret.rotated_at = new Date().toISOString();
+    }
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'key.update',
+      resource_kind: 'secret',
+      resource_id: secret.id,
+      metadata: {
+        name: secret.name,
+        previous_name: previousName !== secret.name ? previousName : null,
+        purpose: secret.purpose,
+        kek_id: secret.kek_id,
+        version: secret.version,
+        value_updated: valueUpdated,
+        reason,
+      },
+    });
+    emitMockEvent(caller, {
+      kind: 'key_updated',
+      resourceKind: 'secret',
+      resourceId: secret.id,
+      summary: `${caller.username} updated envelope key "${secret.name}" (v${secret.version})`,
+      severity: 'info',
+    });
+    return { ...secret, used_by: computeMockSecretUsedBy(secret.id) };
+  }),
+  route('delete', '/keys/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'keys:manage');
+    const id = params.id ?? '';
+    const idx = state.secrets.findIndex((s) => s.id === id);
+    if (idx < 0) throw notFound('secret', id);
+    const existing = state.secrets[idx]!;
+    const usedBy = computeMockSecretUsedBy(id);
+    if (usedBy.length > 0) {
+      const refs = usedBy.map((u) => `${u.resource_kind}: ${u.resource_name}`).join(', ');
+      throw conflict(`secret "${existing.name}" is referenced by ${refs} and cannot be deleted`);
+    }
+    state.secrets.splice(idx, 1);
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'key.delete',
+      resource_kind: 'secret',
+      resource_id: id,
+      metadata: {
+        name: existing.name,
+        purpose: existing.purpose,
+        kek_id: existing.kek_id,
+        version: existing.version,
+      },
+    });
+    emitMockEvent(caller, {
+      kind: 'key_deleted',
+      resourceKind: 'secret',
+      resourceId: id,
+      summary: `${caller.username} deleted envelope key ${id}`,
+      severity: 'warning',
+    });
+    return { secret_id: id, deleted: true };
   }),
   route('get', '/connections/{id}/discovery-jobs', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');

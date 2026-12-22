@@ -942,6 +942,17 @@ pub struct LogoutResponse {
     pub logged_out: bool,
 }
 
+/// Resource referencing an envelope-encrypted secret (computed on read; never contains plaintext).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecretUsageRef {
+    /// Dependent resource kind (`"connection"` or `"sink"`).
+    pub resource_kind: String,
+    /// Dependent resource identifier.
+    pub resource_id: Uuid,
+    /// Dependent resource human-readable name.
+    pub resource_name: String,
+}
+
 /// Envelope-encrypted secret reference returned by APIs (ADR 0008 — NEVER contains plaintext).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SecretRef {
@@ -963,6 +974,9 @@ pub struct SecretRef {
     pub created_at: Timestamp,
     /// Last rotation timestamp, if rotated.
     pub rotated_at: Option<Timestamp>,
+    /// Dependent connections and sinks currently referencing this secret.
+    #[serde(default)]
+    pub used_by: Vec<SecretUsageRef>,
 }
 
 /// Non-sensitive KEK metadata returned by `GET /api/keys/metadata` (ADR 0008).
@@ -1018,6 +1032,52 @@ impl fmt::Debug for CreateSecretRequest {
             )
             .finish()
     }
+}
+
+/// Request body for `PATCH /api/keys/{id}` to update a secret's logical name, KEK, or credential value.
+///
+/// Custom [`fmt::Debug`] redacts `pqc_encrypted_secret` payload bytes (ADR 0008).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct UpdateSecretRequest {
+    /// Optional updated logical secret name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional target KEK identifier used to wrap the DEK.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kek_id: Option<String>,
+    /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated replacement credential sealed in
+    /// the browser against `GET /api/crypto/pqc-keys` (`credential_kem`) using a single-use
+    /// challenge from `POST /api/crypto/pqc-challenge` with AAD
+    /// `keys.update:<secret_id>:<purpose>:<challenge>`.
+    ///
+    /// Rejected for server-generated key purposes (`tokenization`, `date_shift`, `fake_seed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_encrypted_secret: Option<PqcEncryptedEnvelope>,
+    /// Human-readable audit reason for this update.
+    pub reason: String,
+}
+
+impl fmt::Debug for UpdateSecretRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateSecretRequest")
+            .field("name", &self.name)
+            .field("kek_id", &self.kek_id)
+            .field(
+                "pqc_encrypted_secret",
+                &self.pqc_encrypted_secret.as_ref().map(|e| &e.key_id),
+            )
+            .field("reason", &self.reason)
+            .finish()
+    }
+}
+
+/// Response returned by `DELETE /api/keys/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteSecretResponse {
+    /// Deleted secret ID.
+    pub secret_id: Uuid,
+    /// Always `true`.
+    pub deleted: bool,
 }
 
 /// Request body for `POST /api/keys/{id}/rotate`.

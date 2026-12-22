@@ -5082,3 +5082,291 @@ async fn connection_credential_keys_endpoint_enforces_rbac_and_filters_by_purpos
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn secrets_usage_refs_in_place_pqc_update_replay_rejection_and_safe_delete() {
+    use base64::Engine as _;
+
+    let h = setup_harness().await;
+
+    // Fetch active ML-KEM-768 public key.
+    let (st, pqc_keys) = send_json(&h.app, Method::GET, "/api/crypto/pqc-keys", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let kem_key_id = pqc_keys["credential_kem"]["key_id"]
+        .as_str()
+        .expect("kem key_id");
+    let kem_pk_bytes = base64::engine::general_purpose::STANDARD
+        .decode(
+            pqc_keys["credential_kem"]["public_key_b64"]
+                .as_str()
+                .expect("kem public_key_b64"),
+        )
+        .expect("decode kem pk");
+
+    // 1. Create a connection_credential secret and a tokenization key.
+    let (st, ch1) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/crypto/pqc-challenge",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let challenge_1 = ch1["challenge"].as_str().expect("ch1");
+    let mut create_env = unbak_keys::encapsulate_seal(
+        &kem_pk_bytes,
+        kem_key_id,
+        format!("keys.create:pg-claims-cred:connection_credential:{challenge_1}").as_bytes(),
+        b"synthetic-initial-db-secret-01",
+    )
+    .expect("seal create");
+    create_env.challenge = Some(challenge_1.to_owned());
+
+    let (st, cred_secret) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "pg-claims-cred",
+            "purpose": "connection_credential",
+            "kek_id": "kek-primary-2026",
+            "pqc_encrypted_secret": create_env,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let cred_id = cred_secret["id"].as_str().expect("cred id");
+    assert_eq!(cred_secret["used_by"], json!([]));
+
+    let (st, token_secret) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "member-token-key",
+            "purpose": "tokenization",
+            "kek_id": "kek-primary-2026",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let token_id = token_secret["id"].as_str().expect("token id");
+
+    // 2. Attach cred_id to a connection and a sink; verify GET /api/keys returns both in used_by.
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "pg-claims-prod",
+            "kind": "postgres",
+            "config": { "host": "pg.example.invalid", "port": 5432, "database": "claims" },
+            "secret_id": cred_id,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id = conn["id"].as_str().expect("conn id");
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "clickhouse-analytics",
+            "kind": "clickhouse",
+            "config": { "url": "http://clickhouse.example.invalid:8123", "database": "analytics" },
+            "secret_id": cred_id,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id = sink["id"].as_str().expect("sink id");
+
+    let (st, keys_list) =
+        send_json(&h.app, Method::GET, "/api/keys", Some(&h.admin_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let keys_arr = keys_list.as_array().expect("keys array");
+    let cred_item = keys_arr
+        .iter()
+        .find(|k| k["id"] == cred_id)
+        .expect("cred in list");
+    assert_eq!(
+        cred_item["used_by"],
+        json!([
+            { "resource_kind": "connection", "resource_id": conn_id, "resource_name": "pg-claims-prod" },
+            { "resource_kind": "sink", "resource_id": sink_id, "resource_name": "clickhouse-analytics" }
+        ])
+    );
+    let token_item = keys_arr
+        .iter()
+        .find(|k| k["id"] == token_id)
+        .expect("token in list");
+    assert_eq!(token_item["used_by"], json!([]));
+
+    // 3. RBAC: Approver (keys:read only) cannot PATCH or DELETE /api/keys/{id}.
+    let (st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/keys/{cred_id}"),
+        Some(&h.approver_tok),
+        Some(json!({ "name": "forbidden-rename", "reason": "attempt" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/keys/{token_id}"),
+        Some(&h.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 4. PATCH /api/keys/{id} with valid ML-KEM-768 envelope updates value, increments version, sets rotated_at, logs key.update.
+    let updated_plaintext = "synthetic-rotated-db-secret-02";
+    let (st, ch2) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/crypto/pqc-challenge",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let challenge_2 = ch2["challenge"].as_str().expect("ch2");
+    let mut update_env = unbak_keys::encapsulate_seal(
+        &kem_pk_bytes,
+        kem_key_id,
+        format!("keys.update:{cred_id}:connection_credential:{challenge_2}").as_bytes(),
+        updated_plaintext.as_bytes(),
+    )
+    .expect("seal update");
+    update_env.challenge = Some(challenge_2.to_owned());
+
+    let (st, updated_cred) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/keys/{cred_id}"),
+        Some(&h.admin_tok),
+        Some(json!({
+            "pqc_encrypted_secret": update_env,
+            "reason": "Quarterly password rotation",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "patch failed: {updated_cred}");
+    assert_eq!(updated_cred["version"], 2);
+    assert!(updated_cred["rotated_at"].is_string());
+    assert!(!updated_cred.to_string().contains(updated_plaintext));
+    assert_eq!(updated_cred["used_by"].as_array().unwrap().len(), 2);
+
+    // 5. Replaying the exact same single-use PQC challenge must fail (422).
+    let (st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/keys/{cred_id}"),
+        Some(&h.admin_tok),
+        Some(json!({
+            "pqc_encrypted_secret": update_env,
+            "reason": "Replay attempt",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 6. Reject pqc_encrypted_secret on server-generated purpose (tokenization), but allow logical rename.
+    let (st, ch3) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/crypto/pqc-challenge",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let challenge_3 = ch3["challenge"].as_str().expect("ch3");
+    let mut forbidden_env = unbak_keys::encapsulate_seal(
+        &kem_pk_bytes,
+        kem_key_id,
+        format!("keys.update:{token_id}:tokenization:{challenge_3}").as_bytes(),
+        b"should-be-rejected",
+    )
+    .expect("seal token");
+    forbidden_env.challenge = Some(challenge_3.to_owned());
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/keys/{token_id}"),
+        Some(&h.admin_tok),
+        Some(json!({
+            "pqc_encrypted_secret": forbidden_env,
+            "reason": "Attempt upload on tokenization key",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st, renamed_token) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/keys/{token_id}"),
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "member-token-key-renamed",
+            "reason": "Standardize key naming",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(renamed_token["name"], "member-token-key-renamed");
+    assert_eq!(renamed_token["version"], 1);
+
+    // 7. DELETE /api/keys/{id} returns 409 Conflict with dependent resource names when referenced.
+    let (st, conflict_body) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/keys/{cred_id}"),
+        Some(&h.admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let conflict_msg = conflict_body["error"]["message"]
+        .as_str()
+        .expect("conflict message");
+    assert!(conflict_msg.contains("pg-claims-prod"), "{conflict_msg}");
+    assert!(
+        conflict_msg.contains("clickhouse-analytics"),
+        "{conflict_msg}"
+    );
+
+    // 8. DELETE /api/keys/{id} succeeds for unreferenced secret and records key.delete audit event.
+    let (st, deleted_body) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/keys/{token_id}"),
+        Some(&h.admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(deleted_body["secret_id"], token_id);
+    assert_eq!(deleted_body["deleted"], true);
+
+    // Verify audit log contains signed key.update and key.delete events and zero plaintext.
+    let (st, audit) = send_json(&h.app, Method::GET, "/api/audit", Some(&h.admin_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let audit_str = audit.to_string();
+    assert!(!audit_str.contains(updated_plaintext));
+    let entries = audit["entries"].as_array().expect("audit entries");
+    assert!(entries.iter().any(|e| e["action"] == "key.update"));
+    assert!(entries.iter().any(|e| e["action"] == "key.delete"));
+}

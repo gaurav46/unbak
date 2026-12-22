@@ -115,9 +115,12 @@ export type PqcKeySummary = Schemas['PqcKeySummary'];
 export type PqcPublicKeysResponse = Schemas['PqcPublicKeysResponse'];
 export type RotatePqcKeysRequest = Schemas['RotatePqcKeysRequest'];
 
+export type SecretUsageRef = Schemas['SecretUsageRef'];
 export type SecretRef = Schemas['SecretRef'];
 export type KeyMetadataResponse = Schemas['KeyMetadataResponse'];
 export type CreateSecretRequest = Schemas['CreateSecretRequest'];
+export type UpdateSecretRequest = Schemas['UpdateSecretRequest'];
+export type DeleteSecretResponse = Schemas['DeleteSecretResponse'];
 export type RotateSecretRequest = Schemas['RotateSecretRequest'];
 
 export type AuditEntry = Schemas['AuditEntry'];

@@ -207,6 +207,8 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'role_deleted':
       return [opTarget(['roles']), opTarget(['users']), auditTarget()];
     case 'key_created':
+    case 'key_updated':
+    case 'key_deleted':
     case 'key_rotated':
       return [opTarget(['keys']), auditTarget()];
     case 'pqc_keys_rotated':

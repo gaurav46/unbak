@@ -659,6 +659,7 @@ function initialSecrets(): SecretRef[] {
       created_by: adminId,
       created_at: '2026-11-01T09:15:00Z',
       rotated_at: null,
+      used_by: [],
     },
     {
       id: SECRET_MEMBER_TOKEN,
@@ -670,6 +671,7 @@ function initialSecrets(): SecretRef[] {
       created_by: adminId,
       created_at: '2026-11-01T09:20:00Z',
       rotated_at: '2026-11-28T14:00:00Z',
+      used_by: [],
     },
     {
       id: SECRET_S3_CLINICAL,
@@ -681,6 +683,7 @@ function initialSecrets(): SecretRef[] {
       created_by: adminId,
       created_at: '2026-11-02T09:45:00Z',
       rotated_at: null,
+      used_by: [],
     },
     {
       id: SECRET_PG_CLAIMS,
@@ -692,6 +695,7 @@ function initialSecrets(): SecretRef[] {
       created_by: adminId,
       created_at: '2026-11-02T09:50:00Z',
       rotated_at: null,
+      used_by: [],
     },
     {
       id: SECRET_CLICKHOUSE_INGEST,
@@ -703,6 +707,7 @@ function initialSecrets(): SecretRef[] {
       created_by: adminId,
       created_at: '2026-11-03T09:00:00Z',
       rotated_at: null,
+      used_by: [],
     },
     {
       id: SECRET_PAGERDUTY_WEBHOOK,
@@ -714,6 +719,7 @@ function initialSecrets(): SecretRef[] {
       created_by: adminId,
       created_at: '2026-11-04T10:15:00Z',
       rotated_at: null,
+      used_by: [],
     },
   ];
 }
@@ -725,7 +731,7 @@ function initialConnections(): Connection[] {
       name: 'clinical-backups-s3',
       kind: 'mssql-bak',
       config: { uri: 's3://synthetic-backups/mssql/clinical/' },
-      secret_id: null,
+      secret_id: SECRET_S3_CLINICAL,
       created_by: OPERATOR,
       created_at: '2026-11-02T10:00:00Z',
     },

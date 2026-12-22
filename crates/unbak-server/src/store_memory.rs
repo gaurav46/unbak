@@ -56,26 +56,26 @@ use crate::models::{
     CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
     CreateSecretRequest, CreateSinkRequest, DeleteClassificationRulePackResponse,
     DeleteConnectionResponse, DeleteNotificationChannelResponse, DeletePipelineResponse,
-    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
-    DocEntry, DocObjectKind, DriftPolicy, DryRunResponse, EntityType, FailDiscoveryJobRequest,
-    FailPartitionRequest, FailProbeJobRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob,
-    LeasedProbeJob, LineageEdge, LogoutResponse, NotificationChannel, NotificationDelivery,
-    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline,
-    PipelineScheduleStatus, PlannedReadMode, Policy, PolicyDecisionResponse, PolicyEnvironment,
-    PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus,
-    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
-    ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
-    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, RulePack, Run, RunPartition, RunStatus, ScheduledTickOutcome,
-    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest,
-    UserProfile,
+    DeleteRoleResponse, DeleteSecretResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob,
+    DiscoveryJobStatus, DocEntry, DocObjectKind, DriftPolicy, DryRunResponse, EntityType,
+    FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest,
+    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob, LeasedProbeJob, LineageEdge,
+    LogoutResponse, NotificationChannel, NotificationDelivery, PartitionStatus, Permission,
+    PermissionEffect, PermissionOverride, Pipeline, PipelineScheduleStatus, PlannedReadMode,
+    Policy, PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion,
+    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
+    ProbeStepResult, ProbeStepStatus, ReportProbeProgressRequest, ReportedLineageEdge,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition, RunStatus,
+    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    SecretRef, SecretUsageRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus,
+    TargetMode, UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::store::{
@@ -91,14 +91,14 @@ use crate::store::{
     builtin_classification_rule_packs, compute_schema_drift, extract_secret_target_binding,
     format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
     is_allowed_credential_secret_purpose_for_target, is_builtin_rule_pack_id,
-    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
-    sanitize_error_detail, sanitize_text_bounded_bytes, target_endpoint_changed,
-    validate_api_token_request, validate_connection_config, validate_custom_rule_pack,
-    validate_notification_channel_name, validate_notification_environments,
-    validate_notification_events, validate_notification_pipeline_ids,
-    validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
-    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
-    validate_username,
+    is_server_generated_secret_purpose, policy_definition_references_change,
+    reject_credential_keys_in_config, render_duckdb_views_sql, sanitize_error_detail,
+    sanitize_text_bounded_bytes, target_endpoint_changed, validate_api_token_request,
+    validate_connection_config, validate_custom_rule_pack, validate_notification_channel_name,
+    validate_notification_environments, validate_notification_events,
+    validate_notification_pipeline_ids, validate_notification_webhook_url,
+    validate_object_store_url, validate_password_strength, validate_policy_definition,
+    validate_policy_definition_with_lookup, validate_role_slug, validate_username,
 };
 
 fn validate_credential_secret_reference(
@@ -205,6 +205,96 @@ fn record_secret_target_binding(
     if let (Some(stored), Some(binding)) = (guard.secrets.get_mut(&secret_id), target_binding) {
         stored.bound_target = Some(binding);
     }
+}
+
+fn policy_versions_referencing_key_name(guard: &StoreInner, key_name: &str) -> Vec<SecretUsageRef> {
+    let mut seen_policies = BTreeSet::new();
+    let mut refs = Vec::new();
+    for ((policy_id, _version), pv) in &guard.policy_versions {
+        let references_key = pv.definition.tables.iter().any(|t| {
+            t.columns
+                .iter()
+                .any(|c| c.key_name.as_deref() == Some(key_name))
+        });
+        if references_key && seen_policies.insert(*policy_id) {
+            let name = guard
+                .policies
+                .get(policy_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| policy_id.to_string());
+            refs.push(SecretUsageRef {
+                resource_kind: "policy".to_owned(),
+                resource_id: *policy_id,
+                resource_name: name,
+            });
+        }
+    }
+    refs
+}
+
+fn compute_secret_used_by(guard: &StoreInner, secret_id: Uuid) -> Vec<SecretUsageRef> {
+    let mut refs: Vec<SecretUsageRef> = guard
+        .connections
+        .values()
+        .filter(|conn| conn.secret_id == Some(secret_id))
+        .map(|conn| SecretUsageRef {
+            resource_kind: "connection".to_owned(),
+            resource_id: conn.id,
+            resource_name: conn.name.clone(),
+        })
+        .chain(
+            guard
+                .sinks
+                .values()
+                .filter(|sink| sink.secret_id == Some(secret_id))
+                .map(|sink| SecretUsageRef {
+                    resource_kind: "sink".to_owned(),
+                    resource_id: sink.id,
+                    resource_name: sink.name.clone(),
+                }),
+        )
+        .chain(
+            guard
+                .notification_channels
+                .values()
+                .filter(|ch| ch.secret_id == Some(secret_id))
+                .map(|ch| SecretUsageRef {
+                    resource_kind: "notification_channel".to_owned(),
+                    resource_id: ch.id,
+                    resource_name: ch.name.clone(),
+                }),
+        )
+        .chain(
+            guard
+                .probe_jobs
+                .values()
+                .filter(|entry| {
+                    entry.target.secret_id == Some(secret_id)
+                        && matches!(
+                            entry.job.status,
+                            ProbeJobStatus::Pending | ProbeJobStatus::Leased
+                        )
+                })
+                .map(|entry| SecretUsageRef {
+                    resource_kind: "probe_job".to_owned(),
+                    resource_id: entry.job.id,
+                    resource_name: format!("{} ({})", entry.target.connector_kind, entry.job.id),
+                }),
+        )
+        .collect();
+    if let Some(stored) = guard.secrets.get(&secret_id) {
+        refs.extend(policy_versions_referencing_key_name(
+            guard,
+            &stored.meta.name,
+        ));
+    }
+    refs.sort_by(|a, b| {
+        a.resource_kind
+            .cmp(&b.resource_kind)
+            .then_with(|| a.resource_name.cmp(&b.resource_name))
+            .then_with(|| a.resource_id.cmp(&b.resource_id))
+    });
+    refs
 }
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -1201,6 +1291,7 @@ struct StoreInner {
     doc_entries: BTreeMap<String, DocEntry>,
     suggestions: BTreeMap<Uuid, ClassificationSuggestion>,
     suggestions_by_snapshot: BTreeMap<Uuid, BTreeSet<SuggestionOrderKey>>,
+    classification_sample_secret_ids: BTreeMap<Uuid, Uuid>,
     unmasked_samples: BTreeMap<Uuid, Sensitive<Zeroizing<Vec<String>>>>,
     classifications: BTreeMap<Uuid, Vec<ClassificationRecord>>,
     custom_rule_packs: BTreeMap<Uuid, ClassificationRulePackRecord>,
@@ -1319,6 +1410,7 @@ impl StoreInner {
             doc_entries: BTreeMap::new(),
             suggestions: BTreeMap::new(),
             suggestions_by_snapshot: BTreeMap::new(),
+            classification_sample_secret_ids: BTreeMap::new(),
             unmasked_samples: BTreeMap::new(),
             classifications: BTreeMap::new(),
             custom_rule_packs: BTreeMap::new(),
@@ -4314,7 +4406,15 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_secrets(&self) -> Result<Vec<SecretRef>> {
         let guard = self.read()?;
-        Ok(guard.secrets.values().map(|s| s.meta.clone()).collect())
+        Ok(guard
+            .secrets
+            .values()
+            .map(|s| {
+                let mut meta = s.meta.clone();
+                meta.used_by = compute_secret_used_by(&guard, meta.id);
+                meta
+            })
+            .collect())
     }
 
     async fn create_secret(&self, actor: &AuthUser, req: CreateSecretRequest) -> Result<SecretRef> {
@@ -4431,6 +4531,7 @@ impl MetadataStore for InMemoryStore {
                     created_by: Some(actor.id()),
                     created_at: Timestamp::now(),
                     rotated_at: None,
+                    used_by: Vec::new(),
                 };
                 guard.secrets.insert(
                     meta.id,
@@ -4452,6 +4553,320 @@ impl MetadataStore for InMemoryStore {
 }).await
     }
 
+    async fn update_secret(
+        &self,
+        actor: &AuthUser,
+        secret_id: Uuid,
+        req: UpdateSecretRequest,
+    ) -> Result<SecretRef> {
+        let reason = req.reason.trim().to_owned();
+        if reason.is_empty() {
+            return Err(ServerError::Validation(
+                "reason must be non-empty".to_owned(),
+            ));
+        }
+
+        let next_name = match req.name.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(ServerError::Validation(
+                        "secret name must be non-empty".to_owned(),
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+
+        let requested_kek_id = match req.kek_id.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(ServerError::Validation(
+                        "kek_id must be non-empty when provided".to_owned(),
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+
+        if next_name.is_none() && requested_kek_id.is_none() && req.pqc_encrypted_secret.is_none() {
+            return Err(ServerError::Validation(
+                "at least one of name, kek_id, or pqc_encrypted_secret must be provided".to_owned(),
+            ));
+        }
+
+        let (existing_name, existing_purpose, existing_kek_id, expected_version, existing_envelope) = {
+            let guard = self.read()?;
+            let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
+                resource: "secret",
+                id: secret_id.to_string(),
+            })?;
+            if let Some(ref candidate_name) = next_name {
+                if guard
+                    .secrets
+                    .values()
+                    .any(|s| s.meta.id != secret_id && s.meta.name == *candidate_name)
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "secret `{candidate_name}` already exists",
+                    )));
+                }
+                if *candidate_name != stored.meta.name {
+                    let policy_refs =
+                        policy_versions_referencing_key_name(guard, &stored.meta.name);
+                    if !policy_refs.is_empty() {
+                        let names = policy_refs
+                            .into_iter()
+                            .map(|r| format!("policy: {}", r.resource_name))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(ServerError::Conflict(format!(
+                            "secret `{}` is referenced by {} and cannot be renamed",
+                            stored.meta.name, names
+                        )));
+                    }
+                }
+            }
+            let envelope = match &stored.material {
+                StoredSecretMaterial::Envelope(w) => Some(w.expose_secret().clone()),
+                StoredSecretMaterial::PreWrapped { .. } => None,
+            };
+            (
+                stored.meta.name.clone(),
+                stored.meta.purpose.clone(),
+                stored.meta.kek_id.clone(),
+                stored.meta.version,
+                envelope,
+            )
+        };
+
+        let target_kek_id = requested_kek_id
+            .clone()
+            .unwrap_or_else(|| existing_kek_id.clone());
+
+        let (updated_material, value_updated, kek_changed) = if let Some(envelope) =
+            req.pqc_encrypted_secret.as_ref()
+        {
+            if is_server_generated_secret_purpose(&existing_purpose) {
+                return Err(ServerError::Validation(format!(
+                    "secret purpose `{existing_purpose}` is server-generated and does not accept uploaded secret values; use rotate for KEK re-wrapping or update only the logical name",
+                )));
+            }
+            let challenge = envelope
+                .challenge
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| {
+                    ServerError::Validation(
+                        "pqc_encrypted_secret requires a single-use challenge from POST /api/crypto/pqc-challenge"
+                            .to_owned(),
+                    )
+                })?;
+            let secret_id_str = secret_id.to_string();
+            let aad = format!("keys.update:{secret_id_str}:{existing_purpose}:{challenge}");
+            let decrypted = self
+                .decrypt_pqc_credential(&aad, challenge, envelope)
+                .await?;
+            if decrypted.expose_secret().is_empty() {
+                return Err(ServerError::Validation(
+                    "decrypted secret value must be non-empty".to_owned(),
+                ));
+            }
+            let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+            let wrapped = cipher
+                .wrap_secret(
+                    &secret_id_str,
+                    &existing_purpose,
+                    decrypted.expose_secret().as_bytes(),
+                )
+                .await
+                .map_err(map_key_error)?;
+            (
+                Some(StoredSecretMaterial::Envelope(Sensitive::new(wrapped))),
+                true,
+                target_kek_id != existing_kek_id,
+            )
+        } else if target_kek_id != existing_kek_id {
+            let rewrapped = if let Some(wrapped) = existing_envelope {
+                let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+                let next = cipher
+                    .rewrap_dek(&wrapped, Some(&target_kek_id))
+                    .await
+                    .map_err(map_key_error)?;
+                Some(StoredSecretMaterial::Envelope(Sensitive::new(next)))
+            } else {
+                None
+            };
+            (rewrapped, false, true)
+        } else {
+            (None, false, false)
+        };
+
+        let mut fallback_prewrapped_dek = Zeroizing::new(vec![0u8; 48]);
+        if kek_changed && !value_updated && updated_material.is_none() {
+            getrandom::fill(&mut fallback_prewrapped_dek)
+                .map_err(|e| ServerError::Crypto(format!("CSPRNG failed: {e}")))?;
+        }
+
+        self.audited_write(|guard| {
+            if let Some(ref candidate_name) = next_name {
+                if guard
+                    .secrets
+                    .values()
+                    .any(|s| s.meta.id != secret_id && s.meta.name == *candidate_name)
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "secret `{candidate_name}` already exists",
+                    )));
+                }
+                if *candidate_name != existing_name {
+                    let policy_refs = policy_versions_referencing_key_name(guard, &existing_name);
+                    if !policy_refs.is_empty() {
+                        let names = policy_refs
+                            .into_iter()
+                            .map(|r| format!("policy: {}", r.resource_name))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(ServerError::Conflict(format!(
+                            "secret `{existing_name}` is referenced by {names} and cannot be renamed",
+                        )));
+                    }
+                }
+            }
+
+            let (updated_meta, previous_name) = {
+                let stored = guard.secrets.get_mut(&secret_id).ok_or(ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                })?;
+                if (value_updated || kek_changed) && stored.meta.version != expected_version {
+                    return Err(ServerError::Conflict(format!(
+                        "secret `{}` was concurrently modified (expected version {expected_version}, found {}); retry the update",
+                        stored.meta.name, stored.meta.version
+                    )));
+                }
+                let previous_name = stored.meta.name.clone();
+                if let Some(ref new_name) = next_name {
+                    stored.meta.name = new_name.clone();
+                }
+                if value_updated || kek_changed {
+                    stored.meta.kek_id = target_kek_id.clone();
+                    stored.meta.version = stored.meta.version.checked_add(1).ok_or_else(|| {
+                        ServerError::Internal("secret version overflow".to_owned())
+                    })?;
+                    stored.meta.rotated_at = Some(Timestamp::now());
+                    if let Some(new_mat) = updated_material {
+                        stored.material = new_mat;
+                    } else if let StoredSecretMaterial::PreWrapped { _wrapped_dek, .. } =
+                        &mut stored.material
+                    {
+                        *_wrapped_dek = Sensitive::new(fallback_prewrapped_dek);
+                    }
+                }
+                (stored.meta.clone(), previous_name)
+            };
+
+            let mut updated = updated_meta;
+            updated.used_by = compute_secret_used_by(guard, secret_id);
+
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "key.update".to_owned(),
+                resource_kind: "secret".to_owned(),
+                resource_id: updated.id.to_string(),
+                metadata: json!({
+                    "name": updated.name,
+                    "previous_name": if previous_name != updated.name { Some(previous_name) } else { None },
+                    "purpose": updated.purpose,
+                    "kek_id": updated.kek_id,
+                    "version": updated.version,
+                    "value_updated": value_updated,
+                    "reason": reason,
+                }),
+            };
+            Ok((updated, audit_event))
+        })
+        .await
+    }
+
+    async fn delete_secret(
+        &self,
+        actor: &AuthUser,
+        secret_id: Uuid,
+    ) -> Result<DeleteSecretResponse> {
+        self.audited_write(|guard| {
+            let existing = guard
+                .secrets
+                .get(&secret_id)
+                .map(|s| s.meta.clone())
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                })?;
+
+            let mut blocking_refs: Vec<String> = compute_secret_used_by(guard, secret_id)
+                .into_iter()
+                .map(|usage| format!("{}: {}", usage.resource_kind, usage.resource_name))
+                .collect();
+
+            let mut sample_refs: Vec<String> = guard
+                .classification_sample_secret_ids
+                .iter()
+                .filter(|(_, sid)| **sid == secret_id)
+                .map(|(suggestion_id, _)| {
+                    guard
+                        .suggestions
+                        .get(suggestion_id)
+                        .map(|s| {
+                            format!(
+                                "classification_suggestion: {}.{}",
+                                s.table_ref, s.column_name
+                            )
+                        })
+                        .unwrap_or_else(|| format!("classification_suggestion: {suggestion_id}"))
+                })
+                .collect();
+            sample_refs.sort();
+            blocking_refs.extend(sample_refs);
+
+            if !blocking_refs.is_empty() {
+                return Err(ServerError::Conflict(format!(
+                    "secret `{}` is referenced by {} and cannot be deleted",
+                    existing.name,
+                    blocking_refs.join(", "),
+                )));
+            }
+
+            guard.secrets.remove(&secret_id);
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "key.delete".to_owned(),
+                resource_kind: "secret".to_owned(),
+                resource_id: secret_id.to_string(),
+                metadata: json!({
+                    "name": existing.name,
+                    "purpose": existing.purpose,
+                    "kek_id": existing.kek_id,
+                    "version": existing.version,
+                }),
+            };
+            Ok((
+                DeleteSecretResponse {
+                    secret_id,
+                    deleted: true,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
     async fn rotate_secret(
         &self,
         actor: &AuthUser,
@@ -4465,16 +4880,17 @@ impl MetadataStore for InMemoryStore {
             ));
         }
 
-        let existing_envelope = {
+        let (expected_version, existing_envelope) = {
             let guard = self.read()?;
             let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
                 resource: "secret",
                 id: secret_id.to_string(),
             })?;
-            match &stored.material {
+            let envelope = match &stored.material {
                 StoredSecretMaterial::Envelope(w) => Some(w.expose_secret().clone()),
                 StoredSecretMaterial::PreWrapped { .. } => None,
-            }
+            };
+            (stored.meta.version, envelope)
         };
 
         let rotated_material = if let Some(wrapped) = existing_envelope {
@@ -4495,18 +4911,21 @@ impl MetadataStore for InMemoryStore {
         }
 
         self.audited_write(|guard| {
-                let stored = guard
-                    .secrets
-                    .get_mut(&secret_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "secret",
-                        id: secret_id.to_string(),
-                    })?;
+            let mut updated = {
+                let stored = guard.secrets.get_mut(&secret_id).ok_or(ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                })?;
+                if stored.meta.version != expected_version {
+                    return Err(ServerError::Conflict(format!(
+                        "secret `{}` was concurrently modified (expected version {expected_version}, found {}); retry the rotation",
+                        stored.meta.name, stored.meta.version
+                    )));
+                }
                 stored.meta.kek_id = new_kek_id;
-                stored.meta.version =
-                    stored.meta.version.checked_add(1).ok_or_else(|| {
-                        ServerError::Internal("secret version overflow".to_owned())
-                    })?;
+                stored.meta.version = stored.meta.version.checked_add(1).ok_or_else(|| {
+                    ServerError::Internal("secret version overflow".to_owned())
+                })?;
                 stored.meta.rotated_at = Some(Timestamp::now());
                 if let Some(new_mat) = rotated_material {
                     stored.material = new_mat;
@@ -4515,17 +4934,20 @@ impl MetadataStore for InMemoryStore {
                 {
                     *_wrapped_dek = Sensitive::new(new_wrapped_dek);
                 }
-                let updated = stored.meta.clone();
-                let audit_event = AuditEvent {
-                    actor_id: Some(actor.id()),
-                    actor_role: actor.primary_role_label(),
-                    action: "key.rotate".to_owned(),
-                    resource_kind: "secret".to_owned(),
-                    resource_id: updated.id.to_string(),
-                    metadata: json!({"name": updated.name, "kek_id": updated.kek_id, "version": updated.version, "reason": req.reason}),
-                };
-                Ok((updated, audit_event))
-}).await
+                stored.meta.clone()
+            };
+            updated.used_by = compute_secret_used_by(guard, secret_id);
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "key.rotate".to_owned(),
+                resource_kind: "secret".to_owned(),
+                resource_id: updated.id.to_string(),
+                metadata: json!({"name": updated.name, "kek_id": updated.kek_id, "version": updated.version, "reason": req.reason}),
+            };
+            Ok((updated, audit_event))
+        })
+        .await
     }
 
     async fn register_snapshot(
@@ -19567,5 +19989,296 @@ mod tests {
             sanitized[1].hint.as_deref(),
             Some("Verify the Iceberg catalog authentication token and endpoint URL.")
         );
+    }
+
+    #[tokio::test]
+    async fn update_secret_reencrypts_under_fresh_dek_and_redacts_debug() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "sec-admin", vec![Role::Admin]).await;
+
+        let pqc_keys = store.pqc_public_keys().await.expect("pqc keys");
+        let kem_pk = base64::engine::general_purpose::STANDARD
+            .decode(&pqc_keys.credential_kem.public_key_b64)
+            .expect("decode kem pk");
+
+        let ch1 = store.issue_pqc_challenge().await.expect("challenge 1");
+        let mut env1 = unbak_keys::encapsulate_seal(
+            &kem_pk,
+            &pqc_keys.credential_kem.key_id,
+            format!(
+                "keys.create:pg-cred:connection_credential:{}",
+                ch1.challenge
+            )
+            .as_bytes(),
+            b"initial-synthetic-pass-001",
+        )
+        .expect("seal 1");
+        env1.challenge = Some(ch1.challenge);
+
+        let created = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "pg-cred".to_owned(),
+                    purpose: "connection_credential".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: Some(env1),
+                },
+            )
+            .await
+            .expect("create_secret");
+        assert_eq!(
+            store
+                .unwrap_secret_for_test(created.id)
+                .await
+                .expect("unwrap 1")
+                .expose_secret(),
+            b"initial-synthetic-pass-001"
+        );
+
+        let ch2 = store.issue_pqc_challenge().await.expect("challenge 2");
+        let mut env2 = unbak_keys::encapsulate_seal(
+            &kem_pk,
+            &pqc_keys.credential_kem.key_id,
+            format!(
+                "keys.update:{}:connection_credential:{}",
+                created.id, ch2.challenge
+            )
+            .as_bytes(),
+            b"rotated-synthetic-pass-002",
+        )
+        .expect("seal 2");
+        env2.challenge = Some(ch2.challenge);
+
+        let req = UpdateSecretRequest {
+            name: Some("pg-cred-v2".to_owned()),
+            kek_id: None,
+            pqc_encrypted_secret: Some(env2.clone()),
+            reason: "Quarterly rotation".to_owned(),
+        };
+        let debug_str = format!("{req:?}");
+        assert!(debug_str.contains("UpdateSecretRequest"));
+        assert!(!debug_str.contains(&env2.ciphertext_b64));
+        assert!(!debug_str.contains(&env2.kem_ciphertext_b64));
+
+        let updated = store
+            .update_secret(&admin, created.id, req)
+            .await
+            .expect("update_secret");
+        assert_eq!(updated.name, "pg-cred-v2");
+        assert_eq!(updated.version, 2);
+        assert!(updated.rotated_at.is_some());
+        assert_eq!(
+            store
+                .unwrap_secret_for_test(created.id)
+                .await
+                .expect("unwrap 2")
+                .expose_secret(),
+            b"rotated-synthetic-pass-002"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_secret_and_rename_block_all_dependent_references() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "del-admin", vec![Role::Admin]).await;
+
+        let created = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "sample-mask-key".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create_secret");
+
+        // 1. classification_sample_secret_ids blocks delete.
+        let fake_suggestion_id = Uuid::new_v4();
+        {
+            let mut guard = store.write().expect("write lock");
+            guard
+                .classification_sample_secret_ids
+                .insert(fake_suggestion_id, created.id);
+        }
+        let err = store.delete_secret(&admin, created.id).await.unwrap_err();
+        assert!(
+            matches!(err, ServerError::Conflict(ref msg) if msg.contains("classification_suggestion"))
+        );
+        {
+            let mut guard = store.write().expect("write lock");
+            guard
+                .classification_sample_secret_ids
+                .remove(&fake_suggestion_id);
+        }
+
+        // 2. notification_channels blocks delete and appears in used_by.
+        let channel = store
+            .create_notification_channel(
+                &admin,
+                CreateNotificationChannelRequest {
+                    name: "Signed Webhook".to_owned(),
+                    kind: crate::models::NotificationChannelKind::GenericWebhook,
+                    url: "https://hooks.example.com/signed".to_owned(),
+                    events: vec![crate::events::RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create channel");
+        {
+            let mut guard = store.write().expect("write lock");
+            guard
+                .notification_channels
+                .get_mut(&channel.id)
+                .unwrap()
+                .secret_id = Some(created.id);
+        }
+        let err = store.delete_secret(&admin, created.id).await.unwrap_err();
+        assert!(
+            matches!(err, ServerError::Conflict(ref msg) if msg.contains("notification_channel"))
+        );
+        {
+            let mut guard = store.write().expect("write lock");
+            guard
+                .notification_channels
+                .get_mut(&channel.id)
+                .unwrap()
+                .secret_id = None;
+        }
+
+        // 3. Active probe_job blocks delete.
+        let job = store
+            .enqueue_probe_job(
+                &admin,
+                ProbeJobTargetSpec {
+                    target_kind: ProbeJobTargetKind::Connection,
+                    target_id: None,
+                    connector_kind: "postgres".to_owned(),
+                    config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
+                    object_store_url: None,
+                    secret_id: Some(created.id),
+                },
+                vec![],
+            )
+            .await
+            .expect("enqueue probe job");
+        let err = store.delete_secret(&admin, created.id).await.unwrap_err();
+        assert!(matches!(err, ServerError::Conflict(ref msg) if msg.contains("probe_job")));
+        store
+            .fail_probe_job(
+                job.id,
+                FailProbeJobRequest {
+                    worker_id: "w-1".to_owned(),
+                    error_detail: "done".to_owned(),
+                    steps: vec![],
+                    result: None,
+                },
+            )
+            .await
+            .ok();
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.probe_jobs.get_mut(&job.id).unwrap().job.status = ProbeJobStatus::Failed;
+        }
+
+        // 4. Policy version referencing key_name blocks BOTH delete AND rename.
+        let policy_id = Uuid::new_v4();
+        let pv = PolicyVersion {
+            id: Uuid::new_v4(),
+            policy_id,
+            version: 1,
+            state: PolicyVersionState::Approved,
+            definition: PolicyDefinition {
+                tables: vec![crate::models::TablePolicyRule {
+                    table_ref: "dbo.patients".to_owned(),
+                    read_mode: crate::models::ReadMode::Full,
+                    filter: None,
+                    columns: vec![crate::models::ColumnPolicyRule {
+                        name: "mrn".to_owned(),
+                        action: ColumnAction::Tokenize,
+                        key_name: Some("sample-mask-key".to_owned()),
+                        shift_days_min: None,
+                        shift_days_max: None,
+                        bucket_size: None,
+                        noise_stddev: None,
+                        redact_literal: None,
+                    }],
+                }],
+                drift_policy: DriftPolicy::Fail,
+            },
+            definition_hash: "hash".to_owned(),
+            author_id: admin.id(),
+            approved_by: None,
+            created_at: Timestamp::now(),
+            approved_at: None,
+            change_summary: None,
+        };
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.policies.insert(
+                policy_id,
+                Policy {
+                    id: policy_id,
+                    name: "Patient Policy".to_owned(),
+                    connection_id: None,
+                    sink_id: None,
+                    environment: PolicyEnvironment::LowerEnv,
+                    archived: false,
+                    latest_version: 1,
+                    approved_version: Some(1),
+                    created_by: admin.id(),
+                    created_at: Timestamp::now(),
+                },
+            );
+            guard.policy_versions.insert((policy_id, 1), pv);
+        }
+        let rename_err = store
+            .update_secret(
+                &admin,
+                created.id,
+                UpdateSecretRequest {
+                    name: Some("renamed-mask-key".to_owned()),
+                    kek_id: None,
+                    pqc_encrypted_secret: None,
+                    reason: "attempt rename".to_owned(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(rename_err, ServerError::Conflict(ref msg) if msg.contains("Patient Policy"))
+        );
+        let del_err = store.delete_secret(&admin, created.id).await.unwrap_err();
+        assert!(
+            matches!(del_err, ServerError::Conflict(ref msg) if msg.contains("Patient Policy"))
+        );
+
+        // 5. Internal PQC purposes reject uploaded secret values.
+        for internal_purpose in ["audit_signing", "token_signing", "credential_kem"] {
+            assert!(is_server_generated_secret_purpose(internal_purpose));
+        }
+
+        // Remove policy reference and verify deletion succeeds.
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.policy_versions.remove(&(policy_id, 1));
+        }
+        let deleted = store
+            .delete_secret(&admin, created.id)
+            .await
+            .expect("delete_secret after unlinking");
+        assert_eq!(deleted.secret_id, created.id);
+        assert!(deleted.deleted);
     }
 }

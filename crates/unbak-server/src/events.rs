@@ -175,6 +175,10 @@ pub enum RealtimeEventKind {
     RoleDeleted,
     /// A new envelope-encrypted secret/key was registered.
     KeyCreated,
+    /// An envelope-encrypted secret/key was updated in place.
+    KeyUpdated,
+    /// An envelope-encrypted secret/key was deleted.
+    KeyDeleted,
     /// An envelope-encrypted secret/key was rotated.
     KeyRotated,
     /// Active NIST FIPS 203/204 post-quantum keys were rotated.
@@ -224,7 +228,7 @@ impl RealtimeEventKind {
             | Self::RunCommitted
             | Self::RunFailed
             | Self::RunAborted => "pipelines",
-            Self::KeyCreated | Self::KeyRotated => "keys",
+            Self::KeyCreated | Self::KeyUpdated | Self::KeyDeleted | Self::KeyRotated => "keys",
             Self::UserCreated
             | Self::UserUpdated
             | Self::UserDeleted
@@ -823,13 +827,14 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         RealtimeEventKind::SampleUnmasked => {
             user.has_any_permission(&[Permission::AuditRead, Permission::SamplesUnmask])
         }
-        RealtimeEventKind::KeyCreated | RealtimeEventKind::KeyRotated => {
-            user.has_any_permission(&[
-                Permission::KeysRead,
-                Permission::KeysManage,
-                Permission::AuditRead,
-            ])
-        }
+        RealtimeEventKind::KeyCreated
+        | RealtimeEventKind::KeyUpdated
+        | RealtimeEventKind::KeyDeleted
+        | RealtimeEventKind::KeyRotated => user.has_any_permission(&[
+            Permission::KeysRead,
+            Permission::KeysManage,
+            Permission::AuditRead,
+        ]),
         RealtimeEventKind::UserCreated
         | RealtimeEventKind::UserUpdated
         | RealtimeEventKind::UserDeleted

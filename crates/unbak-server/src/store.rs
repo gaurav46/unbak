@@ -27,8 +27,8 @@ use crate::models::{
     CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
     CreateSecretRequest, CreateSinkRequest, DeleteClassificationRulePackResponse,
     DeleteConnectionResponse, DeleteNotificationChannelResponse, DeletePipelineResponse,
-    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
-    DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest,
+    DeleteRoleResponse, DeleteSecretResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob,
+    DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest,
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob, LeasedProbeJob, LineageEdge,
     LogoutResponse, NotificationChannel, NotificationDelivery, Permission, PermissionOverride,
@@ -43,7 +43,7 @@ use crate::models::{
     StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    UpdateSecretRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -129,6 +129,25 @@ pub fn is_allowed_credential_secret_purpose_for_target(
 ) -> bool {
     let trimmed = purpose.trim();
     allowed_credential_secret_purposes_for_target(target_kind, connector_kind).contains(&trimmed)
+}
+
+/// Secret `purpose` tags whose key material is generated or managed server-side and must not
+/// accept user-uploaded credential payloads on `PATCH /api/keys/{id}` (ADR 0008).
+pub const SERVER_GENERATED_SECRET_PURPOSES: &[&str] = &[
+    "tokenization",
+    "date_shift",
+    "fake_seed",
+    "audit_signing",
+    "token_signing",
+    "credential_kem",
+];
+
+/// Returns `true` if `purpose` is a server-generated or internal PQC key purpose that must reject
+/// user-uploaded secret payloads.
+#[must_use]
+pub fn is_server_generated_secret_purpose(purpose: &str) -> bool {
+    let trimmed = purpose.trim();
+    SERVER_GENERATED_SECRET_PURPOSES.contains(&trimmed)
 }
 
 /// Canonical endpoint identity binding a credential secret to an authorized connector target.
@@ -865,6 +884,26 @@ pub trait MetadataStore: Send + Sync {
 
     /// Register or generate an envelope-encrypted secret (ADR 0008) and append an audit entry.
     async fn create_secret(&self, actor: &AuthUser, req: CreateSecretRequest) -> Result<SecretRef>;
+
+    /// Update an envelope-encrypted secret's logical name, KEK, or credential material in place
+    /// (ADR 0008) and append a signed `key.update` audit entry.
+    async fn update_secret(
+        &self,
+        actor: &AuthUser,
+        secret_id: Uuid,
+        req: UpdateSecretRequest,
+    ) -> Result<SecretRef>;
+
+    /// Delete an unreferenced secret and append a signed `key.delete` audit entry.
+    ///
+    /// Returns [`ServerError::Conflict`] listing blocking resources if referenced by any
+    /// connection, sink, notification channel, policy version, active probe job, or
+    /// classification suggestion sample.
+    async fn delete_secret(
+        &self,
+        actor: &AuthUser,
+        secret_id: Uuid,
+    ) -> Result<DeleteSecretResponse>;
 
     /// Rotate an envelope-encrypted secret's KEK/version and append an audit entry.
     async fn rotate_secret(
