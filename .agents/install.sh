@@ -132,7 +132,8 @@ if [ -f ui/package.json ]; then
     if [ -f ui/package-lock.json ]; then
         (cd ui && npm ci)
     else
-        (cd ui && npm install)
+        echo "error: ui/package-lock.json is required for reproducible npm ci installs" >&2
+        exit 1
     fi
 fi
 

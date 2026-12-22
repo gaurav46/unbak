@@ -181,7 +181,10 @@ function channelKindLabel(kind: NotificationChannelKind): string {
 function maskUrlForDisplay(url: string): string {
   try {
     const parsed = new URL(url);
-    if (parsed.hostname.endsWith('hooks.slack.com') && parsed.pathname.startsWith('/services/')) {
+    if (
+      (parsed.hostname === 'hooks.slack.com' || parsed.hostname.endsWith('.hooks.slack.com')) &&
+      parsed.pathname.startsWith('/services/')
+    ) {
       const parts = parsed.pathname.split('/').filter(Boolean);
       if (parts.length >= 4) {
         return `${parsed.origin}/services/${parts[1]}/${parts[2]}/••••••`;

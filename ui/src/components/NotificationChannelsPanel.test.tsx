@@ -611,4 +611,75 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     expect(await within(deliveriesRegion).findByText('202 OK')).toBeInTheDocument();
     expect(within(deliveriesRegion).getByText('Schema drift detected')).toBeInTheDocument();
   });
+
+  it('masks Slack webhook URLs only for hooks.slack.com and its subdomains', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(buildApiUrl('/notifications/channels'), () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8000-000000000201',
+            name: 'Valid Slack Host',
+            kind: 'slack_webhook',
+            url: 'https://hooks.slack.com/services/T111/B222/SECRET_SLACK',
+            events: ['run_failed'],
+            pipeline_ids: [],
+            environments: [],
+            enabled: true,
+            secret_id: null,
+            created_at: '2026-12-01T10:00:00Z',
+            updated_at: '2026-12-01T10:00:00Z',
+          },
+          {
+            id: '00000000-0000-4000-8000-000000000202',
+            name: 'Slack Subdomain Host',
+            kind: 'slack_webhook',
+            url: 'https://enterprise.hooks.slack.com/services/T333/B444/SECRET_SUB',
+            events: ['run_failed'],
+            pipeline_ids: [],
+            environments: [],
+            enabled: true,
+            secret_id: null,
+            created_at: '2026-12-01T10:00:00Z',
+            updated_at: '2026-12-01T10:00:00Z',
+          },
+          {
+            id: '00000000-0000-4000-8000-000000000203',
+            name: 'Lookalike Host',
+            kind: 'generic_webhook',
+            url: 'https://evilhooks.slack.com/services/T555/B666/UNMASKED_HOST',
+            events: ['run_failed'],
+            pipeline_ids: [],
+            environments: [],
+            enabled: true,
+            secret_id: null,
+            created_at: '2026-12-01T10:00:00Z',
+            updated_at: '2026-12-01T10:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    expect(
+      await within(channelsRegion).findByText('https://hooks.slack.com/services/T111/B222/••••••'),
+    ).toBeInTheDocument();
+    expect(
+      within(channelsRegion).getByText(
+        'https://enterprise.hooks.slack.com/services/T333/B444/••••••',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(channelsRegion).getByText(
+        'https://evilhooks.slack.com/services/T555/B666/UNMASKED_HOST',
+      ),
+    ).toBeInTheDocument();
+    expect(within(channelsRegion).queryByText(/SECRET_SLACK/)).not.toBeInTheDocument();
+    expect(within(channelsRegion).queryByText(/SECRET_SUB/)).not.toBeInTheDocument();
+  });
 });
