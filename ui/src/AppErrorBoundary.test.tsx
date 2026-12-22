@@ -1,18 +1,19 @@
 import { screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getBearerToken, hasBearerToken } from './api/client';
+import {
+  MAX_LAZY_RETRIES,
+  resetAllLazyLoaders,
+  setLazyImportInterceptor,
+} from './lib/lazyWithRetry';
 
-let crashMode: 'none' | 'render' | 'chunk' = 'none';
+let renderCrash = false;
 
 vi.mock('./screens/PipelinesRunsScreen', () => ({
   PipelinesRunsScreen: () => {
-    if (crashMode === 'render') {
+    if (renderCrash) {
       throw new Error('Simulated Pipelines render crash');
-    }
-    if (crashMode === 'chunk') {
-      throw new TypeError(
-        'Failed to fetch dynamically imported module: PipelinesRunsScreen-abc123.js',
-      );
     }
     return <div>Pipelines screen loaded</div>;
   },
@@ -20,49 +21,171 @@ vi.mock('./screens/PipelinesRunsScreen', () => ({
 
 import { renderAppAs } from './test/renderApp';
 
-describe('App screen-level ErrorBoundary', () => {
+describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
+  beforeEach(() => {
+    renderCrash = false;
+    resetAllLazyLoaders();
+    setLazyImportInterceptor(null);
+  });
+
   afterEach(() => {
-    crashMode = 'none';
+    renderCrash = false;
+    setLazyImportInterceptor(null);
+    resetAllLazyLoaders();
     vi.restoreAllMocks();
   });
 
-  it('catches a screen render exception inside AppShell, preserves the session, and recovers on Try again or screen switch', async () => {
+  it('automatically retries transient rejected React.lazy imports before surfacing an error', async () => {
+    let attempts = 0;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'pipelines') {
+        attempts += 1;
+        if (attempts <= MAX_LAZY_RETRIES) {
+          return Promise.reject(
+            new TypeError(
+              `Failed to fetch dynamically imported module: PipelinesRunsScreen-blip-${attempts}.js`,
+            ),
+          );
+        }
+      }
+      return importer();
+    });
+
+    renderAppAs('casey.admin', 'pipelines');
+
+    expect(await screen.findByText('Pipelines screen loaded')).toBeInTheDocument();
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(hasBearerToken()).toBe(true);
+  });
+
+  it('recovers from a rejected React.lazy import on Try again while preserving bearerToken', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const user = userEvent.setup();
-    crashMode = 'render';
+
+    let shouldFailChunk = true;
+    let attempts = 0;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'pipelines') {
+        attempts += 1;
+        if (shouldFailChunk) {
+          return Promise.reject(
+            new TypeError(
+              'Failed to fetch dynamically imported module: PipelinesRunsScreen-abc123.js',
+            ),
+          );
+        }
+      }
+      return importer();
+    });
+
+    renderAppAs('casey.admin', 'pipelines');
+    const initialToken = getBearerToken();
+    expect(initialToken).not.toBeNull();
+
+    const alert = await screen.findByRole('alert');
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(alert).toHaveTextContent('Unable to display Pipelines & Runs.');
+    expect(alert).toHaveTextContent(
+      'This view could not be loaded after a brief network interruption. Your session is still active. Click Try again to reload this screen in place, or choose another screen from the navigation rail.',
+    );
+    expect(alert).toHaveTextContent(
+      'Still not loading after a recent deployment? Reloading the console clears your active session and requires signing in again.',
+    );
+    expect(alert).not.toHaveTextContent('PipelinesRunsScreen-abc123.js');
+    expect(screen.getByRole('button', { name: 'Reload & sign in again' })).toBeInTheDocument();
+    expect(screen.getByText('casey.admin')).toBeInTheDocument();
+
+    // Connectivity returns; clicking Try again creates a fresh React.lazy loader and keeps the token.
+    shouldFailChunk = false;
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+
+    expect(await screen.findByText('Pipelines screen loaded')).toBeInTheDocument();
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 2);
+    expect(getBearerToken()).toBe(initialToken);
+    expect(hasBearerToken()).toBe(true);
+  });
+
+  it('resets a failed screen loader when navigating away and recovers cleanly on return', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const user = userEvent.setup();
+
+    let shouldFailChunk = true;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'pipelines' && shouldFailChunk) {
+        return Promise.reject(
+          new TypeError(
+            'Failed to fetch dynamically imported module: PipelinesRunsScreen-def456.js',
+          ),
+        );
+      }
+      return importer();
+    });
+
+    renderAppAs('casey.admin', 'connections');
+    expect(await screen.findByText('Source Connections')).toBeInTheDocument();
+
+    // Switching to Pipelines fails all automatic retries and shows the alert panel.
+    await user.click(screen.getByRole('link', { name: /Pipelines/i }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Unable to display Pipelines & Runs.');
+    expect(screen.getByText('casey.admin')).toBeInTheDocument();
+
+    // Switching back to Connections clears the alert and resets the failed Pipelines loader.
+    await user.click(screen.getByRole('link', { name: /Connections/i }));
+    expect(await screen.findByText('Source Connections')).toBeInTheDocument();
+    expect(screen.queryByText('Unable to display Pipelines & Runs.')).not.toBeInTheDocument();
+
+    // Once connectivity recovers, returning to Pipelines fetches fresh without a page reload.
+    shouldFailChunk = false;
+    await user.click(screen.getByRole('link', { name: /Pipelines/i }));
+    expect(await screen.findByText('Pipelines screen loaded')).toBeInTheDocument();
+    expect(hasBearerToken()).toBe(true);
+  });
+
+  it('recovers when the workspace chunk fails to load and the operator clicks Try again', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const user = userEvent.setup();
+
+    let shouldFailWorkspace = true;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'workspace' && shouldFailWorkspace) {
+        return Promise.reject(
+          new TypeError(
+            'Failed to fetch dynamically imported module: AuthenticatedWorkspace-xyz.js',
+          ),
+        );
+      }
+      return importer();
+    });
+
+    renderAppAs('casey.admin', 'connections');
+    const initialToken = getBearerToken();
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Unable to load workspace.');
+    expect(screen.getByRole('button', { name: 'Reload & sign in again' })).toBeInTheDocument();
+
+    shouldFailWorkspace = false;
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('Source Connections')).toBeInTheDocument();
+    expect(getBearerToken()).toBe(initialToken);
+  });
+
+  it('catches a screen render exception inside AppShell, preserves the session, and recovers on Try again', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const user = userEvent.setup();
+    renderCrash = true;
 
     renderAppAs('casey.admin', 'pipelines');
 
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('Unable to display Pipelines & Runs.');
     expect(alert).toHaveTextContent('Your session is still active.');
-    // User stays signed in and navigation rail remains usable.
     expect(screen.getByText('casey.admin')).toBeInTheDocument();
 
-    // Clicking Try again recovers when the error clears.
-    crashMode = 'none';
+    renderCrash = false;
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('Pipelines screen loaded')).toBeInTheDocument();
-  });
-
-  it('catches a chunk load failure during screen switching and resets when switching back to another screen', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const user = userEvent.setup();
-
-    renderAppAs('casey.admin', 'connections');
-    expect(await screen.findByText('Source Connections')).toBeInTheDocument();
-
-    crashMode = 'chunk';
-    await user.click(screen.getByRole('link', { name: /Pipelines/i }));
-
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('Unable to display Pipelines & Runs.');
-    expect(alert).toHaveTextContent('A console view could not be loaded.');
-    expect(screen.getByText('casey.admin')).toBeInTheDocument();
-
-    // Switching to another screen automatically resets the keyed ErrorBoundary.
-    await user.click(screen.getByRole('link', { name: /Connections/i }));
-    expect(await screen.findByText('Source Connections')).toBeInTheDocument();
-    expect(screen.queryByText('Unable to display Pipelines & Runs.')).not.toBeInTheDocument();
   });
 });

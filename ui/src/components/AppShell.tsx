@@ -18,7 +18,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  lazy,
   Suspense,
   useCallback,
   useEffect,
@@ -34,12 +33,14 @@ import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotificati
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { UserAvatar } from './UserAvatar';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
+import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 import { canAccessScreen } from '../lib/screenAccess';
 import { getScreenMeta, NAV_SCREEN_META, type ScreenId, type ScreenMeta } from '../lib/screenMeta';
 
-const ChangePasswordDialog = lazy(() =>
-  import('./ChangePasswordDialog').then((m) => ({ default: m.ChangePasswordDialog })),
+const ChangePasswordDialog = lazyWithRetry(
+  () => import('./ChangePasswordDialog').then((m) => ({ default: m.ChangePasswordDialog })),
+  { id: 'change-password-dialog' },
 );
 
 export { getScreenMeta, type ScreenId, type ScreenMeta };
@@ -139,6 +140,12 @@ export function AppShell({
 
   const [changePasswordOpen, setChangePasswordOpen] = useState(false);
   const [passwordNotice, setPasswordNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!changePasswordOpen) {
+      ChangePasswordDialog.resetIfFailed();
+    }
+  }, [changePasswordOpen]);
 
   useEffect(() => {
     if (!passwordNotice) return;
