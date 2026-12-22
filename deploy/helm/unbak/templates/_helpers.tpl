@@ -102,27 +102,47 @@ ServiceAccount name for unbak-worker.
 {{- end }}
 
 {{/*
+Shared container image helper.
+Expects a dict with:
+  - root: top-level chart context (`.`)
+  - image: component image map (`.Values.server.image` or `.Values.worker.image`)
+When `global.imageRegistry` is set, any leading registry host segment (containing
+`.`, containing `:`, or equal to `localhost`) in a multi-segment `image.repository`
+is stripped before prepending `global.imageRegistry`.
+*/}}
+{{- define "unbak.image" -}}
+{{- $tag := default .root.Chart.AppVersion .image.tag -}}
+{{- $repo := regexReplaceAll "^/+" .image.repository "" -}}
+{{- $registry := "" -}}
+{{- if .root.Values.global -}}
+{{- $registry = regexReplaceAll "/+$" (default "" .root.Values.global.imageRegistry) "" -}}
+{{- end -}}
+{{- if $registry -}}
+{{- $parts := splitList "/" $repo -}}
+{{- if gt (len $parts) 1 -}}
+{{- $first := first $parts -}}
+{{- if or (contains "." $first) (contains ":" $first) (eq $first "localhost") -}}
+{{- $repo = regexReplaceAll "^/+" (join "/" (rest $parts)) "" -}}
+{{- end -}}
+{{- end -}}
+{{- printf "%s/%s:%s" $registry $repo $tag }}
+{{- else -}}
+{{- printf "%s:%s" $repo $tag }}
+{{- end -}}
+{{- end }}
+
+{{/*
 Container image helper for server.
 */}}
 {{- define "unbak.server.image" -}}
-{{- $tag := default .Chart.AppVersion .Values.server.image.tag -}}
-{{- if .Values.global.imageRegistry }}
-{{- printf "%s/%s:%s" (trimSuffix "/" .Values.global.imageRegistry) .Values.server.image.repository $tag }}
-{{- else }}
-{{- printf "%s:%s" .Values.server.image.repository $tag }}
-{{- end }}
+{{- include "unbak.image" (dict "root" . "image" .Values.server.image) }}
 {{- end }}
 
 {{/*
 Container image helper for worker.
 */}}
 {{- define "unbak.worker.image" -}}
-{{- $tag := default .Chart.AppVersion .Values.worker.image.tag -}}
-{{- if .Values.global.imageRegistry }}
-{{- printf "%s/%s:%s" (trimSuffix "/" .Values.global.imageRegistry) .Values.worker.image.repository $tag }}
-{{- else }}
-{{- printf "%s:%s" .Values.worker.image.repository $tag }}
-{{- end }}
+{{- include "unbak.image" (dict "root" . "image" .Values.worker.image) }}
 {{- end }}
 
 {{/*
