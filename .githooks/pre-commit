@@ -60,6 +60,8 @@ while IFS= read -r -d '' path; do
         | crates/unbak-worker/src/main.rs \
         | docs/deck/source/slides/*.html \
         | deploy/docker-compose.yml \
+        | deploy/helm/unbak/values.yaml \
+        | rust-toolchain.toml \
         | docs/api/openapi.json \
         | *.md)
             check_doc_sync=1

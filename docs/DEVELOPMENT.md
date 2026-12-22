@@ -436,7 +436,7 @@ If you edited `docs/deck/source/`, rebuild the deck and commit the result (CI ch
 python3 docs/deck/build.py
 ```
 
-Check doc-sync contracts (`.github/CODEOWNERS` paths, UI screen inventory and screen counts in `ui/README.md`, plan docs, and deck slides, classification labels, RBAC permissions, realtime event kinds, superseded engine terms, stale probe wording, and documented `unbak-server` / `unbak-worker` CLI flags) the way CI does:
+Check doc-sync contracts (`.github/CODEOWNERS` paths, UI screen inventory and screen counts in `ui/README.md`, plan docs, and deck slides, classification labels, RBAC permissions, realtime event kinds, superseded engine/crate terms including `deploy/helm/unbak/values.yaml`, stale probe wording, `deploy/docker-compose.yml` vs. `rust-toolchain.toml` toolchain pin sync, and documented `unbak-server` / `unbak-worker` CLI flags) the way CI does:
 
 ```bash
 python3 .github/scripts/check_doc_sync.py

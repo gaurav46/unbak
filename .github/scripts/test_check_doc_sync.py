@@ -858,6 +858,8 @@ class PreCommitHookParityTest(unittest.TestCase):
             ".github/CODEOWNERS",
             ".github/scripts/check_doc_sync.py",
             "deploy/docker-compose.yml",
+            "deploy/helm/unbak/values.yaml",
+            "rust-toolchain.toml",
             "docs/api/openapi.json",
             "docs/DEVELOPMENT.md",
             "ui/README.md",
