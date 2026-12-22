@@ -28,7 +28,13 @@ describe('FormControls', () => {
     expect(input.tagName).toBe('INPUT');
     expect(input).toHaveAttribute('id', 'conn-name');
     expect(input).toBeDisabled();
-    expect(input).toHaveClass('border', 'border-outline', 'rounded-md');
+    expect(input).toHaveClass(
+      'border',
+      'border-outline',
+      'placeholder:text-placeholder',
+      'placeholder:opacity-100',
+      'rounded-md',
+    );
   });
 
   it('renders Select as a native select with border-outline and preserves options', () => {
@@ -64,7 +70,13 @@ describe('FormControls', () => {
     const area = screen.getByLabelText('Review comment');
     expect(area.tagName).toBe('TEXTAREA');
     expect(area).toHaveAttribute('rows', '3');
-    expect(area).toHaveClass('border', 'border-outline', 'rounded-lg');
+    expect(area).toHaveClass(
+      'border',
+      'border-outline',
+      'placeholder:text-placeholder',
+      'placeholder:opacity-100',
+      'rounded-lg',
+    );
   });
 
   it('renders Checkbox as a native checkbox without appearance-none', () => {

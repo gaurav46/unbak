@@ -9,14 +9,16 @@ export type TextInputProps = ComponentPropsWithRef<'input'>;
 
 /**
  * Shared text/search/password/number input using the Material 3 `--md-outline` border token
- * (`border-outline`) for WCAG 2.2 SC 1.4.11 (>= 3:1) non-text contrast in light and dark themes.
+ * (`border-outline`) for WCAG 2.2 SC 1.4.11 (>= 3:1) non-text contrast and `--md-placeholder`
+ * (`placeholder:text-placeholder placeholder:opacity-100`) for SC 1.4.3 (>= 4.5:1) placeholder
+ * contrast in light and dark themes.
  */
 export function TextInput({ className, ...props }: TextInputProps) {
   return (
     <input
       {...props}
       className={cx(
-        'border border-outline bg-white text-on-surface disabled:bg-slate-100 disabled:text-slate-500',
+        'border border-outline bg-white text-on-surface placeholder:text-placeholder placeholder:opacity-100 disabled:bg-slate-100 disabled:text-slate-500',
         className,
       )}
     />
@@ -45,14 +47,16 @@ export type TextAreaProps = ComponentPropsWithRef<'textarea'>;
 
 /**
  * Shared native `<textarea>` using the Material 3 `--md-outline` border token (`border-outline`)
- * for WCAG 2.2 SC 1.4.11 (>= 3:1) non-text contrast in light and dark themes.
+ * for WCAG 2.2 SC 1.4.11 (>= 3:1) non-text contrast and `--md-placeholder`
+ * (`placeholder:text-placeholder placeholder:opacity-100`) for SC 1.4.3 (>= 4.5:1) placeholder
+ * contrast in light and dark themes.
  */
 export function TextArea({ className, ...props }: TextAreaProps) {
   return (
     <textarea
       {...props}
       className={cx(
-        'border border-outline bg-white text-on-surface disabled:bg-slate-100 disabled:text-slate-500',
+        'border border-outline bg-white text-on-surface placeholder:text-placeholder placeholder:opacity-100 disabled:bg-slate-100 disabled:text-slate-500',
         className,
       )}
     />
