@@ -40,7 +40,7 @@ function offlineKeyErrorDetail(error: unknown): string {
 export function LoginScreen() {
   useDocumentTitle('Sign in');
   const { login, sessionEndedReason } = useSession();
-  const pqcKeysQuery = usePqcKeys({ refetchOnWindowFocus: true });
+  const pqcKeysQuery = usePqcKeys({ refetchOnWindowFocus: true, retry: false });
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [pending, setPending] = useState(false);
@@ -104,7 +104,12 @@ export function LoginScreen() {
         err instanceof ApiClientError &&
         (err.code === 'SERVER_UNREACHABLE' || err.code === 'NETWORK_ERROR')
       ) {
-        void pqcKeysQuery.refetch();
+        setRetryingError(err);
+        try {
+          await pqcKeysQuery.refetch();
+        } finally {
+          setRetryingError(null);
+        }
       }
     }
   };
