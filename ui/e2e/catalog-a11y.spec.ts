@@ -1,5 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
+import { waitForTransitionsSettled } from './helpers/waitForTransitionsSettled';
 
 const PASSWORD = 'demo-password';
 
@@ -25,9 +26,11 @@ async function setTheme(page: Page, label: 'Light' | 'Dark') {
   } else {
     await expect(page.locator('html')).not.toHaveAttribute('data-theme', 'dark');
   }
+  await waitForTransitionsSettled(page);
 }
 
 async function expectNoCatalogAxeViolations(page: Page) {
+  await waitForTransitionsSettled(page);
   const results = await new AxeBuilder({ page })
     .include('[data-testid="virtualized-column-grid"]')
     .analyze();

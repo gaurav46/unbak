@@ -246,4 +246,58 @@ describe('ModalDialog', () => {
     expect(backdrop).toHaveClass('justify-end');
     expect(backdrop).toHaveClass('bg-slate-900/40');
   });
+
+  it('restores focus to returnFocusRef when the triggering element unmounts before close', async () => {
+    const user = userEvent.setup();
+
+    function MenuTriggeredModalHarness() {
+      const [menuOpen, setMenuOpen] = useState(false);
+      const [modalOpen, setModalOpen] = useState(false);
+      const menuButtonRef = useRef<HTMLButtonElement | null>(null);
+
+      return (
+        <div>
+          <button ref={menuButtonRef} type="button" onClick={() => setMenuOpen((v) => !v)}>
+            Account menu
+          </button>
+          {menuOpen && (
+            <div role="menu">
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  setModalOpen(true);
+                }}
+              >
+                Change password
+              </button>
+            </div>
+          )}
+          <ModalDialog
+            open={modalOpen}
+            onClose={() => setModalOpen(false)}
+            labelledBy="fallback-modal-title"
+            returnFocusRef={menuButtonRef}
+          >
+            <h2 id="fallback-modal-title">Fallback Modal</h2>
+            <button type="button" onClick={() => setModalOpen(false)}>
+              Cancel
+            </button>
+          </ModalDialog>
+        </div>
+      );
+    }
+
+    render(<MenuTriggeredModalHarness />);
+    const menuButton = screen.getByRole('button', { name: /account menu/i });
+    await user.click(menuButton);
+    await user.click(screen.getByRole('menuitem', { name: /change password/i }));
+
+    expect(screen.getByRole('dialog', { name: /fallback modal/i })).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(menuButton).toHaveFocus();
+  });
 });
