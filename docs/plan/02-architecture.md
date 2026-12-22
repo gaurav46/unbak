@@ -43,7 +43,7 @@ crates/
   sink-iceberg/        custom pure-Rust Iceberg v2 metadata & ZSTD Parquet writer, LakeCatalog SQL catalog in unbak's Postgres, coordinator commit
   unbak-server/        Axum API, auth (local → OIDC), RBAC, run planner + partition queue (SKIP LOCKED leases), audit
   unbak-worker/        lease loop, sandbox profile, runs partitions, reports stats + lineage
-  unbak-cli/           catalog, classify, plan (dry run), run, verify, lake views; JSON output for embedding
+  unbak-cli/           catalog, plan (dry run), run, verify, openapi, lake views; JSON output for embedding
   unbak-testkit/       backup factory driver, oracle diff, synthetic PHI generator, leak scanner
 ui/                    React + TS + Vite
 deploy/                docker-compose.yml (dev), helm/ (prod, bootstrap secrets & worker login exchange)
