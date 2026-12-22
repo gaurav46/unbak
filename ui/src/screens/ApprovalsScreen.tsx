@@ -29,6 +29,7 @@ import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PolicyDiffTable } from '../components/PolicyDiffTable';
+import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { StageHandoffBar } from '../components/StageHandoffBar';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
@@ -444,10 +445,12 @@ function ApprovalCard({
     policy.id,
     baselineMode === 'previous' ? immediatePriorVersion : null,
   );
-  const activeBaseline =
-    baselineMode === 'previous' && hasDistinctPriorVersion ? immediatePriorQuery.data : previous;
-  const activeBaselineIsApproved =
-    baselineIsApproved && (baselineMode === 'approved' || !hasDistinctPriorVersion);
+  const isPreviousBaselineMode =
+    baselineMode === 'previous' && hasDistinctPriorVersion && immediatePriorVersion !== null;
+  const isLoadingPreviousBaseline = isPreviousBaselineMode && immediatePriorQuery.isLoading;
+  const previousBaselineError = isPreviousBaselineMode ? immediatePriorQuery.error : null;
+  const activeBaseline = isPreviousBaselineMode ? immediatePriorQuery.data : previous;
+  const activeBaselineIsApproved = baselineIsApproved && !isPreviousBaselineMode;
   const shareUrl = buildAbsoluteRouteUrl({
     screen: 'approvals',
     params: { policyId: policy.id, versionId: version.id },
@@ -491,9 +494,18 @@ function ApprovalCard({
       announce('Unable to copy verification hash.');
     }
   };
+  const activeBaselineDefinition = activeBaseline?.version.definition;
   const diff = useMemo(
-    () => diffPolicyDefinitions(activeBaseline?.version.definition, version.definition),
-    [activeBaseline?.version.definition, version.definition],
+    () =>
+      isLoadingPreviousBaseline || previousBaselineError
+        ? []
+        : diffPolicyDefinitions(activeBaselineDefinition, version.definition),
+    [
+      isLoadingPreviousBaseline,
+      previousBaselineError,
+      activeBaselineDefinition,
+      version.definition,
+    ],
   );
   const inReview = version.state === 'in_review';
   const isApprover = hasPermission('policies:approve');
@@ -678,9 +690,11 @@ function ApprovalCard({
           <div className="flex flex-wrap items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-600">
             <GitCompare className="h-4 w-4 text-indigo-600" aria-hidden="true" />
             <span>
-              {activeBaseline
-                ? `Diff v${activeBaseline.version.version} → v${version.version}`
-                : `Initial version`}
+              {isPreviousBaselineMode
+                ? `Diff v${immediatePriorVersion} → v${version.version}`
+                : activeBaseline
+                  ? `Diff v${activeBaseline.version.version} → v${version.version}`
+                  : `Initial version`}
             </span>
             {activeBaselineIsApproved && activeBaseline && (
               <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold normal-case tracking-normal text-emerald-800">
@@ -748,11 +762,13 @@ function ApprovalCard({
                 : 'font-medium text-slate-600 hover:text-slate-900'
             }`}
           >
-            {activeBaseline
-              ? activeBaselineIsApproved
-                ? `Changes vs approved v${activeBaseline.version.version} (${diff.length})`
-                : `Changes vs v${activeBaseline.version.version} (${diff.length})`
-              : `Changes (${diff.length})`}
+            {isLoadingPreviousBaseline || previousBaselineError
+              ? `Changes vs v${immediatePriorVersion}`
+              : activeBaseline
+                ? activeBaselineIsApproved
+                  ? `Changes vs approved v${activeBaseline.version.version} (${diff.length})`
+                  : `Changes vs v${activeBaseline.version.version} (${diff.length})`
+                : `Changes (${diff.length})`}
           </button>
           <button
             ref={fullTabRef}
@@ -776,12 +792,17 @@ function ApprovalCard({
 
         {activeTab === 'changes' ? (
           <div id={changesPanelId} role="tabpanel" aria-labelledby={changesTabId}>
-            {baselineMode === 'previous' &&
-            hasDistinctPriorVersion &&
-            immediatePriorQuery.isLoading ? (
+            {isLoadingPreviousBaseline ? (
               <LoadingStatus as="p" className="text-xs text-slate-600">
                 Loading v{immediatePriorVersion} for comparison…
               </LoadingStatus>
+            ) : previousBaselineError ? (
+              <QueryErrorBanner
+                error={previousBaselineError}
+                title={`Unable to load v${immediatePriorVersion} for comparison.`}
+                onRetry={() => void immediatePriorQuery.refetch()}
+                isRetrying={immediatePriorQuery.isFetching}
+              />
             ) : (
               <PolicyDiffTable
                 entries={diff}
