@@ -794,7 +794,7 @@ describe('PolicyEditorScreen', () => {
     expect(within(overrideColumn).queryByRole('option', { name: 'mrn' })).not.toBeInTheDocument();
   });
 
-  it('opens Column Preview drawer, updates live on action/key edits, surfaces warnings, and falls back to synthetic inputs', async () => {
+  it('opens Column Preview drawer, reflects action/key edits on reopen, surfaces warnings, and falls back to synthetic inputs', async () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward', 'policies');
 
@@ -802,7 +802,7 @@ describe('PolicyEditorScreen', () => {
     const previewMrnButton = await screen.findByRole('button', { name: /^preview mrn$/i });
     await user.click(previewMrnButton);
 
-    const drawer = await screen.findByRole('complementary', { name: /column preview/i });
+    const drawer = await screen.findByRole('dialog', { name: /column preview/i });
     expect(within(drawer).getByTestId('column-preview-target')).toHaveTextContent(
       'dbo.Patients.mrn',
     );
@@ -829,32 +829,43 @@ describe('PolicyEditorScreen', () => {
       within(drawer).queryByRole('region', { name: /audited unmasked preview/i }),
     ).not.toBeInTheDocument();
 
-    // Changing Key name triggers a live debounced update with a different token output.
+    // Close modal drawer before editing Key name, then reopen preview to verify updated token output.
+    await user.click(within(drawer).getByRole('button', { name: /close column preview/i }));
+    expect(screen.queryByRole('dialog', { name: /column preview/i })).not.toBeInTheDocument();
+
     const keyInput = screen.getByLabelText(/key name for mrn/i);
     await user.clear(keyInput);
     await user.type(keyInput, 'alternate-mrn-key');
+    await user.click(previewMrnButton);
+    const updatedKeyDrawer = await screen.findByRole('dialog', { name: /column preview/i });
     await waitFor(() => {
       const updatedToken =
-        within(drawer)
+        within(updatedKeyDrawer)
           .getByTestId('column-preview-table')
           .querySelector('tbody tr:first-child td:last-child')?.textContent ?? '';
       expect(updatedToken).toMatch(/^tok_[0-9a-f]{12}$/);
       expect(updatedToken).not.toBe(initialToken);
     });
 
-    // Changing Action to `keep` on phi.direct in lower-env surfaces validation warnings without failing preview.
+    // Close modal drawer before changing Action to `keep` on phi.direct in lower-env, then reopen to verify warnings.
+    await user.click(
+      within(updatedKeyDrawer).getByRole('button', { name: /close column preview/i }),
+    );
     await user.selectOptions(screen.getByLabelText('Action for mrn'), 'keep');
-    const warningsBox = await within(drawer).findByTestId('column-preview-warnings');
+    await user.click(previewMrnButton);
+    const warningsDrawer = await screen.findByRole('dialog', { name: /column preview/i });
+    const warningsBox = await within(warningsDrawer).findByTestId('column-preview-warnings');
     expect(warningsBox).toHaveTextContent(/cannot use action `keep` in lower-env/i);
     expect(
-      within(drawer)
+      within(warningsDrawer)
         .getByTestId('column-preview-table')
         .querySelector('tbody tr:first-child td:last-child'),
     ).toHaveTextContent('MRN-****-4821');
 
-    // Switching to date_of_birth (no cached samples) uses deterministic synthetic fallback.
+    // Close modal drawer, then open date_of_birth (no cached samples) to verify deterministic synthetic fallback.
+    await user.click(within(warningsDrawer).getByRole('button', { name: /close column preview/i }));
     await user.click(screen.getByRole('button', { name: /^preview date_of_birth$/i }));
-    const dobDrawer = await screen.findByRole('complementary', { name: /column preview/i });
+    const dobDrawer = await screen.findByRole('dialog', { name: /column preview/i });
     expect(await within(dobDrawer).findByText('Synthetic Input')).toBeInTheDocument();
     expect(within(dobDrawer).getByTestId('column-preview-info')).toHaveTextContent(
       /no cached samples for this column/i,
@@ -862,9 +873,7 @@ describe('PolicyEditorScreen', () => {
 
     // Close drawer via Close button.
     await user.click(within(dobDrawer).getByRole('button', { name: /close column preview/i }));
-    expect(
-      screen.queryByRole('complementary', { name: /column preview/i }),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: /column preview/i })).not.toBeInTheDocument();
   });
 
   it('allows approvers to run audited unmasked previews with a mandatory reason and hides preview from viewers', async () => {
@@ -873,7 +882,7 @@ describe('PolicyEditorScreen', () => {
 
     await screen.findByText('v3');
     await user.click(await screen.findByRole('button', { name: /^preview mrn$/i }));
-    const drawer = await screen.findByRole('complementary', { name: /column preview/i });
+    const drawer = await screen.findByRole('dialog', { name: /column preview/i });
     expect(await within(drawer).findByText('MRN-****-4821')).toBeInTheDocument();
 
     const unmaskSection = within(drawer).getByRole('region', { name: /audited unmasked preview/i });
@@ -905,7 +914,7 @@ describe('PolicyEditorScreen', () => {
     expect(screen.queryByRole('button', { name: /^preview mrn$/i })).not.toBeInTheDocument();
   });
 
-  it('manages drawer focus, dismisses unmask form before closing on Escape, and clears stale samples on error', async () => {
+  it('traps modal drawer focus, dismisses unmask form before closing on Escape, and clears stale samples on error', async () => {
     const user = userEvent.setup();
     renderAppAs('morgan.approver', 'policies');
 
@@ -913,29 +922,39 @@ describe('PolicyEditorScreen', () => {
     const previewMrnButton = await screen.findByRole('button', { name: /^preview mrn$/i });
     await user.click(previewMrnButton);
 
-    const drawer = await screen.findByRole('complementary', { name: /column preview/i });
-    expect(drawer).toHaveFocus();
+    const drawer = await screen.findByRole('dialog', { name: /column preview/i });
+    expect(drawer).toHaveAttribute('aria-modal', 'true');
+    const closeButton = within(drawer).getByRole('button', { name: /close column preview/i });
+    expect(closeButton).toHaveFocus();
     expect(await within(drawer).findByText('MRN-****-4821')).toBeInTheDocument();
 
-    // Open inline unmask form, press Escape -> form dismisses but drawer stays open.
+    // Tab and Shift+Tab wrap inside the modal drawer without escaping to background controls.
     const unmaskSection = within(drawer).getByRole('region', { name: /audited unmasked preview/i });
-    await user.click(within(unmaskSection).getByRole('button', { name: /preview unmasked/i }));
+    const unmaskToggle = within(unmaskSection).getByRole('button', { name: /preview unmasked/i });
+    await user.tab();
+    expect(unmaskToggle).toHaveFocus();
+    await user.tab();
+    expect(closeButton).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(unmaskToggle).toHaveFocus();
+
+    // Open inline unmask form, press Escape -> form dismisses, focus returns to toggle, drawer stays open.
+    await user.click(unmaskToggle);
     expect(within(unmaskSection).getByLabelText(/business reason/i)).toBeInTheDocument();
 
     await user.keyboard('{Escape}');
     expect(within(unmaskSection).queryByLabelText(/business reason/i)).not.toBeInTheDocument();
-    expect(screen.getByRole('complementary', { name: /column preview/i })).toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: /column preview/i })).toBeInTheDocument();
+    expect(unmaskToggle).toHaveFocus();
 
     // Second Escape closes drawer and restores focus to the Preview mrn button.
     await user.keyboard('{Escape}');
-    expect(
-      screen.queryByRole('complementary', { name: /column preview/i }),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: /column preview/i })).not.toBeInTheDocument();
     expect(previewMrnButton).toHaveFocus();
 
     // Reopen drawer, wait for data, then simulate a server error on next edit -> stale data is cleared.
     await user.click(previewMrnButton);
-    const reopened = await screen.findByRole('complementary', { name: /column preview/i });
+    const reopened = await screen.findByRole('dialog', { name: /column preview/i });
     expect(await within(reopened).findByTestId('column-preview-table')).toBeInTheDocument();
 
     server.use(
