@@ -58,3 +58,7 @@ harness = false
 [[bench]]
 name = "lease_partition_contention"
 harness = false
+
+[[bench]]
+name = "run_logs_contention"
+harness = false
