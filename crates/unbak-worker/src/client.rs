@@ -225,7 +225,8 @@ impl HttpLeaseClient {
     ///
     /// # Errors
     /// Returns [`WorkerError::InvalidConfig`] if `base_url`, `username`, or `password` is invalid,
-    /// or [`WorkerError::ControlPlaneHttp`] if startup login fails.
+    /// [`WorkerError::ControlPlaneAuth`] if the server rejects the credentials with a 4xx status,
+    /// or [`WorkerError::ControlPlaneHttp`] if startup login fails transiently.
     pub async fn with_credentials(
         base_url: impl Into<String>,
         username: impl Into<String>,
@@ -247,7 +248,8 @@ impl HttpLeaseClient {
     /// # Errors
     /// Returns [`WorkerError::InvalidConfig`] if `base_url`, `username`, or `password` is invalid,
     /// [`WorkerError::Core`] with [`unbak_core::Error::Cancelled`] if cancelled during startup
-    /// retry backoff, or [`WorkerError::ControlPlaneHttp`] if startup login fails.
+    /// retry backoff, [`WorkerError::ControlPlaneAuth`] if login fails with a 4xx status, or
+    /// [`WorkerError::ControlPlaneHttp`] if startup login fails transiently.
     pub async fn with_credentials_and_policy(
         base_url: impl Into<String>,
         username: impl Into<String>,
@@ -384,6 +386,16 @@ impl HttpLeaseClient {
         }
 
         let status = resp.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(WorkerError::ControlPlaneAuth {
+                context,
+                status: status.as_u16(),
+                detail: status
+                    .canonical_reason()
+                    .unwrap_or("client error")
+                    .to_owned(),
+            });
+        }
         if !status.is_success() {
             return Err(WorkerError::ControlPlaneHttp {
                 context,
@@ -555,9 +567,13 @@ async fn login_with_retry(
                 // 4xx (except 429 Too Many Requests) indicates invalid credentials or a bad
                 // request: retrying will not help.
                 if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS {
-                    return Err(WorkerError::ControlPlaneHttp {
+                    return Err(WorkerError::ControlPlaneAuth {
                         context: "login",
-                        detail: format!("unexpected HTTP status {}", status.as_u16()),
+                        status: status.as_u16(),
+                        detail: status
+                            .canonical_reason()
+                            .unwrap_or("client error")
+                            .to_owned(),
                     });
                 }
 
@@ -1046,11 +1062,15 @@ mod tests {
             .expect_err("401 must fail");
         assert!(matches!(
             err_401,
-            WorkerError::ControlPlaneHttp {
+            WorkerError::ControlPlaneAuth {
                 context: "lease_next",
-                ref detail,
-            } if detail == "unexpected HTTP status 401"
+                status: 401,
+                ..
+            }
         ));
+        assert!(!err_401.is_retryable());
+        assert_eq!(err_401.kind_label(), "auth");
+        assert!(!err_401.to_string().contains("synthetic_worker_test_token"));
 
         let err_302 = client
             .lease_next("worker-1", None, 60)
@@ -1332,14 +1352,117 @@ mod tests {
         .expect("401 login must fail fast");
         assert!(matches!(
             err,
-            WorkerError::ControlPlaneHttp {
+            WorkerError::ControlPlaneAuth {
                 context: "login",
-                ref detail,
-            } if detail == "unexpected HTTP status 401"
+                status: 401,
+                ..
+            }
         ));
+        assert!(!err.is_retryable());
+        assert_eq!(err.kind_label(), "auth");
         assert!(!err.to_string().contains("synthetic-wrong-pass-xyz"));
         server_handle.await.expect("server join");
         assert_eq!(recorded.lock().expect("lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn static_token_403_and_credential_auth_failures_emit_fatal_auth_errors() {
+        // 1. Static-token 403 emits ControlPlaneAuth immediately.
+        let (base_url, recorded, server_handle) = spawn_mock_http_server(vec![http_response(
+            "403 Forbidden",
+            r#"{"error":{"code":"forbidden"}}"#,
+        )])
+        .await;
+        let static_client = HttpLeaseClient::new(&base_url, dummy_token()).expect("client");
+        let err_403 = static_client
+            .lease_next("worker-1", None, 60)
+            .await
+            .expect_err("403 must fail");
+        assert!(matches!(
+            err_403,
+            WorkerError::ControlPlaneAuth {
+                context: "lease_next",
+                status: 403,
+                ..
+            }
+        ));
+        assert!(!err_403.is_retryable());
+        assert!(!err_403.to_string().contains("synthetic_worker_test_token"));
+        server_handle.await.expect("server join");
+        assert_eq!(recorded.lock().expect("lock").len(), 1);
+
+        // 2. Credential mode: 403 does not refresh; 401 with failed re-login (401/403) fails fast;
+        //    401 with repeated 401 after refresh fails fast.
+        let (cred_url, cred_recorded, cred_handle) = spawn_mock_http_server(vec![
+            // Startup login
+            http_response("200 OK", r#"{"access_token":"unbak_pqt_tok_1"}"#),
+            // lease_next -> 403 (must NOT re-login)
+            http_response("403 Forbidden", r#"{"error":{"code":"forbidden"}}"#),
+            // lease_next -> 401, re-login -> 403 (must fail fast)
+            http_response("401 Unauthorized", r#"{"error":{"code":"unauthorized"}}"#),
+            http_response("403 Forbidden", r#"{"error":{"code":"forbidden"}}"#),
+            // lease_next -> 401, re-login -> 200, retried lease_next -> 401 (must fail fast)
+            http_response("401 Unauthorized", r#"{"error":{"code":"unauthorized"}}"#),
+            http_response("200 OK", r#"{"access_token":"unbak_pqt_tok_2"}"#),
+            http_response("401 Unauthorized", r#"{"error":{"code":"unauthorized"}}"#),
+        ])
+        .await;
+
+        let secret_pass = "synthetic-cred-pass-never-log";
+        let cred_client = HttpLeaseClient::with_credentials_and_policy(
+            &cred_url,
+            "worker-svc",
+            Sensitive::new(Zeroizing::new(secret_pass.to_owned())),
+            fast_retry_policy(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("startup login");
+
+        let err_cred_403 = cred_client
+            .lease_next("worker-1", None, 60)
+            .await
+            .expect_err("credential 403 must fail");
+        assert!(matches!(
+            err_cred_403,
+            WorkerError::ControlPlaneAuth {
+                context: "lease_next",
+                status: 403,
+                ..
+            }
+        ));
+        assert!(!err_cred_403.to_string().contains(secret_pass));
+
+        let err_refresh_403 = cred_client
+            .lease_next("worker-1", None, 60)
+            .await
+            .expect_err("failed refresh must fail");
+        assert!(matches!(
+            err_refresh_403,
+            WorkerError::ControlPlaneAuth {
+                context: "login",
+                status: 403,
+                ..
+            }
+        ));
+        assert!(!err_refresh_403.to_string().contains(secret_pass));
+
+        let err_repeat_401 = cred_client
+            .lease_next("worker-1", None, 60)
+            .await
+            .expect_err("repeated 401 after refresh must fail");
+        assert!(matches!(
+            err_repeat_401,
+            WorkerError::ControlPlaneAuth {
+                context: "lease_next",
+                status: 401,
+                ..
+            }
+        ));
+        assert!(!err_repeat_401.to_string().contains(secret_pass));
+
+        cred_handle.await.expect("cred server join");
+        assert_eq!(cred_recorded.lock().expect("lock").len(), 7);
     }
 
     #[tokio::test]

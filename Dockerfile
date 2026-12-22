@@ -9,7 +9,7 @@
 # Both targets run as non-root UID/GID 65532:65532 on gcr.io/distroless/cc-debian12:nonroot
 # and are compatible with readOnlyRootFilesystem: true and dropped ALL capabilities.
 
-ARG RUST_IMAGE=rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
+ARG RUST_IMAGE=rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
 ARG CARGO_CHEF_VERSION=0.1.78
 
 FROM ${RUST_IMAGE} AS chef
@@ -20,7 +20,7 @@ RUN cargo install cargo-chef --version "${CARGO_CHEF_VERSION}" --locked \
 
 FROM chef AS planner
 # Copy workspace manifests and crates.
-# Omit rust-toolchain.toml because the base image pins Rust 1.100.0 and does not need rustfmt/clippy.
+# Omit rust-toolchain.toml because the base image pins Rust 1.100.1 and does not need rustfmt/clippy.
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN cargo chef prepare --recipe-path recipe.json
