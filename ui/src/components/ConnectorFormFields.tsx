@@ -432,7 +432,9 @@ export function validateAndBuildSinkPayload(
 
 const CONNECTOR_SECRET_PURPOSE_LABELS: Record<string, string> = {
   connection_credential: 'Connection credential',
+  sink_credential: 'Sink credential',
   backup_cert: 'Backup / TDE certificate',
+  connection_auth: 'Connection auth',
 };
 
 function isAllowedConnectorSecretPurpose(purpose: string): boolean {

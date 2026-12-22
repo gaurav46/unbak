@@ -26,7 +26,9 @@ describe('ConnectionsSnapshotsScreen', () => {
     const connForm = screen.getByRole('form', { name: /register source connection/i });
     expect(within(connForm).getByLabelText(/database filter/i)).toBeInTheDocument();
     await user.type(within(connForm).getByLabelText(/connection name/i), 'bad-uri-conn');
-    await user.type(within(connForm).getByLabelText(/backup uri/i), 'http://invalid-scheme/bak/');
+    const backupUriInput = within(connForm).getByLabelText(/backup uri/i);
+    await user.click(backupUriInput);
+    await user.paste('http://invalid-scheme/bak/');
     await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
     expect(await within(connForm).findByRole('alert')).toHaveTextContent(
       /backup uri must start with/i,
@@ -35,7 +37,8 @@ describe('ConnectionsSnapshotsScreen', () => {
     // Valid Backup URI + optional Database Filter + non-object Advanced JSON rejected locally.
     const backupUri = within(connForm).getByLabelText(/backup uri/i);
     await user.clear(backupUri);
-    await user.type(backupUri, 'gs://synthetic-backups/clinical/');
+    await user.click(backupUri);
+    await user.paste('gs://synthetic-backups/clinical/');
     await user.type(within(connForm).getByLabelText(/database filter/i), 'ClaimsDB');
     await user.click(
       within(connForm).getByRole('button', { name: /advanced json \(optional, no secrets\)/i }),
@@ -70,7 +73,8 @@ describe('ConnectionsSnapshotsScreen', () => {
       ),
     );
     await user.clear(secretInput);
-    await user.type(secretInput, SECRET_PG_CLAIMS);
+    await user.click(secretInput);
+    await user.paste(SECRET_PG_CLAIMS);
     await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
     expect(await within(connForm).findByRole('alert')).toHaveTextContent(
       /connection name already registered/i,
@@ -104,7 +108,9 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(operatorSinkSecretInput.tagName).toBe('INPUT');
     await user.type(within(sinkForm).getByLabelText(/sink name/i), 'bad-sink');
     await user.selectOptions(within(sinkForm).getByLabelText(/sink engine/i), 'iceberg');
-    await user.type(within(sinkForm).getByLabelText(/object store url/i), 'http://invalid-scheme');
+    const objectStoreInput = within(sinkForm).getByLabelText(/object store url/i);
+    await user.click(objectStoreInput);
+    await user.paste('http://invalid-scheme');
     await user.type(within(sinkForm).getByLabelText(/^namespace$/i), 'lake_prod');
     await user.click(
       within(sinkForm).getByRole('button', { name: /advanced json \(optional, no secrets\)/i }),
@@ -213,7 +219,8 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(editForm).toBeInTheDocument();
 
     // Unreachable host fails Test Connection, but Save Changes still persists and closes the form.
-    await user.type(hostInput, 'unreachable.synthetic.example');
+    await user.click(hostInput);
+    await user.paste('unreachable.synthetic.example');
     await user.click(within(editForm).getByRole('button', { name: /test connection/i }));
 
     // Probe fails -> form stays open and displays fatal alert with hint, while Save Changes stays enabled.
@@ -257,14 +264,16 @@ describe('ConnectionsSnapshotsScreen', () => {
     // Embedded credentials in endpoint URL are rejected before saving (ADR 0008).
     const endpointInput = within(editSinkForm).getByLabelText(/endpoint url/i);
     await user.clear(endpointInput);
-    await user.type(endpointInput, 'http://user:pass@clickhouse.synthetic.example:8123');
+    await user.click(endpointInput);
+    await user.paste('http://user:pass@clickhouse.synthetic.example:8123');
     await user.click(saveSinkChangesBtn);
     expect(await within(editSinkForm).findByRole('alert')).toHaveTextContent(/credentials/i);
     expect(editSinkForm).toBeInTheDocument();
 
     // Unreachable sink endpoint fails Test Sink, yet Save Changes persists and closes the form.
     await user.clear(endpointInput);
-    await user.type(endpointInput, 'http://unreachable.synthetic.example:8123');
+    await user.click(endpointInput);
+    await user.paste('http://unreachable.synthetic.example:8123');
     await user.click(within(editSinkForm).getByRole('button', { name: /test sink/i }));
     expect(await within(editSinkForm).findByRole('alert')).toHaveTextContent(/timed out/i);
     expect(saveSinkChangesBtn).toBeEnabled();
@@ -1801,9 +1810,43 @@ describe('ConnectionsSnapshotsScreen', () => {
   it('filters SecretKeyField to credential purposes, warns on legacy masking key, and scopes inline CreateSecretDialog', async () => {
     const user = userEvent.setup();
     const legacyMaskingKeyId = '00000000-0000-4000-8014-000000000001'; // patient-token-key (tokenization)
+    const sinkCredKeyId = '00000000-0000-4000-8014-000000000091';
+    const connAuthKeyId = '00000000-0000-4000-8014-000000000092';
     const legacyConnId = '00000000-0000-4000-8002-000000000888';
 
     server.use(
+      http.get(`${API_BASE}/keys`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8013-000000000001',
+            name: 's3-clinical-backups-cred',
+            purpose: 'connection_credential',
+            version: 1,
+            created_at: '2026-12-10T09:00:00Z',
+          },
+          {
+            id: sinkCredKeyId,
+            name: 'lakehouse-sink-cred',
+            purpose: 'sink_credential',
+            version: 2,
+            created_at: '2026-12-10T09:00:00Z',
+          },
+          {
+            id: connAuthKeyId,
+            name: 'legacy-conn-auth',
+            purpose: 'connection_auth',
+            version: 1,
+            created_at: '2026-12-10T09:00:00Z',
+          },
+          {
+            id: legacyMaskingKeyId,
+            name: 'patient-token-key',
+            purpose: 'tokenization',
+            version: 1,
+            created_at: '2026-12-10T09:00:00Z',
+          },
+        ]),
+      ),
       http.get(`${API_BASE}/connections/overview`, () =>
         HttpResponse.json([
           {
@@ -1849,6 +1892,16 @@ describe('ConnectionsSnapshotsScreen', () => {
     await within(addSecretSelect).findByRole('option', {
       name: /s3-clinical-backups-cred \(connection credential · v1\)/i,
     });
+    expect(
+      within(addSecretSelect).getByRole('option', {
+        name: /lakehouse-sink-cred \(sink credential · v2\)/i,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(addSecretSelect).getByRole('option', {
+        name: /legacy-conn-auth \(connection auth · v1\)/i,
+      }),
+    ).toBeInTheDocument();
     expect(
       within(addSecretSelect).queryByRole('option', { name: /patient-token-key/i }),
     ).not.toBeInTheDocument();
