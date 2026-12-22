@@ -1,20 +1,13 @@
-import { useEffect, useId, useMemo, useRef, useState, type SubmitEvent } from 'react';
+import { useEffect, useId, useRef, useState, type SubmitEvent } from 'react';
 import { AlertTriangle, Eye, Info, Lock, X } from 'lucide-react';
-import { previewPolicyColumns } from '../api/hooks';
-import type {
-  PolicyColumnRule,
-  PolicyPreviewRequest,
-  PolicyPreviewResponse,
-  PolicyTableRule,
-} from '../api/types';
+import type { PolicyColumnRule, PolicyTableRule } from '../api/types';
 import { FormField, OutlinedButton, TextInput, focusFieldById } from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
 import { LoadingStatus } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 import { QueryErrorBanner } from './QueryErrorBanner';
+import { useColumnPreview } from './useColumnPreview';
 import { useSession } from '../context/SessionContext';
-
-const PREVIEW_DEBOUNCE_MS = 250;
 
 export interface ColumnPreviewDrawerProps {
   policyId: string;
@@ -24,12 +17,6 @@ export interface ColumnPreviewDrawerProps {
   onClose: () => void;
   /** Optional footer note overriding the default modal preview hint. */
   footerNote?: string;
-}
-
-interface PreviewFetchState {
-  key: string | null;
-  data: PolicyPreviewResponse | null;
-  error: unknown;
 }
 
 export function ColumnPreviewDrawer({
@@ -52,13 +39,6 @@ export function ColumnPreviewDrawer({
   const [reasonError, setReasonError] = useState<string | null>(null);
   const [unmaskedReason, setUnmaskedReason] = useState<string | null>(null);
 
-  const [retryToken, setRetryToken] = useState(0);
-  const [fetchState, setFetchState] = useState<PreviewFetchState>({
-    key: null,
-    data: null,
-    error: null,
-  });
-
   const isUnmaskFormActive = showUnmaskForm && unmaskedReason === null;
 
   // Fallback Escape handler if the unmask disclosure is open while focus is elsewhere in the modal
@@ -77,67 +57,14 @@ export function ColumnPreviewDrawer({
 
   const effectiveUnmaskedReason = canUnmask ? unmaskedReason : null;
 
-  const requestPayload: PolicyPreviewRequest = useMemo(
-    () => ({
-      table_rule: {
-        schema_name: tableRule.schema_name,
-        table_name: tableRule.table_name,
-        entity_type: tableRule.entity_type ?? null,
-        entity_key_column: tableRule.entity_key_column ?? null,
-        columns: [columnRule],
-        rows: tableRule.rows ?? [],
-      },
-      snapshot_id: snapshotId,
-      column: columnRule.column,
-      use_unmasked: canUnmask && effectiveUnmaskedReason !== null,
-      reason: effectiveUnmaskedReason,
-    }),
-    [
-      tableRule.schema_name,
-      tableRule.table_name,
-      tableRule.entity_type,
-      tableRule.entity_key_column,
-      tableRule.rows,
-      columnRule,
-      snapshotId,
-      canUnmask,
-      effectiveUnmaskedReason,
-    ],
-  );
-
-  const requestKey = useMemo(
-    () => JSON.stringify({ policyId, requestPayload, retryToken }),
-    [policyId, requestPayload, retryToken],
-  );
-
-  useEffect(() => {
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      void previewPolicyColumns(policyId, requestPayload, controller.signal)
-        .then((response) => {
-          if (controller.signal.aborted) return;
-          setFetchState({ key: requestKey, data: response, error: null });
-        })
-        .catch((err: unknown) => {
-          if (controller.signal.aborted) return;
-          setFetchState({
-            key: requestKey,
-            data: null,
-            error: err,
-          });
-        });
-    }, PREVIEW_DEBOUNCE_MS);
-
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [policyId, requestPayload, requestKey]);
-
-  const isLoading = fetchState.key !== requestKey;
-  const preview = fetchState.data;
-  const columnResult =
-    preview?.columns.find((c) => c.column === columnRule.column) ?? preview?.columns[0] ?? null;
+  const { preview, columnResult, error, isLoading, retry } = useColumnPreview({
+    policyId,
+    snapshotId,
+    tableRule,
+    columnRule,
+    useUnmasked: canUnmask && effectiveUnmaskedReason !== null,
+    reason: effectiveUnmaskedReason,
+  });
 
   const badgeClassification =
     columnRule.classification ?? columnResult?.classification ?? 'unclassified';
@@ -227,12 +154,12 @@ export function ColumnPreviewDrawer({
             </LoadingStatus>
           )}
 
-          {Boolean(fetchState.error) && (
+          {Boolean(error) && (
             <QueryErrorBanner
-              error={fetchState.error}
+              error={error}
               title="Unable to load column preview."
               fallback="Could not preview column output."
-              onRetry={() => setRetryToken((n) => n + 1)}
+              onRetry={retry}
               isRetrying={isLoading}
               testId="column-preview-error"
             />

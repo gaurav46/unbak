@@ -10,7 +10,6 @@ import {
 import { AlertTriangle, BookmarkPlus, Pencil, Trash2, X } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
-  previewPolicyColumns,
   useCreateTransformPreset,
   useDeleteTransformPreset,
   useKeys,
@@ -23,8 +22,6 @@ import type {
   LogicalTypeParam,
   PolicyColumnRule,
   PolicyEnvironment,
-  PolicyPreviewRequest,
-  PolicyPreviewResponse,
   PolicyTableRule,
   TransformParams,
   TransformPresetRecord,
@@ -49,8 +46,7 @@ import {
 import { LoadingStatus } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 import { ClassificationBadge } from './StatusBadge';
-
-const PREVIEW_DEBOUNCE_MS = 250;
+import { useColumnPreview } from './useColumnPreview';
 
 export interface TransformPresetDrawerProps {
   policyId: string;
@@ -66,12 +62,6 @@ export interface TransformPresetDrawerProps {
   onClose: () => void;
   /** Optional fallback element to focus on close when the original trigger is unavailable. */
   returnFocusRef?: RefObject<HTMLElement | null>;
-}
-
-interface PreviewFetchState {
-  key: string | null;
-  data: PolicyPreviewResponse | null;
-  error: unknown;
 }
 
 type GeneralizeModeKey = '' | 'zip3_safe_harbor' | 'year_only' | 'bucket';
@@ -137,12 +127,6 @@ export function TransformPresetDrawer({
   const [presetDescription, setPresetDescription] = useState('');
   const [presetError, setPresetError] = useState<string | null>(null);
 
-  const [fetchState, setFetchState] = useState<PreviewFetchState>({
-    key: null,
-    data: null,
-    error: null,
-  });
-
   const builtInPresets = useMemo(() => presets.filter((p) => p.built_in), [presets]);
   const customPresets = useMemo(() => presets.filter((p) => !p.built_in), [presets]);
 
@@ -169,64 +153,18 @@ export function TransformPresetDrawer({
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [presetFormMode]);
 
-  const requestPayload: PolicyPreviewRequest = useMemo(
-    () => ({
-      table_rule: {
-        schema_name: tableRule.schema_name,
-        table_name: tableRule.table_name,
-        entity_type: tableRule.entity_type ?? null,
-        entity_key_column: tableRule.entity_key_column ?? null,
-        columns: [columnRule],
-        rows: tableRule.rows ?? [],
-      },
-      snapshot_id: snapshotId,
-      column: columnRule.column,
-      use_unmasked: false,
-      reason: null,
-    }),
-    [
-      tableRule.schema_name,
-      tableRule.table_name,
-      tableRule.entity_type,
-      tableRule.entity_key_column,
-      tableRule.rows,
-      columnRule,
-      snapshotId,
-    ],
-  );
-
-  const requestKey = useMemo(
-    () => JSON.stringify({ policyId, requestPayload }),
-    [policyId, requestPayload],
-  );
-
-  useEffect(() => {
-    if (!canPreview) return;
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      void previewPolicyColumns(policyId, requestPayload, controller.signal)
-        .then((response) => {
-          if (controller.signal.aborted) return;
-          setFetchState({ key: requestKey, data: response, error: null });
-        })
-        .catch((err: unknown) => {
-          if (controller.signal.aborted) return;
-          setFetchState({ key: requestKey, data: null, error: err });
-        });
-    }, PREVIEW_DEBOUNCE_MS);
-
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [canPreview, policyId, requestPayload, requestKey]);
-
-  const isPreviewLoading = canPreview && fetchState.key !== requestKey;
-  const previewColumnResult =
-    fetchState.data?.columns.find((c) => c.column === columnRule.column) ??
-    fetchState.data?.columns[0] ??
-    null;
-  const previewStatusMessage = fetchState.error
+  const {
+    columnResult: previewColumnResult,
+    error: previewError,
+    isLoading: isPreviewLoading,
+  } = useColumnPreview({
+    policyId,
+    snapshotId,
+    tableRule,
+    columnRule,
+    enabled: canPreview,
+  });
+  const previewStatusMessage = previewError
     ? ''
     : isPreviewLoading
       ? 'Updating live preview…'
@@ -955,7 +893,7 @@ export function TransformPresetDrawer({
                     className={`h-2 w-2 rounded-full ${
                       isPreviewLoading
                         ? 'bg-amber-400 animate-pulse'
-                        : fetchState.error
+                        : previewError
                           ? 'bg-rose-500'
                           : 'bg-emerald-500'
                     }`}
@@ -964,9 +902,9 @@ export function TransformPresetDrawer({
                 </div>
               </div>
 
-              {fetchState.error ? (
+              {previewError ? (
                 <p role="alert" className="text-xs text-rose-700">
-                  {errorMessage(fetchState.error)}
+                  {errorMessage(previewError)}
                 </p>
               ) : previewColumnResult ? (
                 <div className="space-y-1.5">
