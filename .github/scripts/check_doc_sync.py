@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify factual sync contracts across CODEOWNERS, UI screen docs, classification labels, RBAC permissions, realtime events, legacy engine terms, probe secret purposes, tracked server routes, and Rust CLI flags."""
+"""Verify factual sync contracts across CODEOWNERS, UI screen docs, classification labels, RBAC permissions, realtime events, legacy engine/crate terms, probe secret purposes, tracked server routes, deploy toolchain pins, and Rust CLI flags."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -51,6 +52,20 @@ BANNED_ENGINE_TERMS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"\bDataFusion\b", re.IGNORECASE),
         "custom recursive-descent Apache Arrow predicate evaluator",
     ),
+)
+HELM_VALUES_REL_PATH = "deploy/helm/unbak/values.yaml"
+BANNED_HELM_VALUES_TERMS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"\biceberg-rust\b", re.IGNORECASE),
+        "unbak's LakeCatalog Iceberg v2 SQL catalog in crates/sink-iceberg",
+    ),
+    (
+        re.compile(r"\bsqlx\b", re.IGNORECASE),
+        "embedded raw SQL migrations in crates/unbak-server/src/sql.rs",
+    ),
+)
+COMPOSE_RUSTUP_TOOLCHAIN_RE = re.compile(
+    r"^\s*(?:-\s*)?RUSTUP_TOOLCHAIN\s*[:=]\s*(?P<raw>.*)$"
 )
 STALE_PROBE_DOC_PATHS = CORE_CLI_DOC_PATHS + (
     "deploy/docker-compose.yml",
@@ -805,7 +820,7 @@ def check_realtime_events(repo_root: Path) -> tuple[int, list[str]]:
 
 
 def check_banned_terms(repo_root: Path) -> tuple[int, list[str]]:
-    """Reject superseded engine terms in plan docs, deck slides, and deploy/README.md (excluding docs/adr/)."""
+    """Reject superseded engine terms in plan docs, deck slides, and deploy/README.md (excluding docs/adr/), plus stale crate references in Helm values."""
     target_paths: list[Path] = []
     plan_dir = repo_root / "docs" / "plan"
     if plan_dir.is_dir():
@@ -829,7 +844,94 @@ def check_banned_terms(repo_root: Path) -> tuple[int, list[str]]:
                         f"{rel_path}:{lineno}: superseded engine term '{match.group(0)}' "
                         f"(use {replacement} instead)"
                     )
-    return len(target_paths), errors
+
+    scanned = len(target_paths)
+    helm_values = repo_root / HELM_VALUES_REL_PATH
+    if helm_values.is_file():
+        scanned += 1
+        for lineno, line in enumerate(
+            helm_values.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            for pattern, replacement in BANNED_ENGINE_TERMS:
+                for match in pattern.finditer(line):
+                    errors.append(
+                        f"{HELM_VALUES_REL_PATH}:{lineno}: superseded engine term "
+                        f"'{match.group(0)}' (use {replacement} instead)"
+                    )
+            for pattern, replacement in BANNED_HELM_VALUES_TERMS:
+                for match in pattern.finditer(line):
+                    errors.append(
+                        f"{HELM_VALUES_REL_PATH}:{lineno}: stale crate reference "
+                        f"'{match.group(0)}' (use {replacement} instead)"
+                    )
+
+    return scanned, errors
+
+
+def _parse_yaml_scalar(raw: str) -> str:
+    """Extract a simple scalar value from a YAML value expression, stripping quotes and inline comments."""
+    val = raw.strip()
+    if not val:
+        return ""
+    if val[0] in ("'", '"'):
+        quote = val[0]
+        end = val.find(quote, 1)
+        if end != -1:
+            return val[1:end]
+        return val[1:].strip()
+    if "#" in val:
+        val = val.split("#", 1)[0].strip()
+    return val
+
+
+def check_deploy_toolchain_sync(repo_root: Path) -> tuple[int, list[str]]:
+    """Verify RUSTUP_TOOLCHAIN in deploy/docker-compose.yml matches [toolchain].channel in rust-toolchain.toml."""
+    toolchain_path = repo_root / "rust-toolchain.toml"
+    compose_path = repo_root / "deploy" / "docker-compose.yml"
+
+    if not toolchain_path.is_file():
+        return 0, [f"{toolchain_path}: file does not exist"]
+    if not compose_path.is_file():
+        return 0, [f"{compose_path}: file does not exist"]
+
+    try:
+        toolchain_data = tomllib.loads(toolchain_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        return 0, [f"rust-toolchain.toml: failed to parse TOML ({exc})"]
+
+    toolchain_section = toolchain_data.get("toolchain")
+    expected_channel = (
+        toolchain_section.get("channel")
+        if isinstance(toolchain_section, dict)
+        else None
+    )
+    if not isinstance(expected_channel, str) or not expected_channel.strip():
+        return 0, ["rust-toolchain.toml: missing non-empty [toolchain].channel"]
+    expected_channel = expected_channel.strip()
+
+    errors: list[str] = []
+    checked = 0
+    for lineno, raw_line in enumerate(
+        compose_path.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = COMPOSE_RUSTUP_TOOLCHAIN_RE.match(raw_line)
+        if not match:
+            continue
+        checked += 1
+        actual = _parse_yaml_scalar(match.group("raw"))
+        if actual != expected_channel:
+            errors.append(
+                f"deploy/docker-compose.yml:{lineno}: RUSTUP_TOOLCHAIN is '{actual}' "
+                f"but rust-toolchain.toml pins channel '{expected_channel}'"
+            )
+
+    if checked == 0:
+        errors.append("deploy/docker-compose.yml: missing RUSTUP_TOOLCHAIN entry")
+
+    return checked, errors
 
 
 def parse_clap_long_flags_from_source(
@@ -1176,6 +1278,9 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
     tracked_server_routes, server_route_errors = check_server_readme_routes(repo_root)
     errors.extend(server_route_errors)
 
+    deploy_toolchain_pins, deploy_toolchain_errors = check_deploy_toolchain_sync(repo_root)
+    errors.extend(deploy_toolchain_errors)
+
     server_flags, worker_flags, cli_errors = check_cli_flags(repo_root)
     errors.extend(cli_errors)
 
@@ -1189,6 +1294,7 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
         "stale_probe_docs": stale_probe_docs,
         "probe_secret_purposes": probe_secret_purposes,
         "tracked_server_routes": tracked_server_routes,
+        "deploy_toolchain_pins": deploy_toolchain_pins,
         "server_flags": server_flags,
         "worker_flags": worker_flags,
     }
@@ -1221,10 +1327,11 @@ def main(argv: list[str] | None = None) -> int:
         f"{stats['classification_labels']} classification label(s), "
         f"{stats['rbac_permissions']} RBAC permission(s), "
         f"{stats['realtime_events']} realtime event kind(s), "
-        f"{stats['banned_term_docs']} doc file(s) scanned for legacy engine terms, "
+        f"{stats['banned_term_docs']} doc file(s) scanned for legacy engine/crate terms, "
         f"{stats['stale_probe_docs']} file(s) scanned for stale synchronous probe wording, "
         f"{stats['probe_secret_purposes']} probe secret purpose(s), "
         f"{stats['tracked_server_routes']} tracked server route(s), "
+        f"{stats['deploy_toolchain_pins']} deploy toolchain pin(s), "
         f"{stats['server_flags']} server flag(s), "
         f"{stats['worker_flags']} worker flag(s) verified."
     )

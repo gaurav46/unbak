@@ -50,7 +50,22 @@ while IFS= read -r -d '' path; do
     esac
 
     case "$path" in
-        .github/CODEOWNERS|.github/scripts/check_doc_sync.py|ui/src/screens/*|crates/unbak-server/src/main.rs|crates/unbak-worker/src/main.rs|*.md)
+        .github/CODEOWNERS \
+        | .github/scripts/check_doc_sync.py \
+        | ui/src/screens/* \
+        | crates/unbak-core/src/classification.rs \
+        | crates/unbak-server/src/api.rs \
+        | crates/unbak-server/src/main.rs \
+        | crates/unbak-server/src/models.rs \
+        | crates/unbak-server/src/events.rs \
+        | crates/unbak-server/src/store.rs \
+        | crates/unbak-worker/src/main.rs \
+        | docs/deck/source/slides/*.html \
+        | deploy/docker-compose.yml \
+        | deploy/helm/unbak/values.yaml \
+        | rust-toolchain.toml \
+        | docs/api/openapi.json \
+        | *.md)
             check_doc_sync=1
             ;;
     esac

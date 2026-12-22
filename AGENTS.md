@@ -47,11 +47,13 @@ checks on `pre-push` (`cargo clippy`, `cargo deny --all-features --locked check`
 and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes; non-mutating UI OpenAPI
 schema verification against `ui/src/api/generated/schema.ts` when `ui/src/api/openapi.json`,
 `ui/src/api/generated/schema.ts`, `ui/package.json`, or `ui/package-lock.json` change — fix with
-`(cd ui && npm run gen:api)` — and `cd ui && npm run typecheck`; `python3 .github/scripts/check_release_version.py`
-on `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`,
-`.github/scripts/check_release_version.py`, or workflow changes without requiring `PyYAML` for
-manifest-only edits; `.github/scripts/` workflow/container policy checks and unit tests; and
-`python3 deploy/helm/verify_render.py`).
+`(cd ui && npm run gen:api)` — and `cd ui && npm run typecheck`; `python3 .github/scripts/check_release_version.py` on `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`,
+`ui/package.json`, `ui/package-lock.json`, `.github/scripts/check_release_version.py`, or workflow
+changes; `python3 .github/scripts/check_toolchain_sync.py` on `rust-toolchain.toml`, `Cargo.toml`,
+`Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, or workflow/script changes;
+`docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` on
+`deploy/docker-compose.yml` changes; `.github/scripts/` workflow/container policy checks and unit
+tests; and `python3 deploy/helm/verify_render.py`).
 
 Before pushing or opening a PR, run the active checks enforced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
 (also listed in [docs/ci.md#pre-pr-verification-commands](docs/ci.md#pre-pr-verification-commands)):
@@ -105,8 +107,18 @@ python3 deploy/helm/verify_render.py
 python3 .github/scripts/check_workflow_timeouts.py
 python3 .github/scripts/check_workflow_pins.py
 python3 .github/scripts/check_container_pins.py
+python3 .github/scripts/check_toolchain_sync.py
 python3 .github/scripts/check_release_version.py
+python3 .github/scripts/check_ignored_tests.py
 python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+```
+
+### Compose (`compose` job, requires Docker Compose)
+
+```bash
+docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet
+docker compose -f deploy/docker-compose.yml up -d --wait --wait-timeout 120
+docker compose -f deploy/docker-compose.yml down -v
 ```
 
 Before tagging a `v*` release, verify all manifests match the target version (`python3 .github/scripts/check_release_version.py <version>`). See [docs/ci.md#release-workflow-and-local-container-builds](docs/ci.md#release-workflow-and-local-container-builds) for the staged OCI promotion flow and `sha256sum -c SHA256SUMS` / `cosign verify-blob` / `gh attestation verify` commands covering binary archives and all five SBOMs.
