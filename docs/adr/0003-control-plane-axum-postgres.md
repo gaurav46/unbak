@@ -16,7 +16,11 @@ each in its own schema.
   backups matter: it holds the lake catalog and the wrapped keys.
 
 ## Implementation status
-`unbak-server` uses Axum (`axum`), but does **not** depend on `sqlx` or `utoipa`. Reversible
-PostgreSQL migrations (`0001`–`0006`) and canonical SQL queries are embedded directly via
-`include_str!` in `crates/unbak-server/src/sql.rs`, and the OpenAPI 3.1.0 specification is
-generated programmatically with `serde_json` in `crates/unbak-server/src/openapi.rs`.
+`unbak-server` uses Axum (`axum`), but `crates/unbak-server/Cargo.toml` does **not** depend on
+`sqlx`, `utoipa`, or a PostgreSQL driver yet. All 12 reversible PostgreSQL migration pairs
+(`0001`–`0012`, from `0001_initial_schema` through `0012_policy_archive` in `migrations/`) and
+canonical SQL queries are embedded directly via `include_str!` in `crates/unbak-server/src/sql.rs`.
+At runtime, `unbak-server` currently runs on `InMemoryStore` (wired in
+`crates/unbak-server/src/main.rs` and implemented in `crates/unbak-server/src/store_memory.rs`),
+while PostgreSQL runtime persistence remains planned. The OpenAPI 3.1.0 specification is generated
+programmatically with `serde_json` in `crates/unbak-server/src/openapi.rs`.

@@ -251,6 +251,9 @@ def verify_default_render(server_flags: set[str], worker_flags: set[str]) -> Non
         f"expected default server replicaCount=1 for InMemoryStore, got {server['spec']['replicas']}"
     )
     server_container = server["spec"]["template"]["spec"]["containers"][0]
+    assert server_container["image"] == "ghcr.io/gaurav46/unbak-server:0.1.0", (
+        f"unexpected default server image: {server_container['image']}"
+    )
     server_args = server_container.get("args", [])
     expected_server_args = [
         "--bind=0.0.0.0:8080",
@@ -300,6 +303,9 @@ def verify_default_render(server_flags: set[str], worker_flags: set[str]) -> Non
 
     worker = find_deployment(docs, "-worker")
     worker_container = worker["spec"]["template"]["spec"]["containers"][0]
+    assert worker_container["image"] == "ghcr.io/gaurav46/unbak-worker:0.1.0", (
+        f"unexpected default worker image: {worker_container['image']}"
+    )
     worker_args = worker_container.get("args", [])
     expected_worker_args = [
         "--server-url=http://unbak-server:8080",
@@ -933,6 +939,114 @@ def verify_private_probe_networks_render(server_flags: set[str], worker_flags: s
     assert not unknown_worker, f"unsupported worker flags: {unknown_worker}"
 
 
+def verify_image_overrides() -> None:
+    def render_images(extra_sets: list[str]) -> tuple[str, str]:
+        docs = render_chart(extra_sets)
+        server_img = find_deployment(docs, "-server")["spec"]["template"]["spec"]["containers"][0][
+            "image"
+        ]
+        worker_img = find_deployment(docs, "-worker")["spec"]["template"]["spec"]["containers"][0][
+            "image"
+        ]
+        assert "//" not in server_img, f"server image must not contain '//': {server_img}"
+        assert "//" not in worker_img, f"worker image must not contain '//': {worker_img}"
+        return server_img, worker_img
+
+    cases: list[tuple[str, list[str], str, str]] = [
+        (
+            "global.imageRegistry replaces default ghcr.io host",
+            ["global.imageRegistry=registry.example.com"],
+            "registry.example.com/gaurav46/unbak-server:0.1.0",
+            "registry.example.com/gaurav46/unbak-worker:0.1.0",
+        ),
+        (
+            "global.imageRegistry trailing slash is trimmed",
+            ["global.imageRegistry=registry.example.com/"],
+            "registry.example.com/gaurav46/unbak-server:0.1.0",
+            "registry.example.com/gaurav46/unbak-worker:0.1.0",
+        ),
+        (
+            "global.imageRegistry with path prefix and multiple trailing slashes",
+            ["global.imageRegistry=registry.example.com/mirror///"],
+            "registry.example.com/mirror/gaurav46/unbak-server:0.1.0",
+            "registry.example.com/mirror/gaurav46/unbak-worker:0.1.0",
+        ),
+        (
+            "global.imageRegistry with port and path prefix",
+            ["global.imageRegistry=registry.example.com:5000/team"],
+            "registry.example.com:5000/team/gaurav46/unbak-server:0.1.0",
+            "registry.example.com:5000/team/gaurav46/unbak-worker:0.1.0",
+        ),
+        (
+            "global.imageRegistry replaces localhost:port and bare localhost hosts",
+            [
+                "global.imageRegistry=registry.example.com",
+                "server.image.repository=localhost:5000/org/unbak-server",
+                "worker.image.repository=localhost/unbak-worker",
+            ],
+            "registry.example.com/org/unbak-server:0.1.0",
+            "registry.example.com/unbak-worker:0.1.0",
+        ),
+        (
+            "global.imageRegistry preserves hostless multi-segment and single-segment repositories",
+            [
+                "global.imageRegistry=registry.example.com",
+                "server.image.repository=myorg/unbak-server",
+                "worker.image.repository=unbak-worker",
+            ],
+            "registry.example.com/myorg/unbak-server:0.1.0",
+            "registry.example.com/unbak-worker:0.1.0",
+        ),
+        (
+            "leading slashes on image.repository and trailing slashes on global.imageRegistry",
+            [
+                "global.imageRegistry=registry.example.com/",
+                "server.image.repository=/ghcr.io/gaurav46/unbak-server",
+                "worker.image.repository=/myorg/unbak-worker",
+            ],
+            "registry.example.com/gaurav46/unbak-server:0.1.0",
+            "registry.example.com/myorg/unbak-worker:0.1.0",
+        ),
+        (
+            "explicit per-component repository overrides without global.imageRegistry",
+            [
+                "server.image.repository=registry.example.com/unbak-server",
+                "worker.image.repository=registry.example.com/unbak-worker",
+            ],
+            "registry.example.com/unbak-server:0.1.0",
+            "registry.example.com/unbak-worker:0.1.0",
+        ),
+        (
+            "custom image.tag without global.imageRegistry",
+            [
+                "server.image.tag=0.2.0",
+                "worker.image.tag=0.2.0-rc1",
+            ],
+            "ghcr.io/gaurav46/unbak-server:0.2.0",
+            "ghcr.io/gaurav46/unbak-worker:0.2.0-rc1",
+        ),
+        (
+            "custom image.tag with global.imageRegistry",
+            [
+                "global.imageRegistry=registry.example.com",
+                "server.image.tag=v0.2.0",
+                "worker.image.tag=sha-abcdef1",
+            ],
+            "registry.example.com/gaurav46/unbak-server:v0.2.0",
+            "registry.example.com/gaurav46/unbak-worker:sha-abcdef1",
+        ),
+    ]
+
+    for label, sets, expected_server, expected_worker in cases:
+        server_img, worker_img = render_images(sets)
+        assert server_img == expected_server, (
+            f"{label}: expected server image {expected_server!r}, got {server_img!r}"
+        )
+        assert worker_img == expected_worker, (
+            f"{label}: expected worker image {expected_worker!r}, got {worker_img!r}"
+        )
+
+
 def verify_helm_lint() -> None:
     # Opt-out lint check (networkPolicy.enabled=false)
     run_helm_lint(BASE_VALID_SETS)
@@ -951,6 +1065,7 @@ def main() -> int:
     server_flags = extract_clap_long_flags(SERVER_MAIN_RS, "ServerArgs")
     worker_flags = extract_clap_long_flags(WORKER_MAIN_RS, "WorkerArgs")
     verify_default_render(server_flags, worker_flags)
+    verify_image_overrides()
     verify_dedicated_worker_render(server_flags)
     verify_custom_overrides(server_flags, worker_flags)
     verify_private_probe_networks_render(server_flags, worker_flags)

@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+import yaml
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SCRIPT_PATH = SCRIPT_DIR / "check_release_version.py"
@@ -296,6 +299,139 @@ class CheckReleaseVersionTest(unittest.TestCase):
         parsed = check_release_version._parse_chart_yaml_fallback(raw)
         self.assertEqual(parsed.get("version"), "1.2.3")
         self.assertEqual(parsed.get("appVersion"), "1.2.3")
+
+    def test_prerelease_version_matching_and_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            prerelease = "0.2.0-rc.1"
+            _write_repo_fixture(
+                root,
+                cargo_version=prerelease,
+                workspace_dep_version=prerelease,
+                chart_version=prerelease,
+                chart_app_version=prerelease,
+                ui_version=prerelease,
+                ui_lock_version=prerelease,
+                ui_lock_root_version=prerelease,
+            )
+
+            for expected in (None, prerelease, f"v{prerelease}"):
+                with self.subTest(expected=expected):
+                    versions, errors = check_release_version.check_release_versions(
+                        root, expected
+                    )
+                    self.assertEqual(errors, [])
+                    self.assertTrue(all(v == prerelease for v in versions.values()))
+
+            # Pre-release manifests must reject a stable expected version.
+            _, errors = check_release_version.check_release_versions(root, "v0.2.0")
+            self.assertTrue(
+                any("expected version '0.2.0', found '0.2.0-rc.1'" in e for e in errors),
+                msg=f"expected stable-vs-prerelease mismatch error, got {errors}",
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_repo_fixture(
+                root,
+                cargo_version="0.2.0",
+                workspace_dep_version="0.2.0",
+                chart_version="0.2.0",
+                chart_app_version="0.2.0",
+                ui_version="0.2.0",
+                ui_lock_version="0.2.0",
+                ui_lock_root_version="0.2.0",
+            )
+            # Stable manifests must reject a pre-release expected version.
+            _, errors = check_release_version.check_release_versions(root, "v0.2.0-rc.1")
+            self.assertTrue(
+                any("expected version '0.2.0-rc.1', found '0.2.0'" in e for e in errors),
+                msg=f"expected prerelease-vs-stable mismatch error, got {errors}",
+            )
+
+    def test_release_workflow_prerelease_contract(self) -> None:
+        release_wf_path = check_release_version.REPO_ROOT / ".github" / "workflows" / "release.yml"
+        workflow = yaml.safe_load(release_wf_path.read_text(encoding="utf-8"))
+        jobs = workflow["jobs"]
+
+        prepare_outputs = jobs["prepare"]["outputs"]
+        self.assertEqual(
+            prepare_outputs.get("is_prerelease"),
+            "${{ steps.meta.outputs.is_prerelease }}",
+        )
+
+        publish_steps = jobs["publish-release"]["steps"]
+        publish_step = next(
+            (s for s in publish_steps if s.get("name") == "Publish GitHub Release"),
+            None,
+        )
+        self.assertIsNotNone(publish_step, msg="Publish GitHub Release step not found")
+        with_cfg = publish_step["with"]
+        self.assertEqual(
+            with_cfg.get("prerelease"),
+            "${{ needs.prepare.outputs.is_prerelease == 'true' }}",
+        )
+        self.assertNotIn("make_latest", with_cfg)
+
+        meta_step = next(
+            (s for s in jobs["prepare"]["steps"] if s.get("id") == "meta"),
+            None,
+        )
+        self.assertIsNotNone(meta_step, msg="prepare.steps[id=meta] not found")
+        meta_script = meta_step["run"]
+
+        cases = [
+            ("push", "refs/tags/v0.2.0", "v0.2.0", "true", "false", "0.2.0"),
+            ("push", "refs/tags/v0.2.0-rc.1", "v0.2.0-rc.1", "true", "true", "0.2.0-rc.1"),
+            (
+                "push",
+                "refs/tags/v0.2.0-alpha.1+2026-12-16",
+                "v0.2.0-alpha.1+2026-12-16",
+                "true",
+                "true",
+                "0.2.0-alpha.1+2026-12-16",
+            ),
+            (
+                "push",
+                "refs/tags/v0.2.0+2026-12-16",
+                "v0.2.0+2026-12-16",
+                "true",
+                "false",
+                "0.2.0+2026-12-16",
+            ),
+            ("workflow_dispatch", "refs/heads/main", "main", "false", "true", "0.0.0-dryrun.abcdef012345"),
+        ]
+        for event_name, ref, ref_name, exp_release, exp_prerelease, exp_version in cases:
+            with self.subTest(event=event_name, ref=ref), tempfile.TemporaryDirectory() as tmpdir:
+                gh_output = Path(tmpdir) / "github_output"
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "EVENT_NAME": event_name,
+                        "REF": ref,
+                        "REF_NAME": ref_name,
+                        "SHA": "abcdef0123456789abcdef0123456789abcdef01",
+                        "REPO_OWNER": "ExampleOwner",
+                        "GITHUB_OUTPUT": str(gh_output),
+                    }
+                )
+                proc = subprocess.run(
+                    ["bash", "-c", meta_script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
+                parsed_outputs = dict(
+                    line.split("=", 1)
+                    for line in gh_output.read_text(encoding="utf-8").splitlines()
+                    if "=" in line
+                )
+                self.assertEqual(parsed_outputs.get("is_release"), exp_release)
+                self.assertEqual(parsed_outputs.get("is_prerelease"), exp_prerelease)
+                self.assertEqual(parsed_outputs.get("version"), exp_version)
+                self.assertEqual(parsed_outputs.get("owner"), "exampleowner")
 
 
 if __name__ == "__main__":

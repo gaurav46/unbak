@@ -88,7 +88,7 @@ curl -fsS http://127.0.0.1:8080/healthz
 docker compose -f deploy/docker-compose.yml --profile app --profile ui up -d --force-recreate unbak-build unbak-server worker-secrets unbak-worker
 ```
 
-Run the same command if the worker has exited. It exits when the server goes away, and its token dies with the server's in-memory sessions (or after 12 hours).
+Run the same command if the worker has exited (for example after restarting `unbak-server` or when its 12-hour in-memory session expires) so `worker-secrets` mints a fresh token. In static-token mode (`--token-file`, used by Compose), the worker retries transient transport errors, HTTP 429, and HTTP 5xx responses with bounded backoff capped at 5 seconds, and exits immediately with a non-zero exit code (logging the HTTP status) on HTTP 401 (when its token dies with the server's in-memory sessions or expires after 12 hours) or HTTP 403 (missing `runs:execute` permission). In credential mode (`--username` and `--password-file`, used by Helm), the worker automatically re-authenticates once on HTTP 401 and continues polling if re-login succeeds, exiting non-zero immediately if re-login fails with a 4xx status, if HTTP 401 repeats after refresh, or on HTTP 403.
 
 Stop the stack (add `-v` to also delete its volumes: databases, build cache and the staged worker secrets):
 
@@ -126,7 +126,7 @@ Object store endpoints (the `minio` service runs the pinned `rustfs/rustfs` imag
 
 ## 2. Production Kubernetes Deployment (Helm)
 
-The production Helm chart lives in [`deploy/helm/unbak/`](helm/unbak/Chart.yaml) with documented defaults in [`deploy/helm/unbak/values.yaml`](helm/unbak/values.yaml).
+The production Helm chart source lives in [`deploy/helm/unbak/`](helm/unbak/Chart.yaml) with documented defaults in [`deploy/helm/unbak/values.yaml`](helm/unbak/values.yaml). On every `v*` tag release, `.github/workflows/release.yml` publishes a versioned, keyless `cosign`-signed, and SLSA-attested OCI chart to `oci://ghcr.io/gaurav46/charts/unbak:<version>` and attaches `unbak-<version>.tgz` (covered by `SHA256SUMS`, `SHA256SUMS.sigstore.json`, and SLSA provenance) to the GitHub Release.
 
 > **Current runtime limits:**
 > - **Control-plane storage & routes:** `unbak-server` initializes `InMemoryStore` (`crates/unbak-server/src/main.rs`) and exposes `/healthz`, `/api/events/ws`, and `/api/*` only (`crates/unbak-server/src/api.rs`). State and `ML-DSA-65` sessions are ephemeral and not shared across replicas or pod restarts — keep `server.replicaCount: 1` until Postgres persistence ships (Helm rendering fails closed for `server.replicaCount > 1` unless `server.allowMultiReplicaInMemory: true` is set for testing). React UI assets, `/metrics`, OIDC SSO, JSON logs, and a DEK re-wrap job are not yet implemented.
@@ -371,13 +371,43 @@ serviceMonitor:
 
 ### Step 3: Install or Upgrade with Helm
 
+**From GHCR OCI (recommended for production and GitOps):** verify the keyless `cosign` signature and SLSA provenance on the pinned release version before installing:
+
 ```bash
-helm upgrade --install unbak deploy/helm/unbak \
+# Verify the OCI chart signature and SLSA provenance
+cosign verify \
+  --certificate-identity-regexp 'https://github.com/gaurav46/unbak/.github/workflows/release.yml@refs/tags/v.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  ghcr.io/gaurav46/charts/unbak:0.1.0
+gh attestation verify oci://ghcr.io/gaurav46/charts/unbak:0.1.0 --owner gaurav46
+
+# Install or upgrade from GHCR OCI
+helm upgrade --install unbak oci://ghcr.io/gaurav46/charts/unbak \
+  --version 0.1.0 \
   --namespace unbak \
   --values values-prod.yaml \
   --atomic \
   --wait
 ```
+
+**Air-gapped / GitHub Release archive fallback:** download `unbak-<version>.tgz`, `SHA256SUMS`, and `SHA256SUMS.sigstore.json` from the GitHub Release into one directory, verify the checksum manifest, signature, and SLSA provenance, then install the local archive:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity-regexp 'https://github.com/gaurav46/unbak/.github/workflows/release.yml@refs/tags/v.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  SHA256SUMS
+gh attestation verify unbak-0.1.0.tgz --owner gaurav46
+
+helm upgrade --install unbak ./unbak-0.1.0.tgz \
+  --namespace unbak \
+  --values values-prod.yaml \
+  --atomic \
+  --wait
+```
+
+For pre-release testing from a local repository checkout (before a `v0.1.0` tag is published), pass the local chart path `deploy/helm/unbak` instead of `oci://ghcr.io/gaurav46/charts/unbak --version 0.1.0`.
 
 The chart fails closed if `kek.existingSecretName`, `postgres.existingSecretName`, `server.bootstrap.admin.existingSecretName` (unless `server.bootstrap.allowEmptyAdmin: true`), or `worker.auth.existingSecretName` is omitted, if any of those Secret names (including `server.bootstrap.approver.existingSecretName` and `server.bootstrap.worker.existingSecretName`) collide (enforcing Risk R7 blast-radius separation at render time), or if `server.replicaCount > 1` while `InMemoryStore` is active (unless `server.allowMultiReplicaInMemory: true` is set for testing). It also fails closed at render time if any Secret `mountPath` (`kek.mountPath`, `worker.auth.mountPath`, or enabled `server.bootstrap.*.mountPath`) is relative, ends with `/`, or shares/nests parent directories (all Secrets are mounted read-only without `subPath`, so they must live in sibling directories under `/run/secrets/unbak/`), if `worker.auth.mode` is neither `"credentials"` nor `"tokenFile"`, if `server.bootstrap.worker.user` is empty while `server.bootstrap.worker.existingSecretName` is set, or if `worker.byteBudgetBytes` is outside `1..=4294967295` (`unbak_core::MAX_BUDGET_CAPACITY`) or `worker.concurrency.leasePollIntervalSeconds < 0.001`. Likewise, when `networkPolicy.enabled` is `true`, rendering fails closed if any enabled egress target (`networkPolicy.postgres`, `networkPolicy.worker.clickhouse`, `networkPolicy.worker.objectStore`, or `networkPolicy.server.oidcEgress` when `oidc.enabled` is `true`) does not configure at least one explicit peer (`cidrs`, `namespaceSelector`, or `podSelector`). Disable unused targets explicitly (for example `networkPolicy.worker.clickhouse.enabled: false`), or set `networkPolicy.enabled: false` in local dev clusters without a NetworkPolicy CNI.
 

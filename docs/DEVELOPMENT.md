@@ -13,7 +13,7 @@ propose* a change read [CONTRIBUTING.md](../CONTRIBUTING.md).
 | Tool | Version | Needed for |
 |---|---|---|
 | Git | 2.42 or newer (any version with SHA-256 repository support) | Cloning. This repository uses **SHA-256 object IDs** |
-| [rustup](https://rustup.rs) | any | Installs the pinned Rust toolchain from `rust-toolchain.toml` (Rust `1.100.0`, edition 2024, with `rustfmt` and `clippy`) |
+| [rustup](https://rustup.rs) | any | Installs the pinned Rust toolchain from `rust-toolchain.toml` (Rust `1.100.1`, edition 2024, with `rustfmt` and `clippy`) |
 | `cargo-deny` | 0.22.x | Licence and advisory checks (`cargo deny check`) |
 | Node.js | 26 (with npm; CI and the compose `ui` service use 26, and 22 LTS also works) | `ui/` (`npm run format:check`, `lint`, `typecheck`, `test`, `build`, `test:e2e`) |
 | Playwright Chromium | installed via `cd ui && npx playwright install --with-deps chromium` | Running the CI-enforced Playwright E2E suite (`npm run test:e2e`) locally |
@@ -58,7 +58,7 @@ If you plan to contribute, fork first and clone your fork instead, then add this
 The first `cargo` command inside the checkout downloads the pinned toolchain automatically. Confirm it:
 
 ```bash
-rustc --version   # rustc 1.100.0
+rustc --version   # rustc 1.100.1
 ```
 
 ## 3. Repository tour
@@ -294,12 +294,16 @@ Instead of running the server, worker and UI natively (§5.2 to §5.4), you can 
 as well. The `app` profile builds and runs the server and a sandboxed worker, and the `ui` profile
 adds the Vite dev server with the mocks off, proxying `/api` to that server. `ui` needs `app`.
 
-They need three **dev-only** files in `.dev-secrets/`: the KEK keyring `kek.json` (§5.6), the
+They need three **dev-only** files in `.dev-secrets/` — the KEK keyring `kek.json` (§5.6), the
 bootstrap admin password `admin-password`, and the bootstrap approver password `approver-password`
-(both password files as in §5.2). Create all three as shown in
-[deploy/README.md §1](../deploy/README.md#1-local-development-stack-docker-compose), then:
+(both password files as in §5.2) — plus the local `.dev-backups/` directory (git-ignored,
+overridable via `UNBAK_BACKUPS_DIR`; mounted read-only into `unbak-worker` as in §5.3). Create them
+as shown in [deploy/README.md §1](../deploy/README.md#1-local-development-stack-docker-compose) (at
+minimum `mkdir -p .dev-backups` before first startup so Docker does not auto-create it as `root`),
+then:
 
 ```bash
+mkdir -p .dev-backups
 docker compose -f deploy/docker-compose.yml --profile app --profile ui up
 ```
 
@@ -316,9 +320,17 @@ is on <http://localhost:5173> (for remote hosts, use HTTPS or forward the port w
 `ssh -L 5173:localhost:5173 <host>` and open <http://localhost:5173>, since browsers disable
 `crypto.subtle` on non-localhost HTTP).
 
-The server keeps its state in memory, so a restart logs the worker out and the worker exits. After
-changing Rust code, or when the worker has stopped, rebuild and restart the app services, which
-also mints a fresh token:
+The server keeps its state and sessions in memory, so restarting `unbak-server` (or letting the
+12-hour session expire) invalidates the static `--token-file` staged for `unbak-worker`. In
+static-token mode (`--token-file`, used by Docker Compose), `unbak-worker` retries transient
+transport errors, HTTP 429, and HTTP 5xx responses with bounded backoff capped at 5 seconds, and
+exits immediately with a non-zero exit code (logging the HTTP status code) on unrecoverable HTTP 401
+(expired token or server restart) or HTTP 403 (missing `runs:execute` permission). In credential
+mode (`--username` and `--password-file`), `unbak-worker` automatically re-authenticates once via
+`POST /api/auth/login` on HTTP 401 and continues polling when re-login succeeds, exiting non-zero
+immediately only if re-login fails with a 4xx status, if HTTP 401 repeats after refresh, or on
+HTTP 403. After changing Rust code, restarting `unbak-server`, or when the Compose worker has
+stopped, rebuild and recreate the app services so `worker-secrets` mints a fresh token:
 
 ```bash
 docker compose -f deploy/docker-compose.yml --profile app --profile ui up -d --force-recreate unbak-build unbak-server worker-secrets unbak-worker
@@ -443,7 +455,7 @@ If you edited `docs/deck/source/`, rebuild the deck and commit the result (CI ch
 python3 docs/deck/build.py
 ```
 
-Check doc-sync contracts (`.github/CODEOWNERS` paths, `ui/README.md` screen inventory, and documented `unbak-server` / `unbak-worker` CLI flags) the way CI does:
+Check doc-sync contracts (`.github/CODEOWNERS` paths, UI screen inventory and screen counts in `ui/README.md`, plan docs, and deck slides, classification labels, RBAC permissions, realtime event kinds, superseded engine/crate terms, deploy toolchain pins, stale probe wording, and documented `unbak-server` / `unbak-worker` CLI flags) the way CI does:
 
 ```bash
 python3 .github/scripts/check_doc_sync.py

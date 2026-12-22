@@ -28,5 +28,12 @@ are atomic and readers can find tables.
 `crates/sink-iceberg/src/lib.rs` does **not** depend on `iceberg-rust`. Instead, it implements a
 custom pure-Rust Apache Iceberg v2 writer (`TableMetadataV2`, `SnapshotManifest`, and rolling
 ZSTD-compressed Parquet files via the `parquet` crate under `ByteBudget`), the `LakeCatalog`
-async trait with canonical Postgres `iceberg.iceberg_tables` compare-and-swap SQL queries, and
-DuckDB `iceberg_scan` view generation.
+async trait, and DuckDB `iceberg_scan` view generation.
+
+- **Storage:** `crates/sink-iceberg` currently writes only to local or mounted
+  `warehouse_root: PathBuf` paths (via atomic temp-file writes with `sync_all()` and rename) and
+  does not yet include `object_store` backends for S3, Azure, or GCS.
+- **Catalog:** `crates/sink-iceberg` currently ships `InMemorySqlCatalog` alongside canonical
+  Postgres `iceberg.iceberg_tables` compare-and-swap SQL query constants, without a live Postgres
+  client driver. Cloud `object_store` backends and a live Postgres `LakeCatalog` driver remain
+  accepted target design.
