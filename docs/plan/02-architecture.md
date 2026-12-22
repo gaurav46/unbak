@@ -40,7 +40,7 @@ crates/
   source-mssql-bak/    container (MSSQLBAK/MTF), XPRESS/ZSTD, encryption, pages, records, catalog, LOB, diff, PAGE, columnstore
   source-postgres/     PostgreSQL streaming PGCOPY binary codec (`PgCopyStreamDecoder`), projection/predicate pushdown, key-range partitioning
   sink-clickhouse/     Native format encoder, HTTP/TCP insert, stage + swap, dedup tokens, shard-aware writers
-  sink-iceberg/        custom pure-Rust Iceberg v2 metadata & ZSTD Parquet writer, LakeCatalog SQL catalog in unbak's Postgres, coordinator commit
+  sink-iceberg/        custom pure-Rust Iceberg v2 metadata & ZSTD Parquet writer (local PathBuf warehouse_root), LakeCatalog trait with InMemorySqlCatalog + canonical Postgres SQL queries, coordinator commit
   unbak-server/        Axum API, auth (local → OIDC), RBAC, run planner + partition queue (SKIP LOCKED leases), audit
   unbak-worker/        lease loop, sandbox profile, runs partitions, reports stats + lineage
   unbak-cli/           catalog, classify, plan (dry run), run, verify, lake views; JSON output for embedding
@@ -163,6 +163,14 @@ a policy between environments, but the database is the source of truth.
   Trino) can use the same SQL catalog through their JDBC catalog support.
 - A REST catalog endpoint, so engines can discover tables by name, is a later option (P4+). It sits
   behind the same `LakeCatalog` trait and is not needed for the roadmap.
+
+> **Current implementation status:** The bullets above describe the target architecture. Today,
+> `crates/sink-iceberg` writes only to local or mounted `warehouse_root: PathBuf` paths (no
+> `object_store` backends yet) and ships `InMemorySqlCatalog` alongside canonical Postgres
+> `iceberg.iceberg_tables` compare-and-swap SQL query constants (no live Postgres driver yet).
+> S3/Azure/GCS `object_store` URLs and a live Postgres `LakeCatalog` driver are target
+> architecture; see [crates/sink-iceberg/README.md](../../crates/sink-iceberg/README.md) and
+> [ADR 0004](../adr/0004-iceberg-first.md).
 
 ## 2.8 Deployment
 
