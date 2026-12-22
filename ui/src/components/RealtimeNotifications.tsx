@@ -22,6 +22,7 @@ import {
 import { formatTimestamp } from '../lib/format';
 import type { RealtimeConnectionState, RealtimeTransportKind } from '../lib/realtime/types';
 import { routeFromRealtimeEvent, type AppRoute } from '../lib/router';
+import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import type { NavigateOptions, ScreenId } from './AppShell';
 import { ScrollableRegion } from './ScrollableRegion';
 
@@ -186,35 +187,20 @@ export function RealtimeHeaderControls({
     bellButtonRef.current?.focus();
   };
 
+  useDismissiblePopover({
+    open,
+    onDismiss: () => setOpen(false),
+    containerRef,
+    triggerRef: bellButtonRef,
+    onOpenFocus: () => {
+      dialogRef.current?.focus();
+    },
+  });
+
   useEffect(() => {
     if (!open) return;
-    dialogRef.current?.focus();
-    const handlePointerDown = (ev: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(ev.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const handleKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        setOpen(false);
-        bellButtonRef.current?.focus();
-      }
-    };
-    const handleFocusIn = (ev: FocusEvent) => {
-      const target = ev.target;
-      if (!(target instanceof Node)) return;
-      if (containerRef.current && !containerRef.current.contains(target)) {
-        setOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    document.addEventListener('focusin', handleFocusIn);
     window.addEventListener('resize', updatePopoverAlignment);
     return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-      document.removeEventListener('focusin', handleFocusIn);
       window.removeEventListener('resize', updatePopoverAlignment);
     };
   }, [open]);
