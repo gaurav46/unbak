@@ -330,27 +330,31 @@ curl -fsS http://127.0.0.1:8080/healthz
 
 The first start compiles the server and worker (a few minutes) in a one-shot `unbak-build`
 container, into a Docker volume rather than your `target/`. The server bootstraps the `admin` and
-`approver` users from `admin-password` and `approver-password`. A one-shot `worker-secrets` container then logs in as `admin` and hands the
-worker its bearer token and a copy of the KEK, so there is no token to create by hand. The worker
-runs the built binary as a non-root user with a read-only filesystem and no capabilities. The UI
-is on <http://localhost:5173> (for remote hosts, use HTTPS or forward the port with
+`approver` users from `admin-password` and `approver-password`. A one-shot `worker-secrets` container stages copies of the KEK and the
+bootstrap admin password (mode `0400`, owned by the worker's uid, and clearing any stale `token`
+file from older volumes) so there is no token to create by hand. The worker runs the built binary
+as a non-root user with a read-only filesystem, no capabilities, and `restart: unless-stopped`,
+authenticating in credential mode (`--username` and `--password-file`). The UI is on
+<http://localhost:5173> (for remote hosts, use HTTPS or forward the port with
 `ssh -L 5173:localhost:5173 <host>` and open <http://localhost:5173>, since browsers disable
 `crypto.subtle` on non-localhost HTTP).
 
 The server keeps its state and sessions in memory, so restarting `unbak-server` (or letting the
-12-hour session expire) invalidates the static `--token-file` staged for `unbak-worker`. In
-static-token mode (`--token-file`, used by Docker Compose), `unbak-worker` retries transient
-transport errors, HTTP 429, and HTTP 5xx responses with bounded backoff capped at 5 seconds, and
-exits immediately with a non-zero exit code (logging the HTTP status code) on unrecoverable HTTP 401
-(expired token or server restart) or HTTP 403 (missing `runs:execute` permission). In credential
-mode (`--username` and `--password-file`), `unbak-worker` automatically re-authenticates once via
-`POST /api/auth/login` on HTTP 401 and continues polling when re-login succeeds, exiting non-zero
-immediately only if re-login fails with a 4xx status, if HTTP 401 repeats after refresh, or on
-HTTP 403. After changing Rust code, restarting `unbak-server`, or when the Compose worker has
-stopped, rebuild and recreate the app services so `worker-secrets` mints a fresh token:
+12-hour session expire) invalidates existing sessions. Because Docker Compose runs `unbak-worker`
+in credential mode (`--username` and `--password-file`) with `restart: unless-stopped`, the worker
+automatically re-authenticates once via `POST /api/auth/login` on HTTP 401 and continues polling
+when re-login succeeds (exiting non-zero immediately only if re-login fails with a 4xx status, if
+HTTP 401 repeats after refresh, or on HTTP 403). If `unbak-server` stays unavailable longer than
+the login retry budget, Docker restarts `unbak-worker` automatically until the server returns — no
+manual 4-service `--force-recreate` recovery is needed. In static-token mode (`--token-file`, for
+standalone or remote workers using personal API tokens), `unbak-worker` retries transient transport
+errors, HTTP 429, and HTTP 5xx responses with bounded backoff capped at 5 seconds, and exits
+immediately with a non-zero exit code (logging the HTTP status code) on unrecoverable HTTP 401 or
+HTTP 403 (missing `runs:execute` permission). After changing Rust code, rebuild and restart the app
+services (add `worker-secrets` only if you changed `.dev-secrets/`):
 
 ```bash
-docker compose -f deploy/docker-compose.yml --profile app --profile ui up -d --force-recreate unbak-build unbak-server worker-secrets unbak-worker
+docker compose -f deploy/docker-compose.yml --profile app --profile ui up -d --force-recreate unbak-build unbak-server unbak-worker
 ```
 
 Pass the same `--profile` flags to `down`, or the app and UI containers keep running:
