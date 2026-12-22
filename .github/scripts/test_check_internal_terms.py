@@ -143,12 +143,41 @@ class CheckInternalTermsTest(unittest.TestCase):
             proc = _run_script(repo, terms=secret_term, base=base_sha)
             self.assertEqual(proc.returncode, 1)
             self.assertIn(
-                "::error::Internal names found in a commit message of this PR",
+                "::error::Internal names found in a commit message",
                 proc.stdout,
             )
             combined = proc.stdout + proc.stderr
             self.assertNotIn(secret_term, combined)
             self.assertNotIn(secret_term.lower(), combined)
+
+    def test_commit_message_match_fails_without_base(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            _init_repo(repo)
+            secret_term = "InternalCodename"
+            (repo / "clean.txt").write_text("all clear\n", encoding="utf-8")
+            _run_git(repo, "add", "clean.txt")
+            _run_git(
+                repo,
+                "commit",
+                "-m",
+                f"chore: update config for {secret_term.lower()}",
+            )
+            (repo / "followup.txt").write_text("still clear\n", encoding="utf-8")
+            _run_git(repo, "add", "followup.txt")
+            _run_git(repo, "commit", "-m", "docs: add clean follow-up")
+
+            for label, base in (("unset", None), ("empty", "")):
+                with self.subTest(case=label):
+                    proc = _run_script(repo, terms=secret_term, base=base)
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertIn(
+                        "::error::Internal names found in a commit message",
+                        proc.stdout,
+                    )
+                    combined = proc.stdout + proc.stderr
+                    self.assertNotIn(secret_term, combined)
+                    self.assertNotIn(secret_term.lower(), combined)
 
     def test_reports_both_file_and_commit_violations_in_one_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -167,7 +196,7 @@ class CheckInternalTermsTest(unittest.TestCase):
             )
             self.assertIn("bad.txt", proc.stdout)
             self.assertIn(
-                "::error::Internal names found in a commit message of this PR",
+                "::error::Internal names found in a commit message",
                 proc.stdout,
             )
             combined = proc.stdout + proc.stderr
