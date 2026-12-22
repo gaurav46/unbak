@@ -569,7 +569,7 @@ fn check_lob_visit(
             slot: addr.slot,
         });
     }
-    *nodes_visited += 1;
+    *nodes_visited = nodes_visited.saturating_add(1);
     if *nodes_visited > MAX_LOB_CHAIN_NODES {
         return Err(BakError::DecompressionBomb {
             context: "lob_chain_nodes",
@@ -1492,6 +1492,31 @@ mod tests {
                 actual,
                 limit: MAX_LOB_CHAIN_NODES,
             } if actual == MAX_LOB_CHAIN_NODES + 1
+        ));
+    }
+
+    #[test]
+    fn check_lob_visit_saturates_nodes_visited_at_usize_max() {
+        let mut visited = HashSet::new();
+        let mut max_nodes_visited = usize::MAX;
+        let max_err = check_lob_visit(
+            LobAddress {
+                file_id: 1,
+                page_id: 1202,
+                slot: 0,
+            },
+            0,
+            &mut visited,
+            &mut max_nodes_visited,
+        )
+        .expect_err("check_lob_visit must not overflow at usize::MAX");
+        assert!(matches!(
+            max_err,
+            BakError::DecompressionBomb {
+                context: "lob_chain_nodes",
+                actual: usize::MAX,
+                limit: MAX_LOB_CHAIN_NODES,
+            }
         ));
     }
 
