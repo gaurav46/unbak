@@ -1784,8 +1784,63 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
         "lease_next_probe_job must never attach a non-credential wrapped_secret"
     );
 
-    // 7. Allowed credential purposes (`connection_credential`, `sink_credential`, `backup_cert`) succeed.
-    for purpose in ["connection_credential", "sink_credential", "backup_cert"] {
+    // 7. Operator without `keys:read` must NOT learn a rejected secret's purpose (no purpose oracle).
+    let (st, op_err) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "op-oracle-check",
+            "kind": "postgres",
+            "config": {"host": "pg.example.com", "port": 5432, "database": "claims"},
+            "secret_id": tok_secret_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "op_err: {op_err}");
+    assert!(
+        !op_err.to_string().contains("tokenization"),
+        "operator without keys:read must not learn secret purpose: {op_err}"
+    );
+    let (st, op_probe_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "postgres",
+            "config": {"host": "pg.example.com", "port": 5432, "database": "claims"},
+            "secret_id": tok_secret_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "op_probe_val: {op_probe_val}");
+    let op_probe: ConnectionTestResponse = serde_json::from_value(op_probe_val).expect("op probe");
+    let op_secret_step = op_probe
+        .steps
+        .iter()
+        .find(|s| s.name == "Secret reference")
+        .expect("Secret reference step");
+    assert_eq!(op_secret_step.status, ProbeStepStatus::Fatal);
+    assert!(
+        !op_secret_step.message.contains("tokenization"),
+        "operator probe step without keys:read must not leak secret purpose: {}",
+        op_secret_step.message
+    );
+
+    // 8. Per-connector credential purpose scoping:
+    //    - `connection_credential` & `connection_auth` succeed on postgres & sinks
+    //    - `backup_cert` succeeds on `mssql-bak` and is rejected on `postgres` and sinks
+    //    - `sink_credential` succeeds on sinks and is rejected on source connections
+    let mut created_secrets: std::collections::BTreeMap<&str, Uuid> =
+        std::collections::BTreeMap::new();
+    for purpose in [
+        "connection_credential",
+        "connection_auth",
+        "backup_cert",
+        "sink_credential",
+    ] {
         let (st, val) = send_json(
             &h.app,
             Method::POST,
@@ -1800,21 +1855,100 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
         .await;
         assert_eq!(st, StatusCode::CREATED, "purpose={purpose}: {val}");
         let sec: SecretRef = serde_json::from_value(val).expect("secret");
+        created_secrets.insert(purpose, sec.id);
+    }
+
+    for purpose in ["connection_credential", "connection_auth"] {
         let (st, created) = send_json(
             &h.app,
             Method::POST,
             "/api/connections",
             Some(&h.admin_token),
             Some(json!({
-                "name": format!("ok-conn-{purpose}"),
+                "name": format!("ok-pg-{purpose}"),
                 "kind": "postgres",
                 "config": {"host": "pg.example.com", "port": 5432, "database": "claims"},
-                "secret_id": sec.id
+                "secret_id": created_secrets[purpose]
             })),
         )
         .await;
-        assert_eq!(st, StatusCode::CREATED, "purpose={purpose}: {created}");
+        assert_eq!(st, StatusCode::CREATED, "pg purpose={purpose}: {created}");
     }
+
+    let (st, created) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "ok-bak-cert",
+            "kind": "mssql-bak",
+            "config": {"uri": "s3://synthetic-backups/clinical/"},
+            "secret_id": created_secrets["backup_cert"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "mssql-bak backup_cert: {created}");
+
+    let (st, created) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "ok-ch-sink-cred",
+            "kind": "clickhouse",
+            "config": {"endpoint": "https://ch.example.com:8443", "database": "analytics"},
+            "secret_id": created_secrets["sink_credential"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "clickhouse sink_credential: {created}"
+    );
+
+    // Mismatched cross-connector purposes are rejected with 422.
+    let (st, bad_pg) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "bad-pg-sink-cred",
+            "kind": "postgres",
+            "config": {"host": "pg.example.com", "port": 5432, "database": "claims"},
+            "secret_id": created_secrets["sink_credential"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "postgres must reject sink_credential: {bad_pg}"
+    );
+    assert!(bad_pg.to_string().contains("sink_credential"));
+
+    let (st, bad_ch) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "bad-ch-backup-cert",
+            "kind": "clickhouse",
+            "config": {"endpoint": "https://ch.example.com:8443", "database": "analytics"},
+            "secret_id": created_secrets["backup_cert"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "clickhouse must reject backup_cert: {bad_ch}"
+    );
+    assert!(bad_ch.to_string().contains("backup_cert"));
 }
 
 #[tokio::test]

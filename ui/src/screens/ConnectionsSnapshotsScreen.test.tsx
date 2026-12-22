@@ -50,20 +50,30 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(await within(connForm).findByRole('alert')).toHaveTextContent(/must be a json object/i);
     await user.clear(connConfig);
 
-    // Operator lacks keys:read -> gets Secret ID text input with client-side UUID validation (and no + New Secret button).
-    const secretInput = within(connForm).getByLabelText(/secret id \(optional uuid\)/i);
-    expect(secretInput).toBeEnabled();
-    expect(secretInput.tagName).toBe('INPUT');
+    // Operator has connections:manage (without keys:read) -> gets scoped credential-keys
+    // Secret Key dropdown, disabled + New Secret button, and helper copy without CLI references.
+    const secretSelect = within(connForm).getByLabelText(/^secret key$/i);
+    expect(secretSelect).toBeEnabled();
+    expect(secretSelect.tagName).toBe('SELECT');
+    await waitFor(() => {
+      expect(
+        within(secretSelect).getByRole('option', {
+          name: /pg-claims-readonly-cred \(connection credential · v1\)/i,
+        }),
+      ).toBeInTheDocument();
+    });
     expect(
-      within(connForm).queryByRole('button', { name: /\+ new secret/i }),
+      within(secretSelect).queryByRole('option', { name: /patient-token-key/i }),
     ).not.toBeInTheDocument();
-    await user.type(secretInput, 'not-a-uuid');
-    await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
-    expect(await within(connForm).findByRole('alert')).toHaveTextContent(
-      /secret id must be a valid uuid/i,
-    );
+    expect(
+      within(secretSelect).queryByRole('option', { name: /dob-date-shift-key/i }),
+    ).not.toBeInTheDocument();
+    const newSecretBtn = within(connForm).getByRole('button', { name: /\+ new secret/i });
+    expect(newSecretBtn).toBeDisabled();
+    expect(connForm).not.toHaveTextContent(/\bCLI\b/i);
+    expect(connForm).toHaveTextContent(/Keys & Secrets/i);
 
-    // Valid UUID + trigger server 409 conflict error first.
+    // Select a connection_credential secret + trigger server 409 conflict error first.
     server.use(
       http.post(`${API_BASE}/connections`, () =>
         HttpResponse.json(
@@ -72,20 +82,20 @@ describe('ConnectionsSnapshotsScreen', () => {
         ),
       ),
     );
-    await user.clear(secretInput);
-    await user.click(secretInput);
-    await user.paste(SECRET_PG_CLAIMS);
+    await user.selectOptions(secretSelect, SECRET_PG_CLAIMS);
     await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
     expect(await within(connForm).findByRole('alert')).toHaveTextContent(
       /connection name already registered/i,
     );
 
-    // Allow creation to succeed -> renders created connection and its secret_id.
+    // Allow creation to succeed -> renders created connection and its resolved credential label.
     server.resetHandlers();
     await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
     const sourcesSection = screen.getByRole('region', { name: /source connections/i });
     expect(await within(sourcesSection).findByText('bad-uri-conn')).toBeInTheDocument();
-    expect(screen.getByText(SECRET_PG_CLAIMS)).toBeInTheDocument();
+    expect(
+      within(sourcesSection).getAllByText('pg-claims-readonly-cred (v1)').length,
+    ).toBeGreaterThan(0);
 
     // Re-open connection form, switch to PostgreSQL, verify typed fields, then Cancel.
     await user.click(screen.getByRole('button', { name: /add source/i }));
@@ -103,9 +113,10 @@ describe('ConnectionsSnapshotsScreen', () => {
     // Sink form (clickhouse default -> switch to iceberg): malformed Advanced JSON and bad URL scheme rejected locally, then Cancel.
     await user.click(screen.getByRole('button', { name: /add sink/i }));
     const sinkForm = screen.getByRole('form', { name: /register target sink/i });
-    const operatorSinkSecretInput = within(sinkForm).getByLabelText(/secret id \(optional uuid\)/i);
-    expect(operatorSinkSecretInput).toBeEnabled();
-    expect(operatorSinkSecretInput.tagName).toBe('INPUT');
+    const operatorSinkSecretSelect = within(sinkForm).getByLabelText(/^secret key$/i);
+    expect(operatorSinkSecretSelect).toBeEnabled();
+    expect(operatorSinkSecretSelect.tagName).toBe('SELECT');
+    expect(sinkForm).not.toHaveTextContent(/\bCLI\b/i);
     await user.type(within(sinkForm).getByLabelText(/sink name/i), 'bad-sink');
     await user.selectOptions(within(sinkForm).getByLabelText(/sink engine/i), 'iceberg');
     const objectStoreInput = within(sinkForm).getByLabelText(/object store url/i);
@@ -163,6 +174,9 @@ describe('ConnectionsSnapshotsScreen', () => {
         }),
       ).toBeInTheDocument();
     });
+    expect(
+      within(secretSelect).queryByRole('option', { name: /patient-token-key/i }),
+    ).not.toBeInTheDocument();
     await user.type(within(sinkForm).getByLabelText(/sink name/i), 'auth-clickhouse-sink');
     await user.type(
       within(sinkForm).getByLabelText(/endpoint url/i),

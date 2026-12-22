@@ -23,7 +23,8 @@ use crate::models::{
     TestConnectionRequest, TestSinkRequest,
 };
 use crate::store::{
-    MetadataStore, is_allowed_credential_secret_purpose, reject_credential_keys_in_config,
+    MetadataStore, allowed_credential_secret_purposes_for_target,
+    is_allowed_credential_secret_purpose_for_target, reject_credential_keys_in_config,
     validate_connection_config as validate_store_connection_config, validate_object_store_url,
 };
 
@@ -119,8 +120,14 @@ pub async fn preflight_connection_probe_for_user(
     let config_fatal = config_step.status == ProbeStepStatus::Fatal;
     steps.push(config_step);
 
-    let secret_step =
-        check_secret_reference(store, req.secret_id, req.kind.as_str(), can_read_keys).await;
+    let secret_step = check_secret_reference(
+        store,
+        req.secret_id,
+        ProbeJobTargetKind::Connection,
+        req.kind.as_str(),
+        can_read_keys,
+    )
+    .await;
     let secret_fatal = secret_step.status == ProbeStepStatus::Fatal;
     steps.push(secret_step);
 
@@ -183,8 +190,14 @@ pub async fn preflight_sink_probe_for_user(
     let config_fatal = config_step.status == ProbeStepStatus::Fatal;
     steps.push(config_step);
 
-    let secret_step =
-        check_secret_reference(store, req.secret_id, req.kind.as_str(), can_read_keys).await;
+    let secret_step = check_secret_reference(
+        store,
+        req.secret_id,
+        ProbeJobTargetKind::Sink,
+        req.kind.as_str(),
+        can_read_keys,
+    )
+    .await;
     let secret_fatal = secret_step.status == ProbeStepStatus::Fatal;
     steps.push(secret_step);
 
@@ -388,6 +401,7 @@ pub async fn probe_connection_with_policy(
 ) -> ConnectionTestResponse {
     run_probe_with_policy(
         store,
+        ProbeJobTargetKind::Connection,
         req.kind.as_str(),
         req.secret_id,
         policy,
@@ -415,6 +429,7 @@ pub async fn probe_sink_with_policy(
 ) -> ConnectionTestResponse {
     run_probe_with_policy(
         store,
+        ProbeJobTargetKind::Sink,
         req.kind.as_str(),
         req.secret_id,
         policy,
@@ -430,6 +445,7 @@ pub async fn probe_sink_with_policy(
 
 async fn run_probe_with_policy<F>(
     store: &dyn MetadataStore,
+    target_kind: ProbeJobTargetKind,
     kind: &str,
     secret_id: Option<Uuid>,
     policy: ProbePolicy,
@@ -453,7 +469,7 @@ where
         steps.push(config_step);
 
         // Step 2: Secret reference verification
-        let secret_step = check_secret_reference(store, secret_id, kind, false).await;
+        let secret_step = check_secret_reference(store, secret_id, target_kind, kind, false).await;
         steps.push(secret_step);
 
         // Step 3 (when configuration is valid for connections): Worker discovery readiness
@@ -1065,6 +1081,7 @@ fn validate_sink_config(
 async fn check_secret_reference(
     store: &dyn MetadataStore,
     secret_id: Option<Uuid>,
+    target_kind: ProbeJobTargetKind,
     kind: &str,
     can_read_keys: bool,
 ) -> ProbeStepResult {
@@ -1073,24 +1090,34 @@ async fn check_secret_reference(
         Some(id) => match store.list_secrets().await {
             Ok(secrets) => {
                 if let Some(found) = secrets.into_iter().find(|s| s.id == id) {
-                    if !is_allowed_credential_secret_purpose(&found.purpose) {
+                    if !is_allowed_credential_secret_purpose_for_target(
+                        target_kind,
+                        kind,
+                        &found.purpose,
+                    ) {
+                        let expected =
+                            allowed_credential_secret_purposes_for_target(target_kind, kind)
+                                .iter()
+                                .map(|p| format!("`{p}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
                         let message = if can_read_keys {
                             format!(
-                                "Secret `{}` (v{}) has purpose `{}` which is not permitted for connection or sink credentials",
+                                "Secret `{}` (v{}) has purpose `{}` which is not permitted for `{kind}` credentials; expected one of {expected}",
                                 found.name, found.version, found.purpose
                             )
                         } else {
-                            "Referenced secret is not permitted for connection or sink credentials"
-                                .to_owned()
+                            format!(
+                                "Referenced secret is not permitted for `{kind}` credentials; expected one of {expected}"
+                            )
                         };
                         return ProbeStepResult {
                             name: "Secret reference".to_owned(),
                             status: ProbeStepStatus::Fatal,
                             message,
-                            hint: Some(
-                                "Attach a credential-purpose secret (`connection_credential`, `sink_credential`, or `backup_cert`) rather than a de-identification or signing key."
-                                    .to_owned(),
-                            ),
+                            hint: Some(format!(
+                                "Attach a permitted credential secret ({expected}) rather than a de-identification or signing key."
+                            )),
                             latency_ms: Some(elapsed_ms(step_start)),
                         };
                     }

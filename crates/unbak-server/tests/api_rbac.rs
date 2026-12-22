@@ -4965,3 +4965,120 @@ async fn approvals_queue_enforces_rbac_and_filters_by_query_params() {
             .any(|e| e["current"]["version"]["id"] == p_review_v1_id)
     );
 }
+
+#[tokio::test]
+async fn connection_credential_keys_endpoint_enforces_rbac_and_filters_by_purpose() {
+    let h = setup_harness().await;
+
+    // Seed secrets with multiple purposes via Admin.
+    for (name, purpose) in [
+        ("pg-readonly-cred", "connection_credential"),
+        ("ch-ingest-cred", "sink_credential"),
+        ("tde-backup-cert", "backup_cert"),
+        ("legacy-conn-auth", "connection_auth"),
+        ("patient-tok-key", "tokenization"),
+        ("dob-shift-key", "date_shift"),
+        ("synth-fake-seed", "fake_seed"),
+        ("siem-webhook-hmac", "webhook_signing"),
+    ] {
+        let (st, val) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/keys",
+            Some(&h.admin_tok),
+            Some(json!({
+                "name": name,
+                "purpose": purpose,
+                "kek_id": "kek-primary-2026",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "seed {name}: {val}");
+    }
+
+    // Unauthenticated -> 401.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/connections/credential-keys",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Viewer and DataSteward lack both `connections:manage` and `keys:read` -> 403.
+    for (label, tok) in [("viewer", &h.viewer_tok), ("data_steward", &h.steward_tok)] {
+        let (st, _) = send_json(
+            &h.app,
+            Method::GET,
+            "/api/connections/credential-keys",
+            Some(tok),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{label} must be forbidden from GET /api/connections/credential-keys"
+        );
+    }
+
+    // Operator (connections:manage without keys:read), Approver (keys:read), and Admin -> 200
+    // with ONLY connector credential metadata entries and zero plaintext/ciphertext fields.
+    for (label, tok) in [
+        ("operator", &h.operator_tok),
+        ("approver", &h.approver_tok),
+        ("admin", &h.admin_tok),
+    ] {
+        let (st, val) = send_json(
+            &h.app,
+            Method::GET,
+            "/api/connections/credential-keys",
+            Some(tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{label}: {val}");
+        let items = val.as_array().expect("credential-keys array");
+        assert!(
+            items.len() >= 4,
+            "{label} should see seeded connector credential keys: {val}"
+        );
+        assert!(
+            items.iter().all(|item| {
+                item["purpose"]
+                    .as_str()
+                    .is_some_and(unbak_server::is_allowed_credential_secret_purpose)
+            }),
+            "{label} must only receive allowed connector credential entries: {val}"
+        );
+        for item in items {
+            let obj = item.as_object().expect("SecretRef object");
+            assert!(!obj.contains_key("ciphertext"));
+            assert!(!obj.contains_key("ciphertext_hex"));
+            assert!(!obj.contains_key("wrapped_dek"));
+            assert!(!obj.contains_key("wrapped_dek_hex"));
+            assert!(!obj.contains_key("plaintext"));
+        }
+        assert!(items.iter().any(|item| item["name"] == "pg-readonly-cred"));
+        assert!(items.iter().any(|item| item["name"] == "ch-ingest-cred"));
+        assert!(items.iter().any(|item| item["name"] == "tde-backup-cert"));
+        assert!(items.iter().any(|item| item["name"] == "legacy-conn-auth"));
+        assert!(!items.iter().any(|item| item["name"] == "patient-tok-key"));
+        assert!(!items.iter().any(|item| item["name"] == "dob-shift-key"));
+        assert!(!items.iter().any(|item| item["name"] == "synth-fake-seed"));
+        assert!(!items.iter().any(|item| item["name"] == "siem-webhook-hmac"));
+    }
+
+    // Separation of duties (ADR 0012): Operator still cannot call GET /api/keys.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/keys",
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}

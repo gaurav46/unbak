@@ -1017,6 +1017,14 @@ export function useKeys(enabled = true) {
   });
 }
 
+export function useCredentialKeys(enabled = true) {
+  return useQuery({
+    queryKey: ['connections', 'credential-keys'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/connections/credential-keys', { signal }),
+  });
+}
+
 export function useKeyMetadata(enabled = true) {
   return useQuery({
     queryKey: ['keys', 'metadata'],
@@ -1031,6 +1039,7 @@ export function useCreateKey() {
     mutationFn: (body: CreateSecretRequest) => apiCall('post', '/keys', { body }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['keys'] });
+      void queryClient.invalidateQueries({ queryKey: ['connections', 'credential-keys'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
   });
@@ -1043,6 +1052,7 @@ export function useRotateKey() {
       apiCall('post', '/keys/{id}/rotate', { path: { id: secretId }, body }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['keys'] });
+      void queryClient.invalidateQueries({ queryKey: ['connections', 'credential-keys'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
   });

@@ -87,9 +87,10 @@ use crate::store::{
     MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
     MAX_RUNS_PAGE_LIMIT, MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion,
     NewUser, PasswordChangeRevocations, PipelineListParams, RunListParams, SchemaChangeListParams,
-    SecretTargetBinding, builtin_classification_rule_packs, compute_schema_drift,
-    extract_secret_target_binding, format_schema_drift_warning, has_full_admin_permissions,
-    hash_policy_definition, is_allowed_credential_secret_purpose, is_builtin_rule_pack_id,
+    SecretTargetBinding, allowed_credential_secret_purposes_for_target,
+    builtin_classification_rule_packs, compute_schema_drift, extract_secret_target_binding,
+    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
+    is_allowed_credential_secret_purpose_for_target, is_builtin_rule_pack_id,
     policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
     sanitize_error_detail, sanitize_text_bounded_bytes, target_endpoint_changed,
     validate_api_token_request, validate_connection_config, validate_custom_rule_pack,
@@ -104,6 +105,8 @@ fn validate_credential_secret_reference(
     guard: &StoreInner,
     actor: &AuthUser,
     secret_id: Uuid,
+    target_kind: ProbeJobTargetKind,
+    connector_kind: &str,
     target_binding: Option<&SecretTargetBinding>,
     existing_resource: Option<(ProbeJobTargetKind, Uuid)>,
     existing_secret_id: Option<Uuid>,
@@ -112,11 +115,27 @@ fn validate_credential_secret_reference(
     let stored = guard.secrets.get(&secret_id).ok_or_else(|| {
         ServerError::Validation("secret_id does not reference an existing key in Keys".to_owned())
     })?;
-    if !is_allowed_credential_secret_purpose(&stored.meta.purpose) {
-        return Err(ServerError::Validation(
-            "secret_id references a secret whose purpose is not permitted for connection or sink credentials; use a credential-purpose secret (`connection_credential`, `sink_credential`, or `backup_cert`)"
-                .to_owned(),
-        ));
+    if !is_allowed_credential_secret_purpose_for_target(
+        target_kind,
+        connector_kind,
+        &stored.meta.purpose,
+    ) {
+        let expected = allowed_credential_secret_purposes_for_target(target_kind, connector_kind)
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let message = if actor.has_permission(Permission::KeysRead) {
+            format!(
+                "secret_id references a secret with purpose `{}` which is not permitted for `{connector_kind}` credentials; expected one of {expected}",
+                stored.meta.purpose
+            )
+        } else {
+            format!(
+                "secret_id references a secret whose purpose is not permitted for `{connector_kind}` credentials; expected one of {expected}"
+            )
+        };
+        return Err(ServerError::Validation(message));
     }
     if actor.has_permission(Permission::KeysManage) {
         return Ok(());
@@ -3812,6 +3831,8 @@ impl MetadataStore for InMemoryStore {
                     guard,
                     actor,
                     secret_id,
+                    ProbeJobTargetKind::Connection,
+                    &req.kind,
                     target_binding.as_ref(),
                     None,
                     None,
@@ -3925,6 +3946,8 @@ impl MetadataStore for InMemoryStore {
                     guard,
                     actor,
                     secret_id,
+                    ProbeJobTargetKind::Connection,
+                    &next_kind,
                     target_binding.as_ref(),
                     Some((ProbeJobTargetKind::Connection, connection_id)),
                     existing.secret_id,
@@ -4077,6 +4100,8 @@ impl MetadataStore for InMemoryStore {
                     guard,
                     actor,
                     secret_id,
+                    ProbeJobTargetKind::Sink,
+                    &req.kind,
                     target_binding.as_ref(),
                     None,
                     None,
@@ -4194,6 +4219,8 @@ impl MetadataStore for InMemoryStore {
                     guard,
                     actor,
                     secret_id,
+                    ProbeJobTargetKind::Sink,
+                    &next_kind,
                     target_binding.as_ref(),
                     Some((ProbeJobTargetKind::Sink, sink_id)),
                     existing.secret_id,
@@ -5005,15 +5032,23 @@ impl MetadataStore for InMemoryStore {
         guard.probe_lease_expiries.insert((new_exp, job_id));
 
         // Deliver ONLY the KEK-wrapped envelope payload required for this probe job (never plaintext),
-        // and only when the secret's purpose is in the credential allow-list.
+        // and only when the secret's purpose is permitted for this connector target.
         let wrapped_secret = target.secret_id.and_then(|sid| {
             guard
                 .secrets
                 .get(&sid)
-                .filter(|stored| is_allowed_credential_secret_purpose(&stored.meta.purpose))
+                .filter(|stored| {
+                    is_allowed_credential_secret_purpose_for_target(
+                        target.target_kind,
+                        &target.connector_kind,
+                        &stored.meta.purpose,
+                    )
+                })
                 .and_then(|stored| match &stored.material {
                     StoredSecretMaterial::Envelope(wrapped)
-                        if is_allowed_credential_secret_purpose(
+                        if is_allowed_credential_secret_purpose_for_target(
+                            target.target_kind,
+                            &target.connector_kind,
                             &wrapped.expose_secret().purpose,
                         ) =>
                     {

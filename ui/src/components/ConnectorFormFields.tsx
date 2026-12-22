@@ -425,8 +425,19 @@ const CONNECTOR_SECRET_PURPOSE_LABELS: Record<string, string> = {
   connection_auth: 'Connection auth',
 };
 
-function isAllowedConnectorSecretPurpose(purpose: string): boolean {
-  return Object.prototype.hasOwnProperty.call(CONNECTOR_SECRET_PURPOSE_LABELS, purpose);
+const ALL_CONNECTOR_SECRET_PURPOSES = Object.keys(CONNECTOR_SECRET_PURPOSE_LABELS);
+
+function allowedConnectorSecretPurposes(
+  targetKind: 'connection' | 'sink',
+  connectorKind: string,
+): readonly string[] {
+  if (targetKind === 'sink') {
+    return ['connection_credential', 'sink_credential', 'connection_auth'];
+  }
+  if (connectorKind.trim().toLowerCase() === 'mssql-bak') {
+    return ['connection_credential', 'backup_cert', 'connection_auth'];
+  }
+  return ['connection_credential', 'connection_auth'];
 }
 
 function SecretKeyField({
@@ -437,6 +448,7 @@ function SecretKeyField({
   canReadKeys,
   canManageKeys,
   keys,
+  allowedPurposes = ALL_CONNECTOR_SECRET_PURPOSES,
   onCreateSecret,
 }: {
   id: string;
@@ -446,18 +458,19 @@ function SecretKeyField({
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
+  allowedPurposes?: readonly string[];
   onCreateSecret?: () => void;
 }) {
-  const allowedKeys = keys.filter((k) => isAllowedConnectorSecretPurpose(k.purpose));
+  const allowedKeys = keys.filter((k) => allowedPurposes.includes(k.purpose));
   const selectedKey = value !== '' ? keys.find((k) => k.id === value) : undefined;
   const hasDisallowedSelectedKey = Boolean(
-    selectedKey && !isAllowedConnectorSecretPurpose(selectedKey.purpose),
+    selectedKey && !allowedPurposes.includes(selectedKey.purpose),
   );
   const hasUnknownSelectedKey = value !== '' && !selectedKey;
   const hint = (
     <>
-      Credentials are envelope-encrypted via <code className="font-mono">/api/keys</code> or the CLI
-      and never stored in config JSON.
+      Credentials are envelope-encrypted via Keys &amp; Secrets or{' '}
+      <code className="font-mono">/api/keys</code> and never stored in config JSON.
     </>
   );
 
@@ -524,7 +537,9 @@ function SecretKeyField({
             id={hintId}
             className="mt-1.5 rounded-md border border-amber-200/80 bg-amber-50 px-2.5 py-1 text-[11px] text-amber-800"
           >
-            Only Connection credential and Backup / TDE certificate keys can be attached.
+            Credentials are envelope-encrypted via Keys &amp; Secrets or{' '}
+            <code className="font-mono">/api/keys</code>. Only connector credential keys can be
+            attached, and an Admin can create new credentials.
           </p>
         )}
       </div>
@@ -808,6 +823,7 @@ export function ConnectionStructuredFields({
         canReadKeys={canReadKeys}
         canManageKeys={canManageKeys}
         keys={keys}
+        allowedPurposes={allowedConnectorSecretPurposes('connection', value.kind)}
         onCreateSecret={onCreateSecret}
       />
     </div>
@@ -960,6 +976,7 @@ export function SinkStructuredFields({
         canReadKeys={canReadKeys}
         canManageKeys={canManageKeys}
         keys={keys}
+        allowedPurposes={allowedConnectorSecretPurposes('sink', value.kind)}
         onCreateSecret={onCreateSecret}
       />
     </div>

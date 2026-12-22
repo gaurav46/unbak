@@ -929,7 +929,25 @@ const ALLOWED_CREDENTIAL_SECRET_PURPOSES = new Set([
   'connection_auth',
 ]);
 
-function assertAllowedConnectorSecret(secretId: string): void {
+function allowedCredentialPurposesForTarget(
+  targetKind: 'connection' | 'sink',
+  connectorKind: string,
+): readonly string[] {
+  if (targetKind === 'sink') {
+    return ['connection_credential', 'sink_credential', 'connection_auth'];
+  }
+  if (connectorKind.trim().toLowerCase() === 'mssql-bak') {
+    return ['connection_credential', 'backup_cert', 'connection_auth'];
+  }
+  return ['connection_credential', 'connection_auth'];
+}
+
+function assertAllowedConnectorSecret(
+  secretId: string,
+  targetKind: 'connection' | 'sink',
+  connectorKind: string,
+  canReadKeys: boolean,
+): void {
   if (!UUID_RE.test(secretId)) {
     throw validation('secret_id must be a valid UUID');
   }
@@ -937,14 +955,23 @@ function assertAllowedConnectorSecret(secretId: string): void {
   if (!found) {
     throw validation(`secret_id \`${secretId}\` does not reference an existing key`);
   }
-  if (!ALLOWED_CREDENTIAL_SECRET_PURPOSES.has(found.purpose)) {
+  const allowed = allowedCredentialPurposesForTarget(targetKind, connectorKind);
+  if (!allowed.includes(found.purpose)) {
+    const expected = allowed.map((p) => `\`${p}\``).join(', ');
     throw validation(
-      'secret_id references a secret whose purpose is not permitted for connection or sink credentials; use a credential-purpose secret (`connection_credential`, `sink_credential`, or `backup_cert`)',
+      canReadKeys
+        ? `secret_id references a secret with purpose \`${found.purpose}\` which is not permitted for \`${connectorKind}\` credentials; expected one of ${expected}`
+        : `secret_id references a secret whose purpose is not permitted for \`${connectorKind}\` credentials; expected one of ${expected}`,
     );
   }
 }
 
-function probeSecretStep(secretId: string | null, kind?: string): ProbeStepResult {
+function probeSecretStep(
+  secretId: string | null,
+  targetKind: 'connection' | 'sink',
+  kind?: string,
+  canReadKeys = true,
+): ProbeStepResult {
   if (!secretId) {
     return {
       name: 'Secret reference',
@@ -973,19 +1000,25 @@ function probeSecretStep(secretId: string | null, kind?: string): ProbeStepResul
       latency_ms: 2,
     };
   }
-  if (!ALLOWED_CREDENTIAL_SECRET_PURPOSES.has(found.purpose)) {
+  const allowed = allowedCredentialPurposesForTarget(targetKind, kind ?? '');
+  if (!allowed.includes(found.purpose)) {
+    const expected = allowed.map((p) => `\`${p}\``).join(', ');
     return {
       name: 'Secret reference',
       status: 'fatal',
-      message: `Secret \`${found.name}\` (v${found.version}) has purpose \`${found.purpose}\` which is not permitted for connection or sink credentials`,
-      hint: 'Select a Connection credential or Backup / TDE certificate key.',
+      message: canReadKeys
+        ? `Secret \`${found.name}\` (v${found.version}) has purpose \`${found.purpose}\` which is not permitted for \`${kind ?? targetKind}\` credentials; expected one of ${expected}`
+        : `Referenced secret is not permitted for \`${kind ?? targetKind}\` credentials; expected one of ${expected}`,
+      hint: `Attach a permitted credential secret (${expected}) rather than a de-identification or signing key.`,
       latency_ms: 2,
     };
   }
   return {
     name: 'Secret reference',
     status: 'pass',
-    message: `Resolved secret key ${found.name} (v${found.version})`,
+    message: canReadKeys
+      ? `Resolved secret key ${found.name} (v${found.version})`
+      : 'Envelope-encrypted credential key verified',
     hint: null,
     latency_ms: 2,
   };
@@ -1013,6 +1046,7 @@ function runMockConnectionProbe(
   kind: string,
   config: unknown,
   secretId: string | null,
+  canReadKeys = true,
 ): ConnectionTestResponse {
   const steps: ProbeStepResult[] = [];
   const cfg =
@@ -1120,7 +1154,7 @@ function runMockConnectionProbe(
     });
   }
 
-  steps.push(probeSecretStep(secretId, kind));
+  steps.push(probeSecretStep(secretId, 'connection', kind, canReadKeys));
 
   let workerDispatched = false;
   if (steps[0]?.status === 'pass' && steps[1]?.status !== 'fatal') {
@@ -1215,6 +1249,7 @@ function runMockSinkProbe(
   config: unknown,
   objectStoreUrl: string | null,
   secretId: string | null,
+  canReadKeys = true,
 ): ConnectionTestResponse {
   const steps: ProbeStepResult[] = [];
   const cfg =
@@ -1297,7 +1332,7 @@ function runMockSinkProbe(
     });
   }
 
-  steps.push(probeSecretStep(secretId, kind));
+  steps.push(probeSecretStep(secretId, 'sink', kind, canReadKeys));
 
   let workerDispatched = false;
   if (steps[0]?.status === 'pass' && steps[1]?.status !== 'fatal') {
@@ -2660,6 +2695,10 @@ export const handlers: HttpHandler[] = [
         .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id)),
     }));
   }),
+  route('get', '/connections/credential-keys', ({ caller }) => {
+    requireAnyPermission(caller, ['connections:manage', 'keys:read']);
+    return state.secrets.filter((secret) => ALLOWED_CREDENTIAL_SECRET_PURPOSES.has(secret.purpose));
+  }),
   route(
     'post',
     '/connections',
@@ -2674,7 +2713,12 @@ export const handlers: HttpHandler[] = [
         throw conflict(`connection \`${body.name.trim()}\` already exists`);
       }
       if (body.secret_id) {
-        assertAllowedConnectorSecret(body.secret_id);
+        assertAllowedConnectorSecret(
+          body.secret_id,
+          'connection',
+          body.kind.trim(),
+          caller.permissions.includes('keys:read'),
+        );
       }
       const created = {
         id: nextMockId(MOCK_ID_KIND.connection),
@@ -2722,7 +2766,12 @@ export const handlers: HttpHandler[] = [
     }
     if ('secret_id' in body) {
       if (body.secret_id) {
-        assertAllowedConnectorSecret(body.secret_id);
+        assertAllowedConnectorSecret(
+          body.secret_id,
+          'connection',
+          existing.kind,
+          caller.permissions.includes('keys:read'),
+        );
         existing.secret_id = body.secret_id;
       } else {
         existing.secret_id = null;
@@ -2799,14 +2848,24 @@ export const handlers: HttpHandler[] = [
   route('post', '/connections/test', async ({ request, caller }) => {
     requirePermission(caller, 'connections:manage');
     const body = await jsonBody<TestConnectionRequest>(request);
-    return runMockConnectionProbe(body.kind, body.config, body.secret_id ?? null);
+    return runMockConnectionProbe(
+      body.kind,
+      body.config,
+      body.secret_id ?? null,
+      caller.permissions.includes('keys:read'),
+    );
   }),
   route('post', '/connections/{id}/test', ({ params, caller }) => {
     requirePermission(caller, 'connections:manage');
     const id = params.id ?? '';
     const conn = state.connections.find((c) => c.id === id);
     if (!conn) throw notFound('connection', id);
-    return runMockConnectionProbe(conn.kind, conn.config, conn.secret_id ?? null);
+    return runMockConnectionProbe(
+      conn.kind,
+      conn.config,
+      conn.secret_id ?? null,
+      caller.permissions.includes('keys:read'),
+    );
   }),
   route('get', '/sinks', ({ caller }) => {
     requirePermission(caller, 'catalog:read');
@@ -2829,7 +2888,12 @@ export const handlers: HttpHandler[] = [
         throw validation('object store URL must use s3://, gs://, az://, abfss:// or file://');
       }
       if (body.secret_id) {
-        assertAllowedConnectorSecret(body.secret_id);
+        assertAllowedConnectorSecret(
+          body.secret_id,
+          'sink',
+          body.kind.trim(),
+          caller.permissions.includes('keys:read'),
+        );
       }
       const created = {
         id: nextMockId(MOCK_ID_KIND.sink),
@@ -2888,7 +2952,12 @@ export const handlers: HttpHandler[] = [
     }
     if ('secret_id' in body) {
       if (body.secret_id) {
-        assertAllowedConnectorSecret(body.secret_id);
+        assertAllowedConnectorSecret(
+          body.secret_id,
+          'sink',
+          existing.kind,
+          caller.permissions.includes('keys:read'),
+        );
         existing.secret_id = body.secret_id;
       } else {
         existing.secret_id = null;
@@ -2955,6 +3024,7 @@ export const handlers: HttpHandler[] = [
       body.config,
       body.object_store_url ?? null,
       body.secret_id ?? null,
+      caller.permissions.includes('keys:read'),
     );
   }),
   route('post', '/sinks/{id}/test', ({ params, caller }) => {
@@ -2967,6 +3037,7 @@ export const handlers: HttpHandler[] = [
       sink.config,
       sink.object_store_url ?? null,
       sink.secret_id ?? null,
+      caller.permissions.includes('keys:read'),
     );
   }),
   route('get', '/probe-jobs/{job_id}', ({ params, caller }) => {

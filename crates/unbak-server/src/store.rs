@@ -90,6 +90,47 @@ pub fn is_allowed_credential_secret_purpose(purpose: &str) -> bool {
     ALLOWED_CREDENTIAL_SECRET_PURPOSES.contains(&trimmed)
 }
 
+/// Returns the explicit allow-list of credential secret `purpose` tags permitted for a given
+/// connector target kind and connector engine kind (ADR 0008).
+///
+/// - `mssql-bak` source connections accept `connection_credential`, `backup_cert`, and
+///   `connection_auth`.
+/// - Other source connections (such as `postgres`) accept `connection_credential` and
+///   `connection_auth`.
+/// - Target sinks (`clickhouse`, `iceberg`) accept `connection_credential`, `sink_credential`,
+///   and `connection_auth`.
+#[must_use]
+pub fn allowed_credential_secret_purposes_for_target(
+    target_kind: ProbeJobTargetKind,
+    connector_kind: &str,
+) -> &'static [&'static str] {
+    match target_kind {
+        ProbeJobTargetKind::Connection => {
+            if connector_kind.trim().eq_ignore_ascii_case("mssql-bak") {
+                &["connection_credential", "backup_cert", "connection_auth"]
+            } else {
+                &["connection_credential", "connection_auth"]
+            }
+        }
+        ProbeJobTargetKind::Sink => &[
+            "connection_credential",
+            "sink_credential",
+            "connection_auth",
+        ],
+    }
+}
+
+/// Returns `true` if `purpose` is allowed for the specified connector target and engine kind.
+#[must_use]
+pub fn is_allowed_credential_secret_purpose_for_target(
+    target_kind: ProbeJobTargetKind,
+    connector_kind: &str,
+    purpose: &str,
+) -> bool {
+    let trimmed = purpose.trim();
+    allowed_credential_secret_purposes_for_target(target_kind, connector_kind).contains(&trimmed)
+}
+
 /// Canonical endpoint identity binding a credential secret to an authorized connector target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretTargetBinding {
