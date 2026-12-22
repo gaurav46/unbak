@@ -4,6 +4,7 @@ import { apiCall } from './client';
 export interface UsePqcKeysOptions {
   enabled?: boolean;
   refetchOnWindowFocus?: boolean;
+  retry?: boolean | number;
 }
 
 export function usePqcKeys(options?: UsePqcKeysOptions) {
@@ -15,5 +16,6 @@ export function usePqcKeys(options?: UsePqcKeysOptions) {
     ...(options?.refetchOnWindowFocus !== undefined
       ? { refetchOnWindowFocus: options.refetchOnWindowFocus }
       : {}),
+    ...(options?.retry !== undefined ? { retry: options.retry } : {}),
   });
 }

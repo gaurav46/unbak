@@ -339,4 +339,170 @@ describe('LoginScreen', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('sends a single PQC key request on initial offline load and on each manual Retry without retry backoff', async () => {
+    const user = userEvent.setup();
+    let pqcKeyRequests = 0;
+
+    server.use(
+      http.get(PQC_KEYS_URL, () => {
+        pqcKeyRequests += 1;
+        return new HttpResponse('Bad Gateway', {
+          status: 502,
+          headers: { 'Content-Type': 'text/plain' },
+        });
+      }),
+    );
+
+    render(<App />);
+
+    const statusRegion = screen.getByRole('region', { name: /sign-in security status/i });
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+    expect(pqcKeyRequests).toBe(1);
+
+    const retryButton = within(statusRegion).getByRole('button', { name: /^retry$/i });
+    expect(retryButton).toBeEnabled();
+    await user.click(retryButton);
+
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('button', { name: /^retry$/i })).toBeEnabled();
+    });
+    expect(pqcKeyRequests).toBe(2);
+  });
+
+  it('immediately replaces the active-encryption banner on mid-submit disconnect and sends one PQC key refetch', async () => {
+    const user = userEvent.setup();
+    let pqcKeyRequests = 0;
+    let releaseDisconnectRefetch!: () => void;
+    const disconnectRefetchGate = new Promise<void>((resolve) => {
+      releaseDisconnectRefetch = resolve;
+    });
+    let offline = false;
+
+    server.use(
+      http.get(PQC_KEYS_URL, async () => {
+        pqcKeyRequests += 1;
+        if (offline) {
+          await disconnectRefetchGate;
+          return new HttpResponse('Bad Gateway', {
+            status: 502,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({
+          credential_kem: {
+            algorithm: 'ML-KEM-768',
+            key_id: 'kem-2026-01',
+            public_key_b64: 'AAAA',
+            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+          },
+          audit_signature: {
+            algorithm: 'ML-DSA-65',
+            key_id: 'dsa-2026-01',
+            public_key_b64: 'BBBB',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+          },
+        });
+      }),
+    );
+
+    render(<App />);
+
+    const statusRegion = screen.getByRole('region', { name: /sign-in security status/i });
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
+    });
+    expect(pqcKeyRequests).toBe(1);
+
+    await user.type(screen.getByLabelText(/username/i), 'casey.admin');
+    await user.type(screen.getByLabelText(/password/i), 'demo-password');
+
+    offline = true;
+    server.use(http.post(PQC_CHALLENGE_URL, () => new HttpResponse(null, { status: 502 })));
+
+    await user.click(screen.getByRole('button', { name: /^sign in$/i }));
+
+    // Offline banner replaces the active-encryption banner immediately while the single refetch is still in flight.
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+    expect(statusRegion).not.toHaveTextContent(/encrypted sign-in active/i);
+    expect(within(statusRegion).getByRole('button', { name: /retrying…/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^sign in$/i })).toBeDisabled();
+
+    releaseDisconnectRefetch();
+
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('button', { name: /^retry$/i })).toBeEnabled();
+    });
+    // 1 initial load + 1 login() key fetch + 1 disconnect refetch (zero automatic retries).
+    expect(pqcKeyRequests).toBe(3);
+    expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+  });
+
+  it('restores the active-encryption banner and clears the submit error when a brief mid-submit blip recovers during refetch', async () => {
+    const user = userEvent.setup();
+    let pqcKeyRequests = 0;
+    let releaseDisconnectRefetch!: () => void;
+    const disconnectRefetchGate = new Promise<void>((resolve) => {
+      releaseDisconnectRefetch = resolve;
+    });
+    let holdNextKeysFetch = false;
+
+    server.use(
+      http.get(PQC_KEYS_URL, async () => {
+        pqcKeyRequests += 1;
+        if (holdNextKeysFetch) {
+          await disconnectRefetchGate;
+        }
+        return HttpResponse.json({
+          credential_kem: {
+            algorithm: 'ML-KEM-768',
+            key_id: 'kem-2026-01',
+            public_key_b64: 'AAAA',
+            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+          },
+          audit_signature: {
+            algorithm: 'ML-DSA-65',
+            key_id: 'dsa-2026-01',
+            public_key_b64: 'BBBB',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+          },
+        });
+      }),
+    );
+
+    render(<App />);
+
+    const statusRegion = screen.getByRole('region', { name: /sign-in security status/i });
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
+    });
+
+    await user.type(screen.getByLabelText(/username/i), 'casey.admin');
+    await user.type(screen.getByLabelText(/password/i), 'demo-password');
+
+    holdNextKeysFetch = true;
+    server.use(http.post(PQC_CHALLENGE_URL, () => new HttpResponse(null, { status: 502 })));
+
+    await user.click(screen.getByRole('button', { name: /^sign in$/i }));
+
+    const form = screen.getByRole('form', { name: /sign in/i });
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+    expect(within(form).getByRole('alert')).toHaveTextContent(SERVER_UNREACHABLE_MESSAGE);
+
+    releaseDisconnectRefetch();
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
+    });
+    expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^sign in$/i })).toBeEnabled();
+    // 1 initial load + 1 login() key fetch + 1 disconnect refetch.
+    expect(pqcKeyRequests).toBe(3);
+  });
 });
