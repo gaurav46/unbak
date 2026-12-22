@@ -1,0 +1,42 @@
+# Encrypted Auth, RBAC & PQC Security Audit
+
+Users sign in to the `unbak` Governance Console using browser-side NIST FIPS 203 `ML-KEM-768` credential encapsulation so plaintext passwords never leave the browser, receive an `ML-DSA-65`-signed bearer token (`unbak_pqt_...`), manage personal API tokens or RBAC roles, and independently verify the tamper-evident SHA-256 + `ML-DSA-65` audit log both server-side and locally in the browser.
+
+## Sub-features
+
+- `pqc-login`: Sign in on `LoginScreen` with `ML-KEM-768` envelope encryption and confirm the signed-in user region renders with effective roles.
+- `pqc-key-posture`: Inspect active `ML-KEM-768` credential KEM and `ML-DSA-65` audit/token signing keys on **Security & Audit**.
+- `audit-verify-browser`: Trigger independent client-side `ML-DSA-65` signature verification on the **Audit Log** tab and confirm zero invalid entries.
+- `audit-verify-api`: Confirm server-side full-chain verification via `GET /api/audit/verify` and export filtered audit entries via `GET /api/audit`.
+- `sign-out`: Sign out via the header button and confirm the session ends and returns to `LoginScreen`.
+
+## How to get to it (user POV)
+
+- **Web UI Login:** Navigate to `${UI_URL}/` (unauthenticated visitors always land on `LoginScreen`).
+- **Web UI Security & Audit:** Click the navigation rail link **Security & Audit** (`/security`), or open `/security?tab=pqc` for PQC Key Management and `/security?tab=audit` for the Audit Log.
+- **Web UI Users & Access / Account:** Click **Users & Access** (`/users`) or open **Account Settings** (`/account`) from the header account menu.
+- **REST API:** `GET /api/crypto/pqc-keys`, `POST /api/crypto/pqc-challenge`, `POST /api/auth/login`, `GET /api/audit`, `GET /api/audit/verify`, `POST /api/auth/logout`.
+
+## Driving it with Playwright and curl
+
+Preconditions: Live instance started with `.cursor/skills/verify-unbak/scripts/launch.sh` (`--mode live`), `doctor.sh "$STATE_FILE"` exited `0`, and `source "$STATE_FILE"` loaded `UI_URL`, `SERVER_URL`, `ADMIN_PW_FILE`, and `PROOF_DIR`.
+
+- **Verify encrypted login readiness:** Load `${UI_URL}/` in Playwright and assert `await expect(page.getByText(/encrypted sign-in active/i)).toBeVisible()`. Observable result: emerald security status banner confirms `ML-KEM-768` public key was fetched from `unbak-server` via Vite proxy.
+- **Sign in as bootstrap admin:** Fill `page.getByLabel('Username')` with `admin`, fill `page.getByLabel('Password')` with the trimmed contents of `$ADMIN_PW_FILE`, click `page.getByRole('button', { name: /^sign in$/i })`, and assert `await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText('admin')`. Observable result: POST `/api/auth/login` sends `pqc_encrypted_password` (no `password` field), returns an `unbak_pqt_` token, and loads **Connections & Snapshots**.
+- **Inspect PQC keys in UI:** Click `page.getByRole('link', { name: /security & audit/i })`, assert `await expect(page.getByRole('heading', { name: 'Security & Audit', level: 1 })).toBeVisible()`, and click `page.getByRole('tab', { name: /^pqc key management$/i })`. Observable result: `page.getByRole('region', { name: /active post-quantum keys/i })` lists active `ML-KEM-768` and `ML-DSA-65` key IDs matching `GET ${SERVER_URL}/api/crypto/pqc-keys`.
+- **Run client-side ML-DSA-65 audit verification:** Click `page.getByRole('tab', { name: /^audit log$/i })`, click `page.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i })`, and assert `await expect(page.getByText(/audit signatures verified locally in browser/i)).toBeVisible()`. Capture `${PROOF_DIR}/security-audit-verified.png`. Observable result: browser verifies every `ML-DSA-65` signature locally via `@noble/post-quantum` Web Worker.
+- **Cross-check server-side audit chain via API:** Run:
+  ```bash
+  ADMIN_TOKEN="$(jq -n --arg p "$(cat "$ADMIN_PW_FILE")" '{username:"admin",password:$p}' \
+    | curl -fsS -H 'content-type: application/json' -d @- "${SERVER_URL}/api/auth/login" | jq -r '.access_token')"
+  curl -fsS -H "Authorization: Bearer ${ADMIN_TOKEN}" "${SERVER_URL}/api/audit/verify" \
+    | tee "${PROOF_DIR}/api-audit-verify.json" | jq -e '.chain_valid == true and .pqc_signatures_valid == true and .entries_checked >= 1'
+  ```
+  Observable result: JSON reports `"chain_valid": true`, `"pqc_signatures_valid": true`, and `entries_checked >= 1`.
+- **Sign out cleanly:** Click `page.getByRole('button', { name: /sign out/i })` and assert `await expect(page.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible()`. Observable result: server revokes the session (`POST /api/auth/logout`) and UI returns to `LoginScreen`.
+
+## Gotchas
+
+- **Secure context required for browser Web Crypto:** `ML-KEM-768` encapsulation uses `window.crypto.subtle`, which browsers disable on non-loopback plain HTTP origins. Always open `http://127.0.0.1:<UI_PORT>` or `http://localhost:<UI_PORT>`.
+- **Session tokens live in memory only:** A full browser reload (`page.reload()`) clears the in-memory `unbak_pqt_` token and returns to `LoginScreen` by design; do not expect session persistence across hard reloads.
+- **Bootstrap admin vs mock accounts:** In `--mode live`, only `admin` and `approver` (with throwaway passwords in `$ADMIN_PW_FILE` / `$APPROVER_PW_FILE`) exist; mock accounts (`casey.admin` / `demo-password`) only work in `--mode mock`.
