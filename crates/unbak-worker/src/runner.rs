@@ -543,8 +543,19 @@ impl<'a> PartitionLogShipper<'a> {
                     self.dropped_batches
                 ),
             };
-            if batch.len() >= MAX_RUN_LOG_BATCH_ENTRIES {
-                batch.pop();
+            let marker_bytes = marker.stage.len().saturating_add(marker.message.len());
+            let mut batch_bytes: usize = batch.iter().fold(0usize, |acc, item| {
+                acc.saturating_add(item.stage.len())
+                    .saturating_add(item.message.len())
+            });
+            while !batch.is_empty()
+                && (batch.len() >= MAX_RUN_LOG_BATCH_ENTRIES
+                    || batch_bytes.saturating_add(marker_bytes) > MAX_RUN_LOG_BATCH_BYTES)
+            {
+                if let Some(removed) = batch.pop() {
+                    let removed_bytes = removed.stage.len().saturating_add(removed.message.len());
+                    batch_bytes = batch_bytes.saturating_sub(removed_bytes);
+                }
             }
             batch.insert(0, marker);
         }
@@ -1408,5 +1419,118 @@ mod tests {
             !logs.contains(secret_token),
             "bearer token must never appear in warn logs"
         );
+    }
+
+    #[tokio::test]
+    async fn log_shipper_trims_trailing_entries_for_byte_cap_before_prepending_drop_marker() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use uuid::Uuid;
+
+        struct ValidatingLogClient {
+            fail_next: AtomicBool,
+            flushed: std::sync::Mutex<Vec<Vec<PushPartitionLogItem>>>,
+        }
+        #[async_trait::async_trait]
+        impl PartitionLeaseClient for ValidatingLogClient {
+            async fn lease_next(
+                &self,
+                _worker_id: &str,
+                _run_id: Option<Uuid>,
+                _lease_ttl_secs: i64,
+            ) -> Result<Option<unbak_server::models::RunPartition>> {
+                Ok(None)
+            }
+            async fn heartbeat(
+                &self,
+                _partition_row_id: Uuid,
+                _worker_id: &str,
+                _lease_ttl_secs: i64,
+                _checkpoint: Option<serde_json::Value>,
+            ) -> Result<unbak_server::models::RunPartition> {
+                unreachable!("not used")
+            }
+            async fn complete(
+                &self,
+                _partition_row_id: Uuid,
+                _worker_id: &str,
+                _manifest: PartitionWriteManifest,
+                _lineage_edges: Vec<ReportedLineageEdge>,
+            ) -> Result<unbak_server::models::RunPartition> {
+                unreachable!("not used")
+            }
+            async fn fail(
+                &self,
+                _partition_row_id: Uuid,
+                _worker_id: &str,
+                _error_kind: &str,
+                _error_detail: &str,
+                _retryable: bool,
+            ) -> Result<unbak_server::models::RunPartition> {
+                unreachable!("not used")
+            }
+            async fn push_partition_logs(
+                &self,
+                _partition_row_id: Uuid,
+                _worker_id: &str,
+                entries: Vec<PushPartitionLogItem>,
+            ) -> Result<unbak_server::models::PushPartitionLogsResponse> {
+                if self.fail_next.swap(false, Ordering::SeqCst) {
+                    return Err(crate::error::WorkerError::InvalidConfig(
+                        "simulated failure".to_owned(),
+                    ));
+                }
+                let total_bytes: usize = entries.iter().fold(0usize, |acc, item| {
+                    acc.saturating_add(item.stage.len())
+                        .saturating_add(item.message.len())
+                });
+                assert!(
+                    entries.len() <= MAX_RUN_LOG_BATCH_ENTRIES,
+                    "batch exceeded entry cap: {}",
+                    entries.len()
+                );
+                assert!(
+                    total_bytes <= MAX_RUN_LOG_BATCH_BYTES,
+                    "batch exceeded byte cap: {total_bytes} > {MAX_RUN_LOG_BATCH_BYTES}"
+                );
+                let accepted = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+                self.flushed.lock().expect("lock").push(entries);
+                Ok(unbak_server::models::PushPartitionLogsResponse {
+                    accepted,
+                    truncated: false,
+                    total_retained: accepted,
+                })
+            }
+        }
+
+        let validating_client = ValidatingLogClient {
+            fail_next: AtomicBool::new(true),
+            flushed: std::sync::Mutex::new(Vec::new()),
+        };
+        let partition_row_id = Uuid::new_v4();
+
+        // Simulate a prior dropped batch by triggering a non-retryable failure on the first flush.
+        let mut shipper = PartitionLogShipper::new(partition_row_id, "w-drop-loop");
+        shipper.record(RunLogLevel::Info, "execute", "initial failing entry");
+        shipper.flush(&validating_client).await;
+        assert_eq!(shipper.dropped_batches, 1);
+
+        // Fill pending buffer close to MAX_RUN_LOG_BATCH_BYTES (64 KiB) with ~1 KiB messages so
+        // entry count is well below MAX_RUN_LOG_BATCH_ENTRIES (200) while byte size is at the cap.
+        let large_msg = "x".repeat(1_000);
+        for _ in 0..64 {
+            shipper.record(RunLogLevel::Info, "execute", &large_msg);
+        }
+
+        shipper.flush(&validating_client).await;
+
+        assert_eq!(
+            shipper.dropped_batches, 0,
+            "dropped_batches must reset after valid trimmed flush"
+        );
+        let batches = validating_client.flushed.lock().expect("lock");
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0][0].stage, "log_shipper");
+        assert_eq!(batches[0][0].level, RunLogLevel::Warn);
+        assert!(batches[0][0].message.contains("dropped 1 log batch"));
     }
 }

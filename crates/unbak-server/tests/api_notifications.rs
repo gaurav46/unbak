@@ -74,8 +74,9 @@ async fn login(app: &Router, username: &str, password: &str) -> String {
         .to_owned()
 }
 
-async fn setup_app() -> (Router, Arc<InMemoryStore>, EventHub) {
+async fn setup_app() -> (Router, Arc<InMemoryStore>, EventHub, String) {
     let store = Arc::new(InMemoryStore::new());
+    let test_pass = format!("notif-{}", Uuid::new_v4());
     for (username, role) in [
         ("admin.notif", Role::Admin),
         ("operator.notif", Role::Operator),
@@ -87,7 +88,7 @@ async fn setup_app() -> (Router, Arc<InMemoryStore>, EventHub) {
             .create_user(NewUser {
                 username: username.to_owned(),
                 display_name: username.to_owned(),
-                password_hash: hash_password(&secret_string("test-pass-123")).expect("hash"),
+                password_hash: hash_password(&secret_string(&test_pass)).expect("hash"),
                 roles: vec![role],
             })
             .await
@@ -96,17 +97,17 @@ async fn setup_app() -> (Router, Arc<InMemoryStore>, EventHub) {
     let events = EventHub::new();
     let state =
         AppState::new(Arc::clone(&store) as Arc<dyn MetadataStore>).with_events(events.clone());
-    (build_router(state), store, events)
+    (build_router(state), store, events, test_pass)
 }
 
 #[tokio::test]
 async fn notification_channels_rbac_crud_validation_and_pqc_audit() {
-    let (app, _store, _events) = setup_app().await;
-    let admin_tok = login(&app, "admin.notif", "test-pass-123").await;
-    let op_tok = login(&app, "operator.notif", "test-pass-123").await;
-    let viewer_tok = login(&app, "viewer.notif", "test-pass-123").await;
-    let steward_tok = login(&app, "steward.notif", "test-pass-123").await;
-    let approver_tok = login(&app, "approver.notif", "test-pass-123").await;
+    let (app, _store, _events, test_pass) = setup_app().await;
+    let admin_tok = login(&app, "admin.notif", &test_pass).await;
+    let op_tok = login(&app, "operator.notif", &test_pass).await;
+    let viewer_tok = login(&app, "viewer.notif", &test_pass).await;
+    let steward_tok = login(&app, "steward.notif", &test_pass).await;
+    let approver_tok = login(&app, "approver.notif", &test_pass).await;
 
     // Roles without notifications:manage get 403 Forbidden
     for tok in [&viewer_tok, &steward_tok, &approver_tok] {
@@ -306,14 +307,14 @@ async fn notification_channels_rbac_crud_validation_and_pqc_audit() {
 
 #[tokio::test]
 async fn terminal_partition_failure_emits_run_failed_event() {
-    let (app, _store, events) = setup_app().await;
+    let (app, _store, events, test_pass) = setup_app().await;
     let mut notif_rx = events
         .take_notification_receiver()
         .expect("notification queue receiver");
 
-    let admin_tok = login(&app, "admin.notif", "test-pass-123").await;
-    let op_tok = login(&app, "operator.notif", "test-pass-123").await;
-    let approver_tok = login(&app, "approver.notif", "test-pass-123").await;
+    let admin_tok = login(&app, "admin.notif", &test_pass).await;
+    let op_tok = login(&app, "operator.notif", &test_pass).await;
+    let approver_tok = login(&app, "approver.notif", &test_pass).await;
 
     // Create minimal source connection, sink, approved policy, and pipeline
     let (st, conn) = send_json(
@@ -478,13 +479,171 @@ async fn terminal_partition_failure_emits_run_failed_event() {
 }
 
 #[tokio::test]
+async fn notification_channels_reject_non_webhook_signing_secret_purposes() {
+    let (app, _store, _events, test_pass) = setup_app().await;
+    let admin_tok = login(&app, "admin.notif", &test_pass).await;
+    let op_tok = login(&app, "operator.notif", &test_pass).await;
+
+    // Create an unsigned generic webhook channel to exercise PATCH validation too.
+    let (st, created) = send_json(
+        &app,
+        Method::POST,
+        "/api/notifications/channels",
+        Some(&op_tok),
+        Some(json!({
+            "name": "Unsigned SIEM Webhook",
+            "kind": "generic_webhook",
+            "url": "https://hooks.example.com/unbak-unsigned",
+            "events": ["run_failed"],
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create unsigned channel: {created}"
+    );
+    let channel_id: Uuid = serde_json::from_value(created["id"].clone()).expect("channel id");
+
+    // Every non-webhook_signing purpose must be rejected on both create and update.
+    for purpose in [
+        "tokenization",
+        "date_shift",
+        "fake_seed",
+        "connection_credential",
+        "backup_cert",
+    ] {
+        let (st, secret_body) = send_json(
+            &app,
+            Method::POST,
+            "/api/keys",
+            Some(&admin_tok),
+            Some(json!({
+                "name": format!("non-signing-{purpose}"),
+                "purpose": purpose,
+                "kek_id": "default-kek"
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::CREATED,
+            "create {purpose} secret returned status {st}"
+        );
+        let bad_secret_id: Uuid =
+            serde_json::from_value(secret_body["id"].clone()).expect("secret id");
+
+        let (st, create_err) = send_json(
+            &app,
+            Method::POST,
+            "/api/notifications/channels",
+            Some(&op_tok),
+            Some(json!({
+                "name": format!("Invalid Secret Hook {purpose}"),
+                "kind": "generic_webhook",
+                "url": "https://hooks.example.com/unbak-invalid",
+                "events": ["run_failed"],
+                "enabled": true,
+                "secret_id": bad_secret_id
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 on create with {purpose} secret, got: {create_err}"
+        );
+        assert!(
+            create_err.to_string().contains("webhook_signing"),
+            "expected error to mention webhook_signing: {create_err}"
+        );
+        assert!(
+            !create_err.to_string().contains(purpose),
+            "operator without keys:read must not learn secret purpose `{purpose}`: {create_err}"
+        );
+
+        let (st, update_err) = send_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/notifications/channels/{channel_id}"),
+            Some(&op_tok),
+            Some(json!({
+                "secret_id": bad_secret_id
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 on update with {purpose} secret, got: {update_err}"
+        );
+        assert!(
+            update_err.to_string().contains("webhook_signing"),
+            "expected error to mention webhook_signing: {update_err}"
+        );
+        assert!(
+            !update_err.to_string().contains(purpose),
+            "operator without keys:read must not learn secret purpose `{purpose}`: {update_err}"
+        );
+    }
+
+    // A dedicated webhook_signing secret succeeds on update and can subsequently be cleared.
+    let (st, signing_secret) = send_json(
+        &app,
+        Method::POST,
+        "/api/keys",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "siem-webhook-signing",
+            "purpose": "webhook_signing",
+            "kek_id": "default-kek"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create signing secret returned status {st}"
+    );
+    let signing_secret_id: Uuid =
+        serde_json::from_value(signing_secret["id"].clone()).expect("signing secret id");
+
+    let (st, updated) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{channel_id}"),
+        Some(&op_tok),
+        Some(json!({ "secret_id": signing_secret_id })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "attach webhook_signing secret: {updated}"
+    );
+    assert_eq!(updated["secret_id"], json!(signing_secret_id));
+
+    let (st, cleared) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{channel_id}"),
+        Some(&op_tok),
+        Some(json!({ "secret_id": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "clear signing secret: {cleared}");
+    assert!(cleared["secret_id"].is_null());
+}
+
+#[tokio::test]
 async fn notification_channel_scoping_diagnostics_and_manual_retry_api() {
-    let (app, _store, _events) = setup_app().await;
-    let admin_tok = login(&app, "admin.notif", "test-pass-123").await;
-    let op_tok = login(&app, "operator.notif", "test-pass-123").await;
-    let viewer_tok = login(&app, "viewer.notif", "test-pass-123").await;
-    let steward_tok = login(&app, "steward.notif", "test-pass-123").await;
-    let approver_tok = login(&app, "approver.notif", "test-pass-123").await;
+    let (app, _store, _events, test_pass) = setup_app().await;
+    let admin_tok = login(&app, "admin.notif", &test_pass).await;
+    let op_tok = login(&app, "operator.notif", &test_pass).await;
+    let viewer_tok = login(&app, "viewer.notif", &test_pass).await;
+    let steward_tok = login(&app, "steward.notif", &test_pass).await;
+    let approver_tok = login(&app, "approver.notif", &test_pass).await;
 
     // Create channel scoped to prod-analytics
     let (st, created) = send_json(
@@ -640,4 +799,186 @@ async fn notification_channel_scoping_diagnostics_and_manual_retry_api() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(verify["chain_valid"], true);
     assert_eq!(verify["pqc_signatures_valid"], true);
+}
+
+#[tokio::test]
+async fn notification_channel_and_delivery_realtime_events_are_published_and_rbac_gated() {
+    use tokio_util::sync::CancellationToken;
+    use unbak_server::events::{EventSeverity, RealtimeEventDraft, can_receive_event};
+    use unbak_server::notifications::{
+        NotificationDispatcherConfig, spawn_notification_dispatcher,
+    };
+    use unbak_server::probes::ProbePolicy;
+
+    let (app, store, events, test_pass) = setup_app().await;
+    let op_tok = login(&app, "operator.notif", &test_pass).await;
+    let viewer_tok = login(&app, "viewer.notif", &test_pass).await;
+    let mut sub = events.subscribe();
+
+    let webhook_url = "https://127.0.0.1/hooks/secret-token-should-never-leak";
+    let (st, created) = send_json(
+        &app,
+        Method::POST,
+        "/api/notifications/channels",
+        Some(&op_tok),
+        Some(json!({
+            "name": "Realtime Ops Hook",
+            "kind": "generic_webhook",
+            "url": webhook_url,
+            "events": ["run_failed"],
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let channel_id: Uuid = serde_json::from_value(created["id"].clone()).expect("channel id");
+
+    let created_ev = timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("created event timeout")
+        .expect("created event");
+    assert_eq!(
+        created_ev.event.kind,
+        RealtimeEventKind::NotificationChannelCreated
+    );
+    assert_eq!(created_ev.event.screen, "security");
+    assert_eq!(created_ev.event.resource_id, channel_id.to_string());
+    assert!(
+        !created_ev
+            .event
+            .summary
+            .contains("secret-token-should-never-leak")
+            && !created_ev.event.summary.contains("127.0.0.1"),
+        "realtime event summary must not leak webhook URLs: {}",
+        created_ev.event.summary
+    );
+
+    // RBAC check: operator/admin with notifications:manage can receive; viewer cannot.
+    let op_user = unbak_server::auth::authenticate_bearer_token(store.as_ref(), &op_tok)
+        .await
+        .expect("auth op");
+    let viewer_user = unbak_server::auth::authenticate_bearer_token(store.as_ref(), &viewer_tok)
+        .await
+        .expect("auth viewer");
+    assert!(can_receive_event(&op_user, &created_ev.event));
+    assert!(!can_receive_event(&viewer_user, &created_ev.event));
+
+    // Update channel -> NotificationChannelUpdated
+    let (st, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{channel_id}"),
+        Some(&op_tok),
+        Some(json!({ "name": "Realtime Ops Hook Renamed" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let updated_ev = timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("updated event timeout")
+        .expect("updated event");
+    assert_eq!(
+        updated_ev.event.kind,
+        RealtimeEventKind::NotificationChannelUpdated
+    );
+    assert_eq!(updated_ev.event.resource_id, channel_id.to_string());
+    assert!(can_receive_event(&op_user, &updated_ev.event));
+    assert!(!can_receive_event(&viewer_user, &updated_ev.event));
+
+    // Test delivery -> NotificationDeliveryRecorded
+    let (st, delivery) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/notifications/channels/{channel_id}/test"),
+        Some(&op_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let delivery_id: Uuid = serde_json::from_value(delivery["id"].clone()).expect("delivery id");
+    let test_delivery_ev = timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("test delivery event timeout")
+        .expect("test delivery event");
+    assert_eq!(
+        test_delivery_ev.event.kind,
+        RealtimeEventKind::NotificationDeliveryRecorded
+    );
+    assert_eq!(test_delivery_ev.event.resource_id, delivery_id.to_string());
+    assert_eq!(
+        test_delivery_ev.event.parent_id.as_deref(),
+        Some(channel_id.to_string().as_str())
+    );
+    assert!(!test_delivery_ev.event.summary.contains("127.0.0.1"));
+    assert!(can_receive_event(&op_user, &test_delivery_ev.event));
+    assert!(!can_receive_event(&viewer_user, &test_delivery_ev.event));
+
+    // Background dispatcher also emits NotificationDeliveryRecorded without looping.
+    let rx = events.take_notification_receiver().expect("rx");
+    let shutdown = CancellationToken::new();
+    let mut cfg = NotificationDispatcherConfig::production(ProbePolicy::strict());
+    cfg.max_retries = 0;
+    let dispatcher = spawn_notification_dispatcher(
+        Arc::clone(&store) as Arc<dyn MetadataStore>,
+        events.clone(),
+        rx,
+        shutdown.clone(),
+        cfg,
+    );
+
+    events.publish(RealtimeEventDraft {
+        kind: RealtimeEventKind::RunFailed,
+        actor_id: Some(op_user.id()),
+        actor_username: op_user.profile.username.clone(),
+        actor_role: op_user.primary_role_label(),
+        resource_kind: "run".to_owned(),
+        resource_id: Uuid::new_v4().to_string(),
+        parent_id: None,
+        route_context: None,
+        summary: "Synthetic run failed".to_owned(),
+        affected_user_ids: None,
+        severity: EventSeverity::Warning,
+    });
+
+    let mut saw_bg_delivery = false;
+    for _ in 0..5 {
+        let ev = timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("bg delivery event timeout")
+            .expect("bg delivery event");
+        if ev.event.kind == RealtimeEventKind::NotificationDeliveryRecorded
+            && ev.event.parent_id.as_deref() == Some(channel_id.to_string().as_str())
+        {
+            saw_bg_delivery = true;
+            break;
+        }
+    }
+    assert!(
+        saw_bg_delivery,
+        "expected NotificationDeliveryRecorded from background dispatcher"
+    );
+    shutdown.cancel();
+    let _ = dispatcher.await;
+
+    // Delete channel -> NotificationChannelDeleted
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/notifications/channels/{channel_id}"),
+        Some(&op_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let deleted_ev = timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("deleted event timeout")
+        .expect("deleted event");
+    assert_eq!(
+        deleted_ev.event.kind,
+        RealtimeEventKind::NotificationChannelDeleted
+    );
+    assert_eq!(deleted_ev.event.resource_id, channel_id.to_string());
+    assert!(can_receive_event(&op_user, &deleted_ev.event));
+    assert!(!can_receive_event(&viewer_user, &deleted_ev.event));
 }

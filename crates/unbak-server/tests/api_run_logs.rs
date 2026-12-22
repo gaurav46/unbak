@@ -19,12 +19,13 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use unbak_server::models::{
-    LoginResponse, PushPartitionLogsResponse, Role, Run, RunLogLevel, RunLogsResponse,
+    LoginResponse, PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse, Role,
+    Run, RunLogLevel, RunLogsResponse,
 };
 use unbak_server::store::{MAX_RUN_LOG_MESSAGE_CHARS, MAX_RUN_LOGS_PER_RUN};
 use unbak_server::{
-    AppState, EventHub, InMemoryStore, MetadataStore, NewUser, RealtimeEventKind, build_router,
-    hash_password_async, secret_string,
+    AppState, EventHub, InMemoryStore, MetadataStore, NewUser, RealtimeEventKind, ServerError,
+    build_router, hash_password_async, secret_string,
 };
 use uuid::Uuid;
 
@@ -108,6 +109,7 @@ async fn create_and_login(
 }
 
 struct Fixture {
+    store: Arc<InMemoryStore>,
     events: EventHub,
     app: Router,
     operator_tok: String,
@@ -252,6 +254,7 @@ async fn setup_fixture() -> Fixture {
     let pipeline_id: Uuid = serde_json::from_value(pipe["id"].clone()).expect("pipeline_id");
 
     Fixture {
+        store,
         events,
         app,
         operator_tok,
@@ -594,5 +597,53 @@ async fn run_logs_filter_paginate_and_enforce_ring_buffer_truncation() {
             .get("x-run-logs-truncated")
             .and_then(|v| v.to_str().ok()),
         Some("true")
+    );
+}
+
+#[tokio::test]
+async fn push_partition_logs_rejects_expired_lease_with_conflict() {
+    let fx = setup_fixture().await;
+    let run = start_run(&fx, 1).await;
+
+    let (st, lease_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "worker_id": "worker-expiring",
+            "lease_ttl_secs": 30,
+            "run_id": run.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let leased_part: unbak_server::models::RunPartition =
+        serde_json::from_value(lease_body["partition"].clone()).expect("leased partition");
+    let lease_expires_at = leased_part
+        .lease_expires_at
+        .expect("leased partition must have lease_expires_at");
+
+    // Pushing at or past lease_expires_at must be rejected with Conflict (409).
+    let err = fx
+        .store
+        .push_partition_logs(
+            leased_part.id,
+            PushPartitionLogsRequest {
+                worker_id: "worker-expiring".to_owned(),
+                entries: vec![PushPartitionLogItem {
+                    timestamp: None,
+                    level: RunLogLevel::Info,
+                    stage: "execute".to_owned(),
+                    message: "late log after lease expiry".to_owned(),
+                }],
+            },
+            lease_expires_at,
+        )
+        .await
+        .expect_err("expired lease must be rejected");
+    assert!(
+        matches!(err, ServerError::Conflict(_)),
+        "expected ServerError::Conflict for expired lease, got {err:?}"
     );
 }

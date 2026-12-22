@@ -1,0 +1,664 @@
+//! Multi-table FK-graph subsetting planner and topological wave compiler.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use unbak_core::{Catalog, ForeignKeyMeta, TableId, TableMeta};
+
+use crate::compiler::{CompiledTablePlan, PolicyCompiler};
+use crate::error::{PolicyError, Result};
+use crate::model::{
+    ClassificationLabel, CycleBreakEdge, EnvironmentTag, LookupTableMode, PolicySpec, PolicyState,
+    SubsettingConfig, TableMode, TablePolicy,
+};
+use crate::predicate::RowPredicate;
+
+/// Canonical identifier for a kept-key set exported by one table and consumed by another.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KeySetId {
+    /// Table that produces this kept-key set during its execution wave.
+    pub source_table: TableId,
+    /// Ordered source column names encoded in each key tuple.
+    pub columns: Vec<String>,
+}
+
+/// Key-set export directive attached to a [`TableExecutionStep`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeySetExport {
+    /// Identifier under which the worker stores the kept key tuples.
+    pub id: KeySetId,
+}
+
+/// Foreign-key membership filter matching local column tuples against a previously collected
+/// [`KeySetId`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKeyFilter {
+    /// Foreign-key constraint name from source catalog metadata.
+    pub constraint_name: String,
+    /// Ordered local column names on the filtered table.
+    pub local_columns: Vec<String>,
+    /// Key set exported by the upstream/downstream peer table.
+    pub referenced_key_set: KeySetId,
+}
+
+/// Subsetting role assigned to a table within a [`CompiledPolicyPlan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubsetTableRole {
+    /// Retain all rows (subject to the table's own `ExcludeWhen` rules).
+    Full,
+    /// Skip source scanning and emit an empty table matching the compiled Arrow schema.
+    Truncate,
+    /// Target root table sampled deterministically by percentage and optional root predicate.
+    Root {
+        /// Deterministic sample percentage (`1..=100`).
+        sample_percent: u8,
+        /// Deterministic seed reference.
+        seed_ref: String,
+        /// Ordered key columns hashed to compute deterministic row membership.
+        key_columns: Vec<String>,
+        /// Optional root filter predicate applied before percentage sampling.
+        root_predicate: Option<RowPredicate>,
+    },
+    /// Downstream dependent table retaining only rows matching ALL `parent_filters`.
+    Downstream {
+        /// Foreign-key filters against kept parent key sets (logical AND).
+        parent_filters: Vec<ForeignKeyFilter>,
+    },
+    /// Upstream lookup table retaining only rows matching ANY `child_filters`.
+    UpstreamLookup {
+        /// Reverse foreign-key filters against kept child reference sets (logical OR).
+        child_filters: Vec<ForeignKeyFilter>,
+    },
+}
+
+/// One table scheduled inside an [`ExecutionWave`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableExecutionStep {
+    /// Target table identifier.
+    pub table: TableId,
+    /// Table execution mode (`DeIdentify` or `Truncate`).
+    pub mode: TableMode,
+    /// Subsetting role for this table.
+    pub role: SubsetTableRole,
+    /// Kept-key sets this table must export for later waves.
+    pub emit_key_sets: Vec<KeySetExport>,
+}
+
+/// A set of independent tables that can execute concurrently before the next wave begins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionWave {
+    /// Zero-based topological wave index.
+    pub index: usize,
+    /// Tables executing in this wave in deterministic `TableId` order.
+    pub tables: Vec<TableExecutionStep>,
+}
+
+/// Compiled multi-table execution plan produced by [`PolicyCompiler::compile_policy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledPolicyPlan {
+    /// Source policy identifier.
+    pub policy_id: String,
+    /// Source policy version.
+    pub policy_version: u32,
+    /// Target environment tag.
+    pub environment: EnvironmentTag,
+    /// Compiled per-table plans keyed by [`TableId`].
+    pub tables: BTreeMap<TableId, CompiledTablePlan>,
+    /// Ordered topological execution waves.
+    pub waves: Vec<ExecutionWave>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveFkEdge<'a> {
+    child: &'a TableId,
+    parent: &'a TableId,
+    fk: &'a ForeignKeyMeta,
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn compile_policy_inner(
+    policy: &PolicySpec,
+    catalog: &Catalog,
+    classifications: &BTreeMap<TableId, BTreeMap<String, ClassificationLabel>>,
+    require_approved: bool,
+) -> Result<CompiledPolicyPlan> {
+    if require_approved && policy.state != PolicyState::Approved {
+        return Err(PolicyError::PolicyNotApproved {
+            policy_id: policy.id.clone(),
+            state: policy.state,
+        });
+    }
+
+    // Reject duplicate tables in policy and build policy table lookup.
+    let mut policy_tables: BTreeMap<TableId, &TablePolicy> = BTreeMap::new();
+    for tbl in &policy.tables {
+        if policy_tables.insert(tbl.table.clone(), tbl).is_some() {
+            return Err(PolicyError::DuplicateTable {
+                policy_id: policy.id.clone(),
+                table: tbl.table.to_string(),
+            });
+        }
+    }
+
+    // Map catalog tables by TableId and verify every policy table exists in catalog.
+    let catalog_map: BTreeMap<TableId, &TableMeta> =
+        catalog.tables.iter().map(|t| (t.id.clone(), t)).collect();
+    for table_id in policy_tables.keys() {
+        if !catalog_map.contains_key(table_id) {
+            return Err(PolicyError::InvalidSubsetting {
+                reason: format!("policy table `{table_id}` does not exist in source catalog"),
+            });
+        }
+    }
+
+    let empty_cls = BTreeMap::new();
+
+    // If no subsetting is configured, compile all tables in Wave 0.
+    let Some(subsetting) = policy.subsetting.as_ref() else {
+        let mut compiled_tables = BTreeMap::new();
+        let mut wave_steps = Vec::with_capacity(policy_tables.len());
+        for (table_id, table_policy) in &policy_tables {
+            let catalog_table = catalog_map[table_id];
+            let cls = classifications.get(table_id).unwrap_or(&empty_cls);
+            let plan = PolicyCompiler::compile_table_with_helpers(
+                policy,
+                catalog_table,
+                cls,
+                &BTreeSet::new(),
+            )?;
+            let role = match table_policy.mode {
+                TableMode::DeIdentify => SubsetTableRole::Full,
+                TableMode::Truncate => SubsetTableRole::Truncate,
+            };
+            wave_steps.push(TableExecutionStep {
+                table: table_id.clone(),
+                mode: table_policy.mode,
+                role,
+                emit_key_sets: Vec::new(),
+            });
+            compiled_tables.insert(table_id.clone(), plan);
+        }
+        let waves = if wave_steps.is_empty() {
+            Vec::new()
+        } else {
+            vec![ExecutionWave {
+                index: 0,
+                tables: wave_steps,
+            }]
+        };
+        return Ok(CompiledPolicyPlan {
+            policy_id: policy.id.clone(),
+            policy_version: policy.version,
+            environment: policy.environment,
+            tables: compiled_tables,
+            waves,
+        });
+    };
+
+    validate_subsetting_config(subsetting, &policy_tables, &catalog_map)?;
+
+    // Active (non-Truncate) tables participate in the FK dependency graph.
+    let active_tables: BTreeSet<TableId> = policy_tables
+        .iter()
+        .filter(|(_, tp)| tp.mode != TableMode::Truncate)
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    let break_set: BTreeSet<(&TableId, &str)> = subsetting
+        .cycle_break_edges
+        .iter()
+        .map(|e| (&e.from_table, e.constraint_name.as_str()))
+        .collect();
+
+    // Build active FK edges: child -> parent (child has FK referencing parent).
+    let mut active_edges: Vec<ActiveFkEdge<'_>> = Vec::new();
+    let mut children_of: BTreeMap<&TableId, Vec<&ActiveFkEdge<'_>>> = BTreeMap::new();
+    let mut parents_of: BTreeMap<&TableId, Vec<&ActiveFkEdge<'_>>> = BTreeMap::new();
+
+    for table_id in &active_tables {
+        let meta = catalog_map[table_id];
+        for fk in &meta.foreign_keys {
+            if !active_tables.contains(&fk.referenced_table) {
+                continue;
+            }
+            if break_set.contains(&(table_id, fk.name.as_str())) {
+                continue;
+            }
+            validate_fk_columns(meta, catalog_map[&fk.referenced_table], fk)?;
+            active_edges.push(ActiveFkEdge {
+                child: &meta.id,
+                parent: &fk.referenced_table,
+                fk,
+            });
+        }
+    }
+
+    for edge in &active_edges {
+        children_of.entry(edge.parent).or_default().push(edge);
+        parents_of.entry(edge.child).or_default().push(edge);
+    }
+
+    // Detect any cycle in the active FK graph.
+    if let Some(cycle) = detect_fk_cycle(&active_tables, &parents_of) {
+        return Err(PolicyError::ForeignKeyCycle { cycle });
+    }
+
+    // Determine downstream tables reachable from target_table (following parent -> child).
+    let root_id = &subsetting.target_table;
+    let mut downstream: BTreeSet<TableId> = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(root_id);
+    while let Some(curr) = queue.pop_front() {
+        if let Some(child_edges) = children_of.get(curr) {
+            for edge in child_edges {
+                if edge.child != root_id && downstream.insert(edge.child.clone()) {
+                    queue.push_back(edge.child);
+                }
+            }
+        }
+    }
+
+    let mut subsetted_tables: BTreeSet<TableId> = downstream.clone();
+    subsetted_tables.insert(root_id.clone());
+
+    // Determine upstream lookup tables: non-subsetted active tables transitively referenced
+    // by any subsetted table (following child -> parent).
+    let mut upstream_lookups: BTreeSet<TableId> = BTreeSet::new();
+    if subsetting.lookup_mode == LookupTableMode::ReferencedOnly {
+        let mut up_queue: VecDeque<&TableId> = subsetted_tables.iter().collect();
+        while let Some(curr) = up_queue.pop_front() {
+            if let Some(parent_edges) = parents_of.get(curr) {
+                for edge in parent_edges {
+                    if !subsetted_tables.contains(edge.parent)
+                        && upstream_lookups.insert(edge.parent.clone())
+                    {
+                        up_queue.push_back(edge.parent);
+                    }
+                }
+            }
+        }
+    }
+
+    // Build execution dependencies (exec_deps[B] contains A if A must complete before B),
+    // filters, and key-set exports.
+    let mut exec_deps: BTreeMap<TableId, BTreeSet<TableId>> = BTreeMap::new();
+    for id in policy_tables.keys() {
+        exec_deps.insert(id.clone(), BTreeSet::new());
+    }
+
+    let mut parent_filters_map: BTreeMap<TableId, Vec<ForeignKeyFilter>> = BTreeMap::new();
+    let mut child_filters_map: BTreeMap<TableId, Vec<ForeignKeyFilter>> = BTreeMap::new();
+    let mut exports_map: BTreeMap<TableId, BTreeSet<KeySetId>> = BTreeMap::new();
+
+    for edge in &active_edges {
+        if subsetted_tables.contains(edge.parent) && downstream.contains(edge.child) {
+            // Downstream cascade: parent runs before child.
+            exec_deps
+                .entry(edge.child.clone())
+                .or_default()
+                .insert(edge.parent.clone());
+            let key_set_id = KeySetId {
+                source_table: edge.parent.clone(),
+                columns: edge.fk.referenced_columns.clone(),
+            };
+            exports_map
+                .entry(edge.parent.clone())
+                .or_default()
+                .insert(key_set_id.clone());
+            parent_filters_map
+                .entry(edge.child.clone())
+                .or_default()
+                .push(ForeignKeyFilter {
+                    constraint_name: edge.fk.name.clone(),
+                    local_columns: edge.fk.columns.clone(),
+                    referenced_key_set: key_set_id,
+                });
+        } else if subsetting.lookup_mode == LookupTableMode::ReferencedOnly
+            && upstream_lookups.contains(edge.parent)
+            && (subsetted_tables.contains(edge.child) || upstream_lookups.contains(edge.child))
+        {
+            // Upstream lookup (referenced-only): referencing child runs before lookup parent.
+            exec_deps
+                .entry(edge.parent.clone())
+                .or_default()
+                .insert(edge.child.clone());
+            let key_set_id = KeySetId {
+                source_table: edge.child.clone(),
+                columns: edge.fk.columns.clone(),
+            };
+            exports_map
+                .entry(edge.child.clone())
+                .or_default()
+                .insert(key_set_id.clone());
+            child_filters_map
+                .entry(edge.parent.clone())
+                .or_default()
+                .push(ForeignKeyFilter {
+                    constraint_name: edge.fk.name.clone(),
+                    local_columns: edge.fk.referenced_columns.clone(),
+                    referenced_key_set: key_set_id,
+                });
+        }
+    }
+
+    // Compute root key columns for deterministic sampling.
+    let root_meta = catalog_map[root_id];
+    let root_key_columns = if root_meta.primary_key.is_empty() {
+        policy_tables[root_id]
+            .columns
+            .iter()
+            .filter(|c| !matches!(c.rule, crate::model::ColumnRule::Drop))
+            .map(|c| c.name.clone())
+            .collect()
+    } else {
+        root_meta.primary_key.clone()
+    };
+
+    // Compile each table with extra hidden helper columns required for subsetting & FK matching.
+    let mut compiled_tables = BTreeMap::new();
+    let mut roles: BTreeMap<TableId, SubsetTableRole> = BTreeMap::new();
+
+    for (table_id, table_policy) in &policy_tables {
+        let catalog_table = catalog_map[table_id];
+        let cls = classifications.get(table_id).unwrap_or(&empty_cls);
+        let mut helpers = BTreeSet::new();
+
+        let role = if table_policy.mode == TableMode::Truncate {
+            SubsetTableRole::Truncate
+        } else if table_id == root_id {
+            for col in &root_key_columns {
+                helpers.insert(col.clone());
+            }
+            if let Some(ref pred) = subsetting.root_predicate {
+                for col in pred.referenced_columns() {
+                    helpers.insert(col);
+                }
+            }
+            SubsetTableRole::Root {
+                sample_percent: subsetting.sample_percent,
+                seed_ref: subsetting.seed_ref.clone(),
+                key_columns: root_key_columns.clone(),
+                root_predicate: subsetting.root_predicate.clone(),
+            }
+        } else if let Some(filters) = parent_filters_map.remove(table_id) {
+            for f in &filters {
+                for col in &f.local_columns {
+                    helpers.insert(col.clone());
+                }
+            }
+            SubsetTableRole::Downstream {
+                parent_filters: filters,
+            }
+        } else if let Some(filters) = child_filters_map.remove(table_id) {
+            for f in &filters {
+                for col in &f.local_columns {
+                    helpers.insert(col.clone());
+                }
+            }
+            SubsetTableRole::UpstreamLookup {
+                child_filters: filters,
+            }
+        } else {
+            SubsetTableRole::Full
+        };
+
+        if let Some(exports) = exports_map.get(table_id) {
+            for key_set in exports {
+                for col in &key_set.columns {
+                    helpers.insert(col.clone());
+                }
+            }
+        }
+
+        let plan =
+            PolicyCompiler::compile_table_with_helpers(policy, catalog_table, cls, &helpers)?;
+        compiled_tables.insert(table_id.clone(), plan);
+        roles.insert(table_id.clone(), role);
+    }
+
+    // Topological wave scheduling (Kahn's algorithm in deterministic BTreeSet order).
+    let waves = schedule_waves(&policy_tables, &exec_deps, &roles, &exports_map)?;
+
+    Ok(CompiledPolicyPlan {
+        policy_id: policy.id.clone(),
+        policy_version: policy.version,
+        environment: policy.environment,
+        tables: compiled_tables,
+        waves,
+    })
+}
+
+fn validate_subsetting_config(
+    subsetting: &SubsettingConfig,
+    policy_tables: &BTreeMap<TableId, &TablePolicy>,
+    catalog_map: &BTreeMap<TableId, &TableMeta>,
+) -> Result<()> {
+    if !(1..=100).contains(&subsetting.sample_percent) {
+        return Err(PolicyError::InvalidSubsetting {
+            reason: format!(
+                "sample_percent must be between 1 and 100, got {}",
+                subsetting.sample_percent
+            ),
+        });
+    }
+    if subsetting.seed_ref.trim().is_empty() {
+        return Err(PolicyError::InvalidSubsetting {
+            reason: "seed_ref must be non-empty".to_owned(),
+        });
+    }
+    let Some(target_policy) = policy_tables.get(&subsetting.target_table) else {
+        return Err(PolicyError::InvalidSubsetting {
+            reason: format!(
+                "target table `{}` is not allow-listed in the policy",
+                subsetting.target_table
+            ),
+        });
+    };
+    if target_policy.mode == TableMode::Truncate {
+        return Err(PolicyError::InvalidSubsetting {
+            reason: format!(
+                "target table `{}` cannot be in `truncate` mode",
+                subsetting.target_table
+            ),
+        });
+    }
+    let target_meta = catalog_map[&subsetting.target_table];
+    if let Some(ref pred) = subsetting.root_predicate {
+        let target_cols: BTreeSet<&str> = target_meta
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        for col in pred.referenced_columns() {
+            if !target_cols.contains(col.as_str()) {
+                return Err(PolicyError::UnknownColumn {
+                    table: subsetting.target_table.to_string(),
+                    column: col,
+                });
+            }
+        }
+    }
+    for edge in &subsetting.cycle_break_edges {
+        validate_cycle_break_edge(edge, policy_tables, catalog_map)?;
+    }
+    Ok(())
+}
+
+fn validate_cycle_break_edge(
+    edge: &CycleBreakEdge,
+    policy_tables: &BTreeMap<TableId, &TablePolicy>,
+    catalog_map: &BTreeMap<TableId, &TableMeta>,
+) -> Result<()> {
+    if edge.constraint_name.trim().is_empty() {
+        return Err(PolicyError::InvalidSubsetting {
+            reason: "cycle_break_edges constraint_name must be non-empty".to_owned(),
+        });
+    }
+    if !policy_tables.contains_key(&edge.from_table) {
+        return Err(PolicyError::InvalidSubsetting {
+            reason: format!(
+                "cycle-breaking edge references table `{}` which is not allow-listed in the policy",
+                edge.from_table
+            ),
+        });
+    }
+    let meta = catalog_map[&edge.from_table];
+    if !meta
+        .foreign_keys
+        .iter()
+        .any(|fk| fk.name == edge.constraint_name)
+    {
+        return Err(PolicyError::InvalidSubsetting {
+            reason: format!(
+                "cycle-breaking edge constraint `{}` does not exist on table `{}`",
+                edge.constraint_name, edge.from_table
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_fk_columns(child: &TableMeta, parent: &TableMeta, fk: &ForeignKeyMeta) -> Result<()> {
+    if fk.columns.is_empty() || fk.columns.len() != fk.referenced_columns.len() {
+        return Err(PolicyError::InvalidSubsetting {
+            reason: format!(
+                "foreign key `{}` on `{}` has mismatched or empty column lists",
+                fk.name, child.id
+            ),
+        });
+    }
+    let child_cols: BTreeSet<&str> = child.columns.iter().map(|c| c.name.as_str()).collect();
+    for col in &fk.columns {
+        if !child_cols.contains(col.as_str()) {
+            return Err(PolicyError::UnknownColumn {
+                table: child.id.to_string(),
+                column: col.clone(),
+            });
+        }
+    }
+    let parent_cols: BTreeSet<&str> = parent.columns.iter().map(|c| c.name.as_str()).collect();
+    for col in &fk.referenced_columns {
+        if !parent_cols.contains(col.as_str()) {
+            return Err(PolicyError::UnknownColumn {
+                table: parent.id.to_string(),
+                column: col.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitState {
+    Visiting,
+    Visited,
+}
+
+fn detect_fk_cycle(
+    active_tables: &BTreeSet<TableId>,
+    parents_of: &BTreeMap<&TableId, Vec<&ActiveFkEdge<'_>>>,
+) -> Option<Vec<String>> {
+    let mut state: BTreeMap<&TableId, VisitState> = BTreeMap::new();
+    let mut stack: Vec<&TableId> = Vec::new();
+
+    for table_id in active_tables {
+        if !state.contains_key(table_id)
+            && let Some(cycle) = dfs_cycle(table_id, parents_of, &mut state, &mut stack)
+        {
+            return Some(cycle);
+        }
+    }
+    None
+}
+
+fn dfs_cycle<'a>(
+    node: &'a TableId,
+    parents_of: &BTreeMap<&'a TableId, Vec<&ActiveFkEdge<'a>>>,
+    state: &mut BTreeMap<&'a TableId, VisitState>,
+    stack: &mut Vec<&'a TableId>,
+) -> Option<Vec<String>> {
+    state.insert(node, VisitState::Visiting);
+    stack.push(node);
+
+    if let Some(edges) = parents_of.get(node) {
+        let mut neighbors: Vec<&'a TableId> = edges.iter().map(|e| e.parent).collect();
+        neighbors.sort();
+        neighbors.dedup();
+        for next in neighbors {
+            match state.get(next).copied() {
+                Some(VisitState::Visiting) => {
+                    if let Some(pos) = stack.iter().position(|t| *t == next) {
+                        let mut cycle: Vec<String> =
+                            stack[pos..].iter().map(ToString::to_string).collect();
+                        cycle.push(next.to_string());
+                        return Some(cycle);
+                    }
+                }
+                Some(VisitState::Visited) => {}
+                None => {
+                    if let Some(cycle) = dfs_cycle(next, parents_of, state, stack) {
+                        return Some(cycle);
+                    }
+                }
+            }
+        }
+    }
+
+    stack.pop();
+    state.insert(node, VisitState::Visited);
+    None
+}
+
+fn schedule_waves(
+    policy_tables: &BTreeMap<TableId, &TablePolicy>,
+    exec_deps: &BTreeMap<TableId, BTreeSet<TableId>>,
+    roles: &BTreeMap<TableId, SubsetTableRole>,
+    exports_map: &BTreeMap<TableId, BTreeSet<KeySetId>>,
+) -> Result<Vec<ExecutionWave>> {
+    let mut remaining: BTreeMap<TableId, BTreeSet<TableId>> = exec_deps.clone();
+    let mut waves = Vec::new();
+
+    while !remaining.is_empty() {
+        let ready: Vec<TableId> = remaining
+            .iter()
+            .filter(|(_, deps)| deps.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect();
+
+        if ready.is_empty() {
+            let cycle: Vec<String> = remaining.keys().map(ToString::to_string).collect();
+            return Err(PolicyError::ForeignKeyCycle { cycle });
+        }
+
+        let mut steps = Vec::with_capacity(ready.len());
+        for table_id in &ready {
+            remaining.remove(table_id);
+            let tp = policy_tables[table_id];
+            let role = roles[table_id].clone();
+            let emit_key_sets = exports_map.get(table_id).map_or_default(|set| {
+                set.iter()
+                    .cloned()
+                    .map(|id| KeySetExport { id })
+                    .collect::<Vec<_>>()
+            });
+            steps.push(TableExecutionStep {
+                table: table_id.clone(),
+                mode: tp.mode,
+                role,
+                emit_key_sets,
+            });
+        }
+
+        for deps in remaining.values_mut() {
+            for table_id in &ready {
+                deps.remove(table_id);
+            }
+        }
+
+        waves.push(ExecutionWave {
+            index: waves.len(),
+            tables: steps,
+        });
+    }
+
+    Ok(waves)
+}

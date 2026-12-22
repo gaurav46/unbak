@@ -20,6 +20,7 @@ pub mod models;
 pub mod notifications;
 pub mod openapi;
 pub mod preview;
+pub mod privacy;
 pub mod probes;
 pub mod scheduler;
 pub mod sql;
@@ -59,12 +60,13 @@ pub use openapi::{build_openapi_spec, openapi_json_pretty};
 pub use probes::ProbePolicy;
 pub use scheduler::{DEFAULT_SCHEDULER_TICK_INTERVAL, run_scheduler_tick, spawn_scheduler};
 pub use store::{
-    ALLOWED_CREDENTIAL_SECRET_PURPOSES, AuditExportResult, AuditListParams,
+    ALLOWED_CREDENTIAL_SECRET_PURPOSES, AuditExportResult, AuditListParams, AuditSortOrder,
     DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT,
     MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_ERROR_DETAIL_CHARS,
     MAX_RUNS_PAGE_LIMIT, MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion,
-    NewUser, RunListParams, SecretTargetBinding, extract_secret_target_binding,
-    has_full_admin_permissions, hash_policy_definition, is_allowed_credential_secret_purpose,
+    NewUser, RunListParams, SecretTargetBinding, allowed_credential_secret_purposes_for_target,
+    extract_secret_target_binding, has_full_admin_permissions, hash_policy_definition,
+    is_allowed_credential_secret_purpose, is_allowed_credential_secret_purpose_for_target,
     reject_credential_keys_in_config, render_duckdb_views_sql, sanitize_error_detail,
     target_endpoint_changed, validate_connection_config, validate_object_store_url,
     validate_password_strength, validate_policy_definition,

@@ -9,6 +9,17 @@ import { PIPELINE_CLAIMS, PIPELINE_CLINICAL, POLICY_CLINICAL, POLICY_PROD } from
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
+function runListPage(
+  runs: unknown[],
+  overrides: { total?: number; limit?: number; offset?: number; has_more?: boolean } = {},
+) {
+  const total = overrides.total ?? runs.length;
+  const limit = overrides.limit ?? 50;
+  const offset = overrides.offset ?? 0;
+  const has_more = overrides.has_more ?? offset + runs.length < total;
+  return { runs, total, limit, offset, has_more };
+}
+
 describe('PipelinesRunsScreen', () => {
   beforeEach(() => setRunPollIntervalMs(20));
   afterEach(() => setRunPollIntervalMs(2000));
@@ -437,11 +448,10 @@ describe('PipelinesRunsScreen', () => {
         const url = new URL(request.url);
         const pipelineId = url.searchParams.get('pipeline_id');
         const status = url.searchParams.get('status');
-        return HttpResponse.json(
-          seededRuns
-            .filter((r) => !pipelineId || r.pipeline_id === pipelineId)
-            .filter((r) => !status || r.status === status),
-        );
+        const filtered = seededRuns
+          .filter((r) => !pipelineId || r.pipeline_id === pipelineId)
+          .filter((r) => !status || r.status === status);
+        return HttpResponse.json(runListPage(filtered));
       }),
       http.get(`${API_BASE}/runs/:id`, ({ params }) => {
         const found = seededRuns.find((r) => r.id === params.id);
@@ -549,7 +559,7 @@ describe('PipelinesRunsScreen', () => {
     };
 
     server.use(
-      http.get(`${API_BASE}/runs`, () => HttpResponse.json([failedRun])),
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([failedRun]))),
       http.get(`${API_BASE}/runs/${failedRunId}`, () => HttpResponse.json(failedRun)),
     );
 
@@ -632,7 +642,7 @@ describe('PipelinesRunsScreen', () => {
     const receivedBodies: unknown[] = [];
 
     server.use(
-      http.get(`${API_BASE}/runs`, () => HttpResponse.json([currentRun])),
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([currentRun]))),
       http.get(`${API_BASE}/runs/${failedRunId}`, () => HttpResponse.json(currentRun)),
       http.post(`${API_BASE}/runs/${failedRunId}/retry-failed`, async ({ request }) => {
         const body = (await request.json()) as { partition_ids?: string[] };
@@ -747,7 +757,7 @@ describe('PipelinesRunsScreen', () => {
 
     const receivedBodies: unknown[] = [];
     server.use(
-      http.get(`${API_BASE}/runs`, () => HttpResponse.json([currentRun])),
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([currentRun]))),
       http.get(`${API_BASE}/runs/${failedRunId}`, () => HttpResponse.json(currentRun)),
       http.post(`${API_BASE}/runs/${failedRunId}/retry-failed`, async ({ request }) => {
         const body = (await request.json()) as { partition_ids?: string[] };
@@ -788,6 +798,219 @@ describe('PipelinesRunsScreen', () => {
     expect(within(detail).getByText('249,400')).toBeInTheDocument();
   });
 
+  it('keeps retry controls visible with an inline recovery banner when a running run has failed partitions', async () => {
+    const partialRunId = '9f4a21c8-0000-4000-800c-0000000003eb';
+    let currentRun: Run = {
+      id: partialRunId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'running',
+      read_mode: 'selective',
+      partitions_total: 3,
+      partitions_completed: 1,
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000321',
+          run_id: partialRunId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 2,
+          max_attempts: 6,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: {
+            partition_id: 'dbo.Patients#0',
+            rows_in: 14200,
+            rows_out: 14200,
+            bytes_written: 102400,
+            artifact_ids: ['blk-0'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000322',
+          run_id: partialRunId,
+          partition_id: 'dbo.Patients#1',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'leased',
+          attempts: 2,
+          max_attempts: 6,
+          lease_owner: 'worker-02',
+          lease_expires_at: '2026-12-21T22:00:00Z',
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000323',
+          run_id: partialRunId,
+          partition_id: 'dbo.Encounters#0',
+          table_schema: 'dbo',
+          table_name: 'Encounters',
+          spec: {},
+          status: 'failed',
+          attempts: 3,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: 'transient_io',
+          error_detail: 'S3 read timeout on chunk 4',
+          write_manifest: null,
+        },
+      ],
+      rows_in: 14200,
+      rows_out: 14200,
+      bytes_written: 102400,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-21T21:41:15Z',
+      finished_at: null,
+      commit_id: null,
+      stage_id: 'stage_partial_recovery',
+    };
+
+    const receivedBodies: unknown[] = [];
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([currentRun]))),
+      http.get(`${API_BASE}/runs/${partialRunId}`, () => HttpResponse.json(currentRun)),
+      http.post(`${API_BASE}/runs/${partialRunId}/retry-failed`, async ({ request }) => {
+        const body = (await request.json()) as { partition_ids?: string[] };
+        receivedBodies.push(body);
+        currentRun = {
+          ...currentRun,
+          status: 'running',
+          finished_at: null,
+          partitions: currentRun.partitions.map((p) =>
+            p.status === 'failed' &&
+            (!body.partition_ids || body.partition_ids.includes(p.partition_id))
+              ? {
+                  ...p,
+                  status: 'pending',
+                  error_kind: null,
+                  error_detail: null,
+                  max_attempts: p.max_attempts + 3,
+                }
+              : p,
+          ),
+        };
+        return HttpResponse.json(currentRun);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    const detail = await screen.findByRole('article', { name: `Run ${partialRunId}` });
+    const notice = within(detail).getByRole('status');
+    expect(notice).toHaveTextContent(
+      /partial recovery in progress: 1 partition is running and 1 failed partition still needs retry/i,
+    );
+    expect(
+      within(detail).getByRole('button', { name: /retry failed partitions \(1\)/i }),
+    ).toBeEnabled();
+
+    const rowRetry = within(detail).getByRole('button', {
+      name: /retry partition dbo\.Encounters#0/i,
+    });
+    expect(rowRetry).toBeEnabled();
+    await user.click(rowRetry);
+
+    await waitFor(() => {
+      expect(receivedBodies).toEqual([{ partition_ids: ['dbo.Encounters#0'] }]);
+    });
+    await waitFor(() => {
+      expect(within(detail).queryByRole('status')).not.toBeInTheDocument();
+    });
+  });
+
+  it('exposes disabledReason tooltips and aria-describedby on both retry controls for non-operators and missing stage_id', async () => {
+    const failedRunId = '9f4a21c8-0000-4000-800c-0000000003ec';
+    const makeRun = (stageId: string | null): Run => ({
+      id: failedRunId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      partitions_total: 1,
+      partitions_completed: 0,
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000331',
+          run_id: failedRunId,
+          partition_id: 'dbo.Encounters#0',
+          table_schema: 'dbo',
+          table_name: 'Encounters',
+          spec: {},
+          status: 'failed',
+          attempts: 3,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: 'transient_io',
+          error_detail: 'timeout',
+          write_manifest: null,
+        },
+      ],
+      rows_in: 0,
+      rows_out: 0,
+      bytes_written: 0,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-21T21:41:15Z',
+      finished_at: '2026-12-21T21:45:00Z',
+      commit_id: null,
+      stage_id: stageId,
+    });
+
+    // Non-operator (viewer) sees role disabledReason on both retry controls.
+    let currentRun = makeRun('stage_active');
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([currentRun]))),
+      http.get(`${API_BASE}/runs/${failedRunId}`, () => HttpResponse.json(currentRun)),
+    );
+
+    const { unmount } = renderAppAs('pat.viewer', 'pipelines');
+    const auditorDetail = await screen.findByRole('article', { name: `Run ${failedRunId}` });
+    const roleReason = 'Retrying failed partitions requires the Operator or Admin role.';
+    for (const btn of [
+      within(auditorDetail).getByRole('button', { name: /retry failed partitions \(1\)/i }),
+      within(auditorDetail).getByRole('button', { name: /retry partition dbo\.Encounters#0/i }),
+    ]) {
+      expect(btn).toBeDisabled();
+      expect(btn).toHaveAttribute('title', roleReason);
+      expect(btn).toHaveAccessibleDescription(roleReason);
+    }
+    unmount();
+
+    // Operator with missing stage_id sees stage disabledReason on both retry controls.
+    currentRun = makeRun(null);
+    renderAppAs('riley.operator', 'pipelines');
+    const operatorDetail = await screen.findByRole('article', { name: `Run ${failedRunId}` });
+    const stageReason = 'Cannot retry because this run has no active stage.';
+    for (const btn of [
+      within(operatorDetail).getByRole('button', { name: /retry failed partitions \(1\)/i }),
+      within(operatorDetail).getByRole('button', { name: /retry partition dbo\.Encounters#0/i }),
+    ]) {
+      expect(btn).toBeDisabled();
+      expect(btn).toHaveAttribute('title', stageReason);
+      expect(btn).toHaveAccessibleDescription(stageReason);
+    }
+  });
+
   it('resets local RunDetail form and alert state when switching selected runs', async () => {
     const user = userEvent.setup();
     setRunPollIntervalMs(60_000);
@@ -821,7 +1044,7 @@ describe('PipelinesRunsScreen', () => {
     ];
 
     server.use(
-      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runs)),
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage(runs))),
       http.get(`${API_BASE}/runs/:id`, ({ params }) => {
         const found = runs.find((r) => r.id === params.id);
         return found ? HttpResponse.json(found) : undefined;
@@ -1062,7 +1285,7 @@ describe('PipelinesRunsScreen', () => {
     };
 
     server.use(
-      http.get(`${API_BASE}/runs`, () => HttpResponse.json([committedRun])),
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([committedRun]))),
       http.get(`${API_BASE}/runs/${committedRunId}`, () => HttpResponse.json(committedRun)),
       http.get(`${API_BASE}/runs/${committedRunId}/compliance-report`, () =>
         HttpResponse.json({
@@ -1307,7 +1530,7 @@ describe('PipelinesRunsScreen', () => {
     });
 
     server.use(
-      http.get(`${API_BASE}/runs`, () => HttpResponse.json([historicalRun()])),
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([historicalRun()]))),
       http.get(`${API_BASE}/runs/${deletedRunId}`, () => HttpResponse.json(historicalRun())),
       http.get(`${API_BASE}/runs/${deletedRunId}/compliance-report`, () =>
         HttpResponse.json({
@@ -1526,7 +1749,7 @@ describe('PipelinesRunsScreen', () => {
   it('shows PermissionNotice, disabledReason explanations, and role-aware Runs empty state for Viewers', async () => {
     const failedRunId = '00000000-0000-4000-800c-000000000888';
     server.use(
-      http.get(`${API_BASE}/runs`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([]))),
       http.get(`${API_BASE}/runs/${failedRunId}`, () =>
         HttpResponse.json({
           id: failedRunId,
@@ -1665,82 +1888,84 @@ describe('PipelinesRunsScreen', () => {
 
     server.use(
       http.get(`${API_BASE}/runs`, () =>
-        HttpResponse.json([
-          {
-            id: runId,
-            pipeline_id: '00000000-0000-4000-8010-000000000001',
-            policy_version_id: '00000000-0000-4000-8009-000000000002',
-            snapshot_id: '00000000-0000-4000-8004-000000000001',
-            status: 'running',
-            read_mode: 'snapshot',
-            partitions: [
-              {
-                id: 'p-1',
-                run_id: runId,
-                partition_id: 'dbo.Patients#0',
-                table_schema: 'dbo',
-                table_name: 'Patients',
-                spec: {},
-                status: 'completed',
-                attempts: 1,
-                max_attempts: 3,
-                lease_owner: null,
-                lease_expires_at: null,
-                checkpoint: null,
-                error_kind: null,
-                error_detail: null,
-                write_manifest: {
+        HttpResponse.json(
+          runListPage([
+            {
+              id: runId,
+              pipeline_id: '00000000-0000-4000-8010-000000000001',
+              policy_version_id: '00000000-0000-4000-8009-000000000002',
+              snapshot_id: '00000000-0000-4000-8004-000000000001',
+              status: 'running',
+              read_mode: 'snapshot',
+              partitions: [
+                {
+                  id: 'p-1',
+                  run_id: runId,
                   partition_id: 'dbo.Patients#0',
-                  rows_in: 12_400,
-                  rows_out: 12_400,
-                  bytes_written: 1_048_576,
-                  artifact_ids: ['p-1'],
+                  table_schema: 'dbo',
+                  table_name: 'Patients',
+                  spec: {},
+                  status: 'completed',
+                  attempts: 1,
+                  max_attempts: 3,
+                  lease_owner: null,
+                  lease_expires_at: null,
+                  checkpoint: null,
+                  error_kind: null,
+                  error_detail: null,
+                  write_manifest: {
+                    partition_id: 'dbo.Patients#0',
+                    rows_in: 12_400,
+                    rows_out: 12_400,
+                    bytes_written: 1_048_576,
+                    artifact_ids: ['p-1'],
+                  },
                 },
-              },
-              {
-                id: 'p-2',
-                run_id: runId,
-                partition_id: 'dbo.Patients#1',
-                table_schema: 'dbo',
-                table_name: 'Patients',
-                spec: {},
-                status: 'leased',
-                attempts: 1,
-                max_attempts: 3,
-                lease_owner: 'worker-01',
-                lease_expires_at: null,
-                checkpoint: null,
-                error_kind: null,
-                error_detail: null,
-                write_manifest: null,
-              },
-              {
-                id: 'p-3',
-                run_id: runId,
-                partition_id: 'dbo.Encounters#0',
-                table_schema: 'dbo',
-                table_name: 'Encounters',
-                spec: {},
-                status: 'pending',
-                attempts: 0,
-                max_attempts: 3,
-                lease_owner: null,
-                lease_expires_at: null,
-                checkpoint: null,
-                error_kind: null,
-                error_detail: null,
-                write_manifest: null,
-              },
-            ],
-            rows_in: 12_400,
-            rows_out: 12_400,
-            bytes_written: 1_048_576,
-            commit_id: null,
-            started_at: '2026-12-08T10:00:00Z',
-            finished_at: null,
-            created_at: '2026-12-08T10:00:00Z',
-          },
-        ]),
+                {
+                  id: 'p-2',
+                  run_id: runId,
+                  partition_id: 'dbo.Patients#1',
+                  table_schema: 'dbo',
+                  table_name: 'Patients',
+                  spec: {},
+                  status: 'leased',
+                  attempts: 1,
+                  max_attempts: 3,
+                  lease_owner: 'worker-01',
+                  lease_expires_at: null,
+                  checkpoint: null,
+                  error_kind: null,
+                  error_detail: null,
+                  write_manifest: null,
+                },
+                {
+                  id: 'p-3',
+                  run_id: runId,
+                  partition_id: 'dbo.Encounters#0',
+                  table_schema: 'dbo',
+                  table_name: 'Encounters',
+                  spec: {},
+                  status: 'pending',
+                  attempts: 0,
+                  max_attempts: 3,
+                  lease_owner: null,
+                  lease_expires_at: null,
+                  checkpoint: null,
+                  error_kind: null,
+                  error_detail: null,
+                  write_manifest: null,
+                },
+              ],
+              rows_in: 12_400,
+              rows_out: 12_400,
+              bytes_written: 1_048_576,
+              commit_id: null,
+              started_at: '2026-12-08T10:00:00Z',
+              finished_at: null,
+              created_at: '2026-12-08T10:00:00Z',
+            },
+          ]),
+        ),
       ),
       http.get(`${API_BASE}/runs/${runId}`, () =>
         HttpResponse.json({
@@ -1947,12 +2172,14 @@ describe('PipelinesRunsScreen', () => {
         const url = new URL(request.url);
         const raw = url.searchParams.get('include_partitions');
         seenIncludePartitionsParams.push(raw);
-        return HttpResponse.json([
-          {
-            ...fullRun,
-            partitions: raw === 'false' ? [] : fullRun.partitions,
-          },
-        ]);
+        return HttpResponse.json(
+          runListPage([
+            {
+              ...fullRun,
+              partitions: raw === 'false' ? [] : fullRun.partitions,
+            },
+          ]),
+        );
       }),
       http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(fullRun)),
     );
@@ -2093,6 +2320,9 @@ describe('PipelinesRunsScreen', () => {
 
     await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
     expect(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i })).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: /run with options claims-to-iceberg-lake/i }),
+    ).toBeDisabled();
     expect(screen.getByLabelText(/select pipeline claims-to-iceberg-lake/i)).toBeDisabled();
     expect(
       screen.queryByRole('region', { name: /bulk schedule actions/i }),
@@ -2210,7 +2440,7 @@ describe('PipelinesRunsScreen', () => {
 
     let downloadRequested = false;
     server.use(
-      http.get(`${API_BASE}/runs`, () => HttpResponse.json([sampleRun])),
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([sampleRun]))),
       http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(sampleRun)),
       http.get(`${API_BASE}/runs/${runId}/logs`, ({ request }) => {
         const url = new URL(request.url);
@@ -2382,5 +2612,492 @@ describe('PipelinesRunsScreen', () => {
     });
     expect(document.activeElement).not.toBe(document.body);
     expect(document.activeElement?.isConnected).toBe(true);
+  });
+
+  it('sends an empty body for one-click Start Run and forwards snapshot_id and partition_count from Run with Options', async () => {
+    const user = userEvent.setup();
+    const capturedBodies: unknown[] = [];
+    let snapshotFetchCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/snapshots`, async ({ request }) => {
+        snapshotFetchCount += 1;
+        return fetch(request);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    // Snapshots are not fetched until the Run with Options dialog is opened.
+    expect(snapshotFetchCount).toBe(0);
+
+    // Intercept POST /pipelines/:id/runs to inspect payloads while delegating to default handler.
+    server.use(
+      http.post(`${API_BASE}/pipelines/:id/runs`, async ({ request, params }) => {
+        const body = (await request.clone().json()) as {
+          snapshot_id?: string | null;
+          partition_count?: number | null;
+        };
+        capturedBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: `00000000-0000-4000-800c-00000000090${capturedBodies.length}`,
+            pipeline_id: params.id,
+            pipeline_name: 'clinical-lowerenv-to-clickhouse',
+            policy_version_id: '00000000-0000-4000-8009-000000000002',
+            snapshot_id: body.snapshot_id ?? null,
+            status: 'planned',
+            read_mode: 'selective',
+            partitions_total: body.partition_count ?? 4,
+            partitions_completed: 0,
+            partitions: [],
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            key_versions: {},
+            triggered_by: '00000000-0000-4000-8001-000000000005',
+            started_at: '2026-12-06T00:00:00Z',
+            finished_at: null,
+            commit_id: null,
+            stage_id: 'stage-test',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    // 1. One-click Start Run submits an empty object `{}`.
+    await user.click(
+      screen.getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i }),
+    );
+    await waitFor(() => expect(capturedBodies).toHaveLength(1));
+    expect(capturedBodies[0]).toEqual({});
+
+    // Reset the spy wrapper on GET snapshots so the default mock handler returns clinical snapshots.
+    server.resetHandlers();
+    server.use(
+      http.post(`${API_BASE}/pipelines/:id/runs`, async ({ request, params }) => {
+        const body = (await request.clone().json()) as {
+          snapshot_id?: string | null;
+          partition_count?: number | null;
+        };
+        capturedBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: `00000000-0000-4000-800c-00000000090${capturedBodies.length}`,
+            pipeline_id: params.id,
+            pipeline_name: 'clinical-lowerenv-to-clickhouse',
+            policy_version_id: '00000000-0000-4000-8009-000000000002',
+            snapshot_id: body.snapshot_id ?? null,
+            status: 'planned',
+            read_mode: 'selective',
+            partitions_total: body.partition_count ?? 4,
+            partitions_completed: 0,
+            partitions: [],
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            key_versions: {},
+            triggered_by: '00000000-0000-4000-8001-000000000005',
+            started_at: '2026-12-06T00:00:00Z',
+            finished_at: null,
+            commit_id: null,
+            stage_id: 'stage-test',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    // 2. Open Run with Options, pick a specific snapshot and partition count, and submit.
+    await user.click(
+      screen.getByRole('button', { name: /run with options clinical-lowerenv-to-clickhouse/i }),
+    );
+    const dialog = await screen.findByRole('dialog', { name: /run with options/i });
+    const snapshotSelect = within(dialog).getByLabelText(/source snapshot/i);
+    const diffOption = await within(dialog).findByRole('option', {
+      name: /ClinicalDW_diff_20261204\.bak/i,
+    });
+    expect(within(dialog).getByRole('option', { name: /latest snapshot/i })).toBeInTheDocument();
+
+    await user.selectOptions(snapshotSelect, diffOption);
+    const partitionInput = within(dialog).getByLabelText(/partition count/i);
+    expect(partitionInput).toHaveValue(4);
+    await user.clear(partitionInput);
+    await user.type(partitionInput, '8');
+
+    await user.click(within(dialog).getByRole('button', { name: /^start run$/i }));
+    await waitFor(() => expect(capturedBodies).toHaveLength(2));
+    expect(capturedBodies[1]).toEqual({
+      snapshot_id: (diffOption as HTMLOptionElement).value,
+      partition_count: 8,
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: /run with options/i })).not.toBeInTheDocument(),
+    );
+
+    // 3. Leaving defaults unchanged omits both snapshot_id and partition_count.
+    await user.click(
+      screen.getByRole('button', { name: /run with options clinical-lowerenv-to-clickhouse/i }),
+    );
+    const defaultDialog = await screen.findByRole('dialog', { name: /run with options/i });
+    await user.click(within(defaultDialog).getByRole('button', { name: /^start run$/i }));
+    await waitFor(() => expect(capturedBodies).toHaveLength(3));
+    expect(capturedBodies[2]).toEqual({});
+  });
+
+  it('validates partition count bounds (0, 1025, non-integer) in Run with Options', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(
+      screen.getByRole('button', { name: /run with options clinical-lowerenv-to-clickhouse/i }),
+    );
+    const dialog = await screen.findByRole('dialog', { name: /run with options/i });
+    const partitionInput = within(dialog).getByLabelText(/partition count/i);
+    const submitButton = within(dialog).getByRole('button', { name: /^start run$/i });
+
+    for (const invalidValue of ['0', '1025', '2.5']) {
+      await user.clear(partitionInput);
+      await user.type(partitionInput, invalidValue);
+      expect(within(dialog).getByRole('alert')).toHaveTextContent(
+        /partition count must be an integer between 1 and 1024/i,
+      );
+      expect(partitionInput).toHaveAttribute('aria-invalid', 'true');
+      expect(submitButton).toBeDisabled();
+    }
+
+    // Valid integer re-enables submit.
+    await user.clear(partitionInput);
+    await user.type(partitionInput, '16');
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+    expect(partitionInput).toHaveAttribute('aria-invalid', 'false');
+    expect(submitButton).toBeEnabled();
+  });
+
+  it('handles empty snapshots, snapshot fetch errors with retry, and server start errors in Run with Options', async () => {
+    const user = userEvent.setup();
+    const capturedBodies: unknown[] = [];
+
+    // 1. Empty snapshots disables snapshot select but still allows partition override.
+    server.use(
+      http.get(`${API_BASE}/connections/:id/snapshots`, () => HttpResponse.json([])),
+      http.post(`${API_BASE}/pipelines/:id/runs`, async ({ request, params }) => {
+        const body = (await request.clone().json()) as {
+          snapshot_id?: string | null;
+          partition_count?: number | null;
+        };
+        capturedBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: `00000000-0000-4000-800c-00000000095${capturedBodies.length}`,
+            pipeline_id: params.id,
+            pipeline_name: 'clinical-lowerenv-to-clickhouse',
+            policy_version_id: '00000000-0000-4000-8009-000000000002',
+            snapshot_id: body.snapshot_id ?? null,
+            status: 'planned',
+            read_mode: 'selective',
+            partitions_total: body.partition_count ?? 4,
+            partitions_completed: 0,
+            partitions: [],
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            key_versions: {},
+            triggered_by: '00000000-0000-4000-8001-000000000005',
+            started_at: '2026-12-06T00:00:00Z',
+            finished_at: null,
+            commit_id: null,
+            stage_id: 'stage-test',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(
+      screen.getByRole('button', { name: /run with options clinical-lowerenv-to-clickhouse/i }),
+    );
+    const emptyDialog = await screen.findByRole('dialog', { name: /run with options/i });
+    await waitFor(() =>
+      expect(within(emptyDialog).getByText(/no discovered snapshots yet/i)).toBeInTheDocument(),
+    );
+    expect(within(emptyDialog).getByLabelText(/source snapshot/i)).toBeDisabled();
+
+    const emptyPartitions = within(emptyDialog).getByLabelText(/partition count/i);
+    await user.clear(emptyPartitions);
+    await user.type(emptyPartitions, '6');
+    await user.click(within(emptyDialog).getByRole('button', { name: /^start run$/i }));
+    await waitFor(() => expect(capturedBodies).toHaveLength(1));
+    expect(capturedBodies[0]).toEqual({ partition_count: 6 });
+
+    // 2. Snapshot fetch error shows inline error with retry without blocking default submit,
+    //    and server start error keeps the dialog open with inline alert.
+    let failSnapshots = true;
+    server.use(
+      http.get(`${API_BASE}/connections/:id/snapshots`, () => {
+        if (failSnapshots) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'snapshot store unavailable' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8004-000000000099',
+            connection_id: '00000000-0000-4000-8002-000000000001',
+            snapshot_key: 'ClinicalDW_retry_20261206.bak',
+            database_name: 'ClinicalDW',
+            backup_lsn: null,
+            content_hash: null,
+            discovered_at: '2026-12-06T01:00:00Z',
+          },
+        ]);
+      }),
+      http.post(`${API_BASE}/pipelines/:id/runs`, () =>
+        HttpResponse.json(
+          { error: { code: 'validation', message: 'snapshot does not belong to connection' } },
+          { status: 422 },
+        ),
+      ),
+    );
+
+    await user.click(
+      screen.getByRole('button', { name: /run with options claims-to-iceberg-lake/i }),
+    );
+    const errorDialog = await screen.findByRole('dialog', { name: /run with options/i });
+    expect(await within(errorDialog).findByRole('alert')).toHaveTextContent(
+      /snapshot store unavailable/i,
+    );
+    expect(within(errorDialog).getByRole('button', { name: /^start run$/i })).toBeEnabled();
+
+    // Retry reloads snapshots and enables selection.
+    failSnapshots = false;
+    await user.click(within(errorDialog).getByRole('button', { name: /^retry$/i }));
+    expect(
+      await within(errorDialog).findByRole('option', { name: /ClinicalDW_retry_20261206\.bak/i }),
+    ).toBeInTheDocument();
+
+    // Server error on submit keeps dialog open with inline error feedback.
+    await user.click(within(errorDialog).getByRole('button', { name: /^start run$/i }));
+    expect(await within(errorDialog).findByRole('alert')).toHaveTextContent(
+      /snapshot does not belong to connection/i,
+    );
+    expect(screen.getByRole('dialog', { name: /run with options/i })).toBeInTheDocument();
+  });
+
+  it('filters run history by UTC date range, blocks invalid ranges with an inline alert, and resets filters', async () => {
+    const user = userEvent.setup();
+    const seenQueries: Array<{ from: string | null; to: string | null }> = [];
+    const dec14Run: Run = {
+      id: 'aaaa1111-0000-4000-8011-000000000001',
+      pipeline_id: PIPELINE_CLAIMS,
+      pipeline_name: 'claims-to-iceberg-lake',
+      snapshot_id: null,
+      policy_version_id: '00000000-0000-4000-8009-000000000001',
+      status: 'committed',
+      read_mode: 'selective',
+      partitions_total: 4,
+      partitions_completed: 4,
+      partitions: [],
+      rows_in: 1000,
+      rows_out: 1000,
+      bytes_written: 1024,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-14T02:00:04Z',
+      finished_at: '2026-12-14T02:04:22Z',
+      commit_id: 'commit-1',
+      stage_id: 'stage-1',
+    };
+    const dec05Run: Run = {
+      ...dec14Run,
+      id: 'bbbb2222-0000-4000-8011-000000000002',
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      started_at: '2026-12-05T10:00:00Z',
+      finished_at: '2026-12-05T10:03:00Z',
+    };
+    const allRuns = [dec14Run, dec05Run];
+
+    server.use(
+      http.get(`${API_BASE}/runs`, ({ request }) => {
+        const url = new URL(request.url);
+        const from = url.searchParams.get('from');
+        const to = url.searchParams.get('to');
+        seenQueries.push({ from, to });
+        const fromMs = from ? Date.parse(from) : null;
+        const toMs = to ? Date.parse(to) : null;
+        const filtered = allRuns.filter((r) => {
+          const started = Date.parse(r.started_at);
+          if (fromMs !== null && started < fromMs) return false;
+          if (toMs !== null && started > toMs) return false;
+          return true;
+        });
+        return HttpResponse.json(runListPage(filtered));
+      }),
+      http.get(`${API_BASE}/runs/:id`, ({ params }) => {
+        const found = allRuns.find((r) => r.id === params.id);
+        return found ? HttpResponse.json(found) : undefined;
+      }),
+      http.get(`${API_BASE}/runs/:id/compliance-report`, () =>
+        HttpResponse.json({ error: { code: 'not_found', message: 'none' } }, { status: 404 }),
+      ),
+      http.get(`${API_BASE}/runs/:id/lineage`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const runsTable = await screen.findByRole('table', { name: /run history/i });
+    expect(within(runsTable).getByText('run-aaaa1111')).toBeInTheDocument();
+    expect(within(runsTable).getByText('run-bbbb2222')).toBeInTheDocument();
+
+    const startInput = screen.getByLabelText(/^start date$/i);
+    const endInput = screen.getByLabelText(/^end date$/i);
+    const resetBtn = screen.getByRole('button', { name: /reset filters/i });
+    expect(resetBtn).toBeDisabled();
+
+    // Filter to 2026-12-10 .. 2026-12-15 -> only dec14Run matches.
+    await user.type(startInput, '2026-12-10');
+    await user.type(endInput, '2026-12-15');
+    expect(resetBtn).toBeEnabled();
+
+    await waitFor(() => {
+      expect(within(runsTable).queryByText('run-bbbb2222')).not.toBeInTheDocument();
+    });
+    expect(within(runsTable).getByText('run-aaaa1111')).toBeInTheDocument();
+    expect(seenQueries).toContainEqual({
+      from: '2026-12-10T00:00:00Z',
+      to: '2026-12-15T23:59:59.999Z',
+    });
+
+    // Inverted range (start > end) shows inline alert and does not fire an invalid API request.
+    const callsBeforeInvalid = seenQueries.length;
+    await user.clear(endInput);
+    await user.type(endInput, '2026-12-01');
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /start date must be on or before end date/i,
+    );
+    expect(screen.queryByRole('table', { name: /run history/i })).not.toBeInTheDocument();
+    expect(
+      seenQueries
+        .slice(callsBeforeInvalid)
+        .some((q) => q.from === '2026-12-10T00:00:00Z' && q.to === '2026-12-01T23:59:59.999Z'),
+    ).toBe(false);
+
+    // Reset filters clears date bounds and restores both runs.
+    await user.click(resetBtn);
+    expect(startInput).toHaveValue('');
+    expect(endInput).toHaveValue('');
+    expect(resetBtn).toBeDisabled();
+
+    const restoredTable = await screen.findByRole('table', { name: /run history/i });
+    expect(within(restoredTable).getByText('run-aaaa1111')).toBeInTheDocument();
+    expect(within(restoredTable).getByText('run-bbbb2222')).toBeInTheDocument();
+  });
+
+  it('paginates run history with Previous/Next controls and resets offset when filters change', async () => {
+    const user = userEvent.setup();
+    const seenRequests: Array<{
+      limit: string | null;
+      offset: string | null;
+      status: string | null;
+    }> = [];
+
+    const makeRun = (index: number): Run => ({
+      id: `cccc0000-0000-4000-8011-${String(index).padStart(12, '0')}`,
+      pipeline_id: PIPELINE_CLAIMS,
+      pipeline_name: 'claims-to-iceberg-lake',
+      snapshot_id: null,
+      policy_version_id: '00000000-0000-4000-8009-000000000001',
+      status: 'committed',
+      read_mode: 'selective',
+      partitions_total: 4,
+      partitions_completed: 4,
+      partitions: [],
+      rows_in: 100,
+      rows_out: 100,
+      bytes_written: 512,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-14T02:00:04Z',
+      finished_at: '2026-12-14T02:01:04Z',
+      commit_id: `commit-${index}`,
+      stage_id: `stage-${index}`,
+    });
+
+    const page1Runs = [makeRun(1), makeRun(2)];
+    const page2Runs = [makeRun(51), makeRun(52)];
+
+    server.use(
+      http.get(`${API_BASE}/runs`, ({ request }) => {
+        const url = new URL(request.url);
+        const limit = url.searchParams.get('limit');
+        const offset = url.searchParams.get('offset');
+        const status = url.searchParams.get('status');
+        seenRequests.push({ limit, offset, status });
+        const numericOffset = Number.parseInt(offset ?? '0', 10);
+        if (numericOffset === 0) {
+          return HttpResponse.json({
+            runs: page1Runs,
+            total: 128,
+            limit: 50,
+            offset: 0,
+            has_more: true,
+          });
+        }
+        return HttpResponse.json({
+          runs: page2Runs,
+          total: 128,
+          limit: 50,
+          offset: numericOffset,
+          has_more: numericOffset + 50 < 128,
+        });
+      }),
+      http.get(`${API_BASE}/runs/:id`, ({ params }) => {
+        const found = [...page1Runs, ...page2Runs].find((r) => r.id === params.id);
+        return found ? HttpResponse.json(found) : undefined;
+      }),
+      http.get(`${API_BASE}/runs/:id/compliance-report`, () =>
+        HttpResponse.json({ error: { code: 'not_found', message: 'none' } }, { status: 404 }),
+      ),
+      http.get(`${API_BASE}/runs/:id/lineage`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const paginationNav = await screen.findByRole('navigation', {
+      name: /run history pagination/i,
+    });
+    expect(paginationNav).toHaveTextContent(/Page 1 of 3 · Showing 1–2 of 128 runs/i);
+    const prevBtn = within(paginationNav).getByRole('button', { name: /^previous$/i });
+    const nextBtn = within(paginationNav).getByRole('button', { name: /^next$/i });
+    expect(prevBtn).toBeDisabled();
+    expect(nextBtn).toBeEnabled();
+
+    await user.click(nextBtn);
+    await waitFor(() => {
+      expect(paginationNav).toHaveTextContent(/Page 2 of 3 · Showing 51–52 of 128 runs/i);
+    });
+    expect(prevBtn).toBeEnabled();
+    expect(nextBtn).toBeEnabled();
+
+    // Changing status filter resets offset back to 0.
+    await user.selectOptions(screen.getByLabelText(/filter by status/i), 'committed');
+    await waitFor(() => {
+      expect(paginationNav).toHaveTextContent(/Page 1 of 3/i);
+    });
+    expect(seenRequests.at(-1)).toEqual({ limit: '50', offset: '0', status: 'committed' });
+
+    // Navigate forward then back with Previous.
+    await user.click(nextBtn);
+    await waitFor(() => expect(paginationNav).toHaveTextContent(/Page 2 of 3/i));
+    await user.click(prevBtn);
+    await waitFor(() => expect(paginationNav).toHaveTextContent(/Page 1 of 3/i));
   });
 });

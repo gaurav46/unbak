@@ -52,9 +52,12 @@ import type {
   Pipeline,
   PipelineScheduleStatus,
   PolicyColumnRule,
+  PolicyDefinition,
   PolicyEnvironment,
   PolicyPreviewRequest,
   PolicyPreviewResponse,
+  PolicyPrivacySummaryRequest,
+  PolicyPrivacySummaryResponse,
   PolicyVersionState,
   PqcEncryptedEnvelope,
   PreviewSamplePair,
@@ -63,6 +66,7 @@ import type {
   RealtimeEvent,
   RealtimeEventKind,
   RealtimeEventRouteContext,
+  RecommendedColumnRule,
   ResetPasswordRequest,
   ResolveSchemaChangeRequest,
   RetryFailedPartitionsRequest,
@@ -76,7 +80,10 @@ import type {
   RunLogsResponse,
   RunPartition,
   SecretRef,
+  SecretUsageRef,
+  SensitivityRecommendationGroup,
   StartRunRequest,
+  TablePrivacySummary,
   TestConnectionRequest,
   TestSinkRequest,
   UnmaskSampleRequest,
@@ -87,6 +94,7 @@ import type {
   UpdatePipelineScheduleRequest,
   UpdatePolicyRequest,
   UpdateRoleRequest,
+  UpdateSecretRequest,
   UpdateSinkRequest,
   UpdateUserRequest,
   UserProfile,
@@ -120,6 +128,7 @@ import {
   nextMockId,
   PERMISSION_CATALOG,
   pqcPublicKeysDto,
+  recommendedV1Action,
   resolveEffectivePermissions,
   toProfile,
   validatePolicyDefinition,
@@ -153,6 +162,8 @@ interface MockStateSyncSnapshot {
   runLogs: [string, NonNullable<ReturnType<MockState['runLogs']['get']>>][];
   reports: MockState['reports'];
   lineage: MockState['lineage'];
+  notificationChannels: MockState['notificationChannels'];
+  notificationDeliveries: MockState['notificationDeliveries'];
 }
 
 function serializeStateSync(): MockStateSyncSnapshot {
@@ -220,6 +231,13 @@ function serializeStateSync(): MockStateSyncSnapshot {
     ]),
     reports: state.reports.map((r) => ({ ...r })),
     lineage: state.lineage.map((l) => ({ ...l })),
+    notificationChannels: state.notificationChannels.map((c) => ({
+      ...c,
+      events: [...c.events],
+      pipeline_ids: [...(c.pipeline_ids ?? [])],
+      environments: [...(c.environments ?? [])],
+    })),
+    notificationDeliveries: state.notificationDeliveries.map((d) => ({ ...d })),
   };
 }
 
@@ -261,6 +279,12 @@ function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
   }
   state.reports = snap.reports;
   state.lineage = snap.lineage;
+  if (Array.isArray(snap.notificationChannels)) {
+    state.notificationChannels = snap.notificationChannels;
+  }
+  if (Array.isArray(snap.notificationDeliveries)) {
+    state.notificationDeliveries = snap.notificationDeliveries;
+  }
   for (const uid of revokedUserIds) {
     revokeUserTokens(uid);
   }
@@ -310,9 +334,66 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   role_updated: 'users',
   role_deleted: 'users',
   key_created: 'keys',
+  key_updated: 'keys',
+  key_deleted: 'keys',
   key_rotated: 'keys',
   pqc_keys_rotated: 'security',
+  notification_channel_created: 'security',
+  notification_channel_updated: 'security',
+  notification_channel_deleted: 'security',
+  notification_delivery_recorded: 'security',
 };
+
+function computeMockSecretUsedBy(secretId: string): SecretUsageRef[] {
+  const secret = state.secrets.find((s) => s.id === secretId);
+  const refs: SecretUsageRef[] = [
+    ...state.connections
+      .filter((conn) => conn.secret_id === secretId)
+      .map((conn) => ({
+        resource_kind: 'connection',
+        resource_id: conn.id,
+        resource_name: conn.name,
+      })),
+    ...state.sinks
+      .filter((sink) => sink.secret_id === secretId)
+      .map((sink) => ({
+        resource_kind: 'sink',
+        resource_id: sink.id,
+        resource_name: sink.name,
+      })),
+    ...state.notificationChannels
+      .filter((ch) => ch.secret_id === secretId)
+      .map((ch) => ({
+        resource_kind: 'notification_channel',
+        resource_id: ch.id,
+        resource_name: ch.name,
+      })),
+  ];
+  if (secret) {
+    const seenPolicies = new Set<string>();
+    for (const pv of state.policyVersions) {
+      const referencesKey = pv.definition.tables.some((t) =>
+        t.columns.some((c) => c.key_name === secret.name),
+      );
+      if (referencesKey && !seenPolicies.has(pv.policy_id)) {
+        seenPolicies.add(pv.policy_id);
+        const policy = state.policies.find((p) => p.id === pv.policy_id);
+        refs.push({
+          resource_kind: 'policy',
+          resource_id: pv.policy_id,
+          resource_name: policy?.name ?? pv.policy_id,
+        });
+      }
+    }
+  }
+  refs.sort(
+    (a, b) =>
+      a.resource_kind.localeCompare(b.resource_kind) ||
+      a.resource_name.localeCompare(b.resource_name) ||
+      a.resource_id.localeCompare(b.resource_id),
+  );
+  return refs;
+}
 
 function emitMockEvent(
   caller: UserProfile,
@@ -944,7 +1025,25 @@ const ALLOWED_CREDENTIAL_SECRET_PURPOSES = new Set([
   'connection_auth',
 ]);
 
-function assertAllowedConnectorSecret(secretId: string): void {
+function allowedCredentialPurposesForTarget(
+  targetKind: 'connection' | 'sink',
+  connectorKind: string,
+): readonly string[] {
+  if (targetKind === 'sink') {
+    return ['connection_credential', 'sink_credential', 'connection_auth'];
+  }
+  if (connectorKind.trim().toLowerCase() === 'mssql-bak') {
+    return ['connection_credential', 'backup_cert', 'connection_auth'];
+  }
+  return ['connection_credential', 'connection_auth'];
+}
+
+function assertAllowedConnectorSecret(
+  secretId: string,
+  targetKind: 'connection' | 'sink',
+  connectorKind: string,
+  canReadKeys: boolean,
+): void {
   if (!UUID_RE.test(secretId)) {
     throw validation('secret_id must be a valid UUID');
   }
@@ -952,14 +1051,23 @@ function assertAllowedConnectorSecret(secretId: string): void {
   if (!found) {
     throw validation(`secret_id \`${secretId}\` does not reference an existing key`);
   }
-  if (!ALLOWED_CREDENTIAL_SECRET_PURPOSES.has(found.purpose)) {
+  const allowed = allowedCredentialPurposesForTarget(targetKind, connectorKind);
+  if (!allowed.includes(found.purpose)) {
+    const expected = allowed.map((p) => `\`${p}\``).join(', ');
     throw validation(
-      'secret_id references a secret whose purpose is not permitted for connection or sink credentials; use a credential-purpose secret (`connection_credential`, `sink_credential`, or `backup_cert`)',
+      canReadKeys
+        ? `secret_id references a secret with purpose \`${found.purpose}\` which is not permitted for \`${connectorKind}\` credentials; expected one of ${expected}`
+        : `secret_id references a secret whose purpose is not permitted for \`${connectorKind}\` credentials; expected one of ${expected}`,
     );
   }
 }
 
-function probeSecretStep(secretId: string | null, kind?: string): ProbeStepResult {
+function probeSecretStep(
+  secretId: string | null,
+  targetKind: 'connection' | 'sink',
+  kind?: string,
+  canReadKeys = true,
+): ProbeStepResult {
   if (!secretId) {
     return {
       name: 'Secret reference',
@@ -988,19 +1096,25 @@ function probeSecretStep(secretId: string | null, kind?: string): ProbeStepResul
       latency_ms: 2,
     };
   }
-  if (!ALLOWED_CREDENTIAL_SECRET_PURPOSES.has(found.purpose)) {
+  const allowed = allowedCredentialPurposesForTarget(targetKind, kind ?? '');
+  if (!allowed.includes(found.purpose)) {
+    const expected = allowed.map((p) => `\`${p}\``).join(', ');
     return {
       name: 'Secret reference',
       status: 'fatal',
-      message: `Secret \`${found.name}\` (v${found.version}) has purpose \`${found.purpose}\` which is not permitted for connection or sink credentials`,
-      hint: 'Select a Connection credential or Backup / TDE certificate key.',
+      message: canReadKeys
+        ? `Secret \`${found.name}\` (v${found.version}) has purpose \`${found.purpose}\` which is not permitted for \`${kind ?? targetKind}\` credentials; expected one of ${expected}`
+        : `Referenced secret is not permitted for \`${kind ?? targetKind}\` credentials; expected one of ${expected}`,
+      hint: `Attach a permitted credential secret (${expected}) rather than a de-identification or signing key.`,
       latency_ms: 2,
     };
   }
   return {
     name: 'Secret reference',
     status: 'pass',
-    message: `Resolved secret key ${found.name} (v${found.version})`,
+    message: canReadKeys
+      ? `Resolved secret key ${found.name} (v${found.version})`
+      : 'Envelope-encrypted credential key verified',
     hint: null,
     latency_ms: 2,
   };
@@ -1028,6 +1142,7 @@ function runMockConnectionProbe(
   kind: string,
   config: unknown,
   secretId: string | null,
+  canReadKeys = true,
 ): ConnectionTestResponse {
   const steps: ProbeStepResult[] = [];
   const cfg =
@@ -1135,7 +1250,7 @@ function runMockConnectionProbe(
     });
   }
 
-  steps.push(probeSecretStep(secretId, kind));
+  steps.push(probeSecretStep(secretId, 'connection', kind, canReadKeys));
 
   let workerDispatched = false;
   if (steps[0]?.status === 'pass' && steps[1]?.status !== 'fatal') {
@@ -1230,6 +1345,7 @@ function runMockSinkProbe(
   config: unknown,
   objectStoreUrl: string | null,
   secretId: string | null,
+  canReadKeys = true,
 ): ConnectionTestResponse {
   const steps: ProbeStepResult[] = [];
   const cfg =
@@ -1312,7 +1428,7 @@ function runMockSinkProbe(
     });
   }
 
-  steps.push(probeSecretStep(secretId, kind));
+  steps.push(probeSecretStep(secretId, 'sink', kind, canReadKeys));
 
   let workerDispatched = false;
   if (steps[0]?.status === 'pass' && steps[1]?.status !== 'fatal') {
@@ -2667,8 +2783,19 @@ export const handlers: HttpHandler[] = [
   // --- audit log ------------------------------------------------------------------------------
   route('get', '/audit', async ({ url, caller }) => {
     requirePermission(caller, 'audit:read');
+    const rawOrder = url.searchParams.get('order');
+    let order: 'asc' | 'desc' = 'asc';
+    if (rawOrder !== null) {
+      const normalized = rawOrder.trim().toLowerCase();
+      if (normalized === 'asc' || normalized === 'desc') {
+        order = normalized;
+      } else {
+        throw badRequest('unsupported audit sort order; expected `asc` or `desc`');
+      }
+    }
     const report = await verifyMockAuditEntries();
     const filtered = filterMockAuditEntries(url);
+    const ordered = order === 'desc' ? [...filtered].reverse() : filtered;
     const rawLimit = url.searchParams.get('limit');
     const rawOffset = url.searchParams.get('offset');
     const parsedLimit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : 100;
@@ -2677,10 +2804,10 @@ export const handlers: HttpHandler[] = [
       : 100;
     const parsedOffset = rawOffset !== null ? Number.parseInt(rawOffset, 10) : 0;
     const effectiveOffset = Number.isFinite(parsedOffset) ? Math.max(0, parsedOffset) : 0;
-    const total = filtered.length;
+    const total = ordered.length;
     const start = Math.min(effectiveOffset, total);
     const end = Math.min(start + effectiveLimit, total);
-    const entries = filtered.slice(start, end).map((e) => ({ ...e }));
+    const entries = ordered.slice(start, end).map((e) => ({ ...e }));
     return {
       chain_valid: report.chain_valid,
       pqc_verified: report.pqc_signatures_valid,
@@ -2815,6 +2942,10 @@ export const handlers: HttpHandler[] = [
         .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id)),
     }));
   }),
+  route('get', '/connections/credential-keys', ({ caller }) => {
+    requireAnyPermission(caller, ['connections:manage', 'keys:read']);
+    return state.secrets.filter((secret) => ALLOWED_CREDENTIAL_SECRET_PURPOSES.has(secret.purpose));
+  }),
   route(
     'post',
     '/connections',
@@ -2829,7 +2960,12 @@ export const handlers: HttpHandler[] = [
         throw conflict(`connection \`${body.name.trim()}\` already exists`);
       }
       if (body.secret_id) {
-        assertAllowedConnectorSecret(body.secret_id);
+        assertAllowedConnectorSecret(
+          body.secret_id,
+          'connection',
+          body.kind.trim(),
+          caller.permissions.includes('keys:read'),
+        );
       }
       const created = {
         id: nextMockId(MOCK_ID_KIND.connection),
@@ -2877,7 +3013,12 @@ export const handlers: HttpHandler[] = [
     }
     if ('secret_id' in body) {
       if (body.secret_id) {
-        assertAllowedConnectorSecret(body.secret_id);
+        assertAllowedConnectorSecret(
+          body.secret_id,
+          'connection',
+          existing.kind,
+          caller.permissions.includes('keys:read'),
+        );
         existing.secret_id = body.secret_id;
       } else {
         existing.secret_id = null;
@@ -2954,14 +3095,24 @@ export const handlers: HttpHandler[] = [
   route('post', '/connections/test', async ({ request, caller }) => {
     requirePermission(caller, 'connections:manage');
     const body = await jsonBody<TestConnectionRequest>(request);
-    return runMockConnectionProbe(body.kind, body.config, body.secret_id ?? null);
+    return runMockConnectionProbe(
+      body.kind,
+      body.config,
+      body.secret_id ?? null,
+      caller.permissions.includes('keys:read'),
+    );
   }),
   route('post', '/connections/{id}/test', ({ params, caller }) => {
     requirePermission(caller, 'connections:manage');
     const id = params.id ?? '';
     const conn = state.connections.find((c) => c.id === id);
     if (!conn) throw notFound('connection', id);
-    return runMockConnectionProbe(conn.kind, conn.config, conn.secret_id ?? null);
+    return runMockConnectionProbe(
+      conn.kind,
+      conn.config,
+      conn.secret_id ?? null,
+      caller.permissions.includes('keys:read'),
+    );
   }),
   route('get', '/sinks', ({ caller }) => {
     requirePermission(caller, 'catalog:read');
@@ -2984,7 +3135,12 @@ export const handlers: HttpHandler[] = [
         throw validation('object store URL must use s3://, gs://, az://, abfss:// or file://');
       }
       if (body.secret_id) {
-        assertAllowedConnectorSecret(body.secret_id);
+        assertAllowedConnectorSecret(
+          body.secret_id,
+          'sink',
+          body.kind.trim(),
+          caller.permissions.includes('keys:read'),
+        );
       }
       const created = {
         id: nextMockId(MOCK_ID_KIND.sink),
@@ -3043,7 +3199,12 @@ export const handlers: HttpHandler[] = [
     }
     if ('secret_id' in body) {
       if (body.secret_id) {
-        assertAllowedConnectorSecret(body.secret_id);
+        assertAllowedConnectorSecret(
+          body.secret_id,
+          'sink',
+          existing.kind,
+          caller.permissions.includes('keys:read'),
+        );
         existing.secret_id = body.secret_id;
       } else {
         existing.secret_id = null;
@@ -3110,6 +3271,7 @@ export const handlers: HttpHandler[] = [
       body.config,
       body.object_store_url ?? null,
       body.secret_id ?? null,
+      caller.permissions.includes('keys:read'),
     );
   }),
   route('post', '/sinks/{id}/test', ({ params, caller }) => {
@@ -3122,6 +3284,7 @@ export const handlers: HttpHandler[] = [
       sink.config,
       sink.object_store_url ?? null,
       sink.secret_id ?? null,
+      caller.permissions.includes('keys:read'),
     );
   }),
   route('get', '/probe-jobs/{job_id}', ({ params, caller }) => {
@@ -3143,7 +3306,10 @@ export const handlers: HttpHandler[] = [
   }),
   route('get', '/keys', ({ caller }) => {
     requirePermission(caller, 'keys:read');
-    return state.secrets;
+    return state.secrets.map((secret) => ({
+      ...secret,
+      used_by: computeMockSecretUsedBy(secret.id),
+    }));
   }),
   route(
     'post',
@@ -3206,6 +3372,7 @@ export const handlers: HttpHandler[] = [
         created_by: caller.id,
         created_at: new Date().toISOString(),
         rotated_at: null,
+        used_by: [],
       };
       state.secrets.push(created);
       await appendMockAuditEntry(state, {
@@ -3263,7 +3430,134 @@ export const handlers: HttpHandler[] = [
       summary: `${caller.username} rotated envelope key "${secret.name}" to v${secret.version}`,
       severity: 'warning',
     });
-    return { ...secret };
+    return { ...secret, used_by: computeMockSecretUsedBy(secret.id) };
+  }),
+  route('patch', '/keys/{id}', async ({ request, params, caller }) => {
+    requirePermission(caller, 'keys:manage');
+    const body = await jsonBody<UpdateSecretRequest>(request);
+    const reason = body.reason?.trim() ?? '';
+    if (!reason) {
+      throw validation('reason must be non-empty');
+    }
+    const nextName = body.name != null ? body.name.trim() : null;
+    if (body.name != null && !nextName) {
+      throw validation('secret name must be non-empty');
+    }
+    const nextKekId = body.kek_id != null ? body.kek_id.trim() : null;
+    if (body.kek_id != null && !nextKekId) {
+      throw validation('kek_id must be non-empty when provided');
+    }
+    if (!nextName && !nextKekId && body.pqc_encrypted_secret == null) {
+      throw validation('at least one of name, kek_id, or pqc_encrypted_secret must be provided');
+    }
+    const secret = state.secrets.find((s) => s.id === params.id);
+    if (!secret) throw notFound('secret', params.id ?? '');
+    if (nextName && state.secrets.some((s) => s.id !== secret.id && s.name === nextName)) {
+      throw conflict(`secret "${nextName}" already exists`);
+    }
+    if (nextName && nextName !== secret.name) {
+      const policyRefs = computeMockSecretUsedBy(secret.id).filter(
+        (u) => u.resource_kind === 'policy',
+      );
+      if (policyRefs.length > 0) {
+        const names = policyRefs.map((u) => `policy: ${u.resource_name}`).join(', ');
+        throw conflict(`secret "${secret.name}" is referenced by ${names} and cannot be renamed`);
+      }
+    }
+    let valueUpdated = false;
+    if (body.pqc_encrypted_secret != null) {
+      if (
+        secret.purpose === 'tokenization' ||
+        secret.purpose === 'date_shift' ||
+        secret.purpose === 'fake_seed' ||
+        secret.purpose === 'audit_signing' ||
+        secret.purpose === 'token_signing' ||
+        secret.purpose === 'credential_kem'
+      ) {
+        throw validation(
+          `secret purpose "${secret.purpose}" is server-generated and does not accept uploaded secret values; use rotate for KEK re-wrapping or update only the logical name`,
+        );
+      }
+      const { password: plaintext } = await resolvePasswordInput(
+        `keys.update:${secret.id}:${secret.purpose}`,
+        body.pqc_encrypted_secret,
+        null,
+      );
+      if (!plaintext) {
+        throw validation('decrypted secret value must be non-empty');
+      }
+      valueUpdated = true;
+    }
+    const previousName = secret.name;
+    const kekChanged = nextKekId != null && nextKekId !== secret.kek_id;
+    if (nextName) {
+      secret.name = nextName;
+    }
+    if (valueUpdated || kekChanged) {
+      if (nextKekId) {
+        secret.kek_id = nextKekId;
+      }
+      secret.version += 1;
+      secret.rotated_at = new Date().toISOString();
+    }
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'key.update',
+      resource_kind: 'secret',
+      resource_id: secret.id,
+      metadata: {
+        name: secret.name,
+        previous_name: previousName !== secret.name ? previousName : null,
+        purpose: secret.purpose,
+        kek_id: secret.kek_id,
+        version: secret.version,
+        value_updated: valueUpdated,
+        reason,
+      },
+    });
+    emitMockEvent(caller, {
+      kind: 'key_updated',
+      resourceKind: 'secret',
+      resourceId: secret.id,
+      summary: `${caller.username} updated envelope key "${secret.name}" (v${secret.version})`,
+      severity: 'info',
+    });
+    return { ...secret, used_by: computeMockSecretUsedBy(secret.id) };
+  }),
+  route('delete', '/keys/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'keys:manage');
+    const id = params.id ?? '';
+    const idx = state.secrets.findIndex((s) => s.id === id);
+    if (idx < 0) throw notFound('secret', id);
+    const existing = state.secrets[idx]!;
+    const usedBy = computeMockSecretUsedBy(id);
+    if (usedBy.length > 0) {
+      const refs = usedBy.map((u) => `${u.resource_kind}: ${u.resource_name}`).join(', ');
+      throw conflict(`secret "${existing.name}" is referenced by ${refs} and cannot be deleted`);
+    }
+    state.secrets.splice(idx, 1);
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'key.delete',
+      resource_kind: 'secret',
+      resource_id: id,
+      metadata: {
+        name: existing.name,
+        purpose: existing.purpose,
+        kek_id: existing.kek_id,
+        version: existing.version,
+      },
+    });
+    emitMockEvent(caller, {
+      kind: 'key_deleted',
+      resourceKind: 'secret',
+      resourceId: id,
+      summary: `${caller.username} deleted envelope key ${id}`,
+      severity: 'warning',
+    });
+    return { secret_id: id, deleted: true };
   }),
   route('get', '/connections/{id}/discovery-jobs', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');
@@ -3425,6 +3719,7 @@ export const handlers: HttpHandler[] = [
                         table_ref: `${fallbackTable.schema_name}.${fallbackTable.table_name}`,
                         column_name: fallbackCol.name,
                         suggested_label: 'pii' as const,
+                        recommended_action: recommendedV1Action('pii'),
                         detector: 'pii.email',
                         score: 0.96,
                         match_rate: 0.98,
@@ -3492,7 +3787,14 @@ export const handlers: HttpHandler[] = [
     const includeSamples = caller.permissions.includes('samples:view_masked');
     return state.suggestions
       .filter((s) => s.snapshot_id === id)
-      .map((s) => (includeSamples ? s : { ...s, masked_samples: [] }));
+      .map((s) => {
+        const effectiveLabel = s.approved_classification?.label ?? s.suggested_label;
+        return {
+          ...s,
+          recommended_action: recommendedV1Action(effectiveLabel),
+          masked_samples: includeSamples ? s.masked_samples : [],
+        };
+      });
   }),
   route('post', '/classifications/{id}/review', async ({ request, params, caller }) => {
     requirePermission(caller, 'classifications:review');
@@ -4427,6 +4729,254 @@ export const handlers: HttpHandler[] = [
     return response;
   }),
 
+  route('post', '/policies/{id}/privacy-summary', async ({ params, request, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const policy = state.policies.find((p) => p.id === params.id);
+    if (!policy) throw notFound('policy', params.id ?? '');
+    const body = await jsonBody<PolicyPrivacySummaryRequest>(request);
+
+    let snapshotId: string | null = null;
+    if (body.snapshot_id) {
+      const snap = state.snapshots.find((s) => s.id === body.snapshot_id);
+      if (!snap) throw notFound('snapshot', body.snapshot_id);
+      if (snap.connection_id !== policy.connection_id) {
+        throw validation(
+          `snapshot \`${body.snapshot_id}\` does not belong to policy connection \`${policy.connection_id}\``,
+        );
+      }
+      snapshotId = snap.id;
+    } else {
+      const connSnaps = state.snapshots
+        .filter((s) => s.connection_id === policy.connection_id)
+        .sort((a, b) => b.discovered_at.localeCompare(a.discovered_at));
+      snapshotId = connSnaps[0]?.id ?? null;
+    }
+
+    let resolvedDefinition: PolicyDefinition;
+    if (body.definition) {
+      resolvedDefinition = body.definition;
+    } else if (body.version != null) {
+      const ver = state.policyVersions.find(
+        (v) => v.policy_id === policy.id && v.version === body.version,
+      );
+      if (!ver) throw notFound('policy_version', `${policy.id}:v${body.version}`);
+      resolvedDefinition = ver.definition;
+    } else if (policy.latest_version > 0) {
+      const latestVer = state.policyVersions.find(
+        (v) => v.policy_id === policy.id && v.version === policy.latest_version,
+      );
+      resolvedDefinition = latestVer?.definition ?? { tables: [] };
+    } else {
+      resolvedDefinition = { tables: [] };
+    }
+
+    const catalog = snapshotId ? state.catalogs.get(snapshotId) : undefined;
+    const catalogTables = catalog?.tables ?? [];
+    const tableRules = new Map<
+      string,
+      Map<string, { action: ColumnAction; classification: ClassificationLabel | null }>
+    >();
+    for (const t of resolvedDefinition.tables) {
+      const colMap = new Map<
+        string,
+        { action: ColumnAction; classification: ClassificationLabel | null }
+      >();
+      for (const c of t.columns) {
+        colMap.set(c.column, { action: c.action, classification: c.classification ?? null });
+      }
+      tableRules.set(`${t.schema_name}.${t.table_name}`, colMap);
+    }
+
+    const bestSuggestionByCol = new Map<string, (typeof state.suggestions)[number]>();
+    if (snapshotId) {
+      const sorted = state.suggestions
+        .filter((s) => s.snapshot_id === snapshotId && s.status !== 'rejected')
+        .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+      for (const s of sorted) {
+        if (!bestSuggestionByCol.has(s.column_id)) {
+          bestSuggestionByCol.set(s.column_id, s);
+        }
+      }
+    }
+
+    const SEVERITY_RANK: Record<ClassificationLabel, number> = {
+      secret: 7,
+      'phi.direct': 6,
+      free_text_possible_phi: 5,
+      pii: 4,
+      'phi.quasi': 3,
+      confidential: 2,
+      public: 1,
+    };
+
+    const resolveMockRecommendedAction = (
+      label: ClassificationLabel,
+      logicalType: string,
+      colName: string,
+      env: PolicyEnvironment,
+    ): ColumnAction => {
+      const v1 = recommendedV1Action(label);
+      if (v1 === 'drop') return 'drop';
+      if (v1 === 'tokenize_or_fake') {
+        const lower = colName.trim().toLowerCase();
+        const prefersFake =
+          lower.includes('email') ||
+          lower.includes('first_name') ||
+          lower.includes('last_name') ||
+          lower.includes('full_name') ||
+          lower === 'name' ||
+          lower.endsWith('_name') ||
+          lower.includes('address') ||
+          lower.includes('street') ||
+          lower.includes('city');
+        return env === 'lower-env' && label === 'pii' && prefersFake ? 'fake' : 'tokenize';
+      }
+      if (v1 === 'generalize_or_date_shift') {
+        const lt = logicalType.trim().toLowerCase();
+        return lt.includes('date') || lt.includes('timestamp') || lt.includes('datetime')
+          ? 'date_shift'
+          : 'generalize';
+      }
+      if (v1 === 'review') return 'redact';
+      return 'keep';
+    };
+
+    let totalColumns = 0;
+    let atRiskColumns = 0;
+    let protectedColumns = 0;
+    let notSensitiveColumns = 0;
+    const tables: TablePrivacySummary[] = [];
+    const grouped = new Map<ClassificationLabel, RecommendedColumnRule[]>();
+
+    for (const tbl of catalogTables) {
+      const tableRef = `${tbl.schema_name}.${tbl.table_name}`;
+      const activeTable = tableRules.get(tableRef);
+      const included = activeTable !== undefined;
+      let tblTotal = 0;
+      let tblAtRisk = 0;
+      let tblProtected = 0;
+      let tblNotSensitive = 0;
+      const atRiskNames: string[] = [];
+
+      for (const col of tbl.columns) {
+        tblTotal += 1;
+        totalColumns += 1;
+        const bestSug = bestSuggestionByCol.get(col.id);
+        const activeRule = activeTable?.get(col.name);
+        const approvedLabel = (col.classification_label ?? null) as ClassificationLabel | null;
+        let effectiveLabel: ClassificationLabel | null = null;
+        let labelSource: 'approved' | 'suggested' | 'policy' = 'approved';
+        if (approvedLabel) {
+          effectiveLabel = approvedLabel;
+          labelSource = 'approved';
+        } else if (bestSug) {
+          effectiveLabel = bestSug.suggested_label;
+          labelSource = 'suggested';
+        } else if (activeRule?.classification) {
+          effectiveLabel = activeRule.classification;
+          labelSource = 'policy';
+        }
+
+        if (!effectiveLabel || effectiveLabel === 'public') {
+          tblNotSensitive += 1;
+          notSensitiveColumns += 1;
+          continue;
+        }
+
+        if (!included) {
+          tblProtected += 1;
+          protectedColumns += 1;
+          continue;
+        }
+
+        const currentAction = activeRule?.action ?? null;
+        if (currentAction === null || currentAction === 'keep') {
+          tblAtRisk += 1;
+          atRiskColumns += 1;
+          atRiskNames.push(col.name);
+          const v1Action = recommendedV1Action(effectiveLabel);
+          const recAction = resolveMockRecommendedAction(
+            effectiveLabel,
+            col.logical_type,
+            col.name,
+            policy.environment,
+          );
+          const item: RecommendedColumnRule = {
+            schema_name: tbl.schema_name,
+            table_name: tbl.table_name,
+            table_ref: tableRef,
+            column_name: col.name,
+            logical_type: col.logical_type,
+            label: effectiveLabel,
+            label_source: labelSource,
+            current_action: currentAction,
+            v1_action: v1Action,
+            recommended_action: recAction,
+            detector: bestSug?.detector ?? null,
+            confidence_score: bestSug?.score ?? null,
+            rationale: `${effectiveLabel} (${col.logical_type}) maps via v1 rule \`${v1Action}\` to \`${recAction}\` for ${policy.environment}`,
+          };
+          const bucket = grouped.get(effectiveLabel) ?? [];
+          bucket.push(item);
+          grouped.set(effectiveLabel, bucket);
+        } else {
+          tblProtected += 1;
+          protectedColumns += 1;
+        }
+      }
+
+      tables.push({
+        schema_name: tbl.schema_name,
+        table_name: tbl.table_name,
+        table_ref: tableRef,
+        included,
+        total_columns: tblTotal,
+        at_risk_columns: tblAtRisk,
+        protected_columns: tblProtected,
+        not_sensitive_columns: tblNotSensitive,
+        at_risk_column_names: atRiskNames,
+      });
+    }
+
+    const recommendationGroups: SensitivityRecommendationGroup[] = [...grouped.entries()]
+      .map(([label, items]) => {
+        items.sort(
+          (a, b) =>
+            a.table_ref.localeCompare(b.table_ref) || a.column_name.localeCompare(b.column_name),
+        );
+        return {
+          label,
+          v1_action: recommendedV1Action(label),
+          recommended_action: items[0]?.recommended_action ?? 'redact',
+          column_count: items.length,
+          items,
+        };
+      })
+      .sort(
+        (a, b) => SEVERITY_RANK[b.label] - SEVERITY_RANK[a.label] || a.label.localeCompare(b.label),
+      );
+
+    const pct = (count: number, total: number) =>
+      total === 0 ? 0 : Math.round((count / total) * 1000) / 10;
+
+    const summary: PolicyPrivacySummaryResponse = {
+      policy_id: policy.id,
+      snapshot_id: snapshotId,
+      environment: policy.environment,
+      total_columns: totalColumns,
+      at_risk_columns: atRiskColumns,
+      protected_columns: protectedColumns,
+      not_sensitive_columns: notSensitiveColumns,
+      at_risk_pct: pct(atRiskColumns, totalColumns),
+      protected_pct: pct(protectedColumns, totalColumns),
+      not_sensitive_pct: pct(notSensitiveColumns, totalColumns),
+      tables,
+      recommendation_groups: recommendationGroups,
+      total_recommendations: recommendationGroups.reduce((acc, g) => acc + g.column_count, 0),
+    };
+    return summary;
+  }),
+
   // --- schema drift ledger --------------------------------------------------------------------
   route('get', '/schema-changes', ({ url, caller }) => {
     requirePermission(caller, 'catalog:read');
@@ -4456,15 +5006,22 @@ export const handlers: HttpHandler[] = [
     }
     const change = state.schemaChanges.find((c) => c.id === params.id);
     if (!change) throw notFound('schema_change', params.id ?? '');
+    const cleanNote = body.note?.trim() ? body.note.trim() : null;
+    if (body.status === 'acknowledged' && change.status === 'acknowledged' && cleanNote === null) {
+      return { ...change };
+    }
     const now = new Date().toISOString();
     change.status = body.status;
     change.resolved_by = caller.id;
     change.resolved_at = now;
-    change.resolution_note = body.note?.trim() ? body.note.trim() : null;
+    if (cleanNote !== null) {
+      change.resolution_note = cleanNote;
+    }
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
       actor_role: primaryRoleOf(caller),
-      action: 'schema_change.resolve',
+      action:
+        body.status === 'acknowledged' ? 'schema_change.acknowledge' : 'schema_change.resolve',
       resource_kind: 'schema_change',
       resource_id: change.id,
       metadata: {
@@ -4474,6 +5031,7 @@ export const handlers: HttpHandler[] = [
         table_name: change.table_name,
         column_name: change.column_name,
         status: change.status,
+        note: cleanNote,
       },
     });
     return { ...change };
@@ -5115,12 +5673,33 @@ export const handlers: HttpHandler[] = [
     const rawLimit = url.searchParams.get('limit');
     const rawOffset = url.searchParams.get('offset');
     const rawIncludePartitions = url.searchParams.get('include_partitions');
+    const rawFrom = url.searchParams.get('from')?.trim() || null;
+    const rawTo = url.searchParams.get('to')?.trim() || null;
     if (
       rawIncludePartitions !== null &&
       rawIncludePartitions !== 'true' &&
       rawIncludePartitions !== 'false'
     ) {
       throw validation('include_partitions must be a boolean');
+    }
+    let fromMs: number | null = null;
+    let toMs: number | null = null;
+    if (rawFrom) {
+      const parsed = Date.parse(rawFrom);
+      if (!Number.isFinite(parsed)) {
+        throw validation('invalid `from` timestamp');
+      }
+      fromMs = parsed;
+    }
+    if (rawTo) {
+      const parsed = Date.parse(rawTo);
+      if (!Number.isFinite(parsed)) {
+        throw validation('invalid `to` timestamp');
+      }
+      toMs = parsed;
+    }
+    if (fromMs !== null && toMs !== null && fromMs > toMs) {
+      throw badRequest('`from` timestamp must be less than or equal to `to` timestamp');
     }
     const includePartitions = rawIncludePartitions !== 'false';
     const parsedLimit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : 50;
@@ -5133,12 +5712,20 @@ export const handlers: HttpHandler[] = [
     const filtered = state.runs
       .filter((r) => !pipelineId || r.pipeline_id === pipelineId)
       .filter((r) => !status || r.status === status)
+      .filter((r) => {
+        if (fromMs === null && toMs === null) return true;
+        const startedMs = Date.parse(r.started_at);
+        if (fromMs !== null && startedMs < fromMs) return false;
+        if (toMs !== null && startedMs > toMs) return false;
+        return true;
+      })
       .slice()
       .sort((a, b) => b.started_at.localeCompare(a.started_at) || b.id.localeCompare(a.id));
 
-    const start = Math.min(effectiveOffset, filtered.length);
-    const end = Math.min(start + effectiveLimit, filtered.length);
-    return filtered.slice(start, end).map((run) => {
+    const total = filtered.length;
+    const start = Math.min(effectiveOffset, total);
+    const end = Math.min(start + effectiveLimit, total);
+    const runs = filtered.slice(start, end).map((run) => {
       const partitionsTotal = run.partitions.length;
       const partitionsCompleted = run.partitions.filter((p) => p.status === 'completed').length;
       return {
@@ -5148,6 +5735,13 @@ export const handlers: HttpHandler[] = [
         partitions: includePartitions ? run.partitions : [],
       };
     });
+    return {
+      runs,
+      total,
+      limit: effectiveLimit,
+      offset: effectiveOffset,
+      has_more: end < total,
+    };
   }),
   route('get', '/runs/{id}', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');
@@ -5190,7 +5784,7 @@ export const handlers: HttpHandler[] = [
       throw validation('partition_ids must not be empty when specified');
     }
     const run = findRun(params.id ?? '');
-    if (run.status !== 'failed') {
+    if (run.status !== 'failed' && run.status !== 'running') {
       throw conflict(`cannot retry failed partitions for run in status ${run.status}`);
     }
     if (!run.stage_id?.trim()) {
@@ -5387,8 +5981,18 @@ export const handlers: HttpHandler[] = [
       if (state.notificationChannels.some((c) => c.name.toLowerCase() === name.toLowerCase())) {
         throw conflict(`notification channel named \`${name}\` already exists`);
       }
-      if (body.secret_id && !state.secrets.some((s) => s.id === body.secret_id)) {
-        throw notFound('secret', body.secret_id);
+      if (body.secret_id) {
+        const secret = state.secrets.find((s) => s.id === body.secret_id);
+        if (!secret) {
+          throw notFound('secret', body.secret_id);
+        }
+        if (secret.purpose !== 'webhook_signing') {
+          throw validation(
+            caller.permissions.includes('keys:read')
+              ? `webhook signing requires a \`webhook_signing\` secret (secret \`${secret.id}\` has purpose \`${secret.purpose}\`)`
+              : 'webhook signing requires a `webhook_signing` secret',
+          );
+        }
       }
       const pipelineIds = [...new Set(body.pipeline_ids ?? [])];
       for (const pid of pipelineIds) {
@@ -5412,6 +6016,13 @@ export const handlers: HttpHandler[] = [
         updated_at: now,
       };
       state.notificationChannels.push(channel);
+      emitMockEvent(caller, {
+        kind: 'notification_channel_created',
+        resourceKind: 'notification_channel',
+        resourceId: channel.id,
+        summary: `${caller.username} created alert channel ${channel.id}`,
+        severity: 'success',
+      });
       return channel;
     },
     { status: 201 },
@@ -5465,12 +6076,29 @@ export const handlers: HttpHandler[] = [
       channel.enabled = body.enabled;
     }
     if (body.secret_id !== undefined) {
-      if (body.secret_id !== null && !state.secrets.some((s) => s.id === body.secret_id)) {
-        throw notFound('secret', body.secret_id);
+      if (body.secret_id !== null) {
+        const secret = state.secrets.find((s) => s.id === body.secret_id);
+        if (!secret) {
+          throw notFound('secret', body.secret_id);
+        }
+        if (secret.purpose !== 'webhook_signing') {
+          throw validation(
+            caller.permissions.includes('keys:read')
+              ? `webhook signing requires a \`webhook_signing\` secret (secret \`${secret.id}\` has purpose \`${secret.purpose}\`)`
+              : 'webhook signing requires a `webhook_signing` secret',
+          );
+        }
       }
       channel.secret_id = body.secret_id;
     }
     channel.updated_at = new Date().toISOString();
+    emitMockEvent(caller, {
+      kind: 'notification_channel_updated',
+      resourceKind: 'notification_channel',
+      resourceId: channel.id,
+      summary: `${caller.username} updated alert channel ${channel.id}`,
+      severity: 'info',
+    });
     return channel;
   }),
   route('delete', '/notifications/channels/{id}', ({ params, caller }) => {
@@ -5478,6 +6106,13 @@ export const handlers: HttpHandler[] = [
     const idx = state.notificationChannels.findIndex((c) => c.id === params.id);
     if (idx === -1) throw notFound('notification_channel', params.id ?? '');
     const [removed] = state.notificationChannels.splice(idx, 1);
+    emitMockEvent(caller, {
+      kind: 'notification_channel_deleted',
+      resourceKind: 'notification_channel',
+      resourceId: removed!.id,
+      summary: `${caller.username} deleted alert channel ${removed!.id}`,
+      severity: 'warning',
+    });
     return { id: removed!.id, deleted: true };
   }),
   route('post', '/notifications/channels/{id}/test', ({ params, caller }) => {
@@ -5513,6 +6148,14 @@ export const handlers: HttpHandler[] = [
       attempted_at: new Date().toISOString(),
     };
     state.notificationDeliveries.unshift(delivery);
+    emitMockEvent(caller, {
+      kind: 'notification_delivery_recorded',
+      resourceKind: 'notification_delivery',
+      resourceId: delivery.id,
+      parentId: channel.id,
+      summary: `Notification delivery ${delivery.id} (delivered) recorded for channel ${channel.id}`,
+      severity: 'success',
+    });
     return delivery;
   }),
   route('get', '/notifications/deliveries', ({ request, caller }) => {
@@ -5551,6 +6194,14 @@ export const handlers: HttpHandler[] = [
       attempted_at: new Date().toISOString(),
     };
     state.notificationDeliveries.unshift(replayed);
+    emitMockEvent(caller, {
+      kind: 'notification_delivery_recorded',
+      resourceKind: 'notification_delivery',
+      resourceId: replayed.id,
+      parentId: channel.id,
+      summary: `Notification delivery ${replayed.id} (delivered) recorded for channel ${channel.id}`,
+      severity: 'success',
+    });
     return replayed;
   }),
 ];

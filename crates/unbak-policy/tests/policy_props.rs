@@ -90,11 +90,13 @@ proptest! {
             (col_name.clone(), label),
         ]);
         let policy = PolicySpec {
+            subsetting: None,
             id: "pol-lower".to_owned(),
             version: 1,
             state: PolicyState::Approved,
             environment: EnvironmentTag::LowerEnv,
             tables: vec![TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
                 table: table.id.clone(),
                 columns: vec![
                     ColumnPolicy::new("id", ColumnRule::Keep),
@@ -125,11 +127,13 @@ fn deny_by_default_excludes_unlisted_tables_and_columns_and_tracks_hidden_helper
     // (entity key) and `ExcludeWhen` needs `category`! Both must be projected as hidden helpers
     // and omitted from `output_columns`.
     let policy = PolicySpec {
+        subsetting: None,
         id: "pol-1".to_owned(),
         version: 2,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: table.id.clone(),
             columns: vec![
                 ColumnPolicy::new(
@@ -197,11 +201,13 @@ fn requires_approved_state_and_classifications_and_blocks_conditional_keep_in_lo
     let mut classifications = default_classifications();
 
     let mut policy = PolicySpec {
+        subsetting: None,
         id: "pol-check".to_owned(),
         version: 1,
         state: PolicyState::Draft,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: table.id.clone(),
             columns: vec![ColumnPolicy::new(
                 "ssn",
@@ -250,11 +256,13 @@ fn requires_approved_state_and_classifications_and_blocks_conditional_keep_in_lo
 #[test]
 fn policy_spec_round_trips_json_and_yaml() {
     let policy = PolicySpec {
+        subsetting: None,
         id: "healthcare-lowerenv".to_owned(),
         version: 3,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: TableId::new("dbo", "patients"),
             columns: vec![
                 ColumnPolicy::new(
@@ -435,11 +443,13 @@ fn lower_env_rejects_cast_on_phi_direct_and_secret_and_redact_on_secret() {
 
     // 1. Top-level Cast(Utf8) on PhiDirect (`ssn`) MUST be rejected in LowerEnv.
     let cast_phi = PolicySpec {
+        subsetting: None,
         id: "pol-cast-phi".to_owned(),
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: table.id.clone(),
             columns: vec![ColumnPolicy::new(
                 "ssn",
@@ -461,11 +471,13 @@ fn lower_env_rejects_cast_on_phi_direct_and_secret_and_redact_on_secret() {
 
     // 2. Top-level Cast(LargeUtf8) on Secret (`api_secret`) MUST be rejected in LowerEnv.
     let cast_secret = PolicySpec {
+        subsetting: None,
         id: "pol-cast-secret".to_owned(),
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: table.id.clone(),
             columns: vec![ColumnPolicy::new(
                 "api_secret",
@@ -487,11 +499,13 @@ fn lower_env_rejects_cast_on_phi_direct_and_secret_and_redact_on_secret() {
 
     // 3. Top-level Redact on Secret (`api_secret`) MUST be rejected in LowerEnv.
     let redact_secret = PolicySpec {
+        subsetting: None,
         id: "pol-redact-secret".to_owned(),
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: table.id.clone(),
             columns: vec![ColumnPolicy::new(
                 "api_secret",
@@ -516,11 +530,13 @@ fn lower_env_rejects_cast_on_phi_direct_and_secret_and_redact_on_secret() {
 
     // 4. ConditionalColumn Cast(Utf8) on PhiDirect MUST also be rejected in LowerEnv.
     let cond_cast = PolicySpec {
+        subsetting: None,
         id: "pol-cond-cast".to_owned(),
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: table.id.clone(),
             columns: vec![ColumnPolicy::new("ssn", ColumnRule::Null)],
             row_rules: vec![RowRule::ConditionalColumn {
@@ -545,11 +561,13 @@ fn conditional_null_propagates_nullability_and_3vl_coalesce_and_entity_binding_c
 
     // `first_name` is non-null in catalog, but a ConditionalColumn sets it to Null on matching rows.
     let policy = PolicySpec {
+        subsetting: None,
         id: "pol-cond-null".to_owned(),
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: table.id.clone(),
             columns: vec![ColumnPolicy::new(
                 "first_name",
@@ -640,11 +658,13 @@ fn lower_env_rejects_identity_bucket_generalize_on_sensitive_and_unbounded_redac
 
     let single_column_policy =
         |id: &str, env: EnvironmentTag, col_name: &str, rule: ColumnRule| PolicySpec {
+            subsetting: None,
             id: id.to_owned(),
             version: 1,
             state: PolicyState::Approved,
             environment: env,
             tables: vec![TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
                 table: table.id.clone(),
                 columns: vec![ColumnPolicy::new(col_name, rule)],
                 row_rules: vec![],
@@ -654,11 +674,13 @@ fn lower_env_rejects_identity_bucket_generalize_on_sensitive_and_unbounded_redac
         };
 
     let cond_column_policy = |id: &str, col_name: &str, override_rule: ColumnRule| PolicySpec {
+        subsetting: None,
         id: id.to_owned(),
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: table.id.clone(),
             columns: vec![ColumnPolicy::new(col_name, ColumnRule::Null)],
             row_rules: vec![RowRule::ConditionalColumn {
@@ -885,11 +907,13 @@ fn lower_env_rejects_identity_bucket_generalize_on_sensitive_and_unbounded_redac
     // 4. Legitimate LowerEnv rules continue to compile: Redact(keep_last <= 4) on PhiDirect,
     //    and Generalize(Zip3SafeHarbor / Bucket(10)) on PhiQuasi.
     let p_valid_lower = PolicySpec {
+        subsetting: None,
         id: "pol-valid-lower".to_owned(),
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: table.id.clone(),
             columns: vec![
                 ColumnPolicy::new(
@@ -940,11 +964,13 @@ fn lower_env_forbids_unsafe_rules_on_free_text_possible_phi() {
     ]);
 
     let make_policy = |env: EnvironmentTag, rule: ColumnRule| PolicySpec {
+        subsetting: None,
         id: "pol-free-text".to_owned(),
         version: 1,
         state: PolicyState::Approved,
         environment: env,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: table.id.clone(),
             columns: vec![
                 ColumnPolicy::new("id", ColumnRule::Keep),
@@ -983,11 +1009,13 @@ fn lower_env_forbids_unsafe_rules_on_free_text_possible_phi() {
         );
 
         let cond_policy = PolicySpec {
+            subsetting: None,
             id: "pol-free-text-cond".to_owned(),
             version: 1,
             state: PolicyState::Approved,
             environment: EnvironmentTag::LowerEnv,
             tables: vec![TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
                 table: table.id.clone(),
                 columns: vec![
                     ColumnPolicy::new("id", ColumnRule::Keep),
