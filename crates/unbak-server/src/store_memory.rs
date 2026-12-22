@@ -591,6 +591,21 @@ fn clamp_probe_lease_ttl(requested: Option<i64>) -> i64 {
         .clamp(5, 120)
 }
 
+fn validate_probe_worker_id(raw: &str) -> Result<&str> {
+    let worker_id = raw.trim();
+    if worker_id.is_empty() {
+        return Err(ServerError::Validation(
+            "worker_id must be non-empty".to_owned(),
+        ));
+    }
+    Ok(worker_id)
+}
+
+enum ProbeTerminalOutcome {
+    Completed,
+    Failed { error_detail: String },
+}
+
 fn sanitize_probe_error_detail(raw: &str) -> String {
     let sanitized = sanitize_error_detail(raw);
     if sanitized.is_empty() {
@@ -2203,6 +2218,37 @@ impl StoreInner {
             .collect()
     }
 
+    fn evict_terminal_probe_jobs(&mut self) {
+        while self.probe_jobs.len() > MAX_PROBE_JOBS {
+            let Some((_, evict_id)) = self.terminal_probe_jobs.pop_first() else {
+                break;
+            };
+            self.probe_jobs.remove(&evict_id);
+        }
+    }
+
+    fn leased_probe_job_mut(
+        &mut self,
+        job_id: Uuid,
+        worker_id: &str,
+    ) -> Result<&mut StoredProbeJob> {
+        let entry = self
+            .probe_jobs
+            .get_mut(&job_id)
+            .ok_or(ServerError::NotFound {
+                resource: "probe_job",
+                id: job_id.to_string(),
+            })?;
+        if entry.job.status != ProbeJobStatus::Leased
+            || entry.job.lease_owner.as_deref() != Some(worker_id)
+        {
+            return Err(ServerError::Conflict(
+                "probe job lease is not owned by this worker".to_owned(),
+            ));
+        }
+        Ok(entry)
+    }
+
     fn reap_expired_pending_probe_jobs(&mut self, now: Timestamp) {
         let cutoff = now - SignedDuration::from_secs(PROBE_JOB_PENDING_TTL_SECS);
         let expired: Vec<(Timestamp, Uuid)> = self
@@ -2222,12 +2268,7 @@ impl StoreInner {
                 self.terminal_probe_jobs.insert((created_at, job_id));
             }
         }
-        while self.probe_jobs.len() > MAX_PROBE_JOBS {
-            let Some((_, evict_id)) = self.terminal_probe_jobs.pop_first() else {
-                break;
-            };
-            self.probe_jobs.remove(&evict_id);
-        }
+        self.evict_terminal_probe_jobs();
     }
 
     fn has_expired_pending_discovery_job(&self, now: Timestamp) -> bool {
@@ -3614,6 +3655,124 @@ impl InMemoryStore {
         self.audited_write_optional(|guard| {
             let (result, event) = mutate(guard)?;
             Ok((result, Some(event)))
+        })
+        .await
+    }
+
+    async fn transition_probe_job_terminal(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        worker_id: &str,
+        steps: Vec<ProbeStepResult>,
+        total_latency_ms: u64,
+        outcome: ProbeTerminalOutcome,
+    ) -> Result<ProbeJob> {
+        let worker_id = validate_probe_worker_id(worker_id)?.to_owned();
+        let outcome = match outcome {
+            ProbeTerminalOutcome::Completed => ProbeTerminalOutcome::Completed,
+            ProbeTerminalOutcome::Failed { error_detail } => ProbeTerminalOutcome::Failed {
+                error_detail: sanitize_probe_error_detail(&error_detail),
+            },
+        };
+        let mut sanitized_steps = sanitize_probe_steps(steps);
+        let target_status = match outcome {
+            ProbeTerminalOutcome::Completed => ProbeJobStatus::Completed,
+            ProbeTerminalOutcome::Failed { .. } => ProbeJobStatus::Failed,
+        };
+
+        self.audited_write_optional(|guard| {
+            if let Some(entry) = guard.probe_jobs.get(&job_id)
+                && entry.job.status == target_status
+                && entry.job.lease_owner.as_deref() == Some(worker_id.as_str())
+            {
+                return Ok((entry.job.clone(), None));
+            }
+
+            let (old_exp, created_at, job) = {
+                let entry = guard.leased_probe_job_mut(job_id, &worker_id)?;
+                let old_exp = entry.job.lease_expires_at;
+                let created_at = entry.job.created_at;
+                if let ProbeTerminalOutcome::Failed { ref error_detail } = outcome
+                    && !sanitized_steps
+                        .iter()
+                        .any(|s| s.status == ProbeStepStatus::Fatal)
+                {
+                    sanitized_steps.push(ProbeStepResult {
+                        name: "Worker verification".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: error_detail.clone(),
+                        hint: Some(
+                            "Inspect worker connectivity, TLS certificates, and Secret Key configuration, then retry on worker."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(total_latency_ms),
+                    });
+                }
+                let response = crate::probes::finalize_response_with_meta(
+                    sanitized_steps.clone(),
+                    total_latency_ms,
+                    Some(job_id),
+                    Some(worker_id.clone()),
+                );
+                entry.job.status = target_status;
+                entry.job.lease_expires_at = None;
+                entry.job.steps = sanitized_steps;
+                entry.job.result = Some(response);
+                if let ProbeTerminalOutcome::Failed { ref error_detail } = outcome {
+                    entry.job.error_detail = Some(error_detail.clone());
+                }
+                entry.job.finished_at = Some(Timestamp::now());
+                (old_exp, created_at, entry.job.clone())
+            };
+
+            guard.pending_probe_jobs.remove(&(created_at, job_id));
+            if let Some(exp) = old_exp {
+                guard.probe_lease_expiries.remove(&(exp, job_id));
+            }
+            guard.terminal_probe_jobs.insert((created_at, job_id));
+            guard.evict_terminal_probe_jobs();
+
+            let audit_event = match outcome {
+                ProbeTerminalOutcome::Completed => {
+                    let status_label = job
+                        .result
+                        .as_ref()
+                        .map(|r| match r.status {
+                            ProbeStepStatus::Pass => "pass",
+                            ProbeStepStatus::Warning | ProbeStepStatus::Skipped => "warning",
+                            ProbeStepStatus::Fatal => "fatal",
+                        })
+                        .unwrap_or("unknown");
+                    AuditEvent {
+                        actor_id: Some(actor.id()),
+                        actor_role: actor.primary_role_label(),
+                        action: "probe.complete".to_owned(),
+                        resource_kind: "probe_job".to_owned(),
+                        resource_id: job.id.to_string(),
+                        metadata: json!({
+                            "connector_kind": job.connector_kind,
+                            "target_id": job.target_id,
+                            "worker_id": worker_id,
+                            "status": status_label,
+                        }),
+                    }
+                }
+                ProbeTerminalOutcome::Failed { error_detail } => AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "probe.fail".to_owned(),
+                    resource_kind: "probe_job".to_owned(),
+                    resource_id: job.id.to_string(),
+                    metadata: json!({
+                        "connector_kind": job.connector_kind,
+                        "target_id": job.target_id,
+                        "worker_id": worker_id,
+                        "error_detail": error_detail,
+                    }),
+                },
+            };
+            Ok((job, Some(audit_event)))
         })
         .await
     }
@@ -5848,12 +6007,7 @@ impl MetadataStore for InMemoryStore {
         req: LeaseProbeJobRequest,
         now: Timestamp,
     ) -> Result<Option<LeasedProbeJob>> {
-        let worker_id = req.worker_id.trim();
-        if worker_id.is_empty() {
-            return Err(ServerError::Validation(
-                "worker_id must be non-empty".to_owned(),
-            ));
-        }
+        let worker_id = validate_probe_worker_id(&req.worker_id)?;
         let ttl_secs = clamp_probe_lease_ttl(req.lease_ttl_secs);
 
         {
@@ -5967,33 +6121,17 @@ impl MetadataStore for InMemoryStore {
         req: ReportProbeProgressRequest,
         now: Timestamp,
     ) -> Result<ProbeJob> {
-        let worker_id = req.worker_id.trim();
-        if worker_id.is_empty() {
-            return Err(ServerError::Validation(
-                "worker_id must be non-empty".to_owned(),
-            ));
-        }
+        let worker_id = validate_probe_worker_id(&req.worker_id)?;
         let sanitized_steps = sanitize_probe_steps(req.steps);
         let mut guard = self.write()?;
-        let entry = guard
-            .probe_jobs
-            .get_mut(&job_id)
-            .ok_or(ServerError::NotFound {
-                resource: "probe_job",
-                id: job_id.to_string(),
-            })?;
-        if entry.job.status != ProbeJobStatus::Leased
-            || entry.job.lease_owner.as_deref() != Some(worker_id)
-        {
-            return Err(ServerError::Conflict(
-                "probe job lease is not owned by this worker".to_owned(),
-            ));
-        }
-        let old_exp = entry.job.lease_expires_at;
-        let new_exp = now + SignedDuration::from_secs(DEFAULT_PROBE_LEASE_TTL_SECS);
-        entry.job.steps = sanitized_steps;
-        entry.job.lease_expires_at = Some(new_exp);
-        let updated = entry.job.clone();
+        let (old_exp, new_exp, updated) = {
+            let entry = guard.leased_probe_job_mut(job_id, worker_id)?;
+            let old_exp = entry.job.lease_expires_at;
+            let new_exp = now + SignedDuration::from_secs(DEFAULT_PROBE_LEASE_TTL_SECS);
+            entry.job.steps = sanitized_steps;
+            entry.job.lease_expires_at = Some(new_exp);
+            (old_exp, new_exp, entry.job.clone())
+        };
         if let Some(prev_exp) = old_exp {
             guard.probe_lease_expiries.remove(&(prev_exp, job_id));
         }
@@ -6007,85 +6145,14 @@ impl MetadataStore for InMemoryStore {
         job_id: Uuid,
         req: CompleteProbeJobRequest,
     ) -> Result<ProbeJob> {
-        let worker_id = req.worker_id.trim().to_owned();
-        if worker_id.is_empty() {
-            return Err(ServerError::Validation(
-                "worker_id must be non-empty".to_owned(),
-            ));
-        }
-        let sanitized_steps = sanitize_probe_steps(req.steps);
-        self.audited_write_optional(|guard| {
-            let (old_exp, created_at, job) = {
-                let entry = guard
-                    .probe_jobs
-                    .get_mut(&job_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "probe_job",
-                        id: job_id.to_string(),
-                    })?;
-                if entry.job.status == ProbeJobStatus::Completed
-                    && entry.job.lease_owner.as_deref() == Some(worker_id.as_str())
-                {
-                    return Ok((entry.job.clone(), None));
-                }
-                if entry.job.status != ProbeJobStatus::Leased
-                    || entry.job.lease_owner.as_deref() != Some(worker_id.as_str())
-                {
-                    return Err(ServerError::Conflict(
-                        "probe job lease is not owned by this worker".to_owned(),
-                    ));
-                }
-                let old_exp = entry.job.lease_expires_at;
-                let created_at = entry.job.created_at;
-                let response = crate::probes::finalize_response_with_meta(
-                    sanitized_steps.clone(),
-                    req.total_latency_ms,
-                    Some(job_id),
-                    Some(worker_id.clone()),
-                );
-                entry.job.status = ProbeJobStatus::Completed;
-                entry.job.lease_expires_at = None;
-                entry.job.steps = sanitized_steps;
-                entry.job.result = Some(response);
-                entry.job.finished_at = Some(Timestamp::now());
-                (old_exp, created_at, entry.job.clone())
-            };
-            guard.pending_probe_jobs.remove(&(created_at, job_id));
-            if let Some(exp) = old_exp {
-                guard.probe_lease_expiries.remove(&(exp, job_id));
-            }
-            guard.terminal_probe_jobs.insert((created_at, job_id));
-            while guard.probe_jobs.len() > MAX_PROBE_JOBS {
-                let Some((_, evict_id)) = guard.terminal_probe_jobs.pop_first() else {
-                    break;
-                };
-                guard.probe_jobs.remove(&evict_id);
-            }
-
-            let status_label = job
-                .result
-                .as_ref()
-                .map(|r| match r.status {
-                    ProbeStepStatus::Pass => "pass",
-                    ProbeStepStatus::Warning | ProbeStepStatus::Skipped => "warning",
-                    ProbeStepStatus::Fatal => "fatal",
-                })
-                .unwrap_or("unknown");
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "probe.complete".to_owned(),
-                resource_kind: "probe_job".to_owned(),
-                resource_id: job.id.to_string(),
-                metadata: json!({
-                    "connector_kind": job.connector_kind,
-                    "target_id": job.target_id,
-                    "worker_id": worker_id,
-                    "status": status_label,
-                }),
-            };
-            Ok((job, Some(audit_event)))
-        })
+        self.transition_probe_job_terminal(
+            actor,
+            job_id,
+            &req.worker_id,
+            req.steps,
+            req.total_latency_ms,
+            ProbeTerminalOutcome::Completed,
+        )
         .await
     }
 
@@ -6095,93 +6162,16 @@ impl MetadataStore for InMemoryStore {
         job_id: Uuid,
         req: FailProbeJobRequest,
     ) -> Result<ProbeJob> {
-        let worker_id = req.worker_id.trim().to_owned();
-        if worker_id.is_empty() {
-            return Err(ServerError::Validation(
-                "worker_id must be non-empty".to_owned(),
-            ));
-        }
-        let sanitized = sanitize_probe_error_detail(&req.error_detail);
-        let mut sanitized_steps = sanitize_probe_steps(req.steps);
-        self.audited_write_optional(|guard| {
-            let (old_exp, created_at, job) = {
-                let entry = guard
-                    .probe_jobs
-                    .get_mut(&job_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "probe_job",
-                        id: job_id.to_string(),
-                    })?;
-                if entry.job.status == ProbeJobStatus::Failed
-                    && entry.job.lease_owner.as_deref() == Some(worker_id.as_str())
-                {
-                    return Ok((entry.job.clone(), None));
-                }
-                if entry.job.status != ProbeJobStatus::Leased
-                    || entry.job.lease_owner.as_deref() != Some(worker_id.as_str())
-                {
-                    return Err(ServerError::Conflict(
-                        "probe job lease is not owned by this worker".to_owned(),
-                    ));
-                }
-                let old_exp = entry.job.lease_expires_at;
-                let created_at = entry.job.created_at;
-                if !sanitized_steps
-                    .iter()
-                    .any(|s| s.status == ProbeStepStatus::Fatal)
-                {
-                    sanitized_steps.push(ProbeStepResult {
-                        name: "Worker verification".to_owned(),
-                        status: ProbeStepStatus::Fatal,
-                        message: sanitized.clone(),
-                        hint: Some(
-                            "Inspect worker connectivity, TLS certificates, and Secret Key configuration, then retry on worker."
-                                .to_owned(),
-                        ),
-                        latency_ms: Some(req.total_latency_ms),
-                    });
-                }
-                let response = crate::probes::finalize_response_with_meta(
-                    sanitized_steps.clone(),
-                    req.total_latency_ms,
-                    Some(job_id),
-                    Some(worker_id.clone()),
-                );
-                entry.job.status = ProbeJobStatus::Failed;
-                entry.job.lease_expires_at = None;
-                entry.job.steps = sanitized_steps;
-                entry.job.result = Some(response);
-                entry.job.error_detail = Some(sanitized.clone());
-                entry.job.finished_at = Some(Timestamp::now());
-                (old_exp, created_at, entry.job.clone())
-            };
-            guard.pending_probe_jobs.remove(&(created_at, job_id));
-            if let Some(exp) = old_exp {
-                guard.probe_lease_expiries.remove(&(exp, job_id));
-            }
-            guard.terminal_probe_jobs.insert((created_at, job_id));
-            while guard.probe_jobs.len() > MAX_PROBE_JOBS {
-                let Some((_, evict_id)) = guard.terminal_probe_jobs.pop_first() else {
-                    break;
-                };
-                guard.probe_jobs.remove(&evict_id);
-            }
-
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "probe.fail".to_owned(),
-                resource_kind: "probe_job".to_owned(),
-                resource_id: job.id.to_string(),
-                metadata: json!({
-                    "connector_kind": job.connector_kind,
-                    "target_id": job.target_id,
-                    "worker_id": worker_id,
-                    "error_detail": sanitized,
-                }),
-            };
-            Ok((job, Some(audit_event)))
-        })
+        self.transition_probe_job_terminal(
+            actor,
+            job_id,
+            &req.worker_id,
+            req.steps,
+            req.total_latency_ms,
+            ProbeTerminalOutcome::Failed {
+                error_detail: req.error_detail,
+            },
+        )
         .await
     }
 
@@ -23599,5 +23589,703 @@ mod tests {
             .expect("list_run_logs_for_download");
         assert_eq!(downloaded.len(), 1);
         assert!(!truncated);
+    }
+
+    fn test_probe_target_spec() -> ProbeJobTargetSpec {
+        ProbeJobTargetSpec {
+            target_kind: ProbeJobTargetKind::Connection,
+            target_id: None,
+            connector_kind: "postgres".to_owned(),
+            config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
+            object_store_url: None,
+            secret_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_job_completion_and_idempotent_replay() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "probe-complete-admin", vec![Role::Admin]).await;
+        let now = Timestamp::now();
+
+        let job = store
+            .enqueue_probe_job(&admin, test_probe_target_spec(), vec![])
+            .await
+            .expect("enqueue_probe_job");
+        let leased = store
+            .lease_next_probe_job(
+                LeaseProbeJobRequest {
+                    worker_id: "  worker-a  ".to_owned(),
+                    lease_ttl_secs: Some(30),
+                },
+                now,
+            )
+            .await
+            .expect("lease_next_probe_job")
+            .expect("leased job");
+        assert_eq!(leased.job.id, job.id);
+        assert_eq!(leased.job.lease_owner.as_deref(), Some("worker-a"));
+
+        let progressed = store
+            .report_probe_progress(
+                job.id,
+                ReportProbeProgressRequest {
+                    worker_id: " worker-a ".to_owned(),
+                    steps: vec![ProbeStepResult {
+                        name: "Connect".to_owned(),
+                        status: ProbeStepStatus::Pass,
+                        message: "connected".to_owned(),
+                        hint: None,
+                        latency_ms: Some(12),
+                    }],
+                },
+                now + SignedDuration::from_secs(5),
+            )
+            .await
+            .expect("report_probe_progress");
+        assert_eq!(progressed.steps.len(), 1);
+
+        let completed = store
+            .complete_probe_job(
+                &admin,
+                job.id,
+                CompleteProbeJobRequest {
+                    worker_id: "  worker-a  ".to_owned(),
+                    steps: vec![ProbeStepResult {
+                        name: "Verify".to_owned(),
+                        status: ProbeStepStatus::Pass,
+                        message: "ok".to_owned(),
+                        hint: None,
+                        latency_ms: Some(25),
+                    }],
+                    total_latency_ms: 42,
+                },
+            )
+            .await
+            .expect("complete_probe_job");
+        assert_eq!(completed.status, ProbeJobStatus::Completed);
+        assert!(completed.lease_expires_at.is_none());
+        assert!(completed.finished_at.is_some());
+        assert_eq!(
+            completed.result.as_ref().map(|r| r.status),
+            Some(ProbeStepStatus::Pass)
+        );
+        {
+            let guard = store.read().expect("read lock");
+            assert!(
+                !guard
+                    .pending_probe_jobs
+                    .contains(&(completed.created_at, job.id))
+            );
+            assert!(
+                !guard
+                    .probe_lease_expiries
+                    .iter()
+                    .any(|(_, id)| *id == job.id)
+            );
+            assert!(
+                guard
+                    .terminal_probe_jobs
+                    .contains(&(completed.created_at, job.id))
+            );
+        }
+
+        let audit_after_complete = store
+            .list_audit(AuditListParams {
+                action: Some("probe.complete".to_owned()),
+                ..AuditListParams::default()
+            })
+            .await
+            .expect("list_audit");
+        assert_eq!(audit_after_complete.entries.len(), 1);
+        assert_eq!(
+            audit_after_complete.entries[0].metadata["worker_id"],
+            "worker-a"
+        );
+        assert_eq!(audit_after_complete.entries[0].metadata["status"], "pass");
+
+        // Idempotent replay by same worker returns the original job without emitting a second audit event.
+        let replayed = store
+            .complete_probe_job(
+                &admin,
+                job.id,
+                CompleteProbeJobRequest {
+                    worker_id: "worker-a".to_owned(),
+                    steps: vec![],
+                    total_latency_ms: 999,
+                },
+            )
+            .await
+            .expect("idempotent complete_probe_job replay");
+        assert_eq!(replayed.status, ProbeJobStatus::Completed);
+        assert_eq!(replayed.steps.len(), 1);
+        let audit_after_replay = store
+            .list_audit(AuditListParams {
+                action: Some("probe.complete".to_owned()),
+                ..AuditListParams::default()
+            })
+            .await
+            .expect("list_audit after replay");
+        assert_eq!(audit_after_replay.entries.len(), 1);
+
+        // Cross-terminal transition on a completed job is rejected as Conflict.
+        let cross_err = store
+            .fail_probe_job(
+                &admin,
+                job.id,
+                FailProbeJobRequest {
+                    worker_id: "worker-a".to_owned(),
+                    error_detail: "late failure".to_owned(),
+                    steps: vec![],
+                    total_latency_ms: 10,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(cross_err, ServerError::Conflict(_)));
+    }
+
+    #[tokio::test]
+    async fn probe_job_failure_fallback_fatal_step_and_idempotent_replay() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "probe-fail-admin", vec![Role::Admin]).await;
+        let now = Timestamp::now();
+
+        // 1. Failure without a Fatal step synthesizes a fallback "Worker verification" fatal step.
+        let job_fallback = store
+            .enqueue_probe_job(&admin, test_probe_target_spec(), vec![])
+            .await
+            .expect("enqueue fallback job");
+        let leased = store
+            .lease_next_probe_job(
+                LeaseProbeJobRequest {
+                    worker_id: "worker-a".to_owned(),
+                    lease_ttl_secs: Some(30),
+                },
+                now,
+            )
+            .await
+            .expect("lease fallback job")
+            .expect("leased fallback job");
+        assert_eq!(leased.job.id, job_fallback.id);
+
+        let failed = store
+            .fail_probe_job(
+                &admin,
+                job_fallback.id,
+                FailProbeJobRequest {
+                    worker_id: "worker-a".to_owned(),
+                    error_detail: "tls handshake timed out".to_owned(),
+                    steps: vec![ProbeStepResult {
+                        name: "DNS".to_owned(),
+                        status: ProbeStepStatus::Pass,
+                        message: "resolved".to_owned(),
+                        hint: None,
+                        latency_ms: Some(5),
+                    }],
+                    total_latency_ms: 77,
+                },
+            )
+            .await
+            .expect("fail_probe_job");
+        assert_eq!(failed.status, ProbeJobStatus::Failed);
+        assert_eq!(
+            failed.error_detail.as_deref(),
+            Some("tls handshake timed out")
+        );
+        assert_eq!(failed.steps.len(), 2);
+        assert_eq!(failed.steps[1].name, "Worker verification");
+        assert_eq!(failed.steps[1].status, ProbeStepStatus::Fatal);
+        assert_eq!(failed.steps[1].message, "tls handshake timed out");
+        assert_eq!(failed.steps[1].latency_ms, Some(77));
+        assert_eq!(
+            failed.result.as_ref().map(|r| r.status),
+            Some(ProbeStepStatus::Fatal)
+        );
+
+        let audit_after_fail = store
+            .list_audit(AuditListParams {
+                action: Some("probe.fail".to_owned()),
+                ..AuditListParams::default()
+            })
+            .await
+            .expect("list_audit");
+        assert_eq!(audit_after_fail.entries.len(), 1);
+        assert_eq!(
+            audit_after_fail.entries[0].metadata["error_detail"],
+            "tls handshake timed out"
+        );
+
+        // Idempotent replay does not emit a second audit event.
+        let replayed = store
+            .fail_probe_job(
+                &admin,
+                job_fallback.id,
+                FailProbeJobRequest {
+                    worker_id: "worker-a".to_owned(),
+                    error_detail: "different error".to_owned(),
+                    steps: vec![],
+                    total_latency_ms: 999,
+                },
+            )
+            .await
+            .expect("idempotent fail_probe_job replay");
+        assert_eq!(
+            replayed.error_detail.as_deref(),
+            Some("tls handshake timed out")
+        );
+        let audit_after_replay = store
+            .list_audit(AuditListParams {
+                action: Some("probe.fail".to_owned()),
+                ..AuditListParams::default()
+            })
+            .await
+            .expect("list_audit after replay");
+        assert_eq!(audit_after_replay.entries.len(), 1);
+
+        // Cross-terminal transition on a failed job is rejected as Conflict.
+        let cross_err = store
+            .complete_probe_job(
+                &admin,
+                job_fallback.id,
+                CompleteProbeJobRequest {
+                    worker_id: "worker-a".to_owned(),
+                    steps: vec![],
+                    total_latency_ms: 10,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(cross_err, ServerError::Conflict(_)));
+
+        // 2. Failure that already includes a Fatal step does not append a fallback step.
+        let job_explicit = store
+            .enqueue_probe_job(&admin, test_probe_target_spec(), vec![])
+            .await
+            .expect("enqueue explicit fatal job");
+        let leased_explicit = store
+            .lease_next_probe_job(
+                LeaseProbeJobRequest {
+                    worker_id: "worker-a".to_owned(),
+                    lease_ttl_secs: Some(30),
+                },
+                now + SignedDuration::from_secs(1),
+            )
+            .await
+            .expect("lease explicit fatal job")
+            .expect("leased explicit fatal job");
+        assert_eq!(leased_explicit.job.id, job_explicit.id);
+
+        let explicit_failed = store
+            .fail_probe_job(
+                &admin,
+                job_explicit.id,
+                FailProbeJobRequest {
+                    worker_id: "worker-a".to_owned(),
+                    error_detail: "auth rejected".to_owned(),
+                    steps: vec![ProbeStepResult {
+                        name: "Auth".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: "invalid credentials".to_owned(),
+                        hint: None,
+                        latency_ms: Some(15),
+                    }],
+                    total_latency_ms: 15,
+                },
+            )
+            .await
+            .expect("fail_probe_job with explicit fatal step");
+        assert_eq!(explicit_failed.steps.len(), 1);
+        assert_eq!(explicit_failed.steps[0].name, "Auth");
+    }
+
+    #[tokio::test]
+    async fn probe_job_validation_and_lease_conflicts() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "probe-conflict-admin", vec![Role::Admin]).await;
+        let now = Timestamp::now();
+        let missing_id = Uuid::new_v4();
+
+        // Empty / whitespace worker_id is rejected with Validation.
+        assert!(matches!(
+            store
+                .lease_next_probe_job(
+                    LeaseProbeJobRequest {
+                        worker_id: "   ".to_owned(),
+                        lease_ttl_secs: None,
+                    },
+                    now,
+                )
+                .await
+                .unwrap_err(),
+            ServerError::Validation(_)
+        ));
+        assert!(matches!(
+            store
+                .report_probe_progress(
+                    missing_id,
+                    ReportProbeProgressRequest {
+                        worker_id: "   ".to_owned(),
+                        steps: vec![],
+                    },
+                    now,
+                )
+                .await
+                .unwrap_err(),
+            ServerError::Validation(_)
+        ));
+        assert!(matches!(
+            store
+                .complete_probe_job(
+                    &admin,
+                    missing_id,
+                    CompleteProbeJobRequest {
+                        worker_id: String::new(),
+                        steps: vec![],
+                        total_latency_ms: 0,
+                    },
+                )
+                .await
+                .unwrap_err(),
+            ServerError::Validation(_)
+        ));
+        assert!(matches!(
+            store
+                .fail_probe_job(
+                    &admin,
+                    missing_id,
+                    FailProbeJobRequest {
+                        worker_id: "\t\n".to_owned(),
+                        error_detail: "err".to_owned(),
+                        steps: vec![],
+                        total_latency_ms: 0,
+                    },
+                )
+                .await
+                .unwrap_err(),
+            ServerError::Validation(_)
+        ));
+
+        // Unknown job_id returns NotFound.
+        assert!(matches!(
+            store
+                .report_probe_progress(
+                    missing_id,
+                    ReportProbeProgressRequest {
+                        worker_id: "worker-a".to_owned(),
+                        steps: vec![],
+                    },
+                    now,
+                )
+                .await
+                .unwrap_err(),
+            ServerError::NotFound {
+                resource: "probe_job",
+                ..
+            }
+        ));
+        assert!(matches!(
+            store
+                .complete_probe_job(
+                    &admin,
+                    missing_id,
+                    CompleteProbeJobRequest {
+                        worker_id: "worker-a".to_owned(),
+                        steps: vec![],
+                        total_latency_ms: 0,
+                    },
+                )
+                .await
+                .unwrap_err(),
+            ServerError::NotFound {
+                resource: "probe_job",
+                ..
+            }
+        ));
+        assert!(matches!(
+            store
+                .fail_probe_job(
+                    &admin,
+                    missing_id,
+                    FailProbeJobRequest {
+                        worker_id: "worker-a".to_owned(),
+                        error_detail: "err".to_owned(),
+                        steps: vec![],
+                        total_latency_ms: 0,
+                    },
+                )
+                .await
+                .unwrap_err(),
+            ServerError::NotFound {
+                resource: "probe_job",
+                ..
+            }
+        ));
+
+        // Pending job rejects progress/complete/fail with Conflict.
+        let job = store
+            .enqueue_probe_job(&admin, test_probe_target_spec(), vec![])
+            .await
+            .expect("enqueue_probe_job");
+        assert!(matches!(
+            store
+                .report_probe_progress(
+                    job.id,
+                    ReportProbeProgressRequest {
+                        worker_id: "worker-a".to_owned(),
+                        steps: vec![],
+                    },
+                    now,
+                )
+                .await
+                .unwrap_err(),
+            ServerError::Conflict(_)
+        ));
+        assert!(matches!(
+            store
+                .complete_probe_job(
+                    &admin,
+                    job.id,
+                    CompleteProbeJobRequest {
+                        worker_id: "worker-a".to_owned(),
+                        steps: vec![],
+                        total_latency_ms: 0,
+                    },
+                )
+                .await
+                .unwrap_err(),
+            ServerError::Conflict(_)
+        ));
+        assert!(matches!(
+            store
+                .fail_probe_job(
+                    &admin,
+                    job.id,
+                    FailProbeJobRequest {
+                        worker_id: "worker-a".to_owned(),
+                        error_detail: "err".to_owned(),
+                        steps: vec![],
+                        total_latency_ms: 0,
+                    },
+                )
+                .await
+                .unwrap_err(),
+            ServerError::Conflict(_)
+        ));
+
+        // Leased job rejects progress/complete/fail from a different worker with Conflict.
+        let leased = store
+            .lease_next_probe_job(
+                LeaseProbeJobRequest {
+                    worker_id: "worker-a".to_owned(),
+                    lease_ttl_secs: Some(30),
+                },
+                now,
+            )
+            .await
+            .expect("lease_next_probe_job")
+            .expect("leased job");
+        assert_eq!(leased.job.id, job.id);
+
+        assert!(matches!(
+            store
+                .report_probe_progress(
+                    job.id,
+                    ReportProbeProgressRequest {
+                        worker_id: "worker-b".to_owned(),
+                        steps: vec![],
+                    },
+                    now,
+                )
+                .await
+                .unwrap_err(),
+            ServerError::Conflict(_)
+        ));
+        assert!(matches!(
+            store
+                .complete_probe_job(
+                    &admin,
+                    job.id,
+                    CompleteProbeJobRequest {
+                        worker_id: "worker-b".to_owned(),
+                        steps: vec![],
+                        total_latency_ms: 0,
+                    },
+                )
+                .await
+                .unwrap_err(),
+            ServerError::Conflict(_)
+        ));
+        assert!(matches!(
+            store
+                .fail_probe_job(
+                    &admin,
+                    job.id,
+                    FailProbeJobRequest {
+                        worker_id: "worker-b".to_owned(),
+                        error_detail: "err".to_owned(),
+                        steps: vec![],
+                        total_latency_ms: 0,
+                    },
+                )
+                .await
+                .unwrap_err(),
+            ServerError::Conflict(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn probe_job_max_capacity_eviction_across_all_callers() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "probe-evict-admin", vec![Role::Admin]).await;
+        let base = Timestamp::now() - SignedDuration::from_secs(10_000);
+        let mut seeded_ids = Vec::with_capacity(MAX_PROBE_JOBS);
+
+        {
+            let mut guard = store.write().expect("write lock");
+            for i in 0..MAX_PROBE_JOBS {
+                let id = Uuid::new_v4();
+                let created_at = base + SignedDuration::from_secs(i as i64);
+                guard.probe_jobs.insert(
+                    id,
+                    StoredProbeJob {
+                        job: ProbeJob {
+                            id,
+                            target_kind: ProbeJobTargetKind::Connection,
+                            target_id: None,
+                            connector_kind: "postgres".to_owned(),
+                            status: ProbeJobStatus::Completed,
+                            requested_by: Some(admin.id()),
+                            lease_owner: Some("worker-seed".to_owned()),
+                            lease_expires_at: None,
+                            steps: vec![],
+                            result: None,
+                            error_detail: None,
+                            created_at,
+                            started_at: Some(created_at),
+                            finished_at: Some(created_at),
+                        },
+                        target: test_probe_target_spec(),
+                    },
+                );
+                guard.terminal_probe_jobs.insert((created_at, id));
+                seeded_ids.push(id);
+            }
+        }
+
+        // 1. Eviction via `complete_probe_job`.
+        let complete_job = store
+            .enqueue_probe_job(&admin, test_probe_target_spec(), vec![])
+            .await
+            .expect("enqueue for complete eviction");
+        let now = Timestamp::now();
+        let leased = store
+            .lease_next_probe_job(
+                LeaseProbeJobRequest {
+                    worker_id: "worker-evict".to_owned(),
+                    lease_ttl_secs: Some(30),
+                },
+                now,
+            )
+            .await
+            .expect("lease for complete eviction")
+            .expect("leased job");
+        assert_eq!(leased.job.id, complete_job.id);
+        store
+            .complete_probe_job(
+                &admin,
+                complete_job.id,
+                CompleteProbeJobRequest {
+                    worker_id: "worker-evict".to_owned(),
+                    steps: vec![],
+                    total_latency_ms: 10,
+                },
+            )
+            .await
+            .expect("complete_probe_job triggers eviction");
+        {
+            let guard = store.read().expect("read lock");
+            assert_eq!(guard.probe_jobs.len(), MAX_PROBE_JOBS);
+            assert!(!guard.probe_jobs.contains_key(&seeded_ids[0]));
+            assert!(guard.probe_jobs.contains_key(&complete_job.id));
+        }
+
+        // 2. Eviction via `fail_probe_job`.
+        let fail_job = store
+            .enqueue_probe_job(&admin, test_probe_target_spec(), vec![])
+            .await
+            .expect("enqueue for fail eviction");
+        let leased = store
+            .lease_next_probe_job(
+                LeaseProbeJobRequest {
+                    worker_id: "worker-evict".to_owned(),
+                    lease_ttl_secs: Some(30),
+                },
+                now + SignedDuration::from_secs(1),
+            )
+            .await
+            .expect("lease for fail eviction")
+            .expect("leased job");
+        assert_eq!(leased.job.id, fail_job.id);
+        store
+            .fail_probe_job(
+                &admin,
+                fail_job.id,
+                FailProbeJobRequest {
+                    worker_id: "worker-evict".to_owned(),
+                    error_detail: "boom".to_owned(),
+                    steps: vec![],
+                    total_latency_ms: 10,
+                },
+            )
+            .await
+            .expect("fail_probe_job triggers eviction");
+        {
+            let guard = store.read().expect("read lock");
+            assert_eq!(guard.probe_jobs.len(), MAX_PROBE_JOBS);
+            assert!(!guard.probe_jobs.contains_key(&seeded_ids[1]));
+            assert!(guard.probe_jobs.contains_key(&fail_job.id));
+        }
+
+        // 3. Eviction via `reap_expired_pending_probe_jobs`.
+        let expired_id = Uuid::new_v4();
+        let expired_created_at = now - SignedDuration::from_secs(PROBE_JOB_PENDING_TTL_SECS + 10);
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.probe_jobs.insert(
+                expired_id,
+                StoredProbeJob {
+                    job: ProbeJob {
+                        id: expired_id,
+                        target_kind: ProbeJobTargetKind::Connection,
+                        target_id: None,
+                        connector_kind: "postgres".to_owned(),
+                        status: ProbeJobStatus::Pending,
+                        requested_by: Some(admin.id()),
+                        lease_owner: None,
+                        lease_expires_at: None,
+                        steps: vec![],
+                        result: None,
+                        error_detail: None,
+                        created_at: expired_created_at,
+                        started_at: None,
+                        finished_at: None,
+                    },
+                    target: test_probe_target_spec(),
+                },
+            );
+            guard
+                .pending_probe_jobs
+                .insert((expired_created_at, expired_id));
+            guard.reap_expired_pending_probe_jobs(now);
+            assert_eq!(guard.probe_jobs.len(), MAX_PROBE_JOBS);
+            assert!(!guard.probe_jobs.contains_key(&seeded_ids[2]));
+            let reaped = guard
+                .probe_jobs
+                .get(&expired_id)
+                .expect("reaped job retained");
+            assert_eq!(reaped.job.status, ProbeJobStatus::Failed);
+            assert!(reaped.job.finished_at.is_some());
+        }
     }
 }
