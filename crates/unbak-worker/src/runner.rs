@@ -540,7 +540,7 @@ impl WorkerRunner {
                 Ok(false)
             }
             Err(err) => {
-                let _ = client
+                if let Err(fail_err) = client
                     .fail(
                         row_id,
                         &self.config.worker_id,
@@ -548,7 +548,31 @@ impl WorkerRunner {
                         &err.to_string(),
                         err.is_retryable(),
                     )
-                    .await;
+                    .await
+                {
+                    if fail_err.is_fatal_auth() {
+                        tracing::error!(
+                            worker_id = %self.config.worker_id,
+                            partition_row_id = %row_id,
+                            operation = fail_err.operation_context().unwrap_or("fail"),
+                            status = fail_err.http_status(),
+                            error_kind = fail_err.kind_label(),
+                            error = %fail_err,
+                            "fatal control-plane auth error reporting partition failure; exiting"
+                        );
+                        return Err(fail_err);
+                    }
+                    tracing::warn!(
+                        worker_id = %self.config.worker_id,
+                        partition_row_id = %row_id,
+                        operation = fail_err.operation_context().unwrap_or("fail"),
+                        status = fail_err.http_status(),
+                        detail = fail_err.detail_label(),
+                        error_kind = fail_err.kind_label(),
+                        error = %fail_err,
+                        "failed to report partition failure; continuing loop"
+                    );
+                }
                 Ok(false)
             }
         }
@@ -1217,5 +1241,186 @@ mod tests {
             !logs.contains(secret_token),
             "bearer token must never appear in warn logs"
         );
+    }
+
+    #[tokio::test]
+    async fn run_lease_loop_with_discovery_propagates_fatal_auth_from_partition_fail() {
+        use async_trait::async_trait;
+        use jiff::Timestamp;
+        use tokio_util::sync::CancellationToken;
+        use unbak_server::models::{
+            CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompleteProbeJobRequest,
+            DiscoveryJob, FailProbeJobRequest, LeasedDiscoveryJob, LeasedProbeJob, PartitionStatus,
+            ProbeJob, ProbeStepResult, RunPartition,
+        };
+        use uuid::Uuid;
+
+        struct FailPartitionAuthClient {
+            partition: Mutex<Option<RunPartition>>,
+        }
+
+        #[async_trait]
+        impl PartitionLeaseClient for FailPartitionAuthClient {
+            async fn lease_next(
+                &self,
+                _worker_id: &str,
+                _run_id: Option<Uuid>,
+                _lease_ttl_secs: i64,
+            ) -> Result<Option<RunPartition>> {
+                Ok(self.partition.lock().expect("lock").take())
+            }
+
+            async fn heartbeat(
+                &self,
+                _partition_row_id: Uuid,
+                _worker_id: &str,
+                _lease_ttl_secs: i64,
+                _checkpoint: Option<serde_json::Value>,
+            ) -> Result<RunPartition> {
+                Err(WorkerError::ControlPlaneHttp {
+                    context: "heartbeat",
+                    detail: "HTTP 503 Service Unavailable".to_owned(),
+                })
+            }
+
+            async fn complete(
+                &self,
+                _partition_row_id: Uuid,
+                _worker_id: &str,
+                _write_manifest: PartitionWriteManifest,
+                _lineage_edges: Vec<ReportedLineageEdge>,
+            ) -> Result<RunPartition> {
+                unreachable!("executor fails")
+            }
+
+            async fn fail(
+                &self,
+                _partition_row_id: Uuid,
+                _worker_id: &str,
+                _error_kind: &str,
+                _error_detail: &str,
+                _retryable: bool,
+            ) -> Result<RunPartition> {
+                Err(WorkerError::ControlPlaneAuth {
+                    context: "fail",
+                    status: 401,
+                    detail: "Unauthorized".to_owned(),
+                })
+            }
+        }
+
+        #[async_trait]
+        impl DiscoveryLeaseClient for FailPartitionAuthClient {
+            async fn lease_next_discovery(
+                &self,
+                _worker_id: &str,
+                _lease_ttl_secs: i64,
+            ) -> Result<Option<LeasedDiscoveryJob>> {
+                Ok(None)
+            }
+
+            async fn heartbeat_discovery(
+                &self,
+                _job_id: Uuid,
+                _worker_id: &str,
+                _lease_ttl_secs: i64,
+            ) -> Result<DiscoveryJob> {
+                unreachable!("no discovery job")
+            }
+
+            async fn complete_discovery(
+                &self,
+                _job_id: Uuid,
+                _req: CompleteDiscoveryJobRequest,
+            ) -> Result<CompleteDiscoveryJobResponse> {
+                unreachable!("no discovery job")
+            }
+
+            async fn fail_discovery(
+                &self,
+                _job_id: Uuid,
+                _worker_id: &str,
+                _error_detail: &str,
+            ) -> Result<DiscoveryJob> {
+                unreachable!("no discovery job")
+            }
+        }
+
+        #[async_trait]
+        impl ProbeLeaseClient for FailPartitionAuthClient {
+            async fn lease_next_probe(
+                &self,
+                _worker_id: &str,
+                _lease_ttl_secs: i64,
+            ) -> Result<Option<LeasedProbeJob>> {
+                Ok(None)
+            }
+
+            async fn report_probe_progress(
+                &self,
+                _job_id: Uuid,
+                _worker_id: &str,
+                _steps: Vec<ProbeStepResult>,
+            ) -> Result<ProbeJob> {
+                unreachable!("no probe job")
+            }
+
+            async fn complete_probe(
+                &self,
+                _job_id: Uuid,
+                _req: CompleteProbeJobRequest,
+            ) -> Result<ProbeJob> {
+                unreachable!("no probe job")
+            }
+
+            async fn fail_probe(
+                &self,
+                _job_id: Uuid,
+                _req: FailProbeJobRequest,
+            ) -> Result<ProbeJob> {
+                unreachable!("no probe job")
+            }
+        }
+
+        let now = Timestamp::now();
+        let part = RunPartition {
+            id: Uuid::new_v4(),
+            run_id: Uuid::new_v4(),
+            partition_id: "0000000000000000".to_owned(),
+            table_schema: "dbo".to_owned(),
+            table_name: "orders".to_owned(),
+            spec: serde_json::json!({}),
+            status: PartitionStatus::Leased,
+            lease_owner: Some("w-fail-auth".to_owned()),
+            lease_expires_at: Some(now),
+            attempts: 1,
+            max_attempts: 3,
+            checkpoint: None,
+            write_manifest: None,
+            error_kind: None,
+            error_detail: None,
+        };
+        let client = FailPartitionAuthClient {
+            partition: Mutex::new(Some(part)),
+        };
+        let runner = fast_runner("w-fail-auth");
+        let err = runner
+            .run_lease_loop_with_discovery(
+                &client,
+                None,
+                &CancellationToken::new(),
+                Some(5),
+                |_part| async { Err(WorkerError::InvalidConfig("synthetic failure".to_owned())) },
+            )
+            .await
+            .expect_err("fatal auth from partition fail reporting must exit loop");
+        assert!(matches!(
+            err,
+            WorkerError::ControlPlaneAuth {
+                context: "fail",
+                status: 401,
+                ..
+            }
+        ));
     }
 }

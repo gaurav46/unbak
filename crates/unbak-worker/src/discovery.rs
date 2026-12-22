@@ -178,8 +178,8 @@ pub async fn discover_and_classify_source(
 /// available.
 ///
 /// # Errors
-/// Returns [`WorkerError`] only if control-plane HTTP communication fails while leasing or
-/// reporting completion.
+/// Returns [`WorkerError`] if control-plane HTTP communication fails while leasing or reporting
+/// completion, or when a fatal authentication/authorization error occurs while reporting failure.
 pub async fn poll_discovery_once<C: DiscoveryLeaseClient>(
     client: &C,
     worker_id: &str,
@@ -209,7 +209,8 @@ pub async fn poll_discovery_once<C: DiscoveryLeaseClient>(
 /// test-only branches to production discovery code.
 ///
 /// # Errors
-/// Returns [`WorkerError`] if leasing or reporting completion fails over HTTP.
+/// Returns [`WorkerError`] if leasing or reporting completion fails over HTTP, or when a fatal
+/// authentication/authorization error occurs while reporting failure.
 pub async fn poll_discovery_once_with<C, F, Fut>(
     client: &C,
     worker_id: &str,
@@ -329,7 +330,20 @@ where
                 error_kind = err.kind_label(),
                 "snapshot discovery job failed: {safe_msg}"
             );
-            let _ = client.fail_discovery(job_id, worker_id, &safe_msg).await;
+            if let Err(fail_err) = client.fail_discovery(job_id, worker_id, &safe_msg).await {
+                tracing::warn!(
+                    job_id = %job_id,
+                    operation = fail_err.operation_context().unwrap_or("fail_discovery"),
+                    status = fail_err.http_status(),
+                    detail = fail_err.detail_label(),
+                    error_kind = fail_err.kind_label(),
+                    error = %fail_err,
+                    "failed to report snapshot discovery failure"
+                );
+                if fail_err.is_fatal_auth() {
+                    return Err(fail_err);
+                }
+            }
         }
     }
 
@@ -838,5 +852,144 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn poll_discovery_once_propagates_fatal_auth_from_fail_discovery() {
+        use std::sync::Mutex;
+
+        use async_trait::async_trait;
+        use jiff::Timestamp;
+        use unbak_server::models::{
+            CompleteDiscoveryJobResponse, DiscoveryJob, DiscoveryJobStatus,
+        };
+
+        struct StubDiscoveryClient {
+            lease: Mutex<Option<LeasedDiscoveryJob>>,
+            fail_err: fn() -> WorkerError,
+        }
+
+        #[async_trait]
+        impl DiscoveryLeaseClient for StubDiscoveryClient {
+            async fn lease_next_discovery(
+                &self,
+                _worker_id: &str,
+                _lease_ttl_secs: i64,
+            ) -> Result<Option<LeasedDiscoveryJob>> {
+                Ok(self.lease.lock().expect("lock").take())
+            }
+
+            async fn heartbeat_discovery(
+                &self,
+                _job_id: Uuid,
+                _worker_id: &str,
+                _lease_ttl_secs: i64,
+            ) -> Result<DiscoveryJob> {
+                unreachable!("heartbeat not triggered")
+            }
+
+            async fn complete_discovery(
+                &self,
+                _job_id: Uuid,
+                _req: CompleteDiscoveryJobRequest,
+            ) -> Result<CompleteDiscoveryJobResponse> {
+                unreachable!("executor fails")
+            }
+
+            async fn fail_discovery(
+                &self,
+                _job_id: Uuid,
+                _worker_id: &str,
+                _error_detail: &str,
+            ) -> Result<DiscoveryJob> {
+                Err((self.fail_err)())
+            }
+        }
+
+        let make_lease = || {
+            let now = Timestamp::now();
+            let conn_id = Uuid::new_v4();
+            LeasedDiscoveryJob {
+                job: DiscoveryJob {
+                    id: Uuid::new_v4(),
+                    connection_id: conn_id,
+                    status: DiscoveryJobStatus::Leased,
+                    requested_by: None,
+                    lease_owner: Some("w-disc".to_owned()),
+                    lease_expires_at: Some(now),
+                    snapshot_id: None,
+                    tables_discovered: 0,
+                    suggestions_registered: 0,
+                    error_detail: None,
+                    created_at: now,
+                    started_at: Some(now),
+                    finished_at: None,
+                },
+                connection: Connection {
+                    id: conn_id,
+                    name: "synthetic-conn".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"uri": "missing.bak"}),
+                    secret_id: None,
+                    created_by: None,
+                    created_at: now,
+                },
+                custom_rule_packs: Vec::new(),
+            }
+        };
+
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
+
+        // 1. Fatal auth error on fail_discovery propagates immediately.
+        let auth_client = StubDiscoveryClient {
+            lease: Mutex::new(Some(make_lease())),
+            fail_err: || WorkerError::ControlPlaneAuth {
+                context: "fail_discovery",
+                status: 401,
+                detail: "Unauthorized".to_owned(),
+            },
+        };
+        let err = poll_discovery_once_with(
+            &auth_client,
+            "w-disc",
+            30,
+            Arc::clone(&budget),
+            CancellationToken::new(),
+            |_wid, _conn, _packs, _b, _c| async {
+                Err(WorkerError::InvalidConfig("synthetic failure".to_owned()))
+            },
+        )
+        .await
+        .expect_err("fatal auth from fail_discovery must propagate");
+        assert!(matches!(
+            err,
+            WorkerError::ControlPlaneAuth {
+                context: "fail_discovery",
+                status: 401,
+                ..
+            }
+        ));
+
+        // 2. Transient HTTP error on fail_discovery remains non-fatal.
+        let transient_client = StubDiscoveryClient {
+            lease: Mutex::new(Some(make_lease())),
+            fail_err: || WorkerError::ControlPlaneHttp {
+                context: "fail_discovery",
+                detail: "HTTP 503 Service Unavailable".to_owned(),
+            },
+        };
+        let processed = poll_discovery_once_with(
+            &transient_client,
+            "w-disc",
+            30,
+            budget,
+            CancellationToken::new(),
+            |_wid, _conn, _packs, _b, _c| async {
+                Err(WorkerError::InvalidConfig("synthetic failure".to_owned()))
+            },
+        )
+        .await
+        .expect("transient fail_discovery error should not terminate worker");
+        assert!(processed);
     }
 }

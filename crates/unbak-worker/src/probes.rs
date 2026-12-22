@@ -245,7 +245,8 @@ impl ProbeCredentials {
 /// was queued.
 ///
 /// # Errors
-/// Returns [`WorkerError`] only when control-plane HTTP communication fails while leasing.
+/// Returns [`WorkerError`] when control-plane HTTP communication fails while leasing, or when a
+/// fatal authentication/authorization error occurs while reporting completion or failure.
 pub async fn poll_probe_once<C: ProbeLeaseClient>(
     client: &C,
     worker_id: &str,
@@ -307,55 +308,81 @@ pub async fn poll_probe_once<C: ProbeLeaseClient>(
             }
         }
         Err(_) => {
-            let mut steps = lease.job.steps.clone();
-            steps.push(ProbeStepResult {
-                name: "Worker Probe".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: format!(
-                    "Worker probe timed out after {} seconds",
-                    WORKER_PROBE_TIMEOUT.as_secs()
-                ),
-                hint: Some(
-                    "Verify network reachability, firewall rules, and target responsiveness from the worker."
-                        .to_owned(),
-                ),
-                latency_ms: Some(elapsed_ms),
-            });
-            let req = CompleteProbeJobRequest {
-                worker_id: worker_id.to_owned(),
-                steps: steps.clone(),
-                total_latency_ms: elapsed_ms,
-            };
-            if let Err(err) = client.complete_probe(job_id, req).await {
-                let _ = client
-                    .fail_probe(
-                        job_id,
-                        FailProbeJobRequest {
-                            worker_id: worker_id.to_owned(),
-                            error_detail: "worker probe timed out".to_owned(),
-                            steps,
-                            total_latency_ms: elapsed_ms,
-                        },
-                    )
-                    .await;
-                tracing::warn!(
-                    worker_id = %worker_id,
-                    probe_job_id = %job_id,
-                    operation = err.operation_context().unwrap_or("complete_probe"),
-                    status = err.http_status(),
-                    detail = err.detail_label(),
-                    error_kind = err.kind_label(),
-                    error = %err,
-                    "failed to report probe timeout completion"
-                );
-                if err.is_fatal_auth() {
-                    return Err(err);
-                }
-            }
+            report_probe_timeout(client, job_id, worker_id, &lease.job.steps, elapsed_ms).await?;
         }
     }
 
     Ok(true)
+}
+
+async fn report_probe_timeout<C: ProbeLeaseClient>(
+    client: &C,
+    job_id: Uuid,
+    worker_id: &str,
+    prior_steps: &[ProbeStepResult],
+    elapsed_ms: u64,
+) -> Result<()> {
+    let mut steps = prior_steps.to_vec();
+    steps.push(ProbeStepResult {
+        name: "Worker Probe".to_owned(),
+        status: ProbeStepStatus::Fatal,
+        message: format!(
+            "Worker probe timed out after {} seconds",
+            WORKER_PROBE_TIMEOUT.as_secs()
+        ),
+        hint: Some(
+            "Verify network reachability, firewall rules, and target responsiveness from the worker."
+                .to_owned(),
+        ),
+        latency_ms: Some(elapsed_ms),
+    });
+    let req = CompleteProbeJobRequest {
+        worker_id: worker_id.to_owned(),
+        steps: steps.clone(),
+        total_latency_ms: elapsed_ms,
+    };
+    if let Err(err) = client.complete_probe(job_id, req).await {
+        tracing::warn!(
+            worker_id = %worker_id,
+            probe_job_id = %job_id,
+            operation = err.operation_context().unwrap_or("complete_probe"),
+            status = err.http_status(),
+            detail = err.detail_label(),
+            error_kind = err.kind_label(),
+            error = %err,
+            "failed to report probe timeout completion"
+        );
+        if err.is_fatal_auth() {
+            return Err(err);
+        }
+        if let Err(fail_err) = client
+            .fail_probe(
+                job_id,
+                FailProbeJobRequest {
+                    worker_id: worker_id.to_owned(),
+                    error_detail: "worker probe timed out".to_owned(),
+                    steps,
+                    total_latency_ms: elapsed_ms,
+                },
+            )
+            .await
+        {
+            tracing::warn!(
+                worker_id = %worker_id,
+                probe_job_id = %job_id,
+                operation = fail_err.operation_context().unwrap_or("fail_probe"),
+                status = fail_err.http_status(),
+                detail = fail_err.detail_label(),
+                error_kind = fail_err.kind_label(),
+                error = %fail_err,
+                "failed to report probe timeout failure"
+            );
+            if fail_err.is_fatal_auth() {
+                return Err(fail_err);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Execute a leased probe job directly and return the full [`ConnectionTestResponse`]
@@ -3045,4 +3072,108 @@ pub fn sanitize_error(raw: &str) -> String {
 /// ADR 0008) before applying control-character stripping and length bounding.
 fn sanitize_reqwest_error(err: reqwest::Error) -> String {
     sanitize_error(&err.without_url().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use unbak_server::models::ProbeJob;
+
+    use super::*;
+
+    struct TimeoutProbeClient {
+        complete_err: fn() -> WorkerError,
+        fail_err: fn() -> WorkerError,
+        fail_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ProbeLeaseClient for TimeoutProbeClient {
+        async fn lease_next_probe(
+            &self,
+            _worker_id: &str,
+            _lease_ttl_secs: i64,
+        ) -> Result<Option<LeasedProbeJob>> {
+            Ok(None)
+        }
+
+        async fn report_probe_progress(
+            &self,
+            _job_id: Uuid,
+            _worker_id: &str,
+            _steps: Vec<ProbeStepResult>,
+        ) -> Result<ProbeJob> {
+            unreachable!("not used in timeout reporting test")
+        }
+
+        async fn complete_probe(
+            &self,
+            _job_id: Uuid,
+            _req: CompleteProbeJobRequest,
+        ) -> Result<ProbeJob> {
+            Err((self.complete_err)())
+        }
+
+        async fn fail_probe(&self, _job_id: Uuid, _req: FailProbeJobRequest) -> Result<ProbeJob> {
+            self.fail_calls.fetch_add(1, Ordering::SeqCst);
+            Err((self.fail_err)())
+        }
+    }
+
+    #[tokio::test]
+    async fn report_probe_timeout_skips_redundant_fail_probe_on_fatal_auth() {
+        let client = TimeoutProbeClient {
+            complete_err: || WorkerError::ControlPlaneAuth {
+                context: "complete_probe",
+                status: 401,
+                detail: "Unauthorized".to_owned(),
+            },
+            fail_err: || unreachable!("fail_probe must be skipped after fatal auth"),
+            fail_calls: AtomicUsize::new(0),
+        };
+
+        let err = report_probe_timeout(&client, Uuid::new_v4(), "w-probe", &[], 15_000)
+            .await
+            .expect_err("fatal auth from complete_probe must propagate");
+        assert!(matches!(
+            err,
+            WorkerError::ControlPlaneAuth {
+                context: "complete_probe",
+                status: 401,
+                ..
+            }
+        ));
+        assert_eq!(client.fail_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn report_probe_timeout_propagates_fatal_auth_from_fail_probe() {
+        let client = TimeoutProbeClient {
+            complete_err: || WorkerError::ControlPlaneHttp {
+                context: "complete_probe",
+                detail: "HTTP 503 Service Unavailable".to_owned(),
+            },
+            fail_err: || WorkerError::ControlPlaneAuth {
+                context: "fail_probe",
+                status: 403,
+                detail: "Forbidden".to_owned(),
+            },
+            fail_calls: AtomicUsize::new(0),
+        };
+
+        let err = report_probe_timeout(&client, Uuid::new_v4(), "w-probe", &[], 15_000)
+            .await
+            .expect_err("fatal auth from fail_probe must propagate");
+        assert!(matches!(
+            err,
+            WorkerError::ControlPlaneAuth {
+                context: "fail_probe",
+                status: 403,
+                ..
+            }
+        ));
+        assert_eq!(client.fail_calls.load(Ordering::SeqCst), 1);
+    }
 }
