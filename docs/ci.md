@@ -6,7 +6,7 @@
 |---|---|---|---|
 | `ci.yml` · **detect** | PR, push to `main`, merge queue | Finds which parts exist (`Cargo.toml`, `fuzz/`, `ui/`) and discovers `fuzz/Cargo.toml` targets so CI stays green on a docs-only tree | Yes |
 | `ci.yml` · **rust** | same | `cargo fmt --check`, `clippy -D warnings` (root and `fuzz/`), `cargo test`, `cargo doc -D warnings` (all `--locked`, pinned to Rust `1.100.0`) | Yes |
-| `ci.yml` · **integration-smoke** | same | Docker-backed `#[ignore]` tests named `smoke_*` (factory smoke set, ClickHouse round-trip) | Yes |
+| `ci.yml` · **integration-smoke** | same | Docker-backed `#[ignore]` tests named `smoke_*` (factory smoke set, ClickHouse round-trip); reuses the shared `rust-workspace` `Swatinem/rust-cache` from **rust** (`save-if: false`) and caches `~/.cache/unbak-testdata/p0` keyed on `testdata/factory/**` | Yes |
 | `ci.yml` · **deny** | same | `cargo-deny` (root and `fuzz/`): licence allow-list (no GPL/AGPL), RustSec advisories, banned crates (`openssl`), crates.io only | Yes |
 | `ci.yml` · **fuzz-smoke-target** & **fuzz-smoke** | same | Runs each discovered `cargo-fuzz` target in a parallel `fail-fast: false` matrix for 60 s (`--target x86_64-unknown-linux-gnu`), uploading crash inputs per target as `fuzz-artifacts-<target>` (14-day retention), aggregated by the stable `Fuzz smoke (60 s per target)` summary check | Yes |
 | `ci.yml` · **ui** | same | `npm ci`, `npm run gen:api:check`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, `npm run test:e2e` (Playwright) | Yes |
@@ -19,7 +19,7 @@
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
 | `ci.yml` · **internal-terms** | PR from this repo, push | Fails if any file or PR commit message matches the secret pattern; prints file names only | When the secret is set |
 | `release.yml` | `v*` tag, manual dry-run | Validates manifest versions in `prepare`, builds release binaries (`cargo-zigbuild` for Linux/Windows, native `cargo build` for macOS), Rust CycloneDX SBOMs (`cargo-cyclonedx`), and read-only multi-arch (`linux/amd64`, `linux/arm64`) OCI container archives + SPDX SBOMs (`syft`) in parallel, gates GHCR promotion (`publish-containers`) behind all builds, and publishes flat release archives + all five SBOMs with unified `SHA256SUMS`, keyless `cosign` signatures, and SLSA provenance | Yes |
-| `nightly.yml` | daily, manual | New advisories (root and `fuzz/`), the full Docker integration and factory matrix, and a parallel `fail-fast: false` 10-minute fuzz campaign per discovered target (`--target x86_64-unknown-linux-gnu`), uploading crash inputs as `fuzz-crashes-<target>` (30-day retention) | Yes |
+| `nightly.yml` | daily, manual | New advisories (root and `fuzz/`), the full Docker integration and factory matrix (caching `~/.cache/unbak-testdata/p0` keyed on `testdata/factory/**` with a separate `--release` Rust cache), and a parallel `fail-fast: false` 10-minute fuzz campaign per discovered target (`--target x86_64-unknown-linux-gnu`), uploading crash inputs as `fuzz-crashes-<target>` (30-day retention) | Yes |
 | `codeql.yml` | PR, push, weekly | CodeQL for workflows, Rust and TypeScript | When `ENABLE_CODE_SCANNING=true` |
 | `scorecard.yml` | push, weekly | OpenSSF Scorecard supply-chain checks, published to the Security tab | When `ENABLE_CODE_SCANNING=true` |
 | `dependency-review.yml` | PR | Blocks new vulnerable (≥ moderate) or non-allow-listed-licence dependencies | When `ENABLE_CODE_SCANNING=true` |

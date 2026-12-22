@@ -81,6 +81,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
+      - name: Cache P0 testdata fixtures
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/unbak-testdata/p0
+          key: ${{ runner.os }}-unbak-testdata-p0-${{ hashFiles('testdata/factory/**') }}
       - run: cargo test --workspace --all-features --locked --release --no-fail-fast -- --ignored
 
   fuzz-long:
