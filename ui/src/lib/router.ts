@@ -42,7 +42,6 @@ const SCREEN_PATHS: Record<ScreenId, string> = {
 };
 
 const PATH_TO_SCREEN: Record<string, ScreenId> = {
-  '/': 'connections',
   '/connections': 'connections',
   '/catalog': 'catalog',
   '/classifications': 'classifications',
@@ -128,7 +127,7 @@ export function parseRoute(
     : fallbackScreen;
   const searchParams = new URLSearchParams(search);
   if (screen === 'users' && cleanParam(searchParams.get('tab')) === 'pqc') {
-    return { screen: 'security', params: {} };
+    return { screen: 'security', params: { tab: 'pqc' } };
   }
   const params: RouteParams = {};
 
@@ -367,7 +366,7 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
         };
       }
       if (event.kind === 'pqc_keys_rotated' || event.resource_kind === 'pqc_key') {
-        return { screen: 'security', params: {} };
+        return { screen: 'security', params: { tab: 'pqc' } };
       }
       return {
         screen: 'users',
@@ -375,6 +374,9 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
       };
 
     case 'security':
+      if (event.kind === 'pqc_keys_rotated' || event.resource_kind === 'pqc_key') {
+        return { screen: 'security', params: { tab: 'pqc' } };
+      }
       return { screen: 'security', params: {} };
 
     case 'account':

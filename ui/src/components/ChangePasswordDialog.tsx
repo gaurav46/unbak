@@ -4,9 +4,10 @@ import { ApiClientError, errorMessage } from '../api/client';
 import { useApiTokens } from '../api/hooks';
 import { usePqcKeys } from '../api/pqcKeys';
 import { useSession } from '../context/SessionContext';
-import { shortFingerprint } from '../lib/pqcCommon';
+import { isWebCryptoAvailable, shortFingerprint } from '../lib/pqcCommon';
 import { ActionButton, Checkbox, OutlinedButton, TextInput } from './FormControls';
 import { ModalDialog } from './ModalDialog';
+import { SecureContextBanner } from './SecureContextBanner';
 
 export interface ChangePasswordSuccess {
   revokedSessions: number;
@@ -48,9 +49,10 @@ function ChangePasswordDialogContent({
   const [serverError, setServerError] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
 
+  const webCryptoAvailable = isWebCryptoAvailable();
   const kemKey = pqcKeysQuery.data?.credential_kem;
   const isOffline = pqcKeysQuery.isError;
-  const canSubmit = Boolean(kemKey) && !isOffline && !pending;
+  const canSubmit = webCryptoAvailable && Boolean(kemKey) && !isOffline && !pending;
   const activeApiTokenCount = apiTokensQuery.data
     ? apiTokensQuery.data.filter((tok) => tok.status === 'active').length
     : undefined;
@@ -170,7 +172,9 @@ function ChangePasswordDialogContent({
         aria-label="Change password"
         className="px-6 py-5 space-y-4"
       >
-        {isOffline ? (
+        {!webCryptoAvailable ? (
+          <SecureContextBanner ariaLabel="Post-quantum transport status" />
+        ) : isOffline ? (
           <section
             aria-label="Post-quantum transport status"
             className="flex items-center justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900"

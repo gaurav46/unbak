@@ -9,7 +9,7 @@ Owned paths: crates/unbak-policy/, crates/unbak-deid/, crates/unbak-classify/.
 
 Rules:
 - Deny by default. The compiler emits the minimal projection, and lower-env validation rejects `keep` on phi.direct.
-- De-id must be deterministic for (key version, entity key, value). Key material comes only from KeyProvider and is held in zeroizing, mlocked buffers. Never log values; use Sensitive<T>.
+- De-id must be deterministic for (key version, entity key, value). Key material comes only from KeyProvider and is held in zeroizing `unbak_core::SecretBytes` buffers under workspace `#![forbid(unsafe_code)]` (no per-buffer `mlock`). Never log values; use Sensitive<T>.
 - Entity types are patient and member (extensible). Derive tokens, fakes and offsets per entity type, with an optional patient↔member link.
 - Classifiers emit suggestions with evidence (rule id, match rate, hashed examples), never raw values.
 

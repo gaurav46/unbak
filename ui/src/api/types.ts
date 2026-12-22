@@ -77,9 +77,15 @@ export type ApprovalRecord = Schemas['ApprovalRecord'];
 export type ApprovalDecisionRequest = Schemas['ApprovalDecisionRequest'];
 
 export type Pipeline = Schemas['Pipeline'];
+export type PipelineScheduleStatus = Schemas['PipelineScheduleStatus'];
 export type CreatePipelineRequest = Schemas['CreatePipelineRequest'];
+export type ClonePipelineRequest = Schemas['ClonePipelineRequest'];
 export type UpdatePipelineRequest = Schemas['UpdatePipelineRequest'];
 export type UpdatePipelineScheduleRequest = Schemas['UpdatePipelineScheduleRequest'];
+export type BulkPipelineScheduleRequest = Schemas['BulkPipelineScheduleRequest'];
+export type BulkPipelineScheduleSkipped = Schemas['BulkPipelineScheduleSkipped'];
+export type BulkPipelineScheduleError = Schemas['BulkPipelineScheduleError'];
+export type BulkPipelineScheduleResponse = Schemas['BulkPipelineScheduleResponse'];
 export type DryRunResponse = Schemas['DryRunResponse'];
 export type StartRunRequest = Schemas['StartRunRequest'];
 export type AbortRunRequest = Schemas['AbortRunRequest'];

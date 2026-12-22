@@ -214,4 +214,59 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       expect(within(updatedCard).queryByText(/hmac-sha256 signed/i)).not.toBeInTheDocument();
     });
   });
+
+  it('configures environment scope filters, inspects delivery payload/response details, and replays a failed delivery', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    const alertsTab = await screen.findByRole('tab', { name: /alert channels & webhooks/i });
+    await user.click(alertsTab);
+
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    expect(
+      await within(channelsRegion).findByText('All pipelines & environments'),
+    ).toBeInTheDocument();
+    expect(within(channelsRegion).getByText('prod-analytics')).toBeInTheDocument();
+
+    // Create a channel scoped to lower-env
+    const formRegion = screen.getByRole('region', { name: /new alert channel/i });
+    await user.type(within(formRegion).getByLabelText(/^name$/i), 'Staging Slack Alerts');
+    await user.type(
+      within(formRegion).getByLabelText(/endpoint url/i),
+      'https://hooks.slack.com/services/T111/B222/STAGING',
+    );
+    await user.click(within(formRegion).getByLabelText(/lower \/ staging \(lower-env\)/i));
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+
+    expect(await within(channelsRegion).findByText('Staging Slack Alerts')).toBeInTheDocument();
+    expect(within(channelsRegion).getByText('lower-env')).toBeInTheDocument();
+
+    // Expand the failed 502 delivery row to inspect request payload preview & response snippet
+    const deliveriesRegion = screen.getByRole('region', {
+      name: /recent notification deliveries/i,
+    });
+    const failedBadge = await within(deliveriesRegion).findByText('502 Failed');
+    const failedRow = failedBadge.closest('tr');
+    expect(failedRow).not.toBeNull();
+    await user.click(within(failedRow!).getByRole('button', { name: /^details$/i }));
+
+    expect(
+      await within(deliveriesRegion).findByText(/request payload preview/i),
+    ).toBeInTheDocument();
+    expect(within(deliveriesRegion).getByText(/receiver response snippet/i)).toBeInTheDocument();
+    expect(
+      within(deliveriesRegion).getByText(/upstream receiver unavailable/i),
+    ).toBeInTheDocument();
+
+    // Click Retry on the failed delivery and verify the new linked Replayed delivery succeeds
+    await user.click(within(failedRow!).getByRole('button', { name: /^retry$/i }));
+    expect(
+      await within(deliveriesRegion).findByText(
+        /replayed delivery to "pagerduty security webhook" \(http 200\)/i,
+      ),
+    ).toBeInTheDocument();
+    expect(await within(deliveriesRegion).findByText('Replayed')).toBeInTheDocument();
+  });
 });

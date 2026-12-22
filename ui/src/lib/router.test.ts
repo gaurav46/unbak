@@ -39,6 +39,8 @@ describe('router', () => {
 
     expect(parseRoute('/connections', '')).toEqual({ screen: 'connections', params: {} });
     expect(parseRoute('/', '')).toEqual({ screen: 'connections', params: {} });
+    expect(parseRoute('/', '', 'security')).toEqual({ screen: 'security', params: {} });
+    expect(parseRoute('/', '?ignored=1', 'account')).toEqual({ screen: 'account', params: {} });
     expect(parseRoute('/unknown/path', '', 'policies')).toEqual({
       screen: 'policies',
       params: {},
@@ -119,7 +121,10 @@ describe('router', () => {
       params: { tab: 'roles', roleId: 'role-1' },
     });
     expect(parseRoute('/users', '?tab=invalid')).toEqual({ screen: 'users', params: {} });
-    expect(parseRoute('/users', '?tab=pqc')).toEqual({ screen: 'security', params: {} });
+    expect(parseRoute('/users', '?tab=pqc')).toEqual({
+      screen: 'security',
+      params: { tab: 'pqc' },
+    });
 
     const rulesRoute = parseRoute('/classifications', '?tab=rules');
     expect(rulesRoute).toEqual({
@@ -213,6 +218,22 @@ describe('router', () => {
       routeFromRealtimeEvent(
         makeEvent({
           kind: 'pqc_keys_rotated',
+          screen: 'security',
+          resource_kind: 'pqc_key',
+          resource_id: 'kem-2',
+          parent_id: null,
+        }),
+      ),
+    ).toEqual({
+      screen: 'security',
+      params: { tab: 'pqc' },
+    });
+
+    // Legacy pqc_keys_rotated payloads carrying screen: "users" still route to Security -> PQC Key Management.
+    expect(
+      routeFromRealtimeEvent(
+        makeEvent({
+          kind: 'pqc_keys_rotated',
           screen: 'users',
           resource_kind: 'pqc_key',
           resource_id: 'kem-2',
@@ -221,7 +242,22 @@ describe('router', () => {
       ),
     ).toEqual({
       screen: 'security',
-      params: {},
+      params: { tab: 'pqc' },
+    });
+
+    expect(
+      routeFromRealtimeEvent(
+        makeEvent({
+          kind: 'key_rotated',
+          screen: 'security',
+          resource_kind: 'pqc_key',
+          resource_id: 'dsa-2',
+          parent_id: null,
+        }),
+      ),
+    ).toEqual({
+      screen: 'security',
+      params: { tab: 'pqc' },
     });
 
     expect(

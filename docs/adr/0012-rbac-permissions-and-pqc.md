@@ -16,18 +16,18 @@ Real governance teams need:
 
 ### 1. Granular Permission Matrix, Custom Roles & Per-User Overrides
 
-- Authorization is governed by **17 colon-namespaced permissions** enforced server-side on every control-plane endpoint:
+- Authorization is governed by **18 colon-namespaced permissions** enforced server-side on every control-plane endpoint:
   - **Catalog & Sources:** `catalog:read`, `connections:manage`, `docs:write`
   - **Classification & Samples:** `classifications:review`, `classifications:rules_manage`, `samples:view_masked`, `samples:unmask`
   - **Policies & Approvals:** `policies:author`, `policies:approve`
   - **Pipelines & Runs:** `pipelines:manage`, `pipelines:dry_run`, `runs:execute`
-  - **Keys & Audit:** `keys:read`, `keys:manage`, `audit:read`
+  - **Keys & Audit:** `keys:read`, `keys:manage`, `audit:read`, `notifications:manage`
   - **Administration:** `users:manage`, `roles:manage`
 - **Built-in roles remain seeded with strict separation-of-duties defaults:**
   - `viewer`: `catalog:read`
   - `data_steward`: `catalog:read`, `docs:write`, `classifications:review`, `classifications:rules_manage`, `samples:view_masked`, `policies:author`, `pipelines:dry_run`
   - `approver`: `catalog:read`, `classifications:review`, `samples:view_masked`, `samples:unmask`, `policies:approve`, `keys:read`, `audit:read`
-  - `operator`: `catalog:read`, `connections:manage`, `pipelines:manage`, `pipelines:dry_run`, `runs:execute`
+  - `operator`: `catalog:read`, `connections:manage`, `pipelines:manage`, `pipelines:dry_run`, `runs:execute`, `notifications:manage`
   - `admin`: all permissions **except** `samples:unmask` and `policies:approve`, preserving separation of duties unless explicitly delegated.
 - **Custom roles & per-user overrides:** Administrators holding `roles:manage` can create, edit, and delete unassigned custom roles and customize role permission matrices. Administrators holding `users:manage` can assign multiple roles and attach audited per-user `grant` / `deny` overrides. Effective permissions follow **deny-by-default**:
   $$\text{effective}(u) = \left(\bigcup_{r \in \text{roles}(u)} \text{perms}(r) \cup \text{grants}(u)\right) \setminus \text{denies}(u)$$
@@ -99,3 +99,7 @@ Subsequent server hardening in `crates/unbak-server` extends the accepted design
   - `Permission::ALL` expanded to **17** permissions with `classifications:rules_manage` (granted by default to `data_steward` and `admin`) governing custom classification rule packs (`0011_custom_rule_packs`).
   - Authenticated users can mint up to 25 active personal `ML-DSA-65` API tokens (`GET/POST /api/auth/tokens`, `DELETE /api/auth/tokens/{id}`, preset lifetimes `7–365` days) that inherit live effective RBAC permissions (zero self-escalation, four-eyes intact), store only SHA-256 hashes at rest, and support isolated single-token revocation.
   - Self-service password change (`POST /api/auth/change-password`) seals both current and new passwords under `POST /api/crypto/pqc-challenge` with separate AADs (`auth.change-password.current:<user_id>:<challenge>` and `auth.change-password.new:<user_id>:<challenge>`), re-verifies the current password under `Argon2Limiter`, and revokes all other sessions; `POST /api/auth/logout` revokes the caller's current token immediately and closes matching WebSocket sessions with `4401`.
+
+## Implementation Updates (2026-12-21 · Wave 7 Outbound Notifications Addendum)
+
+- **`notifications:manage` permission (`Permission::ALL` expanded to 18):** `Permission::ALL` (`crates/unbak-server/src/models.rs`) expanded from 17 to **18** colon-namespaced permissions with `notifications:manage` (`Permission::NotificationsManage`), categorized under **Keys & Audit** and granted by default to built-in `operator` and `admin` roles. It governs outbound Slack and signed HTTPS webhook alert channel configuration, synchronous SSRF-checked test alerts, and delivery log inspection in the **Alert Channels & Webhooks** tab on `Security & Audit`.

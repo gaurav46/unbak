@@ -45,6 +45,7 @@ import {
 } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LiveStatusRegion, type LiveStatusTone } from '../components/LiveStatusRegion';
+import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { ProgressBar } from '../components/ProgressBar';
 import {
@@ -63,6 +64,7 @@ import { Tabs, type TabItem } from '../components/Tabs';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { formatPercent } from '../lib/format';
+import { buildDefaultScreenAction } from '../lib/screenAccess';
 import { formatClassificationLabel } from '../lib/presentation';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import type { AppRoute, ClassificationTab } from '../lib/router';
@@ -307,8 +309,9 @@ export function ClassificationQueueScreen({
   selectedTab = null,
   onSelectTab,
 }: ClassificationQueueScreenProps) {
-  const { hasPermission } = useSession();
+  const { user, hasPermission } = useSession();
   // UI hints only; the server enforces these rules.
+  const canReadCatalog = hasPermission('catalog:read');
   const canReview = hasPermission('classifications:review');
   const canManageRules = hasPermission('classifications:rules_manage');
   const canUnmask = hasPermission('samples:unmask');
@@ -320,8 +323,8 @@ export function ClassificationQueueScreen({
     onSelectTab?.(next);
   };
 
-  const connectionsQuery = useConnections();
-  const suggestionsQuery = useClassifications(selection.snapshotId);
+  const connectionsQuery = useConnections({ enabled: canReadCatalog });
+  const suggestionsQuery = useClassifications(canReadCatalog ? selection.snapshotId : null);
   const { mutate: reviewMutate } = useReviewClassifications(selection.snapshotId);
   const unmaskState = useSuggestionUnmaskState();
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -802,6 +805,30 @@ export function ClassificationQueueScreen({
     }
   };
 
+  if (!canReadCatalog) {
+    const navigateToScreen = onSelectScreen
+      ? onSelectScreen
+      : onNavigate
+        ? (screen: ScreenId) => {
+            onNavigate({ screen, params: {} });
+          }
+        : undefined;
+    return (
+      <PermissionGateNotice
+        title="Catalog read permission required"
+        actionDescription="Reviewing column classifications, detector evidence, and classification rule packs"
+        requiredPermissions={['catalog:read']}
+        username={user?.username ?? ''}
+        effectivePermissions={user?.permissions ?? []}
+        primaryAction={buildDefaultScreenAction(
+          'classifications',
+          user?.permissions ?? [],
+          navigateToScreen,
+        )}
+      />
+    );
+  }
+
   return (
     <div className="space-y-5">
       <StageHandoffBar
@@ -1228,8 +1255,10 @@ interface CustomRulePacksPanelProps {
 }
 
 function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
+  const { hasPermission } = useSession();
+  const canReadCatalog = hasPermission('catalog:read');
   const announce = useLiveAnnounce();
-  const packsQuery = useClassificationRulePacks();
+  const packsQuery = useClassificationRulePacks(canReadCatalog);
   const createPack = useCreateClassificationRulePack();
   const updatePack = useUpdateClassificationRulePack();
   const deletePack = useDeleteClassificationRulePack();

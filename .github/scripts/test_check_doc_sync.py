@@ -146,10 +146,96 @@ def _create_valid_fixture(root: Path) -> None:
         "<table>\n"
         '<tr class="hd"><th>Screen</th><th>What it does</th></tr>\n'
         "<tr><td>Connections &amp; Snapshots</td><td>Sources and sinks</td></tr>\n"
-        "<tr><td>Users &amp; Access</td><td>Users and roles</td></tr>\n"
-        "<tr><td>Security &amp; Audit</td><td>PQC keys and audit verification</td></tr>\n"
+        "<tr><td>Users &amp; Access</td><td>Users, custom roles, 3-permission RBAC matrix</td></tr>\n"
+        "<tr><td>Security &amp; Audit</td><td>PQC keys, audit verification, Alert Channels &amp; Webhooks</td></tr>\n"
         "</table>\n"
         "</section>\n",
+    )
+    _write(
+        root,
+        "crates/unbak-server/src/models.rs",
+        "pub enum Permission {\n"
+        '    #[serde(rename = "catalog:read")]\n'
+        "    CatalogRead,\n"
+        '    #[serde(rename = "audit:read")]\n'
+        "    AuditRead,\n"
+        '    #[serde(rename = "notifications:manage")]\n'
+        "    NotificationsManage,\n"
+        "}\n"
+        "impl Permission {\n"
+        "    pub const ALL: [Self; 3] = [\n"
+        "        Self::CatalogRead,\n"
+        "        Self::AuditRead,\n"
+        "        Self::NotificationsManage,\n"
+        "    ];\n"
+        "    pub const fn as_str(self) -> &'static str {\n"
+        "        match self {\n"
+        '            Self::CatalogRead => "catalog:read",\n'
+        '            Self::AuditRead => "audit:read",\n'
+        '            Self::NotificationsManage => "notifications:manage",\n'
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "pub enum Role { Viewer, Admin }\n"
+        "impl Role {\n"
+        "    pub const ALL: [Self; 2] = [Self::Viewer, Self::Admin];\n"
+        "}\n",
+    )
+    _write(
+        root,
+        "crates/unbak-server/src/events.rs",
+        "#[derive(Debug, Clone, Copy)]\n"
+        '#[serde(rename_all = "snake_case")]\n'
+        "pub enum RealtimeEventKind {\n"
+        "    /// Connection created.\n"
+        "    ConnectionCreated,\n"
+        "    /// Probe job updated.\n"
+        "    ProbeJobUpdated,\n"
+        "    /// Policy archived.\n"
+        "    PolicyArchived,\n"
+        "    /// Run failed.\n"
+        "    RunFailed,\n"
+        "}\n",
+    )
+    _write(
+        root,
+        "docs/adr/0012-rbac-permissions-and-pqc.md",
+        "# ADR 0012\n\n"
+        "## Decision\n\n"
+        "- Authorization is governed by **3 colon-namespaced permissions**:\n"
+        "  - `catalog:read`, `audit:read`, `notifications:manage`\n\n"
+        "## Implementation Updates (2026-12-14)\n\n"
+        "- Historical note: `Permission::ALL` expanded to **2** permissions earlier.\n",
+    )
+    _write(
+        root,
+        "docs/adr/0013-realtime-websockets-sharedworker.md",
+        "# ADR 0013\n\n"
+        "## Decision\n\n"
+        "- `EventHub` fans out 4 strongly typed `RealtimeEventKind` variants.\n"
+        "- `RealtimeProvider` handles all 4 event kinds.\n\n"
+        "## Implementation Updates (2026-12-13)\n\n"
+        "- Historical note: expanded from 2 to 3 event kinds earlier.\n",
+    )
+    _write(
+        root,
+        "docs/plan/07-security.md",
+        "# Security\n\n"
+        "| Auth | granular 3-permission RBAC ([ADR 0012](../adr/0012-rbac-permissions-and-pqc.md)) |\n",
+    )
+    _write(
+        root,
+        "docs/plan/status.md",
+        "# Status\n\n"
+        "## Post-P4 Milestone (2026-12-08)\n\n"
+        "> **Historical snapshot (2026-12-08):** Originally had 2 permissions and 2 event kinds.\n\n"
+        "| Scope | Details |\n"
+        "|---|---|\n"
+        "| Server | 2 original event kinds |\n\n"
+        "## Final Verified Workspace Snapshot (`main`, 2026-12-21)\n\n"
+        "| Gate | Result | Details |\n"
+        "|---|---|---|\n"
+        "| RBAC & events | **VERIFIED** | **3** granular RBAC permissions, **4** `RealtimeEventKind` variants |\n",
     )
     _write(
         root,
@@ -162,6 +248,13 @@ def _create_valid_fixture(root: Path) -> None:
         "crates/unbak-worker/README.md",
         "# unbak-worker\n\n"
         "Supports `--memory-limit-bytes` and `--poll-interval-ms`.\n",
+    )
+    _write(
+        root,
+        "docs/api/openapi.json",
+        '{\n  "paths": {\n    "/api/connections/test": {\n'
+        '      "post": { "summary": "Run a worker-dispatched test probe" }\n'
+        "    }\n  }\n}\n",
     )
 
 
@@ -189,6 +282,8 @@ class CheckDocSyncTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
             self.assertIn("4 CODEOWNERS rule(s)", proc.stdout)
             self.assertIn("3 UI screen(s)", proc.stdout)
+            self.assertIn("3 RBAC permission(s)", proc.stdout)
+            self.assertIn("4 realtime event kind(s)", proc.stdout)
             self.assertIn("3 server flag(s)", proc.stdout)
             self.assertIn("3 worker flag(s)", proc.stdout)
 
@@ -462,6 +557,219 @@ struct SampleArgs {
                 any("docs/adr/" in err for err in errors),
                 msg=f"expected docs/adr/ to be excluded, got {errors}",
             )
+
+    def test_stale_rbac_permission_counts_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "docs/adr/0012-rbac-permissions-and-pqc.md",
+                "# ADR 0012\n\n"
+                "## Decision\n\n"
+                "- Authorization is governed by **2 colon-namespaced permissions**:\n"
+                "  - `catalog:read`, `audit:read`, `notifications:manage`\n",
+            )
+            _write(
+                root,
+                "docs/plan/07-security.md",
+                "# Security\n\n| Auth | granular 2-permission RBAC |\n",
+            )
+            _write(
+                root,
+                "docs/deck/source/slides/screens.html",
+                '<section id="screens">\n'
+                '<div class="head"><h2>Three authenticated screens, all shipped</h2></div>\n'
+                "<table>\n"
+                '<tr class="hd"><th>Screen</th><th>What it does</th></tr>\n'
+                "<tr><td>Connections &amp; Snapshots</td><td>Sources and sinks</td></tr>\n"
+                "<tr><td>Users &amp; Access</td><td>Users, 2-permission RBAC matrix</td></tr>\n"
+                "<tr><td>Security &amp; Audit</td><td>PQC keys</td></tr>\n"
+                "</table>\n"
+                "</section>\n",
+            )
+            _write(
+                root,
+                "docs/plan/status.md",
+                "# Status\n\n"
+                "## Final Verified Workspace Snapshot (`main`, 2026-12-21)\n\n"
+                "| RBAC | **VERIFIED** | **2** granular RBAC permissions, **4** `RealtimeEventKind` variants |\n",
+            )
+            count, errors = check_doc_sync.check_rbac_permissions(root)
+            self.assertEqual(count, 3)
+            self.assertTrue(
+                any("docs/adr/0012-rbac-permissions-and-pqc.md:5" in err for err in errors),
+                msg=f"expected ADR 0012 stale permission count error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/plan/07-security.md:3" in err for err in errors),
+                msg=f"expected 07-security.md stale permission count error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/deck/source/slides/screens.html:6" in err for err in errors),
+                msg=f"expected screens.html stale permission count error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/plan/status.md:5" in err for err in errors),
+                msg=f"expected status.md stale permission count error, got {errors}",
+            )
+
+    def test_missing_rbac_permission_name_in_adr_0012_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "docs/adr/0012-rbac-permissions-and-pqc.md",
+                "# ADR 0012\n\n"
+                "## Decision\n\n"
+                "- Authorization is governed by **3 colon-namespaced permissions**:\n"
+                "  - `catalog:read`, `audit:read`\n",
+            )
+            _, errors = check_doc_sync.check_rbac_permissions(root)
+            self.assertEqual(len(errors), 1, msg=f"unexpected errors: {errors}")
+            self.assertIn("docs/adr/0012-rbac-permissions-and-pqc.md", errors[0])
+            self.assertIn("notifications:manage", errors[0])
+
+    def test_stale_realtime_event_counts_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "docs/adr/0013-realtime-websockets-sharedworker.md",
+                "# ADR 0013\n\n"
+                "## Decision\n\n"
+                "- `EventHub` fans out 3 strongly typed `RealtimeEventKind` variants.\n"
+                "- `RealtimeProvider` handles all 3 event kinds.\n",
+            )
+            _write(
+                root,
+                "docs/plan/status.md",
+                "# Status\n\n"
+                "## Final Verified Workspace Snapshot (`main`, 2026-12-21)\n\n"
+                "| RBAC | **VERIFIED** | **3** granular RBAC permissions, **3** `RealtimeEventKind` variants |\n",
+            )
+            count, errors = check_doc_sync.check_realtime_events(root)
+            self.assertEqual(count, 4)
+            self.assertTrue(
+                any("docs/adr/0013-realtime-websockets-sharedworker.md:5" in err for err in errors),
+                msg=f"expected ADR 0013 line 5 stale event count error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/adr/0013-realtime-websockets-sharedworker.md:6" in err for err in errors),
+                msg=f"expected ADR 0013 line 6 stale event count error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/plan/status.md:5" in err for err in errors),
+                msg=f"expected status.md stale event count error, got {errors}",
+            )
+
+    def test_historical_callouts_and_adr_addenda_are_exempt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "docs/adr/0012-rbac-permissions-and-pqc.md",
+                "# ADR 0012\n\n"
+                "## Decision\n\n"
+                "- Authorization is governed by **3 colon-namespaced permissions**:\n"
+                "  - `catalog:read`, `audit:read`, `notifications:manage`\n\n"
+                "## Implementation Updates (2026-12-14 · Historical Addendum)\n\n"
+                "- `Permission::ALL` expanded to **1** permission, then **2** permissions.\n",
+            )
+            _write(
+                root,
+                "docs/adr/0013-realtime-websockets-sharedworker.md",
+                "# ADR 0013\n\n"
+                "## Decision\n\n"
+                "- `EventHub` fans out 4 strongly typed `RealtimeEventKind` variants.\n\n"
+                "## Implementation Updates (2026-12-13)\n\n"
+                "- Console had 2 event kinds and later expanded from 2 to 3 variants.\n",
+            )
+            _write(
+                root,
+                "docs/plan/status.md",
+                "# Status\n\n"
+                "## Post-P4 Milestone (2026-12-08)\n\n"
+                "> **Historical snapshot (2026-12-08):** 1 colon-namespaced permissions and 2 event kinds.\n\n"
+                "| Scope | Details |\n"
+                "|---|---|\n"
+                "| Server | 2 `RealtimeEventKind` variants and 1 permission |\n\n"
+                "## Final Verified Workspace Snapshot (`main`, 2026-12-21)\n\n"
+                "| Gate | Result | Details |\n"
+                "|---|---|---|\n"
+                "| RBAC & events | **VERIFIED** | **3** granular RBAC permissions, **4** `RealtimeEventKind` variants |\n",
+            )
+            _, perm_errors = check_doc_sync.check_rbac_permissions(root)
+            _, event_errors = check_doc_sync.check_realtime_events(root)
+            self.assertEqual(perm_errors, [], msg=f"unexpected permission errors: {perm_errors}")
+            self.assertEqual(event_errors, [], msg=f"unexpected event errors: {event_errors}")
+
+    def test_stale_synchronous_probe_wording_in_docs_compose_and_openapi_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "crates/unbak-server/README.md",
+                "# unbak-server\n\n"
+                "- **SSRF-hardened synchronous test probes:** runs directly on the server.\n",
+            )
+            _write(
+                root,
+                "deploy/README.md",
+                "# Deploy\n\n"
+                "Enables synchronous connection and sink test probes in local dev.\n",
+            )
+            _write(
+                root,
+                "deploy/docker-compose.yml",
+                "# DEV-ONLY: allow synchronous probes to reach bundled services.\n",
+            )
+            _write(
+                root,
+                "docs/api/openapi.json",
+                '{\n  "summary": "Run a bounded synchronous test probe for a draft source connection",\n'
+                '  "description": "Synchronous test probe concurrency limit reached; retry shortly"\n}\n',
+            )
+            _, errors = check_doc_sync.check_stale_probe_docs(root)
+            self.assertTrue(
+                any("crates/unbak-server/README.md:3" in err for err in errors),
+                msg=f"expected server README stale probe error, got {errors}",
+            )
+            self.assertTrue(
+                any("deploy/README.md:3" in err for err in errors),
+                msg=f"expected deploy README stale probe error, got {errors}",
+            )
+            self.assertTrue(
+                any("deploy/docker-compose.yml:1" in err for err in errors),
+                msg=f"expected docker-compose stale probe error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/api/openapi.json:2" in err for err in errors),
+                msg=f"expected openapi summary stale probe error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/api/openapi.json:3" in err for err in errors),
+                msg=f"expected openapi 429 stale probe error, got {errors}",
+            )
+
+    def test_cargo_package_flag_does_not_trigger_direct_bin_flag_check(self) -> None:
+        doc = (
+            "```bash\n"
+            "cargo bench -p unbak-server --bench list_runs_latency\n"
+            "cargo bench --package unbak-worker --bench deid_pipeline_overlap\n"
+            "```\n"
+        )
+        errors = check_doc_sync.check_cli_flags_in_doc(
+            "docs/DEVELOPMENT.md",
+            doc,
+            {"--listen", "--help", "--version"},
+            {"--server-url", "--help", "--version"},
+        )
+        self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
 
 
 if __name__ == "__main__":
