@@ -97,7 +97,7 @@ if [ "$check_ui" -eq 1 ]; then
     fi
     if ! (cd ui && npm run lint); then
         echo "pre-commit: UI lint check failed." >&2
-        echo "Fix lint errors and re-verify with: (cd ui && npm run lint)" >&2
+        echo "Fix lint errors and warnings and re-verify with: (cd ui && npm run lint)" >&2
         exit 1
     fi
 fi
