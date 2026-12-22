@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify factual sync contracts across CODEOWNERS, UI screen docs, classification labels, RBAC permissions, realtime events, legacy engine terms, and Rust CLI flags."""
+"""Verify factual sync contracts across CODEOWNERS, UI screen docs, classification labels, RBAC permissions, realtime events, legacy engine/crate terms, deploy toolchain pins, and Rust CLI flags."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -52,6 +53,20 @@ BANNED_ENGINE_TERMS: tuple[tuple[re.Pattern[str], str], ...] = (
         "custom recursive-descent Apache Arrow predicate evaluator",
     ),
 )
+HELM_VALUES_REL_PATH = "deploy/helm/unbak/values.yaml"
+BANNED_HELM_VALUES_TERMS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"\biceberg-rust\b", re.IGNORECASE),
+        "unbak's LakeCatalog Iceberg v2 SQL catalog in crates/sink-iceberg",
+    ),
+    (
+        re.compile(r"\bsqlx\b", re.IGNORECASE),
+        "embedded raw SQL migrations in crates/unbak-server/src/sql.rs",
+    ),
+)
+COMPOSE_RUSTUP_TOOLCHAIN_RE = re.compile(
+    r"^\s*(?:-\s*)?RUSTUP_TOOLCHAIN\s*[:=]\s*(?P<raw>.*)$"
+)
 STALE_PROBE_DOC_PATHS = CORE_CLI_DOC_PATHS + (
     "deploy/docker-compose.yml",
     "docs/api/openapi.json",
@@ -80,6 +95,10 @@ EVENT_COUNT_RE = re.compile(
 ADR_ADDENDUM_HEADING_RE = re.compile(r"^##\s+Implementation\s+Updates\b", re.IGNORECASE)
 STATUS_SNAPSHOT_HEADING_RE = re.compile(
     r"^##\s+Final\s+Verified\s+Workspace\s+Snapshot\b", re.IGNORECASE
+)
+JS_STRING_OR_COMMENT_RE = re.compile(
+    r"""(?P<str>'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")|(?P<comment>//[^\n]*|/\*.*?\*/)""",
+    re.DOTALL,
 )
 
 
@@ -791,7 +810,7 @@ def check_realtime_events(repo_root: Path) -> tuple[int, list[str]]:
 
 
 def check_banned_terms(repo_root: Path) -> tuple[int, list[str]]:
-    """Reject superseded engine terms in plan docs, deck slides, and deploy/README.md (excluding docs/adr/)."""
+    """Reject superseded engine terms in plan docs, deck slides, and deploy/README.md (excluding docs/adr/), plus stale crate references in Helm values."""
     target_paths: list[Path] = []
     plan_dir = repo_root / "docs" / "plan"
     if plan_dir.is_dir():
@@ -815,7 +834,94 @@ def check_banned_terms(repo_root: Path) -> tuple[int, list[str]]:
                         f"{rel_path}:{lineno}: superseded engine term '{match.group(0)}' "
                         f"(use {replacement} instead)"
                     )
-    return len(target_paths), errors
+
+    scanned = len(target_paths)
+    helm_values = repo_root / HELM_VALUES_REL_PATH
+    if helm_values.is_file():
+        scanned += 1
+        for lineno, line in enumerate(
+            helm_values.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            for pattern, replacement in BANNED_ENGINE_TERMS:
+                for match in pattern.finditer(line):
+                    errors.append(
+                        f"{HELM_VALUES_REL_PATH}:{lineno}: superseded engine term "
+                        f"'{match.group(0)}' (use {replacement} instead)"
+                    )
+            for pattern, replacement in BANNED_HELM_VALUES_TERMS:
+                for match in pattern.finditer(line):
+                    errors.append(
+                        f"{HELM_VALUES_REL_PATH}:{lineno}: stale crate reference "
+                        f"'{match.group(0)}' (use {replacement} instead)"
+                    )
+
+    return scanned, errors
+
+
+def _parse_yaml_scalar(raw: str) -> str:
+    """Extract a simple scalar value from a YAML value expression, stripping quotes and inline comments."""
+    val = raw.strip()
+    if not val:
+        return ""
+    if val[0] in ("'", '"'):
+        quote = val[0]
+        end = val.find(quote, 1)
+        if end != -1:
+            return val[1:end]
+        return val[1:].strip()
+    if "#" in val:
+        val = val.split("#", 1)[0].strip()
+    return val
+
+
+def check_deploy_toolchain_sync(repo_root: Path) -> tuple[int, list[str]]:
+    """Verify RUSTUP_TOOLCHAIN in deploy/docker-compose.yml matches [toolchain].channel in rust-toolchain.toml."""
+    toolchain_path = repo_root / "rust-toolchain.toml"
+    compose_path = repo_root / "deploy" / "docker-compose.yml"
+
+    if not toolchain_path.is_file():
+        return 0, [f"{toolchain_path}: file does not exist"]
+    if not compose_path.is_file():
+        return 0, [f"{compose_path}: file does not exist"]
+
+    try:
+        toolchain_data = tomllib.loads(toolchain_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        return 0, [f"rust-toolchain.toml: failed to parse TOML ({exc})"]
+
+    toolchain_section = toolchain_data.get("toolchain")
+    expected_channel = (
+        toolchain_section.get("channel")
+        if isinstance(toolchain_section, dict)
+        else None
+    )
+    if not isinstance(expected_channel, str) or not expected_channel.strip():
+        return 0, ["rust-toolchain.toml: missing non-empty [toolchain].channel"]
+    expected_channel = expected_channel.strip()
+
+    errors: list[str] = []
+    checked = 0
+    for lineno, raw_line in enumerate(
+        compose_path.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = COMPOSE_RUSTUP_TOOLCHAIN_RE.match(raw_line)
+        if not match:
+            continue
+        checked += 1
+        actual = _parse_yaml_scalar(match.group("raw"))
+        if actual != expected_channel:
+            errors.append(
+                f"deploy/docker-compose.yml:{lineno}: RUSTUP_TOOLCHAIN is '{actual}' "
+                f"but rust-toolchain.toml pins channel '{expected_channel}'"
+            )
+
+    if checked == 0:
+        errors.append("deploy/docker-compose.yml: missing RUSTUP_TOOLCHAIN entry")
+
+    return checked, errors
 
 
 def parse_clap_long_flags_from_source(
@@ -1022,6 +1128,270 @@ def check_stale_probe_docs(repo_root: Path) -> tuple[int, list[str]]:
     return scanned, errors
 
 
+def _strip_js_comments(source: str) -> str:
+    """Remove JS/TS // and /* ... */ comments while preserving quoted string literals."""
+    return JS_STRING_OR_COMMENT_RE.sub(lambda m: m.group("str") or "", source)
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Remove an unquoted # comment from a single YAML line."""
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or line[idx - 1].isspace():
+                return line[:idx]
+    return line
+
+
+def _extract_markdown_subsection(
+    text: str, heading_re: re.Pattern[str]
+) -> tuple[int, str] | None:
+    """Return (start_line_1based, section_body) for the first Markdown heading matching heading_re."""
+    lines = text.splitlines()
+    start_idx: int | None = None
+    heading_level = 0
+    in_code_block = False
+    for idx, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith("```"):
+            in_code_block = not in_code_block
+            continue
+        if not in_code_block and heading_re.match(line):
+            start_idx = idx + 1
+            heading_level = len(line) - len(line.lstrip("#"))
+            break
+    if start_idx is None:
+        return None
+    body_lines: list[str] = []
+    in_code_block = False
+    for line in lines[start_idx:]:
+        stripped = line.lstrip()
+        if stripped.startswith("```"):
+            in_code_block = not in_code_block
+        elif not in_code_block and stripped.startswith("#"):
+            level = len(stripped) - len(stripped.lstrip("#"))
+            if level <= heading_level and len(stripped) > level and stripped[level] == " ":
+                break
+        body_lines.append(line)
+    return start_idx + 1, "\n".join(body_lines)
+
+
+def _vite_api_proxy_requires_cors_origin(vite_source: str) -> bool:
+    """Return True iff ui/vite.config.ts sets changeOrigin: true and ws: true on the /api proxy."""
+    clean = _strip_js_comments(vite_source)
+    proxy_body = _extract_braced_block(clean, re.compile(r"\bproxy\s*:\s*\{"))
+    if proxy_body is None:
+        return False
+    api_proxy_body = _extract_braced_block(
+        proxy_body, re.compile(r"""['"]/api['"]\s*:\s*\{""")
+    )
+    if api_proxy_body is None:
+        return False
+    has_change_origin = bool(re.search(r"\bchangeOrigin\s*:\s*true\b", api_proxy_body))
+    has_ws = bool(re.search(r"\bws\s*:\s*true\b", api_proxy_body))
+    return has_change_origin and has_ws
+
+
+def _extract_compose_service_block(compose_text: str, service_name: str) -> str | None:
+    """Extract the comment-stripped YAML block for services.<service_name> using stdlib only."""
+    in_services = False
+    service_indent: int | None = None
+    body_lines: list[str] = []
+
+    for raw_line in compose_text.splitlines():
+        clean = _strip_yaml_comment(raw_line).rstrip()
+        if not clean.strip():
+            continue
+        indent = len(clean) - len(clean.lstrip(" "))
+        stripped = clean.strip()
+
+        if not in_services:
+            if indent == 0 and stripped == "services:":
+                in_services = True
+            continue
+
+        if indent == 0:
+            break
+
+        if service_indent is None:
+            if stripped == f"{service_name}:":
+                service_indent = indent
+            continue
+
+        if indent <= service_indent:
+            break
+        body_lines.append(clean)
+
+    return "\n".join(body_lines) if service_indent is not None else None
+
+
+def _compose_service_command_has_flag(service_block: str | None, flag: str) -> bool:
+    """Return True iff the service's YAML command: field includes the given CLI flag."""
+    if not service_block:
+        return False
+    lines = service_block.splitlines()
+    cmd_indent: int | None = None
+    cmd_parts: list[str] = []
+    for line in lines:
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if cmd_indent is None:
+            if stripped.startswith("command:"):
+                cmd_indent = indent
+                rest = stripped[len("command:") :].strip()
+                if rest:
+                    cmd_parts.append(rest)
+            continue
+        if indent <= cmd_indent:
+            break
+        cmd_parts.append(stripped)
+    if not cmd_parts:
+        return False
+    command_text = "\n".join(cmd_parts)
+    flag_re = re.compile(
+        rf"(?:^|[\s\"'\[,-]){re.escape(flag)}(?:=|\s|\"|'|,|\]|$)"
+    )
+    return bool(flag_re.search(command_text))
+
+
+def check_ui_proxy_cors_docs(repo_root: Path) -> tuple[int, list[str]]:
+    """Verify live-server Vite proxy and Docker Compose --cors-origin docs match code/config."""
+    vite_path = repo_root / "ui" / "vite.config.ts"
+    compose_path = repo_root / "deploy" / "docker-compose.yml"
+    ui_readme_path = repo_root / "ui" / "README.md"
+    dev_doc_path = repo_root / "docs" / "DEVELOPMENT.md"
+    deploy_readme_path = repo_root / "deploy" / "README.md"
+
+    errors: list[str] = []
+    if not vite_path.is_file():
+        return 0, [f"{vite_path}: file does not exist"]
+    if not compose_path.is_file():
+        return 0, [f"{compose_path}: file does not exist"]
+
+    doc_files = [
+        ("ui/README.md", ui_readme_path),
+        ("docs/DEVELOPMENT.md", dev_doc_path),
+        ("deploy/README.md", deploy_readme_path),
+    ]
+    checked_docs = 0
+    for rel_path, path in doc_files:
+        if path.is_file():
+            checked_docs += 1
+        else:
+            errors.append(f"{rel_path}: file does not exist")
+    if errors:
+        return checked_docs, errors
+
+    vite_source = vite_path.read_text(encoding="utf-8")
+    compose_source = compose_path.read_text(encoding="utf-8")
+    if not _vite_api_proxy_requires_cors_origin(vite_source):
+        return checked_docs, errors
+
+    ui_readme_text = ui_readme_path.read_text(encoding="utf-8")
+    dev_doc_text = dev_doc_path.read_text(encoding="utf-8")
+    deploy_readme_text = deploy_readme_path.read_text(encoding="utf-8")
+
+    # 1. Native live-server proxy sections must mention --cors-origin
+    ui_scripts = _extract_markdown_section(ui_readme_text, "Scripts")
+    ui_compose_paragraphs: list[str] = []
+    if ui_scripts is None:
+        errors.append("ui/README.md: missing '## Scripts' section")
+    else:
+        _, scripts_body = ui_scripts
+        paragraphs = [p.strip() for p in re.split(r"\n\s*\n", scripts_body) if p.strip()]
+        native_paragraphs = [
+            p for p in paragraphs if "docker-compose.yml" not in p.lower()
+        ]
+        ui_compose_paragraphs = [
+            p for p in paragraphs if "docker-compose.yml" in p.lower()
+        ]
+        if "--cors-origin" not in "\n\n".join(native_paragraphs):
+            errors.append(
+                "ui/README.md: '## Scripts' live-server proxy section must document "
+                "'--cors-origin' because ui/vite.config.ts sets changeOrigin: true and ws: true on /api"
+            )
+
+    dev_ui_section = _extract_markdown_subsection(
+        dev_doc_text, re.compile(r"^###\s+.*\bThe UI\b", re.IGNORECASE)
+    )
+    if dev_ui_section is None:
+        errors.append("docs/DEVELOPMENT.md: missing '### 5.4 The UI' section")
+    elif "--cors-origin" not in dev_ui_section[1]:
+        errors.append(
+            "docs/DEVELOPMENT.md: '### 5.4 The UI' live-server proxy section must document "
+            "'--cors-origin' because ui/vite.config.ts sets changeOrigin: true and ws: true on /api"
+        )
+
+    # 2. Docker Compose --cors-origin status must match deploy/docker-compose.yml
+    server_block = _extract_compose_service_block(compose_source, "unbak-server")
+    ui_block = _extract_compose_service_block(compose_source, "ui")
+    compose_ui_proxies = ui_block is not None and bool(
+        re.search(r"\bVITE_API_PROXY_TARGET\b", ui_block)
+    )
+    if not compose_ui_proxies:
+        return checked_docs, errors
+
+    compose_server_has_cors = _compose_service_command_has_flag(
+        server_block, "--cors-origin"
+    )
+
+    deploy_compose_section = _extract_markdown_subsection(
+        deploy_readme_text, re.compile(r"^##\s+.*Docker Compose", re.IGNORECASE)
+    )
+    dev_compose_section = _extract_markdown_subsection(
+        dev_doc_text,
+        re.compile(r"^####\s+The whole stack in containers\b", re.IGNORECASE),
+    )
+
+    compose_doc_targets: list[tuple[str, str, str | None]] = [
+        (
+            "deploy/README.md",
+            "## 1. Local Development Stack (Docker Compose)",
+            deploy_compose_section[1] if deploy_compose_section is not None else None,
+        ),
+        (
+            "docs/DEVELOPMENT.md",
+            "#### The whole stack in containers",
+            dev_compose_section[1] if dev_compose_section is not None else None,
+        ),
+        (
+            "ui/README.md",
+            "## Scripts (Compose ui profile)",
+            "\n\n".join(ui_compose_paragraphs) if ui_compose_paragraphs else None,
+        ),
+    ]
+
+    for rel_path, section_label, body in compose_doc_targets:
+        if body is None:
+            errors.append(f"{rel_path}: missing '{section_label}' section")
+            continue
+        has_cors_mention = "--cors-origin" in body
+        has_403_mention = bool(re.search(r"\b403\b", body))
+        if not compose_server_has_cors:
+            if not has_cors_mention:
+                errors.append(
+                    f"{rel_path}: '{section_label}' must note that deploy/docker-compose.yml "
+                    "omits '--cors-origin' on unbak-server"
+                )
+            if not has_403_mention:
+                errors.append(
+                    f"{rel_path}: '{section_label}' must note the HTTP 403 WebSocket upgrade "
+                    "caveat while deploy/docker-compose.yml omits '--cors-origin'"
+                )
+        elif has_403_mention:
+            errors.append(
+                f"{rel_path}: '{section_label}' still mentions HTTP 403 even though "
+                "deploy/docker-compose.yml passes '--cors-origin' to unbak-server"
+            )
+
+    return checked_docs, errors
+
+
 def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
     """Run all doc-sync contract checks against repo_root. Returns (stats, errors)."""
     errors: list[str] = []
@@ -1047,8 +1417,14 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
     stale_probe_docs, stale_probe_errors = check_stale_probe_docs(repo_root)
     errors.extend(stale_probe_errors)
 
+    deploy_toolchain_pins, deploy_toolchain_errors = check_deploy_toolchain_sync(repo_root)
+    errors.extend(deploy_toolchain_errors)
+
     server_flags, worker_flags, cli_errors = check_cli_flags(repo_root)
     errors.extend(cli_errors)
+
+    ui_proxy_cors_docs, ui_proxy_cors_errors = check_ui_proxy_cors_docs(repo_root)
+    errors.extend(ui_proxy_cors_errors)
 
     stats = {
         "codeowners_rules": codeowners_rules,
@@ -1058,8 +1434,10 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
         "realtime_events": realtime_events,
         "banned_term_docs": banned_term_docs,
         "stale_probe_docs": stale_probe_docs,
+        "deploy_toolchain_pins": deploy_toolchain_pins,
         "server_flags": server_flags,
         "worker_flags": worker_flags,
+        "ui_proxy_cors_docs": ui_proxy_cors_docs,
     }
     return stats, errors
 
@@ -1090,10 +1468,12 @@ def main(argv: list[str] | None = None) -> int:
         f"{stats['classification_labels']} classification label(s), "
         f"{stats['rbac_permissions']} RBAC permission(s), "
         f"{stats['realtime_events']} realtime event kind(s), "
-        f"{stats['banned_term_docs']} doc file(s) scanned for legacy engine terms, "
+        f"{stats['banned_term_docs']} doc file(s) scanned for legacy engine/crate terms, "
         f"{stats['stale_probe_docs']} file(s) scanned for stale synchronous probe wording, "
+        f"{stats['deploy_toolchain_pins']} deploy toolchain pin(s), "
         f"{stats['server_flags']} server flag(s), "
-        f"{stats['worker_flags']} worker flag(s) verified."
+        f"{stats['worker_flags']} worker flag(s), "
+        f"{stats['ui_proxy_cors_docs']} UI proxy CORS doc(s) verified."
     )
     return 0
 

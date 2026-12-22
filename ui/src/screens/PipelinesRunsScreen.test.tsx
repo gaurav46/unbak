@@ -2098,4 +2098,81 @@ describe('PipelinesRunsScreen', () => {
       screen.queryByRole('region', { name: /bulk schedule actions/i }),
     ).not.toBeInTheDocument();
   });
+
+  it('wires aria-controls and restores focus on Cancel, Escape, and schedule save for pipeline and schedule inline editors', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    // Pipeline edit disclosure: aria-controls matches panel id, Cancel and Escape restore focus.
+    const editPipelineBtn = screen.getByRole('button', {
+      name: /^edit clinical-lowerenv-to-clickhouse$/i,
+    });
+    expect(editPipelineBtn).toHaveAttribute('aria-expanded', 'false');
+    const editPanelId = editPipelineBtn.getAttribute('aria-controls');
+    expect(editPanelId).toBeTruthy();
+
+    await user.click(editPipelineBtn);
+    expect(editPipelineBtn).toHaveAttribute('aria-expanded', 'true');
+    const editForm = screen.getByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(document.getElementById(editPanelId!)).toContainElement(editForm);
+
+    await user.click(within(editForm).getByRole('button', { name: /^cancel$/i }));
+    expect(editPipelineBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editPipelineBtn).toHaveFocus();
+
+    await user.click(editPipelineBtn);
+    await user.keyboard('{Escape}');
+    expect(editPipelineBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editPipelineBtn).toHaveFocus();
+
+    // Schedule edit disclosure on scheduled pipeline: aria-controls matches panel id, Escape restores focus.
+    const editScheduleBtn = screen.getByRole('button', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    expect(editScheduleBtn).toHaveAttribute('aria-expanded', 'false');
+    const schedulePanelId = editScheduleBtn.getAttribute('aria-controls');
+    expect(schedulePanelId).toBeTruthy();
+
+    await user.click(editScheduleBtn);
+    expect(editScheduleBtn).toHaveAttribute('aria-expanded', 'true');
+    const scheduleForm = screen.getByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    expect(document.getElementById(schedulePanelId!)).toContainElement(scheduleForm);
+
+    await user.keyboard('{Escape}');
+    expect(editScheduleBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editScheduleBtn).toHaveFocus();
+
+    // Manual pipeline Add Schedule: saving unmounts Add Schedule and moves focus to a connected control in the row.
+    const addScheduleBtn = screen.getByRole('button', {
+      name: /add schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(addScheduleBtn).toHaveAttribute('aria-expanded', 'false');
+    const addSchedulePanelId = addScheduleBtn.getAttribute('aria-controls');
+    expect(addSchedulePanelId).toBeTruthy();
+
+    await user.click(addScheduleBtn);
+    expect(addScheduleBtn).toHaveAttribute('aria-expanded', 'true');
+    const addScheduleForm = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(document.getElementById(addSchedulePanelId!)).toContainElement(addScheduleForm);
+
+    const cronInput = within(addScheduleForm).getByLabelText(/cron expression/i);
+    await user.type(cronInput, '0 3 * * *');
+    await user.click(within(addScheduleForm).getByRole('button', { name: /save schedule/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('form', { name: /edit schedule for clinical-lowerenv-to-clickhouse/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement?.isConnected).toBe(true);
+  });
 });

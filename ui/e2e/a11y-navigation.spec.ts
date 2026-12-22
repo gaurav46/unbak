@@ -236,7 +236,7 @@ test.describe('Accessibility: skip link, document titles, landmarks, and live an
       .getByRole('link', { name: /policy editor/i })
       .click();
     await page.getByRole('button', { name: /^preview mrn$/i }).click();
-    const drawer = page.getByRole('complementary', { name: /column preview/i });
+    const drawer = page.getByRole('dialog', { name: /column preview/i });
     await expect(drawer).toBeVisible();
     await drawer.getByRole('button', { name: /preview unmasked/i }).click();
 

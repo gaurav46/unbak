@@ -1,10 +1,19 @@
-import { useRef, useState, type FormEvent } from 'react';
+import { useRef, useState, type SubmitEvent } from 'react';
 import { KeyRound, Lock, X } from 'lucide-react';
-import { apiCall, errorMessage } from '../api/client';
+import { errorMessage } from '../api/client';
 import { useCreateKey, useKeyMetadata } from '../api/hooks';
 import type { PqcEncryptedEnvelope, SecretRef } from '../api/types';
+import { acquirePqcChallengeContext } from '../lib/pqcChallenge';
 import { sealSecretForUpload } from '../lib/secretEnvelope';
-import { OutlinedButton, Select, TextInput } from './FormControls';
+import {
+  FormErrorSummary,
+  FormField,
+  OutlinedButton,
+  Select,
+  TextArea,
+  TextInput,
+  focusFieldById,
+} from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
 const SECRET_PURPOSES = [
@@ -45,6 +54,7 @@ export type SecretPurposeValue = (typeof SECRET_PURPOSES)[number]['value'];
 export interface CreateSecretDialogProps {
   open: boolean;
   defaultPurpose?: SecretPurposeValue;
+  allowedPurposes?: readonly SecretPurposeValue[];
   title?: string;
   onClose: () => void;
   onCreated: (secret: SecretRef) => void;
@@ -58,79 +68,98 @@ export interface CreateSecretDialogProps {
 export function CreateSecretDialog({
   open,
   defaultPurpose = 'connection_credential',
+  allowedPurposes,
   title = 'New Envelope-Encrypted Secret',
   onClose,
   onCreated,
 }: CreateSecretDialogProps) {
+  const availablePurposes =
+    allowedPurposes && allowedPurposes.length > 0
+      ? SECRET_PURPOSES.filter((p) => allowedPurposes.includes(p.value))
+      : SECRET_PURPOSES;
+  const effectiveDefaultPurpose = availablePurposes.some((p) => p.value === defaultPurpose)
+    ? defaultPurpose
+    : (availablePurposes[0]?.value ?? defaultPurpose);
+
   const createKey = useCreateKey();
   const keyMetadata = useKeyMetadata(open);
   const activeKekId = keyMetadata.data?.active_kek_id ?? '';
   const [name, setName] = useState('');
-  const [purpose, setPurpose] = useState<string>(defaultPurpose);
-  const [prevSyncKey, setPrevSyncKey] = useState<string>(`${open}:${defaultPurpose}`);
+  const [purpose, setPurpose] = useState<string>(effectiveDefaultPurpose);
+  const [prevSyncKey, setPrevSyncKey] = useState<string>(`${open}:${effectiveDefaultPurpose}`);
   const [kekId, setKekId] = useState('');
   const [kekIdTouched, setKekIdTouched] = useState(false);
   const [secretValue, setSecretValue] = useState('');
   const [sealing, setSealing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<{ name?: string; secretValue?: string }>({});
+  const [serverError, setServerError] = useState<string | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
 
-  const syncKey = `${open}:${defaultPurpose}`;
+  const syncKey = `${open}:${effectiveDefaultPurpose}`;
   if (syncKey !== prevSyncKey) {
     setPrevSyncKey(syncKey);
     if (open) {
-      setPurpose(defaultPurpose);
+      setName('');
+      setPurpose(effectiveDefaultPurpose);
       setKekId('');
       setKekIdTouched(false);
-      setError(null);
+      setSecretValue('');
+      setFieldErrors({});
+      setServerError(null);
     } else {
+      setName('');
       setSecretValue('');
     }
   }
 
   const displayedKekId = kekIdTouched ? kekId : activeKekId;
   const isSubmitting = createKey.isPending || sealing;
-  const selectedMeta = SECRET_PURPOSES.find((p) => p.value === purpose);
+  const selectedMeta = availablePurposes.find((p) => p.value === purpose);
   const isServerGenerated = selectedMeta?.serverGenerated ?? false;
+  const isMultiLineCertificate = purpose === 'backup_cert';
 
   const handleClose = () => {
+    setName('');
     setSecretValue('');
     onClose();
   };
 
-  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     const trimmedName = name.trim();
     const trimmedKek = displayedKekId.trim();
+    const nextFieldErrors: { name?: string; secretValue?: string } = {};
     if (!trimmedName) {
-      setError('Secret name is required.');
-      return;
+      nextFieldErrors.name = 'Secret name is required.';
     }
     if (!isServerGenerated && !secretValue.trim()) {
-      setError('Enter the credential or certificate secret to envelope-encrypt.');
+      nextFieldErrors.secretValue =
+        'Enter the credential or certificate secret to envelope-encrypt.';
+    }
+    if (nextFieldErrors.name || nextFieldErrors.secretValue) {
+      setFieldErrors(nextFieldErrors);
+      setServerError(null);
+      focusFieldById(nextFieldErrors.name ? 'secret-name' : 'secret-value');
       return;
     }
 
-    setError(null);
+    setFieldErrors({});
+    setServerError(null);
     let pqcEncryptedSecret: PqcEncryptedEnvelope | null = null;
 
     if (!isServerGenerated) {
       try {
         setSealing(true);
-        let challengeRes = await apiCall('post', '/crypto/pqc-challenge');
-        const pqcKeys = await apiCall('get', '/crypto/pqc-keys');
-        if (pqcKeys.credential_kem.key_id !== challengeRes.key_id) {
-          challengeRes = await apiCall('post', '/crypto/pqc-challenge');
-        }
+        const { kemKey, challenges } = await acquirePqcChallengeContext();
         pqcEncryptedSecret = await sealSecretForUpload(
-          pqcKeys.credential_kem,
+          kemKey,
           trimmedName,
           purpose,
-          challengeRes.challenge,
+          challenges[0]!.challenge,
           secretValue,
         );
       } catch (err) {
-        setError(errorMessage(err));
+        setServerError(errorMessage(err));
         return;
       } finally {
         setSealing(false);
@@ -150,10 +179,11 @@ export function CreateSecretDialog({
         onSuccess: (created) => {
           setName('');
           setSecretValue('');
-          setError(null);
+          setFieldErrors({});
+          setServerError(null);
           onCreated(created);
         },
-        onError: (err) => setError(errorMessage(err)),
+        onError: (err) => setServerError(errorMessage(err)),
       },
     );
   };
@@ -185,31 +215,36 @@ export function CreateSecretDialog({
       </div>
 
       <form
+        noValidate
         onSubmit={(e) => void handleSubmit(e)}
         aria-label="Create envelope-encrypted key or secret"
         className="space-y-3.5 px-5 py-4"
       >
-        <div>
-          <label htmlFor="secret-name" className="block text-xs font-medium text-slate-700">
-            Secret Name
-          </label>
-          <TextInput
-            ref={nameInputRef}
-            id="secret-name"
-            type="text"
-            required
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder={
-              isServerGenerated
-                ? 'e.g. clinical-token-key'
-                : purpose === 'webhook_signing'
-                  ? 'e.g. pagerduty-hmac-secret'
-                  : 'e.g. s3-clinical-backups-cred'
-            }
-            className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-          />
-        </div>
+        <FormField id="secret-name" label="Secret Name" error={fieldErrors.name}>
+          {(controlProps) => (
+            <TextInput
+              ref={nameInputRef}
+              {...controlProps}
+              type="text"
+              required
+              value={name}
+              onChange={(e) => {
+                setName(e.target.value);
+                if (fieldErrors.name) {
+                  setFieldErrors((prev) => ({ ...prev, name: undefined }));
+                }
+              }}
+              placeholder={
+                isServerGenerated
+                  ? 'e.g. clinical-token-key'
+                  : purpose === 'webhook_signing'
+                    ? 'e.g. pagerduty-hmac-secret'
+                    : 'e.g. s3-clinical-backups-cred'
+              }
+              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+            />
+          )}
+        </FormField>
 
         <div>
           <label htmlFor="secret-purpose" className="block text-xs font-medium text-slate-700">
@@ -220,11 +255,12 @@ export function CreateSecretDialog({
             value={purpose}
             onChange={(e) => {
               setPurpose(e.target.value);
-              setError(null);
+              setFieldErrors({});
+              setServerError(null);
             }}
             className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
           >
-            {SECRET_PURPOSES.map((p) => (
+            {availablePurposes.map((p) => (
               <option key={p.value} value={p.value}>
                 {p.label}
               </option>
@@ -268,36 +304,60 @@ export function CreateSecretDialog({
             (AES-256-GCM). Plaintext is never returned.
           </p>
         ) : (
-          <div>
-            <label htmlFor="secret-value" className="block text-xs font-medium text-slate-700">
-              Secret Value (write-only)
-            </label>
-            <TextInput
-              id="secret-value"
-              type="password"
-              autoComplete="new-password"
-              required
-              value={secretValue}
-              onChange={(e) => setSecretValue(e.target.value)}
-              placeholder={
-                purpose === 'webhook_signing'
-                  ? 'Shared HMAC-SHA256 signing secret'
-                  : 'Password, access key, or certificate secret'
-              }
-              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-            />
-            <p className="mt-1 flex items-center gap-1 text-[11px] text-slate-500">
-              <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
-              Envelope-encrypted before storage (ADR 0008); plaintext is never shown again.
-            </p>
-          </div>
+          <FormField
+            id="secret-value"
+            label="Secret Value (write-only)"
+            hint={
+              <span className="flex items-center gap-1">
+                <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
+                Envelope-encrypted before storage (ADR 0008); plaintext is never shown again.
+              </span>
+            }
+            error={fieldErrors.secretValue}
+          >
+            {(controlProps) =>
+              isMultiLineCertificate ? (
+                <TextArea
+                  {...controlProps}
+                  rows={5}
+                  required
+                  spellCheck={false}
+                  value={secretValue}
+                  onChange={(e) => {
+                    setSecretValue(e.target.value);
+                    if (fieldErrors.secretValue) {
+                      setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
+                    }
+                  }}
+                  placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs font-mono"
+                />
+              ) : (
+                <TextInput
+                  {...controlProps}
+                  type="password"
+                  autoComplete="new-password"
+                  required
+                  value={secretValue}
+                  onChange={(e) => {
+                    setSecretValue(e.target.value);
+                    if (fieldErrors.secretValue) {
+                      setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
+                    }
+                  }}
+                  placeholder={
+                    purpose === 'webhook_signing'
+                      ? 'Shared HMAC-SHA256 signing secret'
+                      : 'Password, access key, or certificate secret'
+                  }
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                />
+              )
+            }
+          </FormField>
         )}
 
-        {error && (
-          <div role="alert" className="text-xs text-rose-700">
-            {error}
-          </div>
-        )}
+        <FormErrorSummary error={serverError} />
 
         <div className="flex justify-end gap-2 pt-1">
           <OutlinedButton

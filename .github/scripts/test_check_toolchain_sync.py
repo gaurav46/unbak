@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""Unit tests for .github/scripts/check_toolchain_sync.py."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+SCRIPT_PATH = SCRIPT_DIR / "check_toolchain_sync.py"
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import check_toolchain_sync  # noqa: E402
+
+SAMPLE_DIGEST = "sha256:" + ("a" * 64)
+
+
+def _write_repo_fixture(
+    root: Path,
+    *,
+    toolchain_channel: str = "1.100.0",
+    cargo_rust_version: str = "1.100.0",
+    dockerfile_rust_version: str = "1.100.0",
+    compose_build_version: str = "1.100.0",
+    compose_server_version: str = "1.100.0",
+    compose_rustup_toolchain: str = "1.100.0",
+    compose_env_as_list: bool = False,
+    ci_toolchain: str | None = "1.100.0",
+    nightly_toolchain: str = "1.100.0",
+    release_toolchain: str = "1.100.0",
+    migrations: tuple[str, ...] = ("0001_initial.up.sql", "0002_extra.up.sql"),
+    mounted_migrations: tuple[str, ...] | None = None,
+) -> None:
+    (root / "rust-toolchain.toml").write_text(
+        "[toolchain]\n"
+        f'channel = "{toolchain_channel}"\n'
+        'components = ["rustfmt", "clippy"]\n'
+        'profile = "minimal"\n',
+        encoding="utf-8",
+    )
+    (root / "Cargo.toml").write_text(
+        "[workspace]\n"
+        'members = []\n\n'
+        "[workspace.package]\n"
+        'version = "0.1.0"\n'
+        f'rust-version = "{cargo_rust_version}"\n',
+        encoding="utf-8",
+    )
+    (root / "Dockerfile").write_text(
+        f"ARG RUST_IMAGE=rust:{dockerfile_rust_version}-bookworm@{SAMPLE_DIGEST}\n"
+        "FROM ${RUST_IMAGE} AS build\n",
+        encoding="utf-8",
+    )
+
+    migrations_dir = root / "migrations"
+    migrations_dir.mkdir(parents=True, exist_ok=True)
+    for name in migrations:
+        (migrations_dir / name).write_text("-- up\n", encoding="utf-8")
+
+    mounted = migrations if mounted_migrations is None else mounted_migrations
+    volume_lines = ["      - postgres_data:/var/lib/postgresql"]
+    for name in mounted:
+        volume_lines.append(
+            f"      - ../migrations/{name}:/docker-entrypoint-initdb.d/{name}:ro"
+        )
+
+    if compose_env_as_list:
+        env_block = (
+            "    environment:\n"
+            f'      - "RUSTUP_TOOLCHAIN={compose_rustup_toolchain}"\n'
+        )
+    else:
+        env_block = (
+            "    environment:\n"
+            f'      RUSTUP_TOOLCHAIN: "{compose_rustup_toolchain}"\n'
+        )
+
+    deploy_dir = root / "deploy"
+    deploy_dir.mkdir(parents=True, exist_ok=True)
+    (deploy_dir / "docker-compose.yml").write_text(
+        "services:\n"
+        "  postgres:\n"
+        f"    image: postgres:19-alpine@{SAMPLE_DIGEST}\n"
+        "    volumes:\n"
+        + "\n".join(volume_lines)
+        + "\n"
+        "  unbak-build:\n"
+        f"    image: rust:{compose_build_version}-bookworm@{SAMPLE_DIGEST}\n"
+        + env_block
+        + "  unbak-server:\n"
+        f"    image: rust:{compose_server_version}-bookworm@{SAMPLE_DIGEST}\n",
+        encoding="utf-8",
+    )
+
+    wf_dir = root / ".github" / "workflows"
+    wf_dir.mkdir(parents=True, exist_ok=True)
+
+    ci_with_block = (
+        f"        with:\n          toolchain: {ci_toolchain}\n"
+        if ci_toolchain is not None
+        else ""
+    )
+    (wf_dir / "ci.yml").write_text(
+        "name: CI\n"
+        "jobs:\n"
+        "  rust:\n"
+        "    steps:\n"
+        "      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31\n"
+        f"{ci_with_block}"
+        "  fuzz:\n"
+        "    steps:\n"
+        "      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31\n"
+        "        with:\n"
+        "          toolchain: nightly\n",
+        encoding="utf-8",
+    )
+    (wf_dir / "nightly.yml").write_text(
+        "name: Nightly\n"
+        "jobs:\n"
+        "  integration-full:\n"
+        "    steps:\n"
+        "      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31\n"
+        "        with:\n"
+        f"          toolchain: {nightly_toolchain}\n"
+        "  fuzz-long:\n"
+        "    steps:\n"
+        "      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31\n"
+        "        with:\n"
+        "          toolchain: nightly-2026-01-01\n",
+        encoding="utf-8",
+    )
+    (wf_dir / "release.yml").write_text(
+        "name: Release\n"
+        "jobs:\n"
+        "  build-binaries:\n"
+        "    steps:\n"
+        "      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31\n"
+        "        with:\n"
+        f"          toolchain: {release_toolchain}\n",
+        encoding="utf-8",
+    )
+
+
+class CheckToolchainSyncTest(unittest.TestCase):
+    def test_repo_passes(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
+        self.assertIn("Toolchain sync check passed", proc.stdout)
+
+    def test_valid_fixture_passes_with_dict_and_list_env(self) -> None:
+        for env_as_list in (False, True):
+            with self.subTest(env_as_list=env_as_list):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    _write_repo_fixture(root, compose_env_as_list=env_as_list)
+                    expected, pins, migrations, errors = (
+                        check_toolchain_sync.check_toolchain_sync(root)
+                    )
+                    self.assertEqual(expected, "1.100.0")
+                    self.assertEqual(errors, [])
+                    self.assertGreaterEqual(pins, 8)
+                    self.assertEqual(migrations, 2)
+
+    def test_cargo_rust_version_drift_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(root, cargo_rust_version="1.99.0")
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertTrue(
+                any("Cargo.toml" in e and "1.99.0" in e for e in errors),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_dockerfile_rust_image_drift_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(root, dockerfile_rust_version="1.100.1")
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertTrue(
+                any("Dockerfile" in e and "1.100.1" in e for e in errors),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_compose_service_image_drift_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(root, compose_server_version="1.100.1")
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertTrue(
+                any(
+                    "deploy/docker-compose.yml" in e
+                    and "unbak-server" in e
+                    and "1.100.1" in e
+                    for e in errors
+                ),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_compose_rustup_toolchain_drift_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(root, compose_rustup_toolchain="1.99.0")
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertTrue(
+                any(
+                    "deploy/docker-compose.yml" in e
+                    and "RUSTUP_TOOLCHAIN" in e
+                    and "1.99.0" in e
+                    for e in errors
+                ),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_workflow_drift_fails_for_each_workflow(self) -> None:
+        cases = (
+            ("ci.yml", {"ci_toolchain": "1.100.1"}),
+            ("nightly.yml", {"nightly_toolchain": "1.100.1"}),
+            ("release.yml", {"release_toolchain": "1.100.1"}),
+        )
+        for wf_name, kwargs in cases:
+            with self.subTest(workflow=wf_name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    _write_repo_fixture(root, **kwargs)
+                    _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+                    self.assertTrue(
+                        any(wf_name in e and "1.100.1" in e for e in errors),
+                        msg=f"unexpected errors: {errors}",
+                    )
+
+    def test_workflow_missing_toolchain_pin_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(root, ci_toolchain=None)
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertTrue(
+                any("ci.yml" in e and "missing pinned" in e for e in errors),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_missing_migration_mount_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(
+                root,
+                migrations=("0001_initial.up.sql", "0002_extra.up.sql"),
+                mounted_migrations=("0001_initial.up.sql",),
+            )
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertTrue(
+                any("missing mount" in e and "0002_extra.up.sql" in e for e in errors),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_stale_migration_mount_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(
+                root,
+                migrations=("0001_initial.up.sql",),
+                mounted_migrations=("0001_initial.up.sql", "0099_removed.up.sql"),
+            )
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertTrue(
+                any("stale mount" in e and "0099_removed.up.sql" in e for e in errors),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_cli_exits_nonzero_on_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(root, dockerfile_rust_version="1.99.0")
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("ERROR:", proc.stderr)
+            self.assertIn("Dockerfile", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

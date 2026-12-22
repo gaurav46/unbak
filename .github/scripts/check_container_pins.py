@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Verify that every external container image reference is pinned to a tag and @sha256 digest."""
+"""Verify that every external container image reference is pinned to a tag and @sha256 digest,
+and that Rust container image tags and RUSTUP_TOOLCHAIN match rust-toolchain.toml when in scope."""
 
 from __future__ import annotations
 
+import argparse
 import re
 import shlex
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +19,7 @@ DEFAULT_TARGETS = [
     REPO_ROOT / "Dockerfile",
     REPO_ROOT / "deploy" / "docker-compose.yml",
 ]
+DEFAULT_TOOLCHAIN_FILE = REPO_ROOT / "rust-toolchain.toml"
 
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 PARSER_DIRECTIVE_RE = re.compile(r"^\s*#\s*[a-zA-Z0-9_-]+\s*=")
@@ -90,6 +94,58 @@ def validate_image_ref(ref: str) -> str | None:
     return None
 
 
+def parse_image_repo_and_tag(ref: str) -> tuple[str, str] | None:
+    """Extract (repo_name, tag) from an image reference, stripping any registry prefix and @digest."""
+    cleaned = ref.strip()
+    if not cleaned:
+        return None
+    name_and_tag = cleaned.split("@", 1)[0]
+    last_segment = name_and_tag.rsplit("/", 1)[-1]
+    if ":" not in last_segment:
+        return None
+    repo_name, tag = last_segment.split(":", 1)
+    if not repo_name or not tag:
+        return None
+    return repo_name, tag
+
+
+def read_rust_toolchain_channel(path: Path) -> tuple[str | None, list[str]]:
+    """Read toolchain.channel from a rust-toolchain.toml file."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+        doc = tomllib.loads(raw)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        return None, [f"{path}: failed to read rust-toolchain.toml: {exc}"]
+
+    toolchain = doc.get("toolchain")
+    if not isinstance(toolchain, dict):
+        return None, [f"{path}: missing [toolchain] table in rust-toolchain.toml"]
+
+    channel = toolchain.get("channel")
+    if not isinstance(channel, str) or not channel.strip():
+        return None, [f"{path}: missing non-empty toolchain.channel in rust-toolchain.toml"]
+
+    return channel.strip(), []
+
+
+def _extract_compose_env_var(env: Any, name: str) -> tuple[bool, Any]:
+    """Return (found, value) for an environment variable in a Compose mapping or list."""
+    if isinstance(env, dict):
+        if name in env:
+            return True, env[name]
+        return False, None
+    if isinstance(env, list):
+        prefix = f"{name}="
+        for entry in env:
+            if not isinstance(entry, str):
+                continue
+            if entry == name:
+                return True, None
+            if entry.startswith(prefix):
+                return True, entry[len(prefix) :]
+    return False, None
+
+
 def expand_args(expr: str, args: dict[str, str | None]) -> tuple[str, list[str]]:
     """Expand $VAR / ${VAR} / ${VAR:-default} references against global ARG defaults."""
     missing: list[str] = []
@@ -141,8 +197,10 @@ def _iter_dockerfile_instructions(lines: list[str]) -> list[tuple[int, str]]:
     return instructions
 
 
-def check_dockerfile(path: Path) -> tuple[int, list[str]]:
-    """Validate # syntax directives, global ARG-backed FROM defaults, and external FROM stages."""
+def check_dockerfile(
+    path: Path, expected_rust_channel: str | None = None
+) -> tuple[int, list[str]]:
+    """Validate # syntax directives, global ARG-backed FROM defaults, external FROM stages, and Rust parity."""
     try:
         raw = path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -232,11 +290,37 @@ def check_dockerfile(path: Path) -> tuple[int, list[str]]:
         if stage_alias:
             stages.add(stage_alias.lower())
 
+    if expected_rust_channel is not None:
+        if "RUST_IMAGE" not in global_args:
+            errors.append(
+                f"{path}: missing global ARG RUST_IMAGE "
+                f"(required to verify parity with rust-toolchain.toml channel '{expected_rust_channel}')"
+            )
+        else:
+            rust_image = global_args["RUST_IMAGE"]
+            if rust_image is None:
+                errors.append(
+                    f"{path}: global ARG RUST_IMAGE has no resolved default value "
+                    f"(required to verify parity with rust-toolchain.toml channel '{expected_rust_channel}')"
+                )
+            else:
+                parsed = parse_image_repo_and_tag(rust_image)
+                if parsed is not None:
+                    repo_name, tag = parsed
+                    if repo_name != "rust" or not tag.startswith(f"{expected_rust_channel}-"):
+                        errors.append(
+                            f"{path}: ARG RUST_IMAGE '{rust_image}' tag '{tag}' does not match "
+                            f"rust-toolchain.toml channel '{expected_rust_channel}' "
+                            f"(expected 'rust:{expected_rust_channel}-...')"
+                        )
+
     return ref_count, errors
 
 
-def check_compose_file(path: Path) -> tuple[int, list[str]]:
-    """Validate services.*.image entries in a Docker Compose YAML file."""
+def check_compose_file(
+    path: Path, expected_rust_channel: str | None = None
+) -> tuple[int, list[str]]:
+    """Validate services.*.image entries and Rust toolchain parity in a Docker Compose YAML file."""
     try:
         raw = path.read_text(encoding="utf-8")
         doc = yaml.safe_load(raw)
@@ -269,28 +353,97 @@ def check_compose_file(path: Path) -> tuple[int, list[str]]:
         err = validate_image_ref(image)
         if err:
             errors.append(f"{path}: service '{service_name}': {err}")
+        elif expected_rust_channel is not None:
+            parsed = parse_image_repo_and_tag(image)
+            if parsed is not None:
+                repo_name, tag = parsed
+                if repo_name == "rust" and not tag.startswith(f"{expected_rust_channel}-"):
+                    errors.append(
+                        f"{path}: service '{service_name}' image '{image}' tag '{tag}' does not match "
+                        f"rust-toolchain.toml channel '{expected_rust_channel}' "
+                        f"(expected tag starting with '{expected_rust_channel}-')"
+                    )
+
+    if expected_rust_channel is not None:
+        build_svc = services.get("unbak-build")
+        if not isinstance(build_svc, dict):
+            errors.append(
+                f"{path}: missing 'unbak-build' service "
+                f"(required to verify RUSTUP_TOOLCHAIN parity with rust-toolchain.toml channel '{expected_rust_channel}')"
+            )
+        else:
+            found, actual_toolchain = _extract_compose_env_var(
+                build_svc.get("environment"), "RUSTUP_TOOLCHAIN"
+            )
+            if not found:
+                errors.append(
+                    f"{path}: service 'unbak-build' is missing environment variable RUSTUP_TOOLCHAIN "
+                    f"(expected '{expected_rust_channel}' to match rust-toolchain.toml)"
+                )
+            elif actual_toolchain != expected_rust_channel:
+                errors.append(
+                    f"{path}: service 'unbak-build' environment RUSTUP_TOOLCHAIN={actual_toolchain!r} "
+                    f"does not match rust-toolchain.toml channel '{expected_rust_channel}'"
+                )
 
     return ref_count, errors
 
 
-def check_paths(paths: list[Path]) -> tuple[int, int, list[str]]:
+def check_paths(
+    paths: list[Path], toolchain_file: Path | None = None
+) -> tuple[int, int, list[str]]:
     """Validate all Dockerfile and Compose files under the given paths."""
     files, errors = collect_container_files(paths)
+    expected_rust_channel: str | None = None
+    if toolchain_file is not None:
+        expected_rust_channel, toolchain_errors = read_rust_toolchain_channel(toolchain_file)
+        errors.extend(toolchain_errors)
+
     total_refs = 0
     for target in files:
         if is_compose_file(target):
-            ref_count, file_errors = check_compose_file(target)
+            ref_count, file_errors = check_compose_file(
+                target, expected_rust_channel=expected_rust_channel
+            )
         else:
-            ref_count, file_errors = check_dockerfile(target)
+            ref_count, file_errors = check_dockerfile(
+                target, expected_rust_channel=expected_rust_channel
+            )
         total_refs += ref_count
         errors.extend(file_errors)
     return len(files), total_refs, errors
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else argv
-    targets = [Path(arg) for arg in args] if args else DEFAULT_TARGETS
-    file_count, ref_count, errors = check_paths(targets)
+    parser = argparse.ArgumentParser(
+        description=(
+            "Verify container image @sha256 digest pins and Rust toolchain parity "
+            "with rust-toolchain.toml."
+        )
+    )
+    parser.add_argument(
+        "--toolchain-file",
+        type=Path,
+        default=None,
+        help="Path to rust-toolchain.toml for Rust image/RUSTUP_TOOLCHAIN parity checks.",
+    )
+    parser.add_argument(
+        "targets",
+        nargs="*",
+        help="Dockerfile or Compose file/directory paths to validate (defaults to repo files).",
+    )
+    parsed = parser.parse_args(argv)
+
+    if parsed.targets:
+        targets = [Path(arg) for arg in parsed.targets]
+        toolchain_file = parsed.toolchain_file
+    else:
+        targets = DEFAULT_TARGETS
+        toolchain_file = (
+            parsed.toolchain_file if parsed.toolchain_file is not None else DEFAULT_TOOLCHAIN_FILE
+        )
+
+    file_count, ref_count, errors = check_paths(targets, toolchain_file=toolchain_file)
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed guardrail checking tracked files and PR commit messages for internal terms."""
+"""Fail-closed guardrail checking tracked files and commit messages for internal terms."""
 
 from __future__ import annotations
 
@@ -40,10 +40,11 @@ def _check_files(terms: str, cwd: Path | None = None) -> bool:
 
 
 def _check_commit_messages(terms: str, base: str, cwd: Path | None = None) -> bool:
-    """Scan commit messages in BASE..HEAD with git log and grep. Return True iff clean."""
+    """Scan commit messages in BASE..HEAD (or HEAD if BASE is empty). Return True iff clean."""
+    rev_range = f"{base}..HEAD" if base else "HEAD"
     try:
         log_proc = subprocess.run(
-            ["git", "log", "--format=%B", f"{base}..HEAD"],
+            ["git", "log", "--format=%B", rev_range],
             cwd=cwd,
             capture_output=True,
             check=False,
@@ -72,7 +73,7 @@ def _check_commit_messages(terms: str, base: str, cwd: Path | None = None) -> bo
         return False
 
     if grep_proc.returncode == 0:
-        print("::error::Internal names found in a commit message of this PR")
+        print("::error::Internal names found in a commit message")
         return False
     if grep_proc.returncode == 1:
         return True
@@ -95,7 +96,7 @@ def check_internal_terms(
         return 0
 
     files_clean = _check_files(terms, cwd=cwd)
-    commits_clean = _check_commit_messages(terms, base, cwd=cwd) if base else True
+    commits_clean = _check_commit_messages(terms, base, cwd=cwd)
     return 0 if (files_clean and commits_clean) else 1
 
 

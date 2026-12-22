@@ -18,7 +18,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  lazy,
   Suspense,
   useCallback,
   useEffect,
@@ -30,16 +29,20 @@ import {
 } from 'react';
 import { useSchemaChanges } from '../api/hooks';
 import { CountBadge } from './CountBadge';
+import { restoreFocusOrFallback } from './LiveStatusRegion';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { UserAvatar } from './UserAvatar';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
+import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 import { canAccessScreen } from '../lib/screenAccess';
 import { getScreenMeta, NAV_SCREEN_META, type ScreenId, type ScreenMeta } from '../lib/screenMeta';
+import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 
-const ChangePasswordDialog = lazy(() =>
-  import('./ChangePasswordDialog').then((m) => ({ default: m.ChangePasswordDialog })),
+const ChangePasswordDialog = lazyWithRetry(
+  () => import('./ChangePasswordDialog').then((m) => ({ default: m.ChangePasswordDialog })),
+  { id: 'change-password-dialog' },
 );
 
 export { getScreenMeta, type ScreenId, type ScreenMeta };
@@ -138,7 +141,33 @@ export function AppShell({
   const mobileMenuPanelRef = useRef<HTMLDivElement | null>(null);
 
   const [changePasswordOpen, setChangePasswordOpen] = useState(false);
+  const [changePasswordOrigin, setChangePasswordOrigin] = useState<'desktop' | 'mobile' | null>(
+    null,
+  );
   const [passwordNotice, setPasswordNotice] = useState<string | null>(null);
+  const wasPasswordNoticeVisibleRef = useRef(false);
+  const pendingPasswordNoticeFocusRef = useRef(false);
+
+  useEffect(() => {
+    const wasVisible = wasPasswordNoticeVisibleRef.current;
+    const isVisible = passwordNotice !== null;
+    wasPasswordNoticeVisibleRef.current = isVisible;
+
+    if (wasVisible && !isVisible) {
+      const shouldRestore = pendingPasswordNoticeFocusRef.current;
+      pendingPasswordNoticeFocusRef.current = false;
+      const active = document.activeElement;
+      if (shouldRestore && (active === null || active === document.body)) {
+        restoreFocusOrFallback(mainRef);
+      }
+    }
+  }, [passwordNotice]);
+
+  useEffect(() => {
+    if (!changePasswordOpen) {
+      ChangePasswordDialog.resetIfFailed();
+    }
+  }, [changePasswordOpen]);
 
   useEffect(() => {
     if (!passwordNotice) return;
@@ -146,47 +175,22 @@ export function AppShell({
     return () => clearTimeout(timer);
   }, [passwordNotice]);
 
-  useEffect(() => {
-    if (!desktopMenuOpen) return;
-
-    const items = getDesktopMenuItems();
-    if (items.length > 0) {
-      const target = desktopFocusTargetRef.current === 'last' ? items[items.length - 1] : items[0];
-      target?.focus();
-    } else {
-      desktopMenuPanelRef.current?.focus();
-    }
-
-    const handlePointerDown = (ev: globalThis.MouseEvent) => {
-      if (
-        desktopMenuContainerRef.current &&
-        !desktopMenuContainerRef.current.contains(ev.target as Node)
-      ) {
-        setDesktopMenuOpen(false);
+  useDismissiblePopover({
+    open: desktopMenuOpen,
+    onDismiss: () => setDesktopMenuOpen(false),
+    containerRef: desktopMenuContainerRef,
+    triggerRef: desktopMenuButtonRef,
+    onOpenFocus: () => {
+      const items = getDesktopMenuItems();
+      if (items.length > 0) {
+        const target =
+          desktopFocusTargetRef.current === 'last' ? items[items.length - 1] : items[0];
+        target?.focus();
+      } else {
+        desktopMenuPanelRef.current?.focus();
       }
-    };
-    const handleKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        setDesktopMenuOpen(false);
-        desktopMenuButtonRef.current?.focus();
-      }
-    };
-    const handleFocusIn = (ev: FocusEvent) => {
-      const target = ev.target;
-      if (!(target instanceof Node)) return;
-      if (desktopMenuContainerRef.current && !desktopMenuContainerRef.current.contains(target)) {
-        setDesktopMenuOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    document.addEventListener('focusin', handleFocusIn);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-      document.removeEventListener('focusin', handleFocusIn);
-    };
-  }, [desktopMenuOpen, getDesktopMenuItems]);
+    },
+  });
 
   const handleDesktopTriggerKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
     if (event.key === 'ArrowDown') {
@@ -287,44 +291,16 @@ export function AppShell({
     };
   }, [updateNavScrollCue]);
 
-  useEffect(() => {
-    if (!mobileMenuOpen) return;
-    mobileMenuPanelRef.current?.focus();
-
-    const handlePointerDown = (ev: globalThis.MouseEvent) => {
-      if (
-        mobileMenuContainerRef.current &&
-        !mobileMenuContainerRef.current.contains(ev.target as Node)
-      ) {
-        setMobileMenuOpen(false);
-      }
-    };
-    const handleKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        setMobileMenuOpen(false);
-        mobileMenuButtonRef.current?.focus();
-      }
-    };
-    const handleFocusIn = (ev: FocusEvent) => {
-      const target = ev.target;
-      if (!(target instanceof Node)) return;
-      if (
-        mobileMenuPanelRef.current &&
-        !mobileMenuPanelRef.current.contains(target) &&
-        !mobileMenuButtonRef.current?.contains(target)
-      ) {
-        setMobileMenuOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    document.addEventListener('focusin', handleFocusIn);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-      document.removeEventListener('focusin', handleFocusIn);
-    };
-  }, [mobileMenuOpen]);
+  useDismissiblePopover({
+    open: mobileMenuOpen,
+    onDismiss: () => setMobileMenuOpen(false),
+    containerRef: mobileMenuContainerRef,
+    triggerRef: mobileMenuButtonRef,
+    focusContainRefs: [mobileMenuPanelRef, mobileMenuButtonRef],
+    onOpenFocus: () => {
+      mobileMenuPanelRef.current?.focus();
+    },
+  });
 
   useLayoutEffect(() => {
     const header = headerRef.current;
@@ -407,6 +383,7 @@ export function AppShell({
             <nav
               ref={navRef}
               aria-label="Primary navigation"
+              // eslint-disable-next-line no-restricted-syntax -- Primary navigation contains focusable <a> links for every tab, so keyboard users can scroll items into view without making <nav> itself tabbable.
               className="flex lg:flex-col min-w-0 flex-1 lg:flex-none gap-1 lg:gap-2 overflow-x-auto overscroll-x-contain scroll-px-10 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
             >
               {NAV_ITEMS.map((item) => {
@@ -618,6 +595,7 @@ export function AppShell({
                           role="menuitem"
                           onClick={() => {
                             setDesktopMenuOpen(false);
+                            setChangePasswordOrigin('desktop');
                             setChangePasswordOpen(true);
                           }}
                           className="w-full inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-medium text-on-surface hover:bg-surface-container whitespace-nowrap"
@@ -734,6 +712,7 @@ export function AppShell({
                         type="button"
                         onClick={() => {
                           setMobileMenuOpen(false);
+                          setChangePasswordOrigin('mobile');
                           setChangePasswordOpen(true);
                         }}
                         className="w-full inline-flex h-10 items-center gap-2 rounded-lg px-2.5 text-xs font-medium text-on-surface hover:bg-surface-container whitespace-nowrap"
@@ -778,7 +757,10 @@ export function AppShell({
               <button
                 type="button"
                 aria-label="Dismiss notification"
-                onClick={() => setPasswordNotice(null)}
+                onClick={() => {
+                  pendingPasswordNoticeFocusRef.current = true;
+                  setPasswordNotice(null);
+                }}
                 className="p-1 rounded-md text-emerald-700 hover:bg-emerald-100"
               >
                 <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -793,7 +775,17 @@ export function AppShell({
         <Suspense fallback={null}>
           <ChangePasswordDialog
             open={true}
-            onClose={() => setChangePasswordOpen(false)}
+            returnFocusRef={
+              changePasswordOrigin === 'mobile'
+                ? mobileMenuButtonRef
+                : changePasswordOrigin === 'desktop'
+                  ? desktopMenuButtonRef
+                  : undefined
+            }
+            onClose={() => {
+              setChangePasswordOpen(false);
+              setChangePasswordOrigin(null);
+            }}
             onSuccess={({ revokedSessions, revokedApiTokens, revokeApiTokensRequested }) => {
               const otherCount = Math.max(0, revokedSessions - 1);
               const sessionSummary =

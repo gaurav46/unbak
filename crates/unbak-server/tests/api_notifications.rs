@@ -479,9 +479,26 @@ async fn terminal_partition_failure_emits_run_failed_event() {
 
 #[tokio::test]
 async fn notification_channels_reject_non_webhook_signing_secret_purposes() {
-    let (app, _store, _events) = setup_app().await;
-    let admin_tok = login(&app, "admin.notif", "test-pass-123").await;
-    let op_tok = login(&app, "operator.notif", "test-pass-123").await;
+    let store = Arc::new(InMemoryStore::new());
+    let ephemeral_pw = format!("ephemeral-{}", Uuid::new_v4());
+    for (username, role) in [
+        ("admin.notif.purpose", Role::Admin),
+        ("operator.notif.purpose", Role::Operator),
+    ] {
+        store
+            .create_user(NewUser {
+                username: username.to_owned(),
+                display_name: username.to_owned(),
+                password_hash: hash_password(&secret_string(&ephemeral_pw)).expect("hash"),
+                roles: vec![role],
+            })
+            .await
+            .expect("create user");
+    }
+    let state = AppState::new(Arc::clone(&store) as Arc<dyn MetadataStore>);
+    let app = build_router(state);
+    let admin_tok = login(&app, "admin.notif.purpose", &ephemeral_pw).await;
+    let op_tok = login(&app, "operator.notif.purpose", &ephemeral_pw).await;
 
     // Create an unsigned generic webhook channel to exercise PATCH validation too.
     let (st, created) = send_json(
@@ -506,6 +523,8 @@ async fn notification_channels_reject_non_webhook_signing_secret_purposes() {
     let channel_id: Uuid = serde_json::from_value(created["id"].clone()).expect("channel id");
 
     // Every non-webhook_signing purpose must be rejected on both create and update.
+    // Callers without keys:read must not have the secret's actual purpose echoed back;
+    // callers with keys:read receive the full diagnostic message.
     for purpose in [
         "tokenization",
         "date_shift",
@@ -513,7 +532,7 @@ async fn notification_channels_reject_non_webhook_signing_secret_purposes() {
         "connection_credential",
         "backup_cert",
     ] {
-        let (st, secret_body) = send_json(
+        let (st, key_ref) = send_json(
             &app,
             Method::POST,
             "/api/keys",
@@ -528,10 +547,9 @@ async fn notification_channels_reject_non_webhook_signing_secret_purposes() {
         assert_eq!(
             st,
             StatusCode::CREATED,
-            "create {purpose} secret: {secret_body}"
+            "create {purpose} key ref returned unexpected status"
         );
-        let bad_secret_id: Uuid =
-            serde_json::from_value(secret_body["id"].clone()).expect("secret id");
+        let bad_key_id: Uuid = serde_json::from_value(key_ref["id"].clone()).expect("key id");
 
         let (st, create_err) = send_json(
             &app,
@@ -544,18 +562,23 @@ async fn notification_channels_reject_non_webhook_signing_secret_purposes() {
                 "url": "https://hooks.example.com/unbak-invalid",
                 "events": ["run_failed"],
                 "enabled": true,
-                "secret_id": bad_secret_id
+                "secret_id": bad_key_id
             })),
         )
         .await;
         assert_eq!(
             st,
             StatusCode::UNPROCESSABLE_ENTITY,
-            "expected 422 on create with {purpose} secret, got: {create_err}"
+            "expected 422 on operator create with {purpose} key, got: {create_err}"
+        );
+        let create_err_text = create_err.to_string();
+        assert!(
+            create_err_text.contains("webhook_signing"),
+            "expected error to mention webhook_signing: {create_err}"
         );
         assert!(
-            create_err.to_string().contains("webhook_signing"),
-            "expected error to mention webhook_signing: {create_err}"
+            !create_err_text.contains(purpose),
+            "operator without keys:read must not see secret purpose `{purpose}` echoed: {create_err}"
         );
 
         let (st, update_err) = send_json(
@@ -564,23 +587,49 @@ async fn notification_channels_reject_non_webhook_signing_secret_purposes() {
             &format!("/api/notifications/channels/{channel_id}"),
             Some(&op_tok),
             Some(json!({
-                "secret_id": bad_secret_id
+                "secret_id": bad_key_id
             })),
         )
         .await;
         assert_eq!(
             st,
             StatusCode::UNPROCESSABLE_ENTITY,
-            "expected 422 on update with {purpose} secret, got: {update_err}"
+            "expected 422 on operator update with {purpose} key, got: {update_err}"
+        );
+        let update_err_text = update_err.to_string();
+        assert!(
+            update_err_text.contains("webhook_signing"),
+            "expected error to mention webhook_signing: {update_err}"
         );
         assert!(
-            update_err.to_string().contains("webhook_signing"),
-            "expected error to mention webhook_signing: {update_err}"
+            !update_err_text.contains(purpose),
+            "operator without keys:read must not see secret purpose `{purpose}` echoed: {update_err}"
+        );
+
+        let (st, admin_err) = send_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/notifications/channels/{channel_id}"),
+            Some(&admin_tok),
+            Some(json!({
+                "secret_id": bad_key_id
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 on admin update with {purpose} key, got: {admin_err}"
+        );
+        let admin_err_text = admin_err.to_string();
+        assert!(
+            admin_err_text.contains("webhook_signing") && admin_err_text.contains(purpose),
+            "admin with keys:read should see webhook_signing and purpose `{purpose}`: {admin_err}"
         );
     }
 
     // A dedicated webhook_signing secret succeeds on update and can subsequently be cleared.
-    let (st, signing_secret) = send_json(
+    let (st, signing_key_ref) = send_json(
         &app,
         Method::POST,
         "/api/keys",
@@ -595,17 +644,17 @@ async fn notification_channels_reject_non_webhook_signing_secret_purposes() {
     assert_eq!(
         st,
         StatusCode::CREATED,
-        "create signing secret: {signing_secret}"
+        "create webhook_signing key ref returned unexpected status"
     );
-    let signing_secret_id: Uuid =
-        serde_json::from_value(signing_secret["id"].clone()).expect("signing secret id");
+    let signing_key_id: Uuid =
+        serde_json::from_value(signing_key_ref["id"].clone()).expect("signing key id");
 
     let (st, updated) = send_json(
         &app,
         Method::PATCH,
         &format!("/api/notifications/channels/{channel_id}"),
         Some(&op_tok),
-        Some(json!({ "secret_id": signing_secret_id })),
+        Some(json!({ "secret_id": signing_key_id })),
     )
     .await;
     assert_eq!(
@@ -613,7 +662,7 @@ async fn notification_channels_reject_non_webhook_signing_secret_purposes() {
         StatusCode::OK,
         "attach webhook_signing secret: {updated}"
     );
-    assert_eq!(updated["secret_id"], json!(signing_secret_id));
+    assert_eq!(updated["secret_id"], json!(signing_key_id));
 
     let (st, cleared) = send_json(
         &app,

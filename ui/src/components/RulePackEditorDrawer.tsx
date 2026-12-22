@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type FormEvent } from 'react';
+import { useId, useRef, useState, type SubmitEvent } from 'react';
 import { Plus, Trash2, X } from 'lucide-react';
 import type {
   ClassificationLabel,
@@ -7,7 +7,16 @@ import type {
   ColumnTypeClass,
 } from '../api/types';
 import { formatClassificationLabel } from '../lib/presentation';
-import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
+import {
+  ActionButton,
+  Checkbox,
+  FormErrorSummary,
+  FormField,
+  OutlinedButton,
+  Select,
+  TextInput,
+  focusFieldById,
+} from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
 const SENSITIVITY_LABELS: readonly ClassificationLabel[] = [
@@ -139,10 +148,23 @@ function RulePackEditorDrawerContent({
       ? initialPack.rules.map(ruleToDraft)
       : [emptyRuleDraft()],
   );
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [localError, setLocalError] = useState<string | null>(null);
 
-  const updateRule = (key: string, patch: Partial<RuleDraft>) => {
+  const clearFieldError = (fieldId: string) => {
+    setFieldErrors((prev) => {
+      if (!(fieldId in prev)) return prev;
+      const next = { ...prev };
+      delete next[fieldId];
+      return next;
+    });
+  };
+
+  const updateRule = (key: string, patch: Partial<RuleDraft>, fieldIdToClear?: string) => {
     setLocalError(null);
+    if (fieldIdToClear) {
+      clearFieldError(fieldIdToClear);
+    }
     setRules((prev) => prev.map((r) => (r.key === key ? { ...r, ...patch } : r)));
   };
 
@@ -171,19 +193,34 @@ function RulePackEditorDrawerContent({
 
   const handleRemoveRule = (key: string) => {
     setLocalError(null);
+    setFieldErrors({});
     setRules((prev) => (prev.length > 1 ? prev.filter((r) => r.key !== key) : prev));
   };
 
-  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
+    const nextFieldErrors: Record<string, string> = {};
+    let firstInvalidId: string | null = null;
+    const recordFieldError = (fieldId: string, message: string) => {
+      if (!nextFieldErrors[fieldId]) {
+        nextFieldErrors[fieldId] = message;
+      }
+      if (!firstInvalidId) {
+        firstInvalidId = fieldId;
+      }
+    };
+
     const trimmedName = name.trim();
     if (!trimmedName) {
-      setLocalError('Pack name is required.');
-      return;
+      recordFieldError(`${baseId}-name`, 'Pack name is required.');
     }
     const trimmedVersion = version.trim() || '1.0.0';
     if (rules.length === 0) {
+      setFieldErrors(nextFieldErrors);
       setLocalError('Add at least one classification rule.');
+      if (firstInvalidId) {
+        focusFieldById(firstInvalidId);
+      }
       return;
     }
 
@@ -191,44 +228,81 @@ function RulePackEditorDrawerContent({
     const parsedRules: ColumnRule[] = [];
     for (let i = 0; i < rules.length; i += 1) {
       const draft = rules[i]!;
+      const rulePrefix = `${baseId}-rule-${i}`;
       const ruleId = draft.id.trim();
+      let ruleValid = true;
       if (!ruleId) {
-        setLocalError(`Rule #${i + 1} requires a rule ID.`);
-        return;
+        recordFieldError(`${rulePrefix}-id`, `Rule #${i + 1} requires a rule ID.`);
+        ruleValid = false;
+      } else {
+        const normalizedRuleId = ruleId.toLowerCase();
+        if (seenRuleIds.has(normalizedRuleId)) {
+          recordFieldError(
+            `${rulePrefix}-id`,
+            `Duplicate rule ID \`${ruleId}\`. Each rule ID must be unique.`,
+          );
+          ruleValid = false;
+        } else {
+          seenRuleIds.add(normalizedRuleId);
+        }
       }
-      const normalizedRuleId = ruleId.toLowerCase();
-      if (seenRuleIds.has(normalizedRuleId)) {
-        setLocalError(`Duplicate rule ID \`${ruleId}\`. Each rule ID must be unique.`);
-        return;
-      }
-      seenRuleIds.add(normalizedRuleId);
+      const ruleRef = ruleId ? `Rule \`${ruleId}\`` : `Rule #${i + 1}`;
       const pattern = draft.name_pattern.trim();
       if (!pattern) {
-        setLocalError(`Rule \`${ruleId}\` requires a column name regex pattern.`);
-        return;
+        recordFieldError(
+          `${rulePrefix}-pattern`,
+          `${ruleRef} requires a column name regex pattern.`,
+        );
+        ruleValid = false;
       }
       const baseScore = Number(draft.base_score);
-      if (!Number.isFinite(baseScore) || baseScore < 0 || baseScore > 1) {
-        setLocalError(`Rule \`${ruleId}\`: base score must be between 0.0 and 1.0.`);
-        return;
+      if (
+        draft.base_score.trim() === '' ||
+        !Number.isFinite(baseScore) ||
+        baseScore < 0 ||
+        baseScore > 1
+      ) {
+        recordFieldError(
+          `${rulePrefix}-base-score`,
+          `${ruleRef}: base score must be between 0.0 and 1.0.`,
+        );
+        ruleValid = false;
       }
       const typeMatchBonus = Number(draft.type_match_bonus);
-      if (!Number.isFinite(typeMatchBonus) || typeMatchBonus < 0 || typeMatchBonus > 0.5) {
-        setLocalError(`Rule \`${ruleId}\`: type match bonus must be between 0.0 and 0.5.`);
-        return;
+      if (
+        draft.type_match_bonus.trim() === '' ||
+        !Number.isFinite(typeMatchBonus) ||
+        typeMatchBonus < 0 ||
+        typeMatchBonus > 0.5
+      ) {
+        recordFieldError(
+          `${rulePrefix}-bonus`,
+          `${ruleRef}: type match bonus must be between 0.0 and 0.5.`,
+        );
+        ruleValid = false;
       }
-      parsedRules.push({
-        id: ruleId,
-        description: draft.description.trim(),
-        label: draft.label,
-        name_pattern: pattern,
-        preferred_types: draft.preferred_types,
-        required_types: draft.required_types,
-        base_score: baseScore,
-        type_match_bonus: typeMatchBonus,
-      });
+      if (ruleValid) {
+        parsedRules.push({
+          id: ruleId,
+          description: draft.description.trim(),
+          label: draft.label,
+          name_pattern: pattern,
+          preferred_types: draft.preferred_types,
+          required_types: draft.required_types,
+          base_score: baseScore,
+          type_match_bonus: typeMatchBonus,
+        });
+      }
     }
 
+    if (firstInvalidId) {
+      setFieldErrors(nextFieldErrors);
+      setLocalError(null);
+      focusFieldById(firstInvalidId);
+      return;
+    }
+
+    setFieldErrors({});
     setLocalError(null);
     onSubmit({
       name: trimmedName,
@@ -273,32 +347,35 @@ function RulePackEditorDrawerContent({
         </button>
       </div>
 
-      <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
+      <form noValidate onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
         <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5">
           <div className="space-y-3.5">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <div className="sm:col-span-2">
-                <label
-                  htmlFor={`${baseId}-name`}
-                  className="block text-xs font-semibold text-slate-700"
-                >
-                  Pack Name
-                </label>
-                <TextInput
-                  ref={nameInputRef}
-                  id={`${baseId}-name`}
-                  type="text"
-                  value={name}
-                  onChange={(e) => {
-                    setLocalError(null);
-                    setName(e.target.value);
-                  }}
-                  placeholder="clinical-custom-ids"
-                  className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
-                  disabled={saving}
-                  required
-                />
-              </div>
+              <FormField
+                id={`${baseId}-name`}
+                label="Pack Name"
+                labelClassName="block text-xs font-semibold text-slate-700"
+                error={fieldErrors[`${baseId}-name`]}
+                className="sm:col-span-2"
+              >
+                {(controlProps) => (
+                  <TextInput
+                    ref={nameInputRef}
+                    {...controlProps}
+                    type="text"
+                    value={name}
+                    onChange={(e) => {
+                      setLocalError(null);
+                      clearFieldError(`${baseId}-name`);
+                      setName(e.target.value);
+                    }}
+                    placeholder="clinical-custom-ids"
+                    className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+                    disabled={saving}
+                    required
+                  />
+                )}
+              </FormField>
               <div>
                 <label
                   htmlFor={`${baseId}-version`}
@@ -378,10 +455,11 @@ function RulePackEditorDrawerContent({
                     key={rule.key}
                     className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3"
                   >
+                    <legend className="sr-only">Rule #{index + 1}</legend>
                     <div className="flex items-center justify-between gap-2">
-                      <legend className="text-xs font-semibold text-slate-800">
+                      <span aria-hidden="true" className="text-xs font-semibold text-slate-800">
                         Rule #{index + 1}
-                      </legend>
+                      </span>
                       {rules.length > 1 && (
                         <button
                           type="button"
@@ -396,43 +474,53 @@ function RulePackEditorDrawerContent({
                       )}
                     </div>
 
-                    <div>
-                      <label
-                        htmlFor={`${rulePrefix}-id`}
-                        className="block text-xs font-semibold text-slate-700"
-                      >
-                        Rule ID
-                      </label>
-                      <TextInput
-                        id={`${rulePrefix}-id`}
-                        type="text"
-                        value={rule.id}
-                        onChange={(e) => updateRule(rule.key, { id: e.target.value })}
-                        placeholder="custom.member_mrn_ext"
-                        className="mt-1 w-full rounded-lg px-3 py-2 font-mono text-xs"
-                        disabled={saving}
-                        required
-                      />
-                    </div>
+                    <FormField
+                      id={`${rulePrefix}-id`}
+                      label="Rule ID"
+                      labelClassName="block text-xs font-semibold text-slate-700"
+                      error={fieldErrors[`${rulePrefix}-id`]}
+                    >
+                      {(controlProps) => (
+                        <TextInput
+                          {...controlProps}
+                          type="text"
+                          value={rule.id}
+                          onChange={(e) =>
+                            updateRule(rule.key, { id: e.target.value }, `${rulePrefix}-id`)
+                          }
+                          placeholder="custom.member_mrn_ext"
+                          className="mt-1 w-full rounded-lg px-3 py-2 font-mono text-xs"
+                          disabled={saving}
+                          required
+                        />
+                      )}
+                    </FormField>
 
-                    <div>
-                      <label
-                        htmlFor={`${rulePrefix}-pattern`}
-                        className="block text-xs font-semibold text-slate-700"
-                      >
-                        Regex Pattern
-                      </label>
-                      <TextInput
-                        id={`${rulePrefix}-pattern`}
-                        type="text"
-                        value={rule.name_pattern}
-                        onChange={(e) => updateRule(rule.key, { name_pattern: e.target.value })}
-                        placeholder="(?:^|_)(?:member_mrn_ext|clinic_chart_id)(?:$|_)"
-                        className="mt-1 w-full rounded-lg px-3 py-2 font-mono text-xs"
-                        disabled={saving}
-                        required
-                      />
-                    </div>
+                    <FormField
+                      id={`${rulePrefix}-pattern`}
+                      label="Regex Pattern"
+                      labelClassName="block text-xs font-semibold text-slate-700"
+                      error={fieldErrors[`${rulePrefix}-pattern`]}
+                    >
+                      {(controlProps) => (
+                        <TextInput
+                          {...controlProps}
+                          type="text"
+                          value={rule.name_pattern}
+                          onChange={(e) =>
+                            updateRule(
+                              rule.key,
+                              { name_pattern: e.target.value },
+                              `${rulePrefix}-pattern`,
+                            )
+                          }
+                          placeholder="(?:^|_)(?:member_mrn_ext|clinic_chart_id)(?:$|_)"
+                          className="mt-1 w-full rounded-lg px-3 py-2 font-mono text-xs"
+                          disabled={saving}
+                          required
+                        />
+                      )}
+                    </FormField>
 
                     <div>
                       <label
@@ -461,55 +549,74 @@ function RulePackEditorDrawerContent({
                     </div>
 
                     <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label
-                          htmlFor={`${rulePrefix}-base-score`}
-                          className="block text-xs font-semibold text-slate-700"
-                        >
-                          Base Score (0–1)
-                        </label>
-                        <TextInput
-                          id={`${rulePrefix}-base-score`}
-                          type="number"
-                          min="0"
-                          max="1"
-                          step="0.01"
-                          value={rule.base_score}
-                          onChange={(e) => updateRule(rule.key, { base_score: e.target.value })}
-                          className="mt-1 w-full rounded-lg px-3 py-2 font-mono text-xs"
-                          disabled={saving}
-                          required
-                        />
-                      </div>
-                      <div>
-                        <label
-                          htmlFor={`${rulePrefix}-bonus`}
-                          className="block text-xs font-semibold text-slate-700"
-                        >
-                          Type Match Bonus (0–0.5)
-                        </label>
-                        <TextInput
-                          id={`${rulePrefix}-bonus`}
-                          type="number"
-                          min="0"
-                          max="0.5"
-                          step="0.01"
-                          value={rule.type_match_bonus}
-                          onChange={(e) =>
-                            updateRule(rule.key, { type_match_bonus: e.target.value })
-                          }
-                          className="mt-1 w-full rounded-lg px-3 py-2 font-mono text-xs"
-                          disabled={saving}
-                          required
-                        />
-                      </div>
+                      <FormField
+                        id={`${rulePrefix}-base-score`}
+                        label="Base Score (0–1)"
+                        labelClassName="block text-xs font-semibold text-slate-700"
+                        error={fieldErrors[`${rulePrefix}-base-score`]}
+                      >
+                        {(controlProps) => (
+                          <TextInput
+                            {...controlProps}
+                            type="number"
+                            min="0"
+                            max="1"
+                            step="0.01"
+                            value={rule.base_score}
+                            onChange={(e) =>
+                              updateRule(
+                                rule.key,
+                                { base_score: e.target.value },
+                                `${rulePrefix}-base-score`,
+                              )
+                            }
+                            className="mt-1 w-full rounded-lg px-3 py-2 font-mono text-xs"
+                            disabled={saving}
+                            required
+                          />
+                        )}
+                      </FormField>
+                      <FormField
+                        id={`${rulePrefix}-bonus`}
+                        label="Type Match Bonus (0–0.5)"
+                        labelClassName="block text-xs font-semibold text-slate-700"
+                        error={fieldErrors[`${rulePrefix}-bonus`]}
+                      >
+                        {(controlProps) => (
+                          <TextInput
+                            {...controlProps}
+                            type="number"
+                            min="0"
+                            max="0.5"
+                            step="0.01"
+                            value={rule.type_match_bonus}
+                            onChange={(e) =>
+                              updateRule(
+                                rule.key,
+                                { type_match_bonus: e.target.value },
+                                `${rulePrefix}-bonus`,
+                              )
+                            }
+                            className="mt-1 w-full rounded-lg px-3 py-2 font-mono text-xs"
+                            disabled={saving}
+                            required
+                          />
+                        )}
+                      </FormField>
                     </div>
 
                     <div>
-                      <span className="block text-xs font-semibold text-slate-700">
+                      <span
+                        id={`${rulePrefix}-preferred-types-label`}
+                        className="block text-xs font-semibold text-slate-700"
+                      >
                         Preferred Column Types
                       </span>
-                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      <div
+                        role="group"
+                        aria-labelledby={`${rulePrefix}-preferred-types-label`}
+                        className="mt-1.5 flex flex-wrap gap-1.5"
+                      >
                         {COLUMN_TYPE_CLASSES.map((tc) => {
                           const active = rule.preferred_types.includes(tc);
                           return (
@@ -533,10 +640,17 @@ function RulePackEditorDrawerContent({
                     </div>
 
                     <div>
-                      <span className="block text-xs font-semibold text-slate-700">
+                      <span
+                        id={`${rulePrefix}-required-types-label`}
+                        className="block text-xs font-semibold text-slate-700"
+                      >
                         Required Column Types (optional)
                       </span>
-                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      <div
+                        role="group"
+                        aria-labelledby={`${rulePrefix}-required-types-label`}
+                        className="mt-1.5 flex flex-wrap gap-1.5"
+                      >
                         {COLUMN_TYPE_CLASSES.map((tc) => {
                           const active = rule.required_types.includes(tc);
                           return (
@@ -584,14 +698,7 @@ function RulePackEditorDrawerContent({
         </div>
 
         <div className="border-t border-slate-200 bg-slate-50/70 px-6 py-4 space-y-3">
-          {displayError && (
-            <div
-              role="alert"
-              className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-800"
-            >
-              {displayError}
-            </div>
-          )}
+          <FormErrorSummary error={displayError} />
           <div className="flex items-center justify-end gap-2">
             <OutlinedButton
               type="button"
