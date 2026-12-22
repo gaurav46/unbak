@@ -20,6 +20,7 @@ import {
   ScanSearch,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   X,
 } from 'lucide-react';
@@ -42,6 +43,7 @@ import {
   useRunLineage,
   useRuns,
   useSinks,
+  useSnapshots,
   useStartRun,
   useUpdatePipeline,
   useUpdatePipelineSchedule,
@@ -54,6 +56,7 @@ import type {
   PipelineScheduleStatus,
   Run,
   RunStatus,
+  StartRunRequest,
   TargetMode,
 } from '../api/types';
 import type { ScreenId } from '../components/AppShell';
@@ -221,6 +224,7 @@ export function PipelinesRunsScreen({
     () => new Set(),
   );
   const [cloneSource, setCloneSource] = useState<Pipeline | null>(null);
+  const [runOptionsPipeline, setRunOptionsPipeline] = useState<Pipeline | null>(null);
   const [pendingBulkAction, setPendingBulkAction] = useState<'pause' | 'resume' | null>(null);
   const [bulkScheduleResult, setBulkScheduleResult] = useState<{
     action: 'pause' | 'resume';
@@ -331,6 +335,7 @@ export function PipelinesRunsScreen({
         setDeleteTarget(null);
         setDeleteError(null);
         setEditingPipelineId((current) => (current === targetId ? null : current));
+        setRunOptionsPipeline((current) => (current?.id === targetId ? null : current));
         setSelectedPipelineIds((prev) => {
           if (!prev.has(targetId)) return prev;
           const next = new Set(prev);
@@ -380,16 +385,30 @@ export function PipelinesRunsScreen({
     });
   };
 
-  const handleStart = (pipeline: Pipeline) => {
-    setActionError(null);
+  const handleStart = (
+    pipeline: Pipeline,
+    body: StartRunRequest = {},
+    callbacks?: { onSuccess?: (run: Run) => void; onError?: (message: string) => void },
+  ) => {
+    if (!callbacks?.onError) {
+      setActionError(null);
+    }
     setPendingStartIds((prev) => new Set(prev).add(pipeline.id));
     startRun.mutate(
-      { pipelineId: pipeline.id, body: {} },
+      { pipelineId: pipeline.id, body },
       {
         onSuccess: (run) => {
           selectNewRun(run.id);
+          callbacks?.onSuccess?.(run);
         },
-        onError: (err) => setActionError(errorMessage(err)),
+        onError: (err) => {
+          const message = errorMessage(err);
+          if (callbacks?.onError) {
+            callbacks.onError(message);
+          } else {
+            setActionError(message);
+          }
+        },
         onSettled: () => {
           setPendingStartIds((prev) => {
             const next = new Set(prev);
@@ -991,6 +1010,23 @@ export function PipelinesRunsScreen({
                             >
                               Start Run
                             </ActionButton>
+                            <OutlinedButton
+                              disabled={!canStart || isStarting}
+                              disabledReason={
+                                !canStart
+                                  ? 'Starting a run requires the Operator or Admin role.'
+                                  : 'A run is already starting for this pipeline.'
+                              }
+                              onClick={() => {
+                                setActionError(null);
+                                setRunOptionsPipeline(pipe);
+                              }}
+                              aria-label={`Run with options ${pipe.name}`}
+                              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+                            >
+                              <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                              Run with Options
+                            </OutlinedButton>
                             {canCreate && pipe.schedule_cron && (
                               <>
                                 <ActionButton
@@ -1329,7 +1365,259 @@ export function PipelinesRunsScreen({
           announce(`Cloned pipeline "${created.name}".`);
         }}
       />
+
+      <RunOptionsModal
+        key={runOptionsPipeline ? `run-options-${runOptionsPipeline.id}` : 'run-options-closed'}
+        pipeline={runOptionsPipeline}
+        isSubmitting={runOptionsPipeline !== null && pendingStartIds.has(runOptionsPipeline.id)}
+        onClose={() => setRunOptionsPipeline(null)}
+        onSubmit={(pipeline, body, onError) => {
+          handleStart(pipeline, body, {
+            onSuccess: () => {
+              setRunOptionsPipeline(null);
+            },
+            onError,
+          });
+        }}
+      />
     </div>
+  );
+}
+
+const DEFAULT_PARTITION_COUNT = 4;
+const MIN_PARTITION_COUNT = 1;
+const MAX_PARTITION_COUNT = 1024;
+
+function validatePartitionCountInput(raw: string): {
+  valid: boolean;
+  value?: number;
+  error?: string;
+} {
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    return { valid: true };
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return {
+      valid: false,
+      error: `Partition count must be an integer between ${MIN_PARTITION_COUNT} and ${MAX_PARTITION_COUNT}.`,
+    };
+  }
+  const parsed = Number(trimmed);
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < MIN_PARTITION_COUNT ||
+    parsed > MAX_PARTITION_COUNT
+  ) {
+    return {
+      valid: false,
+      error: `Partition count must be an integer between ${MIN_PARTITION_COUNT} and ${MAX_PARTITION_COUNT}.`,
+    };
+  }
+  return { valid: true, value: parsed };
+}
+
+function RunOptionsModal({
+  pipeline,
+  isSubmitting,
+  onClose,
+  onSubmit,
+}: {
+  pipeline: Pipeline | null;
+  isSubmitting: boolean;
+  onClose: () => void;
+  onSubmit: (
+    pipeline: Pipeline,
+    body: StartRunRequest,
+    onError: (message: string) => void,
+  ) => void;
+}) {
+  const snapshotsQuery = useSnapshots(pipeline?.connection_id ?? null);
+  const snapshots = snapshotsQuery.data ?? [];
+
+  const [snapshotId, setSnapshotId] = useState('');
+  const [partitionCount, setPartitionCount] = useState(String(DEFAULT_PARTITION_COUNT));
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  if (!pipeline) return null;
+
+  const partitionValidation = validatePartitionCountInput(partitionCount);
+  const hasSnapshots = snapshots.length > 0;
+  const snapshotSelectDisabled = snapshotsQuery.isLoading || !hasSnapshots;
+
+  const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!partitionValidation.valid || isSubmitting) return;
+    setSubmitError(null);
+
+    const body: StartRunRequest = {};
+    if (snapshotId && hasSnapshots) {
+      body.snapshot_id = snapshotId;
+    }
+    if (
+      partitionValidation.value !== undefined &&
+      partitionValidation.value !== DEFAULT_PARTITION_COUNT
+    ) {
+      body.partition_count = partitionValidation.value;
+    }
+
+    onSubmit(pipeline, body, setSubmitError);
+  };
+
+  return (
+    <ModalDialog
+      open={pipeline !== null}
+      onClose={onClose}
+      labelledBy="run-options-title"
+      preventClose={isSubmitting}
+      className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl"
+    >
+      <form noValidate onSubmit={handleSubmit} className="p-5 space-y-4 text-xs">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 id="run-options-title" className="text-base font-semibold text-slate-900">
+              Run with Options
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-600">
+              Configure optional run overrides for{' '}
+              <span className="font-mono font-semibold">{pipeline.name}</span>.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={isSubmitting}
+            onClick={onClose}
+            aria-label="Close run options dialog"
+            className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <label htmlFor="run-options-snapshot" className="block font-medium text-slate-700">
+              Source snapshot
+            </label>
+            <Select
+              id="run-options-snapshot"
+              value={hasSnapshots ? snapshotId : ''}
+              disabled={snapshotSelectDisabled || isSubmitting}
+              onChange={(e) => {
+                setSnapshotId(e.target.value);
+                setSubmitError(null);
+              }}
+              className="w-full rounded-md px-2.5 py-1.5"
+            >
+              <option value="">Latest snapshot (default)</option>
+              {snapshots.map((snap) => (
+                <option key={snap.id} value={snap.id}>
+                  {snap.snapshot_key} ({formatTimestamp(snap.discovered_at)})
+                </option>
+              ))}
+            </Select>
+            {snapshotsQuery.isLoading && (
+              <p className="text-[11px] text-slate-500">Loading snapshots…</p>
+            )}
+            {!snapshotsQuery.isLoading && !snapshotsQuery.isError && !hasSnapshots && (
+              <p className="text-[11px] text-slate-500">
+                No discovered snapshots yet. The run will use the latest available snapshot.
+              </p>
+            )}
+            {snapshotsQuery.isError && (
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900"
+              >
+                <span>
+                  Unable to load snapshots: {errorMessage(snapshotsQuery.error)}. You can still
+                  start a run using the default latest snapshot.
+                </span>
+                <OutlinedButton
+                  type="button"
+                  disabled={snapshotsQuery.isFetching || isSubmitting}
+                  onClick={() => void snapshotsQuery.refetch()}
+                  className="shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold"
+                >
+                  Retry
+                </OutlinedButton>
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-1">
+            <label htmlFor="run-options-partitions" className="block font-medium text-slate-700">
+              Partition count
+            </label>
+            <TextInput
+              id="run-options-partitions"
+              type="number"
+              inputMode="numeric"
+              min={MIN_PARTITION_COUNT}
+              max={MAX_PARTITION_COUNT}
+              step={1}
+              value={partitionCount}
+              disabled={isSubmitting}
+              aria-invalid={!partitionValidation.valid}
+              aria-describedby={
+                !partitionValidation.valid
+                  ? 'run-options-partitions-error'
+                  : 'run-options-partitions-help'
+              }
+              onChange={(e) => {
+                setPartitionCount(e.target.value);
+                setSubmitError(null);
+              }}
+              className="w-full rounded-md px-2.5 py-1.5"
+            />
+            {!partitionValidation.valid ? (
+              <p
+                id="run-options-partitions-error"
+                role="alert"
+                className="text-[11px] text-rose-700"
+              >
+                {partitionValidation.error}
+              </p>
+            ) : (
+              <p id="run-options-partitions-help" className="text-[11px] text-slate-500">
+                Integer from {MIN_PARTITION_COUNT} to {MAX_PARTITION_COUNT} (defaults to{' '}
+                {DEFAULT_PARTITION_COUNT} if left empty or unchanged).
+              </p>
+            )}
+          </div>
+        </div>
+
+        {submitError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-600 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+          >
+            {submitError}
+          </div>
+        )}
+
+        <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
+          <OutlinedButton
+            type="button"
+            disabled={isSubmitting}
+            onClick={onClose}
+            className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+          >
+            Cancel
+          </OutlinedButton>
+          <ActionButton
+            type="submit"
+            disabled={!partitionValidation.valid}
+            pending={isSubmitting}
+            pendingLabel="Starting…"
+            icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
+            className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+          >
+            Start Run
+          </ActionButton>
+        </div>
+      </form>
+    </ModalDialog>
   );
 }
 

@@ -2093,6 +2093,9 @@ describe('PipelinesRunsScreen', () => {
 
     await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
     expect(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i })).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: /run with options claims-to-iceberg-lake/i }),
+    ).toBeDisabled();
     expect(screen.getByLabelText(/select pipeline claims-to-iceberg-lake/i)).toBeDisabled();
     expect(
       screen.queryByRole('region', { name: /bulk schedule actions/i }),
@@ -2174,5 +2177,281 @@ describe('PipelinesRunsScreen', () => {
     });
     expect(document.activeElement).not.toBe(document.body);
     expect(document.activeElement?.isConnected).toBe(true);
+  });
+
+  it('sends an empty body for one-click Start Run and forwards snapshot_id and partition_count from Run with Options', async () => {
+    const user = userEvent.setup();
+    const capturedBodies: unknown[] = [];
+    let snapshotFetchCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/snapshots`, async ({ request }) => {
+        snapshotFetchCount += 1;
+        return fetch(request);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    // Snapshots are not fetched until the Run with Options dialog is opened.
+    expect(snapshotFetchCount).toBe(0);
+
+    // Intercept POST /pipelines/:id/runs to inspect payloads while delegating to default handler.
+    server.use(
+      http.post(`${API_BASE}/pipelines/:id/runs`, async ({ request, params }) => {
+        const body = (await request.clone().json()) as {
+          snapshot_id?: string | null;
+          partition_count?: number | null;
+        };
+        capturedBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: `00000000-0000-4000-800c-00000000090${capturedBodies.length}`,
+            pipeline_id: params.id,
+            pipeline_name: 'clinical-lowerenv-to-clickhouse',
+            policy_version_id: '00000000-0000-4000-8009-000000000002',
+            snapshot_id: body.snapshot_id ?? null,
+            status: 'planned',
+            read_mode: 'selective',
+            partitions_total: body.partition_count ?? 4,
+            partitions_completed: 0,
+            partitions: [],
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            key_versions: {},
+            triggered_by: '00000000-0000-4000-8001-000000000005',
+            started_at: '2026-12-06T00:00:00Z',
+            finished_at: null,
+            commit_id: null,
+            stage_id: 'stage-test',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    // 1. One-click Start Run submits an empty object `{}`.
+    await user.click(
+      screen.getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i }),
+    );
+    await waitFor(() => expect(capturedBodies).toHaveLength(1));
+    expect(capturedBodies[0]).toEqual({});
+
+    // Reset the spy wrapper on GET snapshots so the default mock handler returns clinical snapshots.
+    server.resetHandlers();
+    server.use(
+      http.post(`${API_BASE}/pipelines/:id/runs`, async ({ request, params }) => {
+        const body = (await request.clone().json()) as {
+          snapshot_id?: string | null;
+          partition_count?: number | null;
+        };
+        capturedBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: `00000000-0000-4000-800c-00000000090${capturedBodies.length}`,
+            pipeline_id: params.id,
+            pipeline_name: 'clinical-lowerenv-to-clickhouse',
+            policy_version_id: '00000000-0000-4000-8009-000000000002',
+            snapshot_id: body.snapshot_id ?? null,
+            status: 'planned',
+            read_mode: 'selective',
+            partitions_total: body.partition_count ?? 4,
+            partitions_completed: 0,
+            partitions: [],
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            key_versions: {},
+            triggered_by: '00000000-0000-4000-8001-000000000005',
+            started_at: '2026-12-06T00:00:00Z',
+            finished_at: null,
+            commit_id: null,
+            stage_id: 'stage-test',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    // 2. Open Run with Options, pick a specific snapshot and partition count, and submit.
+    await user.click(
+      screen.getByRole('button', { name: /run with options clinical-lowerenv-to-clickhouse/i }),
+    );
+    const dialog = await screen.findByRole('dialog', { name: /run with options/i });
+    const snapshotSelect = within(dialog).getByLabelText(/source snapshot/i);
+    const diffOption = await within(dialog).findByRole('option', {
+      name: /ClinicalDW_diff_20261204\.bak/i,
+    });
+    expect(within(dialog).getByRole('option', { name: /latest snapshot/i })).toBeInTheDocument();
+
+    await user.selectOptions(snapshotSelect, diffOption);
+    const partitionInput = within(dialog).getByLabelText(/partition count/i);
+    expect(partitionInput).toHaveValue(4);
+    await user.clear(partitionInput);
+    await user.type(partitionInput, '8');
+
+    await user.click(within(dialog).getByRole('button', { name: /^start run$/i }));
+    await waitFor(() => expect(capturedBodies).toHaveLength(2));
+    expect(capturedBodies[1]).toEqual({
+      snapshot_id: (diffOption as HTMLOptionElement).value,
+      partition_count: 8,
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: /run with options/i })).not.toBeInTheDocument(),
+    );
+
+    // 3. Leaving defaults unchanged omits both snapshot_id and partition_count.
+    await user.click(
+      screen.getByRole('button', { name: /run with options clinical-lowerenv-to-clickhouse/i }),
+    );
+    const defaultDialog = await screen.findByRole('dialog', { name: /run with options/i });
+    await user.click(within(defaultDialog).getByRole('button', { name: /^start run$/i }));
+    await waitFor(() => expect(capturedBodies).toHaveLength(3));
+    expect(capturedBodies[2]).toEqual({});
+  });
+
+  it('validates partition count bounds (0, 1025, non-integer) in Run with Options', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(
+      screen.getByRole('button', { name: /run with options clinical-lowerenv-to-clickhouse/i }),
+    );
+    const dialog = await screen.findByRole('dialog', { name: /run with options/i });
+    const partitionInput = within(dialog).getByLabelText(/partition count/i);
+    const submitButton = within(dialog).getByRole('button', { name: /^start run$/i });
+
+    for (const invalidValue of ['0', '1025', '2.5']) {
+      await user.clear(partitionInput);
+      await user.type(partitionInput, invalidValue);
+      expect(within(dialog).getByRole('alert')).toHaveTextContent(
+        /partition count must be an integer between 1 and 1024/i,
+      );
+      expect(partitionInput).toHaveAttribute('aria-invalid', 'true');
+      expect(submitButton).toBeDisabled();
+    }
+
+    // Valid integer re-enables submit.
+    await user.clear(partitionInput);
+    await user.type(partitionInput, '16');
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+    expect(partitionInput).toHaveAttribute('aria-invalid', 'false');
+    expect(submitButton).toBeEnabled();
+  });
+
+  it('handles empty snapshots, snapshot fetch errors with retry, and server start errors in Run with Options', async () => {
+    const user = userEvent.setup();
+    const capturedBodies: unknown[] = [];
+
+    // 1. Empty snapshots disables snapshot select but still allows partition override.
+    server.use(
+      http.get(`${API_BASE}/connections/:id/snapshots`, () => HttpResponse.json([])),
+      http.post(`${API_BASE}/pipelines/:id/runs`, async ({ request, params }) => {
+        const body = (await request.clone().json()) as {
+          snapshot_id?: string | null;
+          partition_count?: number | null;
+        };
+        capturedBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: `00000000-0000-4000-800c-00000000095${capturedBodies.length}`,
+            pipeline_id: params.id,
+            pipeline_name: 'clinical-lowerenv-to-clickhouse',
+            policy_version_id: '00000000-0000-4000-8009-000000000002',
+            snapshot_id: body.snapshot_id ?? null,
+            status: 'planned',
+            read_mode: 'selective',
+            partitions_total: body.partition_count ?? 4,
+            partitions_completed: 0,
+            partitions: [],
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            key_versions: {},
+            triggered_by: '00000000-0000-4000-8001-000000000005',
+            started_at: '2026-12-06T00:00:00Z',
+            finished_at: null,
+            commit_id: null,
+            stage_id: 'stage-test',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(
+      screen.getByRole('button', { name: /run with options clinical-lowerenv-to-clickhouse/i }),
+    );
+    const emptyDialog = await screen.findByRole('dialog', { name: /run with options/i });
+    await waitFor(() =>
+      expect(within(emptyDialog).getByText(/no discovered snapshots yet/i)).toBeInTheDocument(),
+    );
+    expect(within(emptyDialog).getByLabelText(/source snapshot/i)).toBeDisabled();
+
+    const emptyPartitions = within(emptyDialog).getByLabelText(/partition count/i);
+    await user.clear(emptyPartitions);
+    await user.type(emptyPartitions, '6');
+    await user.click(within(emptyDialog).getByRole('button', { name: /^start run$/i }));
+    await waitFor(() => expect(capturedBodies).toHaveLength(1));
+    expect(capturedBodies[0]).toEqual({ partition_count: 6 });
+
+    // 2. Snapshot fetch error shows inline error with retry without blocking default submit,
+    //    and server start error keeps the dialog open with inline alert.
+    let failSnapshots = true;
+    server.use(
+      http.get(`${API_BASE}/connections/:id/snapshots`, () => {
+        if (failSnapshots) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'snapshot store unavailable' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8004-000000000099',
+            connection_id: '00000000-0000-4000-8002-000000000001',
+            snapshot_key: 'ClinicalDW_retry_20261206.bak',
+            database_name: 'ClinicalDW',
+            backup_lsn: null,
+            content_hash: null,
+            discovered_at: '2026-12-06T01:00:00Z',
+          },
+        ]);
+      }),
+      http.post(`${API_BASE}/pipelines/:id/runs`, () =>
+        HttpResponse.json(
+          { error: { code: 'validation', message: 'snapshot does not belong to connection' } },
+          { status: 422 },
+        ),
+      ),
+    );
+
+    await user.click(
+      screen.getByRole('button', { name: /run with options claims-to-iceberg-lake/i }),
+    );
+    const errorDialog = await screen.findByRole('dialog', { name: /run with options/i });
+    expect(await within(errorDialog).findByRole('alert')).toHaveTextContent(
+      /snapshot store unavailable/i,
+    );
+    expect(within(errorDialog).getByRole('button', { name: /^start run$/i })).toBeEnabled();
+
+    // Retry reloads snapshots and enables selection.
+    failSnapshots = false;
+    await user.click(within(errorDialog).getByRole('button', { name: /^retry$/i }));
+    expect(
+      await within(errorDialog).findByRole('option', { name: /ClinicalDW_retry_20261206\.bak/i }),
+    ).toBeInTheDocument();
+
+    // Server error on submit keeps dialog open with inline error feedback.
+    await user.click(within(errorDialog).getByRole('button', { name: /^start run$/i }));
+    expect(await within(errorDialog).findByRole('alert')).toHaveTextContent(
+      /snapshot does not belong to connection/i,
+    );
+    expect(screen.getByRole('dialog', { name: /run with options/i })).toBeInTheDocument();
   });
 });
