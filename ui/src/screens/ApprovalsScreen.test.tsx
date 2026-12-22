@@ -446,6 +446,71 @@ describe('ApprovalsScreen', () => {
     expect(new URLSearchParams(window.location.search).get('policyId')).toBe(POLICY_CLINICAL);
   });
 
+  it('announces verification hash copy success and failure via the polite live announcer', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
+    renderAppAs('morgan.approver', 'approvals');
+
+    const peer = await screen.findByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 3/i,
+    });
+
+    const auditToggle = within(peer).getByRole('button', { name: /audit details/i });
+    await user.click(auditToggle);
+
+    const copyHashBtn = within(peer).getByRole('button', { name: /copy hash/i });
+    await user.click(copyHashBtn);
+
+    expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/^fnv1a:/));
+    expect(within(peer).getByRole('button', { name: /^copied$/i })).toBeInTheDocument();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /copied verification hash for lower-env clinical de-id v3/i,
+    );
+  });
+
+  it('announces an error and keeps Copy hash unchanged when clipboard write fails or is unavailable', async () => {
+    const user = userEvent.setup();
+    const writeText = vi
+      .spyOn(navigator.clipboard, 'writeText')
+      .mockRejectedValue(new DOMException('Permission denied', 'NotAllowedError'));
+    renderAppAs('morgan.approver', 'approvals');
+
+    const peer = await screen.findByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 3/i,
+    });
+
+    await user.click(within(peer).getByRole('button', { name: /audit details/i }));
+
+    const copyHashBtn = within(peer).getByRole('button', { name: /copy hash/i });
+    await user.click(copyHashBtn);
+
+    expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/^fnv1a:/));
+    expect(within(peer).getByRole('button', { name: /copy hash/i })).toBeInTheDocument();
+    expect(within(peer).queryByRole('button', { name: /^copied$/i })).not.toBeInTheDocument();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /unable to copy verification hash\./i,
+    );
+
+    // Also verify missing navigator.clipboard (e.g. non-secure HTTP context) announces failure.
+    const originalDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
+    try {
+      await user.click(within(peer).getByRole('button', { name: /copy hash/i }));
+      expect(within(peer).getByRole('button', { name: /copy hash/i })).toBeInTheDocument();
+      expect(within(peer).queryByRole('button', { name: /^copied$/i })).not.toBeInTheDocument();
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+        /unable to copy verification hash\./i,
+      );
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(navigator, 'clipboard', originalDescriptor);
+      }
+    }
+  });
+
   it('shows resolved author/approver names without calling /api/users, formats timestamps, and hides hash inside Audit details', async () => {
     const user = userEvent.setup();
     const userGets: string[] = [];
