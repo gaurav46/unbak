@@ -6,7 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
-  type FormEvent,
+  type SubmitEvent,
 } from 'react';
 import { useWindowVirtualizer } from '@tanstack/react-virtual';
 import {
@@ -426,7 +426,7 @@ export function SecurityAuditScreen({
     }
   };
 
-  const handleRotate = (e: FormEvent<HTMLFormElement>) => {
+  const handleRotate = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!rotateReason.trim() || (!rotateKem && !rotateSigning)) {
       return;

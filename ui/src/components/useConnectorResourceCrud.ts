@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useState, type SubmitEvent } from 'react';
 import { errorMessage } from '../api/client';
 import type { ConnectionTestResponse } from '../api/types';
 
@@ -72,12 +72,12 @@ export interface ConnectorResourceCrudState<
   handleAddDisclosureChange: (next: boolean) => void;
   handleAddFormChange: (next: TForm) => void;
   handleEditFormChange: (next: TForm) => void;
-  handleCreate: (event: FormEvent<HTMLFormElement>) => void;
+  handleCreate: (event: SubmitEvent<HTMLFormElement>) => void;
   handleTestAdd: () => void;
   handleOpenEdit: (item: TItem) => void;
   handleCancelEdit: () => void;
   handleTestEdit: () => void;
-  handleSaveEdit: (event: FormEvent<HTMLFormElement>, itemId: string) => void;
+  handleSaveEdit: (event: SubmitEvent<HTMLFormElement>, itemId: string) => void;
   handleSaveEditWithoutLiveVerification: (itemId: string) => Promise<void>;
   handleTestRow: (itemId: string) => void;
   dismissAddProbe: () => void;
@@ -145,7 +145,7 @@ export function useConnectorResourceCrud<
     setEditError(null);
   };
 
-  const handleCreate = (event: FormEvent<HTMLFormElement>) => {
+  const handleCreate = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     const built = validatePayload(addForm, {
       requireName: true,
@@ -217,7 +217,7 @@ export function useConnectorResourceCrud<
     });
   };
 
-  const handleSaveEdit = (event: FormEvent<HTMLFormElement>, itemId: string) => {
+  const handleSaveEdit = (event: SubmitEvent<HTMLFormElement>, itemId: string) => {
     event.preventDefault();
     const built = validatePayload(editForm, {
       requireName: true,

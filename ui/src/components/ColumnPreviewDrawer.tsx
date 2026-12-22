@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import { AlertTriangle, Eye, Info, Lock, X } from 'lucide-react';
 import { previewPolicyColumns } from '../api/hooks';
 import type {
@@ -151,7 +151,7 @@ export function ColumnPreviewDrawer({
         ? 'Synthetic Input'
         : 'Masked Input';
 
-  const handleUnmaskSubmit = (event: FormEvent<HTMLFormElement>) => {
+  const handleUnmaskSubmit = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     const trimmed = reasonInput.trim();
     if (!trimmed) {

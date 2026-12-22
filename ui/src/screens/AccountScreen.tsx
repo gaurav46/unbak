@@ -9,7 +9,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type SubmitEvent } from 'react';
 import { errorMessage } from '../api/client';
 import { useApiTokens, useCreateApiToken, useRevokeApiToken } from '../api/hooks';
 import type { ApiTokenStatus, ApiTokenSummary, CreateApiTokenResponse } from '../api/types';
@@ -303,7 +303,7 @@ export function AccountScreen() {
     setFormError(null);
   }
 
-  function handleCreateSubmit(event: FormEvent<HTMLFormElement>) {
+  function handleCreateSubmit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmed = tokenName.trim();
     if (!trimmed) {

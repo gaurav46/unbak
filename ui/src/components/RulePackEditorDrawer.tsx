@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type FormEvent } from 'react';
+import { useId, useRef, useState, type SubmitEvent } from 'react';
 import { Plus, Trash2, X } from 'lucide-react';
 import type {
   ClassificationLabel,
@@ -174,7 +174,7 @@ function RulePackEditorDrawerContent({
     setRules((prev) => (prev.length > 1 ? prev.filter((r) => r.key !== key) : prev));
   };
 
-  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     const trimmedName = name.trim();
     if (!trimmedName) {

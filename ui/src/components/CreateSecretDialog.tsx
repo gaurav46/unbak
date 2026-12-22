@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from 'react';
+import { useRef, useState, type SubmitEvent } from 'react';
 import { KeyRound, Lock, X } from 'lucide-react';
 import { apiCall, errorMessage } from '../api/client';
 import { useCreateKey, useKeyMetadata } from '../api/hooks';
@@ -93,7 +93,7 @@ export function CreateSecretDialog({
     onClose();
   };
 
-  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     const trimmedName = name.trim();
     const trimmedKek = displayedKekId.trim();

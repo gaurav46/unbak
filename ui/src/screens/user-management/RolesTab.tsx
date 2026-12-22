@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject, type SubmitEvent } from 'react';
 import { Plus, Trash2, Users } from 'lucide-react';
 import { errorMessage } from '../../api/client';
 import { useCreateRole, useDeleteRole, useRoles, useUpdateRole } from '../../api/hooks';
@@ -251,7 +251,7 @@ function CreateRoleForm({ permissions, pending, onSubmit, onCancel }: CreateRole
     );
   };
 
-  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     setError(null);
     if (selected.length === 0) {
@@ -412,7 +412,7 @@ function RolePermissionEditor({
     );
   };
 
-  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     setError(null);
     if (selected.length === 0) {
