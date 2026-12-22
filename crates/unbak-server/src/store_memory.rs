@@ -8130,6 +8130,21 @@ impl MetadataStore for InMemoryStore {
                     )));
                 }
 
+                if let Some(sid) = req.snapshot_id {
+                    let Some(snap) = guard.snapshots.get(&sid) else {
+                        return Err(ServerError::NotFound {
+                            resource: "snapshot",
+                            id: sid.to_string(),
+                        });
+                    };
+                    if snap.connection_id != pipeline.connection_id {
+                        return Err(ServerError::Validation(format!(
+                            "snapshot `{sid}` does not belong to pipeline connection `{}`",
+                            pipeline.connection_id
+                        )));
+                    }
+                }
+
                 let run_id = Uuid::new_v4();
                 let stage_id = format!("stage_{}", run_id.simple());
                 let planned = guard.plan_and_index_run_partitions(
@@ -19161,5 +19176,122 @@ mod tests {
             sanitized[1].hint.as_deref(),
             Some("Verify the Iceberg catalog authentication token and endpoint URL.")
         );
+    }
+
+    #[tokio::test]
+    async fn start_run_validates_snapshot_ownership() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(
+            &store,
+            vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "patient_id".to_owned(),
+                    classification: Some(ClassificationLabel::Public),
+                    action: ColumnAction::Keep,
+                    entity_type: None,
+                    key_name: None,
+                }],
+                rows: vec![],
+            }],
+        )
+        .await;
+
+        let valid_snapshot = store
+            .register_snapshot(
+                pipeline.connection_id,
+                "pipeline_conn_full_20261201.bak".to_owned(),
+                Some("ClinicalDW".to_owned()),
+                Some("42000000010000001".to_owned()),
+                vec![],
+            )
+            .await
+            .expect("register snapshot on pipeline connection");
+
+        let other_conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "other-source".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create second connection");
+        let other_snapshot = store
+            .register_snapshot(
+                other_conn.id,
+                "other_conn_20261201".to_owned(),
+                Some("claims".to_owned()),
+                None,
+                vec![],
+            )
+            .await
+            .expect("register snapshot on other connection");
+
+        // Valid snapshot belonging to the pipeline's connection is accepted.
+        let run = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: Some(valid_snapshot.id),
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect("start_run with valid snapshot");
+        assert_eq!(run.snapshot_id, Some(valid_snapshot.id));
+        assert_eq!(run.partitions_total, 2);
+
+        // Unknown snapshot ID is rejected with NotFound before planning partitions.
+        let unknown_id = Uuid::new_v4();
+        let err = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: Some(unknown_id),
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect_err("unknown snapshot must fail");
+        assert!(
+            matches!(err, ServerError::NotFound { resource: "snapshot", ref id } if id == &unknown_id.to_string()),
+            "expected NotFound for unknown snapshot, got {err:?}"
+        );
+
+        // Snapshot belonging to a different connection is rejected with Validation.
+        let err = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: Some(other_snapshot.id),
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect_err("cross-connection snapshot must fail");
+        assert!(
+            matches!(err, ServerError::Validation(ref msg) if msg.contains(&other_snapshot.id.to_string()) && msg.contains(&pipeline.connection_id.to_string())),
+            "expected Validation for cross-connection snapshot, got {err:?}"
+        );
+
+        // Ensure neither rejected call created an extra run or orphaned partitions.
+        let runs = store
+            .list_runs(RunListParams {
+                pipeline_id: Some(pipeline.id),
+                ..Default::default()
+            })
+            .await
+            .expect("list runs");
+        assert_eq!(runs.len(), 1);
     }
 }
