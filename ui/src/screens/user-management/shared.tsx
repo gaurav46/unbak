@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useCallback, useId, useState, type RefObject } from 'react';
 import { AlertTriangle, Lock } from 'lucide-react';
 import type {
   Permission,
@@ -7,7 +7,14 @@ import type {
   PermissionOverride,
   RoleRecord,
 } from '../../api/types';
-import { Checkbox, OutlinedButton, Select, TextInput } from '../../components/FormControls';
+import {
+  Checkbox,
+  FieldError,
+  FormErrorSummary,
+  OutlinedButton,
+  Select,
+  TextInput,
+} from '../../components/FormControls';
 
 export type FeedbackMessage = { kind: 'ok' | 'err'; text: string };
 
@@ -28,7 +35,7 @@ export function hasFullAdminPermissions(perms: readonly Permission[]): boolean {
   return perms.includes('users:manage') && perms.includes('roles:manage');
 }
 
-function canGrantPermission(
+export function canGrantPermission(
   callerPermissions: readonly Permission[],
   perm: Permission,
   isSelf: boolean,
@@ -39,6 +46,87 @@ function canGrantPermission(
     hasFullAdminPermissions(callerPermissions) &&
     DELEGABLE_APPROVER_PERMISSIONS.has(perm)
   );
+}
+
+export function canApplyOverrideDraft(
+  callerPermissions: readonly Permission[],
+  permission: Permission,
+  effect: PermissionEffect,
+  isSelf: boolean,
+): boolean {
+  return effect === 'deny' || canGrantPermission(callerPermissions, permission, isSelf);
+}
+
+export interface PermissionOverrideDraftController {
+  permission: Permission;
+  effect: PermissionEffect;
+  reason: string;
+  hasPendingDraft: boolean;
+  setPermission: (permission: Permission) => void;
+  setEffect: (effect: PermissionEffect) => void;
+  setReason: (reason: string) => void;
+  markApplied: () => void;
+  clearDraft: () => void;
+  buildOverride: () => PermissionOverride;
+}
+
+export function usePermissionOverrideDraft(
+  defaultEffect: PermissionEffect,
+): PermissionOverrideDraftController {
+  const [permission, setPermissionState] = useState<Permission>('audit:read');
+  const [effect, setEffectState] = useState<PermissionEffect>(defaultEffect);
+  const [reason, setReasonState] = useState('');
+  const [selectorTouched, setSelectorTouched] = useState(false);
+
+  const setPermission = useCallback((next: Permission) => {
+    setPermissionState(next);
+    setSelectorTouched(true);
+  }, []);
+
+  const setEffect = useCallback((next: PermissionEffect) => {
+    setEffectState(next);
+    setSelectorTouched(true);
+  }, []);
+
+  const setReason = useCallback((next: string) => {
+    setReasonState(next);
+  }, []);
+
+  const markApplied = useCallback(() => {
+    setReasonState('');
+    setSelectorTouched(false);
+  }, []);
+
+  const clearDraft = useCallback(() => {
+    setPermissionState('audit:read');
+    setEffectState(defaultEffect);
+    setReasonState('');
+    setSelectorTouched(false);
+  }, [defaultEffect]);
+
+  const buildOverride = useCallback(
+    (): PermissionOverride => ({
+      permission,
+      effect,
+      reason: reason.trim(),
+    }),
+    [permission, effect, reason],
+  );
+
+  const hasPendingDraft = selectorTouched || reason.trim().length > 0;
+
+  return {
+    permission,
+    effect,
+    reason,
+    hasPendingDraft,
+    setPermission,
+    setEffect,
+    setReason,
+    markApplied,
+    clearDraft,
+    buildOverride,
+  };
 }
 
 export function missingGrantablePermissions(
@@ -99,7 +187,9 @@ export interface PermissionOverridesEditorProps {
   callerPermissions: readonly Permission[];
   isSelf?: boolean;
   defaultEffect: PermissionEffect;
+  draft?: PermissionOverrideDraftController;
   onChange: (next: PermissionOverride[]) => void;
+  onDraftApplied?: () => void;
   heading: string;
   permissionAriaLabel: string;
   effectAriaLabel: string;
@@ -115,7 +205,9 @@ export function PermissionOverridesEditor({
   callerPermissions,
   isSelf = false,
   defaultEffect,
+  draft,
   onChange,
+  onDraftApplied,
   heading,
   permissionAriaLabel,
   effectAriaLabel,
@@ -124,20 +216,24 @@ export function PermissionOverridesEditor({
   actionLabel,
   removeAriaLabel,
 }: PermissionOverridesEditorProps) {
-  const [overridePerm, setOverridePerm] = useState<Permission>('audit:read');
-  const [overrideEffect, setOverrideEffect] = useState<PermissionEffect>(defaultEffect);
-  const [overrideReason, setOverrideReason] = useState('');
+  const localDraft = usePermissionOverrideDraft(defaultEffect);
+  const activeDraft = draft ?? localDraft;
 
-  const canApplyOverride =
-    overrideEffect === 'deny' || canGrantPermission(callerPermissions, overridePerm, isSelf);
+  const canApplyOverride = canApplyOverrideDraft(
+    callerPermissions,
+    activeDraft.permission,
+    activeDraft.effect,
+    isSelf,
+  );
 
   const upsertOverride = () => {
     if (!canApplyOverride) return;
     onChange([
-      ...overrides.filter((ov) => ov.permission !== overridePerm),
-      { permission: overridePerm, effect: overrideEffect, reason: overrideReason.trim() },
+      ...overrides.filter((ov) => ov.permission !== activeDraft.permission),
+      activeDraft.buildOverride(),
     ]);
-    setOverrideReason('');
+    activeDraft.markApplied();
+    onDraftApplied?.();
   };
 
   const removeOverride = (permission: Permission) => {
@@ -150,13 +246,13 @@ export function PermissionOverridesEditor({
       <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
         <Select
           aria-label={permissionAriaLabel}
-          value={overridePerm}
-          onChange={(e) => setOverridePerm(e.target.value as Permission)}
+          value={activeDraft.permission}
+          onChange={(e) => activeDraft.setPermission(e.target.value as Permission)}
           className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
         >
           {permissions.map((p) => {
             const permDisabled =
-              overrideEffect === 'grant' &&
+              activeDraft.effect === 'grant' &&
               !canGrantPermission(callerPermissions, p.permission, isSelf);
             return (
               <option key={p.permission} value={p.permission} disabled={permDisabled}>
@@ -168,8 +264,8 @@ export function PermissionOverridesEditor({
         </Select>
         <Select
           aria-label={effectAriaLabel}
-          value={overrideEffect}
-          onChange={(e) => setOverrideEffect(e.target.value as PermissionEffect)}
+          value={activeDraft.effect}
+          onChange={(e) => activeDraft.setEffect(e.target.value as PermissionEffect)}
           className="sm:col-span-2 rounded-lg px-2.5 py-1.5 text-xs"
         >
           <option value="grant">Grant (+)</option>
@@ -179,8 +275,8 @@ export function PermissionOverridesEditor({
           type="text"
           aria-label={reasonAriaLabel}
           placeholder={reasonPlaceholder}
-          value={overrideReason}
-          onChange={(e) => setOverrideReason(e.target.value)}
+          value={activeDraft.reason}
+          onChange={(e) => activeDraft.setReason(e.target.value)}
           className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
         />
         <OutlinedButton
@@ -221,6 +317,71 @@ export function PermissionOverridesEditor({
   );
 }
 
+export interface PendingOverridePromptProps {
+  draft: PermissionOverrideDraftController;
+  canApply: boolean;
+  pending: boolean;
+  onApplyAndSave: () => void;
+  onClearDraft: () => void;
+}
+
+export function PendingOverridePrompt({
+  draft,
+  canApply,
+  pending,
+  onApplyAndSave,
+  onClearDraft,
+}: PendingOverridePromptProps) {
+  const symbol = draft.effect === 'grant' ? '+' : '−';
+  const trimmedReason = draft.reason.trim();
+  return (
+    <div
+      role="alert"
+      className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-2.5 text-xs text-amber-950"
+    >
+      <div className="flex items-start gap-2">
+        <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+        <div className="space-y-0.5">
+          <div className="font-semibold">Uncommitted permission override</div>
+          <p>
+            You filled in{' '}
+            <code className="font-mono font-semibold">
+              {symbol}
+              {draft.permission}
+            </code>
+            {trimmedReason ? ` (“${trimmedReason}”)` : ''} without applying it. Apply this override
+            and save, or clear the draft before continuing.
+          </p>
+          {!canApply && (
+            <p className="text-amber-900">
+              This grant override cannot be applied because you do not hold or cannot delegate{' '}
+              <code className="font-mono">{draft.permission}</code>. Clear the draft or switch it to
+              Deny.
+            </p>
+          )}
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 pl-6">
+        <button
+          type="button"
+          disabled={!canApply || pending}
+          onClick={onApplyAndSave}
+          className="inline-flex items-center rounded-full bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Apply &amp; save
+        </button>
+        <OutlinedButton
+          disabled={pending}
+          onClick={onClearDraft}
+          className="rounded-full px-3 py-1 text-xs font-medium"
+        >
+          Clear draft
+        </OutlinedButton>
+      </div>
+    </div>
+  );
+}
+
 export interface HighRiskConfirmationBannerProps {
   permissions: readonly Permission[];
   headingPrefix: string;
@@ -228,6 +389,8 @@ export interface HighRiskConfirmationBannerProps {
   note?: string;
   confirmed: boolean;
   onConfirmedChange: (confirmed: boolean) => void;
+  checkboxId?: string;
+  error?: string | null;
 }
 
 export function HighRiskConfirmationBanner({
@@ -237,33 +400,43 @@ export function HighRiskConfirmationBanner({
   note,
   confirmed,
   onConfirmedChange,
+  checkboxId,
+  error,
 }: HighRiskConfirmationBannerProps) {
+  const autoId = useId();
   if (permissions.length === 0) return null;
+  const inputId = checkboxId ?? `${autoId}-confirm`;
+  const errorId = `${inputId}-error`;
   return (
-    <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-2 text-xs text-amber-950">
+    <div
+      className={`rounded-xl border p-3 space-y-2 text-xs text-amber-950 ${
+        error
+          ? 'border-rose-600 ring-2 ring-rose-600/20 bg-amber-50'
+          : 'border-amber-300 bg-amber-50'
+      }`}
+    >
       <div className="flex items-center gap-2 font-semibold">
         <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" aria-hidden="true" />
         {headingPrefix}: {permissions.join(', ')}
       </div>
-      <label className="flex items-center gap-2 cursor-pointer">
-        <Checkbox checked={confirmed} onChange={(e) => onConfirmedChange(e.target.checked)} />
+      <label htmlFor={inputId} className="flex items-center gap-2 cursor-pointer">
+        <Checkbox
+          id={inputId}
+          checked={confirmed}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={error ? errorId : undefined}
+          onChange={(e) => onConfirmedChange(e.target.checked)}
+        />
         <span>{confirmationLabel}</span>
       </label>
       {note && <p className="pl-6 text-[11px] text-amber-900">{note}</p>}
+      <FieldError id={errorId} error={error} />
     </div>
   );
 }
 
 export function InlineErrorAlert({ error }: { error: string | null }) {
-  if (!error) return null;
-  return (
-    <div
-      role="alert"
-      className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-    >
-      {error}
-    </div>
-  );
+  return <FormErrorSummary error={error} />;
 }
 
 export interface PermissionMatrixGridProps {
@@ -271,6 +444,9 @@ export interface PermissionMatrixGridProps {
   selected: readonly Permission[];
   lockedPermissions: readonly Permission[];
   onToggle: (perm: Permission) => void;
+  error?: string | null;
+  errorId?: string;
+  gridRef?: RefObject<HTMLDivElement | null>;
 }
 
 export function PermissionMatrixGrid({
@@ -278,68 +454,82 @@ export function PermissionMatrixGrid({
   selected,
   lockedPermissions,
   onToggle,
+  error,
+  errorId,
+  gridRef,
 }: PermissionMatrixGridProps) {
   const baseId = useId();
+  const resolvedErrorId = errorId ?? `${baseId}-error`;
   return (
-    <div
-      role="group"
-      className="grid grid-cols-1 md:grid-cols-2 gap-3"
-      aria-label="Permission matrix"
-    >
-      {grouped.map(([category, items]) => (
-        <fieldset
-          key={category}
-          className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 space-y-2"
-        >
-          <legend className="px-1 text-xs font-semibold text-slate-700">{category}</legend>
-          {items.map((item) => {
-            const checked = selected.includes(item.permission);
-            const locked = lockedPermissions.includes(item.permission);
-            const inputId = `${baseId}-${item.permission}`;
-            return (
-              <div
-                key={item.permission}
-                className={`flex items-start gap-2.5 rounded-lg p-1.5 text-xs ${
-                  locked ? 'border border-slate-200 bg-slate-100/70' : 'hover:bg-white'
-                }`}
-              >
-                <Checkbox
-                  id={inputId}
-                  checked={checked}
-                  disabled={locked}
-                  onChange={() => onToggle(item.permission)}
-                  className="mt-0.5 shrink-0"
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <label
-                      htmlFor={inputId}
-                      className={`font-medium text-slate-900 ${
-                        locked ? 'cursor-not-allowed' : 'cursor-pointer'
-                      }`}
-                    >
-                      {item.label}
-                    </label>
-                    <code className="font-mono text-[11px] text-slate-500">{item.permission}</code>
-                    {item.high_risk && (
-                      <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
-                        High risk
-                      </span>
-                    )}
-                    {locked && (
-                      <span className="inline-flex items-center gap-1 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
-                        <Lock className="h-2.5 w-2.5" aria-hidden="true" />
-                        Required
-                      </span>
-                    )}
+    <div className="space-y-1.5">
+      <div
+        ref={gridRef}
+        role="group"
+        aria-label="Permission matrix"
+        aria-describedby={error ? resolvedErrorId : undefined}
+        className={`grid grid-cols-1 md:grid-cols-2 gap-3 rounded-xl ${
+          error ? 'p-1.5 ring-2 ring-rose-600/30 border border-rose-600' : ''
+        }`}
+      >
+        {grouped.map(([category, items]) => (
+          <fieldset
+            key={category}
+            className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 space-y-2"
+          >
+            <legend className="px-1 text-xs font-semibold text-slate-700">{category}</legend>
+            {items.map((item) => {
+              const checked = selected.includes(item.permission);
+              const locked = lockedPermissions.includes(item.permission);
+              const inputId = `${baseId}-${item.permission}`;
+              return (
+                <div
+                  key={item.permission}
+                  className={`flex items-start gap-2.5 rounded-lg p-1.5 text-xs ${
+                    locked ? 'border border-slate-200 bg-slate-100/70' : 'hover:bg-white'
+                  }`}
+                >
+                  <Checkbox
+                    id={inputId}
+                    checked={checked}
+                    disabled={locked}
+                    aria-invalid={error ? true : undefined}
+                    onChange={() => onToggle(item.permission)}
+                    className="mt-0.5 shrink-0"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <label
+                        htmlFor={inputId}
+                        className={`font-medium text-slate-900 ${
+                          locked ? 'cursor-not-allowed' : 'cursor-pointer'
+                        }`}
+                      >
+                        {item.label}
+                      </label>
+                      <code className="font-mono text-[11px] text-slate-500">
+                        {item.permission}
+                      </code>
+                      {item.high_risk && (
+                        <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                          High risk
+                        </span>
+                      )}
+                      {locked && (
+                        <span className="inline-flex items-center gap-1 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
+                          <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                          Required
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-0.5">{item.description}</p>
                   </div>
-                  <p className="text-[11px] text-slate-500 mt-0.5">{item.description}</p>
                 </div>
-              </div>
-            );
-          })}
-        </fieldset>
-      ))}
+              );
+            })}
+          </fieldset>
+        ))}
+      </div>
+      <FieldError id={resolvedErrorId} error={error} />
     </div>
   );
 }

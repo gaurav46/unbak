@@ -1,0 +1,89 @@
+import { useEffect, useRef, type RefObject } from 'react';
+
+export interface UseDismissiblePopoverOptions {
+  /** Whether the popover is currently open. */
+  open: boolean;
+  /** Called when the popover should be dismissed (outside mousedown, Escape, or outside focusin). */
+  onDismiss: () => void;
+  /** Outer container ref used for outside mousedown detection (and default focusin containment). */
+  containerRef: Readonly<RefObject<HTMLElement | null>>;
+  /** Trigger element ref that receives focus when dismissed via Escape. */
+  triggerRef: Readonly<RefObject<HTMLElement | null>>;
+  /**
+   * Optional list of refs defining the focus containment boundary for `focusin` dismissal.
+   * When omitted or empty, falls back to `[containerRef]`.
+   */
+  focusContainRefs?: readonly Readonly<RefObject<HTMLElement | null>>[];
+  /** Optional callback invoked once when `open` transitions to `true` to set initial focus. */
+  onOpenFocus?: () => void;
+}
+
+/**
+ * Shared dismissal and focus-restoration hook for header popovers and menus.
+ *
+ * When `open` transitions to `true`, invokes `onOpenFocus` once and attaches document-level
+ * `mousedown`, `Escape` `keydown` (restoring focus to `triggerRef`), and `focusin` listeners
+ * with automatic cleanup on close or unmount.
+ */
+export function useDismissiblePopover({
+  open,
+  onDismiss,
+  containerRef,
+  triggerRef,
+  focusContainRefs,
+  onOpenFocus,
+}: UseDismissiblePopoverOptions): void {
+  const onDismissRef = useRef(onDismiss);
+  const onOpenFocusRef = useRef(onOpenFocus);
+  const focusContainRefsRef = useRef(focusContainRefs);
+
+  useEffect(() => {
+    onDismissRef.current = onDismiss;
+    onOpenFocusRef.current = onOpenFocus;
+    focusContainRefsRef.current = focusContainRefs;
+  });
+
+  useEffect(() => {
+    if (!open) return;
+
+    onOpenFocusRef.current?.();
+
+    const handlePointerDown = (ev: MouseEvent) => {
+      const target = ev.target;
+      if (!(target instanceof Node)) return;
+      if (containerRef.current && !containerRef.current.contains(target)) {
+        onDismissRef.current();
+      }
+    };
+
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        onDismissRef.current();
+        triggerRef.current?.focus();
+      }
+    };
+
+    const handleFocusIn = (ev: FocusEvent) => {
+      const target = ev.target;
+      if (!(target instanceof Node)) return;
+      const containRefs =
+        focusContainRefsRef.current && focusContainRefsRef.current.length > 0
+          ? focusContainRefsRef.current
+          : [containerRef];
+      const hasMountedNode = containRefs.some((ref) => ref.current !== null);
+      if (hasMountedNode && !containRefs.some((ref) => ref.current?.contains(target))) {
+        onDismissRef.current();
+      }
+    };
+
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('focusin', handleFocusIn);
+
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('focusin', handleFocusIn);
+    };
+  }, [open, containerRef, triggerRef]);
+}

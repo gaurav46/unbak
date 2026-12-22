@@ -80,6 +80,7 @@ export interface RealtimeActionsContextValue {
   resumeToast: (eventId: string) => void;
   setPersistToasts: (persist: boolean) => void;
   clearFeed: () => void;
+  retryConnection: () => void;
 }
 
 export type RealtimeFeedHookValue = RealtimeFeedContextValue &
@@ -447,6 +448,10 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
     setSessionFeed((prev) => (prev.items.length === 0 ? prev : { ...prev, items: [] }));
   }, []);
 
+  const retryConnection = useCallback(() => {
+    clientRef.current?.retry();
+  }, []);
+
   const unreadCount = useMemo(
     () => feed.reduce((acc, item) => acc + (item.read ? 0 : 1), 0),
     [feed],
@@ -489,8 +494,18 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
       resumeToast,
       setPersistToasts,
       clearFeed,
+      retryConnection,
     }),
-    [markRead, markAllRead, dismissToast, pauseToast, resumeToast, setPersistToasts, clearFeed],
+    [
+      markRead,
+      markAllRead,
+      dismissToast,
+      pauseToast,
+      resumeToast,
+      setPersistToasts,
+      clearFeed,
+      retryConnection,
+    ],
   );
 
   return (
@@ -551,4 +566,13 @@ export function useRealtimeToasts(): RealtimeToastsHookValue {
 export function useRealtimeConnectionState(): RealtimeConnectionState {
   const connection = useContext(RealtimeConnectionContext);
   return connection?.connectionState ?? 'disconnected';
+}
+
+/** Trigger a manual WebSocket reconnect attempt (resets pre-open blocked state). */
+export function useRealtimeRetry(): () => void {
+  const actions = useContext(RealtimeActionsContext);
+  if (!actions) {
+    throw new Error('useRealtimeRetry must be used inside RealtimeProvider');
+  }
+  return actions.retryConnection;
 }
