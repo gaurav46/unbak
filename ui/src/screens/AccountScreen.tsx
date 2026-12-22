@@ -114,16 +114,56 @@ function TokenStatusBadge({ status }: { status: ApiTokenStatus }) {
 }
 
 const FALLBACK_SERVER_URL = 'http://127.0.0.1:8080';
+const VITE_DEV_PORT = '5173';
+const PREVIEW_TOKEN_PLACEHOLDER = 'unbak_pqt_...';
 
-function defaultServerUrl(): string {
-  if (
-    typeof window !== 'undefined' &&
-    window.location?.origin &&
-    window.location.origin !== 'null'
-  ) {
-    return window.location.origin;
+export interface DefaultServerUrlOptions {
+  envServerUrl?: string;
+  isDev?: boolean;
+  windowOrigin?: string;
+}
+
+export function isViteDevProxyUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      isLoopbackHostname(parsed.hostname) &&
+      parsed.port === VITE_DEV_PORT
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function resolveDefaultServerUrl(options?: DefaultServerUrlOptions): string {
+  const envUrl = options?.envServerUrl ?? import.meta.env.VITE_WORKER_SERVER_URL;
+  if (typeof envUrl === 'string' && envUrl.trim()) {
+    const validated = validateServerUrl(envUrl);
+    if (validated.ok) {
+      return validated.url;
+    }
+  }
+  const origin =
+    options?.windowOrigin ??
+    (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+      ? window.location.origin
+      : undefined);
+  const isDev = options?.isDev ?? Boolean(import.meta.env.DEV);
+
+  if (origin) {
+    if (isDev && isViteDevProxyUrl(origin)) {
+      return FALLBACK_SERVER_URL;
+    }
+    return origin.replace(/\/+$/, '');
   }
   return FALLBACK_SERVER_URL;
+}
+
+function defaultServerUrl(): string {
+  return resolveDefaultServerUrl();
 }
 
 type ServerUrlValidation = { ok: true; url: string } | { ok: false; error: string };
@@ -203,9 +243,54 @@ export function validateServerUrl(raw: string): ServerUrlValidation {
   return { ok: true, url: parsed.origin.replace(/\/+$/, '') };
 }
 
-export function buildTokenFileSnippet(accessToken: string, serverUrl: string): string {
+export type WorkerPathValidation =
+  { ok: true; value: string | null } | { ok: false; error: string };
+
+export function validateWorkerPath(raw: string, label: string): WorkerPathValidation {
+  if (hasControlCharacters(raw)) {
+    return {
+      ok: false,
+      error: `${label} must not contain control characters or newlines.`,
+    };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, value: null };
+  }
+  return { ok: true, value: trimmed };
+}
+
+export function escapePosixSingleQuoted(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+export interface WorkerSnippetOptions {
+  kekFile?: string | null;
+  allowedBackupDir?: string | null;
+}
+
+export function buildTokenFileSnippet(
+  accessToken: string,
+  serverUrl: string,
+  options?: WorkerSnippetOptions,
+): string {
   const normalizedUrl = serverUrl.replace(/\/+$/, '');
-  return `printf '%s\\n' '${accessToken}' > ~/.unbak-token && chmod 600 ~/.unbak-token && unbak-worker --server-url '${normalizedUrl}' --token-file ~/.unbak-token`;
+  const workerArgs = [
+    'unbak-worker',
+    '--server-url',
+    escapePosixSingleQuoted(normalizedUrl),
+    '--token-file',
+    '~/.unbak-token',
+  ];
+  const kekFile = options?.kekFile?.trim();
+  if (kekFile) {
+    workerArgs.push('--kek-file', escapePosixSingleQuoted(kekFile));
+  }
+  const allowedBackupDir = options?.allowedBackupDir?.trim();
+  if (allowedBackupDir) {
+    workerArgs.push('--allowed-backup-dir', escapePosixSingleQuoted(allowedBackupDir));
+  }
+  return `printf '%s\\n' ${escapePosixSingleQuoted(accessToken)} > ~/.unbak-token && chmod 600 ~/.unbak-token && ${workerArgs.join(' ')}`;
 }
 
 export function buildCurlExampleSnippet(accessToken: string, serverUrl: string): string {
@@ -229,6 +314,8 @@ export function AccountScreen() {
   const [formError, setFormError] = useState<string | null>(null);
   const [revealedToken, setRevealedToken] = useState<CreateApiTokenResponse | null>(null);
   const [serverUrl, setServerUrl] = useState<string>(defaultServerUrl);
+  const [kekFile, setKekFile] = useState('');
+  const [allowedBackupDir, setAllowedBackupDir] = useState('');
   const [copiedMode, setCopiedMode] = useState<'token' | 'worker' | 'curl' | null>(null);
   const [hasCopied, setHasCopied] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
@@ -241,8 +328,38 @@ export function AccountScreen() {
   const modalDescId = useId();
   const serverUrlInputId = useId();
   const serverUrlHintId = useId();
+  const serverUrlWarningId = useId();
   const serverUrlErrorId = useId();
+  const kekFileInputId = useId();
+  const kekFileHintId = useId();
+  const kekFileErrorId = useId();
+  const allowedBackupDirInputId = useId();
+  const allowedBackupDirHintId = useId();
+  const allowedBackupDirErrorId = useId();
+  const workerPreviewLabelId = useId();
   const serverUrlValidation = validateServerUrl(serverUrl);
+  const kekFileValidation = validateWorkerPath(kekFile, 'KEK file path');
+  const allowedBackupDirValidation = validateWorkerPath(
+    allowedBackupDir,
+    'Allowed backup directory',
+  );
+  const showViteProxyWarning = serverUrlValidation.ok && isViteDevProxyUrl(serverUrlValidation.url);
+  const canCopyWorkerSnippet =
+    canExecuteRuns &&
+    serverUrlValidation.ok &&
+    kekFileValidation.ok &&
+    allowedBackupDirValidation.ok;
+  const workerCommandPreview =
+    revealedToken &&
+    canExecuteRuns &&
+    serverUrlValidation.ok &&
+    kekFileValidation.ok &&
+    allowedBackupDirValidation.ok
+      ? buildTokenFileSnippet(PREVIEW_TOKEN_PLACEHOLDER, serverUrlValidation.url, {
+          kekFile: kekFileValidation.value,
+          allowedBackupDir: allowedBackupDirValidation.value,
+        })
+      : null;
   const permissionsListId = useId();
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const copyButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -281,6 +398,8 @@ export function AccountScreen() {
       copyTimerRef.current = null;
     }
     setRevealedToken(null);
+    setKekFile('');
+    setAllowedBackupDir('');
     setCopiedMode(null);
     setHasCopied(false);
     setCopyError(null);
@@ -344,6 +463,8 @@ export function AccountScreen() {
           }
           setRevealedToken(created);
           setServerUrl(defaultServerUrl());
+          setKekFile('');
+          setAllowedBackupDir('');
           setCopiedMode(null);
           setHasCopied(false);
           setCopyError(null);
@@ -376,8 +497,11 @@ export function AccountScreen() {
     } else {
       if (!serverUrlValidation.ok) return;
       if (mode === 'worker') {
-        if (!canExecuteRuns) return;
-        text = buildTokenFileSnippet(revealedToken.access_token, serverUrlValidation.url);
+        if (!canExecuteRuns || !kekFileValidation.ok || !allowedBackupDirValidation.ok) return;
+        text = buildTokenFileSnippet(revealedToken.access_token, serverUrlValidation.url, {
+          kekFile: kekFileValidation.value,
+          allowedBackupDir: allowedBackupDirValidation.value,
+        });
         label = 'Worker snippet copied to clipboard.';
       } else {
         text = buildCurlExampleSnippet(revealedToken.access_token, serverUrlValidation.url);
@@ -701,62 +825,223 @@ export function AccountScreen() {
                 </OutlinedButton>
               </div>
 
-              <div
-                className={`border-t pt-3 flex flex-wrap items-start gap-2.5 ${
-                  copyError ? 'border-amber-200' : 'border-emerald-200'
-                }`}
-              >
-                <div className="flex-1 min-w-[240px]">
-                  <label
-                    htmlFor={serverUrlInputId}
-                    className={`block text-xs font-medium mb-1 ${
-                      copyError ? 'text-amber-950' : 'text-emerald-900'
-                    }`}
-                  >
-                    Server URL
-                  </label>
-                  <TextInput
-                    id={serverUrlInputId}
-                    type="url"
-                    value={serverUrl}
-                    onChange={(e) => {
-                      setServerUrl(e.target.value);
-                      if (copiedMode === 'worker' || copiedMode === 'curl') {
-                        setCopiedMode(null);
-                      }
-                    }}
-                    aria-invalid={!serverUrlValidation.ok}
-                    aria-describedby={serverUrlValidation.ok ? serverUrlHintId : serverUrlErrorId}
-                    className={`w-full rounded-lg px-3 py-1.5 text-xs font-mono ${
-                      serverUrlValidation.ok ? '' : 'border-rose-600'
-                    }`}
-                  />
-                  {serverUrlValidation.ok ? (
-                    <p
-                      id={serverUrlHintId}
-                      className={`mt-1 text-[11px] ${
-                        copyError ? 'text-amber-900' : 'text-emerald-800'
+              {canExecuteRuns ? (
+                <div
+                  className={`border-t pt-3 space-y-3 ${
+                    copyError ? 'border-amber-200' : 'border-emerald-200'
+                  }`}
+                >
+                  <div>
+                    <label
+                      htmlFor={serverUrlInputId}
+                      className={`block text-xs font-medium mb-1 ${
+                        copyError ? 'text-amber-950' : 'text-emerald-900'
                       }`}
                     >
-                      {canExecuteRuns
-                        ? 'Included as --server-url in copied snippets; edit if workers reach a different host.'
-                        : 'Used as the base URL in copied curl examples; edit if clients reach a different host.'}
-                    </p>
-                  ) : (
+                      Server URL
+                    </label>
+                    <TextInput
+                      id={serverUrlInputId}
+                      type="url"
+                      value={serverUrl}
+                      onChange={(e) => {
+                        setServerUrl(e.target.value);
+                        if (copiedMode === 'worker' || copiedMode === 'curl') {
+                          setCopiedMode(null);
+                        }
+                      }}
+                      aria-invalid={!serverUrlValidation.ok}
+                      aria-describedby={
+                        serverUrlValidation.ok
+                          ? [serverUrlHintId, showViteProxyWarning ? serverUrlWarningId : null]
+                              .filter(Boolean)
+                              .join(' ')
+                          : serverUrlErrorId
+                      }
+                      className={`w-full rounded-lg px-3 py-1.5 text-xs font-mono ${
+                        serverUrlValidation.ok ? '' : 'border-rose-600'
+                      }`}
+                    />
+                    {serverUrlValidation.ok ? (
+                      <>
+                        <p
+                          id={serverUrlHintId}
+                          className={`mt-1 text-[11px] ${
+                            copyError ? 'text-amber-900' : 'text-emerald-800'
+                          }`}
+                        >
+                          Defaults to the local control-plane server. Edit if workers reach a
+                          different host.
+                        </p>
+                        {showViteProxyWarning && (
+                          <p
+                            id={serverUrlWarningId}
+                            data-testid="vite-proxy-warning"
+                            className="mt-1.5 flex items-start gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900"
+                          >
+                            <AlertTriangle
+                              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-800"
+                              aria-hidden="true"
+                            />
+                            <span>
+                              Port 5173 routes through the Vite dev proxy. Point workers directly at
+                              unbak-server (typically http://127.0.0.1:8080) unless proxy routing is
+                              intentional.
+                            </span>
+                          </p>
+                        )}
+                      </>
+                    ) : (
+                      <p
+                        id={serverUrlErrorId}
+                        role="alert"
+                        className="mt-1 text-[11px] font-medium text-rose-800"
+                      >
+                        {serverUrlValidation.error}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div>
+                      <label
+                        htmlFor={kekFileInputId}
+                        className={`block text-xs font-medium mb-1 ${
+                          copyError ? 'text-amber-950' : 'text-emerald-900'
+                        }`}
+                      >
+                        KEK file path
+                      </label>
+                      <TextInput
+                        id={kekFileInputId}
+                        type="text"
+                        value={kekFile}
+                        placeholder=".dev-secrets/kek.json"
+                        onChange={(e) => {
+                          setKekFile(e.target.value);
+                          if (copiedMode === 'worker') {
+                            setCopiedMode(null);
+                          }
+                        }}
+                        aria-invalid={!kekFileValidation.ok}
+                        aria-describedby={kekFileValidation.ok ? kekFileHintId : kekFileErrorId}
+                        className={`w-full rounded-lg px-3 py-1.5 text-xs font-mono ${
+                          kekFileValidation.ok ? '' : 'border-rose-600'
+                        }`}
+                      />
+                      {kekFileValidation.ok ? (
+                        <p
+                          id={kekFileHintId}
+                          className={`mt-1 text-[11px] ${
+                            copyError ? 'text-amber-900' : 'text-emerald-800'
+                          }`}
+                        >
+                          {kekFileValidation.value
+                            ? 'Included as --kek-file for secret-backed probes.'
+                            : 'Empty: omits --kek-file. Secret-backed probes stay disabled unless UNBAK_KEK_FILE is set.'}
+                        </p>
+                      ) : (
+                        <p
+                          id={kekFileErrorId}
+                          role="alert"
+                          className="mt-1 text-[11px] font-medium text-rose-800"
+                        >
+                          {kekFileValidation.error}
+                        </p>
+                      )}
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor={allowedBackupDirInputId}
+                        className={`block text-xs font-medium mb-1 ${
+                          copyError ? 'text-amber-950' : 'text-emerald-900'
+                        }`}
+                      >
+                        Allowed backup directory
+                      </label>
+                      <TextInput
+                        id={allowedBackupDirInputId}
+                        type="text"
+                        value={allowedBackupDir}
+                        placeholder=".dev-backups"
+                        onChange={(e) => {
+                          setAllowedBackupDir(e.target.value);
+                          if (copiedMode === 'worker') {
+                            setCopiedMode(null);
+                          }
+                        }}
+                        aria-invalid={!allowedBackupDirValidation.ok}
+                        aria-describedby={
+                          allowedBackupDirValidation.ok
+                            ? allowedBackupDirHintId
+                            : allowedBackupDirErrorId
+                        }
+                        className={`w-full rounded-lg px-3 py-1.5 text-xs font-mono ${
+                          allowedBackupDirValidation.ok ? '' : 'border-rose-600'
+                        }`}
+                      />
+                      {allowedBackupDirValidation.ok ? (
+                        <p
+                          id={allowedBackupDirHintId}
+                          className={`mt-1 text-[11px] ${
+                            copyError ? 'text-amber-900' : 'text-emerald-800'
+                          }`}
+                        >
+                          {allowedBackupDirValidation.value
+                            ? 'Included as --allowed-backup-dir for local .bak discovery and local Iceberg probes.'
+                            : 'Empty: omits --allowed-backup-dir. Local .bak discovery and local Iceberg probes fail closed.'}
+                        </p>
+                      ) : (
+                        <p
+                          id={allowedBackupDirErrorId}
+                          role="alert"
+                          className="mt-1 text-[11px] font-medium text-rose-800"
+                        >
+                          {allowedBackupDirValidation.error}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
                     <p
-                      id={serverUrlErrorId}
-                      role="alert"
-                      className="mt-1 text-[11px] font-medium text-rose-800"
+                      id={workerPreviewLabelId}
+                      className={`text-xs font-medium mb-1 ${
+                        copyError ? 'text-amber-950' : 'text-emerald-900'
+                      }`}
                     >
-                      {serverUrlValidation.error}
+                      Worker command preview
                     </p>
-                  )}
-                </div>
-                <div className="flex flex-wrap items-center gap-2 sm:pt-5">
-                  {canExecuteRuns && (
+                    <ScrollableRegion
+                      axis="x"
+                      ariaLabelledBy={workerPreviewLabelId}
+                      className={`w-full max-w-full rounded-lg border bg-white px-3 py-2 ${
+                        copyError ? 'border-amber-300' : 'border-emerald-200'
+                      }`}
+                    >
+                      {workerCommandPreview ? (
+                        <code
+                          data-testid="worker-command-preview"
+                          className="block whitespace-nowrap text-xs font-mono text-slate-900 select-all"
+                        >
+                          {workerCommandPreview}
+                        </code>
+                      ) : (
+                        <p
+                          data-testid="worker-command-preview"
+                          className="text-xs text-on-surface-variant"
+                        >
+                          Fix the validation errors above to preview and copy the worker command.
+                        </p>
+                      )}
+                    </ScrollableRegion>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
                     <OutlinedButton
                       onClick={() => void handleCopy('worker')}
-                      disabled={!serverUrlValidation.ok}
+                      disabled={!canCopyWorkerSnippet}
                       className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium whitespace-nowrap"
                     >
                       {copiedMode === 'worker' ? (
@@ -771,26 +1056,122 @@ export function AccountScreen() {
                         </>
                       )}
                     </OutlinedButton>
-                  )}
-                  <OutlinedButton
-                    onClick={() => void handleCopy('curl')}
-                    disabled={!serverUrlValidation.ok}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium whitespace-nowrap"
-                  >
-                    {copiedMode === 'curl' ? (
+                    <OutlinedButton
+                      onClick={() => void handleCopy('curl')}
+                      disabled={!serverUrlValidation.ok}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium whitespace-nowrap"
+                    >
+                      {copiedMode === 'curl' ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                          Copy curl example
+                        </>
+                      )}
+                    </OutlinedButton>
+                  </div>
+                </div>
+              ) : (
+                <div
+                  className={`border-t pt-3 flex flex-wrap items-start gap-2.5 ${
+                    copyError ? 'border-amber-200' : 'border-emerald-200'
+                  }`}
+                >
+                  <div className="flex-1 min-w-[240px]">
+                    <label
+                      htmlFor={serverUrlInputId}
+                      className={`block text-xs font-medium mb-1 ${
+                        copyError ? 'text-amber-950' : 'text-emerald-900'
+                      }`}
+                    >
+                      Server URL
+                    </label>
+                    <TextInput
+                      id={serverUrlInputId}
+                      type="url"
+                      value={serverUrl}
+                      onChange={(e) => {
+                        setServerUrl(e.target.value);
+                        if (copiedMode === 'curl') {
+                          setCopiedMode(null);
+                        }
+                      }}
+                      aria-invalid={!serverUrlValidation.ok}
+                      aria-describedby={
+                        serverUrlValidation.ok
+                          ? [serverUrlHintId, showViteProxyWarning ? serverUrlWarningId : null]
+                              .filter(Boolean)
+                              .join(' ')
+                          : serverUrlErrorId
+                      }
+                      className={`w-full rounded-lg px-3 py-1.5 text-xs font-mono ${
+                        serverUrlValidation.ok ? '' : 'border-rose-600'
+                      }`}
+                    />
+                    {serverUrlValidation.ok ? (
                       <>
-                        <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
-                        Copied
+                        <p
+                          id={serverUrlHintId}
+                          className={`mt-1 text-[11px] ${
+                            copyError ? 'text-amber-900' : 'text-emerald-800'
+                          }`}
+                        >
+                          Used as the base URL in copied curl examples; edit if clients reach a
+                          different host.
+                        </p>
+                        {showViteProxyWarning && (
+                          <p
+                            id={serverUrlWarningId}
+                            data-testid="vite-proxy-warning"
+                            className="mt-1.5 flex items-start gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900"
+                          >
+                            <AlertTriangle
+                              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-800"
+                              aria-hidden="true"
+                            />
+                            <span>
+                              Port 5173 routes through the Vite dev proxy. Point requests directly
+                              at unbak-server (typically http://127.0.0.1:8080) unless proxy routing
+                              is intentional.
+                            </span>
+                          </p>
+                        )}
                       </>
                     ) : (
-                      <>
-                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                        Copy curl example
-                      </>
+                      <p
+                        id={serverUrlErrorId}
+                        role="alert"
+                        className="mt-1 text-[11px] font-medium text-rose-800"
+                      >
+                        {serverUrlValidation.error}
+                      </p>
                     )}
-                  </OutlinedButton>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 sm:pt-5">
+                    <OutlinedButton
+                      onClick={() => void handleCopy('curl')}
+                      disabled={!serverUrlValidation.ok}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium whitespace-nowrap"
+                    >
+                      {copiedMode === 'curl' ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                          Copy curl example
+                        </>
+                      )}
+                    </OutlinedButton>
+                  </div>
                 </div>
-              </div>
+              )}
 
               {!canExecuteRuns && (
                 <p
