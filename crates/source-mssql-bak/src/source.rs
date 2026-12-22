@@ -1752,6 +1752,103 @@ fn run_decode_loop<S: PageWindowSource>(source: &mut S, ctx: &mut DecodeContext)
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct WindowDecodeParams<'a> {
+    lob_ref: Option<LobStoreRef<'a>>,
+    effective_batch_bytes: usize,
+    lob_reserved_bytes: usize,
+}
+
+enum WindowPage<'a> {
+    /// Page slice borrowed from an already-materialized window buffer or decompressed run.
+    Borrowed(&'a [u8]),
+    /// Page bytes were read into the caller-provided `scratch` slice.
+    LoadedInScratch,
+    /// Page offset is unavailable in the current window; advance `*page_idx` and continue.
+    Skip,
+    /// No more pages remain in this window.
+    End,
+}
+
+enum WindowLoopOutcome {
+    /// All pages in the current window were processed.
+    Finished,
+    /// `ctx.reached_max_rows()` triggered before finishing the window.
+    MaxRowsReached,
+    /// Downstream receiver was dropped.
+    ReceiverClosed,
+    /// A batch must be sent cooperatively after window permits drop; `*page_idx` and
+    /// `*resume_slot` have already been updated for resumption.
+    NeedBlockingSend(RecordBatch),
+}
+
+/// Shared inner page-decode loop for a single window across [`PageWindowSource`] implementations.
+///
+/// Runs the canonical loop preamble before each page: checks `ctx.cancel.is_cancelled()` first
+/// (returning `Err(BakError::Core(CoreError::Cancelled))`) and then `ctx.reached_max_rows()`
+/// (returning `Ok(WindowLoopOutcome::MaxRowsReached)`). This matches [`run_decode_loop`] and
+/// [`DecodeContext::process_page`], intentionally aligning [`StreamingUncompressedSource`] so that
+/// concurrent cancellation and `max_rows` immediately return `CoreError::Cancelled` instead of
+/// deferring cancellation to `run_decode_loop`.
+fn decode_page_window<'a, F>(
+    ctx: &mut DecodeContext,
+    params: WindowDecodeParams<'_>,
+    batch_reserve: &mut BudgetPermit,
+    page_idx: &mut usize,
+    resume_slot: &mut Option<u16>,
+    scratch: &mut [u8],
+    mut next_page: F,
+) -> BakResult<WindowLoopOutcome>
+where
+    F: FnMut(usize, &mut [u8]) -> BakResult<WindowPage<'a>>,
+{
+    loop {
+        if ctx.cancel.is_cancelled() {
+            return Err(BakError::Core(CoreError::Cancelled));
+        }
+        if ctx.reached_max_rows() {
+            return Ok(WindowLoopOutcome::MaxRowsReached);
+        }
+        let raw_page: &[u8] = match next_page(*page_idx, scratch)? {
+            WindowPage::Borrowed(page) => page,
+            WindowPage::LoadedInScratch => scratch,
+            WindowPage::Skip => {
+                *page_idx += 1;
+                *resume_slot = None;
+                continue;
+            }
+            WindowPage::End => return Ok(WindowLoopOutcome::Finished),
+        };
+        match ctx.process_page(
+            raw_page,
+            params.lob_ref,
+            params.effective_batch_bytes,
+            params.lob_reserved_bytes,
+            *resume_slot,
+            batch_reserve,
+        )? {
+            PageDecodeOutcome::Done => {
+                *page_idx += 1;
+                *resume_slot = None;
+            }
+            PageDecodeOutcome::ReceiverClosed => return Ok(WindowLoopOutcome::ReceiverClosed),
+            PageDecodeOutcome::NeedBlockingSend {
+                batch,
+                next_slot,
+                page_done,
+            } => {
+                if page_done {
+                    *page_idx += 1;
+                    *resume_slot = None;
+                } else {
+                    *resume_slot = Some(next_slot);
+                }
+                return Ok(WindowLoopOutcome::NeedBlockingSend(batch));
+            }
+        }
+    }
+}
+
 struct SelectiveV2Plan {
     plan: SelectedChunksPlan,
     lob_scratch_bytes: usize,
@@ -1944,49 +2041,38 @@ impl PageWindowSource for SelectiveV2Source<'_> {
         }
         let lob_ref = (lob_store.page_count() > 0).then_some(LobStoreRef::Borrowed(&lob_store));
 
-        while let Some(&mtf_off) = self.target_pages.get(self.page_idx) {
-            if ctx.cancel.is_cancelled() {
-                return Err(BakError::Core(CoreError::Cancelled));
-            }
-            if ctx.reached_max_rows() {
-                break;
-            }
-            let Some(raw_page) = slice_page_from_runs(&runs, mtf_off) else {
-                self.page_idx += 1;
-                self.resume_slot = None;
-                continue;
-            };
-            match ctx.process_page(
-                raw_page,
+        let target_pages = &self.target_pages;
+        let outcome = decode_page_window(
+            ctx,
+            WindowDecodeParams {
                 lob_ref,
                 effective_batch_bytes,
-                lob_scratch_permit.bytes(),
-                self.resume_slot,
-                &mut batch_reserve,
-            )? {
-                PageDecodeOutcome::Done => {
-                    self.page_idx += 1;
-                    self.resume_slot = None;
-                }
-                PageDecodeOutcome::ReceiverClosed => return Ok(WindowOutcome::ReceiverClosed),
-                PageDecodeOutcome::NeedBlockingSend {
-                    batch,
-                    next_slot,
-                    page_done,
-                } => {
-                    if page_done {
-                        self.page_idx += 1;
-                        self.resume_slot = None;
-                    } else {
-                        self.resume_slot = Some(next_slot);
-                    }
-                    self.plan = self.plan_remaining_suffix(ctx)?;
-                    return Ok(WindowOutcome::NeedBlockingSend(batch));
-                }
+                lob_reserved_bytes: lob_scratch_permit.bytes(),
+            },
+            &mut batch_reserve,
+            &mut self.page_idx,
+            &mut self.resume_slot,
+            &mut [],
+            |idx, _| {
+                let Some(&mtf_off) = target_pages.get(idx) else {
+                    return Ok(WindowPage::End);
+                };
+                Ok(match slice_page_from_runs(&runs, mtf_off) {
+                    Some(raw_page) => WindowPage::Borrowed(raw_page),
+                    None => WindowPage::Skip,
+                })
+            },
+        )?;
+        match outcome {
+            WindowLoopOutcome::Finished | WindowLoopOutcome::MaxRowsReached => {
+                Ok(WindowOutcome::Continue)
+            }
+            WindowLoopOutcome::ReceiverClosed => Ok(WindowOutcome::ReceiverClosed),
+            WindowLoopOutcome::NeedBlockingSend(batch) => {
+                self.plan = self.plan_remaining_suffix(ctx)?;
+                Ok(WindowOutcome::NeedBlockingSend(batch))
             }
         }
-
-        Ok(WindowOutcome::Continue)
     }
 
     fn release_persistent_permits(&mut self) {}
@@ -2114,50 +2200,38 @@ impl PageWindowSource for SelectiveUncompressedSource<'_> {
             ctx.effective_batch_bytes(working_permit.bytes().saturating_add(batch_reserve.bytes()));
         let mut page_buf = [0u8; PAGE_SIZE];
 
-        while let Some(&mtf_off) = self.target_pages.get(self.page_idx) {
-            if ctx.cancel.is_cancelled() {
-                return Err(BakError::Core(CoreError::Cancelled));
-            }
-            if ctx.reached_max_rows() {
-                break;
-            }
-            self.reader.read_range_checked(
-                mtf_off,
-                &mut page_buf,
-                "selective_uncompressed_page",
-            )?;
-            self.pages_read += 1;
-
-            match ctx.process_page(
-                &page_buf,
+        let reader = self.reader;
+        let target_pages = &self.target_pages;
+        let pages_read = &mut self.pages_read;
+        let outcome = decode_page_window(
+            ctx,
+            WindowDecodeParams {
                 lob_ref,
                 effective_batch_bytes,
-                self.lob_scratch_bytes,
-                self.resume_slot,
-                &mut batch_reserve,
-            )? {
-                PageDecodeOutcome::Done => {
-                    self.page_idx += 1;
-                    self.resume_slot = None;
-                }
-                PageDecodeOutcome::ReceiverClosed => return Ok(WindowOutcome::ReceiverClosed),
-                PageDecodeOutcome::NeedBlockingSend {
-                    batch,
-                    next_slot,
-                    page_done,
-                } => {
-                    if page_done {
-                        self.page_idx += 1;
-                        self.resume_slot = None;
-                    } else {
-                        self.resume_slot = Some(next_slot);
-                    }
-                    return Ok(WindowOutcome::NeedBlockingSend(batch));
-                }
+                lob_reserved_bytes: self.lob_scratch_bytes,
+            },
+            &mut batch_reserve,
+            &mut self.page_idx,
+            &mut self.resume_slot,
+            &mut page_buf,
+            |idx, scratch| {
+                let Some(&mtf_off) = target_pages.get(idx) else {
+                    return Ok(WindowPage::End);
+                };
+                reader.read_range_checked(mtf_off, scratch, "selective_uncompressed_page")?;
+                *pages_read += 1;
+                Ok(WindowPage::LoadedInScratch)
+            },
+        )?;
+        match outcome {
+            WindowLoopOutcome::Finished | WindowLoopOutcome::MaxRowsReached => {
+                Ok(WindowOutcome::Continue)
+            }
+            WindowLoopOutcome::ReceiverClosed => Ok(WindowOutcome::ReceiverClosed),
+            WindowLoopOutcome::NeedBlockingSend(batch) => {
+                Ok(WindowOutcome::NeedBlockingSend(batch))
             }
         }
-
-        Ok(WindowOutcome::Continue)
     }
 
     fn release_persistent_permits(&mut self) {}
@@ -2412,55 +2486,44 @@ impl PageWindowSource for SampleIndexedV2Source<'_> {
         let effective_batch_bytes = ctx.effective_batch_bytes(held_by_self);
         let lob_ref = (lob_store.page_count() > 0).then_some(LobStoreRef::Borrowed(&lob_store));
 
-        while self.page_idx < window_end {
-            if ctx.cancel.is_cancelled() {
-                return Err(BakError::Core(CoreError::Cancelled));
-            }
-            if ctx.reached_max_rows() {
-                break;
-            }
-            let Some(&mtf_off) = self.target_pages.get(self.page_idx) else {
-                break;
-            };
-            let Some(raw_page) = slice_page_from_runs(&runs, mtf_off) else {
-                self.page_idx += 1;
-                self.resume_slot = None;
-                continue;
-            };
-            match ctx.process_page(
-                raw_page,
+        let target_pages = &self.target_pages;
+        let outcome = decode_page_window(
+            ctx,
+            WindowDecodeParams {
                 lob_ref,
                 effective_batch_bytes,
-                lob_scratch_permit.bytes(),
-                self.resume_slot,
-                &mut batch_reserve,
-            )? {
-                PageDecodeOutcome::Done => {
-                    self.page_idx += 1;
-                    self.resume_slot = None;
+                lob_reserved_bytes: lob_scratch_permit.bytes(),
+            },
+            &mut batch_reserve,
+            &mut self.page_idx,
+            &mut self.resume_slot,
+            &mut [],
+            |idx, _| {
+                if idx >= window_end {
+                    return Ok(WindowPage::End);
                 }
-                PageDecodeOutcome::ReceiverClosed => return Ok(WindowOutcome::ReceiverClosed),
-                PageDecodeOutcome::NeedBlockingSend {
-                    batch,
-                    next_slot,
-                    page_done,
-                } => {
-                    if page_done {
-                        self.page_idx += 1;
-                        self.resume_slot = None;
-                        if self.page_idx >= window_end {
-                            self.reset_window_lob_state();
-                        }
-                    } else {
-                        self.resume_slot = Some(next_slot);
-                    }
-                    return Ok(WindowOutcome::NeedBlockingSend(batch));
+                let Some(&mtf_off) = target_pages.get(idx) else {
+                    return Ok(WindowPage::End);
+                };
+                Ok(match slice_page_from_runs(&runs, mtf_off) {
+                    Some(raw_page) => WindowPage::Borrowed(raw_page),
+                    None => WindowPage::Skip,
+                })
+            },
+        )?;
+        match outcome {
+            WindowLoopOutcome::Finished | WindowLoopOutcome::MaxRowsReached => {
+                self.reset_window_lob_state();
+                Ok(WindowOutcome::Continue)
+            }
+            WindowLoopOutcome::ReceiverClosed => Ok(WindowOutcome::ReceiverClosed),
+            WindowLoopOutcome::NeedBlockingSend(batch) => {
+                if self.page_idx >= window_end {
+                    self.reset_window_lob_state();
                 }
+                Ok(WindowOutcome::NeedBlockingSend(batch))
             }
         }
-
-        self.reset_window_lob_state();
-        Ok(WindowOutcome::Continue)
     }
 
     fn release_persistent_permits(&mut self) {}
@@ -3123,54 +3186,44 @@ impl PageWindowSource for StreamingV2Source<'_> {
         let Some(active) = self.active_window.as_mut() else {
             return Ok(WindowOutcome::Continue);
         };
-        while let Some(&page_mtf_offset) = active.plan.page_offsets.get(active.page_idx) {
-            if ctx.cancel.is_cancelled() {
-                return Err(BakError::Core(CoreError::Cancelled));
-            }
-            if ctx.reached_max_rows() {
-                break;
-            }
-            let Some(raw_page) =
-                slice_window_page(&window_buf, active.plan.buf_base_off, page_mtf_offset)?
-            else {
-                active.page_idx += 1;
-                active.resume_slot = None;
-                continue;
-            };
-            match ctx.process_page(
-                raw_page,
+        let page_offsets = &active.plan.page_offsets;
+        let buf_base_off = active.plan.buf_base_off;
+        let outcome = decode_page_window(
+            ctx,
+            WindowDecodeParams {
                 lob_ref,
                 effective_batch_bytes,
-                lob_scratch_bytes,
-                active.resume_slot,
-                &mut batch_reserve,
-            )? {
-                PageDecodeOutcome::Done => {
-                    active.page_idx += 1;
-                    active.resume_slot = None;
+                lob_reserved_bytes: lob_scratch_bytes,
+            },
+            &mut batch_reserve,
+            &mut active.page_idx,
+            &mut active.resume_slot,
+            &mut [],
+            |idx, _| {
+                let Some(&page_mtf_offset) = page_offsets.get(idx) else {
+                    return Ok(WindowPage::End);
+                };
+                Ok(
+                    match slice_window_page(&window_buf, buf_base_off, page_mtf_offset)? {
+                        Some(raw_page) => WindowPage::Borrowed(raw_page),
+                        None => WindowPage::Skip,
+                    },
+                )
+            },
+        )?;
+        match outcome {
+            WindowLoopOutcome::Finished | WindowLoopOutcome::MaxRowsReached => {
+                self.active_window = None;
+                Ok(WindowOutcome::Continue)
+            }
+            WindowLoopOutcome::ReceiverClosed => Ok(WindowOutcome::ReceiverClosed),
+            WindowLoopOutcome::NeedBlockingSend(batch) => {
+                if !narrow_active_v2_window(&self.meta.container, active)? {
+                    self.active_window = None;
                 }
-                PageDecodeOutcome::ReceiverClosed => return Ok(WindowOutcome::ReceiverClosed),
-                PageDecodeOutcome::NeedBlockingSend {
-                    batch,
-                    next_slot,
-                    page_done,
-                } => {
-                    if page_done {
-                        active.page_idx += 1;
-                        active.resume_slot = None;
-                    } else {
-                        active.resume_slot = Some(next_slot);
-                    }
-                    if !narrow_active_v2_window(&self.meta.container, active)? {
-                        self.active_window = None;
-                    }
-                    return Ok(WindowOutcome::NeedBlockingSend(batch));
-                }
+                Ok(WindowOutcome::NeedBlockingSend(batch))
             }
         }
-
-        self.active_window = None;
-        Ok(WindowOutcome::Continue)
     }
 
     fn release_persistent_permits(&mut self) {
@@ -3452,55 +3505,45 @@ impl PageWindowSource for StreamingUncompressedSource<'_> {
                 index: &s.index,
             });
 
-        for (page_i, raw_page_arr) in win_buf.as_chunks::<PAGE_SIZE>().0.iter().enumerate() {
-            if ctx.reached_max_rows() {
-                return Ok(WindowOutcome::Continue);
-            }
-            match ctx.process_page(
-                raw_page_arr.as_slice(),
+        let pages = win_buf.as_chunks::<PAGE_SIZE>().0;
+        let mut page_i = 0usize;
+        let outcome = decode_page_window(
+            ctx,
+            WindowDecodeParams {
                 lob_ref,
                 effective_batch_bytes,
-                lob_scratch_bytes,
-                self.resume_slot,
-                &mut batch_reserve,
-            )? {
-                PageDecodeOutcome::Done => {
-                    self.resume_slot = None;
-                }
-                PageDecodeOutcome::ReceiverClosed => return Ok(WindowOutcome::ReceiverClosed),
-                PageDecodeOutcome::NeedBlockingSend {
-                    batch,
-                    next_slot,
-                    page_done,
-                } => {
-                    // Advance `cur_off` to the next unprocessed page (skipping the current page if
-                    // we flushed on its final slot); lexical scope drops `win_buf`, `win_permit`,
-                    // and `batch_reserve` before `run_decode_loop` releases `lob_state`.
-                    let advance_pages =
-                        page_i
-                            .checked_add(usize::from(page_done))
-                            .ok_or(BakError::Overflow {
-                                context: "streaming_uncompressed_resume_pages",
-                            })?;
-                    let advance_bytes =
-                        advance_pages
-                            .checked_mul(PAGE_SIZE)
-                            .ok_or(BakError::Overflow {
-                                context: "streaming_uncompressed_resume_advance",
-                            })?;
-                    self.advance_span_by_bytes(
-                        cur_off,
-                        span_limit,
-                        advance_bytes,
-                        (!page_done).then_some(next_slot),
-                    )?;
-                    return Ok(WindowOutcome::NeedBlockingSend(batch));
-                }
+                lob_reserved_bytes: lob_scratch_bytes,
+            },
+            &mut batch_reserve,
+            &mut page_i,
+            &mut self.resume_slot,
+            &mut [],
+            |idx, _| {
+                Ok(match pages.get(idx) {
+                    Some(raw_page_arr) => WindowPage::Borrowed(raw_page_arr.as_slice()),
+                    None => WindowPage::End,
+                })
+            },
+        )?;
+        match outcome {
+            WindowLoopOutcome::Finished => {
+                self.advance_span_by_bytes(cur_off, span_limit, read_bytes, None)?;
+                Ok(WindowOutcome::Continue)
+            }
+            WindowLoopOutcome::MaxRowsReached => Ok(WindowOutcome::Continue),
+            WindowLoopOutcome::ReceiverClosed => Ok(WindowOutcome::ReceiverClosed),
+            WindowLoopOutcome::NeedBlockingSend(batch) => {
+                // Advance `cur_off` to the next unprocessed page (`decode_page_window` already
+                // incremented `page_i` and cleared `self.resume_slot` when the page completed);
+                // lexical scope drops `win_buf`, `win_permit`, and `batch_reserve` before
+                // `run_decode_loop` releases `lob_state`.
+                let advance_bytes = page_i.checked_mul(PAGE_SIZE).ok_or(BakError::Overflow {
+                    context: "streaming_uncompressed_resume_advance",
+                })?;
+                self.advance_span_by_bytes(cur_off, span_limit, advance_bytes, self.resume_slot)?;
+                Ok(WindowOutcome::NeedBlockingSend(batch))
             }
         }
-
-        self.advance_span_by_bytes(cur_off, span_limit, read_bytes, None)?;
-        Ok(WindowOutcome::Continue)
     }
 
     fn release_persistent_permits(&mut self) {
@@ -5991,5 +6034,111 @@ mod tests {
             panic!("inverted selective partition must fail");
         };
         assert_eq!(read_err.kind(), unbak_core::ErrorKind::Data);
+    }
+
+    #[tokio::test]
+    async fn streaming_uncompressed_mid_window_cancel_and_max_rows() {
+        let fixture = build_spaced_lob_fixture(4, 2, 8, 48);
+        let sel = Selection::new(
+            fixture.table_id.clone(),
+            Projection::for_table(&fixture.table_id, vec!["id".to_owned(), "note".to_owned()])
+                .expect("projection"),
+        );
+
+        let mtf_source = MssqlBakSource::from_bytes(fixture.mtf.clone());
+        let plan_ctx = Ctx::new(
+            RunId::new("stream-uncomp-mid-win"),
+            Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+        let mtf_meta = mtf_source
+            .ensure_metadata(&plan_ctx)
+            .await
+            .expect("mtf meta");
+        let mtf_layout = &mtf_meta.discovered.layouts[&fixture.table_id];
+        let mtf_table = mtf_meta
+            .discovered
+            .catalog
+            .table(&fixture.table_id)
+            .expect("table");
+        let mtf_cols = resolve_projected_columns(mtf_layout, &sel.projection).expect("cols");
+        let mtf_lob_targets = resolve_projected_lob_targets(&mtf_meta, mtf_layout, &mtf_cols);
+        let mtf_schema = mtf_table
+            .projected_arrow_schema(&sel.projection)
+            .expect("schema");
+
+        // Budget = 256 KiB so each window spans multiple pages; max_rows = 1 stops mid-window.
+        let budget = Arc::new(ByteBudget::new(256 * 1024).expect("budget"));
+        let (tx, _rx) = mpsc::channel(16);
+        let rt_handle = tokio::runtime::Handle::current();
+        let meta_for_task = Arc::clone(&mtf_meta);
+        let budget_for_task = Arc::clone(&budget);
+        let table_id = fixture.table_id.clone();
+        let mtf_bytes: Arc<[u8]> = Arc::from(fixture.mtf.clone());
+        let target_aus: HashSet<u64> = mtf_layout.allocation_unit_ids.iter().copied().collect();
+        let cd_bit_mask = mtf_layout.cd_bit_column_mask();
+
+        tokio::task::spawn_blocking(move || {
+            let cancel = CancellationToken::new();
+            let mut ctx = DecodeContext {
+                target_aus,
+                cd_bit_mask,
+                max_lob_bytes: DEFAULT_MAX_LOB_BYTES,
+                target_batch_bytes: DEFAULT_TARGET_BATCH_BYTES,
+                channel_cap: 16,
+                max_rows: Some(1),
+                table_id,
+                budget: budget_for_task,
+                cancel: cancel.clone(),
+                rt_handle,
+                tx,
+                builder: ProjectedBatchBuilder::new(mtf_schema, &mtf_cols).expect("builder"),
+                emitted_rows: 0,
+                batches_sent: 0,
+                receiver_closed: false,
+            };
+            let reader = BakReader::from_bytes(mtf_bytes);
+            let mut source = StreamingUncompressedSource::new(
+                &reader,
+                &meta_for_task,
+                0,
+                meta_for_task.container.total_uncompressed_bytes,
+                mtf_lob_targets.page_offsets,
+                &ctx,
+            )
+            .expect("StreamingUncompressedSource");
+
+            // 1) Advance until the window containing the table's data pages triggers max_rows = 1
+            //    mid-window, and verify active_span is preserved without advancing.
+            let mut span_before = None;
+            while source.has_more() && ctx.emitted_rows == 0 {
+                span_before = source.active_span;
+                let outcome = source
+                    .decode_next_window(&mut ctx)
+                    .expect("max_rows window");
+                assert!(matches!(outcome, WindowOutcome::Continue));
+            }
+            assert!(span_before.is_some());
+            assert_eq!(ctx.emitted_rows, 1);
+            assert_eq!(
+                source.active_span, span_before,
+                "active_span must be preserved when max_rows triggers mid-window"
+            );
+
+            // 2) When cancelled (even with max_rows already reached), decode_next_window stops
+            //    immediately with CoreError::Cancelled instead of returning Continue.
+            cancel.cancel();
+            let err = source
+                .decode_next_window(&mut ctx)
+                .err()
+                .expect("cancelled window must fail");
+            assert!(matches!(err, BakError::Core(CoreError::Cancelled)));
+
+            source.release_persistent_permits();
+        })
+        .await
+        .expect("task");
+
+        assert_eq!(budget.stats().in_use, 0, "no ByteBudget permits leaked");
     }
 }

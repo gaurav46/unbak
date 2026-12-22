@@ -1,0 +1,647 @@
+//! Integration tests for pipeline cloning, filtering, and bulk schedule updates:
+//! - `POST /api/pipelines/{id}/clone`: 201 Created, `schedule_enabled` defaults to `false`,
+//!   optional overrides, 409 duplicate name, 409 archived policy, 422 unapproved policy version,
+//!   400 invalid cron or enabling without cron, 403 RBAC, audit entry, and `PipelineCreated` event.
+//! - `POST /api/pipelines/bulk-schedule`: bulk pause & resume, partial results (`updated`,
+//!   `skipped` for manual-only/already-in-state, `errors` for missing IDs), audit entry,
+//!   `PipelineUpdated` events, and 403 RBAC.
+//! - `GET /api/pipelines?q=...&schedule_status=...`: unfiltered default, case-insensitive `q`,
+//!   `active`/`paused`/`manual`, and combined filters.
+
+#![forbid(unsafe_code)]
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use unbak_server::models::{
+    AuditListResponse, BulkPipelineScheduleResponse, LoginResponse, Pipeline, Role,
+};
+use unbak_server::{
+    AppState, EventHub, InMemoryStore, MetadataStore, NewUser, RealtimeEventKind, build_router,
+    hash_password_async, secret_string,
+};
+use uuid::Uuid;
+
+async fn send_json(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let req = match body {
+        Some(val) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(val.to_string()))
+            .expect("request"),
+        None => builder.body(Body::empty()).expect("request"),
+    };
+
+    let resp = app.clone().oneshot(req).await.expect("oneshot");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("read body");
+    let json_val = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    (status, json_val)
+}
+
+async fn create_and_login(
+    app: &Router,
+    store: &InMemoryStore,
+    username: &str,
+    password: &str,
+    roles: Vec<Role>,
+) -> String {
+    let hash = hash_password_async(secret_string(password))
+        .await
+        .expect("hash password");
+    store
+        .create_user(NewUser {
+            username: username.to_owned(),
+            display_name: format!("Synthetic {username}"),
+            password_hash: hash,
+            roles,
+        })
+        .await
+        .expect("create user");
+
+    let (status, body) = send_json(
+        app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": username, "password": password })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let login: LoginResponse = serde_json::from_value(body).expect("login response");
+    login.access_token
+}
+
+struct TestFixture {
+    events: EventHub,
+    app: Router,
+    operator_tok: String,
+    approver_tok: String,
+    viewer_tok: String,
+    connection_id: Uuid,
+    sink_id: Uuid,
+    policy_id: Uuid,
+}
+
+async fn setup_fixture() -> TestFixture {
+    let store = Arc::new(InMemoryStore::new());
+    let events = EventHub::new();
+    let app = build_router(AppState::new(store.clone()).with_events(events.clone()));
+
+    let op_cred = format!("synth-op-{}!Aa1", Uuid::new_v4());
+    let approver_cred = format!("synth-ap-{}!Aa1", Uuid::new_v4());
+    let viewer_cred = format!("synth-vw-{}!Aa1", Uuid::new_v4());
+
+    let operator_tok = create_and_login(
+        &app,
+        &store,
+        "operator.mgmt",
+        &op_cred,
+        vec![Role::Operator, Role::DataSteward],
+    )
+    .await;
+    let approver_tok = create_and_login(
+        &app,
+        &store,
+        "approver.mgmt",
+        &approver_cred,
+        vec![Role::Approver, Role::Admin],
+    )
+    .await;
+    let viewer_tok = create_and_login(
+        &app,
+        &store,
+        "viewer.mgmt",
+        &viewer_cred,
+        vec![Role::Viewer],
+    )
+    .await;
+
+    let (st, conn) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "synth-mssql-mgmt",
+            "kind": "mssql_bak",
+            "config": { "backup_path": "/tmp/synthetic.bak" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let connection_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("connection_id");
+
+    let (st, sink) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "synth-ch-mgmt",
+            "kind": "clickhouse",
+            "config": { "url": "http://127.0.0.1:8123", "database": "synth_db" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id: Uuid = serde_json::from_value(sink["id"].clone()).expect("sink_id");
+
+    let (st, pol) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "synth-mgmt-policy",
+            "description": "Synthetic policy for pipeline management tests",
+            "connection_id": connection_id,
+            "sink_id": sink_id,
+            "environment": "lower-env",
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_id: Uuid = serde_json::from_value(pol["id"].clone()).expect("policy_id");
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&operator_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "Patients",
+                    "columns": [
+                        { "column": "PatientId", "action": "keep", "classification": "public" },
+                        { "column": "Mrn", "action": "drop", "classification": "phi.direct" }
+                    ],
+                    "row_rules": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&approver_tok),
+        Some(json!({ "comment": "Approved for synthetic tests" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    TestFixture {
+        events,
+        app,
+        operator_tok,
+        approver_tok,
+        viewer_tok,
+        connection_id,
+        sink_id,
+        policy_id,
+    }
+}
+
+async fn create_test_pipeline(
+    fx: &TestFixture,
+    name: &str,
+    schedule_cron: Option<&str>,
+) -> Pipeline {
+    let (st, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": name,
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw",
+            "schedule_cron": schedule_cron
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create pipeline failed: {body}");
+    serde_json::from_value(body).expect("pipeline")
+}
+
+#[tokio::test]
+async fn clone_pipeline_defaults_schedule_paused_validates_and_emits_event() {
+    let fx = setup_fixture().await;
+    let source = create_test_pipeline(&fx, "prod-clinical", Some("0 2 * * *")).await;
+    assert!(source.schedule_enabled);
+
+    let mut rx = fx.events.subscribe();
+
+    // Clone without schedule_enabled -> defaults to paused (false) even though source is active.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/clone", source.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "name": "staging-clinical" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "clone failed: {body}");
+    let cloned: Pipeline = serde_json::from_value(body).expect("cloned pipeline");
+    assert_ne!(cloned.id, source.id);
+    assert_eq!(cloned.name, "staging-clinical");
+    assert_eq!(cloned.connection_id, source.connection_id);
+    assert_eq!(cloned.sink_id, source.sink_id);
+    assert_eq!(cloned.policy_id, source.policy_id);
+    assert_eq!(cloned.policy_version, source.policy_version);
+    assert_eq!(cloned.target_mode, source.target_mode);
+    assert_eq!(cloned.drift_policy, source.drift_policy);
+    assert_eq!(cloned.schedule_cron.as_deref(), Some("0 2 * * *"));
+    assert!(!cloned.schedule_enabled);
+    assert!(cloned.next_run_at.is_none());
+
+    // Realtime event emitted.
+    let ev = rx.try_recv().expect("pipeline_created event");
+    assert_eq!(ev.event.kind, RealtimeEventKind::PipelineCreated);
+    assert_eq!(ev.event.resource_id, cloned.id.to_string());
+
+    // Clone with explicit schedule_enabled: true and cron override.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/clone", source.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "qa-clinical",
+            "drift_policy": "block_all",
+            "schedule_cron": "30 4 * * *",
+            "schedule_enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "clone with overrides failed: {body}"
+    );
+    let qa: Pipeline = serde_json::from_value(body).expect("qa pipeline");
+    assert_eq!(qa.schedule_cron.as_deref(), Some("30 4 * * *"));
+    assert!(qa.schedule_enabled);
+    assert!(qa.next_run_at.is_some());
+
+    // Duplicate name rejected with 409 Conflict.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/clone", source.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "name": "staging-clinical" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Enabling schedule when clearing cron to null -> 400 Bad Request.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/clone", source.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "invalid-manual-enabled",
+            "schedule_cron": null,
+            "schedule_enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Draft (unapproved) policy version rejected with 422.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{}/versions", fx.policy_id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "Patients",
+                    "columns": [{ "column": "PatientId", "action": "keep", "classification": "public" }],
+                    "row_rules": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/clone", source.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "unapproved-version-clone",
+            "policy_version": 2
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Archived policy rejected with 409 Conflict.
+    let (st, archived_pol) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/policies",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "archived-target-policy",
+            "description": "Will be archived",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "environment": "lower-env",
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let archived_policy_id: Uuid =
+        serde_json::from_value(archived_pol["id"].clone()).expect("archived_policy_id");
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{archived_policy_id}/archive"),
+        Some(&fx.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/clone", source.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "archived-policy-clone",
+            "policy_id": archived_policy_id,
+            "policy_version": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Viewer lacks pipelines:manage -> 403 Forbidden.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/clone", source.id),
+        Some(&fx.viewer_tok),
+        Some(json!({ "name": "viewer-clone" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Audit entry recorded for pipeline.clone.
+    let (st, audit_val) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/audit?action=pipeline.clone",
+        Some(&fx.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let audit: AuditListResponse = serde_json::from_value(audit_val).expect("audit list");
+    assert!(audit.entries.len() >= 2);
+}
+
+#[tokio::test]
+async fn bulk_schedule_updates_valid_pipelines_reports_partial_results_and_enforces_rbac() {
+    let fx = setup_fixture().await;
+    let active_a = create_test_pipeline(&fx, "sched-active-a", Some("0 1 * * *")).await;
+    let active_b = create_test_pipeline(&fx, "sched-active-b", Some("0 2 * * *")).await;
+    let manual = create_test_pipeline(&fx, "manual-only-c", None).await;
+    let missing_id = Uuid::new_v4();
+
+    // Viewer cannot call bulk-schedule -> 403 Forbidden.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/bulk-schedule",
+        Some(&fx.viewer_tok),
+        Some(json!({
+            "pipeline_ids": [active_a.id],
+            "schedule_enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let mut rx = fx.events.subscribe();
+
+    // Bulk pause active_a, active_b, manual, and missing_id in one request.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/bulk-schedule",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "pipeline_ids": [active_a.id, active_b.id, manual.id, missing_id],
+            "schedule_enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "bulk pause failed: {body}");
+    let resp: BulkPipelineScheduleResponse = serde_json::from_value(body).expect("bulk response");
+    assert_eq!(resp.updated.len(), 2);
+    assert!(
+        resp.updated
+            .iter()
+            .all(|p| !p.schedule_enabled && p.next_run_at.is_none())
+    );
+    assert_eq!(resp.skipped.len(), 1);
+    assert_eq!(resp.skipped[0].pipeline_id, manual.id);
+    assert_eq!(resp.errors.len(), 1);
+    assert_eq!(resp.errors[0].pipeline_id, missing_id);
+    assert_eq!(resp.errors[0].code, "not_found");
+
+    // Two realtime PipelineUpdated events emitted.
+    let ev1 = rx.try_recv().expect("first updated event");
+    let ev2 = rx.try_recv().expect("second updated event");
+    assert_eq!(ev1.event.kind, RealtimeEventKind::PipelineUpdated);
+    assert_eq!(ev2.event.kind, RealtimeEventKind::PipelineUpdated);
+
+    // Bulk resume active_a + manual -> active_a resumed, manual skipped.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/bulk-schedule",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "pipeline_ids": [active_a.id, manual.id],
+            "schedule_enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "bulk resume failed: {body}");
+    let resume_resp: BulkPipelineScheduleResponse =
+        serde_json::from_value(body).expect("bulk resume response");
+    assert_eq!(resume_resp.updated.len(), 1);
+    assert_eq!(resume_resp.updated[0].id, active_a.id);
+    assert!(resume_resp.updated[0].schedule_enabled);
+    assert!(resume_resp.updated[0].next_run_at.is_some());
+    assert_eq!(resume_resp.skipped.len(), 1);
+    assert_eq!(resume_resp.skipped[0].pipeline_id, manual.id);
+    assert!(resume_resp.errors.is_empty());
+
+    // Audit entries recorded for pipeline.schedule.bulk_update.
+    let (st, audit_val) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/audit?action=pipeline.schedule.bulk_update",
+        Some(&fx.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let audit: AuditListResponse = serde_json::from_value(audit_val).expect("audit list");
+    assert_eq!(audit.entries.len(), 2);
+}
+
+#[tokio::test]
+async fn list_pipelines_filters_by_name_and_schedule_status() {
+    let fx = setup_fixture().await;
+    let active = create_test_pipeline(&fx, "Clinical-Nightly", Some("0 2 * * *")).await;
+    let paused = create_test_pipeline(&fx, "Clinical-Staging", Some("0 3 * * *")).await;
+    let manual = create_test_pipeline(&fx, "Claims-Adhoc", None).await;
+
+    // Pause the staging pipeline.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", paused.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "schedule_enabled": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Unfiltered returns all 3.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/pipelines",
+        Some(&fx.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let all: Vec<Pipeline> = serde_json::from_value(body).expect("all pipelines");
+    assert_eq!(all.len(), 3);
+
+    // Case-insensitive q=clinical returns 2.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/pipelines?q=clinical",
+        Some(&fx.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let q_res: Vec<Pipeline> = serde_json::from_value(body).expect("q pipelines");
+    assert_eq!(q_res.len(), 2);
+
+    // schedule_status=active returns only active.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/pipelines?schedule_status=active",
+        Some(&fx.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let active_res: Vec<Pipeline> = serde_json::from_value(body).expect("active pipelines");
+    assert_eq!(active_res.len(), 1);
+    assert_eq!(active_res[0].id, active.id);
+
+    // schedule_status=paused returns only paused.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/pipelines?schedule_status=paused",
+        Some(&fx.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let paused_res: Vec<Pipeline> = serde_json::from_value(body).expect("paused pipelines");
+    assert_eq!(paused_res.len(), 1);
+    assert_eq!(paused_res[0].id, paused.id);
+
+    // schedule_status=manual returns only manual.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/pipelines?schedule_status=manual",
+        Some(&fx.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let manual_res: Vec<Pipeline> = serde_json::from_value(body).expect("manual pipelines");
+    assert_eq!(manual_res.len(), 1);
+    assert_eq!(manual_res[0].id, manual.id);
+
+    // Combined q=clinical&schedule_status=paused returns only paused.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/pipelines?q=CLINICAL&schedule_status=paused",
+        Some(&fx.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let combined: Vec<Pipeline> = serde_json::from_value(body).expect("combined pipelines");
+    assert_eq!(combined.len(), 1);
+    assert_eq!(combined[0].id, paused.id);
+}

@@ -31,3 +31,7 @@ unbak-classify = { path = "../unbak-classify" }
 unbak-deid = { path = "../unbak-deid" }
 unbak-keys.workspace = true
 unbak-testkit.workspace = true
+
+[[bench]]
+name = "spawn_blocking_decode"
+harness = false

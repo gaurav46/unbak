@@ -4,6 +4,7 @@ import {
   useQuery,
   useQueryClient,
   type Query,
+  type QueryClient,
 } from '@tanstack/react-query';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import { apiCall, apiDownload } from './client';
@@ -11,6 +12,8 @@ import type {
   AbortRunRequest,
   ApprovalDecisionRequest,
   ApprovalQueueEntry,
+  BulkPipelineScheduleRequest,
+  ClonePipelineRequest,
   ClonePolicyRequest,
   CreateApiTokenRequest,
   CreateClassificationRulePackRequest,
@@ -22,6 +25,7 @@ import type {
   CreateSecretRequest,
   CreateSinkRequest,
   CreateUserRequest,
+  PipelineScheduleStatus,
   Policy,
   PolicyDefinition,
   PolicyExport,
@@ -61,6 +65,10 @@ import type {
 
 export const CONNECTIONS_HYDRATION_STALE_TIME_MS = 30_000;
 
+function invalidateConnectionsList(queryClient: QueryClient) {
+  return queryClient.invalidateQueries({ queryKey: ['connections'], exact: true });
+}
+
 export function useConnections(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: ['connections'],
@@ -70,10 +78,11 @@ export function useConnections(options?: { enabled?: boolean }) {
   });
 }
 
-export function useConnectionsOverview() {
+export function useConnectionsOverview(options?: { enabled?: boolean }) {
   const queryClient = useQueryClient();
   return useQuery({
     queryKey: ['connections', 'overview'],
+    enabled: options?.enabled ?? true,
     queryFn: async ({ signal }) => {
       const overview = await apiCall('get', '/connections/overview', { signal });
       queryClient.setQueryData(
@@ -99,7 +108,7 @@ export function useCreateConnection() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreateConnectionRequest) => apiCall('post', '/connections', { body }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['connections'], exact: true }),
+    onSuccess: () => invalidateConnectionsList(queryClient),
   });
 }
 
@@ -108,7 +117,7 @@ export function useUpdateConnection() {
   return useMutation({
     mutationFn: ({ id, body }: { id: string; body: UpdateConnectionRequest }) =>
       apiCall('patch', '/connections/{id}', { path: { id }, body }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['connections'] }),
+    onSuccess: () => invalidateConnectionsList(queryClient),
   });
 }
 
@@ -116,7 +125,10 @@ export function useDeleteConnection() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => apiCall('delete', '/connections/{id}', { path: { id } }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['connections'] }),
+    onSuccess: async (_data, deletedId) => {
+      await invalidateConnectionsList(queryClient);
+      queryClient.removeQueries({ queryKey: ['connections', deletedId] });
+    },
   });
 }
 
@@ -132,9 +144,10 @@ export function useTestConnectionById() {
   });
 }
 
-export function useSinks() {
+export function useSinks(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: ['sinks'],
+    enabled: options?.enabled ?? true,
     queryFn: ({ signal }) => apiCall('get', '/sinks', { signal }),
   });
 }
@@ -457,11 +470,7 @@ export function useCreatePolicy() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreatePolicyRequest) => apiCall('post', '/policies', { body }),
-    onSuccess: () =>
-      Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['policies'], exact: true }),
-        queryClient.invalidateQueries({ queryKey: ['approvals', 'queue'] }),
-      ]),
+    onSuccess: () => invalidatePolicyListsAndQueue(queryClient),
   });
 }
 
@@ -566,6 +575,7 @@ export function useCreatePolicyVersion(policyId: string) {
     onSuccess: (created) =>
       Promise.all([
         queryClient.invalidateQueries({ queryKey: ['policies'], exact: true }),
+        queryClient.invalidateQueries({ queryKey: ['policies', 'include-archived'], exact: true }),
         queryClient.invalidateQueries({ queryKey: ['policies', policyId, 'versions-list'] }),
         queryClient.invalidateQueries({
           queryKey: ['policies', policyId, 'versions', created.version],
@@ -586,6 +596,7 @@ export function useSubmitPolicyVersion(policyId: string) {
     onSuccess: (_data, version) =>
       Promise.all([
         queryClient.invalidateQueries({ queryKey: ['policies'], exact: true }),
+        queryClient.invalidateQueries({ queryKey: ['policies', 'include-archived'], exact: true }),
         queryClient.invalidateQueries({ queryKey: ['policies', policyId, 'versions-list'] }),
         queryClient.invalidateQueries({
           queryKey: ['policies', policyId, 'versions', version],
@@ -660,6 +671,7 @@ export interface UseApprovalQueueOptions {
   showAll?: boolean;
   includePolicyIds?: ReadonlySet<string>;
   versionId?: string | null;
+  enabled?: boolean;
 }
 
 /**
@@ -668,7 +680,7 @@ export interface UseApprovalQueueOptions {
  * `PolicyEditorScreen` reuses warm exports without refetching.
  */
 export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
-  const { showAll = false, includePolicyIds, versionId = null } = options;
+  const { showAll = false, includePolicyIds, versionId = null, enabled = true } = options;
   const queryClient = useQueryClient();
   const sortedIncludeIds = includePolicyIds ? Array.from(includePolicyIds).sort() : [];
 
@@ -678,6 +690,7 @@ export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
       'queue',
       { showAll, includePolicyIds: sortedIncludeIds, versionId },
     ] as const,
+    enabled,
     placeholderData: keepPreviousData,
     queryFn: async ({ signal }) => {
       const entries = await apiCall('get', '/approvals/queue', {
@@ -739,6 +752,10 @@ export function usePolicyDecision() {
       // before the invalidated queue refetches and filters out non-review cards.
       void queryClient.invalidateQueries({ queryKey: ['policies'], exact: true });
       void queryClient.invalidateQueries({
+        queryKey: ['policies', 'include-archived'],
+        exact: true,
+      });
+      void queryClient.invalidateQueries({
         queryKey: ['policies', variables.policyId, 'versions', variables.version],
         exact: true,
       });
@@ -769,11 +786,31 @@ export function usePolicyDecision() {
 // Pipelines and runs
 // ---------------------------------------------------------------------------------------------
 
-export function usePipelines(enabled = true) {
+export interface PipelineListFilters {
+  q?: string;
+  schedule_status?: PipelineScheduleStatus;
+}
+
+export interface UsePipelinesOptions extends PipelineListFilters {
+  enabled?: boolean;
+}
+
+export function usePipelines(enabledOrOptions: boolean | UsePipelinesOptions = true) {
+  const options: UsePipelinesOptions =
+    typeof enabledOrOptions === 'boolean' ? { enabled: enabledOrOptions } : enabledOrOptions;
+  const enabled = options.enabled ?? true;
+  const q = options.q?.trim() || undefined;
+  const schedule_status = options.schedule_status || undefined;
+  const hasFilters = Boolean(q || schedule_status);
   return useQuery({
-    queryKey: ['pipelines'],
+    queryKey: hasFilters ? ['pipelines', 'list', { q, schedule_status }] : ['pipelines'],
     enabled,
-    queryFn: ({ signal }) => apiCall('get', '/pipelines', { signal }),
+    placeholderData: hasFilters ? keepPreviousData : undefined,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/pipelines', {
+        query: hasFilters ? { q, schedule_status } : undefined,
+        signal,
+      }),
   });
 }
 
@@ -785,6 +822,29 @@ export function useCreatePipeline() {
   });
 }
 
+export function useClonePipeline() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      sourcePipelineId,
+      body,
+    }: {
+      sourcePipelineId: string;
+      body: ClonePipelineRequest;
+    }) => apiCall('post', '/pipelines/{id}/clone', { path: { id: sourcePipelineId }, body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
+  });
+}
+
+export function useBulkUpdatePipelineSchedule() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: BulkPipelineScheduleRequest) =>
+      apiCall('post', '/pipelines/bulk-schedule', { body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
+  });
+}
+
 export function useUpdatePipeline() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -792,7 +852,7 @@ export function useUpdatePipeline() {
       apiCall('patch', '/pipelines/{id}', { path: { id: pipelineId }, body }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
-      void queryClient.invalidateQueries({ queryKey: ['connections'] });
+      void invalidateConnectionsList(queryClient);
       void queryClient.invalidateQueries({ queryKey: ['sinks'] });
     },
   });
@@ -805,7 +865,7 @@ export function useDeletePipeline() {
       apiCall('delete', '/pipelines/{id}', { path: { id: pipelineId } }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
-      void queryClient.invalidateQueries({ queryKey: ['connections'] });
+      void invalidateConnectionsList(queryClient);
       void queryClient.invalidateQueries({ queryKey: ['sinks'] });
       void queryClient.invalidateQueries({ queryKey: ['runs'] });
     },
@@ -838,6 +898,7 @@ export interface RunListFilters {
   status?: RunStatus;
   limit?: number;
   offset?: number;
+  include_partitions?: boolean;
 }
 
 export function useStartRun() {
@@ -870,10 +931,11 @@ export function getRunPollIntervalMs(): number {
   return runPollIntervalMs;
 }
 
-export function useRuns(filters: RunListFilters = {}) {
+export function useRuns(filters: RunListFilters = {}, options?: { enabled?: boolean }) {
   const connectionState = useRealtimeConnectionState();
   return useQuery({
     queryKey: ['runs', 'list', filters],
+    enabled: options?.enabled ?? true,
     placeholderData: keepPreviousData,
     queryFn: ({ signal }) =>
       apiCall('get', '/runs', {
@@ -882,6 +944,7 @@ export function useRuns(filters: RunListFilters = {}) {
           status: filters.status,
           limit: filters.limit,
           offset: filters.offset,
+          include_partitions: filters.include_partitions,
         },
         signal,
       }),
@@ -1299,6 +1362,18 @@ export function useTestNotificationChannel() {
       apiCall('post', '/notifications/channels/{id}/test', { path: { id } }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['notifications', 'deliveries'] });
+    },
+  });
+}
+
+export function useRetryNotificationDelivery() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      apiCall('post', '/notifications/deliveries/{id}/retry', { path: { id } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['notifications', 'deliveries'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
   });
 }

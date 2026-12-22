@@ -178,9 +178,10 @@ separation of duties), `--bootstrap-worker-user` + `--bootstrap-worker-password-
 provisions a worker account with the built-in `operator` role: `catalog:read`, `connections:manage`,
 `pipelines:manage`, `pipelines:dry_run`, `runs:execute`, and `notifications:manage`), `--allowed-backup-dir`
 (explicit allowed directory prefix for absolute local `mssql-bak` connection paths), and
-`--probe-allow-private-networks` (allows synchronous connection/sink test probes to reach RFC 1918,
-CGNAT, and IPv6 ULA private networks while keeping loopback, link-local, and cloud metadata
-addresses blocked). Passing only one flag from any bootstrap pair returns a CLI argument error.
+`--probe-allow-private-networks` (allows control-plane pre-flight hostname checks and outbound
+notification webhooks to target RFC 1918, CGNAT, and IPv6 ULA private networks while keeping
+loopback, link-local, and cloud metadata addresses blocked; live data-plane probes are governed
+independently by `unbak-worker --allow-private-probe-networks`). Passing only one flag from any bootstrap pair returns a CLI argument error.
 Omitting all bootstrap flags starts `InMemoryStore` with zero users and logs a startup warning.
 `unbak-server` loads `UNBAK_KEK_FILE` via `InMemoryStore::try_from_env()` /
 `FileKekProvider::from_env()`, falling back to `EphemeralKekProvider` only when `UNBAK_KEK_FILE` is
@@ -241,7 +242,11 @@ npm run dev
 ```
 
 Open <http://localhost:5173> (open a second tab signed in as another mock persona to watch live
-cross-tab sync & notifications over `BroadcastChannel`). To use a running `unbak-server` instead,
+cross-tab sync & notifications over `BroadcastChannel`). Browser sign-in and password management
+require a secure context (HTTPS or `localhost`) because `ML-KEM-768` credential encryption relies
+on the browser Web Crypto API (`crypto.subtle`); if Vite is running on a remote host, forward the
+port with `ssh -L 5173:localhost:5173 <host>` and open <http://localhost:5173>, or terminate TLS in
+front of the console. To use a running `unbak-server` instead,
 turn the mocks off. Vite proxies `/api` (including WebSocket upgrades to `/api/events/ws`) to
 `VITE_API_PROXY_TARGET` (default `http://localhost:8080`):
 
@@ -300,7 +305,9 @@ container, into a Docker volume rather than your `target/`. The server bootstrap
 `approver` users from `admin-password` and `approver-password`. A one-shot `worker-secrets` container then logs in as `admin` and hands the
 worker its bearer token and a copy of the KEK, so there is no token to create by hand. The worker
 runs the built binary as a non-root user with a read-only filesystem and no capabilities. The UI
-is on <http://localhost:5173>.
+is on <http://localhost:5173> (for remote hosts, use HTTPS or forward the port with
+`ssh -L 5173:localhost:5173 <host>` and open <http://localhost:5173>, since browsers disable
+`crypto.subtle` on non-localhost HTTP).
 
 The server keeps its state in memory, so a restart logs the worker out and the worker exits. After
 changing Rust code, or when the worker has stopped, rebuild and restart the app services, which
@@ -399,8 +406,18 @@ cd fuzz && cargo +nightly fuzz run --target x86_64-unknown-linux-gnu mssql_xpres
 
 ### 6.5 Benchmarks (optional)
 
+Manual benchmarks live in `crates/<crate>/benches/` as zero-dependency `[[bench]]` targets (`harness = false`) so they stay separate from `#[ignore]` Docker and factory integration tests:
+
 ```bash
 cargo bench -p source-mssql-bak --bench decode_throughput
+cargo bench -p source-mssql-bak --bench selective_planning
+cargo bench -p source-mssql-bak --bench multi_partition_range_read
+cargo bench -p source-postgres --bench spawn_blocking_decode
+cargo bench -p sink-clickhouse --bench coalescing_throughput
+cargo bench -p unbak-deid --bench deid_batch_throughput
+cargo bench -p unbak-deid --bench deid_throughput_50k
+cargo bench -p unbak-server --bench list_runs_latency
+cargo bench -p unbak-worker --bench deid_pipeline_overlap
 ```
 
 ### 6.6 UI end-to-end

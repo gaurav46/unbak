@@ -69,9 +69,43 @@ export function toArrayBufferView(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
   return copy;
 }
 
+export const WEB_CRYPTO_REQUIRED_MESSAGE =
+  'Web Crypto API (HTTPS or localhost secure context with CSPRNG) is required for encrypted operations.';
+
+/**
+ * Returns `true` when the runtime provides both a CSPRNG (`crypto.getRandomValues`) and
+ * `SubtleCrypto` (`crypto.subtle`), which browsers expose only in secure contexts (HTTPS or
+ * `localhost`).
+ */
+export function isWebCryptoAvailable(): boolean {
+  const webCrypto = globalThis.crypto;
+  return (
+    typeof webCrypto !== 'undefined' &&
+    typeof webCrypto.getRandomValues === 'function' &&
+    typeof webCrypto.subtle !== 'undefined' &&
+    webCrypto.subtle !== null
+  );
+}
+
+/**
+ * Fail-closed guard returning `globalThis.crypto.subtle` when Web Crypto + CSPRNG are available,
+ * or throwing an actionable error otherwise.
+ */
+export function requireWebCryptoSubtle(context?: string): SubtleCrypto {
+  if (!isWebCryptoAvailable()) {
+    throw new Error(
+      context
+        ? `Web Crypto API (HTTPS/secure context with CSPRNG) is required ${context}.`
+        : WEB_CRYPTO_REQUIRED_MESSAGE,
+    );
+  }
+  return globalThis.crypto.subtle;
+}
+
 /** Compute lowercase hex SHA-256 digest of `bytes`. */
 export async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', toArrayBufferView(bytes));
+  const subtle = requireWebCryptoSubtle('to compute SHA-256 digests');
+  const digest = await subtle.digest('SHA-256', toArrayBufferView(bytes));
   return bytesToHex(new Uint8Array(digest));
 }
 
@@ -81,21 +115,18 @@ export async function deriveCredentialAesKey(
   aadBytes: Uint8Array,
   usage: 'encrypt' | 'decrypt',
 ): Promise<CryptoKey> {
-  const saltBuf = await crypto.subtle.digest('SHA-256', toArrayBufferView(kemCiphertext));
+  const subtle = requireWebCryptoSubtle('to derive credential encryption keys');
+  const saltBuf = await subtle.digest('SHA-256', toArrayBufferView(kemCiphertext));
   const prefixBytes = textEncoder.encode(CREDENTIAL_INFO_PREFIX);
   const info = new Uint8Array(new ArrayBuffer(prefixBytes.length + aadBytes.length));
   info.set(prefixBytes, 0);
   info.set(aadBytes, prefixBytes.length);
 
-  const hkdfKey = await crypto.subtle.importKey(
-    'raw',
-    toArrayBufferView(sharedSecret),
-    'HKDF',
-    false,
-    ['deriveKey'],
-  );
+  const hkdfKey = await subtle.importKey('raw', toArrayBufferView(sharedSecret), 'HKDF', false, [
+    'deriveKey',
+  ]);
 
-  return crypto.subtle.deriveKey(
+  return subtle.deriveKey(
     {
       name: 'HKDF',
       hash: 'SHA-256',

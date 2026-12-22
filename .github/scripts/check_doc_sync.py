@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify factual sync contracts across CODEOWNERS, UI screen docs, classification labels, legacy engine terms, and Rust CLI flags."""
+"""Verify factual sync contracts across CODEOWNERS, UI screen docs, classification labels, RBAC permissions, realtime events, legacy engine terms, and Rust CLI flags."""
 
 from __future__ import annotations
 
@@ -52,6 +52,14 @@ BANNED_ENGINE_TERMS: tuple[tuple[re.Pattern[str], str], ...] = (
         "custom recursive-descent Apache Arrow predicate evaluator",
     ),
 )
+STALE_PROBE_DOC_PATHS = CORE_CLI_DOC_PATHS + (
+    "deploy/docker-compose.yml",
+    "docs/api/openapi.json",
+)
+STALE_SYNCHRONOUS_PROBE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bsynchronous\b[^.\n]{0,60}\btest\s+probes?\b", re.IGNORECASE),
+    re.compile(r"\bsynchronous\s+probes?\b", re.IGNORECASE),
+)
 BACKTICK_FLAG_RE = re.compile(r"`(--[a-z][a-z0-9-]*)`")
 RAW_FLAG_RE = re.compile(r"(?:^|\s)(--[a-z][a-z0-9-]*)(?:=|\s|$)")
 CARGO_RUN_BIN_RE = re.compile(
@@ -59,6 +67,19 @@ CARGO_RUN_BIN_RE = re.compile(
 )
 DIRECT_BIN_RE = re.compile(
     r"(?:^|[\s\"'])(?P<bin>unbak-server|unbak-worker)(?::[A-Za-z0-9._-]+)?\s+(?P<rest>--[^|;&\n]+)"
+)
+PERMISSION_COUNT_RE = re.compile(
+    r"(?<![/\w-])(?:\*{0,2})(?P<count>[1-9]\d*)(?:\*{0,2})"
+    r"(?:(?:\s+(?:colon-namespaced|granular(?:\s+RBAC)?|RBAC))?\s+permissions?\b|-permission\b)",
+    re.IGNORECASE,
+)
+EVENT_COUNT_RE = re.compile(
+    r"(?:\*{0,2})(?P<count>\d+)(?:\*{0,2})\s+(?:strongly\s+typed\s+)?(?:`?RealtimeEventKind`?\s+variants?|event\s+kinds?)\b",
+    re.IGNORECASE,
+)
+ADR_ADDENDUM_HEADING_RE = re.compile(r"^##\s+Implementation\s+Updates\b", re.IGNORECASE)
+STATUS_SNAPSHOT_HEADING_RE = re.compile(
+    r"^##\s+Final\s+Verified\s+Workspace\s+Snapshot\b", re.IGNORECASE
 )
 
 
@@ -451,6 +472,324 @@ def check_classification_labels(repo_root: Path) -> tuple[int, list[str]]:
     return len(labels), errors
 
 
+def _extract_braced_block(source: str, header_re: re.Pattern[str]) -> str | None:
+    """Return the inner text of the `{ ... }` block immediately following header_re."""
+    match = header_re.search(source)
+    if not match:
+        return None
+    brace_start = source.find("{", match.end() - 1)
+    if brace_start == -1:
+        return None
+
+    depth = 0
+    i = brace_start
+    n = len(source)
+    in_string = False
+    while i < n:
+        ch = source[i]
+        if in_string:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            newline = source.find("\n", i + 2)
+            if newline == -1:
+                break
+            i = newline + 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            end_comment = source.find("*/", i + 2)
+            if end_comment == -1:
+                break
+            i = end_comment + 2
+            continue
+        if ch == '"':
+            in_string = True
+            i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return source[brace_start + 1 : i]
+        i += 1
+    return None
+
+
+def extract_permissions_from_source(
+    source: str, source_label: str = "<source>"
+) -> list[str]:
+    """Parse canonical wire strings for every variant in Permission::ALL."""
+    impl_body = _extract_braced_block(source, re.compile(r"\bimpl\s+Permission\s*\{"))
+    if impl_body is None:
+        raise ValueError(f"could not locate impl Permission in {source_label}")
+
+    all_match = re.search(
+        r"pub\s+const\s+ALL\s*:\s*\[Self;\s*\d+\]\s*=\s*\[(?P<body>.*?)\];",
+        impl_body,
+        re.DOTALL,
+    )
+    if not all_match:
+        raise ValueError(f"could not locate Permission::ALL in {source_label}")
+    variants = re.findall(r"Self::([A-Za-z0-9_]+)", all_match.group("body"))
+    if not variants:
+        raise ValueError(f"no variants found in Permission::ALL in {source_label}")
+
+    wire_by_variant: dict[str, str] = {}
+    as_str_match = re.search(
+        r"pub\s+const\s+fn\s+as_str\b.*?match\s+self\s*\{(?P<body>.*?)\}",
+        impl_body,
+        re.DOTALL,
+    )
+    if as_str_match:
+        for var, wire in re.findall(
+            r'Self::([A-Za-z0-9_]+)\s*=>\s*"([^"]+)"', as_str_match.group("body")
+        ):
+            wire_by_variant[var] = wire
+
+    if len(wire_by_variant) < len(variants):
+        enum_body = _extract_braced_block(
+            source, re.compile(r"\bpub\s+enum\s+Permission\s*\{")
+        )
+        if enum_body is not None:
+            for wire, var in re.findall(
+                r'serde\([^)]*rename\s*=\s*"([^"]+)"[^)]*\)\s*\]\s*([A-Za-z0-9_]+)',
+                enum_body,
+                re.DOTALL,
+            ):
+                wire_by_variant.setdefault(var, wire)
+
+    permissions: list[str] = []
+    for var in variants:
+        if var not in wire_by_variant:
+            raise ValueError(
+                f"could not determine wire string for Permission::{var} in {source_label}"
+            )
+        permissions.append(wire_by_variant[var])
+    return permissions
+
+
+def extract_realtime_event_kinds_from_source(
+    source: str, source_label: str = "<source>"
+) -> list[str]:
+    """Parse canonical snake_case variant names from pub enum RealtimeEventKind."""
+    enum_body = _extract_braced_block(
+        source, re.compile(r"\bpub\s+enum\s+RealtimeEventKind\s*\{")
+    )
+    if enum_body is None:
+        raise ValueError(f"could not locate pub enum RealtimeEventKind in {source_label}")
+
+    cleaned = re.sub(r"//[^\n]*", "", enum_body)
+    cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"#\[[^\]]*\]", "", cleaned, flags=re.DOTALL)
+
+    kinds: list[str] = []
+    for raw_entry in cleaned.split(","):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        ident_match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\b", entry)
+        if ident_match:
+            pascal = ident_match.group(1)
+            snake = re.sub(r"(?<!^)(?=[A-Z])", "_", pascal).lower()
+            kinds.append(snake)
+
+    if not kinds:
+        raise ValueError(f"no variants found in RealtimeEventKind in {source_label}")
+    return kinds
+
+
+def _lines_before_adr_addenda(text: str) -> list[tuple[int, str]]:
+    """Return 1-based (lineno, line) pairs before the first `## Implementation Updates` heading."""
+    result: list[tuple[int, str]] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if ADR_ADDENDUM_HEADING_RE.match(line):
+            break
+        result.append((lineno, line))
+    return result
+
+
+def _lines_in_status_snapshot(text: str) -> list[tuple[int, str]] | None:
+    """Return 1-based (lineno, line) pairs inside `## Final Verified Workspace Snapshot`."""
+    lines = text.splitlines()
+    start_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if STATUS_SNAPSHOT_HEADING_RE.match(line):
+            start_idx = idx + 1
+            break
+    if start_idx is None:
+        return None
+    result: list[tuple[int, str]] = []
+    for offset, line in enumerate(lines[start_idx:], start=start_idx + 1):
+        if line.startswith("## "):
+            break
+        result.append((offset, line))
+    return result
+
+
+def _check_count_claims(
+    rel_path: str,
+    numbered_lines: list[tuple[int, str]],
+    pattern: re.Pattern[str],
+    expected: int,
+    item_label: str,
+    source_desc: str,
+) -> list[str]:
+    """Validate all count claims matching pattern in numbered_lines against expected."""
+    errors: list[str] = []
+    matched_any = False
+    for lineno, line in numbered_lines:
+        for match in pattern.finditer(line):
+            matched_any = True
+            claimed = int(match.group("count"))
+            if claimed != expected:
+                errors.append(
+                    f"{rel_path}:{lineno}: mentions '{match.group(0)}' "
+                    f"but {source_desc} defines {expected} {item_label}"
+                )
+    if not matched_any:
+        errors.append(
+            f"{rel_path}: missing {item_label} count claim (expected {expected})"
+        )
+    return errors
+
+
+def check_rbac_permissions(repo_root: Path) -> tuple[int, list[str]]:
+    """Verify RBAC permission counts and names across ADRs, security plan, deck, and status snapshot."""
+    models_rs = repo_root / "crates" / "unbak-server" / "src" / "models.rs"
+    if not models_rs.is_file():
+        return 0, [f"{models_rs}: file does not exist"]
+
+    try:
+        permissions = extract_permissions_from_source(
+            models_rs.read_text(encoding="utf-8"), str(models_rs)
+        )
+    except (OSError, ValueError) as exc:
+        return 0, [str(exc)]
+
+    expected = len(permissions)
+    source_desc = "Permission::ALL in crates/unbak-server/src/models.rs"
+    errors: list[str] = []
+
+    adr_rel = "docs/adr/0012-rbac-permissions-and-pqc.md"
+    adr_path = repo_root / adr_rel
+    if not adr_path.is_file():
+        errors.append(f"{adr_rel}: file does not exist")
+    else:
+        adr_lines = _lines_before_adr_addenda(adr_path.read_text(encoding="utf-8"))
+        errors.extend(
+            _check_count_claims(
+                adr_rel, adr_lines, PERMISSION_COUNT_RE, expected, "RBAC permissions", source_desc
+            )
+        )
+        adr_body = "\n".join(line for _, line in adr_lines)
+        for perm in permissions:
+            if f"`{perm}`" not in adr_body:
+                errors.append(
+                    f"{adr_rel}: missing permission '{perm}' (from {source_desc})"
+                )
+
+    for rel_path in ("docs/plan/07-security.md", "docs/deck/source/slides/screens.html"):
+        doc_path = repo_root / rel_path
+        if not doc_path.is_file():
+            errors.append(f"{rel_path}: file does not exist")
+            continue
+        numbered = list(enumerate(doc_path.read_text(encoding="utf-8").splitlines(), start=1))
+        errors.extend(
+            _check_count_claims(
+                rel_path, numbered, PERMISSION_COUNT_RE, expected, "RBAC permissions", source_desc
+            )
+        )
+
+    status_rel = "docs/plan/status.md"
+    status_path = repo_root / status_rel
+    if not status_path.is_file():
+        errors.append(f"{status_rel}: file does not exist")
+    else:
+        snapshot_lines = _lines_in_status_snapshot(status_path.read_text(encoding="utf-8"))
+        if snapshot_lines is None:
+            errors.append(
+                f"{status_rel}: missing '## Final Verified Workspace Snapshot' section"
+            )
+        else:
+            errors.extend(
+                _check_count_claims(
+                    status_rel,
+                    snapshot_lines,
+                    PERMISSION_COUNT_RE,
+                    expected,
+                    "RBAC permissions",
+                    source_desc,
+                )
+            )
+
+    return expected, errors
+
+
+def check_realtime_events(repo_root: Path) -> tuple[int, list[str]]:
+    """Verify RealtimeEventKind variant counts across ADR 0013 and status snapshot."""
+    events_rs = repo_root / "crates" / "unbak-server" / "src" / "events.rs"
+    if not events_rs.is_file():
+        return 0, [f"{events_rs}: file does not exist"]
+
+    try:
+        event_kinds = extract_realtime_event_kinds_from_source(
+            events_rs.read_text(encoding="utf-8"), str(events_rs)
+        )
+    except (OSError, ValueError) as exc:
+        return 0, [str(exc)]
+
+    expected = len(event_kinds)
+    source_desc = "RealtimeEventKind in crates/unbak-server/src/events.rs"
+    errors: list[str] = []
+
+    adr_rel = "docs/adr/0013-realtime-websockets-sharedworker.md"
+    adr_path = repo_root / adr_rel
+    if not adr_path.is_file():
+        errors.append(f"{adr_rel}: file does not exist")
+    else:
+        adr_lines = _lines_before_adr_addenda(adr_path.read_text(encoding="utf-8"))
+        errors.extend(
+            _check_count_claims(
+                adr_rel,
+                adr_lines,
+                EVENT_COUNT_RE,
+                expected,
+                "RealtimeEventKind variants",
+                source_desc,
+            )
+        )
+
+    status_rel = "docs/plan/status.md"
+    status_path = repo_root / status_rel
+    if not status_path.is_file():
+        errors.append(f"{status_rel}: file does not exist")
+    else:
+        snapshot_lines = _lines_in_status_snapshot(status_path.read_text(encoding="utf-8"))
+        if snapshot_lines is None:
+            errors.append(
+                f"{status_rel}: missing '## Final Verified Workspace Snapshot' section"
+            )
+        else:
+            errors.extend(
+                _check_count_claims(
+                    status_rel,
+                    snapshot_lines,
+                    EVENT_COUNT_RE,
+                    expected,
+                    "RealtimeEventKind variants",
+                    source_desc,
+                )
+            )
+
+    return expected, errors
+
+
 def check_banned_terms(repo_root: Path) -> tuple[int, list[str]]:
     """Reject superseded engine terms in plan docs, deck slides, and deploy/README.md (excluding docs/adr/)."""
     target_paths: list[Path] = []
@@ -574,6 +913,10 @@ def check_cli_flags_in_doc(
         matched_cmd = False
         for cmd_re in (CARGO_RUN_BIN_RE, DIRECT_BIN_RE):
             for match in cmd_re.finditer(line):
+                if cmd_re is DIRECT_BIN_RE and re.search(
+                    r"(?:^|\s)(?:-p|--package)\s+$", line[: match.start("bin")]
+                ):
+                    continue
                 matched_cmd = True
                 binary = match.group("bin")
                 for flag in _extract_flags_from_rest(match.group("rest")):
@@ -654,6 +997,31 @@ def check_cli_flags(repo_root: Path) -> tuple[int, int, list[str]]:
     return len(server_flags), len(worker_flags), errors
 
 
+def check_stale_probe_docs(repo_root: Path) -> tuple[int, list[str]]:
+    """Reject stale synchronous test probe wording in core Markdown docs, Compose, and OpenAPI."""
+    errors: list[str] = []
+    scanned = 0
+
+    for rel_path in STALE_PROBE_DOC_PATHS:
+        path = repo_root / rel_path
+        if not path.is_file():
+            continue
+        scanned += 1
+        for lineno, line in enumerate(
+            path.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            for pattern in STALE_SYNCHRONOUS_PROBE_PATTERNS:
+                match = pattern.search(line)
+                if match:
+                    errors.append(
+                        f"{rel_path}:{lineno}: stale synchronous probe phrasing '{match.group(0)}' "
+                        "(describe control-plane pre-flight and worker-dispatched probes instead)"
+                    )
+                    break
+
+    return scanned, errors
+
+
 def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
     """Run all doc-sync contract checks against repo_root. Returns (stats, errors)."""
     errors: list[str] = []
@@ -667,8 +1035,17 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
     classification_labels, label_errors = check_classification_labels(repo_root)
     errors.extend(label_errors)
 
+    rbac_permissions, rbac_errors = check_rbac_permissions(repo_root)
+    errors.extend(rbac_errors)
+
+    realtime_events, realtime_errors = check_realtime_events(repo_root)
+    errors.extend(realtime_errors)
+
     banned_term_docs, banned_term_errors = check_banned_terms(repo_root)
     errors.extend(banned_term_errors)
+
+    stale_probe_docs, stale_probe_errors = check_stale_probe_docs(repo_root)
+    errors.extend(stale_probe_errors)
 
     server_flags, worker_flags, cli_errors = check_cli_flags(repo_root)
     errors.extend(cli_errors)
@@ -677,7 +1054,10 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
         "codeowners_rules": codeowners_rules,
         "ui_screens": ui_screens,
         "classification_labels": classification_labels,
+        "rbac_permissions": rbac_permissions,
+        "realtime_events": realtime_events,
         "banned_term_docs": banned_term_docs,
+        "stale_probe_docs": stale_probe_docs,
         "server_flags": server_flags,
         "worker_flags": worker_flags,
     }
@@ -708,7 +1088,10 @@ def main(argv: list[str] | None = None) -> int:
         f"{stats['codeowners_rules']} CODEOWNERS rule(s), "
         f"{stats['ui_screens']} UI screen(s), "
         f"{stats['classification_labels']} classification label(s), "
+        f"{stats['rbac_permissions']} RBAC permission(s), "
+        f"{stats['realtime_events']} realtime event kind(s), "
         f"{stats['banned_term_docs']} doc file(s) scanned for legacy engine terms, "
+        f"{stats['stale_probe_docs']} file(s) scanned for stale synchronous probe wording, "
         f"{stats['server_flags']} server flag(s), "
         f"{stats['worker_flags']} worker flag(s) verified."
     )

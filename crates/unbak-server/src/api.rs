@@ -32,9 +32,10 @@ use crate::events::{
 };
 use crate::models::{
     AbortRunRequest, ApiTokenSummary, ApprovalDecisionRequest, ApprovalQueueEntry, AuditEntry,
-    AuditListResponse, AuditVerifyResponse, CatalogResponse, ChangePasswordRequest,
-    ChangePasswordResponse, ClassificationRecord, ClassificationRulePackRecord,
-    ClassificationSuggestion, ClonePolicyRequest, CommitRunRequest, CompleteDiscoveryJobRequest,
+    AuditListResponse, AuditVerifyResponse, BulkPipelineScheduleRequest,
+    BulkPipelineScheduleResponse, CatalogResponse, ChangePasswordRequest, ChangePasswordResponse,
+    ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion,
+    ClonePipelineRequest, ClonePolicyRequest, CommitRunRequest, CompleteDiscoveryJobRequest,
     CompleteDiscoveryJobResponse, CompletePartitionRequest, CompleteProbeJobRequest,
     ComplianceReport, Connection, ConnectionOverview, ConnectionTestResponse,
     CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
@@ -48,8 +49,8 @@ use crate::models::{
     LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
     LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LineageEdge, LoginRequest,
     LoginResponse, LogoutResponse, NotificationChannel, NotificationDelivery, PartitionStatus,
-    Permission, PermissionInfo, Pipeline, Policy, PolicyDecisionResponse, PolicyExport,
-    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
+    Permission, PermissionInfo, Pipeline, PipelineScheduleStatus, Policy, PolicyDecisionResponse,
+    PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
     PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
     ProbeStepStatus, ReportProbeProgressRequest, ResetPasswordRequest, ResolveSchemaChangeRequest,
     RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
@@ -61,15 +62,18 @@ use crate::models::{
     UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest,
     UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
-use crate::notifications::{NotificationDispatcherConfig, send_test_notification};
+use crate::notifications::{
+    NotificationDispatcherConfig, replay_notification_delivery, send_test_notification,
+};
 use crate::openapi::build_openapi_spec;
 use crate::probes::{
-    ProbePolicy, finalize_response_with_meta, partial_timeout_response, preflight_connection_probe,
-    preflight_sink_probe,
+    ProbePolicy, finalize_response_with_meta, partial_timeout_response,
+    preflight_connection_probe_for_user, preflight_sink_probe_for_user,
 };
 use crate::store::{
-    AuditListParams, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MetadataStore, RunListParams,
-    SchemaChangeListParams, validate_password_strength,
+    AuditListParams, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MetadataStore,
+    PipelineListParams, RunListParams, SchemaChangeListParams, extract_secret_target_binding,
+    validate_password_strength,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -205,15 +209,16 @@ impl AppState {
         self
     }
 
-    /// Override the SSRF network policy applied to synchronous connection/sink test probes.
+    /// Override the SSRF network policy applied to control-plane pre-flight checks for
+    /// connection and sink test probes.
     #[must_use]
     pub fn with_probe_policy(mut self, policy: ProbePolicy) -> Self {
         self.probe_policy = policy;
         self
     }
 
-    /// Override the maximum number of simultaneous in-flight synchronous test probes allowed
-    /// before excess requests are rejected with HTTP 429 (`too_many_requests`).
+    /// Override the maximum number of simultaneous in-flight worker-dispatched test probe requests
+    /// allowed before excess requests are rejected with HTTP 429 (`too_many_requests`).
     #[must_use]
     pub fn with_probe_concurrency_limit(mut self, limit: usize) -> Self {
         let cap = limit.max(1);
@@ -222,7 +227,7 @@ impl AppState {
         self
     }
 
-    /// Access the synchronous test probe concurrency semaphore (for diagnostics and tests).
+    /// Access the test probe concurrency semaphore (for diagnostics and tests).
     #[must_use]
     pub fn probe_semaphore(&self) -> Arc<Semaphore> {
         Arc::clone(&self.probe_semaphore)
@@ -551,9 +556,14 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/approvals/queue", get(list_approval_queue))
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
         .route(
+            "/api/pipelines/bulk-schedule",
+            post(bulk_update_pipeline_schedule),
+        )
+        .route(
             "/api/pipelines/{id}",
             patch(update_pipeline).delete(delete_pipeline),
         )
+        .route("/api/pipelines/{id}/clone", post(clone_pipeline))
         .route(
             "/api/pipelines/{id}/schedule",
             patch(update_pipeline_schedule),
@@ -625,6 +635,10 @@ pub fn build_router(mut state: AppState) -> Router {
         .route(
             "/api/notifications/deliveries",
             get(list_notification_deliveries),
+        )
+        .route(
+            "/api/notifications/deliveries/{id}/retry",
+            post(retry_notification_delivery),
         )
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
@@ -1382,6 +1396,36 @@ async fn test_connection_draft(
     ApiJson(req): ApiJson<TestConnectionRequest>,
 ) -> Result<Json<ConnectionTestResponse>> {
     user.require_permission(Permission::ConnectionsManage)?;
+    if let Some(secret_id) = req.secret_id
+        && !user.has_permission(Permission::KeysManage)
+    {
+        let draft_binding = extract_secret_target_binding(
+            ProbeJobTargetKind::Connection,
+            &req.kind,
+            None,
+            &req.config,
+        );
+        let connections = state.store.list_connections().await?;
+        let is_bound = draft_binding.as_ref().is_some_and(|expected| {
+            connections.iter().any(|conn| {
+                conn.secret_id == Some(secret_id)
+                    && extract_secret_target_binding(
+                        ProbeJobTargetKind::Connection,
+                        &conn.kind,
+                        None,
+                        &conn.config,
+                    )
+                    .as_ref()
+                        == Some(expected)
+            })
+        });
+        if !is_bound {
+            return Err(ServerError::Forbidden(
+                "attaching a secret to a draft connection probe requires `keys:manage` permission unless the secret is already bound to a saved connection with the same kind and target host"
+                    .to_owned(),
+            ));
+        }
+    }
     let _permit = state
         .probe_semaphore
         .clone()
@@ -1392,8 +1436,13 @@ async fn test_connection_draft(
             )
         })?;
     let started = Instant::now();
-    let preflight =
-        preflight_connection_probe(state.store.as_ref(), &req, state.probe_policy).await;
+    let preflight = preflight_connection_probe_for_user(
+        state.store.as_ref(),
+        &req,
+        state.probe_policy,
+        user.has_permission(Permission::KeysRead),
+    )
+    .await;
     let target = ProbeJobTargetSpec {
         target_kind: ProbeJobTargetKind::Connection,
         target_id: None,
@@ -1430,8 +1479,13 @@ async fn test_connection_by_id(
         config: conn.config.clone(),
         secret_id: conn.secret_id,
     };
-    let preflight =
-        preflight_connection_probe(state.store.as_ref(), &req, state.probe_policy).await;
+    let preflight = preflight_connection_probe_for_user(
+        state.store.as_ref(),
+        &req,
+        state.probe_policy,
+        user.has_permission(Permission::KeysRead),
+    )
+    .await;
     let target = ProbeJobTargetSpec {
         target_kind: ProbeJobTargetKind::Connection,
         target_id: Some(connection_id),
@@ -1529,6 +1583,36 @@ async fn test_sink_draft(
     ApiJson(req): ApiJson<TestSinkRequest>,
 ) -> Result<Json<ConnectionTestResponse>> {
     user.require_permission(Permission::ConnectionsManage)?;
+    if let Some(secret_id) = req.secret_id
+        && !user.has_permission(Permission::KeysManage)
+    {
+        let draft_binding = extract_secret_target_binding(
+            ProbeJobTargetKind::Sink,
+            &req.kind,
+            req.object_store_url.as_deref(),
+            &req.config,
+        );
+        let sinks = state.store.list_sinks().await?;
+        let is_bound = draft_binding.as_ref().is_some_and(|expected| {
+            sinks.iter().any(|sink| {
+                sink.secret_id == Some(secret_id)
+                    && extract_secret_target_binding(
+                        ProbeJobTargetKind::Sink,
+                        &sink.kind,
+                        sink.object_store_url.as_deref(),
+                        &sink.config,
+                    )
+                    .as_ref()
+                        == Some(expected)
+            })
+        });
+        if !is_bound {
+            return Err(ServerError::Forbidden(
+                "attaching a secret to a draft sink probe requires `keys:manage` permission unless the secret is already bound to a saved sink with the same kind and target host"
+                    .to_owned(),
+            ));
+        }
+    }
     let _permit = state
         .probe_semaphore
         .clone()
@@ -1539,7 +1623,13 @@ async fn test_sink_draft(
             )
         })?;
     let started = Instant::now();
-    let preflight = preflight_sink_probe(state.store.as_ref(), &req, state.probe_policy).await;
+    let preflight = preflight_sink_probe_for_user(
+        state.store.as_ref(),
+        &req,
+        state.probe_policy,
+        user.has_permission(Permission::KeysRead),
+    )
+    .await;
     let target = ProbeJobTargetSpec {
         target_kind: ProbeJobTargetKind::Sink,
         target_id: None,
@@ -1577,7 +1667,13 @@ async fn test_sink_by_id(
         config: sink.config.clone(),
         secret_id: sink.secret_id,
     };
-    let preflight = preflight_sink_probe(state.store.as_ref(), &req, state.probe_policy).await;
+    let preflight = preflight_sink_probe_for_user(
+        state.store.as_ref(),
+        &req,
+        state.probe_policy,
+        user.has_permission(Permission::KeysRead),
+    )
+    .await;
     let target = ProbeJobTargetSpec {
         target_kind: ProbeJobTargetKind::Sink,
         target_id: Some(sink_id),
@@ -2325,12 +2421,27 @@ async fn policy_privacy_summary(
     ))
 }
 
+#[derive(Debug, Deserialize)]
+struct PipelineListQuery {
+    q: Option<String>,
+    schedule_status: Option<PipelineScheduleStatus>,
+}
+
 async fn list_pipelines(
     user: AuthUser,
     State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<PipelineListQuery>,
 ) -> Result<Json<Vec<Pipeline>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.list_pipelines().await?))
+    Ok(Json(
+        state
+            .store
+            .list_pipelines_filtered(PipelineListParams {
+                q: query.q,
+                schedule_status: query.schedule_status,
+            })
+            .await?,
+    ))
 }
 
 async fn create_pipeline(
@@ -2355,6 +2466,34 @@ async fn create_pipeline(
         EventSeverity::Success,
     );
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn clone_pipeline(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(source_pipeline_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ClonePipelineRequest>,
+) -> Result<(StatusCode, Json<Pipeline>)> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let cloned = state
+        .store
+        .clone_pipeline(&user, source_pipeline_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PipelineCreated,
+        "pipeline",
+        cloned.id.to_string(),
+        Some(source_pipeline_id.to_string()),
+        format!(
+            "{} cloned pipeline \"{}\"",
+            user.profile.username, cloned.name
+        ),
+        None,
+        EventSeverity::Success,
+    );
+    Ok((StatusCode::CREATED, Json(cloned)))
 }
 
 async fn update_pipeline(
@@ -2442,6 +2581,44 @@ async fn update_pipeline_schedule(
     Ok(Json(updated))
 }
 
+async fn bulk_update_pipeline_schedule(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<BulkPipelineScheduleRequest>,
+) -> Result<Json<BulkPipelineScheduleResponse>> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let schedule_enabled = req.schedule_enabled;
+    let response = state
+        .store
+        .bulk_update_pipeline_schedule(&user, req)
+        .await?;
+    for updated in &response.updated {
+        let summary = if schedule_enabled {
+            format!(
+                "{} resumed schedule on pipeline \"{}\" (bulk)",
+                user.profile.username, updated.name
+            )
+        } else {
+            format!(
+                "{} paused schedule on pipeline \"{}\" (bulk)",
+                user.profile.username, updated.name
+            )
+        };
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::PipelineUpdated,
+            "pipeline",
+            updated.id.to_string(),
+            None,
+            summary,
+            None,
+            EventSeverity::Info,
+        );
+    }
+    Ok(Json(response))
+}
+
 async fn dry_run_pipeline(
     user: AuthUser,
     State(state): State<AppState>,
@@ -2484,6 +2661,7 @@ struct RunListQuery {
     status: Option<RunStatus>,
     limit: Option<usize>,
     offset: Option<usize>,
+    include_partitions: Option<bool>,
 }
 
 async fn list_runs(
@@ -2500,6 +2678,7 @@ async fn list_runs(
                 status: query.status,
                 limit: query.limit,
                 offset: query.offset,
+                include_partitions: query.include_partitions,
             })
             .await?,
     ))
@@ -3512,6 +3691,52 @@ async fn list_notification_deliveries(
         .list_notification_deliveries(query.channel_id, query.limit)
         .await?;
     Ok(Json(deliveries))
+}
+
+async fn retry_notification_delivery(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(delivery_id): ApiPath<Uuid>,
+) -> Result<Json<NotificationDelivery>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let _permit = Arc::clone(&state.probe_semaphore)
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "too many concurrent outbound test requests in flight; retry shortly".to_owned(),
+            )
+        })?;
+    let original = state.store.get_notification_delivery(delivery_id).await?;
+    let channel = state
+        .store
+        .get_notification_channel(original.channel_id)
+        .await?;
+    let replayed = replay_notification_delivery(
+        state.store.as_ref(),
+        &channel,
+        &original,
+        NotificationDispatcherConfig::production(state.probe_policy),
+    )
+    .await?;
+    state
+        .store
+        .append_audit(AuditEvent {
+            actor_id: Some(user.id()),
+            actor_role: user.primary_role_label(),
+            action: "notification.delivery.retry".to_owned(),
+            resource_kind: "notification_delivery".to_owned(),
+            resource_id: replayed.id.to_string(),
+            metadata: json!({
+                "original_delivery_id": original.id,
+                "channel_id": channel.id,
+                "channel_name": channel.name,
+                "event_kind": original.event_kind,
+                "status": replayed.status,
+                "http_status": replayed.http_status,
+            }),
+        })
+        .await?;
+    Ok(Json(replayed))
 }
 
 #[cfg(test)]

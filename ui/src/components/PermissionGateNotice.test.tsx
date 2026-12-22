@@ -1,5 +1,6 @@
 import { render, screen, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
 import { PermissionGateNotice } from './PermissionGateNotice';
 
 describe('PermissionGateNotice', () => {
@@ -80,5 +81,27 @@ describe('PermissionGateNotice', () => {
 
     const list = screen.getByRole('list', { name: 'Your effective permissions' });
     expect(within(list).queryAllByRole('listitem')).toHaveLength(0);
+    expect(screen.queryByRole('button')).not.toBeInTheDocument();
+  });
+
+  it('renders an optional primary action button and invokes onClick', async () => {
+    const user = userEvent.setup();
+    const onNavigate = vi.fn();
+
+    render(
+      <PermissionGateNotice
+        title="Catalog read permission required"
+        actionDescription="Viewing source connections, target sinks, and discovered snapshots"
+        requiredPermissions={['catalog:read']}
+        username="auditor1"
+        effectivePermissions={['audit:read']}
+        primaryAction={{ label: 'Go to Security & Audit', onClick: onNavigate }}
+      />,
+    );
+
+    const button = screen.getByRole('button', { name: 'Go to Security & Audit' });
+    expect(button).toBeInTheDocument();
+    await user.click(button);
+    expect(onNavigate).toHaveBeenCalledTimes(1);
   });
 });

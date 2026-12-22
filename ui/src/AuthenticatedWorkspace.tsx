@@ -66,12 +66,14 @@ interface PendingNavigation {
 
 export interface AuthenticatedWorkspaceProps {
   initialScreen: ScreenId;
+  resetToDefaultOnMount?: boolean;
   user: UserProfile;
   onActiveScreenChange: (screen: ScreenId) => void;
 }
 
 export function AuthenticatedWorkspace({
   initialScreen,
+  resetToDefaultOnMount = false,
   user,
   onActiveScreenChange,
 }: AuthenticatedWorkspaceProps) {
@@ -79,6 +81,7 @@ export function AuthenticatedWorkspace({
     <RealtimeProvider>
       <AuthenticatedWorkspaceContent
         initialScreen={initialScreen}
+        resetToDefaultOnMount={resetToDefaultOnMount}
         user={user}
         onActiveScreenChange={onActiveScreenChange}
       />
@@ -88,10 +91,15 @@ export function AuthenticatedWorkspace({
 
 function AuthenticatedWorkspaceContent({
   initialScreen,
+  resetToDefaultOnMount = false,
   user,
   onActiveScreenChange,
 }: AuthenticatedWorkspaceProps) {
-  const [route, setRoute] = useState<AppRoute>(() => resolveInitialRoute(initialScreen));
+  const [route, setRoute] = useState<AppRoute>(() =>
+    resetToDefaultOnMount
+      ? { screen: initialScreen, params: {} }
+      : resolveInitialRoute(initialScreen),
+  );
   const [savedSnapshot, setSavedSnapshot] = useState<SnapshotSelection>(() => ({
     connectionId: route.params.connectionId ?? null,
     snapshotId: route.params.snapshotId ?? null,
@@ -138,6 +146,18 @@ function AuthenticatedWorkspaceContent({
   useEffect(() => {
     onActiveScreenChange(activeScreen);
   }, [activeScreen, onActiveScreenChange]);
+
+  // Reflect resolved default route in the browser URL when landing on root `/` or after sign-out.
+  useEffect(() => {
+    const currentPath = window.location.pathname;
+    if (resetToDefaultOnMount || currentPath === '/' || currentPath === '') {
+      const nextUrl = serializeRoute(routeRef.current);
+      const currentUrl = `${window.location.pathname}${window.location.search}`;
+      if (nextUrl !== currentUrl) {
+        window.history.replaceState(null, '', nextUrl);
+      }
+    }
+  }, [resetToDefaultOnMount]);
 
   const snapshotSelection: SnapshotSelection = useMemo(
     () =>
@@ -554,6 +574,7 @@ function AuthenticatedWorkspaceContent({
               view={route.params.view ?? 'tree'}
               onChangeView={handleSelectCatalogView}
               onOpenPolicy={handleOpenPolicyFromDrift}
+              onSelectScreen={handleSelectScreen}
               onNavigate={navigate}
             />
           )}
@@ -606,6 +627,7 @@ function AuthenticatedWorkspaceContent({
               selectedPolicyId={route.params.policyId ?? null}
               selectedVersionId={route.params.versionId ?? null}
               onOpenPolicy={handleOpenPolicy}
+              onSelectScreen={handleSelectScreen}
               onNavigate={navigate}
             />
           )}

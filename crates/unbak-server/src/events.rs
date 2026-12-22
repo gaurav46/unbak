@@ -224,8 +224,8 @@ impl RealtimeEventKind {
             | Self::UserSessionsRevoked
             | Self::RoleCreated
             | Self::RoleUpdated
-            | Self::RoleDeleted
-            | Self::PqcKeysRotated => "users",
+            | Self::RoleDeleted => "users",
+            Self::PqcKeysRotated => "security",
         }
     }
 
@@ -274,6 +274,12 @@ pub struct RealtimeEventRouteContext {
     /// Column name within `table`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub column: Option<String>,
+    /// Target pipeline UUID, when the event is scoped to a pipeline or pipeline run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_id: Option<Uuid>,
+    /// Target policy environment (`prod-analytics` or `lower-env`), when resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<crate::models::PolicyEnvironment>,
 }
 
 impl RealtimeEventRouteContext {
@@ -284,6 +290,8 @@ impl RealtimeEventRouteContext {
             && self.snapshot_id.is_none()
             && self.table.is_none()
             && self.column.is_none()
+            && self.pipeline_id.is_none()
+            && self.environment.is_none()
     }
 }
 
@@ -299,7 +307,7 @@ pub struct RealtimeEvent {
     /// Strongly typed mutation event kind.
     pub kind: RealtimeEventKind,
     /// Primary Governance Console screen affected (`connections`, `catalog`, `classifications`,
-    /// `policies`, `approvals`, `pipelines`, `keys`, `users`).
+    /// `policies`, `approvals`, `pipelines`, `keys`, `users`, `security`).
     pub screen: String,
     /// Acting user ID (if user-initiated).
     pub actor_id: Option<Uuid>,
@@ -1633,6 +1641,11 @@ mod tests {
             affected_user_ids: None,
             severity: EventSeverity::Warning,
         });
+        assert_eq!(
+            RealtimeEventKind::PqcKeysRotated.default_screen(),
+            "security"
+        );
+        assert_eq!(pqc_ev.screen, "security");
         assert!(can_receive_event(&viewer, &pqc_ev));
         assert!(can_receive_event(&approver, &pqc_ev));
         assert!(can_receive_event(&admin, &pqc_ev));
@@ -1922,6 +1935,8 @@ mod tests {
                 snapshot_id: Some(Uuid::new_v4()),
                 table: Some("dbo.Patients".to_owned()),
                 column: None,
+                pipeline_id: None,
+                environment: None,
             }),
             summary: "Updated synthetic user permissions".to_owned(),
             affected_user_ids: Some(vec![affected_id]),

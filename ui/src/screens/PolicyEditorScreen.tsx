@@ -84,6 +84,7 @@ import {
   LoadingStatus,
   type LiveStatusAction,
 } from '../components/LiveStatusRegion';
+import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { PolicyDiffTable } from '../components/PolicyDiffTable';
 import { PolicyVersionHistoryDrawer } from '../components/PolicyVersionHistoryDrawer';
@@ -122,14 +123,18 @@ import {
 import { formatActorName, formatClassificationLabel } from '../lib/presentation';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import type { AppRoute, PolicyPanel } from '../lib/router';
+import { buildDefaultScreenAction } from '../lib/screenAccess';
 
 const COLUMN_ACTIONS = POLICY_COLUMN_ACTIONS;
 const ROW_OVERRIDE_ACTIONS = POLICY_ROW_OVERRIDE_ACTIONS;
 const LABELS = POLICY_CLASSIFICATION_LABELS;
 const UNDO_WINDOW_MS = 10_000;
+const WHOLE_POLICY_UNDO_WINDOW_MS = 15_000;
+
+type PendingUndoKind = 'discard' | 'row-rule' | 'restore' | 'import' | 'reload';
 
 interface PendingUndoState {
-  kind: 'discard' | 'row-rule';
+  kind: PendingUndoKind;
   message: string;
   snapshot: PolicyDraftState | null;
 }
@@ -199,25 +204,34 @@ export function PolicyEditorScreen({
   onSelectScreen,
   onNavigate,
 }: PolicyEditorScreenProps = {}) {
-  const { hasPermission } = useSession();
+  const { user, hasPermission } = useSession();
+  const canReadCatalog = hasPermission('catalog:read');
   const canAuthor = hasPermission('policies:author');
 
   const [showArchived, setShowArchived] = useState(false);
-  const policiesQuery = usePolicies(true, { includeArchived: showArchived });
+  const policiesQuery = usePolicies(canReadCatalog, { includeArchived: showArchived });
   const policies = useMemo(() => policiesQuery.data ?? [], [policiesQuery.data]);
   const [localPolicyId, setLocalPolicyId] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
+  const [screenMessage, setScreenMessage] = useState<{
+    tone: 'ok' | 'error';
+    text: string;
+    action?: LiveStatusAction;
+  } | null>(null);
   const effectivePolicyId = onSelectPolicy ? routePolicyId : localPolicyId;
   const policy = policies.find((p) => p.id === effectivePolicyId) ?? policies[0];
   const activeVersionQuery = usePolicyVersion(
-    policy?.id ?? null,
-    policy ? policy.latest_version : null,
+    canReadCatalog ? (policy?.id ?? null) : null,
+    canReadCatalog && policy ? policy.latest_version : null,
   );
   const activeVersion = activeVersionQuery.data?.version;
 
-  const handleSelectPolicy = (nextPolicyId: string) => {
+  const handleSelectPolicy = (nextPolicyId: string, options?: { clearScreenMessage?: boolean }) => {
     if (nextPolicyId === policy?.id) return;
     const apply = () => {
+      if (options?.clearScreenMessage) {
+        setScreenMessage(null);
+      }
       if (onSelectPolicy) {
         onSelectPolicy(nextPolicyId);
       } else {
@@ -256,6 +270,30 @@ export function PolicyEditorScreen({
         }
     : undefined;
 
+  if (!canReadCatalog) {
+    const navigateToScreen = onSelectScreen
+      ? onSelectScreen
+      : onNavigate
+        ? (screen: ScreenId) => {
+            onNavigate({ screen, params: {} });
+          }
+        : undefined;
+    return (
+      <PermissionGateNotice
+        title="Catalog read permission required"
+        actionDescription="Viewing and authoring de-identification policies, entity bindings, and row rules"
+        requiredPermissions={['catalog:read']}
+        username={user?.username ?? ''}
+        effectivePermissions={user?.permissions ?? []}
+        primaryAction={buildDefaultScreenAction(
+          'policies',
+          user?.permissions ?? [],
+          navigateToScreen,
+        )}
+      />
+    );
+  }
+
   return (
     <div className="space-y-4">
       <StageHandoffBar activeStage="policies" action={stageAction} />
@@ -285,7 +323,7 @@ export function PolicyEditorScreen({
                     <CreatePolicyForm
                       onCreated={(created) => {
                         setShowCreate(false);
-                        handleSelectPolicy(created.id);
+                        handleSelectPolicy(created.id, { clearScreenMessage: true });
                       }}
                       onSelectScreen={onSelectScreen}
                     />
@@ -303,7 +341,10 @@ export function PolicyEditorScreen({
               role="switch"
               aria-checked={showArchived}
               aria-labelledby="show-archived-policies-label"
-              onClick={() => setShowArchived((prev) => !prev)}
+              onClick={() => {
+                setScreenMessage(null);
+                setShowArchived((prev) => !prev);
+              }}
               className={`relative inline-flex h-4 w-7 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
                 showArchived ? 'bg-indigo-600' : 'bg-slate-200'
               }`}
@@ -362,7 +403,7 @@ export function PolicyEditorScreen({
                     <button
                       type="button"
                       aria-pressed={selected}
-                      onClick={() => handleSelectPolicy(p.id)}
+                      onClick={() => handleSelectPolicy(p.id, { clearScreenMessage: true })}
                       className={`w-full rounded-lg px-2.5 py-2 text-left text-sm transition-colors ${
                         selected
                           ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
@@ -391,6 +432,15 @@ export function PolicyEditorScreen({
         </aside>
 
         <div className="lg:col-span-9 min-w-0">
+          <LiveStatusRegion
+            message={screenMessage?.text ?? null}
+            tone={screenMessage?.tone === 'error' ? 'error' : 'success'}
+            action={screenMessage?.action}
+            testId="policy-status-region"
+            alertTestId="policy-status-alert"
+            className="mb-4"
+            onDismiss={() => setScreenMessage(null)}
+          />
           {policy ? (
             <PolicyVersionEditor
               key={policy.id}
@@ -403,6 +453,7 @@ export function PolicyEditorScreen({
               onRegisterDirtyGuard={onRegisterDirtyGuard}
               onOpenKeys={onOpenKeys}
               onNavigate={onNavigate}
+              onScreenMessage={setScreenMessage}
             />
           ) : (
             !policiesQuery.isLoading &&
@@ -673,6 +724,9 @@ interface PolicyVersionEditorProps {
   onRegisterDirtyGuard?: (guard: PolicyDirtyGuard | null) => void;
   onOpenKeys?: () => void;
   onNavigate?: (route: AppRoute) => boolean;
+  onScreenMessage?: (
+    message: { tone: 'ok' | 'error'; text: string; action?: LiveStatusAction } | null,
+  ) => void;
 }
 
 function PolicyVersionEditor({
@@ -685,6 +739,7 @@ function PolicyVersionEditor({
   onRegisterDirtyGuard,
   onOpenKeys,
   onNavigate,
+  onScreenMessage,
 }: PolicyVersionEditorProps) {
   const user = useCurrentUser();
   const announce = useLiveAnnounce();
@@ -759,11 +814,12 @@ function PolicyVersionEditor({
     loadPolicyDraft(user.id, policy.id),
   );
   const [pendingUndo, setPendingUndo] = useState<PendingUndoState | null>(null);
-  const [message, setMessage] = useState<{
-    tone: 'ok' | 'error';
-    text: string;
-    action?: LiveStatusAction;
-  } | null>(null);
+  const setMessage = useCallback(
+    (next: { tone: 'ok' | 'error'; text: string; action?: LiveStatusAction } | null) => {
+      onScreenMessage?.(next);
+    },
+    [onScreenMessage],
+  );
   const [localSelectedTable, setLocalSelectedTable] = useState<string | null>(null);
   const [showConflictDiff, setShowConflictDiff] = useState(false);
   const [showBaselineDiff, setShowBaselineDiff] = useState(false);
@@ -819,12 +875,18 @@ function PolicyVersionEditor({
     }
   }, [dirty, editState, user.id]);
 
-  // Automatically expire pending undo snapshot after 10 seconds.
+  // Automatically expire pending undo snapshot (15s for whole-policy replacements, 10s otherwise).
   useEffect(() => {
     if (!pendingUndo) return;
+    const windowMs =
+      pendingUndo.kind === 'restore' ||
+      pendingUndo.kind === 'import' ||
+      pendingUndo.kind === 'reload'
+        ? WHOLE_POLICY_UNDO_WINDOW_MS
+        : UNDO_WINDOW_MS;
     const timer = window.setTimeout(() => {
       setPendingUndo(null);
-    }, UNDO_WINDOW_MS);
+    }, windowMs);
     return () => window.clearTimeout(timer);
   }, [pendingUndo]);
 
@@ -1060,7 +1122,7 @@ function PolicyVersionEditor({
       setPendingUndo(null);
       setMessage({ tone: 'ok', text: 'Unsaved draft discarded.' });
     }
-  }, [dirty, editState, user.id, policy.id]);
+  }, [dirty, editState, user.id, policy.id, setMessage]);
 
   const handleUndo = useCallback(() => {
     if (!pendingUndo) return;
@@ -1074,22 +1136,39 @@ function PolicyVersionEditor({
       clearPolicyDraft(user.id, policy.id);
       setEditState(null);
     }
+    const statusText =
+      kind === 'row-rule'
+        ? 'Row rule restored.'
+        : kind === 'restore' || kind === 'import' || kind === 'reload'
+          ? 'Previous unsaved draft restored.'
+          : 'Unsaved draft restored.';
     setMessage({
       tone: 'ok',
-      text: kind === 'discard' ? 'Unsaved draft restored.' : 'Row rule restored.',
+      text: statusText,
     });
-  }, [pendingUndo, user.id, policy.id]);
+  }, [pendingUndo, user.id, policy.id, setMessage]);
 
   const reloadLatestVersion = useCallback(() => {
+    const snapshot = dirty && editState ? structuredClone(editState) : null;
+    const versionNumber = latest?.version ?? policy.latest_version;
     clearPolicyDraft(user.id, policy.id);
     setEditState(null);
-    setPendingUndo(null);
     setShowConflictDiff(false);
-    setMessage({
-      tone: 'ok',
-      text: `Reloaded v${latest?.version ?? policy.latest_version}.`,
-    });
-  }, [user.id, policy.id, latest?.version, policy.latest_version]);
+    if (snapshot) {
+      setMessage(null);
+      setPendingUndo({
+        kind: 'reload',
+        message: `Reloaded v${versionNumber}. Your previous unsaved edits can be restored.`,
+        snapshot,
+      });
+    } else {
+      setPendingUndo(null);
+      setMessage({
+        tone: 'ok',
+        text: `Reloaded v${versionNumber}.`,
+      });
+    }
+  }, [dirty, editState, user.id, policy.id, latest?.version, policy.latest_version, setMessage]);
 
   const saveVersionAsync = useCallback(async (): Promise<void> => {
     const created = await createVersion.mutateAsync(draft);
@@ -1098,7 +1177,7 @@ function PolicyVersionEditor({
     setPendingUndo(null);
     setShowConflictDiff(false);
     setMessage({ tone: 'ok', text: `Saved as draft v${created.version}.` });
-  }, [createVersion, draft, user.id, policy.id]);
+  }, [createVersion, draft, user.id, policy.id, setMessage]);
 
   const saveVersion = () => {
     void saveVersionAsync().catch((err: unknown) => {
@@ -1165,6 +1244,7 @@ function PolicyVersionEditor({
 
   const handleRestoreVersion = (version: PolicyVersion) => {
     if (!canAuthor || isArchived) return;
+    const snapshot = dirty && editState ? structuredClone(editState) : null;
     setSelectedVersionNumber(null);
     const restored = structuredClone(version.definition);
     setEditState((prev) => {
@@ -1183,10 +1263,20 @@ function PolicyVersionEditor({
     if (firstRestoredTable) {
       handleSelectTable(tableKey(firstRestoredTable));
     }
-    setMessage({
-      tone: 'ok',
-      text: `Restored v${version.version} as an unsaved draft. Save to create v${policy.latest_version + 1}.`,
-    });
+    if (snapshot) {
+      setMessage(null);
+      setPendingUndo({
+        kind: 'restore',
+        message: `Restored v${version.version} as an unsaved draft. Your previous unsaved edits can be restored.`,
+        snapshot,
+      });
+    } else {
+      setPendingUndo(null);
+      setMessage({
+        tone: 'ok',
+        text: `Restored v${version.version} as an unsaved draft. Save to create v${policy.latest_version + 1}.`,
+      });
+    }
   };
 
   const importInputRef = useRef<HTMLInputElement | null>(null);
@@ -1237,7 +1327,7 @@ function PolicyVersionEditor({
       return;
     }
 
-    setPendingUndo(null);
+    const snapshot = dirty && editState ? structuredClone(editState) : null;
     setEditState((prev) => {
       const hasActiveDraft = prev !== null && prev.policyId === policy.id;
       return {
@@ -1257,10 +1347,20 @@ function PolicyVersionEditor({
     }
 
     const tableCount = parsed.definition.tables.length;
-    setMessage({
-      tone: 'ok',
-      text: `Imported ${tableCount} ${tableCount === 1 ? 'table' : 'tables'} from ${file.name} as an unsaved draft.`,
-    });
+    if (snapshot) {
+      setMessage(null);
+      setPendingUndo({
+        kind: 'import',
+        message: `Imported ${tableCount} ${tableCount === 1 ? 'table' : 'tables'} from ${file.name} as an unsaved draft. Your previous unsaved edits can be restored.`,
+        snapshot,
+      });
+    } else {
+      setPendingUndo(null);
+      setMessage({
+        tone: 'ok',
+        text: `Imported ${tableCount} ${tableCount === 1 ? 'table' : 'tables'} from ${file.name} as an unsaved draft.`,
+      });
+    }
   };
 
   const activeRule = displayedDefinition.tables.find((t) => tableKey(t) === activeKey);
@@ -1388,7 +1488,7 @@ function PolicyVersionEditor({
         },
       });
       setActivePanel('none');
-      setMessage({
+      onScreenMessage?.({
         tone: 'ok',
         text: `Cloned policy "${cloned.name}"${cloned.latest_version > 0 ? ' with draft v1 rules' : ''}.`,
       });
@@ -1403,7 +1503,7 @@ function PolicyVersionEditor({
     try {
       const archived = await archivePolicy.mutateAsync(policy.id);
       setActivePanel('none');
-      setMessage({ tone: 'ok', text: `Archived policy "${archived.name}".` });
+      onScreenMessage?.({ tone: 'ok', text: `Archived policy "${archived.name}".` });
     } catch (err) {
       setArchiveError(errorMessage(err));
     }
@@ -1962,16 +2062,6 @@ function PolicyVersionEditor({
               </div>
             </div>
           )}
-
-          <LiveStatusRegion
-            message={message?.text ?? null}
-            tone={message?.tone === 'error' ? 'error' : 'success'}
-            action={message?.action}
-            testId="policy-status-region"
-            alertTestId="policy-status-alert"
-            className="mt-3"
-            onDismiss={() => setMessage(null)}
-          />
         </div>
         {versionQuery.error && (
           <QueryErrorBanner
@@ -2418,6 +2508,7 @@ function PolicyVersionEditor({
         latest={latest}
         canAuthor={canAuthor && !isArchived}
         canReviewPreSubmit={Boolean(editable && !dirty && latest?.state === 'draft')}
+        hasUnsavedChanges={dirty}
         onClose={() => setHistoryOpen(false)}
         onRestoreVersion={handleRestoreVersion}
         onOpenPreSubmitDiff={openPreSubmitDialog}

@@ -5,18 +5,24 @@ import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RealtimeConnectionContext } from '../context/RealtimeContext';
 import { PIPELINE_CLINICAL } from '../mocks/data';
+import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
-import { API_BASE } from './client';
+import { API_BASE, apiCall, setBearerToken } from './client';
 import {
   REVIEW_CONCURRENCY_LIMIT,
   setRunPollIntervalMs,
   useCreateConnection,
   useCreatePolicy,
   useCreatePolicyVersion,
+  useDeleteConnection,
+  useDeletePipeline,
   useDiscoveryJobs,
+  usePolicyDecision,
   useReviewClassifications,
   useRun,
   useSubmitPolicyVersion,
+  useUpdateConnection,
+  useUpdatePipeline,
 } from './hooks';
 
 function ActiveRunProbe({ runId }: { runId: string }) {
@@ -370,10 +376,158 @@ describe('useCreateConnection scoped invalidation', () => {
       queryClient.getQueryState(['connections', existingConnId, 'discovery-jobs'])?.isInvalidated,
     ).toBe(false);
   });
+
+  it('useUpdateConnection, useDeleteConnection, useUpdatePipeline, and useDeletePipeline invalidate only ["connections"] exact and clean up deleted connection child caches', async () => {
+    const connIds = Array.from(
+      { length: 5 },
+      (_, idx) => `00000000-0000-4000-8002-00000000081${idx}`,
+    );
+    const targetConnId = connIds[0]!;
+    const targetPipelineId = '00000000-0000-4000-800a-000000000801';
+
+    server.use(
+      http.patch(`${API_BASE}/connections/${targetConnId}`, () =>
+        HttpResponse.json({
+          id: targetConnId,
+          name: 'updated-source',
+          kind: 'postgres',
+          config: { host: 'db2.example.com', port: 5432, database: 'claims' },
+          secret_id: null,
+          created_by: null,
+          created_at: '2026-12-14T00:00:00Z',
+        }),
+      ),
+      http.delete(`${API_BASE}/connections/${targetConnId}`, () =>
+        HttpResponse.json({ deleted: true }),
+      ),
+      http.patch(`${API_BASE}/pipelines/${targetPipelineId}`, () =>
+        HttpResponse.json({
+          id: targetPipelineId,
+          name: 'updated-pipeline',
+          connection_id: targetConnId,
+          sink_id: '00000000-0000-4000-8003-000000000001',
+          policy_id: '00000000-0000-4000-8008-000000000001',
+          policy_version: 1,
+          target_table: 'claims_out',
+          schedule_cron: null,
+          enabled: true,
+          created_by: null,
+          created_at: '2026-12-14T00:00:00Z',
+        }),
+      ),
+      http.delete(`${API_BASE}/pipelines/${targetPipelineId}`, () =>
+        HttpResponse.json({ deleted: true }),
+      ),
+    );
+
+    const makeSeededClient = () => {
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      });
+      qc.setQueryData(['connections'], []);
+      qc.setQueryData(['connections', 'overview'], []);
+      for (const id of connIds) {
+        qc.setQueryData(['connections', id, 'snapshots'], []);
+        qc.setQueryData(['connections', id, 'discovery-jobs'], []);
+      }
+      qc.setQueryData(['pipelines'], []);
+      qc.setQueryData(['sinks'], []);
+      qc.setQueryData(['runs', 'list', {}], []);
+      return qc;
+    };
+
+    const assertChildCachesUntouched = (qc: QueryClient, ids: readonly string[]) => {
+      expect(qc.getQueryState(['connections', 'overview'])?.isInvalidated).toBe(false);
+      for (const id of ids) {
+        expect(qc.getQueryState(['connections', id, 'snapshots'])?.isInvalidated).toBe(false);
+        expect(qc.getQueryState(['connections', id, 'discovery-jobs'])?.isInvalidated).toBe(false);
+      }
+    };
+
+    // 1. useUpdateConnection
+    {
+      const qc = makeSeededClient();
+      const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(() => useUpdateConnection(), { wrapper });
+      await result.current.mutateAsync({
+        id: targetConnId,
+        body: { name: 'updated-source' },
+      });
+
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections'], exact: true });
+      expect(qc.getQueryState(['connections'])?.isInvalidated).toBe(true);
+      assertChildCachesUntouched(qc, connIds);
+    }
+
+    // 2. useDeleteConnection
+    {
+      const qc = makeSeededClient();
+      const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
+      const removeSpy = vi.spyOn(qc, 'removeQueries');
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(() => useDeleteConnection(), { wrapper });
+      await result.current.mutateAsync(targetConnId);
+
+      expect(removeSpy).toHaveBeenCalledWith({ queryKey: ['connections', targetConnId] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections'], exact: true });
+      expect(qc.getQueryState(['connections'])?.isInvalidated).toBe(true);
+      expect(qc.getQueryState(['connections', targetConnId, 'snapshots'])).toBeUndefined();
+      expect(qc.getQueryState(['connections', targetConnId, 'discovery-jobs'])).toBeUndefined();
+      assertChildCachesUntouched(qc, connIds.slice(1));
+    }
+
+    // 3. useUpdatePipeline
+    {
+      const qc = makeSeededClient();
+      const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(() => useUpdatePipeline(), { wrapper });
+      await result.current.mutateAsync({
+        pipelineId: targetPipelineId,
+        body: { name: 'updated-pipeline' },
+      });
+
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections'], exact: true });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['pipelines'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['sinks'] });
+      expect(qc.getQueryState(['connections'])?.isInvalidated).toBe(true);
+      expect(qc.getQueryState(['pipelines'])?.isInvalidated).toBe(true);
+      expect(qc.getQueryState(['sinks'])?.isInvalidated).toBe(true);
+      assertChildCachesUntouched(qc, connIds);
+    }
+
+    // 4. useDeletePipeline
+    {
+      const qc = makeSeededClient();
+      const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(() => useDeletePipeline(), { wrapper });
+      await result.current.mutateAsync(targetPipelineId);
+
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections'], exact: true });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['pipelines'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['sinks'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs'] });
+      expect(qc.getQueryState(['connections'])?.isInvalidated).toBe(true);
+      expect(qc.getQueryState(['pipelines'])?.isInvalidated).toBe(true);
+      expect(qc.getQueryState(['sinks'])?.isInvalidated).toBe(true);
+      expect(qc.getQueryState(['runs', 'list', {}])?.isInvalidated).toBe(true);
+      assertChildCachesUntouched(qc, connIds);
+    }
+  });
 });
 
 describe('scoped policy mutation invalidations', () => {
-  it('useCreatePolicy, useCreatePolicyVersion, and useSubmitPolicyVersion preserve unrelated cached policy exports', async () => {
+  it('useCreatePolicy, useCreatePolicyVersion, useSubmitPolicyVersion, and usePolicyDecision invalidate both policy list keys while preserving unrelated cached policy exports', async () => {
     const targetPolicyId = '00000000-0000-4000-8008-000000000901';
     const otherPolicyId = '00000000-0000-4000-8008-000000000902';
 
@@ -427,6 +581,20 @@ describe('scoped policy mutation invalidations', () => {
           finalized_at: null,
         }),
       ),
+      http.post(`${API_BASE}/policies/${targetPolicyId}/versions/2/approve`, () =>
+        HttpResponse.json({
+          id: '00000000-0000-4000-8009-000000000901',
+          policy_id: targetPolicyId,
+          version: 2,
+          state: 'approved',
+          author_id: '00000000-0000-4000-8001-000000000002',
+          definition: { tables: [] },
+          definition_hash: 'hash-v2',
+          created_at: '2026-12-14T00:00:00Z',
+          submitted_at: '2026-12-14T00:01:00Z',
+          finalized_at: '2026-12-14T00:02:00Z',
+        }),
+      ),
     );
 
     const makeClient = () => {
@@ -434,6 +602,7 @@ describe('scoped policy mutation invalidations', () => {
         defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
       });
       qc.setQueryData(['policies'], []);
+      qc.setQueryData(['policies', 'include-archived'], []);
       qc.setQueryData(
         ['approvals', 'queue', { showAll: false, includePolicyIds: [], versionId: null }],
         [],
@@ -445,7 +614,7 @@ describe('scoped policy mutation invalidations', () => {
       return qc;
     };
 
-    // 1. useCreatePolicy invalidates ['policies'] exact + ['approvals', 'queue'], preserving exports.
+    // 1. useCreatePolicy invalidates both policy list keys + ['approvals', 'queue'], preserving exports.
     {
       const qc = makeClient();
       const wrapper = ({ children }: { children: ReactNode }) => (
@@ -461,6 +630,7 @@ describe('scoped policy mutation invalidations', () => {
         sink_id: '00000000-0000-4000-8003-000000000001',
       });
       expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(true);
+      expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(true);
       expect(
         qc.getQueryState([
           'approvals',
@@ -476,7 +646,7 @@ describe('scoped policy mutation invalidations', () => {
       );
     }
 
-    // 2. useCreatePolicyVersion invalidates list, target versions-list, created version, and queue,
+    // 2. useCreatePolicyVersion invalidates both lists, target versions-list, created version, and queue,
     //    preserving other policies and earlier versions.
     {
       const qc = makeClient();
@@ -486,6 +656,7 @@ describe('scoped policy mutation invalidations', () => {
       const { result } = renderHook(() => useCreatePolicyVersion(targetPolicyId), { wrapper });
       await result.current.mutateAsync({ tables: [] });
       expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(true);
+      expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(true);
       expect(
         qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all'])?.isInvalidated,
       ).toBe(true);
@@ -507,7 +678,7 @@ describe('scoped policy mutation invalidations', () => {
       );
     }
 
-    // 3. useSubmitPolicyVersion invalidates list, target versions-list, submitted version, and queue,
+    // 3. useSubmitPolicyVersion invalidates both lists, target versions-list, submitted version, and queue,
     //    preserving other policies and earlier versions.
     {
       const qc = makeClient();
@@ -517,6 +688,7 @@ describe('scoped policy mutation invalidations', () => {
       const { result } = renderHook(() => useSubmitPolicyVersion(targetPolicyId), { wrapper });
       await result.current.mutateAsync(2);
       expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(true);
+      expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(true);
       expect(
         qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all'])?.isInvalidated,
       ).toBe(true);
@@ -536,6 +708,84 @@ describe('scoped policy mutation invalidations', () => {
       expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 1])?.isInvalidated).toBe(
         false,
       );
+    }
+
+    // 4. usePolicyDecision invalidates both lists, target versions-list, decided version, and queue
+    //    without awaiting refetches, preserving other policies and earlier versions.
+    {
+      const qc = makeClient();
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(() => usePolicyDecision(), { wrapper });
+      await result.current.mutateAsync({
+        policyId: targetPolicyId,
+        version: 2,
+        decision: 'approve',
+        body: { comment: 'Looks good.' },
+      });
+      expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(true);
+      expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(true);
+      expect(
+        qc.getQueryState(['policies', targetPolicyId, 'versions-list', 'all'])?.isInvalidated,
+      ).toBe(true);
+      expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 2])?.isInvalidated).toBe(
+        true,
+      );
+      expect(
+        qc.getQueryState([
+          'approvals',
+          'queue',
+          { showAll: false, includePolicyIds: [], versionId: null },
+        ])?.isInvalidated,
+      ).toBe(true);
+      expect(qc.getQueryState(['policies', otherPolicyId, 'versions', 1])?.isInvalidated).toBe(
+        false,
+      );
+      expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 1])?.isInvalidated).toBe(
+        false,
+      );
+    }
+  });
+
+  it('MSW GET /runs honors include_partitions=false and default hydration with accurate counts', async () => {
+    const { accessToken } = issueMockSession('riley.operator');
+    setBearerToken(accessToken);
+    try {
+      const started = await apiCall('post', '/pipelines/{id}/runs', {
+        path: { id: PIPELINE_CLINICAL },
+        body: { partition_count: 4 },
+      });
+      expect(started.partitions).toHaveLength(4);
+      expect(started.partitions_total).toBe(4);
+      expect(started.partitions_completed).toBe(0);
+
+      const slim = await apiCall('get', '/runs', {
+        query: { pipeline_id: PIPELINE_CLINICAL, include_partitions: false },
+      });
+      const slimRun = slim.find((r) => r.id === started.id);
+      expect(slimRun).toBeDefined();
+      expect(slimRun?.partitions).toEqual([]);
+      expect(slimRun?.partitions_total).toBe(4);
+      expect(slimRun?.partitions_completed).toBe(0);
+
+      const defaultList = await apiCall('get', '/runs', {
+        query: { pipeline_id: PIPELINE_CLINICAL },
+      });
+      const defaultRun = defaultList.find((r) => r.id === started.id);
+      expect(defaultRun?.partitions).toHaveLength(4);
+      expect(defaultRun?.partitions_total).toBe(4);
+      expect(defaultRun?.partitions_completed).toBe(0);
+
+      const explicitTrue = await apiCall('get', '/runs', {
+        query: { pipeline_id: PIPELINE_CLINICAL, include_partitions: true },
+      });
+      const trueRun = explicitTrue.find((r) => r.id === started.id);
+      expect(trueRun?.partitions).toHaveLength(4);
+      expect(trueRun?.partitions_total).toBe(4);
+      expect(trueRun?.partitions_completed).toBe(0);
+    } finally {
+      setBearerToken(null);
     }
   });
 });
