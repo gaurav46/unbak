@@ -127,7 +127,9 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
     // Editing a channel with a legacy non-webhook_signing secret preserves the legacy option.
     const channelsRegion = screen.getByRole('region', { name: /configured alert channels/i });
-    await user.click(within(channelsRegion).getByRole('button', { name: /^edit$/i }));
+    await user.click(
+      within(channelsRegion).getByRole('button', { name: /^edit legacy signed webhook$/i }),
+    );
     await user.click(await screen.findByRole('button', { name: /discard changes/i }));
     const editForm = screen.getByRole('region', { name: /edit alert channel/i });
     const editSecretSelect = within(editForm).getByLabelText(/signing secret/i);
@@ -199,13 +201,16 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     expect(within(siemCard).getByText(/hmac-sha256 signed/i)).toBeInTheDocument();
 
     // Operator can edit the channel and clear the signing secret UUID via the inline Clear button.
-    await user.click(within(siemCard).getByRole('button', { name: /^edit$/i }));
+    await user.click(
+      within(siemCard).getByRole('button', { name: /^edit siem incident webhook$/i }),
+    );
     const editForm = screen.getByRole('region', { name: /edit alert channel/i });
     const editSecretInput = within(editForm).getByLabelText(/signing secret id \(optional uuid\)/i);
     expect(editSecretInput).toHaveValue(SECRET_PAGERDUTY_WEBHOOK);
 
     await user.click(within(editForm).getByRole('button', { name: /clear signing secret id/i }));
     expect(editSecretInput).toHaveValue('');
+    expect(editSecretInput).toHaveFocus();
     await user.click(within(editForm).getByRole('button', { name: /update channel/i }));
 
     expect(
@@ -303,7 +308,9 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       .getByText('PagerDuty Security Webhook')
       .closest('li');
     expect(pagerDutyCard).not.toBeNull();
-    await user.click(within(pagerDutyCard!).getByRole('button', { name: /^edit$/i }));
+    await user.click(
+      within(pagerDutyCard!).getByRole('button', { name: /^edit pagerduty security webhook$/i }),
+    );
 
     const editRegion = screen.getByRole('region', { name: /edit alert channel/i });
     expect(within(editRegion).getByRole('button', { name: /generic https/i })).toHaveAttribute(
@@ -319,7 +326,9 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     // Clicking Edit on another channel while dirty opens UnsavedChangesDialog; Stay preserves edits.
     const slackCard = within(channelsRegion).getByText('Slack #data-platform-ops').closest('li');
     expect(slackCard).not.toBeNull();
-    await user.click(within(slackCard!).getByRole('button', { name: /^edit$/i }));
+    await user.click(
+      within(slackCard!).getByRole('button', { name: /^edit slack #data-platform-ops$/i }),
+    );
     const switchDialog = await screen.findByRole('dialog', {
       name: /unsaved alert channel changes/i,
     });
@@ -412,15 +421,23 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
     // Sibling row actions are disabled while confirming delete
     expect(within(zeroCard!).getByRole('switch')).toBeDisabled();
-    expect(within(zeroCard!).getByRole('button', { name: /send test/i })).toBeDisabled();
-    expect(within(zeroCard!).getByRole('button', { name: /^edit$/i })).toBeDisabled();
+    expect(
+      within(zeroCard!).getByRole('button', { name: /^send test for zero deliveries hook$/i }),
+    ).toBeDisabled();
+    expect(
+      within(zeroCard!).getByRole('button', { name: /^edit zero deliveries hook$/i }),
+    ).toBeDisabled();
 
     // Escape cancels confirmation and restores focus to Delete button + unlocks siblings
     await user.keyboard('{Escape}');
     expect(within(zeroCard!).getByRole('button', { name: /^delete$/i })).toHaveFocus();
     expect(within(zeroCard!).getByRole('switch')).not.toBeDisabled();
-    expect(within(zeroCard!).getByRole('button', { name: /send test/i })).not.toBeDisabled();
-    expect(within(zeroCard!).getByRole('button', { name: /^edit$/i })).not.toBeDisabled();
+    expect(
+      within(zeroCard!).getByRole('button', { name: /^send test for zero deliveries hook$/i }),
+    ).not.toBeDisabled();
+    expect(
+      within(zeroCard!).getByRole('button', { name: /^edit zero deliveries hook$/i }),
+    ).not.toBeDisabled();
 
     // Re-open delete confirmation and confirm -> focus moves to Configured Channels heading and filter clears
     await user.click(within(zeroCard!).getByRole('button', { name: /^delete$/i }));
@@ -681,5 +698,58 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     ).toBeInTheDocument();
     expect(within(channelsRegion).queryByText(/SECRET_SLACK/)).not.toBeInTheDocument();
     expect(within(channelsRegion).queryByText(/SECRET_SUB/)).not.toBeInTheDocument();
+  });
+
+  it('exposes channel-scoped button names and wires Show more events disclosure ARIA and Escape restore', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    expect(await within(channelsRegion).findByText('Slack #data-platform-ops')).toBeInTheDocument();
+
+    // Repeated Send test and Edit buttons include each channel's name in their accessible name.
+    expect(
+      within(channelsRegion).getByRole('button', {
+        name: 'Send test for Slack #data-platform-ops',
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(channelsRegion).getByRole('button', {
+        name: 'Edit Slack #data-platform-ops',
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(channelsRegion).getByRole('button', {
+        name: 'Send test for PagerDuty Security Webhook',
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(channelsRegion).getByRole('button', {
+        name: 'Edit PagerDuty Security Webhook',
+      }),
+    ).toBeInTheDocument();
+
+    // Show more events disclosure exposes aria-expanded and aria-controls pointing to the container.
+    const formRegion = screen.getByRole('region', { name: /new alert channel/i });
+    const toggleBtn = within(formRegion).getByRole('button', { name: /show more events/i });
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    const controlsId = toggleBtn.getAttribute('aria-controls');
+    expect(controlsId).toBeTruthy();
+
+    await user.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+    const additionalContainer = document.getElementById(controlsId!);
+    expect(additionalContainer).not.toBeNull();
+    expect(
+      within(additionalContainer!).getByRole('checkbox', { name: /run committed/i }),
+    ).toBeInTheDocument();
+
+    // Pressing Escape collapses the disclosure and restores focus to the trigger button.
+    await user.keyboard('{Escape}');
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(toggleBtn).toHaveFocus();
   });
 });

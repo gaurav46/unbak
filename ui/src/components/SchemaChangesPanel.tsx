@@ -29,6 +29,7 @@ import { DetailPopover } from './DetailPopover';
 import { EmptyState } from './EmptyState';
 import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
+import { restoreFocusOrFallback } from './LiveStatusRegion';
 import { ScrollableRegion } from './ScrollableRegion';
 
 const MAX_NOTE_BYTES = 1024;
@@ -177,6 +178,16 @@ export function SchemaChangesPanel({
 
   const selectAllRef = useRef<HTMLInputElement | null>(null);
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
+  const triageNoteInputRef = useRef<HTMLInputElement | null>(null);
+  const rowActionRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
+  const pendingBulkFocusRestoreRef = useRef(false);
+  const prevTriagingRowRef = useRef<{
+    id: string;
+    targetStatus: TriageTargetStatus;
+  } | null>(null);
+  const pendingRowFocusCloseRef = useRef<
+    'cancel' | 'confirm-acknowledged' | 'confirm-resolved' | null
+  >(null);
   const popoverResetKey = `${connectionId ?? ''}:${snapshotId ?? ''}:${statusFilter}:${severityFilter}:${searchTerm}`;
 
   const changesQuery = useSchemaChanges({
@@ -348,6 +359,76 @@ export function SchemaChangesPanel({
   }, [someVisibleSelected, allVisibleSelected]);
 
   const isBulkPending = bulkPendingStatus !== null;
+  const isBulkBarVisible = canAuthorPolicies && activeSelectedIds.length > 0;
+  const wasBulkBarVisibleRef = useRef(isBulkBarVisible);
+
+  useEffect(() => {
+    const wasVisible = wasBulkBarVisibleRef.current;
+    wasBulkBarVisibleRef.current = isBulkBarVisible;
+
+    if (wasVisible && !isBulkBarVisible) {
+      const shouldRestore = pendingBulkFocusRestoreRef.current;
+      pendingBulkFocusRestoreRef.current = false;
+      const active = document.activeElement;
+      if (shouldRestore && (active === null || active === document.body)) {
+        restoreFocusOrFallback(selectAllRef);
+      }
+    }
+  }, [isBulkBarVisible]);
+
+  useEffect(() => {
+    const prevRow = prevTriagingRowRef.current;
+    prevTriagingRowRef.current = triagingRow;
+
+    if (triagingRow) {
+      triageNoteInputRef.current?.focus();
+      return;
+    }
+
+    if (prevRow) {
+      const closeReason = pendingRowFocusCloseRef.current;
+      pendingRowFocusCloseRef.current = null;
+      const active = document.activeElement;
+      if (closeReason && (active === null || active === document.body)) {
+        const willBeFilteredOut =
+          (closeReason === 'confirm-acknowledged' && statusFilter === 'unresolved') ||
+          (closeReason === 'confirm-resolved' && statusFilter !== 'all');
+
+        const candidateKeys: string[] = [];
+        if (!willBeFilteredOut) {
+          if (closeReason === 'cancel') {
+            candidateKeys.push(
+              `${prevRow.id}:${prevRow.targetStatus}`,
+              `${prevRow.id}:resolved`,
+              `${prevRow.id}:open-policy`,
+            );
+          } else if (closeReason === 'confirm-acknowledged') {
+            candidateKeys.push(`${prevRow.id}:resolved`, `${prevRow.id}:open-policy`);
+          } else {
+            candidateKeys.push(`${prevRow.id}:open-policy`);
+          }
+        }
+
+        let target: HTMLElement | null = null;
+        for (const key of candidateKeys) {
+          const el = rowActionRefs.current.get(key) ?? null;
+          if (el && el.isConnected && !el.disabled) {
+            target = el;
+            break;
+          }
+        }
+        restoreFocusOrFallback({ current: target ?? selectAllRef.current });
+      }
+    }
+  }, [triagingRow, statusFilter]);
+
+  const setRowActionRef = (key: string) => (el: HTMLButtonElement | null) => {
+    if (el) {
+      rowActionRefs.current.set(key, el);
+    } else {
+      rowActionRefs.current.delete(key);
+    }
+  };
 
   const handleToggleSelectAll = () => {
     setConfirmBreakingBulk(false);
@@ -374,6 +455,7 @@ export function SchemaChangesPanel({
   };
 
   const handleClearSelection = () => {
+    pendingBulkFocusRestoreRef.current = true;
     setSelectedIds(new Set());
     setBulkNote('');
     setConfirmBreakingBulk(false);
@@ -398,6 +480,8 @@ export function SchemaChangesPanel({
       },
       {
         onSuccess: () => {
+          pendingRowFocusCloseRef.current =
+            targetStatus === 'acknowledged' ? 'confirm-acknowledged' : 'confirm-resolved';
           setTriagingRow(null);
           setTriageNote('');
           if (targetStatus === 'resolved') {
@@ -478,6 +562,7 @@ export function SchemaChangesPanel({
       const actionPast = targetStatus === 'acknowledged' ? 'Acknowledged' : 'Marked as resolved';
 
       if (failedIds.length === 0) {
+        pendingBulkFocusRestoreRef.current = true;
         setSelectedIds(new Set());
         setBulkNote('');
         setConfirmBreakingBulk(false);
@@ -676,7 +761,7 @@ export function SchemaChangesPanel({
       </div>
 
       {/* Inline Bulk Action Bar */}
-      {canAuthorPolicies && activeSelectedIds.length > 0 && (
+      {isBulkBarVisible && (
         <div data-testid="bulk-triage-bar" className="border-b border-indigo-200 bg-indigo-50">
           {/* Top Band: Selection Summary, Note Input, and Bulk Actions */}
           <div className="px-5 py-2.5 flex flex-wrap items-center justify-between gap-3">
@@ -833,7 +918,7 @@ export function SchemaChangesPanel({
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                       {canAuthorPolicies && (
-                        <th className="w-10 pl-5 pr-2 py-2.5">
+                        <th scope="col" className="w-10 pl-5 pr-2 py-2.5">
                           <Checkbox
                             ref={selectAllRef}
                             aria-label="Select all schema changes"
@@ -843,12 +928,24 @@ export function SchemaChangesPanel({
                           />
                         </th>
                       )}
-                      <th className="px-4 py-2.5">Change</th>
-                      <th className="px-4 py-2.5">Table &amp; Column</th>
-                      <th className="px-4 py-2.5">Details</th>
-                      <th className="px-4 py-2.5">Impacted Policy</th>
-                      <th className="px-4 py-2.5">Status</th>
-                      <th className="px-4 py-2.5 text-right">Actions</th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Change
+                      </th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Table &amp; Column
+                      </th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Details
+                      </th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Impacted Policy
+                      </th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Status
+                      </th>
+                      <th scope="col" className="px-4 py-2.5 text-right">
+                        Actions
+                      </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-xs">
@@ -979,6 +1076,7 @@ export function SchemaChangesPanel({
                                     : 'Mark change resolved'}
                                 </span>
                                 <TextInput
+                                  ref={triageNoteInputRef}
                                   type="text"
                                   aria-label={
                                     triagingRow.targetStatus === 'acknowledged'
@@ -987,6 +1085,15 @@ export function SchemaChangesPanel({
                                   }
                                   value={triageNote}
                                   onChange={(e) => setTriageNote(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Escape' && !resolveMutation.isPending) {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      pendingRowFocusCloseRef.current = 'cancel';
+                                      setTriagingRow(null);
+                                      setTriageNote('');
+                                    }
+                                  }}
                                   placeholder="Optional triage note…"
                                   className="w-full rounded-md px-2 py-1 text-xs"
                                 />
@@ -1009,6 +1116,7 @@ export function SchemaChangesPanel({
                                     tone="neutral"
                                     disabled={resolveMutation.isPending}
                                     onClick={() => {
+                                      pendingRowFocusCloseRef.current = 'cancel';
                                       setTriagingRow(null);
                                       setTriageNote('');
                                     }}
@@ -1023,6 +1131,7 @@ export function SchemaChangesPanel({
                               <div className="inline-flex flex-col items-end gap-1.5">
                                 {primaryPolicy && onOpenPolicy && (
                                   <OutlinedButton
+                                    ref={setRowActionRef(`${change.id}:open-policy`)}
                                     tone="primary"
                                     onClick={() => onOpenPolicy(primaryPolicy.policy_id, tableKey)}
                                     className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
@@ -1035,6 +1144,7 @@ export function SchemaChangesPanel({
                                   <div className="inline-flex items-center justify-end gap-1.5 whitespace-nowrap">
                                     {change.status === 'unresolved' && (
                                       <OutlinedButton
+                                        ref={setRowActionRef(`${change.id}:acknowledged`)}
                                         tone="neutral"
                                         disabled={isBulkPending}
                                         onClick={() => {
@@ -1051,6 +1161,7 @@ export function SchemaChangesPanel({
                                       </OutlinedButton>
                                     )}
                                     <OutlinedButton
+                                      ref={setRowActionRef(`${change.id}:resolved`)}
                                       tone="neutral"
                                       disabled={isBulkPending}
                                       onClick={() => {

@@ -2532,6 +2532,26 @@ describe('PipelinesRunsScreen', () => {
 
     const resumeSummary = await within(main).findByRole('status');
     expect(resumeSummary).toHaveTextContent(/bulk resume complete: 1 updated/i);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(within(main).getByLabelText(/search pipelines/i)).toHaveFocus();
+  });
+
+  it('restores focus to a connected toolbar anchor when Clear Selection unmounts the bulk schedule bar', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    const main = screen.getByRole('main');
+
+    await user.click(within(main).getByLabelText(/select pipeline claims-to-iceberg-lake/i));
+    const toolbar = await within(main).findByRole('region', { name: /bulk schedule actions/i });
+
+    await user.click(within(toolbar).getByRole('button', { name: /clear selection/i }));
+    expect(
+      within(main).queryByRole('region', { name: /bulk schedule actions/i }),
+    ).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(within(main).getByLabelText(/search pipelines/i)).toHaveFocus();
   });
 
   it('disables clone buttons and multi-select checkboxes for read-only viewers', async () => {

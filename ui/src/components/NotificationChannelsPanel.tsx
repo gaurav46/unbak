@@ -60,7 +60,8 @@ import {
   focusFieldById,
 } from './FormControls';
 import { InlineConfirmAction } from './InlineConfirmAction';
-import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
+import { InlineDisclosure } from './InlineDisclosure';
+import { LiveStatusRegion, LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
 import { ScrollableRegion } from './ScrollableRegion';
 import { useSession } from '../context/SessionContext';
 import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '../lib/dirtyGuard';
@@ -279,6 +280,7 @@ export function NotificationChannelsPanel({
   const retryDelivery = useRetryNotificationDelivery();
 
   const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const secretInputRef = useRef<HTMLInputElement | null>(null);
   const configuredChannelsHeadingRef = useRef<HTMLHeadingElement | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -287,6 +289,28 @@ export function NotificationChannelsPanel({
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
   const [secretId, setSecretId] = useState('');
+  const hasSecretId = Boolean(secretId);
+  const wasHavingSecretIdRef = useRef(hasSecretId);
+  const pendingSecretFocusRestoreRef = useRef(false);
+
+  useEffect(() => {
+    const hadSecretId = wasHavingSecretIdRef.current;
+    wasHavingSecretIdRef.current = hasSecretId;
+
+    if (hadSecretId && !hasSecretId) {
+      const shouldRestore = pendingSecretFocusRestoreRef.current;
+      pendingSecretFocusRestoreRef.current = false;
+      const active = document.activeElement;
+      if (shouldRestore && (active === null || active === document.body)) {
+        restoreFocusOrFallback(secretInputRef);
+      }
+    }
+  }, [hasSecretId]);
+
+  const handleClearSecretId = () => {
+    pendingSecretFocusRestoreRef.current = true;
+    setSecretId('');
+  };
   const [enabled, setEnabled] = useState(true);
   const [selectedEvents, setSelectedEvents] = useState<RealtimeEventKind[]>([
     ...DEFAULT_CHANNEL_EVENTS,
@@ -870,6 +894,7 @@ export function NotificationChannelsPanel({
                       </span>
                       <div className="flex flex-wrap items-center gap-1.5">
                         <OutlinedButton
+                          aria-label={`Send test for ${channel.name}`}
                           className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs"
                           disabled={isTesting || isRowLockedForDelete}
                           onClick={() => void handleSendTest(channel)}
@@ -878,6 +903,7 @@ export function NotificationChannelsPanel({
                           {isTesting ? 'Sending…' : 'Send test'}
                         </OutlinedButton>
                         <OutlinedButton
+                          aria-label={`Edit ${channel.name}`}
                           className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs"
                           disabled={isRowLockedForDelete}
                           onClick={() => loadChannelForEdit(channel)}
@@ -1117,6 +1143,7 @@ export function NotificationChannelsPanel({
                   </label>
                   <div className="relative flex items-center">
                     <TextInput
+                      ref={secretInputRef}
                       id="notif-channel-secret"
                       type="text"
                       value={secretId}
@@ -1129,7 +1156,7 @@ export function NotificationChannelsPanel({
                     {secretId && (
                       <button
                         type="button"
-                        onClick={() => setSecretId('')}
+                        onClick={handleClearSecretId}
                         aria-label="Clear signing secret ID"
                         className="absolute right-2 rounded px-2 py-0.5 text-[11px] font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors"
                       >
@@ -1179,36 +1206,46 @@ export function NotificationChannelsPanel({
                   );
                 })}
 
-                {showMoreEvents &&
-                  ADDITIONAL_EVENT_OPTIONS.map((opt) => {
-                    const inputId = `notif-event-${opt.kind}`;
-                    return (
-                      <div key={opt.kind} className="flex items-start gap-2.5 select-none">
-                        <Checkbox
-                          id={inputId}
-                          checked={selectedEvents.includes(opt.kind)}
-                          onChange={() => toggleEvent(opt.kind)}
-                          className="mt-0.5"
-                        />
-                        <label htmlFor={inputId} className="min-w-0 cursor-pointer">
-                          <span className="block text-xs font-medium text-slate-900">
-                            {opt.label}
-                          </span>
-                          <span className="block text-[11px] text-slate-500">
-                            {opt.description}
-                          </span>
-                        </label>
-                      </div>
-                    );
-                  })}
+                <InlineDisclosure open={showMoreEvents} onOpenChange={setShowMoreEvents}>
+                  {(disclosure) => (
+                    <>
+                      {disclosure.open && (
+                        <div {...disclosure.panelProps} className="space-y-2">
+                          {ADDITIONAL_EVENT_OPTIONS.map((opt) => {
+                            const inputId = `notif-event-${opt.kind}`;
+                            return (
+                              <div key={opt.kind} className="flex items-start gap-2.5 select-none">
+                                <Checkbox
+                                  id={inputId}
+                                  checked={selectedEvents.includes(opt.kind)}
+                                  onChange={() => toggleEvent(opt.kind)}
+                                  className="mt-0.5"
+                                />
+                                <label htmlFor={inputId} className="min-w-0 cursor-pointer">
+                                  <span className="block text-xs font-medium text-slate-900">
+                                    {opt.label}
+                                  </span>
+                                  <span className="block text-[11px] text-slate-500">
+                                    {opt.description}
+                                  </span>
+                                </label>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
 
-                <button
-                  type="button"
-                  onClick={() => setShowMoreEvents((prev) => !prev)}
-                  className="text-xs font-semibold text-indigo-700 hover:underline pt-1"
-                >
-                  {showMoreEvents ? 'Hide additional events' : 'Show more events…'}
-                </button>
+                      <button
+                        {...disclosure.triggerProps}
+                        type="button"
+                        onClick={disclosure.toggle}
+                        className="text-xs font-semibold text-indigo-700 hover:underline pt-1"
+                      >
+                        {disclosure.open ? 'Hide additional events' : 'Show more events…'}
+                      </button>
+                    </>
+                  )}
+                </InlineDisclosure>
               </div>
               <FieldError id="notif-events-error" error={fieldErrors.events} />
             </fieldset>

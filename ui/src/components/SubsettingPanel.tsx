@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { AlertTriangle, GitBranch, X } from 'lucide-react';
 import type {
   CatalogTable,
@@ -9,6 +9,7 @@ import type {
 } from '../api/types';
 import { buildSubsetGraphPreview, type SubsetPreviewRole } from '../lib/subsetGraph';
 import { Checkbox, Select, TextInput } from './FormControls';
+import { restoreFocusOrFallback } from './LiveStatusRegion';
 
 export interface SubsettingPanelProps {
   tables: readonly PolicyTableRule[];
@@ -102,6 +103,23 @@ export function SubsettingPanel({
     });
   };
 
+  const targetSelectRef = useRef<HTMLSelectElement | null>(null);
+  const firstCycleBreakBtnRef = useRef<HTMLButtonElement | null>(null);
+  const pendingCycleBreakFocusRef = useRef(false);
+
+  const cycleBreakCount = subsetting?.cycle_break_edges?.length ?? 0;
+
+  useEffect(() => {
+    if (!pendingCycleBreakFocusRef.current) return;
+    pendingCycleBreakFocusRef.current = false;
+    const active = document.activeElement;
+    if (active === null || active === document.body) {
+      restoreFocusOrFallback({
+        current: firstCycleBreakBtnRef.current ?? targetSelectRef.current,
+      });
+    }
+  }, [preview.valid, preview.cycleEdgeCandidates.length, cycleBreakCount]);
+
   const handleAddCycleBreak = (edge: PolicyCycleBreakEdge) => {
     if (!subsetting) return;
     const existing = subsetting.cycle_break_edges ?? [];
@@ -112,6 +130,7 @@ export function SubsettingPanel({
         e.constraint_name === edge.constraint_name,
     );
     if (exists) return;
+    pendingCycleBreakFocusRef.current = true;
     patch({ cycle_break_edges: [...existing, edge] });
   };
 
@@ -164,6 +183,7 @@ export function SubsettingPanel({
             <label className="block space-y-1">
               <span className="font-medium text-slate-700">Target root table</span>
               <Select
+                ref={targetSelectRef}
                 aria-label="Target root table"
                 disabled={!editable}
                 value={selectedTargetKey}
@@ -276,6 +296,7 @@ export function SubsettingPanel({
           )}
 
           <div
+            role="region"
             data-testid="fk-cascade-preview"
             aria-label="Foreign-key cascade preview"
             className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2"
@@ -292,11 +313,8 @@ export function SubsettingPanel({
             </div>
 
             {!preview.valid ? (
-              <div
-                role="alert"
-                className="rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-900 space-y-2"
-              >
-                <div className="flex items-start gap-2">
+              <div className="rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-900 space-y-2">
+                <div role="alert" className="flex items-start gap-2">
                   <AlertTriangle
                     className="h-4 w-4 shrink-0 text-rose-700 mt-0.5"
                     aria-hidden="true"
@@ -305,9 +323,10 @@ export function SubsettingPanel({
                 </div>
                 {editable && preview.cycleEdgeCandidates.length > 0 && (
                   <div className="flex flex-wrap gap-1.5 pl-6">
-                    {preview.cycleEdgeCandidates.map((cand) => (
+                    {preview.cycleEdgeCandidates.map((cand, index) => (
                       <button
                         key={`${cand.fromSchema}.${cand.fromTable}:${cand.constraintName}`}
+                        ref={index === 0 ? firstCycleBreakBtnRef : undefined}
                         type="button"
                         onClick={() =>
                           handleAddCycleBreak({
