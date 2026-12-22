@@ -447,6 +447,34 @@ enum StoredSecretMaterial {
     },
 }
 
+/// Secret purpose tag required for generic HTTPS webhook HMAC-SHA256 signing secrets.
+const WEBHOOK_SIGNING_SECRET_PURPOSE: &str = "webhook_signing";
+
+fn validate_webhook_signing_secret(
+    secrets: &BTreeMap<Uuid, StoredSecret>,
+    actor: &AuthUser,
+    secret_id: Uuid,
+) -> Result<()> {
+    let stored = secrets
+        .get(&secret_id)
+        .ok_or_else(|| ServerError::NotFound {
+            resource: "secret",
+            id: secret_id.to_string(),
+        })?;
+    if stored.meta.purpose != WEBHOOK_SIGNING_SECRET_PURPOSE {
+        let message = if actor.has_permission(Permission::KeysRead) {
+            format!(
+                "webhook signing requires a `{WEBHOOK_SIGNING_SECRET_PURPOSE}` secret (secret `{secret_id}` has purpose `{}`)",
+                stored.meta.purpose
+            )
+        } else {
+            format!("webhook signing requires a `{WEBHOOK_SIGNING_SECRET_PURPOSE}` secret")
+        };
+        return Err(ServerError::Validation(message));
+    }
+    Ok(())
+}
+
 struct StoredSecret {
     meta: SecretRef,
     material: StoredSecretMaterial,
@@ -10810,13 +10838,8 @@ Ok((summary, audit_event))
                     "maximum of {MAX_NOTIFICATION_CHANNELS} notification channels reached"
                 )));
             }
-            if let Some(secret_id) = req.secret_id
-                && !guard.secrets.contains_key(&secret_id)
-            {
-                return Err(ServerError::NotFound {
-                    resource: "secret",
-                    id: secret_id.to_string(),
-                });
+            if let Some(secret_id) = req.secret_id {
+                validate_webhook_signing_secret(&guard.secrets, actor, secret_id)?;
             }
             for &pipeline_id in &pipeline_ids {
                 if !guard.pipelines.contains_key(&pipeline_id) {
@@ -10907,13 +10930,8 @@ Ok((summary, audit_event))
                     id: channel_id.to_string(),
                 });
             }
-            if let Some(Some(secret_id)) = req.secret_id
-                && !guard.secrets.contains_key(&secret_id)
-            {
-                return Err(ServerError::NotFound {
-                    resource: "secret",
-                    id: secret_id.to_string(),
-                });
+            if let Some(Some(secret_id)) = req.secret_id {
+                validate_webhook_signing_secret(&guard.secrets, actor, secret_id)?;
             }
             if let Some(ref pipeline_ids) = next_pipeline_ids {
                 for &pipeline_id in pipeline_ids {

@@ -45,6 +45,7 @@ import type {
   PolicyEnvironment,
   RealtimeEventKind,
 } from '../api/types';
+import { CreateSecretDialog } from './CreateSecretDialog';
 import {
   ActionButton,
   Checkbox,
@@ -235,6 +236,7 @@ export function NotificationChannelsPanel({
 }: NotificationChannelsPanelProps = {}) {
   const { hasPermission } = useSession();
   const canReadKeys = hasPermission('keys:read');
+  const canManageKeys = hasPermission('keys:manage');
   const canReadCatalog = hasPermission('catalog:read');
 
   const channelsQuery = useNotificationChannels(true);
@@ -289,10 +291,18 @@ export function NotificationChannelsPanel({
   const [retryingDeliveryId, setRetryingDeliveryId] = useState<string | null>(null);
   const [expandedDeliveryId, setExpandedDeliveryId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [createSecretOpen, setCreateSecretOpen] = useState(false);
 
   const channels = channelsQuery.data ?? [];
   const deliveries = deliveriesQuery.data ?? [];
   const secrets = keysQuery.data ?? [];
+  const webhookSigningSecrets = secrets.filter((sec) => sec.purpose === 'webhook_signing');
+  const trimmedSecretId = secretId.trim();
+  const hasSelectedSecretInList =
+    trimmedSecretId === '' || webhookSigningSecrets.some((sec) => sec.id === trimmedSecretId);
+  const legacySelectedSecret = !hasSelectedSecretInList
+    ? secrets.find((sec) => sec.id === trimmedSecretId)
+    : undefined;
   const pipelines = useMemo(() => pipelinesQuery.data ?? [], [pipelinesQuery.data]);
   const pipelineNameById = useMemo(
     () => new Map(pipelines.map((pipeline) => [pipeline.id, pipeline.name])),
@@ -452,7 +462,8 @@ export function NotificationChannelsPanel({
 
     const trimmedName = name.trim();
     const trimmedUrl = url.trim();
-    const effectiveSecretId = kind === 'generic_webhook' && secretId ? secretId : null;
+    const effectiveSecretId =
+      kind === 'generic_webhook' && trimmedSecretId ? trimmedSecretId : null;
 
     if (editingId) {
       await updateChannel.mutateAsync({
@@ -490,7 +501,7 @@ export function NotificationChannelsPanel({
     url,
     selectedEvents,
     kind,
-    secretId,
+    trimmedSecretId,
     editingId,
     updateChannel,
     selectedPipelineIds,
@@ -986,40 +997,93 @@ export function NotificationChannelsPanel({
               )}
             </FormField>
 
-            {kind === 'generic_webhook' && (
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="notif-channel-secret"
-                  className="block text-xs font-semibold text-slate-700"
-                >
-                  Signing secret (HMAC-SHA256)
-                </label>
-                {canReadKeys ? (
-                  <Select
-                    id="notif-channel-secret"
-                    value={secretId}
-                    onChange={(ev) => setSecretId(ev.target.value)}
-                    className="w-full rounded-lg px-3 py-2 text-xs"
+            {kind === 'generic_webhook' &&
+              (canReadKeys ? (
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="notif-channel-secret"
+                    className="block text-xs font-semibold text-slate-700"
                   >
-                    <option value="">None (unsigned)</option>
-                    {secrets.map((sec) => (
-                      <option key={sec.id} value={sec.id}>
-                        {sec.name} ({sec.purpose})
-                      </option>
-                    ))}
-                  </Select>
-                ) : (
-                  <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
-                    Envelope-encrypted signing secrets require{' '}
-                    <code className="font-mono text-[11px]">keys:read</code> to browse.
+                    Signing secret (HMAC-SHA256)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <Select
+                      id="notif-channel-secret"
+                      value={secretId}
+                      onChange={(ev) => setSecretId(ev.target.value)}
+                      className="flex-1 min-w-0 rounded-lg px-3 py-2 text-xs"
+                    >
+                      <option value="">None (unsigned)</option>
+                      {webhookSigningSecrets.map((sec) => (
+                        <option key={sec.id} value={sec.id}>
+                          {sec.name} (v{sec.version})
+                        </option>
+                      ))}
+                      {!hasSelectedSecretInList && (
+                        <option value={trimmedSecretId}>
+                          {legacySelectedSecret
+                            ? `${legacySelectedSecret.name} (${legacySelectedSecret.purpose})`
+                            : trimmedSecretId}
+                        </option>
+                      )}
+                    </Select>
+                    <OutlinedButton
+                      disabled={!canManageKeys}
+                      onClick={() => setCreateSecretOpen(true)}
+                      title={
+                        canManageKeys
+                          ? 'Create a new envelope-encrypted webhook signing secret'
+                          : 'Creating secrets requires keys:manage (Admin role)'
+                      }
+                      className="shrink-0 rounded-lg px-3 py-2 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
+                    >
+                      + New Secret
+                    </OutlinedButton>
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    Select a <code className="font-mono">webhook_signing</code> secret. Adds{' '}
+                    <code className="font-mono">X-Unbak-Timestamp</code> and{' '}
+                    <code className="font-mono">X-Unbak-Signature-256</code> headers.
                   </p>
-                )}
-                <p className="text-[11px] text-slate-500">
-                  Adds <code className="font-mono">X-Unbak-Timestamp</code> and{' '}
-                  <code className="font-mono">X-Unbak-Signature-256</code> headers.
-                </p>
-              </div>
-            )}
+                </div>
+              ) : (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2">
+                  <label
+                    htmlFor="notif-channel-secret"
+                    className="block text-xs font-semibold text-slate-700"
+                  >
+                    Signing secret ID (optional UUID)
+                  </label>
+                  <div className="relative flex items-center">
+                    <TextInput
+                      id="notif-channel-secret"
+                      type="text"
+                      value={secretId}
+                      onChange={(ev) => setSecretId(ev.target.value)}
+                      placeholder="e.g. 00000000-0000-4000-8013-000000000001"
+                      className={`w-full rounded-lg px-3 py-2 text-xs font-mono ${
+                        secretId ? 'pr-14' : ''
+                      }`}
+                    />
+                    {secretId && (
+                      <button
+                        type="button"
+                        onClick={() => setSecretId('')}
+                        aria-label="Clear signing secret ID"
+                        className="absolute right-2 rounded px-2 py-0.5 text-[11px] font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    Paste a <code className="font-mono text-slate-700">webhook_signing</code> secret
+                    UUID from an administrator. Adds{' '}
+                    <code className="font-mono text-slate-700">X-Unbak-Timestamp</code> and{' '}
+                    <code className="font-mono text-slate-700">X-Unbak-Signature-256</code> headers.
+                  </p>
+                </div>
+              ))}
 
             <fieldset
               className="space-y-2"
@@ -1461,6 +1525,19 @@ export function NotificationChannelsPanel({
           </ScrollableRegion>
         )}
       </section>
+
+      <CreateSecretDialog
+        open={createSecretOpen}
+        defaultPurpose="webhook_signing"
+        title="New Webhook Signing Secret"
+        onClose={() => setCreateSecretOpen(false)}
+        onCreated={(created) => {
+          if (created.purpose === 'webhook_signing') {
+            setSecretId(created.id);
+          }
+          setCreateSecretOpen(false);
+        }}
+      />
     </div>
   );
 }

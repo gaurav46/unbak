@@ -478,6 +478,164 @@ async fn terminal_partition_failure_emits_run_failed_event() {
 }
 
 #[tokio::test]
+async fn notification_channels_reject_non_webhook_signing_secret_purposes() {
+    let (app, _store, _events) = setup_app().await;
+    let admin_tok = login(&app, "admin.notif", "test-pass-123").await;
+    let op_tok = login(&app, "operator.notif", "test-pass-123").await;
+
+    // Create an unsigned generic webhook channel to exercise PATCH validation too.
+    let (st, created) = send_json(
+        &app,
+        Method::POST,
+        "/api/notifications/channels",
+        Some(&op_tok),
+        Some(json!({
+            "name": "Unsigned SIEM Webhook",
+            "kind": "generic_webhook",
+            "url": "https://hooks.example.com/unbak-unsigned",
+            "events": ["run_failed"],
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create unsigned channel: {created}"
+    );
+    let channel_id: Uuid = serde_json::from_value(created["id"].clone()).expect("channel id");
+
+    // Every non-webhook_signing purpose must be rejected on both create and update.
+    for purpose in [
+        "tokenization",
+        "date_shift",
+        "fake_seed",
+        "connection_credential",
+        "backup_cert",
+    ] {
+        let (st, secret_body) = send_json(
+            &app,
+            Method::POST,
+            "/api/keys",
+            Some(&admin_tok),
+            Some(json!({
+                "name": format!("non-signing-{purpose}"),
+                "purpose": purpose,
+                "kek_id": "default-kek"
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::CREATED,
+            "create {purpose} secret: {secret_body}"
+        );
+        let bad_secret_id: Uuid =
+            serde_json::from_value(secret_body["id"].clone()).expect("secret id");
+
+        let (st, create_err) = send_json(
+            &app,
+            Method::POST,
+            "/api/notifications/channels",
+            Some(&op_tok),
+            Some(json!({
+                "name": format!("Invalid Secret Hook {purpose}"),
+                "kind": "generic_webhook",
+                "url": "https://hooks.example.com/unbak-invalid",
+                "events": ["run_failed"],
+                "enabled": true,
+                "secret_id": bad_secret_id
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 on create with {purpose} secret, got: {create_err}"
+        );
+        assert!(
+            create_err.to_string().contains("webhook_signing"),
+            "expected error to mention webhook_signing: {create_err}"
+        );
+        assert!(
+            !create_err.to_string().contains(purpose),
+            "operator without keys:read must not learn secret purpose `{purpose}`: {create_err}"
+        );
+
+        let (st, update_err) = send_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/notifications/channels/{channel_id}"),
+            Some(&op_tok),
+            Some(json!({
+                "secret_id": bad_secret_id
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 on update with {purpose} secret, got: {update_err}"
+        );
+        assert!(
+            update_err.to_string().contains("webhook_signing"),
+            "expected error to mention webhook_signing: {update_err}"
+        );
+        assert!(
+            !update_err.to_string().contains(purpose),
+            "operator without keys:read must not learn secret purpose `{purpose}`: {update_err}"
+        );
+    }
+
+    // A dedicated webhook_signing secret succeeds on update and can subsequently be cleared.
+    let (st, signing_secret) = send_json(
+        &app,
+        Method::POST,
+        "/api/keys",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "siem-webhook-signing",
+            "purpose": "webhook_signing",
+            "kek_id": "default-kek"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create signing secret: {signing_secret}"
+    );
+    let signing_secret_id: Uuid =
+        serde_json::from_value(signing_secret["id"].clone()).expect("signing secret id");
+
+    let (st, updated) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{channel_id}"),
+        Some(&op_tok),
+        Some(json!({ "secret_id": signing_secret_id })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "attach webhook_signing secret: {updated}"
+    );
+    assert_eq!(updated["secret_id"], json!(signing_secret_id));
+
+    let (st, cleared) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{channel_id}"),
+        Some(&op_tok),
+        Some(json!({ "secret_id": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "clear signing secret: {cleared}");
+    assert!(cleared["secret_id"].is_null());
+}
+
+#[tokio::test]
 async fn notification_channel_scoping_diagnostics_and_manual_retry_api() {
     let (app, _store, _events) = setup_app().await;
     let admin_tok = login(&app, "admin.notif", "test-pass-123").await;
