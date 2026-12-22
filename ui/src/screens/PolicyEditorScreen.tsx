@@ -73,9 +73,12 @@ import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
+  FormErrorSummary,
+  FormField,
   OutlinedButton,
   Select,
   TextInput,
+  focusFieldById,
 } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import {
@@ -499,6 +502,7 @@ function CreatePolicyForm({
   const [targetMode, setTargetMode] = useState<TargetMode>('raw');
   const [connectionId, setConnectionId] = useState('');
   const [sinkId, setSinkId] = useState('');
+  const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const depsLoading = connectionsQuery.isLoading || sinksQuery.isLoading;
@@ -529,6 +533,13 @@ function CreatePolicyForm({
 
   const submit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (!name.trim()) {
+      setNameError('Policy name is required.');
+      setError(null);
+      focusFieldById('create-policy-name');
+      return;
+    }
+    setNameError(null);
     if (depsLoading) {
       setError('Loading source connections and sinks. Please wait.');
       return;
@@ -560,6 +571,7 @@ function CreatePolicyForm({
   return (
     <form
       onSubmit={submit}
+      noValidate
       aria-label="Create policy"
       className="border-b border-slate-200 bg-slate-50 p-3 space-y-2 text-xs"
     >
@@ -584,15 +596,25 @@ function CreatePolicyForm({
           )}
         </div>
       )}
-      <label className="block">
-        <span className="font-medium text-slate-700">Name</span>
-        <TextInput
-          required
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          className="mt-1 w-full rounded-md px-2 py-1"
-        />
-      </label>
+      <FormField
+        id="create-policy-name"
+        label="Name"
+        error={nameError}
+        labelClassName="font-medium text-slate-700"
+      >
+        {(fieldProps) => (
+          <TextInput
+            {...fieldProps}
+            required
+            value={name}
+            onChange={(e) => {
+              setName(e.target.value);
+              setNameError(null);
+            }}
+            className="w-full rounded-md px-2 py-1"
+          />
+        )}
+      </FormField>
       <label className="block">
         <span className="font-medium text-slate-700">Description</span>
         <TextInput
@@ -679,11 +701,7 @@ function CreatePolicyForm({
           )}
         </Select>
       </label>
-      {error && (
-        <div role="alert" className="text-rose-700">
-          {error}
-        </div>
-      )}
+      <FormErrorSummary error={error} />
       <ActionButton
         type="submit"
         disabled={
@@ -762,6 +780,7 @@ function PolicyVersionEditor({
   const [editEnvironment, setEditEnvironment] = useState<PolicyEnvironment>(policy.environment);
   const [editTargetMode, setEditTargetMode] = useState<TargetMode>(policy.target_mode);
   const [editSinkId, setEditSinkId] = useState(policy.sink_id);
+  const [editNameError, setEditNameError] = useState<string | null>(null);
   const [editError, setEditError] = useState<string | null>(null);
 
   const [cloneName, setCloneName] = useState(`${policy.name} (Copy)`);
@@ -769,6 +788,7 @@ function PolicyVersionEditor({
   const [cloneEnvironment, setCloneEnvironment] = useState<PolicyEnvironment>(policy.environment);
   const [cloneSinkId, setCloneSinkId] = useState(policy.sink_id);
   const [cloneCopyRules, setCloneCopyRules] = useState(policy.latest_version > 0);
+  const [cloneNameError, setCloneNameError] = useState<string | null>(null);
   const [cloneError, setCloneError] = useState<string | null>(null);
 
   const [archiveError, setArchiveError] = useState<string | null>(null);
@@ -1286,6 +1306,7 @@ function PolicyVersionEditor({
     setEditEnvironment(policy.environment);
     setEditTargetMode(policy.target_mode);
     setEditSinkId(policy.sink_id);
+    setEditNameError(null);
     setEditError(null);
     setActivePanel((prev) => (prev === 'edit' ? 'none' : 'edit'));
   };
@@ -1296,6 +1317,7 @@ function PolicyVersionEditor({
     setCloneEnvironment(policy.environment);
     setCloneSinkId(policy.sink_id);
     setCloneCopyRules(policy.latest_version > 0);
+    setCloneNameError(null);
     setCloneError(null);
     setActivePanel((prev) => (prev === 'clone' ? 'none' : 'clone'));
   };
@@ -1307,6 +1329,13 @@ function PolicyVersionEditor({
 
   const handleSaveDetails = async (e: FormEvent) => {
     e.preventDefault();
+    if (!editName.trim()) {
+      setEditNameError('Policy name is required.');
+      setEditError(null);
+      focusFieldById('edit-policy-name');
+      return;
+    }
+    setEditNameError(null);
     setEditError(null);
     try {
       const payload: {
@@ -1334,6 +1363,13 @@ function PolicyVersionEditor({
 
   const handleCreateClone = async (e: FormEvent) => {
     e.preventDefault();
+    if (!cloneName.trim()) {
+      setCloneNameError('New policy name is required.');
+      setCloneError(null);
+      focusFieldById('clone-policy-name');
+      return;
+    }
+    setCloneNameError(null);
     setCloneError(null);
     try {
       const cloned = await clonePolicy.mutateAsync({
@@ -1694,6 +1730,7 @@ function PolicyVersionEditor({
           {activePanel === 'edit' && canAuthor && !isArchived && (
             <form
               aria-label="Edit policy details"
+              noValidate
               onSubmit={(e) => void handleSaveDetails(e)}
               className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3"
             >
@@ -1701,15 +1738,25 @@ function PolicyVersionEditor({
                 Edit policy details · {policy.name}
               </h3>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <label className="block text-[11px] font-medium text-slate-600">
-                  Policy name
-                  <TextInput
-                    required
-                    value={editName}
-                    onChange={(e) => setEditName(e.target.value)}
-                    className="mt-1 w-full bg-white text-xs"
-                  />
-                </label>
+                <FormField
+                  id="edit-policy-name"
+                  label="Policy name"
+                  error={editNameError}
+                  labelClassName="text-[11px] font-medium text-slate-600"
+                >
+                  {(fieldProps) => (
+                    <TextInput
+                      {...fieldProps}
+                      required
+                      value={editName}
+                      onChange={(e) => {
+                        setEditName(e.target.value);
+                        setEditNameError(null);
+                      }}
+                      className="w-full bg-white text-xs"
+                    />
+                  )}
+                </FormField>
                 <label className="block text-[11px] font-medium text-slate-600">
                   Description
                   <TextInput
@@ -1759,11 +1806,7 @@ function PolicyVersionEditor({
                   </>
                 )}
               </div>
-              {editError && (
-                <p role="alert" className="text-xs font-medium text-rose-700">
-                  {editError}
-                </p>
-              )}
+              <FormErrorSummary error={editError} />
               <div className="flex items-center justify-end gap-2 border-t border-slate-200/80 pt-3">
                 <OutlinedButton
                   onClick={() => setActivePanel('none')}
@@ -1786,6 +1829,7 @@ function PolicyVersionEditor({
           {activePanel === 'clone' && canAuthor && (
             <form
               aria-label="Clone policy"
+              noValidate
               onSubmit={(e) => void handleCreateClone(e)}
               className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4"
             >
@@ -1794,15 +1838,25 @@ function PolicyVersionEditor({
               </h3>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                 <div className="space-y-3">
-                  <label className="block text-[11px] font-medium text-slate-600">
-                    New policy name
-                    <TextInput
-                      required
-                      value={cloneName}
-                      onChange={(e) => setCloneName(e.target.value)}
-                      className="mt-1 w-full bg-white text-xs"
-                    />
-                  </label>
+                  <FormField
+                    id="clone-policy-name"
+                    label="New policy name"
+                    error={cloneNameError}
+                    labelClassName="text-[11px] font-medium text-slate-600"
+                  >
+                    {(fieldProps) => (
+                      <TextInput
+                        {...fieldProps}
+                        required
+                        value={cloneName}
+                        onChange={(e) => {
+                          setCloneName(e.target.value);
+                          setCloneNameError(null);
+                        }}
+                        className="w-full bg-white text-xs"
+                      />
+                    )}
+                  </FormField>
                   <label className="block text-[11px] font-medium text-slate-600">
                     Description
                     <TextInput
@@ -1840,11 +1894,7 @@ function PolicyVersionEditor({
                   </label>
                 </div>
               </div>
-              {cloneError && (
-                <p role="alert" className="mt-3 text-xs font-medium text-rose-700">
-                  {cloneError}
-                </p>
-              )}
+              <FormErrorSummary error={cloneError} className="mt-3" />
               <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/80 pt-3">
                 {policy.latest_version > 0 ? (
                   <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">

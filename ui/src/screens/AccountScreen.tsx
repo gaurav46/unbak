@@ -14,7 +14,14 @@ import { errorMessage } from '../api/client';
 import { useApiTokens, useCreateApiToken, useRevokeApiToken } from '../api/hooks';
 import type { ApiTokenStatus, ApiTokenSummary, CreateApiTokenResponse } from '../api/types';
 import { EmptyState } from '../components/EmptyState';
-import { ActionButton, OutlinedButton, Select, TextInput } from '../components/FormControls';
+import {
+  ActionButton,
+  FormErrorSummary,
+  FormField,
+  OutlinedButton,
+  Select,
+  TextInput,
+} from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
@@ -217,6 +224,7 @@ export function AccountScreen() {
 
   const [createOpen, setCreateOpen] = useState(false);
   const [tokenName, setTokenName] = useState('');
+  const [tokenNameError, setTokenNameError] = useState<string | null>(null);
   const [expiresInDays, setExpiresInDays] = useState<(typeof TTL_PRESETS)[number]['days']>(90);
   const [formError, setFormError] = useState<string | null>(null);
   const [revealedToken, setRevealedToken] = useState<CreateApiTokenResponse | null>(null);
@@ -292,6 +300,7 @@ export function AccountScreen() {
 
   function openCreateDialog() {
     setFormError(null);
+    setTokenNameError(null);
     setTokenName('');
     setExpiresInDays(90);
     setCreateOpen(true);
@@ -301,21 +310,25 @@ export function AccountScreen() {
     if (createToken.isPending) return;
     setCreateOpen(false);
     setFormError(null);
+    setTokenNameError(null);
   }
 
   function handleCreateSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmed = tokenName.trim();
     if (!trimmed) {
-      setFormError('Enter a name for this API token.');
+      setTokenNameError('Enter a name for this API token.');
+      setFormError(null);
       nameInputRef.current?.focus();
       return;
     }
     if (trimmed.length > 80) {
-      setFormError('Token name must be 80 characters or fewer.');
+      setTokenNameError('Token name must be 80 characters or fewer.');
+      setFormError(null);
       nameInputRef.current?.focus();
       return;
     }
+    setTokenNameError(null);
     setFormError(null);
     setActionError(null);
     createToken.mutate(
@@ -949,7 +962,7 @@ export function AccountScreen() {
         preventClose={createToken.isPending}
         restoreFocusRef={restoreModalFocusRef}
       >
-        <form onSubmit={handleCreateSubmit} className="p-6 space-y-5">
+        <form noValidate onSubmit={handleCreateSubmit} className="p-6 space-y-5">
           <div>
             <h2 id={modalTitleId} className="text-lg font-semibold text-on-surface">
               Create Personal API Token
@@ -960,39 +973,35 @@ export function AccountScreen() {
             </p>
           </div>
 
-          {formError && (
-            <div
-              role="alert"
-              className="rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-900"
-            >
-              {formError}
-            </div>
-          )}
+          <FormErrorSummary error={formError} />
 
           <div className="space-y-4">
-            <div className="space-y-1.5">
-              <label
-                htmlFor="api-token-name"
-                className="block text-xs font-semibold text-on-surface"
-              >
-                Token name
-              </label>
-              <TextInput
-                ref={nameInputRef}
-                id="api-token-name"
-                type="text"
-                required
-                maxLength={80}
-                placeholder="e.g. worker-local-1"
-                value={tokenName}
-                onChange={(e) => setTokenName(e.target.value)}
-                disabled={createToken.isPending}
-                className="w-full rounded-lg px-3 py-2 text-sm"
-              />
-              <p className="text-[11px] text-on-surface-variant">
-                Use a descriptive label to identify where this token is deployed (max 80 chars).
-              </p>
-            </div>
+            <FormField
+              id="api-token-name"
+              label="Token name"
+              labelClassName="block text-xs font-semibold text-on-surface"
+              hint="Use a descriptive label to identify where this token is deployed (max 80 chars)."
+              error={tokenNameError}
+              className="space-y-1.5"
+            >
+              {(controlProps) => (
+                <TextInput
+                  ref={nameInputRef}
+                  {...controlProps}
+                  type="text"
+                  required
+                  maxLength={80}
+                  placeholder="e.g. worker-local-1"
+                  value={tokenName}
+                  onChange={(e) => {
+                    setTokenName(e.target.value);
+                    if (tokenNameError) setTokenNameError(null);
+                  }}
+                  disabled={createToken.isPending}
+                  className="w-full rounded-lg px-3 py-2 text-sm"
+                />
+              )}
+            </FormField>
 
             <div className="space-y-1.5">
               <label

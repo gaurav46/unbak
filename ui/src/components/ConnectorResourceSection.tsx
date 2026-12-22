@@ -5,9 +5,9 @@ import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { AsyncSection } from './AsyncSection';
 import { TestResultBox } from './ConnectorFormFields';
 import { EmptyState, type EmptyStateIconComponent } from './EmptyState';
-import { ActionButton, OutlinedButton } from './FormControls';
+import { ActionButton, FormErrorSummary, OutlinedButton } from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
-import type { ConnectorResourceCrudState } from './useConnectorResourceCrud';
+import type { ConnectorFieldErrors, ConnectorResourceCrudState } from './useConnectorResourceCrud';
 
 export interface ConnectorResourceItem {
   id: string;
@@ -21,6 +21,7 @@ export interface ConnectorFieldRenderProps<TForm> {
   idPrefix: string;
   value: TForm;
   onChange: (next: TForm) => void;
+  fieldErrors: ConnectorFieldErrors;
   onCreateSecret: () => void;
 }
 
@@ -159,13 +160,10 @@ export function ConnectorResourceSection<
                     idPrefix: `add-${idPrefix}`,
                     value: crud.addForm,
                     onChange: crud.handleAddFormChange,
+                    fieldErrors: crud.addFieldErrors,
                     onCreateSecret: () => onCreateSecret('add'),
                   })}
-                  {crud.addError && (
-                    <div role="alert" className="text-xs text-rose-700">
-                      {crud.addError}
-                    </div>
-                  )}
+                  <FormErrorSummary error={crud.addError} />
                   {crud.addProbe && (
                     <TestResultBox
                       result={crud.addProbe}
@@ -357,13 +355,10 @@ export function ConnectorResourceSection<
                       idPrefix: `edit-${idPrefix}-${item.id}`,
                       value: crud.editForm,
                       onChange: crud.handleEditFormChange,
+                      fieldErrors: crud.editFieldErrors,
                       onCreateSecret: () => onCreateSecret('edit'),
                     })}
-                    {crud.editError && (
-                      <div role="alert" className="text-xs text-rose-700">
-                        {crud.editError}
-                      </div>
-                    )}
+                    <FormErrorSummary error={crud.editError} />
                     {crud.editProbe && (
                       <TestResultBox
                         result={crud.editProbe}

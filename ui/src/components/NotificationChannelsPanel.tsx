@@ -37,7 +37,16 @@ import type {
   PolicyEnvironment,
   RealtimeEventKind,
 } from '../api/types';
-import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
+import {
+  ActionButton,
+  Checkbox,
+  FieldError,
+  FormField,
+  OutlinedButton,
+  Select,
+  TextInput,
+  focusFieldById,
+} from './FormControls';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -225,6 +234,11 @@ export function NotificationChannelsPanel() {
   const [selectedPipelineIds, setSelectedPipelineIds] = useState<string[]>([]);
   const [showMoreEvents, setShowMoreEvents] = useState(false);
 
+  const [fieldErrors, setFieldErrors] = useState<{
+    name?: string;
+    url?: string;
+    events?: string;
+  }>({});
   const [formFeedback, setFormFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
     null,
   );
@@ -261,6 +275,7 @@ export function NotificationChannelsPanel() {
     setSelectedEvents(['run_failed', 'schema_drift_detected']);
     setSelectedEnvironments([]);
     setSelectedPipelineIds([]);
+    setFieldErrors({});
     setFormFeedback(null);
     nameInputRef.current?.focus();
   };
@@ -278,11 +293,13 @@ export function NotificationChannelsPanel() {
     if (channel.events.some((ev) => ADDITIONAL_EVENT_OPTIONS.some((opt) => opt.kind === ev))) {
       setShowMoreEvents(true);
     }
+    setFieldErrors({});
     setFormFeedback(null);
     nameInputRef.current?.focus();
   };
 
   const toggleEvent = (eventKind: RealtimeEventKind) => {
+    setFieldErrors((prev) => (prev.events ? { ...prev, events: undefined } : prev));
     setSelectedEvents((prev) =>
       prev.includes(eventKind) ? prev.filter((item) => item !== eventKind) : [...prev, eventKind],
     );
@@ -308,22 +325,30 @@ export function NotificationChannelsPanel() {
 
     const trimmedName = name.trim();
     const trimmedUrl = url.trim();
+    const nextFieldErrors: { name?: string; url?: string; events?: string } = {};
     if (!trimmedName) {
-      setFormFeedback({ kind: 'err', text: 'Channel name is required.' });
-      return;
+      nextFieldErrors.name = 'Channel name is required.';
     }
     if (!trimmedUrl.startsWith('https://')) {
-      setFormFeedback({
-        kind: 'err',
-        text: 'Endpoint URL must start with https:// (plain HTTP is blocked in production).',
-      });
-      return;
+      nextFieldErrors.url =
+        'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
     }
     if (selectedEvents.length === 0) {
-      setFormFeedback({ kind: 'err', text: 'Select at least one subscribed event.' });
+      nextFieldErrors.events = 'Select at least one subscribed event.';
+    }
+    if (nextFieldErrors.name || nextFieldErrors.url || nextFieldErrors.events) {
+      setFieldErrors(nextFieldErrors);
+      if (nextFieldErrors.name) {
+        focusFieldById('notif-channel-name');
+      } else if (nextFieldErrors.url) {
+        focusFieldById('notif-channel-url');
+      } else {
+        focusFieldById(`notif-event-${PRIMARY_EVENT_OPTIONS[0]!.kind}`);
+      }
       return;
     }
 
+    setFieldErrors({});
     const effectiveSecretId = kind === 'generic_webhook' && secretId ? secretId : null;
 
     try {
@@ -734,53 +759,69 @@ export function NotificationChannelsPanel() {
               </div>
             </fieldset>
 
-            <div className="space-y-1.5">
-              <label
-                htmlFor="notif-channel-name"
-                className="block text-xs font-semibold text-slate-700"
-              >
-                Name
-              </label>
-              <TextInput
-                ref={nameInputRef}
-                id="notif-channel-name"
-                value={name}
-                onChange={(ev) => setName(ev.target.value)}
-                className="w-full rounded-lg px-3 py-2 text-xs"
-                placeholder={
-                  kind === 'slack_webhook'
-                    ? 'e.g. Slack #data-platform-ops'
-                    : 'e.g. PagerDuty Security Webhook'
-                }
-                required
-              />
-            </div>
+            <FormField
+              id="notif-channel-name"
+              label="Name"
+              labelClassName="block text-xs font-semibold text-slate-700"
+              error={fieldErrors.name}
+              className="space-y-1.5"
+            >
+              {(controlProps) => (
+                <TextInput
+                  ref={nameInputRef}
+                  {...controlProps}
+                  value={name}
+                  onChange={(ev) => {
+                    setName(ev.target.value);
+                    if (fieldErrors.name) {
+                      setFieldErrors((prev) => ({ ...prev, name: undefined }));
+                    }
+                  }}
+                  className="w-full rounded-lg px-3 py-2 text-xs"
+                  placeholder={
+                    kind === 'slack_webhook'
+                      ? 'e.g. Slack #data-platform-ops'
+                      : 'e.g. PagerDuty Security Webhook'
+                  }
+                  required
+                />
+              )}
+            </FormField>
 
-            <div className="space-y-1.5">
-              <label
-                htmlFor="notif-channel-url"
-                className="block text-xs font-semibold text-slate-700"
-              >
-                Endpoint URL
-              </label>
-              <TextInput
-                id="notif-channel-url"
-                type="url"
-                value={url}
-                onChange={(ev) => setUrl(ev.target.value)}
-                className="w-full rounded-lg px-3 py-2 text-xs"
-                placeholder={
-                  kind === 'slack_webhook'
-                    ? 'https://hooks.slack.com/services/T000/B000/XXX'
-                    : 'https://hooks.example.com/unbak-alerts'
-                }
-                required
-              />
-              <p className="text-[11px] text-slate-500">
-                Must use <code className="font-mono">https://</code>. Loopback, link-local,
-                metadata, and private IPs are blocked by server policy.
-              </p>
-            </div>
+            <FormField
+              id="notif-channel-url"
+              label="Endpoint URL"
+              labelClassName="block text-xs font-semibold text-slate-700"
+              hint={
+                <>
+                  Must use <code className="font-mono">https://</code>. Loopback, link-local,
+                  metadata, and private IPs are blocked by server policy.
+                </>
+              }
+              error={fieldErrors.url}
+              className="space-y-1.5"
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="url"
+                  value={url}
+                  onChange={(ev) => {
+                    setUrl(ev.target.value);
+                    if (fieldErrors.url) {
+                      setFieldErrors((prev) => ({ ...prev, url: undefined }));
+                    }
+                  }}
+                  className="w-full rounded-lg px-3 py-2 text-xs"
+                  placeholder={
+                    kind === 'slack_webhook'
+                      ? 'https://hooks.slack.com/services/T000/B000/XXX'
+                      : 'https://hooks.example.com/unbak-alerts'
+                  }
+                  required
+                />
+              )}
+            </FormField>
 
             {kind === 'generic_webhook' && (
               <div className="space-y-1.5">
@@ -817,9 +858,19 @@ export function NotificationChannelsPanel() {
               </div>
             )}
 
-            <fieldset className="space-y-2">
+            <fieldset
+              className="space-y-2"
+              aria-invalid={fieldErrors.events ? true : undefined}
+              aria-describedby={fieldErrors.events ? 'notif-events-error' : undefined}
+            >
               <legend className="text-xs font-semibold text-slate-700">Events</legend>
-              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+              <div
+                className={`space-y-2 rounded-xl border bg-slate-50/60 p-3 ${
+                  fieldErrors.events
+                    ? 'border-rose-600 ring-2 ring-rose-600/20'
+                    : 'border-slate-200'
+                }`}
+              >
                 {PRIMARY_EVENT_OPTIONS.map((opt) => {
                   const inputId = `notif-event-${opt.kind}`;
                   return (
@@ -871,6 +922,7 @@ export function NotificationChannelsPanel() {
                   {showMoreEvents ? 'Hide additional events' : 'Show more events…'}
                 </button>
               </div>
+              <FieldError id="notif-events-error" error={fieldErrors.events} />
             </fieldset>
 
             <fieldset className="space-y-2">

@@ -35,9 +35,12 @@ import { EmptyState } from '../../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
+  FieldError,
+  FormField,
   OutlinedButton,
   Select,
   TextInput,
+  focusFieldById,
 } from '../../components/FormControls';
 import { InlineDisclosure } from '../../components/InlineDisclosure';
 import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
@@ -966,7 +969,15 @@ function CreateUserForm({
   const [selectedRoles, setSelectedRoles] = useState<string[]>(['viewer']);
   const [overrides, setOverrides] = useState<PermissionOverride[]>([]);
   const [highRiskConfirmed, setHighRiskConfirmed] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState<{
+    username?: string;
+    displayName?: string;
+    password?: string;
+    roles?: string;
+    highRisk?: string;
+  }>({});
   const [error, setError] = useState<string | null>(null);
+  const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
   const webCryptoAvailable = isWebCryptoAvailable();
 
   const effectiveMap = useMemo(
@@ -993,6 +1004,7 @@ function CreateUserForm({
   );
 
   const toggleRole = (roleName: string) => {
+    setFieldErrors((prev) => (prev.roles ? { ...prev, roles: undefined } : prev));
     setSelectedRoles((prev) =>
       prev.includes(roleName) ? prev.filter((r) => r !== roleName) : [...prev, roleName],
     );
@@ -1002,20 +1014,53 @@ function CreateUserForm({
     e.preventDefault();
     setError(null);
     if (!webCryptoAvailable) return;
+    const nextFieldErrors: {
+      username?: string;
+      displayName?: string;
+      password?: string;
+      roles?: string;
+      highRisk?: string;
+    } = {};
+    if (!username.trim()) {
+      nextFieldErrors.username = 'Username is required.';
+    }
+    if (!displayName.trim()) {
+      nextFieldErrors.displayName = 'Display name is required.';
+    }
+    if (password.length < 8) {
+      nextFieldErrors.password = 'Initial password must be at least 8 characters.';
+    }
+    if (selectedRoles.length === 0) {
+      nextFieldErrors.roles = 'Select at least one role.';
+    }
+    if (grantedHighRisk.length > 0 && !highRiskConfirmed) {
+      nextFieldErrors.highRisk =
+        'Confirm granting high-risk permissions before creating this user.';
+    }
+    if (Object.keys(nextFieldErrors).length > 0) {
+      setFieldErrors(nextFieldErrors);
+      if (nextFieldErrors.username) {
+        focusFieldById('new-user-username');
+      } else if (nextFieldErrors.displayName) {
+        focusFieldById('new-user-display-name');
+      } else if (nextFieldErrors.password) {
+        focusFieldById('new-user-password');
+      } else if (nextFieldErrors.roles) {
+        rolesFieldsetRef.current
+          ?.querySelector<HTMLInputElement>('input[type="checkbox"]:not(:disabled)')
+          ?.focus();
+      } else if (nextFieldErrors.highRisk) {
+        focusFieldById('create-user-high-risk-confirm');
+      }
+      return;
+    }
+    setFieldErrors({});
     if (!pqcKeys) {
       setError(
         pqcKeysError
           ? 'Encryption key failed to load. Retry loading the encryption key before creating this user.'
           : 'Waiting for encryption key from server.',
       );
-      return;
-    }
-    if (selectedRoles.length === 0) {
-      setError('Select at least one role.');
-      return;
-    }
-    if (grantedHighRisk.length > 0 && !highRiskConfirmed) {
-      setError('Confirm granting high-risk permissions before creating this user.');
       return;
     }
     try {
@@ -1052,6 +1097,7 @@ function CreateUserForm({
 
   return (
     <form
+      noValidate
       onSubmit={(e) => void handleSubmit(e)}
       aria-label="Create user"
       className="rounded-xl border border-indigo-200 bg-white p-5 space-y-4"
@@ -1086,55 +1132,75 @@ function CreateUserForm({
       )}
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <div>
-          <label htmlFor="new-user-username" className="block text-xs font-medium text-slate-700">
-            Username
-          </label>
-          <TextInput
-            id="new-user-username"
-            type="text"
-            required
-            placeholder="taylor.auditor"
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-            className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
-          />
-        </div>
-        <div>
-          <label
-            htmlFor="new-user-display-name"
-            className="block text-xs font-medium text-slate-700"
-          >
-            Display name
-          </label>
-          <TextInput
-            id="new-user-display-name"
-            type="text"
-            required
-            placeholder="Taylor Auditor"
-            value={displayName}
-            onChange={(e) => setDisplayName(e.target.value)}
-            className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
-          />
-        </div>
-        <div>
-          <label htmlFor="new-user-password" className="block text-xs font-medium text-slate-700">
-            Initial password (min 8 chars)
-          </label>
-          <TextInput
-            id="new-user-password"
-            type="password"
-            required
-            minLength={8}
-            autoComplete="new-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
-          />
-        </div>
+        <FormField id="new-user-username" label="Username" error={fieldErrors.username}>
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              type="text"
+              required
+              placeholder="taylor.auditor"
+              value={username}
+              onChange={(e) => {
+                setUsername(e.target.value);
+                if (fieldErrors.username) {
+                  setFieldErrors((prev) => ({ ...prev, username: undefined }));
+                }
+              }}
+              className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+            />
+          )}
+        </FormField>
+        <FormField id="new-user-display-name" label="Display name" error={fieldErrors.displayName}>
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              type="text"
+              required
+              placeholder="Taylor Auditor"
+              value={displayName}
+              onChange={(e) => {
+                setDisplayName(e.target.value);
+                if (fieldErrors.displayName) {
+                  setFieldErrors((prev) => ({ ...prev, displayName: undefined }));
+                }
+              }}
+              className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+            />
+          )}
+        </FormField>
+        <FormField
+          id="new-user-password"
+          label="Initial password (min 8 chars)"
+          error={fieldErrors.password}
+        >
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              type="password"
+              required
+              minLength={8}
+              autoComplete="new-password"
+              value={password}
+              onChange={(e) => {
+                setPassword(e.target.value);
+                if (fieldErrors.password) {
+                  setFieldErrors((prev) => ({ ...prev, password: undefined }));
+                }
+              }}
+              className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+            />
+          )}
+        </FormField>
       </div>
 
-      <fieldset className="rounded-xl border border-slate-200 bg-white px-3.5 pb-3 pt-2">
+      <fieldset
+        ref={rolesFieldsetRef}
+        aria-invalid={fieldErrors.roles ? true : undefined}
+        aria-describedby={fieldErrors.roles ? 'create-user-roles-error' : undefined}
+        className={`rounded-xl border bg-white px-3.5 pb-3 pt-2 ${
+          fieldErrors.roles ? 'border-rose-600 ring-2 ring-rose-600/20' : 'border-slate-200'
+        }`}
+      >
         <legend className="px-1.5 text-xs font-medium text-slate-700">Assign roles</legend>
         <div className="flex flex-wrap gap-2 pt-1">
           {roles.map((r) => {
@@ -1179,6 +1245,7 @@ function CreateUserForm({
             );
           })}
         </div>
+        <FieldError id="create-user-roles-error" error={fieldErrors.roles} />
       </fieldset>
 
       <PermissionOverridesEditor
@@ -1207,7 +1274,14 @@ function CreateUserForm({
             : undefined
         }
         confirmed={highRiskConfirmed}
-        onConfirmedChange={setHighRiskConfirmed}
+        onConfirmedChange={(next) => {
+          setHighRiskConfirmed(next);
+          if (next && fieldErrors.highRisk) {
+            setFieldErrors((prev) => ({ ...prev, highRisk: undefined }));
+          }
+        }}
+        checkboxId="create-user-high-risk-confirm"
+        error={fieldErrors.highRisk}
       />
 
       <InlineErrorAlert error={error} />
@@ -1266,7 +1340,13 @@ function EditUserAccessPanel({
     user.permission_overrides.map((ov) => ({ ...ov })),
   );
   const [highRiskConfirmed, setHighRiskConfirmed] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState<{
+    displayName?: string;
+    roles?: string;
+    highRisk?: string;
+  }>({});
   const [error, setError] = useState<string | null>(null);
+  const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
 
   const effectiveMap = useMemo(
     () => computeLocalEffectivePermissions(selectedRoles, overrides, roles),
@@ -1298,14 +1378,30 @@ function EditUserAccessPanel({
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setError(null);
+    const nextFieldErrors: { displayName?: string; roles?: string; highRisk?: string } = {};
+    if (!displayName.trim()) {
+      nextFieldErrors.displayName = 'Display name is required.';
+    }
     if (selectedRoles.length === 0) {
-      setError('User must retain at least one role.');
-      return;
+      nextFieldErrors.roles = 'User must retain at least one role.';
     }
     if (newlyGrantedHighRisk.length > 0 && !highRiskConfirmed) {
-      setError('Confirm granting new high-risk permissions before saving.');
+      nextFieldErrors.highRisk = 'Confirm granting new high-risk permissions before saving.';
+    }
+    if (Object.keys(nextFieldErrors).length > 0) {
+      setFieldErrors(nextFieldErrors);
+      if (nextFieldErrors.displayName) {
+        focusFieldById(`edit-display-${user.id}`);
+      } else if (nextFieldErrors.roles) {
+        rolesFieldsetRef.current
+          ?.querySelector<HTMLInputElement>('input[type="checkbox"]:not(:disabled)')
+          ?.focus();
+      } else if (nextFieldErrors.highRisk) {
+        focusFieldById(`edit-high-risk-confirm-${user.id}`);
+      }
       return;
     }
+    setFieldErrors({});
     try {
       await onSave({
         display_name: displayName.trim(),
@@ -1319,28 +1415,41 @@ function EditUserAccessPanel({
 
   return (
     <form
+      noValidate
       onSubmit={(e) => void handleSubmit(e)}
       aria-label={`Edit access for ${user.username}`}
       className="border-t border-slate-200 pt-4 space-y-4"
     >
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <div>
-          <label
-            htmlFor={`edit-display-${user.id}`}
-            className="block text-xs font-medium text-slate-700"
-          >
-            Display name
-          </label>
-          <TextInput
-            id={`edit-display-${user.id}`}
-            type="text"
-            required
-            value={displayName}
-            onChange={(e) => setDisplayName(e.target.value)}
-            className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
-          />
-        </div>
-        <fieldset className="rounded-xl border border-slate-200 bg-white px-3.5 pb-3 pt-2">
+        <FormField
+          id={`edit-display-${user.id}`}
+          label="Display name"
+          error={fieldErrors.displayName}
+        >
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              type="text"
+              required
+              value={displayName}
+              onChange={(e) => {
+                setDisplayName(e.target.value);
+                if (fieldErrors.displayName) {
+                  setFieldErrors((prev) => ({ ...prev, displayName: undefined }));
+                }
+              }}
+              className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
+            />
+          )}
+        </FormField>
+        <fieldset
+          ref={rolesFieldsetRef}
+          aria-invalid={fieldErrors.roles ? true : undefined}
+          aria-describedby={fieldErrors.roles ? `edit-roles-error-${user.id}` : undefined}
+          className={`rounded-xl border bg-white px-3.5 pb-3 pt-2 ${
+            fieldErrors.roles ? 'border-rose-600 ring-2 ring-rose-600/20' : 'border-slate-200'
+          }`}
+        >
           <legend className="px-1.5 text-xs font-medium text-slate-700">Assigned roles</legend>
           <div className="flex flex-wrap gap-1.5 pt-1">
             {roles.map((r) => {
@@ -1369,13 +1478,16 @@ function EditUserAccessPanel({
                     <Checkbox
                       checked={checked}
                       disabled={disabled}
-                      onChange={() =>
+                      onChange={() => {
+                        setFieldErrors((prev) =>
+                          prev.roles ? { ...prev, roles: undefined } : prev,
+                        );
                         setSelectedRoles((prev) =>
                           prev.includes(r.name)
                             ? prev.filter((item) => item !== r.name)
                             : [...prev, r.name],
-                        )
-                      }
+                        );
+                      }}
                     />
                     <span>{r.display_name}</span>
                   </label>
@@ -1394,6 +1506,7 @@ function EditUserAccessPanel({
               own account.
             </p>
           )}
+          <FieldError id={`edit-roles-error-${user.id}`} error={fieldErrors.roles} />
         </fieldset>
       </div>
 
@@ -1476,7 +1589,14 @@ function EditUserAccessPanel({
             : undefined
         }
         confirmed={highRiskConfirmed}
-        onConfirmedChange={setHighRiskConfirmed}
+        onConfirmedChange={(next) => {
+          setHighRiskConfirmed(next);
+          if (next && fieldErrors.highRisk) {
+            setFieldErrors((prev) => ({ ...prev, highRisk: undefined }));
+          }
+        }}
+        checkboxId={`edit-high-risk-confirm-${user.id}`}
+        error={fieldErrors.highRisk}
       />
 
       <InlineErrorAlert error={error} />
@@ -1526,6 +1646,7 @@ function ResetPasswordPanel({
   onCancel,
 }: ResetPasswordPanelProps) {
   const [newPassword, setNewPassword] = useState('');
+  const [passwordError, setPasswordError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const inputRef: RefObject<HTMLInputElement | null> = useRef(null);
   const webCryptoAvailable = isWebCryptoAvailable();
@@ -1539,9 +1660,11 @@ function ResetPasswordPanel({
     setError(null);
     if (!webCryptoAvailable) return;
     if (newPassword.length < 8) {
-      setError('Password must be at least 8 characters.');
+      setPasswordError('Password must be at least 8 characters.');
+      inputRef.current?.focus();
       return;
     }
+    setPasswordError(null);
     try {
       await onSubmit(newPassword);
     } catch (err) {
@@ -1560,6 +1683,7 @@ function ResetPasswordPanel({
   return (
     // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
     <form
+      noValidate
       onSubmit={(e) => void handleSubmit(e)}
       onKeyDown={handleKeyDown}
       aria-label={`Reset password for ${user.username}`}
@@ -1587,22 +1711,29 @@ function ResetPasswordPanel({
           </LoadingStatus>
         )
       )}
-      <div className="flex-1 min-w-[200px]">
-        <label htmlFor={`reset-pw-${user.id}`} className="block text-xs font-medium text-slate-700">
-          New password for {user.username} (encrypted · revokes sessions)
-        </label>
-        <TextInput
-          ref={inputRef}
-          id={`reset-pw-${user.id}`}
-          type="password"
-          required
-          minLength={8}
-          autoComplete="new-password"
-          value={newPassword}
-          onChange={(e) => setNewPassword(e.target.value)}
-          className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
-        />
-      </div>
+      <FormField
+        id={`reset-pw-${user.id}`}
+        label={`New password for ${user.username} (encrypted · revokes sessions)`}
+        error={passwordError}
+        className="flex-1 min-w-[200px]"
+      >
+        {(controlProps) => (
+          <TextInput
+            ref={inputRef}
+            {...controlProps}
+            type="password"
+            required
+            minLength={8}
+            autoComplete="new-password"
+            value={newPassword}
+            onChange={(e) => {
+              setNewPassword(e.target.value);
+              if (passwordError) setPasswordError(null);
+            }}
+            className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
+          />
+        )}
+      </FormField>
       <div className="flex items-center gap-2">
         <ActionButton
           type="submit"
@@ -1619,11 +1750,8 @@ function ResetPasswordPanel({
         </OutlinedButton>
       </div>
       {error && (
-        <div
-          role="alert"
-          className="w-full rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-800"
-        >
-          {error}
+        <div className="w-full">
+          <InlineErrorAlert error={error} />
         </div>
       )}
     </form>
