@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   CheckCircle2,
   CheckSquare,
   ChevronDown,
@@ -26,7 +27,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { useSchemaChanges } from '../api/hooks';
+import { useSchemaChanges, useSystemStatus } from '../api/hooks';
 import { CountBadge } from './CountBadge';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
@@ -46,6 +47,24 @@ const ChangePasswordDialog = lazyWithRetry(
 );
 
 export { type ScreenId };
+
+const EPHEMERAL_BANNER_DISMISSED_KEY = 'unbak.ui.ephemeralStorageBannerDismissed';
+
+function readEphemeralBannerDismissed(): boolean {
+  try {
+    return window.sessionStorage.getItem(EPHEMERAL_BANNER_DISMISSED_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function writeEphemeralBannerDismissed(): void {
+  try {
+    window.sessionStorage.setItem(EPHEMERAL_BANNER_DISMISSED_KEY, 'true');
+  } catch {
+    // Ignore storage errors in restricted browser contexts; local state still hides the banner.
+  }
+}
 
 interface NavItem {
   id: ScreenId;
@@ -107,6 +126,15 @@ export function AppShell({
     enabled: canReadCatalog,
   });
   const unresolvedDriftCount = unresolvedDriftQuery.data?.length ?? 0;
+  const systemStatusQuery = useSystemStatus();
+  const isEphemeralStorage = systemStatusQuery.data?.ephemeral === true;
+  const ignoredDatabaseUrl = systemStatusQuery.data?.ignored_database_url === true;
+  const [ephemeralBannerDismissed, setEphemeralBannerDismissed] = useState<boolean>(
+    readEphemeralBannerDismissed,
+  );
+  const showEphemeralBanner = isEphemeralStorage && !ephemeralBannerDismissed;
+  const wasEphemeralBannerVisibleRef = useRef(false);
+  const pendingEphemeralBannerFocusRef = useRef(false);
   const mainRef = useRef<HTMLElement | null>(null);
   const activeNav = getScreenMeta(activeScreen);
   const accountHref = hrefForScreen
@@ -144,6 +172,20 @@ export function AppShell({
     isVisible: passwordNotice !== null,
     returnFocusRef: mainRef,
   });
+
+  useEffect(() => {
+    const wasVisible = wasEphemeralBannerVisibleRef.current;
+    wasEphemeralBannerVisibleRef.current = showEphemeralBanner;
+
+    if (wasVisible && !showEphemeralBanner) {
+      const shouldRestore = pendingEphemeralBannerFocusRef.current;
+      pendingEphemeralBannerFocusRef.current = false;
+      const active = document.activeElement;
+      if (shouldRestore && (active === null || active === document.body)) {
+        restoreFocusOrFallback(mainRef);
+      }
+    }
+  }, [showEphemeralBanner]);
 
   useEffect(() => {
     if (!changePasswordOpen) {
@@ -398,12 +440,28 @@ export function AppShell({
             )}
           </div>
 
-          <div
-            className="mt-auto hidden lg:flex flex-col items-center gap-1 px-2 text-center text-[10px] leading-tight text-on-surface-variant"
-            title="Deny-by-default is active: server-enforced RBAC and four-eyes approval"
-          >
-            <Lock className="h-4 w-4" aria-hidden="true" />
-            Deny-by-default
+          <div className="mt-auto hidden lg:flex flex-col items-center gap-3 px-2 pt-2">
+            <div
+              className="flex flex-col items-center gap-1 text-center text-[10px] leading-tight text-on-surface-variant"
+              title="Deny-by-default is active: server-enforced RBAC and four-eyes approval"
+            >
+              <Lock className="h-4 w-4" aria-hidden="true" />
+              Deny-by-default
+            </div>
+            {isEphemeralStorage && (
+              <div
+                data-testid="rail-storage-mode-indicator"
+                className="flex flex-col items-center gap-1 text-center text-[10px] font-medium leading-tight text-amber-700"
+                title={
+                  ignoredDatabaseUrl
+                    ? 'Ephemeral in-memory storage active: state resets on restart and DATABASE_URL is ignored'
+                    : 'Ephemeral in-memory storage active: state resets when unbak-server restarts'
+                }
+              >
+                <Database className="h-3.5 w-3.5 text-amber-600" aria-hidden="true" />
+                In-memory
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -649,6 +707,37 @@ export function AppShell({
           tabIndex={-1}
           className="flex-1 p-4 sm:p-6 2xl:px-8 max-w-7xl 2xl:max-w-[1600px] min-[2400px]:max-w-[2000px] w-full mx-auto focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
         >
+          {showEphemeralBanner && (
+            <section
+              aria-label="Storage mode notice"
+              data-testid="ephemeral-storage-banner"
+              className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900 print:hidden"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
+                <p className="leading-snug">
+                  <strong className="font-semibold text-amber-950 mr-1.5">
+                    Ephemeral in-memory storage active
+                  </strong>
+                  Connections, sinks, keys, roles, and policies reset when unbak-server restarts.
+                  {ignoredDatabaseUrl
+                    ? ' DATABASE_URL is configured and ignored in this build.'
+                    : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  pendingEphemeralBannerFocusRef.current = true;
+                  writeEphemeralBannerDismissed();
+                  setEphemeralBannerDismissed(true);
+                }}
+                className="shrink-0 rounded-md px-2 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100 transition-colors"
+              >
+                Hide
+              </button>
+            </section>
+          )}
           {passwordNotice && (
             <div
               role="status"

@@ -1,10 +1,14 @@
 import { act, fireEvent, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { API_BASE } from '../api/client';
+import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
 describe('AppShell', () => {
   afterEach(() => {
+    window.sessionStorage.clear();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -466,5 +470,58 @@ describe('AppShell sticky header offset', () => {
     await user.click(within(passwordDialog).getByRole('button', { name: /^cancel$/i }));
     expect(screen.queryByRole('dialog', { name: /change password/i })).not.toBeInTheDocument();
     expect(mobileMenuButton).toHaveFocus();
+  });
+
+  it('renders the ephemeral-storage banner and rail footer indicator, supports session Hide, and notes ignored DATABASE_URL', async () => {
+    server.use(
+      http.get(`${API_BASE}/system/status`, () =>
+        HttpResponse.json({
+          storage_mode: 'in_memory',
+          ephemeral: true,
+          ignored_database_url: true,
+        }),
+      ),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+
+    const banner = await screen.findByTestId('ephemeral-storage-banner');
+    expect(banner).toHaveTextContent(/ephemeral in-memory storage active/i);
+    expect(banner).toHaveTextContent(
+      /connections, sinks, keys, roles, and policies reset when unbak-server restarts/i,
+    );
+    expect(banner).toHaveTextContent(/DATABASE_URL is configured and ignored in this build/i);
+
+    const railBadge = screen.getByTestId('rail-storage-mode-indicator');
+    expect(railBadge).toHaveTextContent('In-memory');
+
+    await user.click(within(banner).getByRole('button', { name: /^hide$/i }));
+    expect(screen.queryByTestId('ephemeral-storage-banner')).not.toBeInTheDocument();
+    expect(screen.getByTestId('rail-storage-mode-indicator')).toBeInTheDocument();
+
+    // Switching screens keeps the banner hidden for the session while preserving the rail indicator.
+    await user.click(screen.getByRole('link', { name: /catalog/i }));
+    await screen.findByRole('heading', { name: 'Catalog Explorer', level: 1 });
+    expect(screen.queryByTestId('ephemeral-storage-banner')).not.toBeInTheDocument();
+    expect(screen.getByTestId('rail-storage-mode-indicator')).toBeInTheDocument();
+  });
+
+  it('hides the ephemeral-storage banner and rail indicator when ephemeral is false', async () => {
+    server.use(
+      http.get(`${API_BASE}/system/status`, () =>
+        HttpResponse.json({
+          storage_mode: 'postgres',
+          ephemeral: false,
+          ignored_database_url: false,
+        }),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    expect(screen.queryByTestId('ephemeral-storage-banner')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('rail-storage-mode-indicator')).not.toBeInTheDocument();
   });
 });
