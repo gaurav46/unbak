@@ -169,6 +169,64 @@ impl WorkerProbeRuntime {
             )
         })
     }
+
+    async fn bootstrap_http_client(
+        &self,
+        url: &str,
+        invalid_url_message: &str,
+        invalid_url_hint: Option<&str>,
+    ) -> std::result::Result<PinnedHttpClient, HttpClientBootstrapError> {
+        let (host, port) = parse_http_host_port(url).ok_or_else(|| HttpClientBootstrapError {
+            message: invalid_url_message.to_owned(),
+            hint: invalid_url_hint.map(str::to_owned),
+        })?;
+        let addr = resolve_and_validate(&host, port, self.probe_policy)
+            .await
+            .map_err(|err| HttpClientBootstrapError {
+                message: err.message,
+                hint: Some(err.hint),
+            })?;
+        let client =
+            self.build_http_client(&host, addr)
+                .map_err(|message| HttpClientBootstrapError {
+                    message,
+                    hint: None,
+                })?;
+        Ok(PinnedHttpClient { client, host, port })
+    }
+}
+
+#[derive(Debug)]
+struct PinnedHttpClient {
+    client: reqwest::Client,
+    host: String,
+    port: u16,
+}
+
+#[derive(Debug)]
+struct HttpClientBootstrapError {
+    message: String,
+    hint: Option<String>,
+}
+
+impl HttpClientBootstrapError {
+    fn into_fatal_step(self, step_name: &str, started: Instant) -> ProbeStepResult {
+        ProbeStepResult {
+            name: step_name.to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: self.message,
+            hint: self.hint,
+            latency_ms: Some(elapsed_ms(started)),
+        }
+    }
+
+    fn into_object_store_error(self) -> (String, String) {
+        (
+            self.message,
+            self.hint
+                .unwrap_or_else(|| "Check TLS/HTTP configuration.".to_owned()),
+        )
+    }
 }
 
 /// Zeroizing credential fields unwrapped strictly inside the worker for the lifetime of a probe.
@@ -2009,18 +2067,14 @@ async fn probe_object_store_list(
             format!("list-type=2&max-keys=1&prefix={}", url_encode_query(prefix))
         };
         let full_url = format!("{base_url}{path}?{query}");
-        let (host, port) = parse_http_host_port(&full_url).ok_or_else(|| {
-            (
-                "Invalid S3 endpoint URL".to_owned(),
-                "Check the S3 bucket or custom endpoint configuration.".to_owned(),
+        let PinnedHttpClient { client, host, port } = runtime
+            .bootstrap_http_client(
+                &full_url,
+                "Invalid S3 endpoint URL",
+                Some("Check the S3 bucket or custom endpoint configuration."),
             )
-        })?;
-        let addr = resolve_and_validate(&host, port, runtime.probe_policy)
             .await
-            .map_err(|err| (err.message, err.hint))?;
-        let client = runtime
-            .build_http_client(&host, addr)
-            .map_err(|e| (e, "Check TLS/HTTP configuration.".to_owned()))?;
+            .map_err(HttpClientBootstrapError::into_object_store_error)?;
 
         let mut req = client.get(&full_url);
         if let Some(c) = creds
@@ -2092,18 +2146,14 @@ async fn probe_object_store_list(
             format!("maxResults=1&prefix={}", url_encode_query(prefix))
         };
         let full_url = format!("{base_url}/storage/v1/b/{bucket}/o?{query}");
-        let (host, port) = parse_http_host_port(&full_url).ok_or_else(|| {
-            (
-                "Invalid GCS endpoint URL".to_owned(),
-                "Check the GCS bucket or custom endpoint configuration.".to_owned(),
+        let PinnedHttpClient { client, .. } = runtime
+            .bootstrap_http_client(
+                &full_url,
+                "Invalid GCS endpoint URL",
+                Some("Check the GCS bucket or custom endpoint configuration."),
             )
-        })?;
-        let addr = resolve_and_validate(&host, port, runtime.probe_policy)
             .await
-            .map_err(|err| (err.message, err.hint))?;
-        let client = runtime
-            .build_http_client(&host, addr)
-            .map_err(|e| (e, "Check TLS/HTTP configuration.".to_owned()))?;
+            .map_err(HttpClientBootstrapError::into_object_store_error)?;
 
         let mut req = client.get(&full_url);
         if let Some(token) = creds.and_then(ProbeCredentials::effective_token) {
@@ -2176,18 +2226,14 @@ async fn probe_object_store_list(
         full_url.push_str(container);
         full_url.push('?');
         full_url.push_str(query.as_str());
-        let (host, port) = parse_http_host_port(full_url.as_str()).ok_or_else(|| {
-            (
-                "Invalid Azure Blob endpoint URL".to_owned(),
-                "Check the Azure container or custom endpoint configuration.".to_owned(),
+        let PinnedHttpClient { client, .. } = runtime
+            .bootstrap_http_client(
+                full_url.as_str(),
+                "Invalid Azure Blob endpoint URL",
+                Some("Check the Azure container or custom endpoint configuration."),
             )
-        })?;
-        let addr = resolve_and_validate(&host, port, runtime.probe_policy)
             .await
-            .map_err(|err| (err.message, err.hint))?;
-        let client = runtime
-            .build_http_client(&host, addr)
-            .map_err(|e| (e, "Check TLS/HTTP configuration.".to_owned()))?;
+            .map_err(HttpClientBootstrapError::into_object_store_error)?;
 
         let mut req = client.get(full_url.as_str());
         if sas_trimmed.is_none()
@@ -2262,40 +2308,16 @@ async fn probe_clickhouse_auth(
 ) -> ProbeStepResult {
     let started = Instant::now();
     let url = clickhouse_url(config);
-    let Some((host, port)) = parse_http_host_port(url) else {
-        return ProbeStepResult {
-            name: "TLS & Credentials".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: "Invalid ClickHouse HTTP(S) endpoint URL".to_owned(),
-            hint: Some("Provide a valid `http://` or `https://` ClickHouse URL.".to_owned()),
-            latency_ms: Some(elapsed_ms(started)),
-        };
-    };
-
-    let addr = match resolve_and_validate(&host, port, runtime.probe_policy).await {
-        Ok(a) => a,
-        Err(err) => {
-            return ProbeStepResult {
-                name: "TLS & Credentials".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: err.message,
-                hint: Some(err.hint),
-                latency_ms: Some(elapsed_ms(started)),
-            };
-        }
-    };
-
-    let client = match runtime.build_http_client(&host, addr) {
-        Ok(c) => c,
-        Err(err) => {
-            return ProbeStepResult {
-                name: "TLS & Credentials".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: err,
-                hint: None,
-                latency_ms: Some(elapsed_ms(started)),
-            };
-        }
+    let PinnedHttpClient { client, host, port } = match runtime
+        .bootstrap_http_client(
+            url,
+            "Invalid ClickHouse HTTP(S) endpoint URL",
+            Some("Provide a valid `http://` or `https://` ClickHouse URL."),
+        )
+        .await
+    {
+        Ok(pinned) => pinned,
+        Err(err) => return err.into_fatal_step("TLS & Credentials", started),
     };
 
     let req =
@@ -2376,38 +2398,12 @@ async fn probe_clickhouse_database(
         .filter(|s| !s.is_empty())
         .unwrap_or("default");
 
-    let Some((host, port)) = parse_http_host_port(url) else {
-        return ProbeStepResult {
-            name: "Target Database".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: "Invalid ClickHouse URL".to_owned(),
-            hint: None,
-            latency_ms: Some(elapsed_ms(started)),
-        };
-    };
-    let addr = match resolve_and_validate(&host, port, runtime.probe_policy).await {
-        Ok(a) => a,
-        Err(err) => {
-            return ProbeStepResult {
-                name: "Target Database".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: err.message,
-                hint: Some(err.hint),
-                latency_ms: Some(elapsed_ms(started)),
-            };
-        }
-    };
-    let client = match runtime.build_http_client(&host, addr) {
-        Ok(c) => c,
-        Err(err) => {
-            return ProbeStepResult {
-                name: "Target Database".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: err,
-                hint: None,
-                latency_ms: Some(elapsed_ms(started)),
-            };
-        }
+    let PinnedHttpClient { client, .. } = match runtime
+        .bootstrap_http_client(url, "Invalid ClickHouse URL", None)
+        .await
+    {
+        Ok(pinned) => pinned,
+        Err(err) => return err.into_fatal_step("Target Database", started),
     };
 
     if database.len() > 128
@@ -2527,38 +2523,16 @@ async fn probe_iceberg_catalog(
 
     if let Some(cat_url) = catalog_url {
         let endpoint = format!("{}/v1/config", cat_url.trim_end_matches('/'));
-        let Some((host, port)) = parse_http_host_port(&endpoint) else {
-            return ProbeStepResult {
-                name: "TLS & Credentials".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: "Invalid Iceberg REST catalog URL".to_owned(),
-                hint: Some("Provide a valid `http://` or `https://` `catalog_url`.".to_owned()),
-                latency_ms: Some(elapsed_ms(started)),
-            };
-        };
-        let addr = match resolve_and_validate(&host, port, runtime.probe_policy).await {
-            Ok(a) => a,
-            Err(err) => {
-                return ProbeStepResult {
-                    name: "TLS & Credentials".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: err.message,
-                    hint: Some(err.hint),
-                    latency_ms: Some(elapsed_ms(started)),
-                };
-            }
-        };
-        let client = match runtime.build_http_client(&host, addr) {
-            Ok(c) => c,
-            Err(err) => {
-                return ProbeStepResult {
-                    name: "TLS & Credentials".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: err,
-                    hint: None,
-                    latency_ms: Some(elapsed_ms(started)),
-                };
-            }
+        let PinnedHttpClient { client, host, port } = match runtime
+            .bootstrap_http_client(
+                &endpoint,
+                "Invalid Iceberg REST catalog URL",
+                Some("Provide a valid `http://` or `https://` `catalog_url`."),
+            )
+            .await
+        {
+            Ok(pinned) => pinned,
+            Err(err) => return err.into_fatal_step("TLS & Credentials", started),
         };
         let mut req = client.get(&endpoint);
         if let Some(token) = creds.and_then(ProbeCredentials::effective_token) {
@@ -2783,38 +2757,12 @@ async fn probe_iceberg_warehouse_write(
         };
     };
 
-    let Some((host, port)) = parse_http_host_port(&target_url) else {
-        return ProbeStepResult {
-            name: "Warehouse Write Access".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: "Invalid Iceberg warehouse endpoint URL".to_owned(),
-            hint: None,
-            latency_ms: Some(elapsed_ms(started)),
-        };
-    };
-    let addr = match resolve_and_validate(&host, port, runtime.probe_policy).await {
-        Ok(a) => a,
-        Err(err) => {
-            return ProbeStepResult {
-                name: "Warehouse Write Access".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: err.message,
-                hint: Some(err.hint),
-                latency_ms: Some(elapsed_ms(started)),
-            };
-        }
-    };
-    let client = match runtime.build_http_client(&host, addr) {
-        Ok(c) => c,
-        Err(err) => {
-            return ProbeStepResult {
-                name: "Warehouse Write Access".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: err,
-                hint: None,
-                latency_ms: Some(elapsed_ms(started)),
-            };
-        }
+    let PinnedHttpClient { client, host, port } = match runtime
+        .bootstrap_http_client(&target_url, "Invalid Iceberg warehouse endpoint URL", None)
+        .await
+    {
+        Ok(pinned) => pinned,
+        Err(err) => return err.into_fatal_step("Warehouse Write Access", started),
     };
 
     let host_header = if port == 80 || port == 443 {
@@ -3186,5 +3134,131 @@ mod tests {
                 && hint.contains("ephemeral"),
             "unwrap-failure hint must reference unbak-server, unbak-worker, and ephemeral keys, got: {hint}"
         );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_http_client_rejects_invalid_url_with_caller_message_and_hint() {
+        let runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2);
+        let token_marker = Uuid::new_v4().to_string();
+        let invalid_url = format!("ftp://example.com/container?sig={token_marker}");
+
+        let err = runtime
+            .bootstrap_http_client(
+                &invalid_url,
+                "Invalid Azure Blob endpoint URL",
+                Some("Check the Azure container or custom endpoint configuration."),
+            )
+            .await
+            .expect_err("non-HTTP URL must fail bootstrap");
+
+        assert_eq!(err.message, "Invalid Azure Blob endpoint URL");
+        assert_eq!(
+            err.hint.as_deref(),
+            Some("Check the Azure container or custom endpoint configuration.")
+        );
+        assert!(
+            !err.message.contains(&token_marker),
+            "invalid-URL error must not echo query parameters"
+        );
+        let (msg, hint) = err.into_object_store_error();
+        assert_eq!(msg, "Invalid Azure Blob endpoint URL");
+        assert_eq!(
+            hint,
+            "Check the Azure container or custom endpoint configuration."
+        );
+
+        let no_hint_err = runtime
+            .bootstrap_http_client("not-a-url", "Invalid ClickHouse URL", None)
+            .await
+            .expect_err("malformed URL must fail bootstrap");
+        let step = no_hint_err.into_fatal_step("Target Database", Instant::now());
+        assert_eq!(step.name, "Target Database");
+        assert_eq!(step.status, ProbeStepStatus::Fatal);
+        assert_eq!(step.message, "Invalid ClickHouse URL");
+        assert_eq!(step.hint, None);
+        assert!(step.latency_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn bootstrap_http_client_blocks_ssrf_host_under_strict_policy() {
+        let runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2);
+
+        let err = runtime
+            .bootstrap_http_client(
+                "http://127.0.0.1:8123/",
+                "Invalid ClickHouse HTTP(S) endpoint URL",
+                Some("Provide a valid `http://` or `https://` ClickHouse URL."),
+            )
+            .await
+            .expect_err("loopback IP must be blocked under strict SSRF policy");
+
+        assert!(
+            err.message.contains("SSRF"),
+            "expected SSRF policy message, got: {}",
+            err.message
+        );
+        assert!(err.hint.is_some(), "SSRF rejection must include a hint");
+
+        let step = err.into_fatal_step("TLS & Credentials", Instant::now());
+        assert_eq!(step.name, "TLS & Credentials");
+        assert_eq!(step.status, ProbeStepStatus::Fatal);
+        assert!(step.message.contains("SSRF"));
+        assert!(step.hint.is_some());
+        assert!(step.latency_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn bootstrap_http_client_surfaces_invalid_custom_root_certificate_error() {
+        let runtime =
+            WorkerProbeRuntime::new(None, ProbePolicy::allow_loopback_for_tests(), None, 2)
+                .with_custom_root_certs(vec![CertificateDer::from(vec![0xde, 0xad, 0xbe, 0xef])]);
+
+        let err = runtime
+            .bootstrap_http_client("https://127.0.0.1:8443/", "Invalid URL", Some("Hint"))
+            .await
+            .expect_err("malformed DER root cert must fail client build");
+
+        let is_client_cert_err = err.message.contains("failed to initialize HTTP client")
+            || err.message.contains("invalid custom root certificate");
+        assert!(
+            is_client_cert_err,
+            "expected HTTP client/custom root cert error, got: {}",
+            err.message
+        );
+        assert_eq!(err.hint, None);
+
+        let (msg, hint) = err.into_object_store_error();
+        assert!(
+            msg.contains("failed to initialize HTTP client")
+                || msg.contains("invalid custom root certificate")
+        );
+        assert_eq!(hint, "Check TLS/HTTP configuration.");
+
+        let err_for_step = runtime
+            .bootstrap_http_client("https://127.0.0.1:8443/", "Invalid URL", Some("Hint"))
+            .await
+            .expect_err("malformed DER root cert must fail client build");
+        let step = err_for_step.into_fatal_step("Warehouse Write Access", Instant::now());
+        assert_eq!(step.name, "Warehouse Write Access");
+        assert_eq!(step.status, ProbeStepStatus::Fatal);
+        assert!(
+            step.message.contains("failed to initialize HTTP client")
+                || step.message.contains("invalid custom root certificate")
+        );
+        assert_eq!(step.hint, None);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_http_client_returns_pinned_host_and_port() {
+        let runtime =
+            WorkerProbeRuntime::new(None, ProbePolicy::allow_loopback_for_tests(), None, 2);
+
+        let pinned = runtime
+            .bootstrap_http_client("https://127.0.0.1:8443/v1/config", "Invalid URL", None)
+            .await
+            .expect("loopback IP under test policy should bootstrap HTTP client");
+
+        assert_eq!(pinned.host, "127.0.0.1");
+        assert_eq!(pinned.port, 8443);
     }
 }
