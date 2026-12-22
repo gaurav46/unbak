@@ -45,7 +45,7 @@ Enable the repository's native Git hooks once per clone (done automatically by `
 git config core.hooksPath .githooks
 ```
 
-The hooks run fast staged checks on `pre-commit` (`cargo fmt` for workspace and `fuzz/`, `ui/` `npm run format:check` and `npm run lint`, `docs/deck/unbak-plan.html` freshness, `deploy/dev` Python unit tests, `check_doc_sync.py`, and required offline `lychee` link checks for Markdown commits), enforce `Signed-off-by` on `commit-msg`, and run path-scoped checks on `pre-push` (`cargo clippy`, `cargo deny check`, and `RUSTDOCFLAGS="-D warnings" cargo doc`; `fuzz/` `clippy` and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes; `ui/` `npm run typecheck`; `.github/scripts/` workflow, container-pin, and release-version policy checks and unit tests; and `python3 deploy/helm/verify_render.py`).
+The hooks run fast staged checks on `pre-commit` (`cargo fmt` for workspace and `fuzz/`, `ui/` `npm run format:check` and `npm run lint`, `docs/deck/unbak-plan.html` freshness, `deploy/dev` Python unit tests, `check_doc_sync.py`, and required offline `lychee` link checks for Markdown commits), enforce `Signed-off-by` on `commit-msg`, and run path-scoped checks on `pre-push` (`python3 .github/scripts/check_ignored_tests.py` on Rust or workflow/script changes; `cargo clippy`, `cargo deny check`, and `RUSTDOCFLAGS="-D warnings" cargo doc`; `fuzz/` `clippy` and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes; `ui/` `npm run typecheck`; `.github/scripts/` workflow, container-pin, and release-version policy checks and unit tests; and `python3 deploy/helm/verify_render.py`).
 
 ## Making a change
 

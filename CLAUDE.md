@@ -42,7 +42,8 @@ Enable the versioned native Git hooks once per clone with `git config core.hooks
 (`cargo fmt --all --check` for workspace and `fuzz/`, `cd ui && npm run format:check && npm run lint`,
 `docs/deck/build.py` freshness, `deploy/dev` Python unit tests, `check_doc_sync.py`, and required offline
 `lychee` for Markdown commits), enforce DCO `Signed-off-by` on `commit-msg`, and run path-scoped static
-checks on `pre-push` (`cargo clippy`, `cargo deny check`, and
+checks on `pre-push` (`python3 .github/scripts/check_ignored_tests.py` on Rust or workflow/script
+changes; `cargo clippy`, `cargo deny check`, and
 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`; `fuzz/` `clippy`
 and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes; `cd ui && npm run typecheck`;
 `.github/scripts/` workflow/container/release policy checks and unit tests; and
