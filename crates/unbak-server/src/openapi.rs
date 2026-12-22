@@ -2766,6 +2766,7 @@ fn build_schemas() -> Value {
         "TransformParams",
         json!({
             "type": "object",
+            "additionalProperties": false,
             "properties": {
                 "mask_char": { "type": ["string", "null"] },
                 "keep_last": { "type": ["integer", "null"], "minimum": 0, "maximum": 8 },

@@ -5442,6 +5442,7 @@
         "type": "object"
       },
       "TransformParams": {
+        "additionalProperties": false,
         "properties": {
           "format_preserving": {
             "type": [

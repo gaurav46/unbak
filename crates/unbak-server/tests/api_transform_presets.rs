@@ -21,6 +21,7 @@ use unbak_server::{
     AppState, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
     secret_string,
 };
+use uuid::Uuid;
 
 async fn send_json(
     app: &Router,
@@ -59,10 +60,10 @@ async fn create_and_login(
     app: &Router,
     store: &InMemoryStore,
     username: &str,
-    password: &str,
     roles: Vec<Role>,
 ) -> String {
-    let hash = hash_password_async(secret_string(password))
+    let password = format!("tp-{}", Uuid::new_v4());
+    let hash = hash_password_async(secret_string(&password))
         .await
         .expect("hash password");
     store
@@ -93,30 +94,10 @@ async fn transform_presets_crud_rbac_immutability_and_audit() {
     let store = Arc::new(InMemoryStore::new());
     let app = build_router(AppState::new(store.clone()));
 
-    let viewer_tok = create_and_login(
-        &app,
-        &store,
-        "preset-viewer",
-        "ViewerPass!12345",
-        vec![Role::Viewer],
-    )
-    .await;
-    let steward_tok = create_and_login(
-        &app,
-        &store,
-        "preset-steward",
-        "StewardPass!12345",
-        vec![Role::DataSteward],
-    )
-    .await;
-    let auditor_tok = create_and_login(
-        &app,
-        &store,
-        "preset-auditor",
-        "AuditorPass!12345",
-        vec![Role::Admin],
-    )
-    .await;
+    let viewer_tok = create_and_login(&app, &store, "preset-viewer", vec![Role::Viewer]).await;
+    let steward_tok =
+        create_and_login(&app, &store, "preset-steward", vec![Role::DataSteward]).await;
+    let auditor_tok = create_and_login(&app, &store, "preset-auditor", vec![Role::Admin]).await;
 
     // 1. Viewer can list built-in presets (catalog:read)
     let (status, body) = send_json(
@@ -214,6 +195,21 @@ async fn transform_presets_crud_rbac_immutability_and_audit() {
             "name": "Bad Days Preset",
             "action": "date_shift",
             "transform_params": { "max_days": 0 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Unknown fields inside transform_params must be rejected (ADR 0006 fail-closed)
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/transform-presets",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "Unknown Field Preset",
+            "action": "redact",
+            "transform_params": { "mask_char": "*", "unexpected_param": true }
         })),
     )
     .await;
@@ -339,22 +335,9 @@ async fn policy_validation_and_preview_use_explicit_transform_params_and_snapsho
     let store = Arc::new(InMemoryStore::new());
     let app = build_router(AppState::new(store.clone()));
 
-    let admin_tok = create_and_login(
-        &app,
-        &store,
-        "params-admin",
-        "AdminPass!12345",
-        vec![Role::Admin],
-    )
-    .await;
-    let steward_tok = create_and_login(
-        &app,
-        &store,
-        "params-steward",
-        "StewardPass!12345",
-        vec![Role::DataSteward],
-    )
-    .await;
+    let admin_tok = create_and_login(&app, &store, "params-admin", vec![Role::Admin]).await;
+    let steward_tok =
+        create_and_login(&app, &store, "params-steward", vec![Role::DataSteward]).await;
 
     // Create connection, sink, and lower-env policy
     let (status, conn_body) = send_json(

@@ -6568,102 +6568,90 @@ impl MetadataStore for InMemoryStore {
             ));
         }
 
-        let existing = {
-            let guard = self.read()?;
-            guard
+        self.audited_write(|guard| {
+            let existing = guard
                 .custom_transform_presets
                 .get(&preset_id)
-                .cloned()
                 .ok_or_else(|| ServerError::NotFound {
                     resource: "transform_preset",
                     id: preset_id.to_string(),
-                })?
-        };
+                })?;
 
-        let next_name = req
-            .name
-            .map(|v| v.trim().to_owned())
-            .unwrap_or(existing.name);
-        let next_description = req
-            .description
-            .map(|v| v.trim().to_owned())
-            .unwrap_or(existing.description);
-        let next_action = req.action.unwrap_or(existing.action);
-        let next_key_name = match req.key_name {
-            Some(k) => {
-                let trimmed = k.trim().to_owned();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
+            let next_name = req
+                .name
+                .map(|v| v.trim().to_owned())
+                .unwrap_or_else(|| existing.name.clone());
+            let next_description = req
+                .description
+                .map(|v| v.trim().to_owned())
+                .unwrap_or_else(|| existing.description.clone());
+            let next_action = req.action.unwrap_or(existing.action);
+            let next_key_name = match req.key_name {
+                Some(k) => {
+                    let trimmed = k.trim().to_owned();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed)
+                    }
                 }
-            }
-            None => existing.key_name,
-        };
-        let next_params = match req.transform_params {
-            Some(p) if p.is_empty() => None,
-            Some(p) => Some(p),
-            None => existing.transform_params,
-        };
-
-        validate_custom_transform_preset(
-            &next_name,
-            &next_description,
-            next_action,
-            next_key_name.as_deref(),
-            next_params.as_ref(),
-        )?;
-
-        let audit_permit = self.reserve_audit_slot().await?;
-        let (updated, audit_rx) =
-            {
-                let mut guard = self.write()?;
-                if !guard.custom_transform_presets.contains_key(&preset_id) {
-                    return Err(ServerError::NotFound {
-                        resource: "transform_preset",
-                        id: preset_id.to_string(),
-                    });
-                }
-                if guard.custom_transform_presets.values().any(|other| {
-                    other.id != preset_id && other.name.eq_ignore_ascii_case(&next_name)
-                }) {
-                    return Err(ServerError::Conflict(format!(
-                        "custom transform preset `{next_name}` already exists"
-                    )));
-                }
-                let entry = guard
-                    .custom_transform_presets
-                    .get_mut(&preset_id)
-                    .ok_or_else(|| ServerError::NotFound {
-                        resource: "transform_preset",
-                        id: preset_id.to_string(),
-                    })?;
-                entry.name = next_name;
-                entry.description = next_description;
-                entry.action = next_action;
-                entry.key_name = next_key_name;
-                entry.transform_params = next_params;
-                entry.updated_by = Some(actor.id());
-                entry.updated_at = Timestamp::now();
-                let updated = entry.clone();
-
-                let audit_event = AuditEvent {
-                    actor_id: Some(actor.id()),
-                    actor_role: actor.primary_role_label(),
-                    action: "transform_preset.update".to_owned(),
-                    resource_kind: "transform_preset".to_owned(),
-                    resource_id: preset_id.to_string(),
-                    metadata: json!({
-                        "name": updated.name,
-                        "action": updated.action.as_str(),
-                        "has_key_name": updated.key_name.is_some(),
-                    }),
-                };
-                let audit_rx = audit_permit.enqueue(audit_event);
-                (updated, audit_rx)
+                None => existing.key_name.clone(),
             };
-        await_audit_entry(audit_rx).await?;
-        Ok(updated)
+            let next_params = match req.transform_params {
+                Some(p) if p.is_empty() => None,
+                Some(p) => Some(p),
+                None => existing.transform_params.clone(),
+            };
+
+            validate_custom_transform_preset(
+                &next_name,
+                &next_description,
+                next_action,
+                next_key_name.as_deref(),
+                next_params.as_ref(),
+            )?;
+
+            if guard
+                .custom_transform_presets
+                .values()
+                .any(|other| other.id != preset_id && other.name.eq_ignore_ascii_case(&next_name))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "custom transform preset `{next_name}` already exists"
+                )));
+            }
+
+            let entry = guard
+                .custom_transform_presets
+                .get_mut(&preset_id)
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "transform_preset",
+                    id: preset_id.to_string(),
+                })?;
+            entry.name = next_name;
+            entry.description = next_description;
+            entry.action = next_action;
+            entry.key_name = next_key_name;
+            entry.transform_params = next_params;
+            entry.updated_by = Some(actor.id());
+            entry.updated_at = Timestamp::now();
+            let updated = entry.clone();
+
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "transform_preset.update".to_owned(),
+                resource_kind: "transform_preset".to_owned(),
+                resource_id: preset_id.to_string(),
+                metadata: json!({
+                    "name": updated.name,
+                    "action": updated.action.as_str(),
+                    "has_key_name": updated.key_name.is_some(),
+                }),
+            };
+            Ok((updated, audit_event))
+        })
+        .await
     }
 
     async fn delete_transform_preset(

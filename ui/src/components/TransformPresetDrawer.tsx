@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import { AlertTriangle, BookmarkPlus, Pencil, Trash2, X } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
@@ -267,7 +267,7 @@ export function TransformPresetDrawer({
     setPresetFormMode('edit');
   };
 
-  const handlePresetFormSubmit = async (event: FormEvent<HTMLFormElement>) => {
+  const handlePresetFormSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     const trimmedName = presetName.trim();
     if (!trimmedName) {

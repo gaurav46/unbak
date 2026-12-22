@@ -2001,6 +2001,7 @@ impl LogicalTypeParam {
 /// - `generalize`: `mode`
 /// - `cast`: `target_type`
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct TransformParams {
     /// Masking character for `redact` (single non-control character, default `'*'`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
