@@ -33,6 +33,7 @@ jobs:
       fuzz_targets: ${{ steps.d.outputs.fuzz_targets }}
       ui: ${{ steps.d.outputs.ui }}
       runner: ${{ steps.runner.outputs.runner }}
+      use_self_hosted: ${{ steps.runner.outputs.use_self_hosted }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -118,7 +119,7 @@ jobs:
             .
             fuzz
           shared-key: rust-workspace
-          save-if: false
+          save-if: ${{ needs.detect.outputs.use_self_hosted == 'true' }}
       - name: Cache P0 testdata fixtures
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -219,7 +220,7 @@ jobs:
     name: UI · lint, typecheck, test, build, e2e
     needs: detect
     if: needs.detect.outputs.ui == 'true'
-    runs-on: ${{ fromJSON(needs.detect.outputs.runner) }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
       run:
@@ -253,16 +254,13 @@ jobs:
         id: playwright-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.os == 'macOS' && '~/Library/Caches/ms-playwright' || '~/.cache/ms-playwright' }}
+          path: ~/.cache/ms-playwright
           key: ${{ runner.os }}-playwright-chromium-${{ steps.playwright-version.outputs.version }}
       - name: Install Playwright Chromium
-        if: steps.playwright-cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: npx playwright install --with-deps chromium
-      - name: Install Playwright Chromium (non-Linux)
-        if: steps.playwright-cache.outputs.cache-hit != 'true' && runner.os != 'Linux'
-        run: npx playwright install chromium
       - name: Install Playwright Chromium OS dependencies
-        if: steps.playwright-cache.outputs.cache-hit == 'true' && runner.os == 'Linux'
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
         run: npx playwright install-deps chromium
       - name: Run Playwright E2E suite
         run: npm run test:e2e
@@ -297,8 +295,7 @@ jobs:
 
   helm:
     name: Helm · lint and render contract
-    needs: detect
-    runs-on: ${{ fromJSON(needs.detect.outputs.runner) }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -310,18 +307,13 @@ jobs:
       - name: Verify Helm chart render and CLI contract
         run: |
           if ! python3 -c "import yaml" 2>/dev/null; then
-            if [ "${RUNNER_OS:-Linux}" = "Linux" ]; then
-              sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml
-            else
-              python3 -m pip install --user --break-system-packages --require-hashes --no-deps -r .github/scripts/requirements-pyyaml.txt 2>/dev/null || python3 -m pip install --user --require-hashes --no-deps -r .github/scripts/requirements-pyyaml.txt
-            fi
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml
           fi
           python3 deploy/helm/verify_render.py
 
   workflows:
     name: Workflows · timeout policy
-    needs: detect
-    runs-on: ${{ fromJSON(needs.detect.outputs.runner) }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -330,11 +322,7 @@ jobs:
       - name: Verify workflow policies
         run: |
           if ! python3 -c "import yaml" 2>/dev/null; then
-            if [ "${RUNNER_OS:-Linux}" = "Linux" ]; then
-              sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml
-            else
-              python3 -m pip install --user --break-system-packages --require-hashes --no-deps -r .github/scripts/requirements-pyyaml.txt 2>/dev/null || python3 -m pip install --user --require-hashes --no-deps -r .github/scripts/requirements-pyyaml.txt
-            fi
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml
           fi
           python3 .github/scripts/check_workflow_timeouts.py
           python3 .github/scripts/check_workflow_pins.py
@@ -365,8 +353,7 @@ jobs:
 
   deploy-scripts:
     name: Deploy scripts · Python unit tests
-    needs: detect
-    runs-on: ${{ fromJSON(needs.detect.outputs.runner) }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -402,10 +389,9 @@ jobs:
 
   dco:
     name: DCO sign-off
-    needs: detect
     # Enforced once the repository is public (set repository variable ENFORCE_DCO=true).
     if: github.event_name == 'pull_request' && vars.ENFORCE_DCO == 'true'
-    runs-on: ${{ fromJSON(needs.detect.outputs.runner) }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -442,11 +428,10 @@ jobs:
 
   internal-terms:
     name: No internal names
-    needs: detect
     # The pattern lives in a secret so the list itself is never published. Fork PRs can't read
     # secrets, so maintainers re-run it on merge (push to main).
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ fromJSON(needs.detect.outputs.runner) }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
       TERMS: ${{ secrets.INTERNAL_TERMS_REGEX }}

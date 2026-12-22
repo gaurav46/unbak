@@ -294,5 +294,45 @@ class SelectRunnerTest(unittest.TestCase):
             self.assertEqual(lines[1], "use_self_hosted=true")
 
 
+class CiWorkflowRoutingTest(unittest.TestCase):
+    def test_ci_routes_only_rust_dynamically_and_saves_linux_cache_when_self_hosted(self) -> None:
+        import yaml
+
+        ci_path = SCRIPT_DIR.parent / "workflows" / "ci.yml"
+        workflow = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
+        jobs = workflow["jobs"]
+
+        detect_outputs = jobs["detect"]["outputs"]
+        self.assertEqual(detect_outputs["runner"], "${{ steps.runner.outputs.runner }}")
+        self.assertEqual(
+            detect_outputs["use_self_hosted"],
+            "${{ steps.runner.outputs.use_self_hosted }}",
+        )
+
+        dynamic_jobs = [
+            name
+            for name, job in jobs.items()
+            if "needs.detect.outputs.runner" in str(job.get("runs-on", ""))
+        ]
+        self.assertEqual(dynamic_jobs, ["rust"])
+
+        for linux_job in ("ui", "helm", "workflows", "deploy-scripts", "dco", "internal-terms"):
+            self.assertEqual(jobs[linux_job]["runs-on"], "ubuntu-latest")
+
+        smoke_steps = jobs["integration-smoke"]["steps"]
+        rust_cache_steps = [
+            step for step in smoke_steps if str(step.get("uses", "")).startswith("Swatinem/rust-cache@")
+        ]
+        self.assertEqual(len(rust_cache_steps), 1)
+        self.assertEqual(
+            rust_cache_steps[0]["with"]["save-if"],
+            "${{ needs.detect.outputs.use_self_hosted == 'true' }}",
+        )
+
+        for job_name in ("helm", "workflows"):
+            for step in jobs[job_name]["steps"]:
+                self.assertNotIn("pip install", str(step.get("run", "")))
+
+
 if __name__ == "__main__":
     unittest.main()
