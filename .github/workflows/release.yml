@@ -28,6 +28,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       is_release: ${{ steps.meta.outputs.is_release }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       owner: ${{ steps.meta.outputs.owner }}
@@ -55,8 +56,15 @@ jobs:
             tag="v0.0.0-dryrun.${short_sha}"
             version="0.0.0-dryrun.${short_sha}"
           fi
+          version_no_build="${version%%+*}"
+          if [[ "$version_no_build" == *-* ]]; then
+            is_prerelease="true"
+          else
+            is_prerelease="false"
+          fi
           {
             echo "is_release=${is_release}"
+            echo "is_prerelease=${is_prerelease}"
             echo "tag=${tag}"
             echo "version=${version}"
             echo "owner=${owner}"
@@ -463,6 +471,7 @@ jobs:
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
           files: |
             dist/*.tar.gz
