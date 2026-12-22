@@ -19,7 +19,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     expect(within(channelsRegion).getByText('PagerDuty Security Webhook')).toBeInTheDocument();
 
     const deliveriesRegion = screen.getByRole('region', {
-      name: /recent notification deliveries/i,
+      name: /^recent notification deliveries$/i,
     });
     expect(await within(deliveriesRegion).findByText('502 Failed')).toBeInTheDocument();
 
@@ -67,6 +67,22 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     expect(await within(channelsRegion).findByText('Slack #data-platform-ops')).toBeInTheDocument();
   });
 
+  it('renders the Recent Deliveries table inside a keyboard-focusable ScrollableRegion landmark', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    const alertsTab = await screen.findByRole('tab', { name: /alert channels & webhooks/i });
+    await user.click(alertsTab);
+
+    const tableRegion = await screen.findByRole('region', {
+      name: 'Recent notification deliveries table',
+    });
+    expect(tableRegion).toHaveAttribute('role', 'region');
+    expect(tableRegion).toHaveAttribute('tabindex', '0');
+    expect(tableRegion).toHaveClass('overflow-x-auto', 'focus-visible:outline-offset-[-2px]');
+    expect(within(tableRegion).getByRole('table')).toBeInTheDocument();
+  });
+
   it('configures environment scope filters, inspects delivery payload/response details, and replays a failed delivery', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'security');
@@ -97,7 +113,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
     // Expand the failed 502 delivery row to inspect request payload preview & response snippet
     const deliveriesRegion = screen.getByRole('region', {
-      name: /recent notification deliveries/i,
+      name: /^recent notification deliveries$/i,
     });
     const failedBadge = await within(deliveriesRegion).findByText('502 Failed');
     const failedRow = failedBadge.closest('tr');
@@ -120,5 +136,73 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       ),
     ).toBeInTheDocument();
     expect(await within(deliveriesRegion).findByText('Replayed')).toBeInTheDocument();
+  });
+
+  it('guards unsaved alert channel edits across channel switches, Add channel, and tab switches, and resets kind and enabled after saving an edit', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    await within(channelsRegion).findByText('PagerDuty Security Webhook');
+
+    // Load PagerDuty Security Webhook (generic_webhook) for edit.
+    const pagerDutyCard = within(channelsRegion)
+      .getByText('PagerDuty Security Webhook')
+      .closest('li');
+    expect(pagerDutyCard).not.toBeNull();
+    await user.click(within(pagerDutyCard!).getByRole('button', { name: /^edit$/i }));
+
+    const editRegion = screen.getByRole('region', { name: /edit alert channel/i });
+    expect(within(editRegion).getByRole('button', { name: /generic https/i })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    const nameInput = within(editRegion).getByLabelText(/^name$/i);
+    await user.type(nameInput, ' Primary');
+    const enabledCheckbox = within(editRegion).getByLabelText(/enable channel immediately/i);
+    await user.click(enabledCheckbox);
+    expect(enabledCheckbox).not.toBeChecked();
+
+    // Clicking Edit on another channel while dirty opens UnsavedChangesDialog; Stay preserves edits.
+    const slackCard = within(channelsRegion).getByText('Slack #data-platform-ops').closest('li');
+    expect(slackCard).not.toBeNull();
+    await user.click(within(slackCard!).getByRole('button', { name: /^edit$/i }));
+    const switchDialog = await screen.findByRole('dialog', {
+      name: /unsaved alert channel changes/i,
+    });
+    expect(switchDialog).toHaveTextContent(/pagerduty security webhook/i);
+    await user.click(within(switchDialog).getByRole('button', { name: /^stay$/i }));
+    expect(nameInput).toHaveValue('PagerDuty Security Webhook Primary');
+
+    // Clicking Add channel while dirty also opens UnsavedChangesDialog.
+    await user.click(within(channelsRegion).getByRole('button', { name: /add channel/i }));
+    const addDialog = await screen.findByRole('dialog', {
+      name: /unsaved alert channel changes/i,
+    });
+    await user.click(within(addDialog).getByRole('button', { name: /^stay$/i }));
+
+    // Switching to Audit Log tab while dirty opens UnsavedChangesDialog; Stay keeps us on Alerts.
+    await user.click(screen.getByRole('tab', { name: /audit log/i }));
+    const tabDialog = await screen.findByRole('dialog', {
+      name: /unsaved alert channel changes/i,
+    });
+    await user.click(within(tabDialog).getByRole('button', { name: /^stay$/i }));
+
+    // Save the edited Generic HTTPS disabled channel -> resets kind to Slack webhook and enabled to true.
+    await user.click(within(editRegion).getByRole('button', { name: /update channel/i }));
+    const newRegion = await screen.findByRole('region', { name: /new alert channel/i });
+    expect(
+      await within(newRegion).findByText(
+        /updated alert channel "pagerduty security webhook primary"/i,
+      ),
+    ).toBeInTheDocument();
+    expect(within(newRegion).getByRole('button', { name: /slack webhook/i })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(within(newRegion).getByLabelText(/enable channel immediately/i)).toBeChecked();
   });
 });

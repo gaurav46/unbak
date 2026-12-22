@@ -712,6 +712,81 @@ impl BakContainer {
 
         Ok(())
     }
+
+    /// Range-read and decompress a single `MSSQLBAK` v2 chunk `chunk_idx` directly into `out`,
+    /// reusing caller-provided `ByteBudget`-accounted `comp_scratch` (used only for compressed
+    /// chunks) and `out` buffers while observing `cancel`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decompress_single_chunk_from_reader<R: BakReadAt + ?Sized>(
+        &self,
+        reader: &R,
+        chunk_idx: usize,
+        max_output_bytes: usize,
+        xpress_decoder: &mut XpressHuffmanDecoder,
+        zstd_decoder: &mut Option<ZstdChunkDecoder>,
+        comp_scratch: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+        cancel: Option<&CancellationToken>,
+    ) -> BakResult<usize> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(BakError::Core(CoreError::Cancelled));
+        }
+        let end_chunk = chunk_idx.checked_add(1).ok_or(BakError::Overflow {
+            context: "single_chunk_end",
+        })?;
+        let validated = self.validate_chunk_range(
+            chunk_idx,
+            end_chunk,
+            max_output_bytes,
+            "decompress_single_chunk_from_reader called on uncompressed MTF container",
+        )?;
+        let chunk = validated.chunks.first().ok_or(BakError::InvalidContainer {
+            offset: 0,
+            detail: "single chunk index out of bounds",
+        })?;
+        let payload_off_u64 =
+            u64::try_from(chunk.payload_offset).map_err(|_| BakError::Overflow {
+                context: "mssqlbak_single_chunk_payload_offset",
+            })?;
+
+        match chunk.kind {
+            ChunkKind::Uncompressed | ChunkKind::Sfmb => {
+                out.resize(chunk.uncompressed_len, 0);
+                read_range_checked(
+                    reader,
+                    payload_off_u64,
+                    out.as_mut_slice(),
+                    "mssqlbak_lob_raw_chunk_payload",
+                )?;
+            }
+            ChunkKind::Compressed => {
+                comp_scratch.resize(chunk.payload_len, 0);
+                read_range_checked(
+                    reader,
+                    payload_off_u64,
+                    comp_scratch.as_mut_slice(),
+                    "mssqlbak_lob_comp_chunk_payload",
+                )?;
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(BakError::Core(CoreError::Cancelled));
+                }
+                match validated.algorithm {
+                    CompressionAlgorithm::Xpress => {
+                        xpress_decoder.decompress_into(
+                            comp_scratch.as_slice(),
+                            chunk.uncompressed_len,
+                            out,
+                        )?;
+                    }
+                    CompressionAlgorithm::Zstd => {
+                        let zstd = zstd_decoder.get_or_insert_with(ZstdChunkDecoder::new);
+                        zstd.decompress_into(comp_scratch.as_slice(), chunk.uncompressed_len, out)?;
+                    }
+                }
+            }
+        }
+        Ok(chunk.payload_len)
+    }
 }
 
 /// Validated `MSSQLBAK` v2 chunk slice, total uncompressed byte count, and codec.

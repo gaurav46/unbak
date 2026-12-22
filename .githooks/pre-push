@@ -34,6 +34,8 @@ check_fuzz=0
 check_ui=0
 check_ui_api_schema=0
 check_workflows=0
+check_toolchain_sync=0
+check_compose_config=0
 check_release_version=0
 check_helm=0
 
@@ -73,6 +75,16 @@ record_path() {
             ;;
     esac
     case "$path" in
+        rust-toolchain.toml|Cargo.toml|Dockerfile|deploy/docker-compose.yml|migrations/*|.github/workflows/*|.github/scripts/*)
+            check_toolchain_sync=1
+            ;;
+    esac
+    case "$path" in
+        deploy/docker-compose.yml)
+            check_compose_config=1
+            ;;
+    esac
+    case "$path" in
         deploy/helm/*|crates/unbak-server/src/main.rs|crates/unbak-worker/src/main.rs)
             check_helm=1
             ;;
@@ -107,10 +119,14 @@ if [ "$check_rust" -eq 1 ] || [ "$check_fuzz" -eq 1 ]; then
     require_cmd cargo-deny "Install cargo-deny by running: bash .agents/install.sh"
 fi
 
-if [ "$check_workflows" -eq 1 ] || [ "$check_helm" -eq 1 ]; then
+if [ "$check_workflows" -eq 1 ] || [ "$check_toolchain_sync" -eq 1 ] || [ "$check_helm" -eq 1 ]; then
     require_pyyaml
 elif [ "$check_release_version" -eq 1 ]; then
     require_cmd python3 "Install Python 3.10+ (see docs/DEVELOPMENT.md)."
+fi
+
+if [ "$check_compose_config" -eq 1 ]; then
+    require_cmd docker "Install Docker with the Compose v2 plugin to validate deploy/docker-compose.yml."
 fi
 
 if [ "$check_helm" -eq 1 ]; then
@@ -230,6 +246,24 @@ if [ "$check_workflows" -eq 1 ]; then
     if ! python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v; then
         echo "pre-push: workflow script unit tests failed." >&2
         echo "Re-run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v" >&2
+        exit 1
+    fi
+fi
+
+if [ "$check_toolchain_sync" -eq 1 ]; then
+    echo "pre-push: checking Rust toolchain sync and Compose migration mounts..."
+    if ! python3 .github/scripts/check_toolchain_sync.py; then
+        echo "pre-push: toolchain sync check failed." >&2
+        echo "Align Rust toolchain versions / Compose migration mounts and re-run: python3 .github/scripts/check_toolchain_sync.py" >&2
+        exit 1
+    fi
+fi
+
+if [ "$check_compose_config" -eq 1 ]; then
+    echo "pre-push: validating Docker Compose configuration..."
+    if ! docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet; then
+        echo "pre-push: Docker Compose config validation failed." >&2
+        echo "Fix deploy/docker-compose.yml and re-run: docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet" >&2
         exit 1
     fi
 fi
