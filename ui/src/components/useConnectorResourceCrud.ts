@@ -151,6 +151,21 @@ export function useConnectorResourceCrud<
   const [rowProbeErrors, setRowProbeErrors] = useState<Record<string, string>>({});
   const [probingId, setProbingId] = useState<string | null>(null);
 
+  const clearRowProbeState = (itemId: string) => {
+    setRowProbes((prev) => {
+      if (!(itemId in prev)) return prev;
+      const next = { ...prev };
+      delete next[itemId];
+      return next;
+    });
+    setRowProbeErrors((prev) => {
+      if (!(itemId in prev)) return prev;
+      const next = { ...prev };
+      delete next[itemId];
+      return next;
+    });
+  };
+
   const handleAddDisclosureChange = (next: boolean) => {
     setShowForm(next);
     if (!next) {
@@ -164,12 +179,14 @@ export function useConnectorResourceCrud<
     setAddForm(next);
     setAddError(null);
     setAddFieldErrors({});
+    setAddProbe(null);
   };
 
   const handleEditFormChange = (next: TForm) => {
     setEditForm(next);
     setEditError(null);
     setEditFieldErrors({});
+    setEditProbe(null);
   };
 
   const applyAddValidationFailure = (result: {
@@ -181,6 +198,7 @@ export function useConnectorResourceCrud<
     const hasFieldErrors = Object.keys(fieldErrors).length > 0;
     setAddFieldErrors(fieldErrors);
     setAddError(hasFieldErrors ? null : (result.error ?? null));
+    setAddProbe(null);
     if (result.firstInvalidFieldIdSuffix) {
       focusInvalidControl(`add-${idPrefix}-${result.firstInvalidFieldIdSuffix}`);
     }
@@ -198,6 +216,7 @@ export function useConnectorResourceCrud<
     const hasFieldErrors = Object.keys(fieldErrors).length > 0;
     setEditFieldErrors(fieldErrors);
     setEditError(hasFieldErrors ? null : (result.error ?? null));
+    setEditProbe(null);
     if (itemId && result.firstInvalidFieldIdSuffix) {
       focusInvalidControl(`edit-${idPrefix}-${itemId}-${result.firstInvalidFieldIdSuffix}`);
     }
@@ -239,7 +258,10 @@ export function useConnectorResourceCrud<
     setAddFieldErrors({});
     testMutation.mutate(built.test, {
       onSuccess: (res) => setAddProbe(res),
-      onError: (err) => setAddError(errorMessage(err)),
+      onError: (err) => {
+        setAddProbe(null);
+        setAddError(errorMessage(err));
+      },
     });
   };
 
@@ -278,7 +300,10 @@ export function useConnectorResourceCrud<
     setEditFieldErrors({});
     testMutation.mutate(built.test, {
       onSuccess: (res) => setEditProbe(res),
-      onError: (err) => setEditError(errorMessage(err)),
+      onError: (err) => {
+        setEditProbe(null);
+        setEditError(errorMessage(err));
+      },
     });
   };
 
@@ -301,6 +326,7 @@ export function useConnectorResourceCrud<
           setEditingId(null);
           setEditFieldErrors({});
           setEditProbe(null);
+          clearRowProbeState(itemId);
         },
         onError: (err) => setEditError(errorMessage(err)),
       },
@@ -323,6 +349,7 @@ export function useConnectorResourceCrud<
       setEditingId(null);
       setEditFieldErrors({});
       setEditProbe(null);
+      clearRowProbeState(itemId);
     } catch (err) {
       setEditError(errorMessage(err));
     }
@@ -340,6 +367,12 @@ export function useConnectorResourceCrud<
         setRowProbes((prev) => ({ ...prev, [itemId]: res }));
       },
       onError: (err) => {
+        setRowProbes((prev) => {
+          if (!(itemId in prev)) return prev;
+          const next = { ...prev };
+          delete next[itemId];
+          return next;
+        });
         setRowProbeErrors((prev) => ({ ...prev, [itemId]: errorMessage(err) }));
       },
       onSettled: () => {
@@ -360,14 +393,19 @@ export function useConnectorResourceCrud<
 
   const setAddSecretId = (secretId: string) => {
     setAddForm((prev) => ({ ...prev, secretId }));
+    setAddError(null);
+    setAddProbe(null);
   };
 
   const setEditSecretId = (secretId: string) => {
     setEditForm((prev) => ({ ...prev, secretId }));
+    setEditError(null);
+    setEditProbe(null);
   };
 
   const clearEditingIfDeleted = (deletedId: string) => {
     setEditingId((cur) => (cur === deletedId ? null : cur));
+    clearRowProbeState(deletedId);
   };
 
   return {

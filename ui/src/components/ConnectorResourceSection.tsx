@@ -404,7 +404,7 @@ export function ConnectorResourceSection<
                   )}
                   <div className="flex flex-wrap justify-end gap-2">
                     <OutlinedButton
-                      onClick={() => crud.setShowForm(false)}
+                      onClick={() => crud.handleAddDisclosureChange(false)}
                       className="rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
                     >
                       Cancel

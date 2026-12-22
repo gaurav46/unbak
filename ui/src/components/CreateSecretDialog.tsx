@@ -10,6 +10,7 @@ import {
   FormField,
   OutlinedButton,
   Select,
+  TextArea,
   TextInput,
   focusFieldById,
 } from './FormControls';
@@ -48,6 +49,7 @@ export type SecretPurposeValue = (typeof SECRET_PURPOSES)[number]['value'];
 export interface CreateSecretDialogProps {
   open: boolean;
   defaultPurpose?: SecretPurposeValue;
+  allowedPurposes?: readonly SecretPurposeValue[];
   title?: string;
   onClose: () => void;
   onCreated: (secret: SecretRef) => void;
@@ -61,16 +63,25 @@ export interface CreateSecretDialogProps {
 export function CreateSecretDialog({
   open,
   defaultPurpose = 'connection_credential',
+  allowedPurposes,
   title = 'New Envelope-Encrypted Secret',
   onClose,
   onCreated,
 }: CreateSecretDialogProps) {
+  const availablePurposes =
+    allowedPurposes && allowedPurposes.length > 0
+      ? SECRET_PURPOSES.filter((p) => allowedPurposes.includes(p.value))
+      : SECRET_PURPOSES;
+  const effectiveDefaultPurpose = availablePurposes.some((p) => p.value === defaultPurpose)
+    ? defaultPurpose
+    : (availablePurposes[0]?.value ?? defaultPurpose);
+
   const createKey = useCreateKey();
   const keyMetadata = useKeyMetadata(open);
   const activeKekId = keyMetadata.data?.active_kek_id ?? '';
   const [name, setName] = useState('');
-  const [purpose, setPurpose] = useState<string>(defaultPurpose);
-  const [prevSyncKey, setPrevSyncKey] = useState<string>(`${open}:${defaultPurpose}`);
+  const [purpose, setPurpose] = useState<string>(effectiveDefaultPurpose);
+  const [prevSyncKey, setPrevSyncKey] = useState<string>(`${open}:${effectiveDefaultPurpose}`);
   const [kekId, setKekId] = useState('');
   const [kekIdTouched, setKekIdTouched] = useState(false);
   const [secretValue, setSecretValue] = useState('');
@@ -79,26 +90,31 @@ export function CreateSecretDialog({
   const [serverError, setServerError] = useState<string | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
 
-  const syncKey = `${open}:${defaultPurpose}`;
+  const syncKey = `${open}:${effectiveDefaultPurpose}`;
   if (syncKey !== prevSyncKey) {
     setPrevSyncKey(syncKey);
     if (open) {
-      setPurpose(defaultPurpose);
+      setName('');
+      setPurpose(effectiveDefaultPurpose);
       setKekId('');
       setKekIdTouched(false);
+      setSecretValue('');
       setFieldErrors({});
       setServerError(null);
     } else {
+      setName('');
       setSecretValue('');
     }
   }
 
   const displayedKekId = kekIdTouched ? kekId : activeKekId;
   const isSubmitting = createKey.isPending || sealing;
-  const selectedMeta = SECRET_PURPOSES.find((p) => p.value === purpose);
+  const selectedMeta = availablePurposes.find((p) => p.value === purpose);
   const isServerGenerated = selectedMeta?.serverGenerated ?? false;
+  const isMultiLineCertificate = purpose === 'backup_cert';
 
   const handleClose = () => {
+    setName('');
     setSecretValue('');
     onClose();
   };
@@ -235,7 +251,7 @@ export function CreateSecretDialog({
             }}
             className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
           >
-            {SECRET_PURPOSES.map((p) => (
+            {availablePurposes.map((p) => (
               <option key={p.value} value={p.value}>
                 {p.label}
               </option>
@@ -290,23 +306,41 @@ export function CreateSecretDialog({
             }
             error={fieldErrors.secretValue}
           >
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                type="password"
-                autoComplete="new-password"
-                required
-                value={secretValue}
-                onChange={(e) => {
-                  setSecretValue(e.target.value);
-                  if (fieldErrors.secretValue) {
-                    setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
-                  }
-                }}
-                placeholder="Password, access key, or certificate secret"
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-              />
-            )}
+            {(controlProps) =>
+              isMultiLineCertificate ? (
+                <TextArea
+                  {...controlProps}
+                  rows={5}
+                  required
+                  spellCheck={false}
+                  value={secretValue}
+                  onChange={(e) => {
+                    setSecretValue(e.target.value);
+                    if (fieldErrors.secretValue) {
+                      setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
+                    }
+                  }}
+                  placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs font-mono"
+                />
+              ) : (
+                <TextInput
+                  {...controlProps}
+                  type="password"
+                  autoComplete="new-password"
+                  required
+                  value={secretValue}
+                  onChange={(e) => {
+                    setSecretValue(e.target.value);
+                    if (fieldErrors.secretValue) {
+                      setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
+                    }
+                  }}
+                  placeholder="Password, access key, or certificate secret"
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                />
+              )
+            }
           </FormField>
         )}
 

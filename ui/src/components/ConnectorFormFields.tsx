@@ -53,7 +53,6 @@ export interface ConnectionFormState {
   sslMode: string;
   secretId: string;
   advancedJson: string;
-  extraConfig: Record<string, unknown>;
 }
 
 export interface SinkFormState {
@@ -66,7 +65,6 @@ export interface SinkFormState {
   catalogUri: string;
   secretId: string;
   advancedJson: string;
-  extraConfig: Record<string, unknown>;
 }
 
 const KNOWN_CONN_KEYS = new Set([
@@ -123,15 +121,14 @@ export function emptyConnectionForm(kind: string = SOURCE_KINDS[0].value): Conne
     sslMode: PG_SSL_MODES[0],
     secretId: '',
     advancedJson: '',
-    extraConfig: {},
   };
 }
 
 export function connectionToForm(conn: Connection): ConnectionFormState {
   const cfg = asRecord(conn.config);
-  const extraConfig: Record<string, unknown> = {};
+  const customConfig: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(cfg)) {
-    if (!KNOWN_CONN_KEYS.has(k)) extraConfig[k] = v;
+    if (!KNOWN_CONN_KEYS.has(k)) customConfig[k] = v;
   }
   return {
     name: conn.name,
@@ -145,8 +142,7 @@ export function connectionToForm(conn: Connection): ConnectionFormState {
     database: asString(cfg.database),
     sslMode: asString(cfg.sslmode) || PG_SSL_MODES[0],
     secretId: conn.secret_id ?? '',
-    advancedJson: Object.keys(extraConfig).length > 0 ? JSON.stringify(extraConfig, null, 2) : '',
-    extraConfig,
+    advancedJson: Object.keys(customConfig).length > 0 ? JSON.stringify(customConfig, null, 2) : '',
   };
 }
 
@@ -204,7 +200,7 @@ export function validateAndBuildConnectionPayload(
     recordError('advancedJson', advanced.error);
   }
 
-  const config: Record<string, unknown> = { ...form.extraConfig, ...(advanced.value ?? {}) };
+  const config: Record<string, unknown> = { ...(advanced.value ?? {}) };
   if (form.kind === 'mssql-bak') {
     const uri = form.uri.trim();
     if (!uri) {
@@ -276,15 +272,14 @@ export function emptySinkForm(kind: string = SINK_KINDS[0].value): SinkFormState
     catalogUri: '',
     secretId: '',
     advancedJson: '',
-    extraConfig: {},
   };
 }
 
 export function sinkToForm(sink: SinkRecord): SinkFormState {
   const cfg = asRecord(sink.config);
-  const extraConfig: Record<string, unknown> = {};
+  const customConfig: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(cfg)) {
-    if (!KNOWN_SINK_KEYS.has(k)) extraConfig[k] = v;
+    if (!KNOWN_SINK_KEYS.has(k)) customConfig[k] = v;
   }
   return {
     name: sink.name,
@@ -295,8 +290,7 @@ export function sinkToForm(sink: SinkRecord): SinkFormState {
     namespace: asString(cfg.namespace),
     catalogUri: asString(cfg.catalog_uri),
     secretId: sink.secret_id ?? '',
-    advancedJson: Object.keys(extraConfig).length > 0 ? JSON.stringify(extraConfig, null, 2) : '',
-    extraConfig,
+    advancedJson: Object.keys(customConfig).length > 0 ? JSON.stringify(customConfig, null, 2) : '',
   };
 }
 
@@ -355,7 +349,7 @@ export function validateAndBuildSinkPayload(
     recordError('advancedJson', advanced.error);
   }
 
-  const config: Record<string, unknown> = { ...form.extraConfig, ...(advanced.value ?? {}) };
+  const config: Record<string, unknown> = { ...(advanced.value ?? {}) };
   let objectStoreUrl: string | null = null;
 
   if (form.kind === 'clickhouse') {
@@ -416,6 +410,17 @@ export function validateAndBuildSinkPayload(
   };
 }
 
+const CONNECTOR_SECRET_PURPOSE_LABELS: Record<string, string> = {
+  connection_credential: 'Connection credential',
+  sink_credential: 'Sink credential',
+  backup_cert: 'Backup / TDE certificate',
+  connection_auth: 'Connection auth',
+};
+
+function isAllowedConnectorSecretPurpose(purpose: string): boolean {
+  return Object.prototype.hasOwnProperty.call(CONNECTOR_SECRET_PURPOSE_LABELS, purpose);
+}
+
 function SecretKeyField({
   id,
   value,
@@ -435,7 +440,12 @@ function SecretKeyField({
   keys: readonly SecretRef[];
   onCreateSecret?: () => void;
 }) {
-  const hasSelectedInList = value === '' || keys.some((k) => k.id === value);
+  const allowedKeys = keys.filter((k) => isAllowedConnectorSecretPurpose(k.purpose));
+  const selectedKey = value !== '' ? keys.find((k) => k.id === value) : undefined;
+  const hasDisallowedSelectedKey = Boolean(
+    selectedKey && !isAllowedConnectorSecretPurpose(selectedKey.purpose),
+  );
+  const hasUnknownSelectedKey = value !== '' && !selectedKey;
   const hint = (
     <>
       Credentials are envelope-encrypted via <code className="font-mono">/api/keys</code> or the CLI
@@ -462,12 +472,18 @@ function SecretKeyField({
             className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-sm"
           >
             <option value="">None (ambient credentials)</option>
-            {keys.map((k) => (
+            {allowedKeys.map((k) => (
               <option key={k.id} value={k.id}>
-                {k.name} (v{k.version})
+                {k.name} ({CONNECTOR_SECRET_PURPOSE_LABELS[k.purpose] ?? k.purpose} · v{k.version})
               </option>
             ))}
-            {!hasSelectedInList && <option value={value}>{value}</option>}
+            {hasDisallowedSelectedKey && selectedKey && (
+              <option value={selectedKey.id}>
+                ⚠ {selectedKey.name} ({selectedKey.purpose} · v{selectedKey.version} — not allowed
+                for connectors)
+              </option>
+            )}
+            {hasUnknownSelectedKey && <option value={value}>{value}</option>}
           </Select>
           {onCreateSecret && (
             <OutlinedButton
@@ -485,9 +501,24 @@ function SecretKeyField({
           )}
         </div>
         <FieldError id={errorId} error={error} />
-        <p id={hintId} className="mt-1 text-[11px] text-slate-500">
-          {hint}
-        </p>
+        {hasDisallowedSelectedKey && selectedKey ? (
+          <p
+            id={hintId}
+            role="alert"
+            className="mt-1.5 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-800"
+          >
+            Selected key <span className="font-mono">{selectedKey.name}</span> has purpose{' '}
+            <span className="font-mono">{selectedKey.purpose}</span> and cannot be used as a
+            connector credential. Select a Connection credential or Backup / TDE certificate key.
+          </p>
+        ) : (
+          <p
+            id={hintId}
+            className="mt-1.5 rounded-md border border-amber-200/80 bg-amber-50 px-2.5 py-1 text-[11px] text-amber-800"
+          >
+            Only Connection credential and Backup / TDE certificate keys can be attached.
+          </p>
+        )}
       </div>
     );
   }
@@ -521,28 +552,39 @@ function AdvancedJsonDisclosure({
   error?: string;
   placeholder: string;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(() => value.trim().length > 0);
   const isOpen = open || Boolean(error);
+  const parsed = parseAdvancedJson(value);
+  const customKeyCount = parsed.value ? Object.keys(parsed.value).length : 0;
+
   return (
     <div>
-      <button
-        type="button"
-        aria-expanded={isOpen}
-        onClick={() => setOpen((prev) => !prev)}
-        className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900"
-      >
-        {isOpen ? (
-          <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-        ) : (
-          <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          aria-expanded={isOpen}
+          onClick={() => setOpen((prev) => !prev)}
+          className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900"
+        >
+          {isOpen ? (
+            <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+          )}
+          Advanced JSON (optional, no secrets)
+        </button>
+        {customKeyCount > 0 && (
+          <span className="text-[11px] font-medium text-slate-500">
+            {customKeyCount} custom {customKeyCount === 1 ? 'key' : 'keys'}
+          </span>
         )}
-        Advanced JSON (optional, no secrets)
-      </button>
+      </div>
       {isOpen && (
         <FormField
           id={id}
           label="Advanced JSON (optional, no secrets)"
           srOnlyLabel
+          hint="Deleting a key here removes it on save."
           error={error}
           className="mt-2"
         >
