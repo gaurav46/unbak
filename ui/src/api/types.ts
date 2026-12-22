@@ -91,6 +91,7 @@ export type StartRunRequest = Schemas['StartRunRequest'];
 export type AbortRunRequest = Schemas['AbortRunRequest'];
 export type RetryFailedPartitionsRequest = Schemas['RetryFailedPartitionsRequest'];
 export type Run = Schemas['Run'];
+export type RunListResponse = Schemas['RunListResponse'];
 export type RunStatus = Schemas['RunStatus'];
 export type RunPartition = Schemas['RunPartition'];
 export type ComplianceReport = Schemas['ComplianceReport'];

@@ -1011,7 +1011,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List historical and active pipeline runs sorted newest first with optional filters */
+        /** List historical and active pipeline runs sorted newest first with optional filters and pagination metadata */
         get: operations["listRuns"];
         put?: never;
         post?: never;
@@ -2648,6 +2648,13 @@ export interface components {
             status: components["schemas"]["RunStatus"];
             /** Format: uuid */
             triggered_by: string;
+        };
+        RunListResponse: {
+            has_more: boolean;
+            limit: number;
+            offset: number;
+            runs: components["schemas"]["Run"][];
+            total: number;
         };
         RunPartition: {
             attempts: number;
@@ -8499,6 +8506,10 @@ export interface operations {
                 offset?: number;
                 /** @description Whether to hydrate full RunPartition rows on each returned run (default true). Pass false to return empty partitions arrays alongside partitions_total and partitions_completed. */
                 include_partitions?: boolean;
+                /** @description Inclusive lower bound UTC timestamp on started_at (RFC 3339) */
+                from?: string;
+                /** @description Inclusive upper bound UTC timestamp on started_at (RFC 3339) */
+                to?: string;
             };
             header?: never;
             path?: never;
@@ -8512,7 +8523,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Run"][];
+                    "application/json": components["schemas"]["RunListResponse"];
+                };
+            };
+            /** @description Invalid query parameter or date range (from > to) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Unauthorized */
@@ -8558,7 +8578,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Validation error */
+            /** @description Malformed query parameter (invalid UUID, RFC 3339 timestamp, boolean, or integer) */
             422: {
                 headers: {
                     [name: string]: unknown;

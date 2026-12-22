@@ -4330,6 +4330,39 @@
         ],
         "type": "object"
       },
+      "RunListResponse": {
+        "properties": {
+          "has_more": {
+            "type": "boolean"
+          },
+          "limit": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/Run"
+            },
+            "type": "array"
+          },
+          "total": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "runs",
+          "total",
+          "limit",
+          "offset",
+          "has_more"
+        ],
+        "type": "object"
+      },
       "RunPartition": {
         "properties": {
           "attempts": {
@@ -12209,6 +12242,26 @@
               "default": true,
               "type": "boolean"
             }
+          },
+          {
+            "description": "Inclusive lower bound UTC timestamp on started_at (RFC 3339)",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inclusive upper bound UTC timestamp on started_at (RFC 3339)",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -12216,14 +12269,21 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/Run"
-                  },
-                  "type": "array"
+                  "$ref": "#/components/schemas/RunListResponse"
                 }
               }
             },
             "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid query parameter or date range (from > to)"
           },
           "401": {
             "content": {
@@ -12276,7 +12336,7 @@
                 }
               }
             },
-            "description": "Validation error"
+            "description": "Malformed query parameter (invalid UUID, RFC 3339 timestamp, boolean, or integer)"
           }
         },
         "security": [
@@ -12284,7 +12344,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List historical and active pipeline runs sorted newest first with optional filters",
+        "summary": "List historical and active pipeline runs sorted newest first with optional filters and pagination metadata",
         "tags": [
           "runs"
         ]

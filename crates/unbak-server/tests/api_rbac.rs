@@ -3111,7 +3111,11 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
     let (st, all_runs) =
         send_json(&h.app, Method::GET, "/api/runs", Some(&h.viewer_tok), None).await;
     assert_eq!(st, StatusCode::OK);
-    let runs_arr = all_runs.as_array().expect("runs array");
+    assert_eq!(all_runs["total"].as_u64(), Some(2));
+    assert_eq!(all_runs["limit"].as_u64(), Some(50));
+    assert_eq!(all_runs["offset"].as_u64(), Some(0));
+    assert_eq!(all_runs["has_more"].as_bool(), Some(false));
+    let runs_arr = all_runs["runs"].as_array().expect("runs array");
     assert_eq!(runs_arr.len(), 2);
     // Newest first (run_2 was started after run_1).
     let ids: Vec<&str> = runs_arr
@@ -3137,7 +3141,9 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let pipe_a_arr = pipe_a_runs.as_array().expect("pipe_a runs");
+    assert_eq!(pipe_a_runs["total"].as_u64(), Some(1));
+    assert_eq!(pipe_a_runs["has_more"].as_bool(), Some(false));
+    let pipe_a_arr = pipe_a_runs["runs"].as_array().expect("pipe_a runs");
     assert_eq!(pipe_a_arr.len(), 1);
     assert_eq!(pipe_a_arr[0]["id"].as_str(), Some(run_1_id.as_str()));
 
@@ -3151,7 +3157,9 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let failed_arr = failed_runs.as_array().expect("failed runs");
+    assert_eq!(failed_runs["total"].as_u64(), Some(1));
+    assert_eq!(failed_runs["has_more"].as_bool(), Some(false));
+    let failed_arr = failed_runs["runs"].as_array().expect("failed runs");
     assert_eq!(failed_arr.len(), 1);
     assert_eq!(failed_arr[0]["id"].as_str(), Some(run_2_id.as_str()));
     assert_eq!(
@@ -3163,7 +3171,8 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
         Some("sink write timeout after 30s")
     );
 
-    // Pagination: limit=1 & offset=1 returns the second item.
+    // Pagination: limit=1 & offset=0 reports has_more=true; offset=1 reports has_more=false;
+    // out-of-range offset returns empty runs with has_more=false and accurate total.
     let (st, page_1) = send_json(
         &h.app,
         Method::GET,
@@ -3182,13 +3191,114 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
     )
     .await;
     assert_eq!(st2, StatusCode::OK);
-    assert_eq!(page_1.as_array().expect("page 1").len(), 1);
-    assert_eq!(page_2.as_array().expect("page 2").len(), 1);
+    assert_eq!(page_1["total"].as_u64(), Some(2));
+    assert_eq!(page_1["limit"].as_u64(), Some(1));
+    assert_eq!(page_1["offset"].as_u64(), Some(0));
+    assert_eq!(page_1["has_more"].as_bool(), Some(true));
+    assert_eq!(page_1["runs"].as_array().expect("page 1").len(), 1);
+
+    assert_eq!(page_2["total"].as_u64(), Some(2));
+    assert_eq!(page_2["limit"].as_u64(), Some(1));
+    assert_eq!(page_2["offset"].as_u64(), Some(1));
+    assert_eq!(page_2["has_more"].as_bool(), Some(false));
+    assert_eq!(page_2["runs"].as_array().expect("page 2").len(), 1);
     assert_ne!(
-        page_1[0]["id"].as_str(),
-        page_2[0]["id"].as_str(),
+        page_1["runs"][0]["id"].as_str(),
+        page_2["runs"][0]["id"].as_str(),
         "offset=1 must return the next run"
     );
+
+    let (st_oob, page_oob) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?limit=1&offset=99",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_oob, StatusCode::OK);
+    assert_eq!(page_oob["total"].as_u64(), Some(2));
+    assert_eq!(page_oob["offset"].as_u64(), Some(99));
+    assert_eq!(page_oob["has_more"].as_bool(), Some(false));
+    assert_eq!(page_oob["runs"].as_array().expect("oob runs").len(), 0);
+
+    // Inclusive UTC date-range filters (`from` / `to`) on `started_at`.
+    let (st, inclusive_all) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs?from={started_1}&to={started_0}"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(inclusive_all["total"].as_u64(), Some(2));
+    assert_eq!(inclusive_all["runs"].as_array().map(Vec::len), Some(2));
+
+    let (st, future_only) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?from=2099-01-01T00:00:00Z",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(future_only["total"].as_u64(), Some(0));
+    assert_eq!(future_only["has_more"].as_bool(), Some(false));
+    assert_eq!(future_only["runs"].as_array().map(Vec::len), Some(0));
+
+    let (st, past_only) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?to=2000-01-01T00:00:00Z",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(past_only["total"].as_u64(), Some(0));
+    assert_eq!(past_only["runs"].as_array().map(Vec::len), Some(0));
+
+    // Inverted date range (`from > to`) must fail with 400 Bad Request, even for an unknown pipeline.
+    let (st, bad_range) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?from=2026-12-15T00:00:00Z&to=2026-12-01T00:00:00Z",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(
+        bad_range["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("from")),
+        "400 error should mention from/to constraint: {bad_range}"
+    );
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        &format!(
+            "/api/runs?pipeline_id={}&from=2026-12-15T00:00:00Z&to=2026-12-01T00:00:00Z",
+            Uuid::new_v4()
+        ),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Malformed RFC 3339 timestamp must fail with 422 Unprocessable Entity.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?from=not-a-timestamp",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
 
     // Viewer cannot re-run a failed pipeline (403); operator can re-run and original run stays immutable.
     let (st, _) = send_json(
@@ -3268,7 +3378,7 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let rerun_entry = runs_after_hostile
+    let rerun_entry = runs_after_hostile["runs"]
         .as_array()
         .expect("failed runs array")
         .iter()
@@ -3312,8 +3422,9 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let slim_arr = slim_runs.as_array().expect("slim runs array");
+    let slim_arr = slim_runs["runs"].as_array().expect("slim runs array");
     assert!(!slim_arr.is_empty());
+    assert_eq!(slim_runs["total"].as_u64(), Some(slim_arr.len() as u64));
     for run in slim_arr {
         assert_eq!(
             run["partitions"].as_array().map(Vec::len),
@@ -3340,7 +3451,7 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let full_arr = full_runs.as_array().expect("full runs array");
+    let full_arr = full_runs["runs"].as_array().expect("full runs array");
     assert_eq!(full_arr.len(), slim_arr.len());
     for run in full_arr {
         let total = run["partitions_total"].as_u64().expect("partitions_total");

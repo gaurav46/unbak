@@ -219,8 +219,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres
   `FOR UPDATE SKIP LOCKED`), heartbeat renewal, expired-lease reclaim, and idempotent completion.
   - `GET /api/runs` (`catalog:read`) lists persisted runs ordered by `started_at DESC, id DESC` with
-    optional `pipeline_id` and `status` filters and clamped pagination (`limit` default `50` / max
-    `500`, `offset` default `0`).
+    optional `pipeline_id`, `status`, and inclusive UTC `from`/`to` (`started_at`) filters, clamped
+    pagination (`limit` default `50` / max `500`, `offset` default `0`), and pagination metadata
+    (`RunListResponse`: `runs`, `total`, `limit`, `offset`, `has_more`).
   - `RunPartition.error_detail` is sanitized and bounded on persistence via
     [`store::sanitize_error_detail`] (stripping control characters, scrubbing URI userinfo,
     `Bearer`/`Basic` tokens, `unbak_tok_`/`unbak_pqt_` tokens, and credential key-value pairs, and

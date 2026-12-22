@@ -37,9 +37,9 @@ use crate::models::{
     ProbeStepResult, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
     RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
     RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
-    Run, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
-    StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
+    Run, RunListResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange,
+    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord,
+    SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
     UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
@@ -659,6 +659,24 @@ pub struct RunListParams {
     pub offset: Option<usize>,
     /// Whether to hydrate full [`RunPartition`] rows on each returned run (default: `true`).
     pub include_partitions: Option<bool>,
+    /// Optional inclusive lower bound on `started_at` (UTC timestamp).
+    pub from: Option<Timestamp>,
+    /// Optional inclusive upper bound on `started_at` (UTC timestamp).
+    pub to: Option<Timestamp>,
+}
+
+impl RunListParams {
+    /// Validate filter invariants (such as `from <= to`) and return a normalized copy.
+    pub fn normalized(&self) -> Result<Self> {
+        if let (Some(from), Some(to)) = (self.from, self.to)
+            && from > to
+        {
+            return Err(ServerError::BadRequest(
+                "`from` timestamp must be less than or equal to `to` timestamp".to_owned(),
+            ));
+        }
+        Ok(*self)
+    }
 }
 
 /// Default number of schema changes returned by `GET /api/schema-changes` when `limit` is omitted.
@@ -1189,7 +1207,7 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<Run>;
 
     /// List pipeline runs sorted by `started_at` descending with optional filters and pagination.
-    async fn list_runs(&self, params: RunListParams) -> Result<Vec<Run>>;
+    async fn list_runs(&self, params: RunListParams) -> Result<RunListResponse>;
 
     /// Fetch a run with its current partition states.
     async fn get_run(&self, run_id: Uuid) -> Result<Run>;
