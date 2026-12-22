@@ -4,7 +4,7 @@
 
 | Workflow | Trigger | What it does | Active now? |
 |---|---|---|---|
-| `ci.yml` · **detect** | PR, push to `main`, merge queue | Finds which parts exist (`Cargo.toml`, `fuzz/`, `ui/`) and discovers `fuzz/Cargo.toml` targets so CI stays green on a docs-only tree | Yes |
+| `ci.yml` · **detect** | PR, push to `main`, merge queue | Finds which parts exist (`Cargo.toml`, `fuzz/`, `ui/`), discovers `fuzz/Cargo.toml` targets so CI stays green on a docs-only tree, and selects `GPXMacbookProMax` (macOS ARM64) when online, idle, and trusted, falling back to `ubuntu-latest` otherwise | Yes |
 | `ci.yml` · **rust** | same | `cargo fmt --check`, `clippy -D warnings` (root and `fuzz/`), `cargo test`, `cargo doc -D warnings` (all `--locked`, pinned to Rust `1.100.1`) | Yes |
 | `ci.yml` · **integration-smoke** | same | Docker-backed `#[ignore]` tests named `smoke_*` (factory smoke set, ClickHouse round-trip); reuses the shared `rust-workspace` `Swatinem/rust-cache` from **rust** (`save-if: false`) and caches `~/.cache/unbak-testdata/p0` keyed on `testdata/factory/**` | Yes |
 | `ci.yml` · **deny** | same | `cargo-deny` (root and `fuzz/`): licence allow-list (no GPL/AGPL), RustSec advisories, banned crates (`openssl`), crates.io only | Yes |
@@ -57,6 +57,24 @@ All workflows default to top-level `permissions: contents: read` (granting narro
 permissions only where needed, such as SARIF upload in `scorecard.yml` and `codeql.yml` or
 publishing in `release.yml`), check out with `persist-credentials: false`, and pass untrusted
 values (PR titles, SHAs) through `env`, never interpolated into scripts.
+
+**Self-hosted runner routing and fallback.** The `detect` job always runs on `ubuntu-latest` and
+invokes `.github/scripts/select_runner.py` to check whether the `GPXMacbookProMax` macOS ARM64
+self-hosted runner is `online` and not `busy` (for trusted non-fork events only). It fails open to
+`"ubuntu-latest"` whenever the event is a fork PR, `RUNNER_CHECK_TOKEN` is unset, the runner is
+offline or busy, or the GitHub API request fails — so CI never hangs waiting for an unavailable
+runner.
+
+- **Dynamic (`GPXMacbookProMax` when available, else `ubuntu-latest`)**: `rust`, `ui`, `helm`,
+  `workflows`, `deploy-scripts`, `dco`, `internal-terms`.
+- **Always `ubuntu-latest`**: `detect` (performs runner selection), `docs` (`lycheeverse/lychee-action`
+  downloads a Linux binary and uses GNU `install` flags), `deny` (`EmbarkStudios/cargo-deny-action`
+  is a Linux-only Docker container action), `fuzz-smoke-target` (`--target x86_64-unknown-linux-gnu`),
+  `fuzz-smoke`, `integration-smoke`, `compose`, and `containers` (Docker-backed jobs).
+- **Security on a public repo**: `select_runner.py` always routes fork PRs to `ubuntu-latest` and
+  `ci.yml` withholds `RUNNER_CHECK_TOKEN` from them, but a fork PR can edit workflow files itself.
+  Keep **Require approval for all outside collaborators** enabled under **Settings → Actions →
+  General → Fork pull request workflows**.
 
 ## Pre-PR verification commands
 
@@ -157,10 +175,16 @@ Do these in **Settings** on GitHub; they can't be committed.
 3. **Secret** `INTERNAL_TERMS_REGEX`: an extended regex (case-insensitive) of internal company,
    product, customer and host names that must never appear in the repo. It is stored as a secret so
    the list itself stays private.
+   **Secret** `RUNNER_CHECK_TOKEN`: a fine-grained personal access token scoped to this repository
+   with **Administration: Read** permission only (the built-in `GITHUB_TOKEN` cannot read
+   `/actions/runners`). When unset, CI automatically falls back to `ubuntu-latest`. If a second
+   macOS ARM64 runner is ever registered, add a custom `GPXMacbookProMax` label to target it
+   specifically (`select_runner.py` forwards all labels returned for the matched runner).
 4. **Variables**: `ENABLE_CODE_SCANNING=true` once the repo is public (or has GitHub Code
    Security), and `ENFORCE_DCO=true` when external contributions open.
 5. **Actions**: allow only GitHub-authored and verified-creator actions plus the ones used here, and
-   set the default `GITHUB_TOKEN` to read-only. Require approval to run workflows for first-time contributors.
+   set the default `GITHUB_TOKEN` to read-only. Require approval to run workflows for all outside
+   collaborators (essential while a self-hosted runner is attached to a public repository).
 6. **Visibility**: keep the repository public. On a private repository Actions uses the owner's
    metered minutes; once they run out every job fails within seconds with zero steps and the
    annotation "The job was not started because recent account payments have failed or your

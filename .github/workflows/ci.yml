@@ -32,6 +32,7 @@ jobs:
       fuzz: ${{ steps.d.outputs.fuzz }}
       fuzz_targets: ${{ steps.d.outputs.fuzz_targets }}
       ui: ${{ steps.d.outputs.ui }}
+      runner: ${{ steps.runner.outputs.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,12 +55,22 @@ jobs:
           )
           echo "fuzz_targets=$fuzz_targets" >> "$GITHUB_OUTPUT"
           echo "ui=$([ -f ui/package.json ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Select CI runner
+        id: runner
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          RUNNER_NAME: GPXMacbookProMax
+          FALLBACK_RUNNER: ubuntu-latest
+          IS_TRUSTED_EVENT: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          RUNNER_CHECK_TOKEN: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.RUNNER_CHECK_TOKEN || '' }}
+        run: python3 .github/scripts/select_runner.py
 
   rust:
     name: Rust · fmt, clippy, test, doc
     needs: detect
     if: needs.detect.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(needs.detect.outputs.runner) }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,6 +132,7 @@ jobs:
     name: cargo-deny · licences, advisories, bans, sources
     needs: detect
     if: needs.detect.outputs.rust == 'true'
+    # Kept on ubuntu-latest: EmbarkStudios/cargo-deny-action is a Docker container action (Linux-only).
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -207,7 +219,7 @@ jobs:
     name: UI · lint, typecheck, test, build, e2e
     needs: detect
     if: needs.detect.outputs.ui == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(needs.detect.outputs.runner) }}
     timeout-minutes: 20
     defaults:
       run:
@@ -241,13 +253,16 @@ jobs:
         id: playwright-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/ms-playwright
+          path: ${{ runner.os == 'macOS' && '~/Library/Caches/ms-playwright' || '~/.cache/ms-playwright' }}
           key: ${{ runner.os }}-playwright-chromium-${{ steps.playwright-version.outputs.version }}
       - name: Install Playwright Chromium
-        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        if: steps.playwright-cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
         run: npx playwright install --with-deps chromium
+      - name: Install Playwright Chromium (non-Linux)
+        if: steps.playwright-cache.outputs.cache-hit != 'true' && runner.os != 'Linux'
+        run: npx playwright install chromium
       - name: Install Playwright Chromium OS dependencies
-        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        if: steps.playwright-cache.outputs.cache-hit == 'true' && runner.os == 'Linux'
         run: npx playwright install-deps chromium
       - name: Run Playwright E2E suite
         run: npm run test:e2e
@@ -260,6 +275,7 @@ jobs:
 
   docs:
     name: Docs · deck up to date, links
+    # Kept on ubuntu-latest: lycheeverse/lychee-action downloads a Linux binary and uses GNU install flags.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -281,7 +297,8 @@ jobs:
 
   helm:
     name: Helm · lint and render contract
-    runs-on: ubuntu-latest
+    needs: detect
+    runs-on: ${{ fromJSON(needs.detect.outputs.runner) }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -293,13 +310,18 @@ jobs:
       - name: Verify Helm chart render and CLI contract
         run: |
           if ! python3 -c "import yaml" 2>/dev/null; then
-            sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml
+            if [ "${RUNNER_OS:-Linux}" = "Linux" ]; then
+              sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml
+            else
+              python3 -m pip install --user --break-system-packages PyYAML 2>/dev/null || python3 -m pip install --user PyYAML
+            fi
           fi
           python3 deploy/helm/verify_render.py
 
   workflows:
     name: Workflows · timeout policy
-    runs-on: ubuntu-latest
+    needs: detect
+    runs-on: ${{ fromJSON(needs.detect.outputs.runner) }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -308,7 +330,11 @@ jobs:
       - name: Verify workflow policies
         run: |
           if ! python3 -c "import yaml" 2>/dev/null; then
-            sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml
+            if [ "${RUNNER_OS:-Linux}" = "Linux" ]; then
+              sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml
+            else
+              python3 -m pip install --user --break-system-packages PyYAML 2>/dev/null || python3 -m pip install --user PyYAML
+            fi
           fi
           python3 .github/scripts/check_workflow_timeouts.py
           python3 .github/scripts/check_workflow_pins.py
@@ -339,7 +365,8 @@ jobs:
 
   deploy-scripts:
     name: Deploy scripts · Python unit tests
-    runs-on: ubuntu-latest
+    needs: detect
+    runs-on: ${{ fromJSON(needs.detect.outputs.runner) }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -375,9 +402,10 @@ jobs:
 
   dco:
     name: DCO sign-off
+    needs: detect
     # Enforced once the repository is public (set repository variable ENFORCE_DCO=true).
     if: github.event_name == 'pull_request' && vars.ENFORCE_DCO == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(needs.detect.outputs.runner) }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -414,10 +442,11 @@ jobs:
 
   internal-terms:
     name: No internal names
+    needs: detect
     # The pattern lives in a secret so the list itself is never published. Fork PRs can't read
     # secrets, so maintainers re-run it on merge (push to main).
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(needs.detect.outputs.runner) }}
     timeout-minutes: 5
     env:
       TERMS: ${{ secrets.INTERNAL_TERMS_REGEX }}
