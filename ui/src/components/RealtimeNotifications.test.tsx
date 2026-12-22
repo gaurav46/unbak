@@ -70,6 +70,7 @@ function RealtimeTestProviders({
     resumeToast: vi.fn(),
     setPersistToasts: vi.fn(),
     clearFeed: vi.fn(),
+    retryConnection: vi.fn(),
     ...actionOverrides,
   };
   const feedValue: RealtimeFeedContextValue = {
@@ -155,6 +156,19 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
       unexpectedCopy: [/Connected and listening for live updates/i, /Direct WS/i],
     },
     {
+      state: 'blocked',
+      transport: 'shared-worker',
+      badgeLabel: 'Sync blocked',
+      subheader: 'Live Sync · Blocked',
+      tooltipTransport: 'SharedWorker WS',
+      expectedCopy: [
+        /Live sync blocked by origin policy/i,
+        /REST actions still work, but real-time updates were rejected\. Check your server allowed origins or reverse-proxy Host header\./i,
+        /REST API reachable/i,
+      ],
+      unexpectedCopy: [/Connected and listening for live updates/i, /SharedWorker WS/i],
+    },
+    {
       state: 'disconnected',
       transport: 'shared-worker',
       badgeLabel: 'Offline',
@@ -197,6 +211,48 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
       }
     },
   );
+
+  it('invokes retryConnection when clicking Retry connection in the blocked popover', async () => {
+    const user = userEvent.setup();
+    const retryConnection = vi.fn();
+
+    render(
+      <RealtimeTestProviders
+        connectionState="blocked"
+        transportKind="shared-worker"
+        actionOverrides={{ retryConnection }}
+      >
+        <RealtimeHeaderControls onNavigate={vi.fn()} />
+      </RealtimeTestProviders>,
+    );
+
+    const badge = screen.getByRole('group', { name: 'Live sync status: blocked' });
+    expect(badge).toHaveTextContent('Sync blocked');
+
+    await user.click(screen.getByRole('button', { name: /^live notifications$/i }));
+    const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+    const retryButton = within(dialog).getByRole('button', { name: /retry connection/i });
+    await user.click(retryButton);
+
+    expect(retryConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it('aligns the Live Activity popover to the left edge when controls sit near the left side of the viewport', async () => {
+    const user = userEvent.setup();
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockReturnValue(new DOMRect(112, 64, 140, 32));
+
+    try {
+      renderHeaderControls('blocked', 'shared-worker');
+      await user.click(screen.getByRole('button', { name: /^live notifications$/i }));
+      const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+      expect(dialog.className).toContain('sm:left-0');
+      expect(dialog.className).toContain('sm:right-auto');
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
 });
 
 describe('RealtimeHeaderControls keyboard focus and dismissal', () => {

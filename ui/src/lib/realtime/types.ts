@@ -3,7 +3,8 @@ import type { RealtimeEvent, UserProfile } from '../../api/types';
 /** Terminal WebSocket close code emitted by `unbak-server` on auth failure or revocation. */
 export const WS_CLOSE_UNAUTHORIZED = 4401;
 
-export type RealtimeConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
+export type RealtimeConnectionState =
+  'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'blocked';
 
 export type RealtimeTransportKind = 'shared-worker' | 'direct-ws' | 'mock-bus';
 
@@ -28,6 +29,7 @@ export type TabToWorkerMessage =
       token: string;
       sessionKey: string;
     }
+  | { type: 'retry' }
   | { type: 'disconnect' }
   | { type: 'port_closing' }
   | { type: 'port_pong' };

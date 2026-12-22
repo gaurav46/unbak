@@ -55,8 +55,8 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   private handleReset = (): void => {
-    this.setState({ hasError: false, isChunkLoad: false });
     this.props.onReset?.();
+    this.setState({ hasError: false, isChunkLoad: false });
   };
 
   override render(): ReactNode {
@@ -73,43 +73,50 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     } = this.props;
 
     const effectiveDescription = this.state.isChunkLoad
-      ? 'A console view could not be loaded. This can happen after a brief network interruption or an updated deployment. Your session is still active.'
+      ? 'This view could not be loaded after a brief network interruption. Your session is still active. Click Try again to reload this screen in place, or choose another screen from the navigation rail.'
       : description;
+
+    const reloadWarning = this.state.isChunkLoad
+      ? 'Still not loading after a recent deployment? Reloading the console clears your active session and requires signing in again.'
+      : 'Reloading the console clears your active session and requires signing in again.';
 
     const Heading = fullScreen ? 'h1' : 'h2';
 
     const card = (
-      <div
+      <section
         role="alert"
         className="w-full max-w-xl rounded-xl border border-rose-200 bg-rose-50 p-6 text-rose-900"
       >
-        <div className="flex items-start gap-3">
+        <div className="flex items-start gap-3.5">
           <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-rose-600" aria-hidden="true" />
           <div className="min-w-0 flex-1 space-y-2">
             <Heading className="text-base font-semibold text-rose-900">{title}</Heading>
             <p className="text-sm text-rose-700 leading-relaxed">{effectiveDescription}</p>
-            <div className="flex flex-wrap items-center gap-2.5 pt-2">
+            <div className="pt-2">
               <OutlinedButton
                 tone="danger"
                 onClick={this.handleReset}
-                className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors"
+                className="inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold transition-colors"
               >
                 <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{resetLabel}</span>
               </OutlinedButton>
-              {(showReload || this.state.isChunkLoad) && (
-                <OutlinedButton
-                  tone="neutral"
-                  onClick={() => window.location.reload()}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors"
-                >
-                  Reload console
-                </OutlinedButton>
-              )}
             </div>
           </div>
         </div>
-      </div>
+        {(showReload || this.state.isChunkLoad) && (
+          <div className="mt-5 flex flex-col gap-3 border-t border-rose-200 pt-4 sm:flex-row sm:items-center sm:justify-between">
+            <p className="text-xs leading-relaxed text-rose-700">{reloadWarning}</p>
+            <OutlinedButton
+              tone="neutral"
+              onClick={() => window.location.reload()}
+              className="shrink-0 inline-flex items-center justify-center rounded-full px-4 py-2 text-xs font-semibold transition-colors"
+            >
+              Reload &amp; sign in again
+            </OutlinedButton>
+          </div>
+        )}
+      </section>
     );
 
     if (fullScreen) {
@@ -120,6 +127,6 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       );
     }
 
-    return <div className="py-8 flex items-center justify-center">{card}</div>;
+    return <div className="min-h-[50vh] py-8 flex items-center justify-center">{card}</div>;
   }
 }

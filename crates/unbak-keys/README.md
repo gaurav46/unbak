@@ -34,4 +34,4 @@ Envelope-encrypted key/secret management and NIST post-quantum cryptography for 
 
 ## Owner
 
-Governance agent role (`.claude/agents/governance.md`).
+`control-plane` agent (see `.claude/agents/control-plane.md`).

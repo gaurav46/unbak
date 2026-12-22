@@ -1,10 +1,11 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ScreenLoadingFallback } from './components/ScreenLoadingFallback';
 import { LiveAnnouncerProvider, useLiveAnnounce } from './context/LiveAnnouncerContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { SessionProvider, useSession, type Session } from './context/SessionContext';
+import { lazyWithRetry } from './lib/lazyWithRetry';
 import { clearAllPolicyDrafts } from './lib/policyDraftStorage';
 import { queryRetryDelay, shouldRetryQuery } from './lib/queryRetry';
 import { resolveInitialRoute, serializeRoute, type AppRoute } from './lib/router';
@@ -13,8 +14,9 @@ import { getScreenMeta, type ScreenId } from './lib/screenMeta';
 import { useDocumentTitle } from './lib/useDocumentTitle';
 import { LoginScreen } from './screens/LoginScreen';
 
-const AuthenticatedWorkspace = lazy(() =>
-  import('./AuthenticatedWorkspace').then((m) => ({ default: m.AuthenticatedWorkspace })),
+const AuthenticatedWorkspace = lazyWithRetry(
+  () => import('./AuthenticatedWorkspace').then((m) => ({ default: m.AuthenticatedWorkspace })),
+  { id: 'workspace' },
 );
 
 export interface AppProps {
@@ -108,6 +110,12 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
     prevViewRef.current = currentView;
   }, [announce, currentView, user, activeNav.label]);
 
+  useEffect(() => {
+    return () => {
+      AuthenticatedWorkspace.resetIfFailed();
+    };
+  }, [nextUserId]);
+
   if (!user) {
     return <LoginScreen />;
   }
@@ -117,6 +125,9 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
       key={user.id}
       title="Unable to load workspace."
       description="Your session is still active. Click Try again to reload the console."
+      onReset={() => {
+        AuthenticatedWorkspace.reset();
+      }}
     >
       <Suspense fallback={<ScreenLoadingFallback />}>
         <AuthenticatedWorkspace

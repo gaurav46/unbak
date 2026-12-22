@@ -35,6 +35,8 @@ export interface ModalDialogProps {
   labelledBy: string;
   describedBy?: string;
   initialFocusRef?: RefObject<HTMLElement | null>;
+  /** Optional fallback element to focus on close when the original trigger has unmounted. */
+  returnFocusRef?: RefObject<HTMLElement | null>;
   preventClose?: boolean;
   restoreFocusRef?: RefObject<boolean>;
   backdropClassName?: string;
@@ -58,6 +60,7 @@ export function ModalDialog({
   labelledBy,
   describedBy,
   initialFocusRef,
+  returnFocusRef,
   preventClose = false,
   restoreFocusRef,
   backdropClassName = DEFAULT_BACKDROP_CLASS,
@@ -69,20 +72,23 @@ export function ModalDialog({
   const onCloseRef = useRef(onClose);
   const preventCloseRef = useRef(preventClose);
   const initialFocusRefRef = useRef(initialFocusRef);
+  const returnFocusRefRef = useRef(returnFocusRef);
   const restoreFocusRefRef = useRef(restoreFocusRef);
 
   useEffect(() => {
     onCloseRef.current = onClose;
     preventCloseRef.current = preventClose;
     initialFocusRefRef.current = initialFocusRef;
+    returnFocusRefRef.current = returnFocusRef;
     restoreFocusRefRef.current = restoreFocusRef;
-  }, [onClose, preventClose, initialFocusRef, restoreFocusRef]);
+  }, [onClose, preventClose, initialFocusRef, returnFocusRef, restoreFocusRef]);
 
   useEffect(() => {
     if (!open) return;
 
+    const active = document.activeElement;
     previousFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      active instanceof HTMLElement && active !== document.body ? active : null;
     if (restoreFocusRefRef.current) {
       restoreFocusRefRef.current.current = true;
     }
@@ -100,7 +106,7 @@ export function ModalDialog({
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        if (!preventCloseRef.current) {
+        if (!event.defaultPrevented && !preventCloseRef.current) {
           event.preventDefault();
           if (restoreFocusRefRef.current) {
             restoreFocusRefRef.current.current = true;
@@ -143,8 +149,22 @@ export function ModalDialog({
       const shouldRestore = restoreFocusRefRef.current ? restoreFocusRefRef.current.current : true;
       if (shouldRestore) {
         const prev = previousFocusRef.current;
-        if (prev && prev.isConnected) {
+        if (
+          prev &&
+          prev !== document.body &&
+          prev.isConnected &&
+          !('disabled' in prev && (prev as HTMLButtonElement).disabled)
+        ) {
           prev.focus();
+        } else {
+          const fallback = returnFocusRefRef.current?.current ?? null;
+          if (
+            fallback &&
+            fallback.isConnected &&
+            !('disabled' in fallback && (fallback as HTMLButtonElement).disabled)
+          ) {
+            fallback.focus();
+          }
         }
       }
       previousFocusRef.current = null;
