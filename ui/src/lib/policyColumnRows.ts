@@ -53,10 +53,13 @@ export function filterColumnRows<T extends ColumnRowView>(
   actFilter: ActionFilterValue,
   tableQuery = '',
   includedTablesOnly = false,
+  atRiskOnly = false,
+  isRowAtRisk?: (row: T) => boolean,
 ): T[] {
   const term = nameQuery.trim().toLowerCase();
   const tableTerm = tableQuery.trim().toLowerCase();
   return candidateRows.filter((r) => {
+    if (atRiskOnly && isRowAtRisk && !isRowAtRisk(r)) return false;
     if (includedTablesOnly && r.tableIncluded === false) return false;
     if (tableTerm && !(r.tableKey ?? '').toLowerCase().includes(tableTerm)) return false;
     if (term && !r.name.toLowerCase().includes(term)) return false;

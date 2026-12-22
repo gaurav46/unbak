@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use unbak_server::models::{
-    AuditListResponse, AuditVerifyResponse, LoginResponse, Pipeline, Role, Run, RunStatus,
-    ScheduledTickOutcome,
+    AuditListResponse, AuditVerifyResponse, LoginResponse, Pipeline, Role, RunListResponse,
+    RunStatus, ScheduledTickOutcome,
 };
 use unbak_server::{
     AppState, EventHub, InMemoryStore, MetadataStore, NewUser, RealtimeEventKind, build_router,
@@ -499,8 +499,10 @@ async fn scheduler_starts_due_runs_skips_overlaps_writes_signed_audit_and_emits_
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let runs: Vec<Run> = serde_json::from_value(runs_body).expect("runs");
-    assert_eq!(runs.len(), 2);
+    let runs: RunListResponse = serde_json::from_value(runs_body).expect("runs");
+    assert_eq!(runs.runs.len(), 2);
+    assert_eq!(runs.total, 2);
+    assert!(!runs.has_more);
 
     // Verify hash-chained ML-DSA-65 audit log integrity and presence of scheduled start + skip entries.
     let verify: AuditVerifyResponse = fx.store.verify_audit_log().await.expect("verify audit");

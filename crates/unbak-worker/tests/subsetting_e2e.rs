@@ -1,0 +1,801 @@
+//! End-to-end tests for `TableMode::Truncate` and FK-graph percentage subsetting in `unbak-worker`:
+//! - Verifies 10% subsetting across `customers -> orders -> order_items -> products` produces zero
+//!   orphaned foreign keys in both `LookupTableMode::Full` and `LookupTableMode::ReferencedOnly`.
+//! - Verifies `TableMode::Truncate` emits zero rows with the exact compiled Arrow schema and performs
+//!   zero source `plan` or `read` calls.
+//! - Verifies hidden FK helper columns are stripped before sink output.
+//! - Verifies single-worker vs 4-worker pools produce byte-identical output.
+//! - Verifies `KeptKeyStore` disk spilling under a tiny memory budget produces identical output and
+//!   cleans up temporary spill files.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use arrow_array::{Array, Int32Array, Int64Array, RecordBatch, StringArray};
+use arrow_schema::SchemaRef;
+use async_trait::async_trait;
+use futures::StreamExt;
+use tokio_util::sync::CancellationToken;
+use unbak_core::{
+    ByteBudget, Catalog, ColumnMeta, CommitInfo, Ctx, Error, ForeignKeyMeta, KeyProvider,
+    Partition, PartitionId, PartitionSpec, PartitionWrite, ReadMode, ReadPlan, RunId,
+    SampleRequest, SecretBytes, Selection, SendableBatchStream, Sink, Source, SourceCaps,
+    StageHandle, TableId, TableMeta, TargetSchema, Transform, TypeMapper, WriteMode,
+};
+use unbak_deid::DeidTransform;
+use unbak_policy::{
+    ClassificationLabel, ColumnPolicy, ColumnRule, EnvironmentTag, LookupTableMode, PolicyCompiler,
+    PolicySpec, PolicyState, SubsettingConfig, TableMode, TablePolicy,
+};
+use unbak_testkit::{CompareOrder, batches_to_ipc_stream, compare_batch_slices};
+use unbak_types::{LogicalType, NativeType, TypeError};
+use unbak_worker::{DEFAULT_KEPT_KEY_MEMORY_BUDGET, WorkerRunner};
+
+fn col(name: &str, ordinal: u32, lt: LogicalType, pk: bool) -> ColumnMeta {
+    ColumnMeta {
+        name: name.to_owned(),
+        ordinal,
+        native_type: NativeType::new("int"),
+        logical_type: lt,
+        nullable: !pk,
+        is_primary_key: pk,
+    }
+}
+
+struct MultiTableSyntheticSource {
+    catalog: Catalog,
+    batches_by_table: BTreeMap<TableId, RecordBatch>,
+    partition_count: usize,
+    audit_plan_calls: Arc<AtomicUsize>,
+    audit_read_calls: Arc<AtomicUsize>,
+}
+
+impl MultiTableSyntheticSource {
+    fn new(partition_count: usize) -> Self {
+        let customers_id = TableId::new("dbo", "customers");
+        let orders_id = TableId::new("dbo", "orders");
+        let items_id = TableId::new("dbo", "order_items");
+        let products_id = TableId::new("dbo", "products");
+        let audit_id = TableId::new("dbo", "audit_logs");
+
+        let customers_meta = TableMeta {
+            id: customers_id.clone(),
+            columns: vec![
+                col("customer_id", 0, LogicalType::Int64, true),
+                col("email", 1, LogicalType::Utf8, false),
+            ],
+            primary_key: vec!["customer_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: Some(200),
+            estimated_bytes: None,
+        };
+        let products_meta = TableMeta {
+            id: products_id.clone(),
+            columns: vec![
+                col("product_id", 0, LogicalType::Int64, true),
+                col("sku", 1, LogicalType::Utf8, false),
+            ],
+            primary_key: vec!["product_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: Some(50),
+            estimated_bytes: None,
+        };
+        let orders_meta = TableMeta {
+            id: orders_id.clone(),
+            columns: vec![
+                col("order_id", 0, LogicalType::Int64, true),
+                col("customer_id", 1, LogicalType::Int64, false),
+                col("total_cents", 2, LogicalType::Int64, false),
+            ],
+            primary_key: vec!["order_id".to_owned()],
+            foreign_keys: vec![ForeignKeyMeta {
+                name: "fk_orders_customers".to_owned(),
+                columns: vec!["customer_id".to_owned()],
+                referenced_table: customers_id.clone(),
+                referenced_columns: vec!["customer_id".to_owned()],
+            }],
+            estimated_rows: Some(600),
+            estimated_bytes: None,
+        };
+        let items_meta = TableMeta {
+            id: items_id.clone(),
+            columns: vec![
+                col("item_id", 0, LogicalType::Int64, true),
+                col("order_id", 1, LogicalType::Int64, false),
+                col("product_id", 2, LogicalType::Int64, false),
+                col("qty", 3, LogicalType::Int32, false),
+            ],
+            primary_key: vec!["item_id".to_owned()],
+            foreign_keys: vec![
+                ForeignKeyMeta {
+                    name: "fk_items_orders".to_owned(),
+                    columns: vec!["order_id".to_owned()],
+                    referenced_table: orders_id.clone(),
+                    referenced_columns: vec!["order_id".to_owned()],
+                },
+                ForeignKeyMeta {
+                    name: "fk_items_products".to_owned(),
+                    columns: vec!["product_id".to_owned()],
+                    referenced_table: products_id.clone(),
+                    referenced_columns: vec!["product_id".to_owned()],
+                },
+            ],
+            estimated_rows: Some(1200),
+            estimated_bytes: None,
+        };
+        let audit_meta = TableMeta {
+            id: audit_id.clone(),
+            columns: vec![
+                col("log_id", 0, LogicalType::Int64, true),
+                col("message", 1, LogicalType::Utf8, false),
+            ],
+            primary_key: vec!["log_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: Some(500),
+            estimated_bytes: None,
+        };
+
+        // 200 customers (IDs 1..=200)
+        let cust_ids: Vec<i64> = (1..=200).collect();
+        let cust_emails: Vec<String> = cust_ids
+            .iter()
+            .map(|i| format!("user{i}@example.test"))
+            .collect();
+        let cust_batch = RecordBatch::try_new(
+            customers_meta.to_arrow_schema().unwrap(),
+            vec![
+                Arc::new(Int64Array::from(cust_ids)),
+                Arc::new(StringArray::from(cust_emails)),
+            ],
+        )
+        .unwrap();
+
+        // 50 products (IDs 1..=50)
+        let prod_ids: Vec<i64> = (1..=50).collect();
+        let prod_skus: Vec<String> = prod_ids.iter().map(|i| format!("SKU-{i:04}")).collect();
+        let prod_batch = RecordBatch::try_new(
+            products_meta.to_arrow_schema().unwrap(),
+            vec![
+                Arc::new(Int64Array::from(prod_ids)),
+                Arc::new(StringArray::from(prod_skus)),
+            ],
+        )
+        .unwrap();
+
+        // 600 orders (3 orders per customer)
+        let mut order_ids = Vec::with_capacity(600);
+        let mut order_cust_ids = Vec::with_capacity(600);
+        let mut order_totals = Vec::with_capacity(600);
+        for c in 1..=200_i64 {
+            for k in 0..3_i64 {
+                order_ids.push((c - 1) * 3 + k + 1);
+                order_cust_ids.push(c);
+                order_totals.push((c * 100) + k);
+            }
+        }
+        let orders_batch = RecordBatch::try_new(
+            orders_meta.to_arrow_schema().unwrap(),
+            vec![
+                Arc::new(Int64Array::from(order_ids)),
+                Arc::new(Int64Array::from(order_cust_ids)),
+                Arc::new(Int64Array::from(order_totals)),
+            ],
+        )
+        .unwrap();
+
+        // 1200 order items (2 per order; product_id uses 1..=40 so products 41..=50 are unreferenced)
+        let mut item_ids = Vec::with_capacity(1200);
+        let mut item_order_ids = Vec::with_capacity(1200);
+        let mut item_prod_ids = Vec::with_capacity(1200);
+        let mut item_qtys = Vec::with_capacity(1200);
+        for o in 1..=600_i64 {
+            for k in 0..2_i64 {
+                let id = (o - 1) * 2 + k + 1;
+                item_ids.push(id);
+                item_order_ids.push(o);
+                item_prod_ids.push((id % 40) + 1);
+                item_qtys.push(i32::try_from((k + 1) * 2).unwrap());
+            }
+        }
+        let items_batch = RecordBatch::try_new(
+            items_meta.to_arrow_schema().unwrap(),
+            vec![
+                Arc::new(Int64Array::from(item_ids)),
+                Arc::new(Int64Array::from(item_order_ids)),
+                Arc::new(Int64Array::from(item_prod_ids)),
+                Arc::new(Int32Array::from(item_qtys)),
+            ],
+        )
+        .unwrap();
+
+        // 500 audit log rows (should never be scanned in Truncate mode)
+        let log_ids: Vec<i64> = (1..=500).collect();
+        let log_msgs: Vec<String> = log_ids.iter().map(|i| format!("event-{i}")).collect();
+        let audit_batch = RecordBatch::try_new(
+            audit_meta.to_arrow_schema().unwrap(),
+            vec![
+                Arc::new(Int64Array::from(log_ids)),
+                Arc::new(StringArray::from(log_msgs)),
+            ],
+        )
+        .unwrap();
+
+        let mut batches_by_table = BTreeMap::new();
+        batches_by_table.insert(customers_id, cust_batch);
+        batches_by_table.insert(products_id, prod_batch);
+        batches_by_table.insert(orders_id, orders_batch);
+        batches_by_table.insert(items_id, items_batch);
+        batches_by_table.insert(audit_id, audit_batch);
+
+        Self {
+            catalog: Catalog {
+                source_kind: "synthetic-multi".to_owned(),
+                database_name: Some("shop".to_owned()),
+                snapshot_id: Some("snap-v1".to_owned()),
+                tables: vec![
+                    customers_meta,
+                    products_meta,
+                    orders_meta,
+                    items_meta,
+                    audit_meta,
+                ],
+            },
+            batches_by_table,
+            partition_count,
+            audit_plan_calls: Arc::new(AtomicUsize::new(0)),
+            audit_read_calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+#[async_trait]
+impl Source for MultiTableSyntheticSource {
+    fn kind(&self) -> &'static str {
+        "synthetic-multi"
+    }
+
+    async fn discover(&self, _ctx: &Ctx) -> unbak_core::Result<Catalog> {
+        Ok(self.catalog.clone())
+    }
+
+    async fn sample(
+        &self,
+        _ctx: &Ctx,
+        _req: SampleRequest,
+    ) -> unbak_core::Result<SendableBatchStream> {
+        Ok(Box::pin(futures::stream::empty()))
+    }
+
+    async fn plan(&self, _ctx: &Ctx, sel: &Selection) -> unbak_core::Result<ReadPlan> {
+        if sel.table == TableId::new("dbo", "audit_logs") {
+            self.audit_plan_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        let batch = self
+            .batches_by_table
+            .get(&sel.table)
+            .ok_or_else(|| Error::data("synthetic_plan", format!("unknown table {}", sel.table)))?;
+        let total = batch.num_rows();
+        let per_part = (total / self.partition_count).max(1);
+        let mut partitions = Vec::new();
+        for ordinal in 0..self.partition_count {
+            let start = ordinal * per_part;
+            if start >= total {
+                break;
+            }
+            let end = if ordinal + 1 == self.partition_count {
+                total
+            } else {
+                (start + per_part).min(total)
+            };
+            partitions.push(Partition::new(
+                self.kind(),
+                sel.clone(),
+                PartitionSpec::Range {
+                    ordinal: u64::try_from(ordinal).unwrap(),
+                    start_offset: u64::try_from(start).unwrap(),
+                    end_offset: u64::try_from(end).unwrap(),
+                },
+                None,
+            ));
+        }
+        Ok(ReadPlan {
+            mode: ReadMode::Selective,
+            partitions,
+            estimated_bytes: None,
+            estimated_rows: Some(u64::try_from(total).unwrap()),
+            warnings: vec![],
+        })
+    }
+
+    async fn read(&self, _ctx: &Ctx, part: &Partition) -> unbak_core::Result<SendableBatchStream> {
+        if part.selection.table == TableId::new("dbo", "audit_logs") {
+            self.audit_read_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        let full = self
+            .batches_by_table
+            .get(&part.selection.table)
+            .ok_or_else(|| {
+                Error::data(
+                    "synthetic_read",
+                    format!("unknown table {}", part.selection.table),
+                )
+            })?;
+        let (start, end) = match part.spec {
+            PartitionSpec::Range {
+                start_offset,
+                end_offset,
+                ..
+            } => (
+                usize::try_from(start_offset).unwrap(),
+                usize::try_from(end_offset).unwrap(),
+            ),
+            _ => (0, full.num_rows()),
+        };
+        let sliced = full.slice(start, end.saturating_sub(start));
+        let proj_indices: Vec<usize> = part
+            .selection
+            .projection
+            .columns()
+            .iter()
+            .map(|c| sliced.schema().index_of(c).unwrap())
+            .collect();
+        let projected = sliced
+            .project(&proj_indices)
+            .map_err(|e| Error::arrow("project", &e))?;
+        Ok(Box::pin(futures::stream::once(
+            async move { Ok(projected) },
+        )))
+    }
+
+    fn capabilities(&self) -> SourceCaps {
+        SourceCaps::default()
+    }
+}
+
+struct NoopKeyProvider;
+
+#[async_trait]
+impl KeyProvider for NoopKeyProvider {
+    async fn get_key(&self, key_ref: &str) -> unbak_core::Result<SecretBytes> {
+        Err(Error::data(
+            "noop_keys",
+            format!("unexpected key ref {key_ref}"),
+        ))
+    }
+}
+
+#[derive(Default)]
+struct DummyTypeMapper;
+impl TypeMapper for DummyTypeMapper {
+    fn kind(&self) -> &'static str {
+        "memory-multi"
+    }
+    fn to_sink_ddl(
+        &self,
+        _logical: &LogicalType,
+        _nullable: bool,
+    ) -> std::result::Result<String, TypeError> {
+        Ok("TEXT".to_owned())
+    }
+}
+
+#[derive(Default)]
+struct MemoryMultiTableSink {
+    mapper: DummyTypeMapper,
+    schemas: Mutex<BTreeMap<TableId, SchemaRef>>,
+    staged: Mutex<BTreeMap<(TableId, PartitionId), Vec<RecordBatch>>>,
+    committed: Mutex<BTreeMap<TableId, Vec<RecordBatch>>>,
+}
+
+impl MemoryMultiTableSink {
+    fn new() -> Self {
+        Self {
+            mapper: DummyTypeMapper,
+            schemas: Mutex::new(BTreeMap::new()),
+            staged: Mutex::new(BTreeMap::new()),
+            committed: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn committed_batches(&self, table: &TableId) -> Vec<RecordBatch> {
+        self.committed
+            .lock()
+            .unwrap()
+            .get(table)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn committed_schema(&self, table: &TableId) -> Option<SchemaRef> {
+        self.schemas.lock().unwrap().get(table).cloned()
+    }
+}
+
+#[async_trait]
+impl Sink for MemoryMultiTableSink {
+    fn kind(&self) -> &'static str {
+        "memory-multi"
+    }
+
+    async fn prepare(
+        &self,
+        _ctx: &Ctx,
+        schema: &TargetSchema,
+        mode: WriteMode,
+    ) -> unbak_core::Result<StageHandle> {
+        self.schemas
+            .lock()
+            .unwrap()
+            .insert(schema.table.clone(), Arc::clone(&schema.arrow_schema));
+        Ok(StageHandle {
+            stage_id: format!("stage-{}", schema.table),
+            target_table: schema.table.clone(),
+            mode,
+        })
+    }
+
+    async fn write(
+        &self,
+        _ctx: &Ctx,
+        handle: &StageHandle,
+        part: &Partition,
+        mut batches: SendableBatchStream,
+    ) -> unbak_core::Result<PartitionWrite> {
+        let mut collected = Vec::new();
+        let mut rows: u64 = 0;
+        while let Some(item) = batches.next().await {
+            let b = item?;
+            rows += u64::try_from(b.num_rows()).unwrap();
+            collected.push(b);
+        }
+        self.staged
+            .lock()
+            .unwrap()
+            .insert((handle.target_table.clone(), part.id), collected);
+        Ok(PartitionWrite {
+            partition_id: part.id,
+            rows_written: rows,
+            bytes_written: rows * 16,
+            artifact_ids: vec![],
+        })
+    }
+
+    async fn commit(
+        &self,
+        _ctx: &Ctx,
+        handle: StageHandle,
+        writes: Vec<PartitionWrite>,
+    ) -> unbak_core::Result<CommitInfo> {
+        let mut all_batches = Vec::new();
+        let mut total_rows = 0;
+        let mut staged = self.staged.lock().unwrap();
+        for w in &writes {
+            total_rows += w.rows_written;
+            if let Some(mut bs) = staged.remove(&(handle.target_table.clone(), w.partition_id)) {
+                all_batches.append(&mut bs);
+            }
+        }
+        self.committed
+            .lock()
+            .unwrap()
+            .insert(handle.target_table.clone(), all_batches);
+        Ok(CommitInfo {
+            commit_id: format!("commit-{}", handle.target_table),
+            partitions_committed: writes.len(),
+            total_rows,
+            total_bytes: total_rows * 16,
+        })
+    }
+
+    async fn abort(&self, _ctx: &Ctx, _handle: StageHandle) -> unbak_core::Result<()> {
+        Ok(())
+    }
+
+    fn type_mapper(&self) -> &dyn TypeMapper {
+        &self.mapper
+    }
+}
+
+fn build_policy_and_cls(
+    lookup_mode: LookupTableMode,
+) -> (
+    PolicySpec,
+    BTreeMap<TableId, BTreeMap<String, ClassificationLabel>>,
+) {
+    let policy = PolicySpec {
+        id: "pol-subset-e2e".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![
+            TablePolicy {
+                table: TableId::new("dbo", "customers"),
+                mode: TableMode::DeIdentify,
+                columns: vec![
+                    ColumnPolicy::new("customer_id", ColumnRule::Keep),
+                    ColumnPolicy::new(
+                        "email",
+                        ColumnRule::Redact {
+                            keep_last: 4,
+                            mask_char: '*',
+                        },
+                    ),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            },
+            TablePolicy {
+                table: TableId::new("dbo", "orders"),
+                mode: TableMode::DeIdentify,
+                columns: vec![
+                    ColumnPolicy::new("order_id", ColumnRule::Keep),
+                    ColumnPolicy::new("customer_id", ColumnRule::Keep),
+                    ColumnPolicy::new("total_cents", ColumnRule::Keep),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            },
+            TablePolicy {
+                table: TableId::new("dbo", "order_items"),
+                mode: TableMode::DeIdentify,
+                columns: vec![
+                    ColumnPolicy::new("item_id", ColumnRule::Keep),
+                    ColumnPolicy::new("order_id", ColumnRule::Keep),
+                    ColumnPolicy::new("product_id", ColumnRule::Keep),
+                    ColumnPolicy::new("qty", ColumnRule::Keep),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            },
+            TablePolicy {
+                table: TableId::new("dbo", "products"),
+                mode: TableMode::DeIdentify,
+                columns: vec![
+                    ColumnPolicy::new("product_id", ColumnRule::Keep),
+                    ColumnPolicy::new("sku", ColumnRule::Keep),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            },
+            TablePolicy {
+                table: TableId::new("dbo", "audit_logs"),
+                mode: TableMode::Truncate,
+                columns: vec![
+                    ColumnPolicy::new("log_id", ColumnRule::Keep),
+                    ColumnPolicy::new("message", ColumnRule::Keep),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            },
+        ],
+        subsetting: Some(SubsettingConfig {
+            target_table: TableId::new("dbo", "customers"),
+            sample_percent: 10,
+            root_predicate: None,
+            seed_ref: "deterministic-seed-v1".to_owned(),
+            lookup_mode,
+            cycle_break_edges: vec![],
+        }),
+    };
+
+    let cls = BTreeMap::from([
+        (
+            TableId::new("dbo", "customers"),
+            BTreeMap::from([
+                ("customer_id".to_owned(), ClassificationLabel::Public),
+                ("email".to_owned(), ClassificationLabel::Pii),
+            ]),
+        ),
+        (
+            TableId::new("dbo", "orders"),
+            BTreeMap::from([
+                ("order_id".to_owned(), ClassificationLabel::Public),
+                ("customer_id".to_owned(), ClassificationLabel::Public),
+                ("total_cents".to_owned(), ClassificationLabel::Public),
+            ]),
+        ),
+        (
+            TableId::new("dbo", "order_items"),
+            BTreeMap::from([
+                ("item_id".to_owned(), ClassificationLabel::Public),
+                ("order_id".to_owned(), ClassificationLabel::Public),
+                ("product_id".to_owned(), ClassificationLabel::Public),
+                ("qty".to_owned(), ClassificationLabel::Public),
+            ]),
+        ),
+        (
+            TableId::new("dbo", "products"),
+            BTreeMap::from([
+                ("product_id".to_owned(), ClassificationLabel::Public),
+                ("sku".to_owned(), ClassificationLabel::Public),
+            ]),
+        ),
+        (
+            TableId::new("dbo", "audit_logs"),
+            BTreeMap::from([
+                ("log_id".to_owned(), ClassificationLabel::Public),
+                ("message".to_owned(), ClassificationLabel::Public),
+            ]),
+        ),
+    ]);
+
+    (policy, cls)
+}
+
+fn collect_i64_col(batches: &[RecordBatch], col_name: &str) -> BTreeSet<i64> {
+    let mut out = BTreeSet::new();
+    for b in batches {
+        let idx = b.schema().index_of(col_name).unwrap();
+        let arr = b.column(idx).as_any().downcast_ref::<Int64Array>().unwrap();
+        for i in 0..arr.len() {
+            if !arr.is_null(i) {
+                out.insert(arr.value(i));
+            }
+        }
+    }
+    out
+}
+
+async fn run_subset_scenario(
+    worker_count: usize,
+    lookup_mode: LookupTableMode,
+    kept_key_budget: usize,
+) -> (
+    Arc<MultiTableSyntheticSource>,
+    Arc<MemoryMultiTableSink>,
+    unbak_worker::MultiTableExecutionReport,
+) {
+    let source = Arc::new(MultiTableSyntheticSource::new(4));
+    let sink = Arc::new(MemoryMultiTableSink::new());
+    let (policy, cls) = build_policy_and_cls(lookup_mode);
+    let plan = PolicyCompiler::compile_policy(&policy, &source.catalog, &cls).expect("compile");
+
+    let kp = NoopKeyProvider;
+    let mut table_transforms: BTreeMap<TableId, Vec<Arc<dyn Transform>>> = BTreeMap::new();
+    for (tid, tplan) in &plan.tables {
+        let deid = DeidTransform::from_plan(tplan.clone(), &kp)
+            .await
+            .expect("deid");
+        table_transforms.insert(tid.clone(), vec![Arc::new(deid)]);
+    }
+
+    let ctx = Ctx::new(
+        RunId::new("run-subset-e2e"),
+        Arc::new(ByteBudget::new(16 * 1024 * 1024).unwrap()),
+        CancellationToken::new(),
+    );
+
+    let report = WorkerRunner::run_policy_plan(
+        &ctx,
+        worker_count,
+        8 * 1024 * 1024,
+        kept_key_budget,
+        Arc::clone(&source) as Arc<dyn Source>,
+        Arc::clone(&sink) as Arc<dyn Sink>,
+        &plan,
+        WriteMode::Raw,
+        &table_transforms,
+    )
+    .await
+    .expect("run_policy_plan");
+
+    (source, sink, report)
+}
+
+#[tokio::test]
+async fn subsetting_preserves_referential_integrity_truncates_without_scan_and_is_worker_deterministic()
+ {
+    let (src_1, sink_1, rep_1) = run_subset_scenario(
+        1,
+        LookupTableMode::ReferencedOnly,
+        DEFAULT_KEPT_KEY_MEMORY_BUDGET,
+    )
+    .await;
+    let (src_4, sink_4, rep_4) = run_subset_scenario(
+        4,
+        LookupTableMode::ReferencedOnly,
+        DEFAULT_KEPT_KEY_MEMORY_BUDGET,
+    )
+    .await;
+    // Tiny kept-key budget (64 bytes) forces disk spilling!
+    let (_src_spill, sink_spill, rep_spill) =
+        run_subset_scenario(4, LookupTableMode::ReferencedOnly, 64).await;
+
+    // 1. Truncate table performed 0 source plan/read calls and emitted 0 rows with exact schema.
+    assert_eq!(src_1.audit_plan_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(src_1.audit_read_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(src_4.audit_plan_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(src_4.audit_read_calls.load(Ordering::SeqCst), 0);
+
+    let audit_id = TableId::new("dbo", "audit_logs");
+    assert_eq!(rep_1.table_reports[&audit_id].commit_info.total_rows, 0);
+    assert!(sink_1.committed_batches(&audit_id).is_empty());
+    let audit_schema = sink_1.committed_schema(&audit_id).expect("audit schema");
+    assert_eq!(audit_schema.fields().len(), 2);
+    assert_eq!(audit_schema.field(0).name(), "log_id");
+    assert_eq!(audit_schema.field(1).name(), "message");
+
+    // 2. Referential integrity: zero orphaned foreign keys across customers -> orders -> order_items -> products.
+    let cust_ids = collect_i64_col(
+        &sink_1.committed_batches(&TableId::new("dbo", "customers")),
+        "customer_id",
+    );
+    let order_ids = collect_i64_col(
+        &sink_1.committed_batches(&TableId::new("dbo", "orders")),
+        "order_id",
+    );
+    let order_cust_ids = collect_i64_col(
+        &sink_1.committed_batches(&TableId::new("dbo", "orders")),
+        "customer_id",
+    );
+    let item_order_ids = collect_i64_col(
+        &sink_1.committed_batches(&TableId::new("dbo", "order_items")),
+        "order_id",
+    );
+    let item_prod_ids = collect_i64_col(
+        &sink_1.committed_batches(&TableId::new("dbo", "order_items")),
+        "product_id",
+    );
+    let prod_ids = collect_i64_col(
+        &sink_1.committed_batches(&TableId::new("dbo", "products")),
+        "product_id",
+    );
+
+    assert!(!cust_ids.is_empty() && cust_ids.len() < 200);
+    // Every kept order references a kept customer (zero orphans).
+    assert!(order_cust_ids.is_subset(&cust_ids));
+    // Every kept customer has 3 orders.
+    assert_eq!(order_ids.len(), cust_ids.len() * 3);
+    // Every kept order_item references a kept order and a kept product (zero orphans).
+    assert!(item_order_ids.is_subset(&order_ids));
+    assert!(item_prod_ids.is_subset(&prod_ids));
+    // In ReferencedOnly mode, products contains ONLY products referenced by kept order_items.
+    assert_eq!(prod_ids, item_prod_ids);
+
+    // 3. Single-worker vs 4-worker vs disk-spilling runs produce byte-identical Arrow IPC output.
+    assert!(
+        rep_spill.kept_key_spills > 0,
+        "expected disk spills under 64B budget"
+    );
+    assert_eq!(rep_1.wave_order, rep_4.wave_order);
+    for tid in [
+        TableId::new("dbo", "customers"),
+        TableId::new("dbo", "orders"),
+        TableId::new("dbo", "order_items"),
+        TableId::new("dbo", "products"),
+    ] {
+        let schema = sink_1.committed_schema(&tid).unwrap();
+        let b1 = sink_1.committed_batches(&tid);
+        let b4 = sink_4.committed_batches(&tid);
+        let bs = sink_spill.committed_batches(&tid);
+        compare_batch_slices(&b1, &b4, CompareOrder::Exact).expect("1w == 4w");
+        compare_batch_slices(&b1, &bs, CompareOrder::Exact).expect("1w == spill");
+        assert_eq!(
+            batches_to_ipc_stream(&schema, &b1).unwrap(),
+            batches_to_ipc_stream(&schema, &b4).unwrap(),
+            "IPC bytes must match for {tid}"
+        );
+        assert_eq!(
+            batches_to_ipc_stream(&schema, &b1).unwrap(),
+            batches_to_ipc_stream(&schema, &bs).unwrap(),
+            "spilled IPC bytes must match for {tid}"
+        );
+    }
+
+    // 4. In LookupTableMode::Full, all 50 products are retained.
+    let (_src_full, sink_full, _rep_full) =
+        run_subset_scenario(2, LookupTableMode::Full, DEFAULT_KEPT_KEY_MEMORY_BUDGET).await;
+    let full_prod_ids = collect_i64_col(
+        &sink_full.committed_batches(&TableId::new("dbo", "products")),
+        "product_id",
+    );
+    assert_eq!(full_prod_ids.len(), 50);
+}

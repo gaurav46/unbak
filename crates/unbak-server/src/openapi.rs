@@ -450,6 +450,21 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/connections/credential-keys",
+        json!({
+            "get": op(
+                "listConnectionCredentialKeys",
+                "connections",
+                "List credential-purpose secret metadata references usable for source connections and target sinks (connections:manage or keys:read; metadata only per ADR 0008)",
+                true,
+                json!([]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("SecretRef") })
+            )
+        }),
+    );
+    add(
         "/api/connections/test",
         json!({
             "post": with_429_response(
@@ -833,6 +848,31 @@ fn build_paths() -> Value {
         );
     }
     add("/api/policies/{id}/preview", json!({ "post": preview_op }));
+    let mut privacy_summary_op = op(
+        "getPolicyPrivacySummary",
+        "policies",
+        "Compute policy-wide Privacy Hub protection coverage counts, per-table risk counts, and grouped recommended column rules for a saved version or unsaved draft (catalog:read; never returns sample values)",
+        true,
+        json!([id_param.clone()]),
+        Some(req_body("PolicyPrivacySummaryRequest")),
+        "200",
+        ref_schema("PolicyPrivacySummaryResponse"),
+    );
+    if let Some(responses) = privacy_summary_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "413".to_owned(),
+            json!({
+                "description": "Payload Too Large (privacy summary request body exceeds 1 MiB limit; empty body)"
+            }),
+        );
+    }
+    add(
+        "/api/policies/{id}/privacy-summary",
+        json!({ "post": privacy_summary_op }),
+    );
     let mut create_pipeline_op = op(
         "createPipeline",
         "pipelines",
@@ -968,57 +1008,86 @@ fn build_paths() -> Value {
         "/api/pipelines/{id}/runs",
         json!({ "post": op("startRun", "runs", "Start a pipeline run and emit deterministic partitions (runs:execute)", true, json!([id_param.clone()]), Some(req_body("StartRunRequest")), "201", ref_schema("Run")) }),
     );
-    add(
-        "/api/runs",
-        json!({
-            "get": op(
-                "listRuns",
-                "runs",
-                "List historical and active pipeline runs sorted newest first with optional filters",
-                true,
-                json!([
-                    {
-                        "name": "pipeline_id",
-                        "in": "query",
-                        "required": false,
-                        "description": "Filter runs to a specific pipeline UUID",
-                        "schema": { "type": "string", "format": "uuid" }
-                    },
-                    {
-                        "name": "status",
-                        "in": "query",
-                        "required": false,
-                        "description": "Filter runs by execution status",
-                        "schema": ref_schema("RunStatus")
-                    },
-                    {
-                        "name": "limit",
-                        "in": "query",
-                        "required": false,
-                        "description": "Maximum number of runs to return (default 50, max 500)",
-                        "schema": { "type": "integer", "minimum": 1, "maximum": 500 }
-                    },
-                    {
-                        "name": "offset",
-                        "in": "query",
-                        "required": false,
-                        "description": "Zero-based starting offset into the newest-first run history (default 0)",
-                        "schema": { "type": "integer", "minimum": 0 }
-                    },
-                    {
-                        "name": "include_partitions",
-                        "in": "query",
-                        "required": false,
-                        "description": "Whether to hydrate full RunPartition rows on each returned run (default true). Pass false to return empty partitions arrays alongside partitions_total and partitions_completed.",
-                        "schema": { "type": "boolean", "default": true }
-                    }
-                ]),
-                None,
-                "200",
-                json!({ "type": "array", "items": ref_schema("Run") })
-            )
-        }),
+    let mut list_runs_op = op(
+        "listRuns",
+        "runs",
+        "List historical and active pipeline runs sorted newest first with optional filters and pagination metadata",
+        true,
+        json!([
+            {
+                "name": "pipeline_id",
+                "in": "query",
+                "required": false,
+                "description": "Filter runs to a specific pipeline UUID",
+                "schema": { "type": "string", "format": "uuid" }
+            },
+            {
+                "name": "status",
+                "in": "query",
+                "required": false,
+                "description": "Filter runs by execution status",
+                "schema": ref_schema("RunStatus")
+            },
+            {
+                "name": "limit",
+                "in": "query",
+                "required": false,
+                "description": "Maximum number of runs to return (default 50, max 500)",
+                "schema": { "type": "integer", "minimum": 1, "maximum": 500 }
+            },
+            {
+                "name": "offset",
+                "in": "query",
+                "required": false,
+                "description": "Zero-based starting offset into the newest-first run history (default 0)",
+                "schema": { "type": "integer", "minimum": 0 }
+            },
+            {
+                "name": "include_partitions",
+                "in": "query",
+                "required": false,
+                "description": "Whether to hydrate full RunPartition rows on each returned run (default true). Pass false to return empty partitions arrays alongside partitions_total and partitions_completed.",
+                "schema": { "type": "boolean", "default": true }
+            },
+            {
+                "name": "from",
+                "in": "query",
+                "required": false,
+                "description": "Inclusive lower bound UTC timestamp on started_at (RFC 3339)",
+                "schema": { "type": "string", "format": "date-time" }
+            },
+            {
+                "name": "to",
+                "in": "query",
+                "required": false,
+                "description": "Inclusive upper bound UTC timestamp on started_at (RFC 3339)",
+                "schema": { "type": "string", "format": "date-time" }
+            }
+        ]),
+        None,
+        "200",
+        ref_schema("RunListResponse"),
     );
+    if let Some(responses) = list_runs_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "400".to_owned(),
+            json!({
+                "description": "Invalid query parameter or date range (from > to)",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
+        responses.insert(
+            "422".to_owned(),
+            json!({
+                "description": "Malformed query parameter (invalid UUID, RFC 3339 timestamp, boolean, or integer)",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
+    }
+    add("/api/runs", json!({ "get": list_runs_op }));
     add(
         "/api/runs/{id}",
         json!({ "get": op("getRun", "runs", "Get run status and partition progress", true, json!([id_param.clone()]), None, "200", ref_schema("Run")) }),
@@ -1102,6 +1171,13 @@ fn build_paths() -> Value {
         "/api/keys/metadata",
         json!({
             "get": op("getKeyMetadata", "keys", "Get active KEK metadata (keys:read or keys:manage; never exposes key bytes)", true, json!([]), None, "200", ref_schema("KeyMetadataResponse"))
+        }),
+    );
+    add(
+        "/api/keys/{id}",
+        json!({
+            "patch": op("updateKey", "keys", "Update an envelope-encrypted secret's name, KEK, or credential material in place (keys:manage)", true, json!([id_param.clone()]), Some(req_body("UpdateSecretRequest")), "200", ref_schema("SecretRef")),
+            "delete": op("deleteKey", "keys", "Delete an unreferenced secret (keys:manage; returns 409 Conflict if referenced)", true, json!([id_param.clone()]), None, "200", ref_schema("DeleteSecretResponse"))
         }),
     );
     add(
@@ -1195,6 +1271,13 @@ fn build_paths() -> Value {
             "required": false,
             "description": "Zero-based starting offset into the ordered audit log (default 0)",
             "schema": { "type": "integer", "minimum": 0 }
+        }),
+        json!({
+            "name": "order",
+            "in": "query",
+            "required": false,
+            "description": "Sort order for returned entries (`asc` oldest-first default, or `desc` newest-first)",
+            "schema": { "type": "string", "enum": ["asc", "desc"], "default": "asc" }
         }),
     ];
     if let Some(filters) = audit_filter_params.as_array() {
@@ -1832,10 +1915,22 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "SecretUsageRef",
+        json!({
+            "type": "object",
+            "required": ["resource_kind", "resource_id", "resource_name"],
+            "properties": {
+                "resource_kind": { "type": "string" },
+                "resource_id": { "type": "string", "format": "uuid" },
+                "resource_name": { "type": "string" }
+            }
+        }),
+    );
+    add(
         "SecretRef",
         json!({
             "type": "object",
-            "required": ["id", "name", "purpose", "kek_id", "algorithm", "version", "created_at"],
+            "required": ["id", "name", "purpose", "kek_id", "algorithm", "version", "created_at", "used_by"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "name": { "type": "string" },
@@ -1845,7 +1940,8 @@ fn build_schemas() -> Value {
                 "version": { "type": "integer", "minimum": 1 },
                 "created_by": { "type": ["string", "null"], "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
-                "rotated_at": { "type": ["string", "null"], "format": "date-time" }
+                "rotated_at": { "type": ["string", "null"], "format": "date-time" },
+                "used_by": { "type": "array", "items": ref_schema("SecretUsageRef") }
             }
         }),
     );
@@ -1871,6 +1967,30 @@ fn build_schemas() -> Value {
                 "ciphertext_hex": { "type": ["string", "null"] },
                 "wrapped_dek_hex": { "type": ["string", "null"] },
                 "pqc_encrypted_secret": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "UpdateSecretRequest",
+        json!({
+            "type": "object",
+            "required": ["reason"],
+            "properties": {
+                "name": { "type": ["string", "null"] },
+                "kek_id": { "type": ["string", "null"] },
+                "pqc_encrypted_secret": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] },
+                "reason": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "DeleteSecretResponse",
+        json!({
+            "type": "object",
+            "required": ["secret_id", "deleted"],
+            "properties": {
+                "secret_id": { "type": "string", "format": "uuid" },
+                "deleted": { "type": "boolean" }
             }
         }),
     );
@@ -2333,7 +2453,7 @@ fn build_schemas() -> Value {
         "ClassificationSuggestion",
         json!({
             "type": "object",
-            "required": ["id", "snapshot_id", "column_id", "table_ref", "column_name", "suggested_label", "detector", "score", "evidence_hash", "masked_samples", "status"],
+            "required": ["id", "snapshot_id", "column_id", "table_ref", "column_name", "suggested_label", "recommended_action", "detector", "score", "evidence_hash", "masked_samples", "status"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "snapshot_id": { "type": "string", "format": "uuid" },
@@ -2341,6 +2461,7 @@ fn build_schemas() -> Value {
                 "table_ref": { "type": "string" },
                 "column_name": { "type": "string" },
                 "suggested_label": ref_schema("ClassificationLabel"),
+                "recommended_action": { "type": "string" },
                 "detector": { "type": "string" },
                 "score": { "type": "number" },
                 "match_rate": { "type": ["number", "null"] },
@@ -2534,6 +2655,42 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "TableMode",
+        json!({ "type": "string", "enum": ["de_identify", "truncate"] }),
+    );
+    add(
+        "LookupTableMode",
+        json!({ "type": "string", "enum": ["full", "referenced_only"] }),
+    );
+    add(
+        "PolicyCycleBreakEdge",
+        json!({
+            "type": "object",
+            "required": ["from_schema", "from_table", "constraint_name"],
+            "properties": {
+                "from_schema": { "type": "string" },
+                "from_table": { "type": "string" },
+                "constraint_name": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "PolicySubsettingConfig",
+        json!({
+            "type": "object",
+            "required": ["target_schema", "target_table", "sample_percent", "seed_ref"],
+            "properties": {
+                "target_schema": { "type": "string" },
+                "target_table": { "type": "string" },
+                "sample_percent": { "type": "integer", "minimum": 1, "maximum": 100 },
+                "root_predicate": { "type": ["string", "null"] },
+                "seed_ref": { "type": "string" },
+                "lookup_mode": ref_schema("LookupTableMode"),
+                "cycle_break_edges": { "type": "array", "items": ref_schema("PolicyCycleBreakEdge") }
+            }
+        }),
+    );
+    add(
         "PolicyTableRule",
         json!({
             "type": "object",
@@ -2541,6 +2698,7 @@ fn build_schemas() -> Value {
             "properties": {
                 "schema_name": { "type": "string" },
                 "table_name": { "type": "string" },
+                "mode": ref_schema("TableMode"),
                 "entity_type": { "type": ["string", "null"] },
                 "entity_key_column": { "type": ["string", "null"] },
                 "columns": { "type": "array", "items": ref_schema("PolicyColumnRule") },
@@ -2553,7 +2711,10 @@ fn build_schemas() -> Value {
         json!({
             "type": "object",
             "required": ["tables"],
-            "properties": { "tables": { "type": "array", "items": ref_schema("PolicyTableRule") } }
+            "properties": {
+                "tables": { "type": "array", "items": ref_schema("PolicyTableRule") },
+                "subsetting": { "anyOf": [ref_schema("PolicySubsettingConfig"), { "type": "null" }] }
+            }
         }),
     );
     add(
@@ -2797,6 +2958,137 @@ fn build_schemas() -> Value {
                 "table_name": { "type": "string" },
                 "columns": { "type": "array", "items": ref_schema("ColumnPreviewResult") },
                 "audit_entry_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "PolicyPrivacySummaryRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "definition": { "anyOf": [ref_schema("PolicyDefinition"), { "type": "null" }] },
+                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "version": { "type": ["integer", "null"], "minimum": 1 }
+            }
+        }),
+    );
+    add(
+        "TablePrivacySummary",
+        json!({
+            "type": "object",
+            "required": [
+                "schema_name",
+                "table_name",
+                "table_ref",
+                "included",
+                "total_columns",
+                "at_risk_columns",
+                "protected_columns",
+                "not_sensitive_columns",
+                "at_risk_column_names"
+            ],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "table_ref": { "type": "string" },
+                "included": { "type": "boolean" },
+                "total_columns": { "type": "integer", "minimum": 0 },
+                "at_risk_columns": { "type": "integer", "minimum": 0 },
+                "protected_columns": { "type": "integer", "minimum": 0 },
+                "not_sensitive_columns": { "type": "integer", "minimum": 0 },
+                "at_risk_column_names": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
+        "RecommendedColumnRule",
+        json!({
+            "type": "object",
+            "required": [
+                "schema_name",
+                "table_name",
+                "table_ref",
+                "column_name",
+                "logical_type",
+                "label",
+                "label_source",
+                "current_action",
+                "v1_action",
+                "recommended_action",
+                "detector",
+                "confidence_score",
+                "rationale"
+            ],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "table_ref": { "type": "string" },
+                "column_name": { "type": "string" },
+                "logical_type": { "type": "string" },
+                "label": ref_schema("ClassificationLabel"),
+                "label_source": { "type": "string", "enum": ["approved", "suggested", "policy"] },
+                "current_action": { "anyOf": [ref_schema("ColumnAction"), { "type": "null" }] },
+                "v1_action": { "type": "string" },
+                "recommended_action": ref_schema("ColumnAction"),
+                "detector": { "type": ["string", "null"] },
+                "confidence_score": { "type": ["number", "null"] },
+                "rationale": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "SensitivityRecommendationGroup",
+        json!({
+            "type": "object",
+            "required": [
+                "label",
+                "v1_action",
+                "recommended_action",
+                "column_count",
+                "items"
+            ],
+            "properties": {
+                "label": ref_schema("ClassificationLabel"),
+                "v1_action": { "type": "string" },
+                "recommended_action": ref_schema("ColumnAction"),
+                "column_count": { "type": "integer", "minimum": 0 },
+                "items": { "type": "array", "items": ref_schema("RecommendedColumnRule") }
+            }
+        }),
+    );
+    add(
+        "PolicyPrivacySummaryResponse",
+        json!({
+            "type": "object",
+            "required": [
+                "policy_id",
+                "snapshot_id",
+                "environment",
+                "total_columns",
+                "at_risk_columns",
+                "protected_columns",
+                "not_sensitive_columns",
+                "at_risk_pct",
+                "protected_pct",
+                "not_sensitive_pct",
+                "tables",
+                "recommendation_groups",
+                "total_recommendations"
+            ],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "environment": ref_schema("PolicyEnvironment"),
+                "total_columns": { "type": "integer", "minimum": 0 },
+                "at_risk_columns": { "type": "integer", "minimum": 0 },
+                "protected_columns": { "type": "integer", "minimum": 0 },
+                "not_sensitive_columns": { "type": "integer", "minimum": 0 },
+                "at_risk_pct": { "type": "number" },
+                "protected_pct": { "type": "number" },
+                "not_sensitive_pct": { "type": "number" },
+                "tables": { "type": "array", "items": ref_schema("TablePrivacySummary") },
+                "recommendation_groups": { "type": "array", "items": ref_schema("SensitivityRecommendationGroup") },
+                "total_recommendations": { "type": "integer", "minimum": 0 }
             }
         }),
     );
@@ -3336,6 +3628,20 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "RunListResponse",
+        json!({
+            "type": "object",
+            "required": ["runs", "total", "limit", "offset", "has_more"],
+            "properties": {
+                "runs": { "type": "array", "items": ref_schema("Run") },
+                "total": { "type": "integer", "minimum": 0 },
+                "limit": { "type": "integer", "minimum": 1 },
+                "offset": { "type": "integer", "minimum": 0 },
+                "has_more": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
         "AuditListResponse",
         json!({
             "type": "object",
@@ -3397,8 +3703,14 @@ fn build_schemas() -> Value {
                 "role_updated",
                 "role_deleted",
                 "key_created",
+                "key_updated",
+                "key_deleted",
                 "key_rotated",
-                "pqc_keys_rotated"
+                "pqc_keys_rotated",
+                "notification_channel_created",
+                "notification_channel_updated",
+                "notification_channel_deleted",
+                "notification_delivery_recorded"
             ]
         }),
     );
@@ -3751,6 +4063,7 @@ mod tests {
         assert!(paths["/api/pipelines/{id}"]["delete"].is_object());
         assert!(paths.contains_key("/api/policies/{id}/versions/{v}/approve"));
         assert!(paths.contains_key("/api/samples/{id}/unmask"));
+        assert!(paths.contains_key("/api/connections/credential-keys"));
         assert!(paths.contains_key("/api/connections/{id}/discover"));
         assert!(paths.contains_key("/api/connections/{id}/discovery-jobs"));
         assert!(paths.contains_key("/api/worker/discovery/lease"));
@@ -3891,6 +4204,19 @@ mod tests {
                 .is_some_and(|d| d.contains("unbak_pqt_")),
             "bearerAuth description must reference the unbak_pqt_ prefix"
         );
+
+        let runs_required: Vec<&str> = schemas["RunListResponse"]["required"]
+            .as_array()
+            .expect("RunListResponse.required array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for field in ["runs", "total", "limit", "offset", "has_more"] {
+            assert!(
+                runs_required.contains(&field),
+                "RunListResponse.required missing {field}"
+            );
+        }
 
         let audit_required: Vec<&str> = schemas["AuditListResponse"]["required"]
             .as_array()

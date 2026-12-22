@@ -32,8 +32,8 @@ use unbak_server::models::{
     ProbeJobTargetKind, ProbeStepResult, ProbeStepStatus,
 };
 use unbak_server::probes::{
-    ProbePolicy, finalize_response_with_meta, parse_http_host_port, validate_probe_hostname,
-    validate_probe_ip,
+    ProbePolicy, finalize_response_with_meta, parse_http_host_port, ssrf_rejection_hint,
+    validate_probe_hostname_classified, validate_probe_ip_classified,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -505,7 +505,7 @@ async fn unwrap_lease_credentials(
                     message: "Worker has no KEK provider configured to unwrap credentials"
                         .to_owned(),
                     hint: Some(
-                        "Configure unbak-worker with --kek-file so it can unwrap KEK-protected credentials (ADR 0008)."
+                        "Configure both unbak-worker (--kek-file or UNBAK_KEK_FILE) and unbak-server (UNBAK_KEK_FILE) with the same KEK file so credentials can be unwrapped (ADR 0008)."
                             .to_owned(),
                     ),
                     latency_ms: Some(elapsed_ms(started)),
@@ -517,7 +517,7 @@ async fn unwrap_lease_credentials(
                     status: ProbeStepStatus::Fatal,
                     message: format!("Failed to unwrap KEK-protected credential envelope: {err}"),
                     hint: Some(
-                        "Verify that unbak-worker is configured with the KEK matching this secret's kek_id."
+                        "Verify that unbak-server (UNBAK_KEK_FILE) and unbak-worker (--kek-file or UNBAK_KEK_FILE) share the same KEK file matching this secret's kek_id, and that unbak-server is not using ephemeral in-memory keys."
                             .to_owned(),
                     ),
                     latency_ms: Some(elapsed_ms(started)),
@@ -649,41 +649,63 @@ async fn execute_stage_two(
 // SSRF & Local Path Confinement
 // ---------------------------------------------------------------------------
 
+struct ResolveError {
+    message: String,
+    hint: String,
+}
+
 async fn resolve_and_validate(
     host: &str,
     port: u16,
     policy: ProbePolicy,
-) -> std::result::Result<SocketAddr, String> {
-    validate_probe_hostname(host, policy)
-        .map_err(|reason| format!("Target `{host}:{port}` is blocked by SSRF policy ({reason})"))?;
+) -> std::result::Result<SocketAddr, ResolveError> {
+    validate_probe_hostname_classified(host, policy).map_err(|rej| ResolveError {
+        message: format!(
+            "Target `{host}:{port}` is blocked by SSRF policy ({})",
+            rej.reason
+        ),
+        hint: ssrf_rejection_hint(rej.kind),
+    })?;
 
     if let Ok(ip) = host
         .trim_matches(|c| c == '[' || c == ']')
         .parse::<IpAddr>()
     {
-        validate_probe_ip(ip, policy).map_err(|reason| {
-            format!("Target `{host}:{port}` is blocked by SSRF policy ({reason})")
+        validate_probe_ip_classified(ip, policy).map_err(|rej| ResolveError {
+            message: format!(
+                "Target `{host}:{port}` is blocked by SSRF policy ({})",
+                rej.reason
+            ),
+            hint: ssrf_rejection_hint(rej.kind),
         })?;
         return Ok(SocketAddr::new(ip, port));
     }
 
     let addrs: Vec<SocketAddr> = lookup_host((host, port))
         .await
-        .map_err(|err| {
-            format!(
+        .map_err(|err| ResolveError {
+            message: format!(
                 "DNS resolution failed for `{host}`: {}",
                 sanitize_error(&err.to_string())
-            )
+            ),
+            hint: "Verify the target hostname and DNS resolution from the worker.".to_owned(),
         })?
         .collect();
 
     if addrs.is_empty() {
-        return Err(format!("DNS resolution returned no addresses for `{host}`"));
+        return Err(ResolveError {
+            message: format!("DNS resolution returned no addresses for `{host}`"),
+            hint: "Verify the target hostname and DNS resolution from the worker.".to_owned(),
+        });
     }
 
     for addr in &addrs {
-        validate_probe_ip(addr.ip(), policy).map_err(|reason| {
-            format!("Resolved IP for `{host}` is blocked by SSRF policy ({reason})")
+        validate_probe_ip_classified(addr.ip(), policy).map_err(|rej| ResolveError {
+            message: format!(
+                "Resolved IP for `{host}` is blocked by SSRF policy ({})",
+                rej.reason
+            ),
+            hint: ssrf_rejection_hint(rej.kind),
         })?;
     }
 
@@ -1044,10 +1066,8 @@ async fn probe_postgres_auth(
                 step: ProbeStepResult {
                     name: "TLS & Credentials".to_owned(),
                     status: ProbeStepStatus::Fatal,
-                    message: err,
-                    hint: Some(
-                        "Verify the PostgreSQL hostname and worker SSRF network policy.".to_owned(),
-                    ),
+                    message: err.message,
+                    hint: Some(err.hint),
                     latency_ms: Some(elapsed_ms(started)),
                 },
                 pg_session: None,
@@ -1997,12 +2017,7 @@ async fn probe_object_store_list(
         })?;
         let addr = resolve_and_validate(&host, port, runtime.probe_policy)
             .await
-            .map_err(|e| {
-                (
-                    e,
-                    "Verify endpoint host and worker SSRF network policy.".to_owned(),
-                )
-            })?;
+            .map_err(|err| (err.message, err.hint))?;
         let client = runtime
             .build_http_client(&host, addr)
             .map_err(|e| (e, "Check TLS/HTTP configuration.".to_owned()))?;
@@ -2085,12 +2100,7 @@ async fn probe_object_store_list(
         })?;
         let addr = resolve_and_validate(&host, port, runtime.probe_policy)
             .await
-            .map_err(|e| {
-                (
-                    e,
-                    "Verify endpoint host and worker SSRF network policy.".to_owned(),
-                )
-            })?;
+            .map_err(|err| (err.message, err.hint))?;
         let client = runtime
             .build_http_client(&host, addr)
             .map_err(|e| (e, "Check TLS/HTTP configuration.".to_owned()))?;
@@ -2174,12 +2184,7 @@ async fn probe_object_store_list(
         })?;
         let addr = resolve_and_validate(&host, port, runtime.probe_policy)
             .await
-            .map_err(|e| {
-                (
-                    e,
-                    "Verify endpoint host and worker SSRF network policy.".to_owned(),
-                )
-            })?;
+            .map_err(|err| (err.message, err.hint))?;
         let client = runtime
             .build_http_client(&host, addr)
             .map_err(|e| (e, "Check TLS/HTTP configuration.".to_owned()))?;
@@ -2273,8 +2278,8 @@ async fn probe_clickhouse_auth(
             return ProbeStepResult {
                 name: "TLS & Credentials".to_owned(),
                 status: ProbeStepStatus::Fatal,
-                message: err,
-                hint: Some("Verify the ClickHouse host and worker SSRF policy.".to_owned()),
+                message: err.message,
+                hint: Some(err.hint),
                 latency_ms: Some(elapsed_ms(started)),
             };
         }
@@ -2386,8 +2391,8 @@ async fn probe_clickhouse_database(
             return ProbeStepResult {
                 name: "Target Database".to_owned(),
                 status: ProbeStepStatus::Fatal,
-                message: err,
-                hint: None,
+                message: err.message,
+                hint: Some(err.hint),
                 latency_ms: Some(elapsed_ms(started)),
             };
         }
@@ -2537,8 +2542,8 @@ async fn probe_iceberg_catalog(
                 return ProbeStepResult {
                     name: "TLS & Credentials".to_owned(),
                     status: ProbeStepStatus::Fatal,
-                    message: err,
-                    hint: Some("Verify Iceberg catalog host and worker SSRF policy.".to_owned()),
+                    message: err.message,
+                    hint: Some(err.hint),
                     latency_ms: Some(elapsed_ms(started)),
                 };
             }
@@ -2793,8 +2798,8 @@ async fn probe_iceberg_warehouse_write(
             return ProbeStepResult {
                 name: "Warehouse Write Access".to_owned(),
                 status: ProbeStepStatus::Fatal,
-                message: err,
-                hint: Some("Verify Iceberg warehouse host and worker SSRF policy.".to_owned()),
+                message: err.message,
+                hint: Some(err.hint),
                 latency_ms: Some(elapsed_ms(started)),
             };
         }
@@ -3047,4 +3052,139 @@ pub fn sanitize_error(raw: &str) -> String {
 /// ADR 0008) before applying control-character stripping and length bounding.
 fn sanitize_reqwest_error(err: reqwest::Error) -> String {
     sanitize_error(&err.without_url().to_string())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use async_trait::async_trait;
+    use serde_json::json;
+    use unbak_keys::{KEK_LEN, KekMaterial, KeyError};
+    use unbak_server::models::{ProbeJob, ProbeJobStatus, ProbeJobTargetSpec};
+
+    use super::*;
+
+    struct StaticKekProvider {
+        kek_id: String,
+        key: [u8; KEK_LEN],
+    }
+
+    impl StaticKekProvider {
+        fn new(kek_id: &str, fill: u8) -> Self {
+            Self {
+                kek_id: kek_id.to_owned(),
+                key: [fill; KEK_LEN],
+            }
+        }
+    }
+
+    #[async_trait]
+    impl KekProvider for StaticKekProvider {
+        async fn active_kek_id(&self) -> unbak_keys::Result<String> {
+            Ok(self.kek_id.clone())
+        }
+
+        async fn get_kek(&self, kek_id: &str) -> unbak_keys::Result<KekMaterial> {
+            if kek_id == self.kek_id {
+                KekMaterial::from_bytes(kek_id, self.key.to_vec())
+            } else {
+                Err(KeyError::KekNotFound {
+                    kek_id: kek_id.to_owned(),
+                })
+            }
+        }
+    }
+
+    fn make_secret_lease(wrapped: WrappedSecret) -> LeasedProbeJob {
+        let now = jiff::Timestamp::now();
+        LeasedProbeJob {
+            job: ProbeJob {
+                id: Uuid::new_v4(),
+                target_kind: ProbeJobTargetKind::Connection,
+                target_id: None,
+                connector_kind: "postgres".to_owned(),
+                status: ProbeJobStatus::Leased,
+                requested_by: None,
+                lease_owner: Some("worker-unit-test".to_owned()),
+                lease_expires_at: None,
+                steps: Vec::new(),
+                result: None,
+                error_detail: None,
+                created_at: now,
+                started_at: Some(now),
+                finished_at: None,
+            },
+            target: ProbeJobTargetSpec {
+                target_kind: ProbeJobTargetKind::Connection,
+                target_id: None,
+                connector_kind: "postgres".to_owned(),
+                config: json!({"host": "db.example.invalid", "port": 5432, "database": "app"}),
+                object_store_url: None,
+                secret_id: Some(Uuid::new_v4()),
+            },
+            wrapped_secret: Some(wrapped),
+        }
+    }
+
+    #[tokio::test]
+    async fn unwrap_lease_credentials_missing_kek_hint_mentions_server_and_worker() {
+        let server_kek: Arc<dyn KekProvider> = Arc::new(StaticKekProvider::new("dev-kek-01", 0x11));
+        let cipher = EnvelopeCipher::new(server_kek);
+        let wrapped = cipher
+            .wrap_secret(
+                "sec-missing-kek",
+                "connection_credential",
+                br#"{"username":"u","password":"p"}"#,
+            )
+            .await
+            .expect("wrap credential");
+        let lease = make_secret_lease(wrapped);
+        let runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2);
+
+        let err = unwrap_lease_credentials(&lease, &runtime)
+            .await
+            .err()
+            .expect("missing KEK provider must fail fatally");
+        assert_eq!(err.status, ProbeStepStatus::Fatal);
+        let hint = err.hint.expect("missing KEK step must include a hint");
+        assert!(
+            hint.contains("unbak-worker")
+                && hint.contains("--kek-file")
+                && hint.contains("UNBAK_KEK_FILE")
+                && hint.contains("unbak-server"),
+            "missing-KEK hint must reference both unbak-worker and unbak-server, got: {hint}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unwrap_lease_credentials_mismatch_hint_mentions_server_worker_and_ephemeral_keys() {
+        let server_kek: Arc<dyn KekProvider> = Arc::new(StaticKekProvider::new("default", 0x22));
+        let worker_kek: Arc<dyn KekProvider> = Arc::new(StaticKekProvider::new("dev-kek-01", 0x33));
+        let cipher = EnvelopeCipher::new(server_kek);
+        let wrapped = cipher
+            .wrap_secret(
+                "sec-mismatched-kek",
+                "connection_credential",
+                br#"{"username":"u","password":"p"}"#,
+            )
+            .await
+            .expect("wrap credential");
+        let lease = make_secret_lease(wrapped);
+        let runtime = WorkerProbeRuntime::new(Some(worker_kek), ProbePolicy::strict(), None, 2);
+
+        let err = unwrap_lease_credentials(&lease, &runtime)
+            .await
+            .err()
+            .expect("mismatched KEK must fail fatally");
+        assert_eq!(err.status, ProbeStepStatus::Fatal);
+        let hint = err.hint.expect("unwrap failure step must include a hint");
+        assert!(
+            hint.contains("unbak-server")
+                && hint.contains("unbak-worker")
+                && hint.contains("UNBAK_KEK_FILE")
+                && hint.contains("--kek-file")
+                && hint.contains("ephemeral"),
+            "unwrap-failure hint must reference unbak-server, unbak-worker, and ephemeral keys, got: {hint}"
+        );
+    }
 }
