@@ -388,7 +388,7 @@ jobs:
     timeout-minutes: 5
     env:
       TERMS: ${{ secrets.INTERNAL_TERMS_REGEX }}
-      BASE: ${{ github.event.pull_request.base.sha }}
+      BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before != '0000000000000000000000000000000000000000000000000000000000000000' && github.event.before) || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -17,7 +17,7 @@
 | `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) with `--locked` without pushing | Yes |
 | `pr-title.yml` · **pr-title** | PR (open, edit, reopen, sync), merge queue | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
-| `ci.yml` · **internal-terms** | PR from this repo, push | Fails if any file or PR commit message matches the secret pattern; prints file names only | When the secret is set |
+| `ci.yml` · **internal-terms** | PR from this repo, push, merge queue, manual | Fails if any file or commit message matches the secret pattern; prints file names only | When the secret is set |
 | `release.yml` | `v*` tag, manual dry-run | Validates manifest versions in `prepare`, builds release binaries (`cargo-zigbuild` for Linux/Windows, native `cargo build` for macOS), Rust CycloneDX SBOMs (`cargo-cyclonedx`), and read-only multi-arch (`linux/amd64`, `linux/arm64`) OCI container archives + SPDX SBOMs (`syft`) in parallel, gates GHCR promotion (`publish-containers`) behind all builds, and publishes flat release archives + all five SBOMs with unified `SHA256SUMS`, keyless `cosign` signatures, and SLSA provenance | Yes |
 | `nightly.yml` | daily, manual | New advisories (root and `fuzz/`), the full Docker integration and factory matrix, and a parallel `fail-fast: false` 10-minute fuzz campaign per discovered target (`--target x86_64-unknown-linux-gnu`), uploading crash inputs as `fuzz-crashes-<target>` (30-day retention) | Yes |
 | `codeql.yml` | PR, push, weekly | CodeQL for workflows, Rust and TypeScript | When `ENABLE_CODE_SCANNING=true` |
