@@ -49,7 +49,7 @@ changes; `cargo clippy`, `cargo deny --all-features --locked check`, and
 and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes; non-mutating UI OpenAPI
 schema verification against `ui/src/api/generated/schema.ts` when `ui/src/api/openapi.json`,
 `ui/src/api/generated/schema.ts`, `ui/package.json`, or `ui/package-lock.json` change — fix with
-`(cd ui && npm run gen:api)` — and `cd ui && npm run typecheck`; `python3 .github/scripts/check_release_version.py` on `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`,
+`(cd ui && npm run gen:api)` — and `cd ui && npm run check:unused && npm run typecheck`; `python3 .github/scripts/check_release_version.py` on `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`,
 `ui/package.json`, `ui/package-lock.json`, `.github/scripts/check_release_version.py`, or workflow
 changes; `python3 .github/scripts/check_toolchain_sync.py` on `rust-toolchain.toml`, `Cargo.toml`,
 `Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, or workflow/script changes;

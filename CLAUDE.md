@@ -49,7 +49,7 @@ and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes; no
 schema verification (`openapi-typescript` and `cmp -s` against `ui/src/api/generated/schema.ts`,
 remediated with `(cd ui && npm run gen:api)`) when `ui/src/api/openapi.json`,
 `ui/src/api/generated/schema.ts`, `ui/package.json`, or `ui/package-lock.json` change and
-`cd ui && npm run typecheck`; `.github/scripts/` workflow/container/release policy checks and unit
+`cd ui && npm run check:unused && npm run typecheck`; `.github/scripts/` workflow/container/release policy checks and unit
 tests; `python3 .github/scripts/check_toolchain_sync.py` on `rust-toolchain.toml`, `Cargo.toml`,
 `Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, or workflow/script changes;
 `docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` on
