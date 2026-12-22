@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::audit::AuditEvent;
 use crate::auth::{Argon2Limiter, AuthUser, ZeroizingSecret};
 use crate::error::{Result, ServerError};
+use crate::events::RealtimeEventRouteContext;
 use crate::models::{
     AbortRunRequest, AffectedPolicyRef, ApiTokenSummary, ApprovalDecisionRequest,
     ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse,
@@ -44,6 +45,7 @@ use crate::models::{
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
     UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
+use crate::notifications::ResolvedEventScope;
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
 const MAX_SQL_IDENT_LEN: usize = 128;
@@ -1193,6 +1195,16 @@ pub trait MetadataStore: Send + Sync {
 
     /// Fetch a run with its current partition states.
     async fn get_run(&self, run_id: Uuid) -> Result<Run>;
+
+    /// Resolve pipeline and policy environment notification routing scope for a real-time event
+    /// using direct point lookups and secondary indexes under a single store read lock.
+    async fn resolve_notification_scope(
+        &self,
+        resource_kind: &str,
+        resource_id: &str,
+        parent_id: Option<&str>,
+        route_context: Option<&RealtimeEventRouteContext>,
+    ) -> Result<ResolvedEventScope>;
 
     /// Commit a run once all partitions are completed, generating an immutable compliance report
     /// and appending an audit entry.

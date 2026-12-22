@@ -41,6 +41,7 @@ use crate::auth::{
 };
 use crate::cron::CronSchedule;
 use crate::error::{Result, ServerError};
+use crate::events::RealtimeEventRouteContext;
 use crate::models::{
     AbortRunRequest, ApiTokenStatus, ApiTokenSummary, ApprovalDecision, ApprovalDecisionRequest,
     ApprovalQueueEntry, ApprovalRecord, AuditEntry, AuditListResponse, AuditVerifyResponse,
@@ -76,6 +77,7 @@ use crate::models::{
     UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest,
     UserProfile,
 };
+use crate::notifications::ResolvedEventScope;
 use crate::store::{
     ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
     DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
@@ -1155,6 +1157,8 @@ struct StoreInner {
     policy_versions: BTreeMap<(Uuid, u32), PolicyVersion>,
     approvals: BTreeMap<Uuid, Vec<ApprovalRecord>>,
     pipelines: BTreeMap<Uuid, Pipeline>,
+    pipelines_by_policy: BTreeMap<Uuid, BTreeSet<Uuid>>,
+    pipelines_by_connection: BTreeMap<Uuid, BTreeSet<Uuid>>,
     runs: BTreeMap<Uuid, Run>,
     runs_by_started_at: BTreeSet<(Timestamp, Uuid)>,
     runs_by_pipeline: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
@@ -1271,6 +1275,8 @@ impl StoreInner {
             policy_versions: BTreeMap::new(),
             approvals: BTreeMap::new(),
             pipelines: BTreeMap::new(),
+            pipelines_by_policy: BTreeMap::new(),
+            pipelines_by_connection: BTreeMap::new(),
             runs: BTreeMap::new(),
             runs_by_started_at: BTreeSet::new(),
             runs_by_pipeline: BTreeMap::new(),
@@ -1282,6 +1288,35 @@ impl StoreInner {
             lineage: BTreeMap::new(),
             compliance_reports: BTreeMap::new(),
             notification_channels: BTreeMap::new(),
+        }
+    }
+
+    fn index_pipeline(&mut self, pipeline: &Pipeline) {
+        self.pipelines_by_policy
+            .entry(pipeline.policy_id)
+            .or_default()
+            .insert(pipeline.id);
+        self.pipelines_by_connection
+            .entry(pipeline.connection_id)
+            .or_default()
+            .insert(pipeline.id);
+    }
+
+    fn unindex_pipeline(&mut self, pipeline: &Pipeline) {
+        if let Some(set) = self.pipelines_by_policy.get_mut(&pipeline.policy_id) {
+            set.remove(&pipeline.id);
+            if set.is_empty() {
+                self.pipelines_by_policy.remove(&pipeline.policy_id);
+            }
+        }
+        if let Some(set) = self
+            .pipelines_by_connection
+            .get_mut(&pipeline.connection_id)
+        {
+            set.remove(&pipeline.id);
+            if set.is_empty() {
+                self.pipelines_by_connection.remove(&pipeline.connection_id);
+            }
         }
     }
 
@@ -2751,6 +2786,188 @@ impl InMemoryStore {
             guard.checkpoint = AuditVerifyCheckpoint::default();
             guard.mutation_epoch = guard.mutation_epoch.wrapping_add(1);
         }
+    }
+
+    /// Test helper: directly seed a large dataset of policies, policy versions, pipelines
+    /// (with maintained secondary indexes), and a multi-partition run without paying per-record
+    /// ML-DSA-65 audit-signing overhead during scale tests.
+    #[cfg(test)]
+    pub(crate) fn seed_large_notification_scope_fixture(
+        &self,
+        num_pipelines: usize,
+        versions_per_policy: usize,
+        run_partitions: u32,
+    ) -> (Uuid, Uuid, Uuid, Uuid) {
+        use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule};
+
+        let mut guard = self.write().expect("write lock");
+        let now = Timestamp::now();
+        let actor_id = Uuid::new_v4();
+        let conn_id = Uuid::new_v4();
+        let target_conn_id = Uuid::new_v4();
+        let sink_id = Uuid::new_v4();
+
+        for (id, name) in [(conn_id, "scale-src"), (target_conn_id, "scale-src-target")] {
+            guard.connections.insert(
+                id,
+                Connection {
+                    id,
+                    name: name.to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    created_by: Some(actor_id),
+                    created_at: now,
+                },
+            );
+        }
+        guard.sinks.insert(
+            sink_id,
+            SinkRecord {
+                id: sink_id,
+                name: "scale-dst".to_owned(),
+                kind: "clickhouse".to_owned(),
+                config: json!({}),
+                secret_id: None,
+                object_store_url: None,
+                created_by: Some(actor_id),
+                created_at: now,
+            },
+        );
+
+        let definition = PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "items".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "id".to_owned(),
+                    classification: Some(ClassificationLabel::Public),
+                    action: ColumnAction::Keep,
+                    entity_type: None,
+                    key_name: None,
+                }],
+                rows: vec![],
+            }],
+        };
+
+        let mut target_policy_id = Uuid::nil();
+        let mut target_pipeline_id = Uuid::nil();
+        let mut target_pv = None;
+
+        for i in 0..num_pipelines {
+            let env = if i % 2 == 0 {
+                PolicyEnvironment::ProdAnalytics
+            } else {
+                PolicyEnvironment::LowerEnv
+            };
+            let connection_id = if i == num_pipelines - 1 {
+                target_conn_id
+            } else {
+                conn_id
+            };
+            let policy_id = Uuid::new_v4();
+            let last_version = u32::try_from(versions_per_policy.max(1)).expect("version fits u32");
+            guard.policies.insert(
+                policy_id,
+                Policy {
+                    id: policy_id,
+                    name: format!("scale-pol-{i}"),
+                    description: "scale test".to_owned(),
+                    connection_id,
+                    sink_id,
+                    environment: env,
+                    target_mode: TargetMode::Raw,
+                    latest_version: last_version,
+                    latest_version_state: Some(PolicyVersionState::Approved),
+                    latest_approved_version: Some(last_version),
+                    created_by: actor_id,
+                    created_at: now,
+                    archived_at: None,
+                    archived_by: None,
+                },
+            );
+
+            for v in 1..=last_version {
+                let pv = PolicyVersion {
+                    id: Uuid::new_v4(),
+                    policy_id,
+                    version: v,
+                    state: if v == last_version {
+                        PolicyVersionState::Approved
+                    } else {
+                        PolicyVersionState::Draft
+                    },
+                    definition: definition.clone(),
+                    definition_hash: format!("hash-{i}-{v}"),
+                    author_id: actor_id,
+                    author_username: None,
+                    author_display_name: None,
+                    created_at: now,
+                    submitted_at: (v == last_version).then_some(now),
+                    finalized_at: (v == last_version).then_some(now),
+                };
+                if i == num_pipelines - 1 && v == last_version {
+                    target_pv = Some(pv.clone());
+                }
+                guard.policy_versions.insert((policy_id, v), pv);
+            }
+
+            let pipeline = Pipeline {
+                id: Uuid::new_v4(),
+                name: format!("scale-pipe-{i}"),
+                connection_id,
+                sink_id,
+                policy_id,
+                policy_version: last_version,
+                target_mode: TargetMode::Raw,
+                drift_policy: DriftPolicy::Warn,
+                schedule_cron: None,
+                schedule_enabled: false,
+                next_run_at: None,
+                last_scheduled_at: None,
+                created_by: actor_id,
+                created_at: now,
+            };
+            guard.index_pipeline(&pipeline);
+            guard.pipelines.insert(pipeline.id, pipeline.clone());
+
+            if i == num_pipelines - 1 {
+                target_policy_id = policy_id;
+                target_pipeline_id = pipeline.id;
+            }
+        }
+
+        let run_id = Uuid::new_v4();
+        let pv = target_pv.expect("target policy version");
+        let planned = guard
+            .plan_and_index_run_partitions(run_id, "mssql-bak", &pv, run_partitions)
+            .expect("plan partitions");
+        let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
+        guard.insert_run(Run {
+            id: run_id,
+            pipeline_id: Some(target_pipeline_id),
+            pipeline_name: Some(format!("scale-pipe-{}", num_pipelines - 1)),
+            snapshot_id: None,
+            policy_version_id: pv.id,
+            status: RunStatus::Running,
+            read_mode: planned.read_mode,
+            stage_id: Some(format!("stage_{}", run_id.simple())),
+            commit_id: None,
+            key_versions: planned.key_versions,
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            triggered_by: actor_id,
+            started_at: now,
+            finished_at: None,
+            partitions_total,
+            partitions_completed: 0,
+            partitions: Vec::new(),
+        });
+
+        (target_conn_id, target_policy_id, target_pipeline_id, run_id)
     }
 
     async fn acquire_audit_verify_permit(&self) -> Result<OwnedSemaphorePermit> {
@@ -7016,6 +7233,7 @@ impl MetadataStore for InMemoryStore {
                 created_by: actor.id(),
                 created_at: now,
             };
+            guard.index_pipeline(&pipeline);
             guard.pipelines.insert(pipeline.id, pipeline.clone());
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -7180,6 +7398,7 @@ impl MetadataStore for InMemoryStore {
                 created_by: actor.id(),
                 created_at: now,
             };
+            guard.index_pipeline(&pipeline);
             guard.pipelines.insert(pipeline.id, pipeline.clone());
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -7340,6 +7559,12 @@ impl MetadataStore for InMemoryStore {
                 created_by: existing.created_by,
                 created_at: existing.created_at,
             };
+            if existing.policy_id != updated.policy_id
+                || existing.connection_id != updated.connection_id
+            {
+                guard.unindex_pipeline(&existing);
+                guard.index_pipeline(&updated);
+            }
             guard.pipelines.insert(updated.id, updated.clone());
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -7387,6 +7612,7 @@ impl MetadataStore for InMemoryStore {
             }
 
             guard.pipelines.remove(&pipeline_id);
+            guard.unindex_pipeline(&existing);
             // Mirror SQL `ON DELETE SET NULL`: clear `pipeline_id` on historical runs and
             // drop the pipeline's secondary-index bucket while preserving the snapshotted
             // `pipeline_name`, compliance reports, and lineage.
@@ -8049,6 +8275,114 @@ impl MetadataStore for InMemoryStore {
             })?;
         run.partitions = guard.run_partitions_for(run_id);
         Ok(run)
+    }
+
+    async fn resolve_notification_scope(
+        &self,
+        resource_kind: &str,
+        resource_id: &str,
+        parent_id: Option<&str>,
+        route_context: Option<&RealtimeEventRouteContext>,
+    ) -> Result<ResolvedEventScope> {
+        let mut scope = ResolvedEventScope::default();
+        if let Some(ctx) = route_context {
+            if let Some(pipeline_id) = ctx.pipeline_id {
+                scope.push_pipeline(pipeline_id);
+            }
+            if let Some(env) = ctx.environment {
+                scope.push_environment(env);
+            }
+        }
+
+        // Fast path: non-fanout events (`pipeline` and `run`) with both `pipeline_id` and
+        // `environment` already supplied in `route_context` need no store read lock at all.
+        if matches!(resource_kind, "pipeline" | "run")
+            && !scope.pipeline_ids.is_empty()
+            && !scope.environments.is_empty()
+        {
+            return Ok(scope);
+        }
+
+        // Fast path: workspace-global events with no explicit `pipeline_id` need no store lookup.
+        if !matches!(
+            resource_kind,
+            "pipeline" | "run" | "policy_version" | "policy" | "snapshot"
+        ) && scope.pipeline_ids.is_empty()
+        {
+            return Ok(scope);
+        }
+
+        let guard = self.read()?;
+        let mut policy_ids: Vec<Uuid> = Vec::new();
+        match resource_kind {
+            "pipeline" => {
+                if let Ok(pipeline_id) = Uuid::parse_str(resource_id) {
+                    scope.push_pipeline(pipeline_id);
+                }
+            }
+            "run" => {
+                if let Ok(run_id) = Uuid::parse_str(resource_id)
+                    && let Some(run) = guard.runs.get(&run_id)
+                    && let Some(pipeline_id) = run.pipeline_id
+                {
+                    scope.push_pipeline(pipeline_id);
+                }
+            }
+            "policy_version" => {
+                if let Some(parent_id) = parent_id
+                    && let Ok(policy_id) = Uuid::parse_str(parent_id)
+                {
+                    policy_ids.push(policy_id);
+                }
+            }
+            "policy" => {
+                if let Ok(policy_id) = Uuid::parse_str(resource_id) {
+                    policy_ids.push(policy_id);
+                }
+            }
+            "snapshot" => {
+                let conn_id = route_context
+                    .and_then(|ctx| ctx.connection_id)
+                    .or_else(|| parent_id.and_then(|raw| Uuid::parse_str(raw).ok()));
+                if let Some(connection_id) = conn_id
+                    && let Some(pipeline_ids) = guard.pipelines_by_connection.get(&connection_id)
+                {
+                    for &pipeline_id in pipeline_ids {
+                        scope.push_pipeline(pipeline_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let expand_pipelines_from_policies =
+            scope.pipeline_ids.is_empty() && !policy_ids.is_empty();
+
+        for &pipeline_id in &scope.pipeline_ids {
+            if let Some(pipeline) = guard.pipelines.get(&pipeline_id)
+                && !policy_ids.contains(&pipeline.policy_id)
+            {
+                policy_ids.push(pipeline.policy_id);
+            }
+        }
+
+        if expand_pipelines_from_policies {
+            for &policy_id in &policy_ids {
+                if let Some(bound_pipelines) = guard.pipelines_by_policy.get(&policy_id) {
+                    for &pipeline_id in bound_pipelines {
+                        scope.push_pipeline(pipeline_id);
+                    }
+                }
+            }
+        }
+
+        for &policy_id in &policy_ids {
+            if let Some(policy) = guard.policies.get(&policy_id) {
+                scope.push_environment(policy.environment);
+            }
+        }
+
+        Ok(scope)
     }
 
     async fn commit_run(
