@@ -25,7 +25,8 @@ Start here for repository-wide rules and CI-enforced checks.
   names, hostnames, real backups or real schemas, in code, docs, tests, commit messages or PRs.
 - **Keys and secrets** (ADR 0008): never store, log or return plaintext. Use envelope encryption in the
   metadata DB, with the KEK only from `UNBAK_KEK_FILE`, unwrapped into zeroizing `SecretBytes` buffers
-  (`unbak-keys` enforces `#![forbid(unsafe_code)]`; hardened worker deployments handle process-level memory locking).
+  (`unbak-keys` and `unbak-worker` enforce `#![forbid(unsafe_code)]` and run no `mlockall` or
+  `setrlimit` startup hook; operators enforce swap-off and core-dump limits at the container or OS level).
 - **Deny by default** (ADR 0006): never decode or emit a column or row that the approved policy doesn't allow.
 - **No `unsafe`** anywhere (workspace `forbid`). Use checked arithmetic and validate every length read from a file.
 - **No `std::env::var` in library code** (`clippy.toml`). Binaries take flags; secrets come from files, never flag values.
