@@ -539,7 +539,7 @@ export function CatalogExplorerScreen({
                         className={`shrink-0 rounded-md px-2 py-1 text-xs font-semibold transition-colors cursor-pointer ${
                           allTablesMode
                             ? 'bg-indigo-600 text-white hover:bg-indigo-700'
-                            : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                            : 'border border-outline bg-white text-slate-700 hover:bg-slate-50'
                         }`}
                       >
                         All Tables
