@@ -91,7 +91,7 @@ The console uses a Material 3 theme seeded from teal. It opens in light mode; th
 | [crates/source-mssql-bak](crates/source-mssql-bak/README.md) | Clean-room SQL Server `.bak` decoder (MTF/MSSQLBAK v2, XPRESS, ZSTD, Differential DCM, AES-256/TDE, `ROW`/`PAGE` compression, LOBs, Selective `IAM`/`PFS`, Columnstore, fuzzy LSN) |
 | [crates/source-postgres](crates/source-postgres/README.md) | PostgreSQL `COPY ... FORMAT binary` (`PGCOPY`) source, type mapper, SQL-injection-safe pushdown, key-range partitions (proves Goal G5 with zero core edits) |
 | [crates/sink-clickhouse](crates/sink-clickhouse/README.md) | Pure-Rust ClickHouse `FORMAT Native` encoder, RAW & LAKE DDL, least-privilege insert vs commit credentials, dedup tokens, atomic `EXCHANGE TABLES` |
-| [crates/sink-iceberg](crates/sink-iceberg/README.md) | Apache Iceberg v2 sink with streaming Parquet 2.0 + ZSTD writes, run-scoped immutable snapshots, CAS Postgres SQL catalog, and DuckDB `iceberg_scan` views |
+| [crates/sink-iceberg](crates/sink-iceberg/README.md) | Apache Iceberg v2 sink with streaming Parquet 2.0 + ZSTD writes to local `warehouse_root`, run-scoped immutable snapshots, `InMemorySqlCatalog` + canonical Postgres CAS SQL queries, and DuckDB `iceberg_scan` views |
 | [crates/unbak-classify](crates/unbak-classify/README.md) | HIPAA-18 & Secrets rule packs (plus custom rule packs), bounded value profilers (SSN, Luhn, NPI, DOB, entropy, JWT/PEM, free-text), and `SampleMasker` |
 | [crates/unbak-keys](crates/unbak-keys/README.md) | v1 (`AES-256-GCM`) & hybrid v2 (`ML-KEM-768+AES-256-GCM`) envelope encryption, `FileKekProvider` (`0o600`/`0o440`), pure-Rust NIST FIPS 203 `ML-KEM-768` & FIPS 204 `ML-DSA-65` |
 | [crates/unbak-policy](crates/unbak-policy/README.md) | Deny-by-default policy compiler, bounded `RowPredicate` parser/evaluator, lower-env guard rejecting `keep` on `phi.direct`/`secret` |
@@ -137,16 +137,16 @@ cargo run -p unbak-cli -- --json run --demo --workers 2 --partitions 4
 cd ui && npm ci && npm run dev
 ```
 
-Open `http://localhost:5173` and sign in with any synthetic mock account (`pat.viewer`, `alex.steward`, `morgan.approver`, `jordan.approver`, `riley.operator`, or `casey.admin`) using password `demo-password`. Sign in as `casey.admin` to explore **Users & Access** (users, custom roles, granular permissions, and `ML-KEM-768` user provisioning), **Keys & Secrets** (envelope-encrypted tokenization keys and connector credentials), and **Security & Audit** (PQC key rotation and client-side `ML-DSA-65` audit verification) — see [ui/README.md](ui/README.md) for the full 10-screen and test suite reference — or open a second tab signed in as a different role to see real-time cross-tab updates, toast notifications, and live session revocation.
+Open `http://localhost:5173` and sign in with any synthetic mock account (`pat.viewer`, `alex.steward`, `morgan.approver`, `jordan.approver`, `riley.operator`, or `casey.admin`) using password `demo-password`. Browser sign-in and password forms use the Web Crypto API (`crypto.subtle`) for `ML-KEM-768` encryption, which browsers only expose in a secure context (HTTPS or `localhost`). If the dev server runs on a remote host, forward the port locally (`ssh -L 5173:localhost:5173 <host>`) and open `http://localhost:5173`, or serve the console behind HTTPS. Sign in as `casey.admin` to explore **Users & Access** (users, custom roles, granular permissions, and `ML-KEM-768` user provisioning), **Keys & Secrets** (envelope-encrypted tokenization keys and connector credentials), and **Security & Audit** (PQC key rotation and client-side `ML-DSA-65` audit verification) — see [ui/README.md](ui/README.md) for the full 10-screen and test suite reference — or open a second tab signed in as a different role to see real-time cross-tab updates, toast notifications, and live session revocation.
 
 ### 4. Run the Full Local Stack (Docker Compose)
 
-Generate throwaway dev secrets (never reuse in staging/production — `.dev-secrets/` is git-ignored) and launch Postgres, ClickHouse, S3 object storage, `unbak-server`, sandboxed `unbak-worker`, and the UI wired to the live server:
+Generate throwaway dev secrets (never reuse in staging/production — `.dev-secrets/` is git-ignored), create the local `.dev-backups/` folder (also git-ignored; holds factory-generated synthetic `.bak` files for local discovery and can be overridden via `UNBAK_BACKUPS_DIR`), and launch Postgres, ClickHouse, S3 object storage, `unbak-server`, sandboxed `unbak-worker`, and the UI wired to the live server:
 
 > **Note:** In the current runtime, `unbak-server` stores state in memory via `InMemoryStore` (state resets on restart rather than persisting to Postgres), and `unbak-worker` executes a no-op lease handler that acknowledges leased partitions with `noop-<id>` manifests and zero rows. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for details.
 
 ```bash
-mkdir -p .dev-secrets
+mkdir -p .dev-secrets .dev-backups
 if [ ! -f .dev-secrets/kek.json ]; then
   DEV_KEK_B64="$(openssl rand -base64 32)"
   printf '{"active_kek_id":"dev-kek-01","keys":{"dev-kek-01":"%s"}}\n' "$DEV_KEK_B64" > .dev-secrets/kek.json
@@ -164,7 +164,7 @@ chmod 0600 .dev-secrets/approver-password
 docker compose -f deploy/docker-compose.yml --profile app --profile ui up
 ```
 
-Once the stack is up, open `http://localhost:5173` and sign in as `admin` using the password generated in `.dev-secrets/admin-password` (for example, `cat .dev-secrets/admin-password`), or as `approver` using `.dev-secrets/approver-password` to test four-eyes policy approval. The Step 3 mock credentials (`casey.admin` / `demo-password`) do not work here because Compose runs the UI with `VITE_USE_MOCKS=false`, which connects to the live server and hides the mock login hint banner. To generate fresh dev secrets later, delete `.dev-secrets/` and rerun the commands above.
+Once the stack is up, open `http://localhost:5173` and sign in as `admin` using the password generated in `.dev-secrets/admin-password` (for example, `cat .dev-secrets/admin-password`), or as `approver` using `.dev-secrets/approver-password` to test four-eyes policy approval. The Step 3 mock credentials (`casey.admin` / `demo-password`) do not work here because Compose runs the UI with `VITE_USE_MOCKS=false`, which connects to the live server and hides the mock login hint banner. When running Docker Compose on a remote host, do not open the UI over a plain LAN HTTP IP (browsers disable `crypto.subtle` on non-localhost HTTP); instead, use HTTPS or forward the port with `ssh -L 5173:localhost:5173 <host>` and open `http://localhost:5173`. To generate fresh dev secrets later, delete `.dev-secrets/` and rerun the commands above.
 
 ### 5. Production Kubernetes (Helm)
 
@@ -179,7 +179,7 @@ See [deploy/README.md](deploy/README.md) for the hardened Helm chart ([deploy/he
 | **Oracle accuracy** | **2,540 / 2,540 cells (0 mismatches)** across real SQL Server 2022 NONE & XPRESS backups |
 | **Single-core throughput** | **312.4 MB/s** XPRESS decompression · **312.8 MB/s** full E2E (`--release`) → ~30 cores for 1.4 GB/s (10 TB / 2 h) |
 | **Selective read ratio** | **1.7%** of compressed chunks read (`1 / 59` on factory `p0_xpress.bak`; target ≤ 10%) |
-| **Canary leak scan** | **0 / 25** planted PHI canaries survive across `.bak → de-id → live ClickHouse 24.8` and `Postgres → de-id` |
+| **Canary leak scan** | **0 / 25** planted PHI canaries survive across `.bak → de-id → live ClickHouse 26.7-alpine` and `Postgres → de-id` |
 | **Rust test suite & coverage** | Unit, integration, real-TCP WebSocket RBAC/revocation, and cross-language FIPS 203/204 PQC tests across all 14 workspace crates, plus Docker-backed `smoke_*` integration tests — run `cargo test --workspace --all-features --locked` and `cargo test --workspace --all-features --locked -- --ignored smoke_` |
 | **UI test suite & E2E** | Vitest unit/contract suite and Playwright E2E suite (governance flows, ML-KEM-768/ML-DSA-65 security & admin screens, self-service password change & logout, multi-tab real-time sync & live revocation, responsive layout and accessibility checks across all 10 authenticated screens — see [ui/README.md](ui/README.md)) — run `cd ui && npm test` and `cd ui && npm run test:e2e` |
 | **Fuzzing & supply chain** | **7 `cargo-fuzz` targets × 60 s** green in CI · `cargo deny check` green (zero `openssl`, zero GPL/AGPL) |

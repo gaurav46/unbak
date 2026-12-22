@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -10,7 +12,9 @@ import unittest
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parents[1]
 SCRIPT_PATH = SCRIPT_DIR / "check_doc_sync.py"
+PRE_COMMIT_HOOK = REPO_ROOT / ".githooks" / "pre-commit"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -74,6 +78,22 @@ def _create_valid_fixture(root: Path) -> None:
     _write(root, "ui/src/screens/SecurityAuditScreen.test.tsx", "export {};\n")
     _write(
         root,
+        "ui/vite.config.ts",
+        "export default defineConfig({\n"
+        "  server: {\n"
+        "    port: 5173,\n"
+        "    proxy: {\n"
+        "      '/api': {\n"
+        "        target: process.env.VITE_API_PROXY_TARGET ?? 'http://localhost:8080',\n"
+        "        changeOrigin: true,\n"
+        "        ws: true,\n"
+        "      },\n"
+        "    },\n"
+        "  },\n"
+        "});\n",
+    )
+    _write(
+        root,
         "ui/README.md",
         "# UI\n\n"
         "## Screens\n\n"
@@ -81,7 +101,14 @@ def _create_valid_fixture(root: Path) -> None:
         "2. **Users & Access**: users and roles.\n"
         "3. **Security & Audit**: PQC keys and audit verification.\n\n"
         "## Real-Time Updates\n\n"
-        "All three screens stay synchronized across all 3 screens.\n",
+        "All three screens stay synchronized across all 3 screens.\n\n"
+        "## Scripts\n\n"
+        "Against a running server, pass `--cors-origin http://localhost:5173`:\n\n"
+        "```bash\n"
+        "VITE_USE_MOCKS=false VITE_API_PROXY_TARGET=http://localhost:8080 npm run dev\n"
+        "```\n\n"
+        "The compose `ui` profile (`deploy/docker-compose.yml`) omits `--cors-origin`, "
+        "so `/api/events/ws` upgrades return HTTP 403 today.\n",
     )
     _write(
         root,
@@ -95,7 +122,12 @@ def _create_valid_fixture(root: Path) -> None:
         "```bash\n"
         "cargo run -p unbak-worker -- --server-url http://127.0.0.1:8080 --memory-limit-bytes 67108864\n"
         "```\n\n"
-        "Use `--poll-interval-ms` to tune idle polling.\n",
+        "Use `--poll-interval-ms` to tune idle polling.\n\n"
+        "### 5.4 The UI\n\n"
+        "Start `unbak-server` with `--cors-origin http://localhost:5173` when using the Vite proxy.\n\n"
+        "### 5.5 Local infrastructure (Docker Compose)\n\n"
+        "#### The whole stack in containers\n\n"
+        "`deploy/docker-compose.yml` omits `--cors-origin`, so `/api/events/ws` upgrades return HTTP 403.\n",
     )
     _write(
         root,
@@ -146,15 +178,104 @@ def _create_valid_fixture(root: Path) -> None:
         "<table>\n"
         '<tr class="hd"><th>Screen</th><th>What it does</th></tr>\n'
         "<tr><td>Connections &amp; Snapshots</td><td>Sources and sinks</td></tr>\n"
-        "<tr><td>Users &amp; Access</td><td>Users and roles</td></tr>\n"
-        "<tr><td>Security &amp; Audit</td><td>PQC keys and audit verification</td></tr>\n"
+        "<tr><td>Users &amp; Access</td><td>Users, custom roles, 3-permission RBAC matrix</td></tr>\n"
+        "<tr><td>Security &amp; Audit</td><td>PQC keys, audit verification, Alert Channels &amp; Webhooks</td></tr>\n"
         "</table>\n"
         "</section>\n",
     )
     _write(
         root,
+        "crates/unbak-server/src/models.rs",
+        "pub enum Permission {\n"
+        '    #[serde(rename = "catalog:read")]\n'
+        "    CatalogRead,\n"
+        '    #[serde(rename = "audit:read")]\n'
+        "    AuditRead,\n"
+        '    #[serde(rename = "notifications:manage")]\n'
+        "    NotificationsManage,\n"
+        "}\n"
+        "impl Permission {\n"
+        "    pub const ALL: [Self; 3] = [\n"
+        "        Self::CatalogRead,\n"
+        "        Self::AuditRead,\n"
+        "        Self::NotificationsManage,\n"
+        "    ];\n"
+        "    pub const fn as_str(self) -> &'static str {\n"
+        "        match self {\n"
+        '            Self::CatalogRead => "catalog:read",\n'
+        '            Self::AuditRead => "audit:read",\n'
+        '            Self::NotificationsManage => "notifications:manage",\n'
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "pub enum Role { Viewer, Admin }\n"
+        "impl Role {\n"
+        "    pub const ALL: [Self; 2] = [Self::Viewer, Self::Admin];\n"
+        "}\n",
+    )
+    _write(
+        root,
+        "crates/unbak-server/src/events.rs",
+        "#[derive(Debug, Clone, Copy)]\n"
+        '#[serde(rename_all = "snake_case")]\n'
+        "pub enum RealtimeEventKind {\n"
+        "    /// Connection created.\n"
+        "    ConnectionCreated,\n"
+        "    /// Probe job updated.\n"
+        "    ProbeJobUpdated,\n"
+        "    /// Policy archived.\n"
+        "    PolicyArchived,\n"
+        "    /// Run failed.\n"
+        "    RunFailed,\n"
+        "}\n",
+    )
+    _write(
+        root,
+        "docs/adr/0012-rbac-permissions-and-pqc.md",
+        "# ADR 0012\n\n"
+        "## Decision\n\n"
+        "- Authorization is governed by **3 colon-namespaced permissions**:\n"
+        "  - `catalog:read`, `audit:read`, `notifications:manage`\n\n"
+        "## Implementation Updates (2026-12-14)\n\n"
+        "- Historical note: `Permission::ALL` expanded to **2** permissions earlier.\n",
+    )
+    _write(
+        root,
+        "docs/adr/0013-realtime-websockets-sharedworker.md",
+        "# ADR 0013\n\n"
+        "## Decision\n\n"
+        "- `EventHub` fans out 4 strongly typed `RealtimeEventKind` variants.\n"
+        "- `RealtimeProvider` handles all 4 event kinds.\n\n"
+        "## Implementation Updates (2026-12-13)\n\n"
+        "- Historical note: expanded from 2 to 3 event kinds earlier.\n",
+    )
+    _write(
+        root,
+        "docs/plan/07-security.md",
+        "# Security\n\n"
+        "| Auth | granular 3-permission RBAC ([ADR 0012](../adr/0012-rbac-permissions-and-pqc.md)) |\n",
+    )
+    _write(
+        root,
+        "docs/plan/status.md",
+        "# Status\n\n"
+        "## Post-P4 Milestone (2026-12-08)\n\n"
+        "> **Historical snapshot (2026-12-08):** Originally had 2 permissions and 2 event kinds.\n\n"
+        "| Scope | Details |\n"
+        "|---|---|\n"
+        "| Server | 2 original event kinds |\n\n"
+        "## Final Verified Workspace Snapshot (`main`, 2026-12-21)\n\n"
+        "| Gate | Result | Details |\n"
+        "|---|---|---|\n"
+        "| RBAC & events | **VERIFIED** | **3** granular RBAC permissions, **4** `RealtimeEventKind` variants |\n",
+    )
+    _write(
+        root,
         "deploy/README.md",
         "# Deploy\n\n"
+        "## 1. Local Development Stack (Docker Compose)\n\n"
+        "`deploy/docker-compose.yml` omits `--cors-origin` on `unbak-server`, "
+        "so proxied `/api/events/ws` upgrades return HTTP 403 today.\n\n"
         "Uses HMAC-SHA256 / 8-round mixed-radix Feistel FPE tokenization.\n",
     )
     _write(
@@ -162,6 +283,45 @@ def _create_valid_fixture(root: Path) -> None:
         "crates/unbak-worker/README.md",
         "# unbak-worker\n\n"
         "Supports `--memory-limit-bytes` and `--poll-interval-ms`.\n",
+    )
+    _write(
+        root,
+        "docs/api/openapi.json",
+        '{\n  "paths": {\n    "/api/connections/test": {\n'
+        '      "post": { "summary": "Run a worker-dispatched test probe" }\n'
+        "    }\n  }\n}\n",
+    )
+    _write(
+        root,
+        "rust-toolchain.toml",
+        '[toolchain]\nchannel = "1.100.0"\n',
+    )
+    _write(
+        root,
+        "deploy/docker-compose.yml",
+        "services:\n"
+        "  unbak-build:\n"
+        "    image: rust:1.100.1-bookworm\n"
+        "    environment:\n"
+        '      RUSTUP_TOOLCHAIN: "1.100.0"\n'
+        "  unbak-server:\n"
+        "    command:\n"
+        "      - /cargo-target/debug/unbak-server\n"
+        "      - --bind\n"
+        "      - 0.0.0.0:8080\n"
+        "  ui:\n"
+        "    environment:\n"
+        '      VITE_USE_MOCKS: "false"\n'
+        "      VITE_API_PROXY_TARGET: http://unbak-server:8080\n",
+    )
+    _write(
+        root,
+        "deploy/helm/unbak/values.yaml",
+        "postgres:\n"
+        "  # Dedicated Postgres schema for unbak's LakeCatalog Iceberg v2 SQL catalog in crates/sink-iceberg (ADR 0004).\n"
+        '  icebergCatalogSchema: "iceberg"\n'
+        "  # Run embedded raw SQL migrations (crates/unbak-server/src/sql.rs) automatically on server startup.\n"
+        "  runMigrationsOnStartup: false\n",
     )
 
 
@@ -189,8 +349,12 @@ class CheckDocSyncTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
             self.assertIn("4 CODEOWNERS rule(s)", proc.stdout)
             self.assertIn("3 UI screen(s)", proc.stdout)
+            self.assertIn("3 RBAC permission(s)", proc.stdout)
+            self.assertIn("4 realtime event kind(s)", proc.stdout)
+            self.assertIn("1 deploy toolchain pin(s)", proc.stdout)
             self.assertIn("3 server flag(s)", proc.stdout)
             self.assertIn("3 worker flag(s)", proc.stdout)
+            self.assertIn("3 UI proxy CORS doc(s)", proc.stdout)
 
     def test_codeowners_missing_directory_pattern_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -463,6 +627,637 @@ struct SampleArgs {
                 msg=f"expected docs/adr/ to be excluded, got {errors}",
             )
 
+    def test_stale_rbac_permission_counts_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "docs/adr/0012-rbac-permissions-and-pqc.md",
+                "# ADR 0012\n\n"
+                "## Decision\n\n"
+                "- Authorization is governed by **2 colon-namespaced permissions**:\n"
+                "  - `catalog:read`, `audit:read`, `notifications:manage`\n",
+            )
+            _write(
+                root,
+                "docs/plan/07-security.md",
+                "# Security\n\n| Auth | granular 2-permission RBAC |\n",
+            )
+            _write(
+                root,
+                "docs/deck/source/slides/screens.html",
+                '<section id="screens">\n'
+                '<div class="head"><h2>Three authenticated screens, all shipped</h2></div>\n'
+                "<table>\n"
+                '<tr class="hd"><th>Screen</th><th>What it does</th></tr>\n'
+                "<tr><td>Connections &amp; Snapshots</td><td>Sources and sinks</td></tr>\n"
+                "<tr><td>Users &amp; Access</td><td>Users, 2-permission RBAC matrix</td></tr>\n"
+                "<tr><td>Security &amp; Audit</td><td>PQC keys</td></tr>\n"
+                "</table>\n"
+                "</section>\n",
+            )
+            _write(
+                root,
+                "docs/plan/status.md",
+                "# Status\n\n"
+                "## Final Verified Workspace Snapshot (`main`, 2026-12-21)\n\n"
+                "| RBAC | **VERIFIED** | **2** granular RBAC permissions, **4** `RealtimeEventKind` variants |\n",
+            )
+            count, errors = check_doc_sync.check_rbac_permissions(root)
+            self.assertEqual(count, 3)
+            self.assertTrue(
+                any("docs/adr/0012-rbac-permissions-and-pqc.md:5" in err for err in errors),
+                msg=f"expected ADR 0012 stale permission count error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/plan/07-security.md:3" in err for err in errors),
+                msg=f"expected 07-security.md stale permission count error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/deck/source/slides/screens.html:6" in err for err in errors),
+                msg=f"expected screens.html stale permission count error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/plan/status.md:5" in err for err in errors),
+                msg=f"expected status.md stale permission count error, got {errors}",
+            )
+
+    def test_missing_rbac_permission_name_in_adr_0012_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "docs/adr/0012-rbac-permissions-and-pqc.md",
+                "# ADR 0012\n\n"
+                "## Decision\n\n"
+                "- Authorization is governed by **3 colon-namespaced permissions**:\n"
+                "  - `catalog:read`, `audit:read`\n",
+            )
+            _, errors = check_doc_sync.check_rbac_permissions(root)
+            self.assertEqual(len(errors), 1, msg=f"unexpected errors: {errors}")
+            self.assertIn("docs/adr/0012-rbac-permissions-and-pqc.md", errors[0])
+            self.assertIn("notifications:manage", errors[0])
+
+    def test_stale_realtime_event_counts_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "docs/adr/0013-realtime-websockets-sharedworker.md",
+                "# ADR 0013\n\n"
+                "## Decision\n\n"
+                "- `EventHub` fans out 3 strongly typed `RealtimeEventKind` variants.\n"
+                "- `RealtimeProvider` handles all 3 event kinds.\n",
+            )
+            _write(
+                root,
+                "docs/plan/status.md",
+                "# Status\n\n"
+                "## Final Verified Workspace Snapshot (`main`, 2026-12-21)\n\n"
+                "| RBAC | **VERIFIED** | **3** granular RBAC permissions, **3** `RealtimeEventKind` variants |\n",
+            )
+            count, errors = check_doc_sync.check_realtime_events(root)
+            self.assertEqual(count, 4)
+            self.assertTrue(
+                any("docs/adr/0013-realtime-websockets-sharedworker.md:5" in err for err in errors),
+                msg=f"expected ADR 0013 line 5 stale event count error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/adr/0013-realtime-websockets-sharedworker.md:6" in err for err in errors),
+                msg=f"expected ADR 0013 line 6 stale event count error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/plan/status.md:5" in err for err in errors),
+                msg=f"expected status.md stale event count error, got {errors}",
+            )
+
+    def test_historical_callouts_and_adr_addenda_are_exempt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "docs/adr/0012-rbac-permissions-and-pqc.md",
+                "# ADR 0012\n\n"
+                "## Decision\n\n"
+                "- Authorization is governed by **3 colon-namespaced permissions**:\n"
+                "  - `catalog:read`, `audit:read`, `notifications:manage`\n\n"
+                "## Implementation Updates (2026-12-14 · Historical Addendum)\n\n"
+                "- `Permission::ALL` expanded to **1** permission, then **2** permissions.\n",
+            )
+            _write(
+                root,
+                "docs/adr/0013-realtime-websockets-sharedworker.md",
+                "# ADR 0013\n\n"
+                "## Decision\n\n"
+                "- `EventHub` fans out 4 strongly typed `RealtimeEventKind` variants.\n\n"
+                "## Implementation Updates (2026-12-13)\n\n"
+                "- Console had 2 event kinds and later expanded from 2 to 3 variants.\n",
+            )
+            _write(
+                root,
+                "docs/plan/status.md",
+                "# Status\n\n"
+                "## Post-P4 Milestone (2026-12-08)\n\n"
+                "> **Historical snapshot (2026-12-08):** 1 colon-namespaced permissions and 2 event kinds.\n\n"
+                "| Scope | Details |\n"
+                "|---|---|\n"
+                "| Server | 2 `RealtimeEventKind` variants and 1 permission |\n\n"
+                "## Final Verified Workspace Snapshot (`main`, 2026-12-21)\n\n"
+                "| Gate | Result | Details |\n"
+                "|---|---|---|\n"
+                "| RBAC & events | **VERIFIED** | **3** granular RBAC permissions, **4** `RealtimeEventKind` variants |\n",
+            )
+            _, perm_errors = check_doc_sync.check_rbac_permissions(root)
+            _, event_errors = check_doc_sync.check_realtime_events(root)
+            self.assertEqual(perm_errors, [], msg=f"unexpected permission errors: {perm_errors}")
+            self.assertEqual(event_errors, [], msg=f"unexpected event errors: {event_errors}")
+
+    def test_stale_synchronous_probe_wording_in_docs_compose_and_openapi_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "crates/unbak-server/README.md",
+                "# unbak-server\n\n"
+                "- **SSRF-hardened synchronous test probes:** runs directly on the server.\n",
+            )
+            _write(
+                root,
+                "deploy/README.md",
+                "# Deploy\n\n"
+                "Enables synchronous connection and sink test probes in local dev.\n",
+            )
+            _write(
+                root,
+                "deploy/docker-compose.yml",
+                "# DEV-ONLY: allow synchronous probes to reach bundled services.\n",
+            )
+            _write(
+                root,
+                "docs/api/openapi.json",
+                '{\n  "summary": "Run a bounded synchronous test probe for a draft source connection",\n'
+                '  "description": "Synchronous test probe concurrency limit reached; retry shortly"\n}\n',
+            )
+            _, errors = check_doc_sync.check_stale_probe_docs(root)
+            self.assertTrue(
+                any("crates/unbak-server/README.md:3" in err for err in errors),
+                msg=f"expected server README stale probe error, got {errors}",
+            )
+            self.assertTrue(
+                any("deploy/README.md:3" in err for err in errors),
+                msg=f"expected deploy README stale probe error, got {errors}",
+            )
+            self.assertTrue(
+                any("deploy/docker-compose.yml:1" in err for err in errors),
+                msg=f"expected docker-compose stale probe error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/api/openapi.json:2" in err for err in errors),
+                msg=f"expected openapi summary stale probe error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/api/openapi.json:3" in err for err in errors),
+                msg=f"expected openapi 429 stale probe error, got {errors}",
+            )
+
+    def test_cargo_package_flag_does_not_trigger_direct_bin_flag_check(self) -> None:
+        doc = (
+            "```bash\n"
+            "cargo bench -p unbak-server --bench list_runs_latency\n"
+            "cargo bench --package unbak-worker --bench deid_pipeline_overlap\n"
+            "```\n"
+        )
+        errors = check_doc_sync.check_cli_flags_in_doc(
+            "docs/DEVELOPMENT.md",
+            doc,
+            {"--listen", "--help", "--version"},
+            {"--server-url", "--help", "--version"},
+        )
+        self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
+
+    def test_helm_values_stale_crate_comments_fail_and_plan_risks_note_is_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "deploy/helm/unbak/values.yaml",
+                "postgres:\n"
+                "  # Dedicated Postgres schema used by iceberg-rust SQL catalog (ADR 0004).\n"
+                '  icebergCatalogSchema: "iceberg"\n'
+                "  # Run sqlx migrations automatically on server startup.\n"
+                "  runMigrationsOnStartup: false\n",
+            )
+            _write(
+                root,
+                "docs/plan/08-risks-open-questions.md",
+                "# Risks\n\n"
+                "| R8 | `crates/sink-iceberg` does not depend on `iceberg-rust`. |\n",
+            )
+            _, errors = check_doc_sync.check_banned_terms(root)
+            self.assertTrue(
+                any(
+                    "deploy/helm/unbak/values.yaml:2" in err and "iceberg-rust" in err
+                    for err in errors
+                ),
+                msg=f"expected iceberg-rust error in Helm values, got {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "deploy/helm/unbak/values.yaml:4" in err and "sqlx" in err
+                    for err in errors
+                ),
+                msg=f"expected sqlx error in Helm values, got {errors}",
+            )
+            self.assertFalse(
+                any("docs/plan/08-risks-open-questions.md" in err for err in errors),
+                msg=f"expected risks doc iceberg-rust note to remain allowed, got {errors}",
+            )
+
+    def test_deploy_toolchain_sync_mismatch_and_missing_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "deploy/docker-compose.yml",
+                "services:\n"
+                "  unbak-build:\n"
+                "    image: rust:1.100.1-bookworm\n"
+                "    environment:\n"
+                '      RUSTUP_TOOLCHAIN: "1.99.0"\n',
+            )
+            checked, errors = check_doc_sync.check_deploy_toolchain_sync(root)
+            self.assertEqual(checked, 1)
+            self.assertEqual(len(errors), 1, msg=f"unexpected errors: {errors}")
+            self.assertIn("deploy/docker-compose.yml:5", errors[0])
+            self.assertIn("1.99.0", errors[0])
+            self.assertIn("1.100.0", errors[0])
+
+            _write(
+                root,
+                "deploy/docker-compose.yml",
+                "services:\n"
+                "  unbak-build:\n"
+                "    image: rust:1.100.1-bookworm\n",
+            )
+            checked_missing, missing_errors = check_doc_sync.check_deploy_toolchain_sync(root)
+            self.assertEqual(checked_missing, 0)
+            self.assertTrue(
+                any("missing RUSTUP_TOOLCHAIN" in err for err in missing_errors),
+                msg=f"expected missing RUSTUP_TOOLCHAIN error, got {missing_errors}",
+            )
+
+    def test_deploy_toolchain_sync_allows_different_rust_image_patch_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "deploy/docker-compose.yml",
+                "services:\n"
+                "  unbak-build:\n"
+                "    image: rust:1.100.2-bookworm\n"
+                "    environment:\n"
+                '      RUSTUP_TOOLCHAIN: "1.100.0"\n',
+            )
+            checked, errors = check_doc_sync.check_deploy_toolchain_sync(root)
+            self.assertEqual(checked, 1)
+            self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
+
+    def test_ui_proxy_cors_docs_pass_on_valid_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            checked, errors = check_doc_sync.check_ui_proxy_cors_docs(root)
+            self.assertEqual(checked, 3)
+            self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
+
+    def test_ui_proxy_cors_docs_missing_native_cors_origin_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "ui/README.md",
+                "# UI\n\n"
+                "## Scripts\n\n"
+                "Against a running server:\n\n"
+                "```bash\n"
+                "VITE_USE_MOCKS=false VITE_API_PROXY_TARGET=http://localhost:8080 npm run dev\n"
+                "```\n\n"
+                "The compose `ui` profile (`deploy/docker-compose.yml`) omits `--cors-origin` (HTTP 403).\n",
+            )
+            _write(
+                root,
+                "docs/DEVELOPMENT.md",
+                "### 5.4 The UI\n\n"
+                "Vite proxies `/api` to `VITE_API_PROXY_TARGET`.\n\n"
+                "### 5.5 Local infrastructure (Docker Compose)\n\n"
+                "#### The whole stack in containers\n\n"
+                "`deploy/docker-compose.yml` omits `--cors-origin` (HTTP 403).\n",
+            )
+            _, errors = check_doc_sync.check_ui_proxy_cors_docs(root)
+            self.assertTrue(
+                any("ui/README.md" in err and "--cors-origin" in err for err in errors),
+                msg=f"expected ui/README.md missing --cors-origin error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/DEVELOPMENT.md" in err and "--cors-origin" in err for err in errors),
+                msg=f"expected docs/DEVELOPMENT.md missing --cors-origin error, got {errors}",
+            )
+
+    def test_ui_proxy_cors_docs_missing_compose_caveat_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "deploy/README.md",
+                "# Deploy\n\n"
+                "## 1. Local Development Stack (Docker Compose)\n\n"
+                "5. `ui` proxies `/api` to `http://unbak-server:8080`.\n",
+            )
+            _write(
+                root,
+                "docs/DEVELOPMENT.md",
+                "### 5.4 The UI\n\n"
+                "Pass `--cors-origin http://localhost:5173`.\n\n"
+                "### 5.5 Local infrastructure (Docker Compose)\n\n"
+                "#### The whole stack in containers\n\n"
+                "The UI is on http://localhost:5173.\n",
+            )
+            _write(
+                root,
+                "ui/README.md",
+                "# UI\n\n"
+                "## Scripts\n\n"
+                "Pass `--cors-origin http://localhost:5173` for native runs.\n\n"
+                "The compose `ui` profile (`deploy/docker-compose.yml`) sets both variables.\n",
+            )
+            _, errors = check_doc_sync.check_ui_proxy_cors_docs(root)
+            for doc in ("deploy/README.md", "docs/DEVELOPMENT.md", "ui/README.md"):
+                self.assertTrue(
+                    any(doc in err and "--cors-origin" in err for err in errors),
+                    msg=f"expected {doc} missing --cors-origin Compose error, got {errors}",
+                )
+                self.assertTrue(
+                    any(doc in err and "403" in err for err in errors),
+                    msg=f"expected {doc} missing 403 Compose caveat error, got {errors}",
+                )
+
+    def test_ui_proxy_cors_docs_stale_403_fails_when_compose_adds_cors_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "deploy/docker-compose.yml",
+                "services:\n"
+                "  unbak-server:\n"
+                "    command:\n"
+                "      - /cargo-target/debug/unbak-server\n"
+                "      - --bind\n"
+                "      - 0.0.0.0:8080\n"
+                "      - --cors-origin\n"
+                "      - http://localhost:5173\n"
+                "  ui:\n"
+                "    environment:\n"
+                '      VITE_USE_MOCKS: "false"\n'
+                "      VITE_API_PROXY_TARGET: http://unbak-server:8080\n",
+            )
+            _, errors = check_doc_sync.check_ui_proxy_cors_docs(root)
+            for doc in ("deploy/README.md", "docs/DEVELOPMENT.md", "ui/README.md"):
+                self.assertTrue(
+                    any(doc in err and "403" in err for err in errors),
+                    msg=f"expected stale 403 error for {doc}, got {errors}",
+                )
+
+    def test_ui_proxy_cors_docs_passes_when_compose_adds_cors_origin_and_docs_updated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "deploy/docker-compose.yml",
+                "services:\n"
+                "  unbak-server:\n"
+                "    command:\n"
+                "      - /cargo-target/debug/unbak-server\n"
+                "      - --cors-origin\n"
+                "      - http://localhost:5173\n"
+                "  ui:\n"
+                "    environment:\n"
+                '      VITE_USE_MOCKS: "false"\n'
+                "      VITE_API_PROXY_TARGET: http://unbak-server:8080\n",
+            )
+            _write(
+                root,
+                "deploy/README.md",
+                "# Deploy\n\n"
+                "## 1. Local Development Stack (Docker Compose)\n\n"
+                "`deploy/docker-compose.yml` passes `--cors-origin http://localhost:5173`.\n",
+            )
+            _write(
+                root,
+                "docs/DEVELOPMENT.md",
+                "### 5.4 The UI\n\n"
+                "Pass `--cors-origin http://localhost:5173`.\n\n"
+                "### 5.5 Local infrastructure (Docker Compose)\n\n"
+                "#### The whole stack in containers\n\n"
+                "`deploy/docker-compose.yml` passes `--cors-origin http://localhost:5173`.\n",
+            )
+            _write(
+                root,
+                "ui/README.md",
+                "# UI\n\n"
+                "## Scripts\n\n"
+                "Pass `--cors-origin http://localhost:5173` for native runs (else HTTP 403).\n\n"
+                "The compose `ui` profile (`deploy/docker-compose.yml`) passes `--cors-origin`.\n",
+            )
+            _, errors = check_doc_sync.check_ui_proxy_cors_docs(root)
+            self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
+
+    def test_ui_proxy_cors_docs_ignores_commented_out_compose_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "deploy/docker-compose.yml",
+                "services:\n"
+                "  unbak-server:\n"
+                "    command:\n"
+                "      - /cargo-target/debug/unbak-server\n"
+                "      # - --cors-origin\n"
+                "      # - http://localhost:5173\n"
+                "  ui:\n"
+                "    environment:\n"
+                '      VITE_USE_MOCKS: "false"\n'
+                "      VITE_API_PROXY_TARGET: http://unbak-server:8080\n",
+            )
+            _, errors = check_doc_sync.check_ui_proxy_cors_docs(root)
+            self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
+
+
+class PreCommitHookParityTest(unittest.TestCase):
+    """Verify .githooks/pre-commit runs check_doc_sync.py for every input check_doc_sync.py inspects."""
+
+    @staticmethod
+    def _init_temp_repo(root: Path) -> tuple[Path, Path, dict[str, str]]:
+        git_base = [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ]
+        subprocess.run([*git_base, "init", "-q"], cwd=root, check=True)
+        _write(root, "docs/deck/unbak-plan.html", "<html>initial</html>\n")
+        subprocess.run([*git_base, "add", "docs/deck/unbak-plan.html"], cwd=root, check=True)
+        subprocess.run(
+            [*git_base, "commit", "-q", "-m", "initial"],
+            cwd=root,
+            check=True,
+        )
+        (root / "ui" / "node_modules").mkdir(parents=True, exist_ok=True)
+
+        stub_bin = root / ".stub-bin"
+        stub_bin.mkdir(parents=True, exist_ok=True)
+        log_path = root / ".stub-invocations.log"
+
+        for tool in ("cargo", "npm", "python3", "lychee"):
+            stub = stub_bin / tool
+            stub.write_text(
+                "#!/usr/bin/env sh\n"
+                f'printf "%s %s\\n" "{tool}" "$*" >> "{log_path}"\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            stub.chmod(stub.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        env = os.environ.copy()
+        env["PATH"] = f"{stub_bin}{os.pathsep}{env.get('PATH', '')}"
+        return root, log_path, env
+
+    def _run_hook_for_staged_path(
+        self, repo_root: Path, log_path: Path, env: dict[str, str], rel_path: str
+    ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        log_path.write_text("", encoding="utf-8")
+        _write(repo_root, rel_path, "test content\n")
+        subprocess.run(["git", "add", "--", rel_path], cwd=repo_root, check=True)
+        try:
+            proc = subprocess.run(
+                ["bash", str(PRE_COMMIT_HOOK)],
+                cwd=repo_root,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            invocations = [
+                line for line in log_path.read_text(encoding="utf-8").splitlines() if line
+            ]
+            return proc, invocations
+        finally:
+            subprocess.run(["git", "reset", "-q", "HEAD", "--", rel_path], cwd=repo_root, check=True)
+            target = repo_root / rel_path
+            if target.exists():
+                target.unlink()
+
+    def test_pre_commit_triggers_check_doc_sync_for_all_watched_inputs(self) -> None:
+        watched_paths = (
+            "crates/unbak-core/src/classification.rs",
+            "crates/unbak-server/src/main.rs",
+            "crates/unbak-server/src/models.rs",
+            "crates/unbak-server/src/events.rs",
+            "crates/unbak-worker/src/main.rs",
+            "docs/deck/source/slides/screens.html",
+            "docs/deck/source/slides/deid.html",
+            "ui/src/screens/SecurityAuditScreen.tsx",
+            "ui/vite.config.ts",
+            ".github/CODEOWNERS",
+            ".github/scripts/check_doc_sync.py",
+            "deploy/docker-compose.yml",
+            "deploy/helm/unbak/values.yaml",
+            "rust-toolchain.toml",
+            "docs/api/openapi.json",
+            "docs/DEVELOPMENT.md",
+            "ui/README.md",
+            "docs/plan/03-governance-deid.md",
+        )
+        unwatched_paths = (
+            "crates/unbak-core/src/lib.rs",
+            "docs/deck/source/style.css",
+            "ui/src/App.tsx",
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root, log_path, env = self._init_temp_repo(Path(tmpdir))
+
+            for rel_path in watched_paths:
+                with self.subTest(watched=rel_path):
+                    proc, invocations = self._run_hook_for_staged_path(
+                        repo_root, log_path, env, rel_path
+                    )
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        msg=f"hook failed for {rel_path}: stdout={proc.stdout!r} stderr={proc.stderr!r}",
+                    )
+                    self.assertIn(
+                        "python3 .github/scripts/check_doc_sync.py",
+                        invocations,
+                        msg=f"expected check_doc_sync.py for {rel_path}, got {invocations}",
+                    )
+                    if rel_path.startswith("docs/deck/source/slides/"):
+                        self.assertIn(
+                            "python3 docs/deck/build.py",
+                            invocations,
+                            msg=f"expected docs/deck/build.py for {rel_path}, got {invocations}",
+                        )
+                        self.assertLess(
+                            invocations.index("python3 docs/deck/build.py"),
+                            invocations.index("python3 .github/scripts/check_doc_sync.py"),
+                            msg=f"expected deck freshness check before doc-sync for {rel_path}: {invocations}",
+                        )
+
+            for rel_path in unwatched_paths:
+                with self.subTest(unwatched=rel_path):
+                    proc, invocations = self._run_hook_for_staged_path(
+                        repo_root, log_path, env, rel_path
+                    )
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        msg=f"hook failed for {rel_path}: stdout={proc.stdout!r} stderr={proc.stderr!r}",
+                    )
+                    self.assertNotIn(
+                        "python3 .github/scripts/check_doc_sync.py",
+                        invocations,
+                        msg=f"did not expect check_doc_sync.py for {rel_path}, got {invocations}",
+                    )
+
+    def test_pre_commit_stale_deck_output_fails_cleanly_before_doc_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root, log_path, env = self._init_temp_repo(Path(tmpdir))
+            _write(repo_root, "docs/deck/unbak-plan.html", "<html>stale</html>\n")
+            proc, invocations = self._run_hook_for_staged_path(
+                repo_root, log_path, env, "docs/deck/source/slides/screens.html"
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("docs/deck/unbak-plan.html is stale or unstaged", proc.stderr)
+            self.assertIn("python3 docs/deck/build.py", invocations)
+            self.assertNotIn("python3 .github/scripts/check_doc_sync.py", invocations)
 
 if __name__ == "__main__":
     unittest.main()

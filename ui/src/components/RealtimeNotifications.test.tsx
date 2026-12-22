@@ -7,12 +7,13 @@ import {
   RealtimeActionsContext,
   RealtimeConnectionContext,
   RealtimeFeedContext,
+  RealtimeToastsContext,
   type LiveNotificationItem,
   type RealtimeActionsContextValue,
   type RealtimeFeedContextValue,
 } from '../context/RealtimeContext';
 import type { RealtimeConnectionState, RealtimeTransportKind } from '../lib/realtime/types';
-import { RealtimeHeaderControls } from './RealtimeNotifications';
+import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 
 const SAMPLE_EVENT: RealtimeEvent = {
   id: '00000000-0000-0000-0000-000000000001',
@@ -29,10 +30,26 @@ const SAMPLE_EVENT: RealtimeEvent = {
   occurred_at: '2026-04-01T12:00:00Z',
 };
 
+const PQC_ROTATED_EVENT: RealtimeEvent = {
+  id: '00000000-0000-0000-0000-000000000002',
+  seq: 2,
+  kind: 'pqc_keys_rotated',
+  severity: 'warning',
+  summary: 'PQC signing keys rotated to pqc-audit-v2',
+  actor_id: '00000000-0000-0000-0000-000000000011',
+  actor_username: 'casey.admin',
+  actor_role: 'admin',
+  resource_kind: 'pqc_key',
+  resource_id: 'pqc-audit-v2',
+  screen: 'security',
+  occurred_at: '2026-04-01T12:05:00Z',
+};
+
 interface RealtimeTestProvidersProps {
   connectionState: RealtimeConnectionState;
   transportKind?: RealtimeTransportKind;
   feedOverrides?: Partial<RealtimeFeedContextValue>;
+  toasts?: readonly RealtimeEvent[];
   actionOverrides?: Partial<RealtimeActionsContextValue>;
   children: ReactNode;
 }
@@ -41,16 +58,19 @@ function RealtimeTestProviders({
   connectionState,
   transportKind = 'shared-worker',
   feedOverrides,
+  toasts = [],
   actionOverrides,
   children,
 }: RealtimeTestProvidersProps) {
   const actionsValue: RealtimeActionsContextValue = {
+    markRead: vi.fn(),
     markAllRead: vi.fn(),
     dismissToast: vi.fn(),
     pauseToast: vi.fn(),
     resumeToast: vi.fn(),
     setPersistToasts: vi.fn(),
     clearFeed: vi.fn(),
+    retryConnection: vi.fn(),
     ...actionOverrides,
   };
   const feedValue: RealtimeFeedContextValue = {
@@ -62,7 +82,11 @@ function RealtimeTestProviders({
   return (
     <RealtimeActionsContext.Provider value={actionsValue}>
       <RealtimeConnectionContext.Provider value={{ connectionState, transportKind }}>
-        <RealtimeFeedContext.Provider value={feedValue}>{children}</RealtimeFeedContext.Provider>
+        <RealtimeFeedContext.Provider value={feedValue}>
+          <RealtimeToastsContext.Provider value={{ toasts }}>
+            {children}
+          </RealtimeToastsContext.Provider>
+        </RealtimeFeedContext.Provider>
       </RealtimeConnectionContext.Provider>
     </RealtimeActionsContext.Provider>
   );
@@ -132,6 +156,19 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
       unexpectedCopy: [/Connected and listening for live updates/i, /Direct WS/i],
     },
     {
+      state: 'blocked',
+      transport: 'shared-worker',
+      badgeLabel: 'Sync blocked',
+      subheader: 'Live Sync · Blocked',
+      tooltipTransport: 'SharedWorker WS',
+      expectedCopy: [
+        /Live sync blocked by origin policy/i,
+        /REST actions still work, but real-time updates were rejected\. Check your server allowed origins or reverse-proxy Host header\./i,
+        /REST API reachable/i,
+      ],
+      unexpectedCopy: [/Connected and listening for live updates/i, /SharedWorker WS/i],
+    },
+    {
       state: 'disconnected',
       transport: 'shared-worker',
       badgeLabel: 'Offline',
@@ -174,6 +211,48 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
       }
     },
   );
+
+  it('invokes retryConnection when clicking Retry connection in the blocked popover', async () => {
+    const user = userEvent.setup();
+    const retryConnection = vi.fn();
+
+    render(
+      <RealtimeTestProviders
+        connectionState="blocked"
+        transportKind="shared-worker"
+        actionOverrides={{ retryConnection }}
+      >
+        <RealtimeHeaderControls onNavigate={vi.fn()} />
+      </RealtimeTestProviders>,
+    );
+
+    const badge = screen.getByRole('group', { name: 'Live sync status: blocked' });
+    expect(badge).toHaveTextContent('Sync blocked');
+
+    await user.click(screen.getByRole('button', { name: /^live notifications$/i }));
+    const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+    const retryButton = within(dialog).getByRole('button', { name: /retry connection/i });
+    await user.click(retryButton);
+
+    expect(retryConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it('aligns the Live Activity popover to the left edge when controls sit near the left side of the viewport', async () => {
+    const user = userEvent.setup();
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockReturnValue(new DOMRect(112, 64, 140, 32));
+
+    try {
+      renderHeaderControls('blocked', 'shared-worker');
+      await user.click(screen.getByRole('button', { name: /^live notifications$/i }));
+      const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+      expect(dialog.className).toContain('sm:left-0');
+      expect(dialog.className).toContain('sm:right-auto');
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
 });
 
 describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
@@ -222,7 +301,7 @@ describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
     render(
       <RealtimeTestProviders
         connectionState="connected"
-        feedOverrides={{ feed: [{ event: SAMPLE_EVENT, read: false }] }}
+        feedOverrides={{ feed: [{ event: SAMPLE_EVENT, read: false }], unreadCount: 1 }}
         actionOverrides={{ markAllRead: markAllReadSpy }}
       >
         <div>
@@ -232,7 +311,7 @@ describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
       </RealtimeTestProviders>,
     );
 
-    const bell = screen.getByRole('button', { name: /^live notifications$/i });
+    const bell = screen.getByRole('button', { name: /live notifications \(1 unread\)/i });
     await user.click(bell);
     const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
 
@@ -374,6 +453,131 @@ describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
 
     expect(onNavigate).toHaveBeenCalledWith(
       { screen: 'security', params: { tab: 'notifications' } },
+      expect.any(Object),
+    );
+  });
+});
+
+describe('RealtimeHeaderControls per-item read tracking and route-based labels', () => {
+  it('preserves unread state on open, marks individual items read inline or on jump, and disables mark-all-read at zero', async () => {
+    const user = userEvent.setup();
+    const onNavigate = vi.fn();
+    const markReadSpy = vi.fn();
+    const markAllReadSpy = vi.fn();
+
+    function StatefulFeedHarness() {
+      const [feed, setFeed] = useState<readonly LiveNotificationItem[]>([
+        { event: PQC_ROTATED_EVENT, read: false },
+        { event: SAMPLE_EVENT, read: false },
+      ]);
+      const unreadCount = feed.reduce((acc, item) => acc + (item.read ? 0 : 1), 0);
+
+      const markRead = (eventId: string) => {
+        markReadSpy(eventId);
+        setFeed((prev) =>
+          prev.map((item) => (item.event.id === eventId ? { ...item, read: true } : item)),
+        );
+      };
+
+      const markAllRead = () => {
+        markAllReadSpy();
+        setFeed((prev) => prev.map((item) => (item.read ? item : { ...item, read: true })));
+      };
+
+      return (
+        <RealtimeTestProviders
+          connectionState="connected"
+          feedOverrides={{ feed, unreadCount }}
+          actionOverrides={{ markRead, markAllRead }}
+        >
+          <RealtimeHeaderControls onNavigate={onNavigate} />
+        </RealtimeTestProviders>
+      );
+    }
+
+    render(<StatefulFeedHarness />);
+
+    // Opening Live Activity preserves unreadCount and unread row styling without calling markAllRead.
+    await user.click(screen.getByRole('button', { name: /live notifications \(2 unread\)/i }));
+    expect(markAllReadSpy).not.toHaveBeenCalled();
+
+    const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+    expect(within(dialog).getByText('2 unread')).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole('button', { name: /mark all notifications read/i }),
+    ).toBeEnabled();
+
+    const pqcSummary = within(dialog).getByText(PQC_ROTATED_EVENT.summary);
+    const pqcRow = pqcSummary.closest('div.px-4');
+    expect(pqcRow).toHaveClass('bg-indigo-50/40');
+
+    // Clicking the inline Mark read button marks only that item read and keeps the popover open.
+    await user.click(
+      within(dialog).getByRole('button', {
+        name: `Mark read: ${SAMPLE_EVENT.summary}`,
+      }),
+    );
+    expect(markReadSpy).toHaveBeenCalledWith(SAMPLE_EVENT.id);
+    expect(
+      screen.getByRole('dialog', { name: /live activity notifications/i }),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByText('1 unread')).toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole('button', { name: `Mark read: ${SAMPLE_EVENT.summary}` }),
+    ).not.toBeInTheDocument();
+    expect(pqcRow).toHaveClass('bg-indigo-50/40');
+
+    // Clicking the header Mark all notifications read button clears remaining unread items and disables itself.
+    await user.click(within(dialog).getByRole('button', { name: /mark all notifications read/i }));
+    expect(markAllReadSpy).toHaveBeenCalledTimes(1);
+    expect(within(dialog).queryByText(/unread/i)).not.toBeInTheDocument();
+    expect(
+      within(dialog).getByRole('button', { name: /mark all notifications read/i }),
+    ).toBeDisabled();
+    expect(pqcRow).toHaveClass('bg-white');
+  });
+
+  it('marks item read on row jump, closes the popover, and uses route-derived PQC Key Management labels', async () => {
+    const user = userEvent.setup();
+    const onNavigate = vi.fn();
+    const markReadSpy = vi.fn();
+
+    render(
+      <RealtimeTestProviders
+        connectionState="connected"
+        feedOverrides={{
+          feed: [{ event: PQC_ROTATED_EVENT, read: false }],
+          unreadCount: 1,
+        }}
+        toasts={[
+          {
+            ...PQC_ROTATED_EVENT,
+            screen: 'users',
+          },
+        ]}
+        actionOverrides={{ markRead: markReadSpy }}
+      >
+        <RealtimeHeaderControls onNavigate={onNavigate} />
+        <RealtimeToastStack onNavigate={onNavigate} />
+      </RealtimeTestProviders>,
+    );
+
+    // Toast action button derives "View in PQC Key Management" from the resolved AppRoute even if event.screen is legacy "users".
+    const toastJump = screen.getByRole('button', { name: /view in pqc key management/i });
+    expect(toastJump).toBeInTheDocument();
+
+    // Popover action button displays "Open PQC Key Management", marks the item read, closes the popover, and navigates to /security?tab=pqc.
+    await user.click(screen.getByRole('button', { name: /live notifications \(1 unread\)/i }));
+    const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+    const rowJump = within(dialog).getByRole('button', { name: /open pqc key management/i });
+    await user.click(rowJump);
+
+    expect(markReadSpy).toHaveBeenCalledWith(PQC_ROTATED_EVENT.id);
+    expect(
+      screen.queryByRole('dialog', { name: /live activity notifications/i }),
+    ).not.toBeInTheDocument();
+    expect(onNavigate).toHaveBeenCalledWith(
+      { screen: 'security', params: { tab: 'pqc' } },
       expect.any(Object),
     );
   });

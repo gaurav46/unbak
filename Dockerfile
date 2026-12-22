@@ -9,34 +9,47 @@
 # Both targets run as non-root UID/GID 65532:65532 on gcr.io/distroless/cc-debian12:nonroot
 # and are compatible with readOnlyRootFilesystem: true and dropped ALL capabilities.
 
-ARG RUST_IMAGE=rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
+ARG RUST_IMAGE=rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+ARG CARGO_CHEF_VERSION=0.1.78
 
-FROM ${RUST_IMAGE} AS builder
-
+FROM ${RUST_IMAGE} AS chef
+ARG CARGO_CHEF_VERSION
 WORKDIR /src
+RUN cargo install cargo-chef --version "${CARGO_CHEF_VERSION}" --locked \
+    && rm -rf /usr/local/cargo/registry /usr/local/cargo/git
 
+FROM chef AS planner
+# Copy workspace manifests and crates.
+# Omit rust-toolchain.toml because the base image pins Rust 1.100.1 and does not need rustfmt/clippy.
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo chef prepare --recipe-path recipe.json
+
+# Cook external dependencies into stage filesystem layers (not BuildKit cache mounts)
+# so type=gha,mode=max exports and restores compiled crates across ephemeral runners.
+FROM chef AS cacher-server
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --release --locked --bin unbak-server --recipe-path recipe.json
+
+FROM chef AS cacher-worker
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --release --locked --bin unbak-worker --recipe-path recipe.json
+
+FROM cacher-server AS build-server
 # Copy workspace manifests, crates, and SQL migrations (embedded by unbak-server).
-# Omit rust-toolchain.toml because the base image pins Rust 1.100.0 and does not need rustfmt/clippy.
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY migrations ./migrations
-
-FROM builder AS build-server
-ARG TARGETARCH
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,target=/src/target,id=unbak-server-target-${TARGETARCH},sharing=locked \
-    mkdir -p /out \
+RUN mkdir -p /out \
     && cargo build --release --locked --bin unbak-server \
     && cp /src/target/release/unbak-server /out/unbak-server \
     && strip /out/unbak-server
 
-FROM builder AS build-worker
-ARG TARGETARCH
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,target=/src/target,id=unbak-worker-target-${TARGETARCH},sharing=locked \
-    mkdir -p /out \
+FROM cacher-worker AS build-worker
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY migrations ./migrations
+RUN mkdir -p /out \
     && cargo build --release --locked --bin unbak-worker \
     && cp /src/target/release/unbak-worker /out/unbak-worker \
     && strip /out/unbak-worker

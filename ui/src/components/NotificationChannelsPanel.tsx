@@ -1,14 +1,26 @@
-import { useRef, useState, type FormEvent } from 'react';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type SubmitEvent,
+} from 'react';
 import {
   AlertTriangle,
   Bell,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Edit3,
+  Filter,
   Globe,
   Lock,
   MessageSquare,
   Plus,
   RefreshCw,
+  RotateCcw,
   Send,
   ShieldAlert,
   Trash2,
@@ -20,6 +32,8 @@ import {
   useKeys,
   useNotificationChannels,
   useNotificationDeliveries,
+  usePipelines,
+  useRetryNotificationDelivery,
   useTestNotificationChannel,
   useUpdateNotificationChannel,
 } from '../api/hooks';
@@ -28,12 +42,25 @@ import type {
   NotificationChannelKind,
   NotificationDelivery,
   NotificationDeliveryStatus,
+  PolicyEnvironment,
   RealtimeEventKind,
 } from '../api/types';
-import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
+import {
+  ActionButton,
+  Checkbox,
+  FieldError,
+  FormField,
+  OutlinedButton,
+  Select,
+  Switch,
+  TextInput,
+  focusFieldById,
+} from './FormControls';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
+import { ScrollableRegion } from './ScrollableRegion';
 import { useSession } from '../context/SessionContext';
+import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '../lib/dirtyGuard';
 import { formatTimestamp } from '../lib/format';
 
 interface EventOption {
@@ -101,6 +128,39 @@ function eventKindLabel(kind: RealtimeEventKind): string {
   return ALL_EVENT_LABELS.get(kind) ?? kind.replaceAll('_', ' ');
 }
 
+const ENVIRONMENT_OPTIONS: readonly {
+  value: PolicyEnvironment;
+  label: string;
+  description: string;
+}[] = [
+  {
+    value: 'prod-analytics',
+    label: 'Production (prod-analytics)',
+    description: 'Production analytics pipelines and policies',
+  },
+  {
+    value: 'lower-env',
+    label: 'Lower / Staging (lower-env)',
+    description: 'Staging, QA, and development pipelines',
+  },
+];
+
+function environmentLabel(env: PolicyEnvironment): string {
+  return env === 'prod-analytics' ? 'prod-analytics' : 'lower-env';
+}
+
+function formatPayloadPreview(preview: string | null | undefined): string {
+  if (!preview) {
+    return 'No request payload preview recorded.';
+  }
+  try {
+    const parsed: unknown = JSON.parse(preview);
+    return JSON.stringify(parsed, null, 2);
+  } catch {
+    return preview;
+  }
+}
+
 function channelKindLabel(kind: NotificationChannelKind): string {
   return kind === 'slack_webhook' ? 'Slack webhook' : 'Generic HTTPS';
 }
@@ -148,12 +208,38 @@ function deliveryStatusBadge(delivery: NotificationDelivery): {
   };
 }
 
-export function NotificationChannelsPanel() {
+const DEFAULT_CHANNEL_EVENTS: readonly RealtimeEventKind[] = [
+  'run_failed',
+  'schema_drift_detected',
+];
+
+interface ChannelFormSnapshot {
+  kind: NotificationChannelKind;
+  name: string;
+  url: string;
+  secretId: string;
+  enabled: boolean;
+  events: readonly RealtimeEventKind[];
+  environments: readonly PolicyEnvironment[];
+  pipelineIds: readonly string[];
+}
+
+export interface NotificationChannelsPanelProps {
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
+}
+
+export function NotificationChannelsPanel({
+  onRegisterDirtyGuard,
+  onRequestNavigation,
+}: NotificationChannelsPanelProps = {}) {
   const { hasPermission } = useSession();
   const canReadKeys = hasPermission('keys:read');
+  const canReadCatalog = hasPermission('catalog:read');
 
   const channelsQuery = useNotificationChannels(true);
   const keysQuery = useKeys(canReadKeys);
+  const pipelinesQuery = usePipelines(canReadCatalog);
   const [deliveryChannelFilter, setDeliveryChannelFilter] = useState('');
   const deliveriesQuery = useNotificationDeliveries(true, {
     ...(deliveryChannelFilter ? { channel_id: deliveryChannelFilter } : {}),
@@ -164,21 +250,29 @@ export function NotificationChannelsPanel() {
   const updateChannel = useUpdateNotificationChannel();
   const deleteChannel = useDeleteNotificationChannel();
   const testChannel = useTestNotificationChannel();
+  const retryDelivery = useRetryNotificationDelivery();
 
   const nameInputRef = useRef<HTMLInputElement | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editBaseline, setEditBaseline] = useState<ChannelFormSnapshot | null>(null);
   const [kind, setKind] = useState<NotificationChannelKind>('slack_webhook');
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
   const [secretId, setSecretId] = useState('');
   const [enabled, setEnabled] = useState(true);
   const [selectedEvents, setSelectedEvents] = useState<RealtimeEventKind[]>([
-    'run_failed',
-    'schema_drift_detected',
+    ...DEFAULT_CHANNEL_EVENTS,
   ]);
+  const [selectedEnvironments, setSelectedEnvironments] = useState<PolicyEnvironment[]>([]);
+  const [selectedPipelineIds, setSelectedPipelineIds] = useState<string[]>([]);
   const [showMoreEvents, setShowMoreEvents] = useState(false);
 
+  const [fieldErrors, setFieldErrors] = useState<{
+    name?: string;
+    url?: string;
+    events?: string;
+  }>({});
   const [formFeedback, setFormFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
     null,
   );
@@ -186,105 +280,293 @@ export function NotificationChannelsPanel() {
     kind: 'ok' | 'err';
     text: string;
   } | null>(null);
+  const [deliveryFeedback, setDeliveryFeedback] = useState<{
+    kind: 'ok' | 'err';
+    text: string;
+  } | null>(null);
   const [testingChannelId, setTestingChannelId] = useState<string | null>(null);
   const [togglingChannelId, setTogglingChannelId] = useState<string | null>(null);
+  const [retryingDeliveryId, setRetryingDeliveryId] = useState<string | null>(null);
+  const [expandedDeliveryId, setExpandedDeliveryId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const channels = channelsQuery.data ?? [];
   const deliveries = deliveriesQuery.data ?? [];
   const secrets = keysQuery.data ?? [];
+  const pipelines = useMemo(() => pipelinesQuery.data ?? [], [pipelinesQuery.data]);
+  const pipelineNameById = useMemo(
+    () => new Map(pipelines.map((pipeline) => [pipeline.id, pipeline.name])),
+    [pipelines],
+  );
 
-  const resetFormToNew = () => {
+  const resetFormFields = useCallback(() => {
     setEditingId(null);
+    setEditBaseline(null);
     setKind('slack_webhook');
     setName('');
     setUrl('');
     setSecretId('');
     setEnabled(true);
-    setSelectedEvents(['run_failed', 'schema_drift_detected']);
+    setSelectedEvents([...DEFAULT_CHANNEL_EVENTS]);
+    setSelectedEnvironments([]);
+    setSelectedPipelineIds([]);
+    setFieldErrors({});
+  }, []);
+
+  const resetFormToNewRaw = useCallback(() => {
+    resetFormFields();
     setFormFeedback(null);
     nameInputRef.current?.focus();
-  };
+  }, [resetFormFields]);
 
-  const loadChannelForEdit = (channel: NotificationChannel) => {
+  const loadChannelForEditRaw = useCallback((channel: NotificationChannel) => {
+    const baseline: ChannelFormSnapshot = {
+      kind: channel.kind,
+      name: channel.name,
+      url: channel.url,
+      secretId: channel.secret_id ?? '',
+      enabled: channel.enabled,
+      events: [...channel.events],
+      environments: [...(channel.environments ?? [])],
+      pipelineIds: [...(channel.pipeline_ids ?? [])],
+    };
     setEditingId(channel.id);
-    setKind(channel.kind);
-    setName(channel.name);
-    setUrl(channel.url);
-    setSecretId(channel.secret_id ?? '');
-    setEnabled(channel.enabled);
-    setSelectedEvents([...channel.events]);
+    setEditBaseline(baseline);
+    setKind(baseline.kind);
+    setName(baseline.name);
+    setUrl(baseline.url);
+    setSecretId(baseline.secretId);
+    setEnabled(baseline.enabled);
+    setSelectedEvents([...baseline.events]);
+    setSelectedEnvironments([...baseline.environments]);
+    setSelectedPipelineIds([...baseline.pipelineIds]);
     if (channel.events.some((ev) => ADDITIONAL_EVENT_OPTIONS.some((opt) => opt.kind === ev))) {
       setShowMoreEvents(true);
     }
+    setFieldErrors({});
     setFormFeedback(null);
     nameInputRef.current?.focus();
+  }, []);
+
+  const guardAction = (action: () => void) => {
+    if (onRequestNavigation) {
+      onRequestNavigation(action);
+    } else {
+      action();
+    }
   };
 
+  const resetFormToNew = () => {
+    guardAction(resetFormToNewRaw);
+  };
+
+  const loadChannelForEdit = (channel: NotificationChannel) => {
+    if (editingId === channel.id) {
+      nameInputRef.current?.focus();
+      return;
+    }
+    guardAction(() => loadChannelForEditRaw(channel));
+  };
+
+  const isDirty = useMemo(() => {
+    const baseline: ChannelFormSnapshot = editBaseline ?? {
+      kind: 'slack_webhook',
+      name: '',
+      url: '',
+      secretId: '',
+      enabled: true,
+      events: DEFAULT_CHANNEL_EVENTS,
+      environments: [],
+      pipelineIds: [],
+    };
+    return (
+      kind !== baseline.kind ||
+      name !== baseline.name ||
+      url !== baseline.url ||
+      secretId !== baseline.secretId ||
+      enabled !== baseline.enabled ||
+      !sameStringSet(selectedEvents, baseline.events) ||
+      !sameStringSet(selectedEnvironments, baseline.environments) ||
+      !sameStringSet(selectedPipelineIds, baseline.pipelineIds)
+    );
+  }, [
+    editBaseline,
+    kind,
+    name,
+    url,
+    secretId,
+    enabled,
+    selectedEvents,
+    selectedEnvironments,
+    selectedPipelineIds,
+  ]);
+
+  const saveDisabledReason = useMemo(() => {
+    if (!name.trim()) return 'Channel name is required.';
+    if (!url.trim().startsWith('https://')) {
+      return 'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
+    }
+    if (selectedEvents.length === 0) return 'Select at least one subscribed event.';
+    return undefined;
+  }, [name, url, selectedEvents.length]);
+  const canSave = saveDisabledReason === undefined;
+
+  const validateChannelFields = useCallback((): string | null => {
+    const trimmedName = name.trim();
+    const trimmedUrl = url.trim();
+    const nextFieldErrors: { name?: string; url?: string; events?: string } = {};
+    if (!trimmedName) {
+      nextFieldErrors.name = 'Channel name is required.';
+    }
+    if (!trimmedUrl.startsWith('https://')) {
+      nextFieldErrors.url =
+        'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
+    }
+    if (selectedEvents.length === 0) {
+      nextFieldErrors.events = 'Select at least one subscribed event.';
+    }
+    if (nextFieldErrors.name || nextFieldErrors.url || nextFieldErrors.events) {
+      setFieldErrors(nextFieldErrors);
+      if (nextFieldErrors.name) {
+        focusFieldById('notif-channel-name');
+        return nextFieldErrors.name;
+      }
+      if (nextFieldErrors.url) {
+        focusFieldById('notif-channel-url');
+        return nextFieldErrors.url;
+      }
+      focusFieldById(`notif-event-${PRIMARY_EVENT_OPTIONS[0]!.kind}`);
+      return nextFieldErrors.events!;
+    }
+    setFieldErrors({});
+    return null;
+  }, [name, url, selectedEvents.length]);
+
+  const saveChannelAsync = useCallback(async () => {
+    setFormFeedback(null);
+
+    const validationError = validateChannelFields();
+    if (validationError) {
+      throw new Error(validationError);
+    }
+
+    const trimmedName = name.trim();
+    const trimmedUrl = url.trim();
+    const effectiveSecretId = kind === 'generic_webhook' && secretId ? secretId : null;
+
+    if (editingId) {
+      await updateChannel.mutateAsync({
+        id: editingId,
+        body: {
+          name: trimmedName,
+          kind,
+          url: trimmedUrl,
+          events: selectedEvents,
+          pipeline_ids: selectedPipelineIds,
+          environments: selectedEnvironments,
+          enabled,
+          secret_id: effectiveSecretId,
+        },
+      });
+      setFormFeedback({ kind: 'ok', text: `Updated alert channel "${trimmedName}".` });
+      resetFormFields();
+    } else {
+      await createChannel.mutateAsync({
+        name: trimmedName,
+        kind,
+        url: trimmedUrl,
+        events: selectedEvents,
+        pipeline_ids: selectedPipelineIds,
+        environments: selectedEnvironments,
+        enabled,
+        secret_id: effectiveSecretId,
+      });
+      setFormFeedback({ kind: 'ok', text: `Saved alert channel "${trimmedName}".` });
+      resetFormFields();
+    }
+  }, [
+    validateChannelFields,
+    name,
+    url,
+    selectedEvents,
+    kind,
+    secretId,
+    editingId,
+    updateChannel,
+    selectedPipelineIds,
+    selectedEnvironments,
+    enabled,
+    createChannel,
+    resetFormFields,
+  ]);
+
+  const saveChannelRef = useRef(saveChannelAsync);
+  const discardChannelRef = useRef(resetFormToNewRaw);
+
+  useEffect(() => {
+    saveChannelRef.current = saveChannelAsync;
+    discardChannelRef.current = resetFormToNewRaw;
+  }, [saveChannelAsync, resetFormToNewRaw]);
+
+  const channelLabel = editBaseline?.name ?? (name.trim() || 'this alert channel');
+
+  useEffect(() => {
+    if (!onRegisterDirtyGuard) return;
+    if (!isDirty) {
+      onRegisterDirtyGuard(null);
+      return;
+    }
+    onRegisterDirtyGuard({
+      title: editingId ? 'Unsaved alert channel changes' : 'Unsaved alert channel',
+      description: editingId ? (
+        <>
+          You have unsaved edits on <strong>{channelLabel}</strong>. Save them, discard them, or
+          stay on this channel?
+        </>
+      ) : (
+        <>
+          You have unsaved details for <strong>{channelLabel}</strong>. Save them, discard them, or
+          stay on this form?
+        </>
+      ),
+      saveLabel: 'Save & continue',
+      canSave,
+      saveDisabledReason,
+      discard: () => discardChannelRef.current(),
+      save: () => saveChannelRef.current(),
+    });
+    return () => onRegisterDirtyGuard(null);
+  }, [isDirty, onRegisterDirtyGuard, editingId, channelLabel, canSave, saveDisabledReason]);
+
   const toggleEvent = (eventKind: RealtimeEventKind) => {
+    setFieldErrors((prev) => (prev.events ? { ...prev, events: undefined } : prev));
     setSelectedEvents((prev) =>
       prev.includes(eventKind) ? prev.filter((item) => item !== eventKind) : [...prev, eventKind],
     );
   };
 
-  const handleSubmit = async (ev: FormEvent) => {
+  const toggleEnvironment = (env: PolicyEnvironment) => {
+    setSelectedEnvironments((prev) =>
+      prev.includes(env) ? prev.filter((item) => item !== env) : [...prev, env],
+    );
+  };
+
+  const togglePipelineId = (pipelineId: string) => {
+    setSelectedPipelineIds((prev) =>
+      prev.includes(pipelineId)
+        ? prev.filter((item) => item !== pipelineId)
+        : [...prev, pipelineId],
+    );
+  };
+
+  const handleSubmit = async (ev: SubmitEvent<HTMLFormElement>) => {
     ev.preventDefault();
     setFormFeedback(null);
-
-    const trimmedName = name.trim();
-    const trimmedUrl = url.trim();
-    if (!trimmedName) {
-      setFormFeedback({ kind: 'err', text: 'Channel name is required.' });
+    if (validateChannelFields()) {
       return;
     }
-    if (!trimmedUrl.startsWith('https://')) {
-      setFormFeedback({
-        kind: 'err',
-        text: 'Endpoint URL must start with https:// (plain HTTP is blocked in production).',
-      });
-      return;
-    }
-    if (selectedEvents.length === 0) {
-      setFormFeedback({ kind: 'err', text: 'Select at least one subscribed event.' });
-      return;
-    }
-
-    const effectiveSecretId = kind === 'generic_webhook' && secretId ? secretId : null;
-
     try {
-      if (editingId) {
-        await updateChannel.mutateAsync({
-          id: editingId,
-          body: {
-            name: trimmedName,
-            kind,
-            url: trimmedUrl,
-            events: selectedEvents,
-            enabled,
-            secret_id: effectiveSecretId,
-          },
-        });
-        setFormFeedback({ kind: 'ok', text: `Updated alert channel "${trimmedName}".` });
-        setEditingId(null);
-        setName('');
-        setUrl('');
-        setSecretId('');
-        setSelectedEvents(['run_failed', 'schema_drift_detected']);
-      } else {
-        await createChannel.mutateAsync({
-          name: trimmedName,
-          kind,
-          url: trimmedUrl,
-          events: selectedEvents,
-          enabled,
-          secret_id: effectiveSecretId,
-        });
-        setFormFeedback({ kind: 'ok', text: `Saved alert channel "${trimmedName}".` });
-        setName('');
-        setUrl('');
-        setSecretId('');
-        setSelectedEvents(['run_failed', 'schema_drift_detected']);
-      }
+      await saveChannelAsync();
     } catch (err) {
       setFormFeedback({ kind: 'err', text: errorMessage(err) });
     }
@@ -337,12 +619,36 @@ export function NotificationChannelsPanel() {
     try {
       await deleteChannel.mutateAsync(channel.id);
       if (editingId === channel.id) {
-        resetFormToNew();
+        resetFormToNewRaw();
       }
       setConfirmDeleteId(null);
       setChannelFeedback({ kind: 'ok', text: `Deleted alert channel "${channel.name}".` });
     } catch (err) {
       setChannelFeedback({ kind: 'err', text: errorMessage(err) });
+    }
+  };
+
+  const handleRetryDelivery = async (delivery: NotificationDelivery) => {
+    setDeliveryFeedback(null);
+    setRetryingDeliveryId(delivery.id);
+    try {
+      const replayed = await retryDelivery.mutateAsync(delivery.id);
+      if (replayed.status === 'delivered') {
+        setDeliveryFeedback({
+          kind: 'ok',
+          text: `Replayed delivery to "${replayed.channel_name}" (HTTP ${replayed.http_status ?? 200}).`,
+        });
+      } else {
+        setDeliveryFeedback({
+          kind: 'err',
+          text: `Replay to "${replayed.channel_name}" ${replayed.status}${replayed.error_detail ? `: ${replayed.error_detail}` : ''}.`,
+        });
+      }
+      setExpandedDeliveryId(replayed.id);
+    } catch (err) {
+      setDeliveryFeedback({ kind: 'err', text: errorMessage(err) });
+    } finally {
+      setRetryingDeliveryId(null);
     }
   };
 
@@ -455,27 +761,52 @@ export function NotificationChannelsPanel() {
                             </span>
                           ))}
                         </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600">
+                            <Filter className="h-3 w-3" aria-hidden="true" />
+                            Scope:
+                          </span>
+                          {(channel.environments?.length ?? 0) === 0 &&
+                          (channel.pipeline_ids?.length ?? 0) === 0 ? (
+                            <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                              All pipelines &amp; environments
+                            </span>
+                          ) : (
+                            <>
+                              {(channel.environments ?? []).map((env) => (
+                                <span
+                                  key={env}
+                                  className={`rounded-full border px-2 py-0.5 font-mono text-[11px] font-medium ${
+                                    env === 'prod-analytics'
+                                      ? 'border-indigo-200 bg-indigo-50 text-indigo-800'
+                                      : 'border-sky-200 bg-sky-50 text-sky-800'
+                                  }`}
+                                >
+                                  {environmentLabel(env)}
+                                </span>
+                              ))}
+                              {(channel.pipeline_ids ?? []).map((pid) => (
+                                <span
+                                  key={pid}
+                                  className="rounded-full border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-800"
+                                >
+                                  {pipelineNameById.get(pid) ?? `pipeline:${pid.slice(0, 8)}`}
+                                </span>
+                              ))}
+                            </>
+                          )}
+                        </div>
                       </div>
 
                       <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={channel.enabled}
+                        <Switch
+                          size="md"
+                          checked={channel.enabled}
                           aria-label={`Enable ${channel.name}`}
                           disabled={isToggling}
                           onClick={() => void handleToggleEnabled(channel)}
-                          className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50 ${
-                            channel.enabled ? 'bg-indigo-600' : 'bg-slate-300'
-                          }`}
-                        >
-                          <span
-                            aria-hidden="true"
-                            className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform ${
-                              channel.enabled ? 'translate-x-5' : 'translate-x-0'
-                            }`}
-                          />
-                        </button>
+                        />
                       </div>
                     </div>
 
@@ -591,53 +922,69 @@ export function NotificationChannelsPanel() {
               </div>
             </fieldset>
 
-            <div className="space-y-1.5">
-              <label
-                htmlFor="notif-channel-name"
-                className="block text-xs font-semibold text-slate-700"
-              >
-                Name
-              </label>
-              <TextInput
-                ref={nameInputRef}
-                id="notif-channel-name"
-                value={name}
-                onChange={(ev) => setName(ev.target.value)}
-                className="w-full rounded-lg px-3 py-2 text-xs"
-                placeholder={
-                  kind === 'slack_webhook'
-                    ? 'e.g. Slack #data-platform-ops'
-                    : 'e.g. PagerDuty Security Webhook'
-                }
-                required
-              />
-            </div>
+            <FormField
+              id="notif-channel-name"
+              label="Name"
+              labelClassName="block text-xs font-semibold text-slate-700"
+              error={fieldErrors.name}
+              className="space-y-1.5"
+            >
+              {(controlProps) => (
+                <TextInput
+                  ref={nameInputRef}
+                  {...controlProps}
+                  value={name}
+                  onChange={(ev) => {
+                    setName(ev.target.value);
+                    if (fieldErrors.name) {
+                      setFieldErrors((prev) => ({ ...prev, name: undefined }));
+                    }
+                  }}
+                  className="w-full rounded-lg px-3 py-2 text-xs"
+                  placeholder={
+                    kind === 'slack_webhook'
+                      ? 'e.g. Slack #data-platform-ops'
+                      : 'e.g. PagerDuty Security Webhook'
+                  }
+                  required
+                />
+              )}
+            </FormField>
 
-            <div className="space-y-1.5">
-              <label
-                htmlFor="notif-channel-url"
-                className="block text-xs font-semibold text-slate-700"
-              >
-                Endpoint URL
-              </label>
-              <TextInput
-                id="notif-channel-url"
-                type="url"
-                value={url}
-                onChange={(ev) => setUrl(ev.target.value)}
-                className="w-full rounded-lg px-3 py-2 text-xs"
-                placeholder={
-                  kind === 'slack_webhook'
-                    ? 'https://hooks.slack.com/services/T000/B000/XXX'
-                    : 'https://hooks.example.com/unbak-alerts'
-                }
-                required
-              />
-              <p className="text-[11px] text-slate-500">
-                Must use <code className="font-mono">https://</code>. Loopback, link-local,
-                metadata, and private IPs are blocked by server policy.
-              </p>
-            </div>
+            <FormField
+              id="notif-channel-url"
+              label="Endpoint URL"
+              labelClassName="block text-xs font-semibold text-slate-700"
+              hint={
+                <>
+                  Must use <code className="font-mono">https://</code>. Loopback, link-local,
+                  metadata, and private IPs are blocked by server policy.
+                </>
+              }
+              error={fieldErrors.url}
+              className="space-y-1.5"
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="url"
+                  value={url}
+                  onChange={(ev) => {
+                    setUrl(ev.target.value);
+                    if (fieldErrors.url) {
+                      setFieldErrors((prev) => ({ ...prev, url: undefined }));
+                    }
+                  }}
+                  className="w-full rounded-lg px-3 py-2 text-xs"
+                  placeholder={
+                    kind === 'slack_webhook'
+                      ? 'https://hooks.slack.com/services/T000/B000/XXX'
+                      : 'https://hooks.example.com/unbak-alerts'
+                  }
+                  required
+                />
+              )}
+            </FormField>
 
             {kind === 'generic_webhook' && (
               <div className="space-y-1.5">
@@ -674,9 +1021,19 @@ export function NotificationChannelsPanel() {
               </div>
             )}
 
-            <fieldset className="space-y-2">
+            <fieldset
+              className="space-y-2"
+              aria-invalid={fieldErrors.events ? true : undefined}
+              aria-describedby={fieldErrors.events ? 'notif-events-error' : undefined}
+            >
               <legend className="text-xs font-semibold text-slate-700">Events</legend>
-              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+              <div
+                className={`space-y-2 rounded-xl border bg-slate-50/60 p-3 ${
+                  fieldErrors.events
+                    ? 'border-rose-600 ring-2 ring-rose-600/20'
+                    : 'border-slate-200'
+                }`}
+              >
                 {PRIMARY_EVENT_OPTIONS.map((opt) => {
                   const inputId = `notif-event-${opt.kind}`;
                   return (
@@ -728,6 +1085,77 @@ export function NotificationChannelsPanel() {
                   {showMoreEvents ? 'Hide additional events' : 'Show more events…'}
                 </button>
               </div>
+              <FieldError id="notif-events-error" error={fieldErrors.events} />
+            </fieldset>
+
+            <fieldset className="space-y-2">
+              <legend className="text-xs font-semibold text-slate-700">
+                Environments (optional)
+              </legend>
+              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+                {ENVIRONMENT_OPTIONS.map((opt) => {
+                  const inputId = `notif-env-${opt.value}`;
+                  return (
+                    <div key={opt.value} className="flex items-start gap-2.5 select-none">
+                      <Checkbox
+                        id={inputId}
+                        checked={selectedEnvironments.includes(opt.value)}
+                        onChange={() => toggleEnvironment(opt.value)}
+                        className="mt-0.5"
+                      />
+                      <label htmlFor={inputId} className="min-w-0 cursor-pointer">
+                        <span className="block text-xs font-medium text-slate-900">
+                          {opt.label}
+                        </span>
+                        <span className="block text-[11px] text-slate-500">{opt.description}</span>
+                      </label>
+                    </div>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Leave unchecked to deliver matching events across all environments.
+              </p>
+            </fieldset>
+
+            <fieldset className="space-y-2">
+              <legend className="text-xs font-semibold text-slate-700">Pipelines (optional)</legend>
+              {canReadCatalog ? (
+                pipelines.length === 0 ? (
+                  <p className="rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-600">
+                    No pipelines configured yet. Leave empty to match all pipelines.
+                  </p>
+                ) : (
+                  <div className="max-h-36 overflow-y-auto space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+                    {pipelines.map((pipeline) => {
+                      const inputId = `notif-pipeline-${pipeline.id}`;
+                      return (
+                        <div key={pipeline.id} className="flex items-center gap-2.5 select-none">
+                          <Checkbox
+                            id={inputId}
+                            checked={selectedPipelineIds.includes(pipeline.id)}
+                            onChange={() => togglePipelineId(pipeline.id)}
+                          />
+                          <label
+                            htmlFor={inputId}
+                            className="min-w-0 flex-1 cursor-pointer text-xs font-medium text-slate-900 truncate"
+                          >
+                            {pipeline.name}
+                          </label>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )
+              ) : (
+                <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                  Pipeline scope filtering requires{' '}
+                  <code className="font-mono text-[11px]">catalog:read</code> to browse pipelines.
+                </p>
+              )}
+              <p className="text-[11px] text-slate-500">
+                Leave empty to receive matching events from all pipelines.
+              </p>
             </fieldset>
 
             <label
@@ -814,6 +1242,13 @@ export function NotificationChannelsPanel() {
           </div>
         </div>
 
+        <LiveStatusRegion
+          message={deliveryFeedback?.text ?? null}
+          tone={deliveryFeedback?.kind === 'err' ? 'error' : 'success'}
+          className="text-xs"
+          onDismiss={() => setDeliveryFeedback(null)}
+        />
+
         {deliveriesQuery.isLoading ? (
           <LoadingStatus className="text-xs text-slate-600">
             Loading recent deliveries…
@@ -830,7 +1265,11 @@ export function NotificationChannelsPanel() {
             verify connectivity.
           </div>
         ) : (
-          <div className="overflow-x-auto rounded-xl border border-slate-200">
+          <ScrollableRegion
+            axis="x"
+            ariaLabel="Recent notification deliveries table"
+            className="rounded-xl border border-slate-200"
+          >
             <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
               <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
                 <tr>
@@ -849,63 +1288,177 @@ export function NotificationChannelsPanel() {
                   <th scope="col" className="px-4 py-2.5">
                     Attempts
                   </th>
+                  <th scope="col" className="px-4 py-2.5 text-right">
+                    Actions
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 bg-white">
                 {deliveries.map((delivery) => {
                   const badge = deliveryStatusBadge(delivery);
                   const BadgeIcon = badge.Icon;
+                  const isExpanded = expandedDeliveryId === delivery.id;
+                  const isRetrying = retryingDeliveryId === delivery.id;
+                  const canRetry = delivery.status === 'failed' || delivery.status === 'blocked';
+                  const detailRowId = `delivery-detail-${delivery.id}`;
+
                   return (
-                    <tr key={delivery.id} className="hover:bg-slate-50/70">
-                      <td className="px-4 py-3 font-mono text-[11px] text-slate-700 whitespace-nowrap">
-                        {formatTimestamp(delivery.attempted_at)}
-                      </td>
-                      <td className="px-4 py-3">
-                        <div className="font-medium text-slate-900">{delivery.channel_name}</div>
-                        <div className="text-[11px] text-slate-500">
-                          {channelKindLabel(delivery.channel_kind)}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        <div className="flex items-center gap-1.5">
-                          <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-800">
-                            {delivery.event_kind}
+                    <Fragment key={delivery.id}>
+                      <tr className="hover:bg-slate-50/70">
+                        <td className="px-4 py-3 font-mono text-[11px] text-slate-700 whitespace-nowrap">
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              aria-expanded={isExpanded}
+                              aria-controls={detailRowId}
+                              aria-label={
+                                isExpanded
+                                  ? `Collapse delivery ${delivery.id.slice(0, 8)} details`
+                                  : `Expand delivery ${delivery.id.slice(0, 8)} details`
+                              }
+                              onClick={() =>
+                                setExpandedDeliveryId((prev) =>
+                                  prev === delivery.id ? null : delivery.id,
+                                )
+                              }
+                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-600 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600"
+                            >
+                              {isExpanded ? (
+                                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                              ) : (
+                                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                              )}
+                            </button>
+                            <span>{formatTimestamp(delivery.attempted_at)}</span>
+                          </div>
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="font-medium text-slate-900">{delivery.channel_name}</div>
+                          <div className="text-[11px] text-slate-500">
+                            {channelKindLabel(delivery.channel_kind)}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-800">
+                              {delivery.event_kind}
+                            </span>
+                            {delivery.is_test && (
+                              <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                                Test
+                              </span>
+                            )}
+                            {delivery.replayed_from_delivery_id && (
+                              <span className="rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-800">
+                                Replayed
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3">
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold whitespace-nowrap ${badge.className}`}
+                          >
+                            <BadgeIcon className="h-3 w-3" aria-hidden="true" />
+                            {badge.label}
                           </span>
-                          {delivery.is_test && (
-                            <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
-                              Test
+                          {delivery.error_detail && (
+                            <div className="mt-1 max-w-xs text-[11px] text-slate-500 break-words">
+                              {delivery.error_detail}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 font-mono text-slate-700 whitespace-nowrap">
+                          {delivery.attempts}
+                          {delivery.attempts > 1 && (
+                            <span className="ml-1 font-sans text-[11px] text-slate-500">
+                              ({delivery.attempts - 1}{' '}
+                              {delivery.attempts - 1 === 1 ? 'retry' : 'retries'})
                             </span>
                           )}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3">
-                        <span
-                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold whitespace-nowrap ${badge.className}`}
-                        >
-                          <BadgeIcon className="h-3 w-3" aria-hidden="true" />
-                          {badge.label}
-                        </span>
-                        {delivery.error_detail && (
-                          <div className="mt-1 max-w-xs text-[11px] text-slate-500 break-words">
-                            {delivery.error_detail}
+                        </td>
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <OutlinedButton
+                              className="rounded-lg px-2.5 py-1 text-xs"
+                              aria-expanded={isExpanded}
+                              aria-controls={detailRowId}
+                              onClick={() =>
+                                setExpandedDeliveryId((prev) =>
+                                  prev === delivery.id ? null : delivery.id,
+                                )
+                              }
+                            >
+                              {isExpanded ? 'Hide' : 'Details'}
+                            </OutlinedButton>
+                            {canRetry && (
+                              <OutlinedButton
+                                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs"
+                                disabled={isRetrying}
+                                onClick={() => void handleRetryDelivery(delivery)}
+                              >
+                                <RotateCcw
+                                  className={`h-3 w-3 ${isRetrying ? 'animate-spin' : ''}`}
+                                  aria-hidden="true"
+                                />
+                                {isRetrying ? 'Retrying…' : 'Retry'}
+                              </OutlinedButton>
+                            )}
                           </div>
-                        )}
-                      </td>
-                      <td className="px-4 py-3 font-mono text-slate-700 whitespace-nowrap">
-                        {delivery.attempts}
-                        {delivery.attempts > 1 && (
-                          <span className="ml-1 font-sans text-[11px] text-slate-500">
-                            ({delivery.attempts - 1}{' '}
-                            {delivery.attempts - 1 === 1 ? 'retry' : 'retries'})
-                          </span>
-                        )}
-                      </td>
-                    </tr>
+                        </td>
+                      </tr>
+                      {isExpanded && (
+                        <tr id={detailRowId} className="bg-slate-50/80">
+                          <td colSpan={6} className="px-4 py-3.5">
+                            <div className="space-y-3">
+                              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-600">
+                                <span>
+                                  Delivery ID:{' '}
+                                  <code className="font-mono text-slate-800">{delivery.id}</code>
+                                </span>
+                                <span>
+                                  Event ID:{' '}
+                                  <code className="font-mono text-slate-800">
+                                    {delivery.event_id}
+                                  </code>
+                                </span>
+                                {delivery.replayed_from_delivery_id && (
+                                  <span>
+                                    Replayed from:{' '}
+                                    <code className="font-mono text-slate-800">
+                                      {delivery.replayed_from_delivery_id}
+                                    </code>
+                                  </span>
+                                )}
+                              </div>
+                              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                                <div className="space-y-1">
+                                  <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                                    Request Payload Preview (metadata-only)
+                                  </div>
+                                  <pre className="max-h-56 overflow-auto rounded-lg border border-slate-200 bg-white p-3 font-mono text-[11px] text-slate-800 whitespace-pre-wrap break-words">
+                                    {formatPayloadPreview(delivery.request_payload_preview)}
+                                  </pre>
+                                </div>
+                                <div className="space-y-1">
+                                  <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                                    Receiver Response Snippet
+                                  </div>
+                                  <pre className="max-h-56 overflow-auto rounded-lg border border-slate-200 bg-white p-3 font-mono text-[11px] text-slate-800 whitespace-pre-wrap break-words">
+                                    {delivery.response_body_snippet ?? 'No response body returned.'}
+                                  </pre>
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
                   );
                 })}
               </tbody>
             </table>
-          </div>
+          </ScrollableRegion>
         )}
       </section>
     </div>

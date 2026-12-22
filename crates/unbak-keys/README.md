@@ -27,11 +27,11 @@ Envelope-encrypted key/secret management and NIST post-quantum cryptography for 
   caps reads at 1 MiB, and rejects world-accessible or group-writable KEK files
   (`mode & 0o027 != 0`) when strict mode is enabled (the default for `from_env` and
   `from_path(path, true)`).
-- **OS memory locking (`mlock`) hook**: To keep `unbak-keys` `#![forbid(unsafe_code)]`, OS page
-  locking for hardened worker deployments is provided at the worker process boundary (for example,
-  `mlockall(MCL_CURRENT | MCL_FUTURE)` or container swap-off + `RLIMIT_CORE = 0` in `unbak-worker`
-  startup), while `SecretBytes` ensures deterministic zeroization on drop without heap reallocation.
+- **OS memory locking and core-dump limits**: Both `unbak-keys` and `unbak-worker` enforce
+  `#![forbid(unsafe_code)]` and run no `mlockall` or `setrlimit` startup hook. `SecretBytes`
+  ensures deterministic zeroization on drop without heap reallocation, while operators enforce
+  swap-off and core-dump limits at the container or OS level.
 
 ## Owner
 
-Governance agent role (`.claude/agents/governance.md`).
+`control-plane` agent (see `.claude/agents/control-plane.md`).

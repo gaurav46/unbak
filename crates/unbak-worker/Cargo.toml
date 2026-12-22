@@ -41,7 +41,6 @@ unbak-core.workspace = true
 unbak-keys.workspace = true
 unbak-policy.workspace = true
 unbak-server.workspace = true
-unbak-types.workspace = true
 uuid.workspace = true
 webpki-root-certs.workspace = true
 zeroize.workspace = true
@@ -53,6 +52,7 @@ sink-clickhouse.workspace = true
 source-postgres.workspace = true
 unbak-deid.workspace = true
 unbak-testkit.workspace = true
+unbak-types.workspace = true
 
 [[bench]]
 name = "deid_pipeline_overlap"

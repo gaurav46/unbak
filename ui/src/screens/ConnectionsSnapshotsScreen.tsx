@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useQueries, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
@@ -10,10 +10,8 @@ import {
   HardDrive,
   Layers,
   Loader2,
-  Plus,
   RefreshCw,
   Server,
-  Trash2,
   X,
 } from 'lucide-react';
 import { apiCall, errorMessage } from '../api/client';
@@ -39,37 +37,34 @@ import {
   useUpdateConnection,
   useUpdateSink,
 } from '../api/hooks';
-import type {
-  Connection,
-  ConnectionTestResponse,
-  DiscoveryJob,
-  SecretRef,
-  SinkRecord,
-} from '../api/types';
+import type { Connection, DiscoveryJob, SecretRef } from '../api/types';
 import type { ScreenId } from '../components/AppShell';
 import {
+  CONNECTION_FIELD_ID_SUFFIX,
   ConnectionStructuredFields,
+  SINK_FIELD_ID_SUFFIX,
   SinkStructuredFields,
-  TestResultBox,
   connectionToForm,
   emptyConnectionForm,
   emptySinkForm,
   sinkToForm,
   validateAndBuildConnectionPayload,
   validateAndBuildSinkPayload,
-  type ConnectionFormState,
-  type SinkFormState,
 } from '../components/ConnectorFormFields';
+import { ConnectorResourceSection } from '../components/ConnectorResourceSection';
 import { CreateSecretDialog } from '../components/CreateSecretDialog';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import { EmptyState } from '../components/EmptyState';
+import { restoreFocusOrFallback } from '../components/LiveStatusRegion';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { ActionButton, OutlinedButton } from '../components/FormControls';
-import { InlineDisclosure } from '../components/InlineDisclosure';
+import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { StageHandoffBar } from '../components/StageHandoffBar';
+import { useConnectorResourceCrud } from '../components/useConnectorResourceCrud';
 import { useSession } from '../context/SessionContext';
+import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { formatShortHash } from '../lib/format';
 import {
   computeOnboardingState,
@@ -79,26 +74,15 @@ import {
 } from '../lib/onboarding';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import type { AppRoute } from '../lib/router';
+import { buildDefaultScreenAction } from '../lib/screenAccess';
 
 interface ConnectionsSnapshotsScreenProps {
   selectedConnectionId?: string | null;
   onInspectSnapshot: (selection: SnapshotSelection) => void;
   onSelectScreen?: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute) => boolean;
-}
-
-function configSummary(config: unknown): string {
-  if (config === null || typeof config !== 'object') return '—';
-  const entries = Object.entries(config as Record<string, unknown>);
-  if (entries.length === 0) return '—';
-  return entries
-    .map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`)
-    .join(' · ');
-}
-
-function formatSecretLabel(secretId: string, keysById: Map<string, SecretRef>): string {
-  const key = keysById.get(secretId);
-  return key ? `${key.name} (v${key.version})` : secretId;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
 }
 
 export function ConnectionsSnapshotsScreen({
@@ -106,6 +90,8 @@ export function ConnectionsSnapshotsScreen({
   onInspectSnapshot,
   onSelectScreen,
   onNavigate,
+  onRegisterDirtyGuard,
+  onRequestNavigation,
 }: ConnectionsSnapshotsScreenProps) {
   const { user, hasPermission } = useSession();
   // Mirrors the server's granular RBAC for /connections, /sinks, and /keys.
@@ -116,12 +102,14 @@ export function ConnectionsSnapshotsScreen({
   const canAuthorPolicies = hasPermission('policies:author');
   const canManagePipelines = hasPermission('pipelines:manage');
 
-  const overviewQuery = useConnectionsOverview();
-  const connectionsQuery = useConnections({ enabled: overviewQuery.isSuccess });
-  const sinksQuery = useSinks();
+  const overviewQuery = useConnectionsOverview({ enabled: canReadCatalog });
+  const connectionsQuery = useConnections({
+    enabled: canReadCatalog && overviewQuery.isSuccess,
+  });
+  const sinksQuery = useSinks({ enabled: canReadCatalog });
   const policiesQuery = usePolicies(canReadCatalog);
   const pipelinesQuery = usePipelines(canReadCatalog);
-  const keysQuery = useKeys(canReadKeys);
+  const keysQuery = useKeys(canReadCatalog && canReadKeys);
 
   const createConnection = useCreateConnection();
   const updateConnection = useUpdateConnection();
@@ -151,15 +139,17 @@ export function ConnectionsSnapshotsScreen({
   // Reuse the exact per-connection snapshot query keys used by ConnectionSnapshots so we reflect
   // live discovery progress without duplicate network requests.
   const snapshotQueries = useQueries({
-    queries: connections.map((conn) => ({
-      queryKey: ['connections', conn.id, 'snapshots'] as const,
-      staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
-      queryFn: ({ signal }: { signal: AbortSignal }) =>
-        apiCall('get', '/connections/{id}/snapshots', {
-          path: { id: conn.id },
-          signal,
-        }),
-    })),
+    queries: canReadCatalog
+      ? connections.map((conn) => ({
+          queryKey: ['connections', conn.id, 'snapshots'] as const,
+          staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
+          queryFn: ({ signal }: { signal: AbortSignal }) =>
+            apiCall('get', '/connections/{id}/snapshots', {
+              path: { id: conn.id },
+              signal,
+            }),
+        }))
+      : [],
   });
 
   const snapshotsSectionRef = useRef<HTMLElement | null>(null);
@@ -265,41 +255,152 @@ export function ConnectionsSnapshotsScreen({
     return map;
   }, [keysQuery.data]);
 
-  // Add Source Connection form state
-  const [showConnForm, setShowConnForm] = useState(false);
-  const [addConnForm, setAddConnForm] = useState<ConnectionFormState>(() => emptyConnectionForm());
-  const [addConnError, setAddConnError] = useState<string | null>(null);
-  const [addConnProbe, setAddConnProbe] = useState<ConnectionTestResponse | null>(null);
+  const connCrud = useConnectorResourceCrud({
+    idPrefix: 'conn',
+    emptyForm: emptyConnectionForm,
+    itemToForm: connectionToForm,
+    validatePayload: (form, opts) => {
+      const built = validateAndBuildConnectionPayload(form, opts);
+      if (built.error) {
+        return {
+          error: built.error,
+          fieldErrors: built.fieldErrors,
+          firstInvalidFieldIdSuffix: built.firstInvalidField
+            ? CONNECTION_FIELD_ID_SUFFIX[built.firstInvalidField]
+            : undefined,
+        };
+      }
+      const payload = {
+        name: built.name,
+        kind: built.kind,
+        config: built.config,
+        secret_id: built.secret_id,
+      };
+      return {
+        create: payload,
+        update: payload,
+        test: {
+          kind: built.kind,
+          config: built.config,
+          secret_id: built.secret_id,
+        },
+      };
+    },
+    canReadKeys,
+    createMutation: createConnection,
+    updateMutation: updateConnection,
+    testMutation: testConnection,
+    testByIdMutation: testConnectionById,
+    onRequestNavigation,
+  });
 
-  // Inline Edit Connection state
-  const [editingConnId, setEditingConnId] = useState<string | null>(null);
-  const [editConnForm, setEditConnForm] = useState<ConnectionFormState>(() =>
-    emptyConnectionForm(),
-  );
-  const [editConnError, setEditConnError] = useState<string | null>(null);
-  const [editConnProbe, setEditConnProbe] = useState<ConnectionTestResponse | null>(null);
+  const sinkCrud = useConnectorResourceCrud({
+    idPrefix: 'sink',
+    emptyForm: emptySinkForm,
+    itemToForm: sinkToForm,
+    validatePayload: (form, opts) => {
+      const built = validateAndBuildSinkPayload(form, opts);
+      if (built.error) {
+        return {
+          error: built.error,
+          fieldErrors: built.fieldErrors,
+          firstInvalidFieldIdSuffix: built.firstInvalidField
+            ? SINK_FIELD_ID_SUFFIX[built.firstInvalidField]
+            : undefined,
+        };
+      }
+      const payload = {
+        name: built.name,
+        kind: built.kind,
+        config: built.config,
+        object_store_url: built.object_store_url,
+        secret_id: built.secret_id,
+      };
+      return {
+        create: payload,
+        update: payload,
+        test: {
+          kind: built.kind,
+          config: built.config,
+          object_store_url: built.object_store_url,
+          secret_id: built.secret_id,
+        },
+      };
+    },
+    canReadKeys,
+    createMutation: createSink,
+    updateMutation: updateSink,
+    testMutation: testSink,
+    testByIdMutation: testSinkById,
+    onRequestNavigation,
+  });
 
-  // Row-level probe results for connections
-  const [connRowProbes, setConnRowProbes] = useState<Record<string, ConnectionTestResponse>>({});
-  const [connRowProbeErrors, setConnRowProbeErrors] = useState<Record<string, string>>({});
-  const [probingConnId, setProbingConnId] = useState<string | null>(null);
+  const connSaveRef = useRef(connCrud.saveEditAsync);
+  const connDiscardRef = useRef(connCrud.discardEdit);
+  const sinkSaveRef = useRef(sinkCrud.saveEditAsync);
+  const sinkDiscardRef = useRef(sinkCrud.discardEdit);
 
-  // Add Target Sink form state
-  const [showSinkForm, setShowSinkForm] = useState(false);
-  const [addSinkForm, setAddSinkForm] = useState<SinkFormState>(() => emptySinkForm());
-  const [addSinkError, setAddSinkError] = useState<string | null>(null);
-  const [addSinkProbe, setAddSinkProbe] = useState<ConnectionTestResponse | null>(null);
+  useEffect(() => {
+    connSaveRef.current = connCrud.saveEditAsync;
+    connDiscardRef.current = connCrud.discardEdit;
+    sinkSaveRef.current = sinkCrud.saveEditAsync;
+    sinkDiscardRef.current = sinkCrud.discardEdit;
+  }, [connCrud.saveEditAsync, connCrud.discardEdit, sinkCrud.saveEditAsync, sinkCrud.discardEdit]);
 
-  // Inline Edit Sink state
-  const [editingSinkId, setEditingSinkId] = useState<string | null>(null);
-  const [editSinkForm, setEditSinkForm] = useState<SinkFormState>(() => emptySinkForm());
-  const [editSinkError, setEditSinkError] = useState<string | null>(null);
-  const [editSinkProbe, setEditSinkProbe] = useState<ConnectionTestResponse | null>(null);
+  const editingConnName =
+    connections.find((c) => c.id === connCrud.editingId)?.name ??
+    (connCrud.editForm.name.trim() || 'this connection');
+  const editingSinkName =
+    sinks.find((s) => s.id === sinkCrud.editingId)?.name ??
+    (sinkCrud.editForm.name.trim() || 'this sink');
 
-  // Row-level probe results for sinks
-  const [sinkRowProbes, setSinkRowProbes] = useState<Record<string, ConnectionTestResponse>>({});
-  const [sinkRowProbeErrors, setSinkRowProbeErrors] = useState<Record<string, string>>({});
-  const [probingSinkId, setProbingSinkId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!onRegisterDirtyGuard) return;
+    if (connCrud.isEditDirty) {
+      onRegisterDirtyGuard({
+        title: 'Unsaved connection changes',
+        description: (
+          <>
+            You have unsaved edits on <strong>{editingConnName}</strong>. Save them, discard them,
+            or stay on this connection?
+          </>
+        ),
+        saveLabel: 'Save & continue',
+        canSave: connCrud.editValidationError === null,
+        saveDisabledReason: connCrud.editValidationError ?? undefined,
+        discard: () => connDiscardRef.current(),
+        save: () => connSaveRef.current(),
+      });
+      return () => onRegisterDirtyGuard(null);
+    }
+    if (sinkCrud.isEditDirty) {
+      onRegisterDirtyGuard({
+        title: 'Unsaved sink changes',
+        description: (
+          <>
+            You have unsaved edits on <strong>{editingSinkName}</strong>. Save them, discard them,
+            or stay on this sink?
+          </>
+        ),
+        saveLabel: 'Save & continue',
+        canSave: sinkCrud.editValidationError === null,
+        saveDisabledReason: sinkCrud.editValidationError ?? undefined,
+        discard: () => sinkDiscardRef.current(),
+        save: () => sinkSaveRef.current(),
+      });
+      return () => onRegisterDirtyGuard(null);
+    }
+    onRegisterDirtyGuard(null);
+    return undefined;
+  }, [
+    onRegisterDirtyGuard,
+    connCrud.isEditDirty,
+    connCrud.editValidationError,
+    editingConnName,
+    sinkCrud.isEditDirty,
+    sinkCrud.editValidationError,
+    editingSinkName,
+  ]);
 
   // Delete confirmation dialog state
   const [deleteTarget, setDeleteTarget] = useState<
@@ -314,368 +415,43 @@ export function ConnectionsSnapshotsScreen({
     'add-connection' | 'edit-connection' | 'add-sink' | 'edit-sink' | null
   >(null);
 
-  const handleCreateConnection = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const built = validateAndBuildConnectionPayload(addConnForm, {
-      requireName: true,
-      validateUuid: !canReadKeys,
-    });
-    if (built.error) {
-      setAddConnError(built.error);
-      return;
-    }
-    setAddConnError(null);
-    createConnection.mutate(
-      {
-        name: built.name,
-        kind: built.kind,
-        config: built.config,
-        secret_id: built.secret_id,
-      },
-      {
-        onSuccess: () => {
-          setAddConnForm(emptyConnectionForm());
-          setAddConnProbe(null);
-          setShowConnForm(false);
-        },
-        onError: (err) => setAddConnError(errorMessage(err)),
-      },
-    );
-  };
-
-  const handleTestAddConnection = () => {
-    const built = validateAndBuildConnectionPayload(addConnForm, {
-      requireName: false,
-      validateUuid: !canReadKeys,
-    });
-    if (built.error) {
-      setAddConnError(built.error);
-      return;
-    }
-    setAddConnError(null);
-    testConnection.mutate(
-      {
-        kind: built.kind,
-        config: built.config,
-        secret_id: built.secret_id,
-      },
-      {
-        onSuccess: (res) => setAddConnProbe(res),
-        onError: (err) => setAddConnError(errorMessage(err)),
-      },
-    );
-  };
-
-  const handleOpenEditConnection = (conn: Connection) => {
-    if (editingConnId === conn.id) {
-      setEditingConnId(null);
-      setEditConnError(null);
-      setEditConnProbe(null);
-      return;
-    }
-    setEditingConnId(conn.id);
-    setEditConnForm(connectionToForm(conn));
-    setEditConnError(null);
-    setEditConnProbe(null);
-  };
-
-  const handleTestEditConnection = () => {
-    const built = validateAndBuildConnectionPayload(editConnForm, {
-      requireName: false,
-      validateUuid: !canReadKeys,
-    });
-    if (built.error) {
-      setEditConnError(built.error);
-      return;
-    }
-    setEditConnError(null);
-    testConnection.mutate(
-      {
-        kind: built.kind,
-        config: built.config,
-        secret_id: built.secret_id,
-      },
-      {
-        onSuccess: (res) => setEditConnProbe(res),
-        onError: (err) => setEditConnError(errorMessage(err)),
-      },
-    );
-  };
-
-  const handleSaveConnection = (event: FormEvent<HTMLFormElement>, connId: string) => {
-    event.preventDefault();
-    const built = validateAndBuildConnectionPayload(editConnForm, {
-      requireName: true,
-      validateUuid: !canReadKeys,
-    });
-    if (built.error) {
-      setEditConnError(built.error);
-      return;
-    }
-    setEditConnError(null);
-    updateConnection.mutate(
-      {
-        id: connId,
-        body: {
-          name: built.name,
-          kind: built.kind,
-          config: built.config,
-          secret_id: built.secret_id,
-        },
-      },
-      {
-        onSuccess: () => {
-          setEditingConnId(null);
-          setEditConnProbe(null);
-        },
-        onError: (err) => setEditConnError(errorMessage(err)),
-      },
-    );
-  };
-
-  const handleSaveConnectionWithoutLiveVerification = async (connId: string) => {
-    const built = validateAndBuildConnectionPayload(editConnForm, {
-      requireName: true,
-      validateUuid: !canReadKeys,
-    });
-    if (built.error) {
-      setEditConnError(built.error);
-      return;
-    }
-    setEditConnError(null);
-    try {
-      await updateConnection.mutateAsync({
-        id: connId,
-        body: {
-          name: built.name,
-          kind: built.kind,
-          config: built.config,
-          secret_id: built.secret_id,
-        },
-      });
-      setEditingConnId(null);
-      setEditConnProbe(null);
-    } catch (err) {
-      setEditConnError(errorMessage(err));
-    }
-  };
-
-  const handleTestConnectionRow = (connId: string) => {
-    setProbingConnId(connId);
-    setConnRowProbeErrors((prev) => {
-      const next = { ...prev };
-      delete next[connId];
-      return next;
-    });
-    testConnectionById.mutate(connId, {
-      onSuccess: (res) => {
-        setConnRowProbes((prev) => ({ ...prev, [connId]: res }));
-      },
-      onError: (err) => {
-        setConnRowProbeErrors((prev) => ({ ...prev, [connId]: errorMessage(err) }));
-      },
-      onSettled: () => {
-        setProbingConnId((cur) => (cur === connId ? null : cur));
-      },
-    });
-  };
-
-  const handleCreateSink = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const built = validateAndBuildSinkPayload(addSinkForm, {
-      requireName: true,
-      validateUuid: !canReadKeys,
-    });
-    if (built.error) {
-      setAddSinkError(built.error);
-      return;
-    }
-    setAddSinkError(null);
-    createSink.mutate(
-      {
-        name: built.name,
-        kind: built.kind,
-        config: built.config,
-        object_store_url: built.object_store_url,
-        secret_id: built.secret_id,
-      },
-      {
-        onSuccess: () => {
-          setAddSinkForm(emptySinkForm());
-          setAddSinkProbe(null);
-          setShowSinkForm(false);
-        },
-        onError: (err) => setAddSinkError(errorMessage(err)),
-      },
-    );
-  };
-
-  const handleTestAddSink = () => {
-    const built = validateAndBuildSinkPayload(addSinkForm, {
-      requireName: false,
-      validateUuid: !canReadKeys,
-    });
-    if (built.error) {
-      setAddSinkError(built.error);
-      return;
-    }
-    setAddSinkError(null);
-    testSink.mutate(
-      {
-        kind: built.kind,
-        config: built.config,
-        object_store_url: built.object_store_url,
-        secret_id: built.secret_id,
-      },
-      {
-        onSuccess: (res) => setAddSinkProbe(res),
-        onError: (err) => setAddSinkError(errorMessage(err)),
-      },
-    );
-  };
-
-  const handleOpenEditSink = (sink: SinkRecord) => {
-    if (editingSinkId === sink.id) {
-      setEditingSinkId(null);
-      setEditSinkError(null);
-      setEditSinkProbe(null);
-      return;
-    }
-    setEditingSinkId(sink.id);
-    setEditSinkForm(sinkToForm(sink));
-    setEditSinkError(null);
-    setEditSinkProbe(null);
-  };
-
-  const handleTestEditSink = () => {
-    const built = validateAndBuildSinkPayload(editSinkForm, {
-      requireName: false,
-      validateUuid: !canReadKeys,
-    });
-    if (built.error) {
-      setEditSinkError(built.error);
-      return;
-    }
-    setEditSinkError(null);
-    testSink.mutate(
-      {
-        kind: built.kind,
-        config: built.config,
-        object_store_url: built.object_store_url,
-        secret_id: built.secret_id,
-      },
-      {
-        onSuccess: (res) => setEditSinkProbe(res),
-        onError: (err) => setEditSinkError(errorMessage(err)),
-      },
-    );
-  };
-
-  const handleSaveSink = (event: FormEvent<HTMLFormElement>, sinkId: string) => {
-    event.preventDefault();
-    const built = validateAndBuildSinkPayload(editSinkForm, {
-      requireName: true,
-      validateUuid: !canReadKeys,
-    });
-    if (built.error) {
-      setEditSinkError(built.error);
-      return;
-    }
-    setEditSinkError(null);
-    updateSink.mutate(
-      {
-        id: sinkId,
-        body: {
-          name: built.name,
-          kind: built.kind,
-          config: built.config,
-          object_store_url: built.object_store_url,
-          secret_id: built.secret_id,
-        },
-      },
-      {
-        onSuccess: () => {
-          setEditingSinkId(null);
-          setEditSinkProbe(null);
-        },
-        onError: (err) => setEditSinkError(errorMessage(err)),
-      },
-    );
-  };
-
-  const handleSaveSinkWithoutLiveVerification = async (sinkId: string) => {
-    const built = validateAndBuildSinkPayload(editSinkForm, {
-      requireName: true,
-      validateUuid: !canReadKeys,
-    });
-    if (built.error) {
-      setEditSinkError(built.error);
-      return;
-    }
-    setEditSinkError(null);
-    try {
-      await updateSink.mutateAsync({
-        id: sinkId,
-        body: {
-          name: built.name,
-          kind: built.kind,
-          config: built.config,
-          object_store_url: built.object_store_url,
-          secret_id: built.secret_id,
-        },
-      });
-      setEditingSinkId(null);
-      setEditSinkProbe(null);
-    } catch (err) {
-      setEditSinkError(errorMessage(err));
-    }
-  };
-
-  const handleTestSinkRow = (sinkId: string) => {
-    setProbingSinkId(sinkId);
-    setSinkRowProbeErrors((prev) => {
-      const next = { ...prev };
-      delete next[sinkId];
-      return next;
-    });
-    testSinkById.mutate(sinkId, {
-      onSuccess: (res) => {
-        setSinkRowProbes((prev) => ({ ...prev, [sinkId]: res }));
-      },
-      onError: (err) => {
-        setSinkRowProbeErrors((prev) => ({ ...prev, [sinkId]: errorMessage(err) }));
-      },
-      onSettled: () => {
-        setProbingSinkId((cur) => (cur === sinkId ? null : cur));
-      },
-    });
-  };
-
   const handleConfirmDelete = () => {
     if (!deleteTarget) return;
     setDeleteError(null);
-    if (deleteTarget.kind === 'connection') {
-      deleteConnection.mutate(deleteTarget.id, {
-        onSuccess: () => {
-          if (editingConnId === deleteTarget.id) setEditingConnId(null);
-          setDeleteTarget(null);
-        },
-        onError: (err) => setDeleteError(errorMessage(err)),
-      });
-    } else {
-      deleteSink.mutate(deleteTarget.id, {
-        onSuccess: () => {
-          if (editingSinkId === deleteTarget.id) setEditingSinkId(null);
-          setDeleteTarget(null);
-        },
-        onError: (err) => setDeleteError(errorMessage(err)),
-      });
-    }
+    const isConnection = deleteTarget.kind === 'connection';
+    const mutation = isConnection ? deleteConnection : deleteSink;
+    const crud = isConnection ? connCrud : sinkCrud;
+    mutation.mutate(deleteTarget.id, {
+      onSuccess: () => {
+        crud.clearEditingIfDeleted(deleteTarget.id);
+        setDeleteTarget(null);
+      },
+      onError: (err) => setDeleteError(errorMessage(err)),
+    });
   };
 
   const isDeleting = deleteConnection.isPending || deleteSink.isPending;
 
+  const sourcesHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const wasShowingOnboardingRef = useRef(showOnboarding);
+  const pendingOnboardingFocusRef = useRef(false);
+
+  useEffect(() => {
+    const wasShowing = wasShowingOnboardingRef.current;
+    wasShowingOnboardingRef.current = showOnboarding;
+
+    if (wasShowing && !showOnboarding) {
+      const shouldRestore = pendingOnboardingFocusRef.current;
+      pendingOnboardingFocusRef.current = false;
+      const active = document.activeElement;
+      if (shouldRestore && (active === null || active === document.body)) {
+        restoreFocusOrFallback(sourcesHeadingRef);
+      }
+    }
+  }, [showOnboarding]);
+
   const handleDismissOnboarding = () => {
+    pendingOnboardingFocusRef.current = true;
     if (userId) {
       dismissOnboarding(userId);
       setDismissedUserIds((prev) => new Set(prev).add(userId));
@@ -702,10 +478,10 @@ export function ConnectionsSnapshotsScreen({
   const handleOnboardingAction = (action: OnboardingStepAction) => {
     switch (action.kind) {
       case 'add-source':
-        setShowConnForm(true);
+        connCrud.setShowForm(true);
         break;
       case 'add-sink':
-        setShowSinkForm(true);
+        sinkCrud.setShowForm(true);
         break;
       case 'jump-to-snapshots':
         handleJumpToSnapshotDiscovery();
@@ -729,6 +505,30 @@ export function ConnectionsSnapshotsScreen({
         break;
     }
   };
+
+  if (!canReadCatalog) {
+    const navigateToScreen = onSelectScreen
+      ? onSelectScreen
+      : onNavigate
+        ? (screen: ScreenId) => {
+            onNavigate({ screen, params: {} });
+          }
+        : undefined;
+    return (
+      <PermissionGateNotice
+        title="Catalog read permission required"
+        actionDescription="Viewing source connections, target sinks, and discovered snapshots"
+        requiredPermissions={['catalog:read']}
+        username={user?.username ?? ''}
+        effectivePermissions={user?.permissions ?? []}
+        primaryAction={buildDefaultScreenAction(
+          'connections',
+          user?.permissions ?? [],
+          navigateToScreen,
+        )}
+      />
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -854,662 +654,122 @@ export function ConnectionsSnapshotsScreen({
       )}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
         {/* Source Connections Card */}
-        <section
-          aria-labelledby="connections-heading"
-          className="rounded-xl border border-slate-200 bg-white shadow-xs"
-        >
-          <InlineDisclosure
-            open={showConnForm}
-            onOpenChange={(next) => {
-              setShowConnForm(next);
-              if (!next) {
-                setAddConnError(null);
-                setAddConnProbe(null);
-              }
-            }}
-          >
-            {({ open, triggerProps, panelProps, toggle }) => (
-              <>
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 sm:px-5 py-3.5 sm:py-4">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <Cloud className="h-5 w-5 text-indigo-600 shrink-0" aria-hidden="true" />
-                    <div className="min-w-0">
-                      <h2
-                        id="connections-heading"
-                        className="text-base font-semibold text-slate-900"
-                      >
-                        Source Connections
-                      </h2>
-                      <p className="text-xs text-slate-500">
-                        Backups and databases unbak reads from
-                      </p>
-                    </div>
-                  </div>
-                  <ActionButton
-                    {...triggerProps}
-                    disabled={!canRegister}
-                    disabledReason="Registering source connections requires the Operator or Admin role."
-                    onClick={toggle}
-                    icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-                    className="rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
-                  >
-                    Add Source
-                  </ActionButton>
-                </div>
-
-                {open && (
-                  <div {...panelProps}>
-                    <form
-                      onSubmit={handleCreateConnection}
-                      noValidate
-                      className="border-b border-slate-200 bg-slate-50 px-5 py-4 space-y-3.5"
-                      aria-label="Register source connection"
-                    >
-                      <ConnectionStructuredFields
-                        idPrefix="add-conn"
-                        value={addConnForm}
-                        onChange={(next) => {
-                          setAddConnForm(next);
-                          setAddConnError(null);
-                        }}
-                        canReadKeys={canReadKeys}
-                        canManageKeys={canManageKeys}
-                        keys={keysQuery.data ?? []}
-                        onCreateSecret={() => setSecretDialogTarget('add-connection')}
-                      />
-                      {addConnError && (
-                        <div role="alert" className="text-xs text-rose-700">
-                          {addConnError}
-                        </div>
-                      )}
-                      {addConnProbe && (
-                        <TestResultBox
-                          result={addConnProbe}
-                          onDismiss={() => setAddConnProbe(null)}
-                          onRetry={handleTestAddConnection}
-                          retrying={testConnection.isPending}
-                        />
-                      )}
-                      <div className="flex flex-wrap justify-end gap-2">
-                        <OutlinedButton
-                          onClick={() => setShowConnForm(false)}
-                          className="rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
-                        >
-                          Cancel
-                        </OutlinedButton>
-                        <OutlinedButton
-                          onClick={handleTestAddConnection}
-                          disabled={testConnection.isPending || createConnection.isPending}
-                          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
-                        >
-                          {testConnection.isPending && (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                          )}
-                          Test Connection
-                        </OutlinedButton>
-                        <ActionButton
-                          type="submit"
-                          disabled={testConnection.isPending}
-                          pending={createConnection.isPending}
-                          pendingLabel="Saving…"
-                          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-                        >
-                          Save Source Connection
-                        </ActionButton>
-                      </div>
-                    </form>
-                  </div>
-                )}
-              </>
-            )}
-          </InlineDisclosure>
-
-          <div className="divide-y divide-slate-100">
-            <AsyncSection
-              isLoading={connectionsLoading}
-              error={connectionsError}
-              isEmpty={connections.length === 0}
-              onRetry={refetchConnections}
-              isRetrying={connectionsFetching}
-              loadingLabel="Loading connections…"
-              loadingClassName="px-5 py-6"
-              errorTitle="Unable to load source connections."
-              errorClassName="p-5"
-              empty={
-                <EmptyState
-                  surface="plain"
-                  icon={Cloud}
-                  title="No source connections yet"
-                  description={
-                    canRegister
-                      ? 'Connect a SQL Server backup or PostgreSQL database using structured fields and secret IDs.'
-                      : 'No source connections have been registered yet.'
-                  }
-                  note={
-                    !canRegister
-                      ? formatRbacRequirement('connections:manage', 'register source connections')
-                      : undefined
-                  }
-                  action={
-                    canRegister
-                      ? {
-                          label: 'Register First Source',
-                          onClick: () => setShowConnForm(true),
-                          variant: 'primary',
-                        }
-                      : undefined
-                  }
-                />
-              }
-            >
-              {connections.map((conn) => {
-                const isSelected = selectedConnectionId === conn.id;
-                const isEditing = editingConnId === conn.id;
-                const isProbingRow = probingConnId === conn.id;
-                const rowProbe = connRowProbes[conn.id];
-                const rowProbeError = connRowProbeErrors[conn.id];
-
-                return (
-                  <div
-                    key={conn.id}
-                    data-selected={isSelected ? 'true' : undefined}
-                    className={`px-5 py-3.5 transition-colors ${
-                      isSelected ? 'bg-indigo-50/60 ring-2 ring-inset ring-indigo-500/70' : ''
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <HardDrive
-                            className="h-4 w-4 text-slate-400 shrink-0"
-                            aria-hidden="true"
-                          />
-                          <span className="text-sm font-semibold text-slate-900">{conn.name}</span>
-                          <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-mono text-slate-600">
-                            {conn.kind}
-                          </span>
-                        </div>
-                        <div className="mt-1 text-xs font-mono text-slate-600 truncate">
-                          {configSummary(conn.config)}
-                        </div>
-                        {conn.secret_id && (
-                          <div className="mt-1 text-xs text-slate-500">
-                            Secret:{' '}
-                            <span className="font-mono">
-                              {formatSecretLabel(conn.secret_id, keysById)}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <OutlinedButton
-                          disabled={!canRegister || isProbingRow}
-                          disabledReason={
-                            !canRegister
-                              ? 'Testing source connections requires the Operator or Admin role.'
-                              : undefined
-                          }
-                          onClick={() => handleTestConnectionRow(conn.id)}
-                          aria-label={`Test ${conn.name}`}
-                          className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium"
-                        >
-                          {isProbingRow && (
-                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                          )}
-                          Test
-                        </OutlinedButton>
-                        <OutlinedButton
-                          disabled={!canRegister}
-                          disabledReason="Editing source connections requires the Operator or Admin role."
-                          onClick={() => handleOpenEditConnection(conn)}
-                          aria-label={`Edit ${conn.name}`}
-                          aria-expanded={isEditing}
-                          className={`rounded-md px-2.5 py-1 text-xs font-medium ${
-                            isEditing ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''
-                          }`}
-                        >
-                          Edit
-                        </OutlinedButton>
-                        <OutlinedButton
-                          tone="danger"
-                          disabled={!canRegister}
-                          disabledReason="Deleting source connections requires the Operator or Admin role."
-                          onClick={() => {
-                            setDeleteError(null);
-                            setDeleteTarget({ kind: 'connection', id: conn.id, name: conn.name });
-                          }}
-                          aria-label={`Delete ${conn.name}`}
-                          className="inline-flex items-center justify-center rounded-md p-1.5"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        </OutlinedButton>
-                      </div>
-                    </div>
-
-                    {rowProbeError && (
-                      <div role="alert" className="mt-2.5 text-xs text-rose-700">
-                        {rowProbeError}
-                      </div>
-                    )}
-
-                    {rowProbe && !isEditing && (
-                      <div className="mt-3">
-                        <TestResultBox
-                          result={rowProbe}
-                          onDismiss={() =>
-                            setConnRowProbes((prev) => {
-                              const next = { ...prev };
-                              delete next[conn.id];
-                              return next;
-                            })
-                          }
-                          onRetry={() => handleTestConnectionRow(conn.id)}
-                          retrying={isProbingRow}
-                        />
-                      </div>
-                    )}
-
-                    {isEditing && (
-                      <form
-                        onSubmit={(e) => handleSaveConnection(e, conn.id)}
-                        noValidate
-                        aria-label={`Edit source connection ${conn.name}`}
-                        className="mt-3.5 rounded-lg border border-slate-200 bg-slate-50/80 p-4 space-y-3.5"
-                      >
-                        <ConnectionStructuredFields
-                          idPrefix={`edit-conn-${conn.id}`}
-                          value={editConnForm}
-                          onChange={(next) => {
-                            setEditConnForm(next);
-                            setEditConnError(null);
-                          }}
-                          canReadKeys={canReadKeys}
-                          canManageKeys={canManageKeys}
-                          keys={keysQuery.data ?? []}
-                          onCreateSecret={() => setSecretDialogTarget('edit-connection')}
-                        />
-                        {editConnError && (
-                          <div role="alert" className="text-xs text-rose-700">
-                            {editConnError}
-                          </div>
-                        )}
-                        {editConnProbe && (
-                          <TestResultBox
-                            result={editConnProbe}
-                            onDismiss={() => setEditConnProbe(null)}
-                            onRetry={handleTestEditConnection}
-                            retrying={testConnection.isPending}
-                            onSaveWithoutLiveVerification={() =>
-                              void handleSaveConnectionWithoutLiveVerification(conn.id)
-                            }
-                            savingWithoutLiveVerification={updateConnection.isPending}
-                          />
-                        )}
-                        <div className="flex flex-wrap justify-end gap-2 pt-1">
-                          <OutlinedButton
-                            onClick={() => {
-                              setEditingConnId(null);
-                              setEditConnError(null);
-                              setEditConnProbe(null);
-                            }}
-                            disabled={testConnection.isPending || updateConnection.isPending}
-                            className="rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
-                          >
-                            Cancel
-                          </OutlinedButton>
-                          <OutlinedButton
-                            onClick={handleTestEditConnection}
-                            disabled={testConnection.isPending || updateConnection.isPending}
-                            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
-                          >
-                            {testConnection.isPending && (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                            )}
-                            Test Connection
-                          </OutlinedButton>
-                          <ActionButton
-                            type="submit"
-                            disabled={testConnection.isPending}
-                            pending={updateConnection.isPending}
-                            pendingLabel="Saving…"
-                            className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-                          >
-                            Save Changes
-                          </ActionButton>
-                        </div>
-                      </form>
-                    )}
-                  </div>
-                );
-              })}
-            </AsyncSection>
-          </div>
-        </section>
+        <ConnectorResourceSection
+          headingId="connections-heading"
+          headingRef={sourcesHeadingRef}
+          title="Source Connections"
+          subtitle="Backups and databases unbak reads from"
+          headerIcon={Cloud}
+          rowIcon={HardDrive}
+          kindBadgeClassName="bg-slate-100 text-slate-600"
+          configSummaryClassName="text-slate-600"
+          resourcePluralLabel="source connections"
+          addButtonLabel="Add Source"
+          addFormAriaLabel="Register source connection"
+          editFormAriaLabel="Edit source connection"
+          idPrefix="conn"
+          testButtonLabel="Test Connection"
+          saveAddButtonLabel="Save Source Connection"
+          loadingLabel="Loading connections…"
+          errorTitle="Unable to load source connections."
+          emptyState={{
+            title: 'No source connections yet',
+            description:
+              'Connect a SQL Server backup or PostgreSQL database using structured fields and secret IDs.',
+            readOnlyDescription: 'No source connections have been registered yet.',
+            actionLabel: 'Register First Source',
+            actionVariant: 'primary',
+          }}
+          items={connections}
+          isLoading={connectionsLoading}
+          error={connectionsError}
+          isFetching={connectionsFetching}
+          onRetry={refetchConnections}
+          canRegister={canRegister}
+          keysById={keysById}
+          crud={connCrud}
+          selectedItemId={selectedConnectionId}
+          renderFields={({ idPrefix, value, onChange, fieldErrors, onCreateSecret }) => (
+            <ConnectionStructuredFields
+              idPrefix={idPrefix}
+              value={value}
+              onChange={onChange}
+              fieldErrors={fieldErrors}
+              canReadKeys={canReadKeys}
+              canManageKeys={canManageKeys}
+              keys={keysQuery.data ?? []}
+              onCreateSecret={onCreateSecret}
+            />
+          )}
+          onRequestDelete={(conn) => {
+            setDeleteError(null);
+            setDeleteTarget({ kind: 'connection', id: conn.id, name: conn.name });
+          }}
+          onCreateSecret={(mode) =>
+            setSecretDialogTarget(mode === 'add' ? 'add-connection' : 'edit-connection')
+          }
+        />
 
         {/* Target Sinks Card */}
-        <section
-          aria-labelledby="sinks-heading"
-          className="rounded-xl border border-slate-200 bg-white shadow-xs"
-        >
-          <InlineDisclosure
-            open={showSinkForm}
-            onOpenChange={(next) => {
-              setShowSinkForm(next);
-              if (!next) {
-                setAddSinkError(null);
-                setAddSinkProbe(null);
-              }
-            }}
-          >
-            {({ open, triggerProps, panelProps, toggle }) => (
-              <>
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 sm:px-5 py-3.5 sm:py-4">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <Server className="h-5 w-5 text-indigo-600 shrink-0" aria-hidden="true" />
-                    <div className="min-w-0">
-                      <h2 id="sinks-heading" className="text-base font-semibold text-slate-900">
-                        Target Sinks
-                      </h2>
-                      <p className="text-xs text-slate-500">
-                        ClickHouse and Apache Iceberg destinations
-                      </p>
-                    </div>
-                  </div>
-                  <ActionButton
-                    {...triggerProps}
-                    disabled={!canRegister}
-                    disabledReason="Registering target sinks requires the Operator or Admin role."
-                    onClick={toggle}
-                    icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-                    className="rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
-                  >
-                    Add Sink
-                  </ActionButton>
-                </div>
-
-                {open && (
-                  <div {...panelProps}>
-                    <form
-                      onSubmit={handleCreateSink}
-                      noValidate
-                      className="border-b border-slate-200 bg-slate-50 px-5 py-4 space-y-3.5"
-                      aria-label="Register target sink"
-                    >
-                      <SinkStructuredFields
-                        idPrefix="add-sink"
-                        value={addSinkForm}
-                        onChange={(next) => {
-                          setAddSinkForm(next);
-                          setAddSinkError(null);
-                        }}
-                        canReadKeys={canReadKeys}
-                        canManageKeys={canManageKeys}
-                        keys={keysQuery.data ?? []}
-                        onCreateSecret={() => setSecretDialogTarget('add-sink')}
-                      />
-                      {addSinkError && (
-                        <div role="alert" className="text-xs text-rose-700">
-                          {addSinkError}
-                        </div>
-                      )}
-                      {addSinkProbe && (
-                        <TestResultBox
-                          result={addSinkProbe}
-                          onDismiss={() => setAddSinkProbe(null)}
-                          onRetry={handleTestAddSink}
-                          retrying={testSink.isPending}
-                        />
-                      )}
-                      <div className="flex flex-wrap justify-end gap-2">
-                        <OutlinedButton
-                          onClick={() => setShowSinkForm(false)}
-                          className="rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
-                        >
-                          Cancel
-                        </OutlinedButton>
-                        <OutlinedButton
-                          onClick={handleTestAddSink}
-                          disabled={testSink.isPending || createSink.isPending}
-                          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
-                        >
-                          {testSink.isPending && (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                          )}
-                          Test Sink
-                        </OutlinedButton>
-                        <ActionButton
-                          type="submit"
-                          disabled={testSink.isPending}
-                          pending={createSink.isPending}
-                          pendingLabel="Saving…"
-                          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-                        >
-                          Save Sink
-                        </ActionButton>
-                      </div>
-                    </form>
-                  </div>
-                )}
-              </>
-            )}
-          </InlineDisclosure>
-
-          <div className="divide-y divide-slate-100">
-            <AsyncSection
-              isLoading={sinksQuery.isLoading}
-              error={sinksQuery.error}
-              isEmpty={sinks.length === 0}
-              onRetry={() => void sinksQuery.refetch()}
-              isRetrying={sinksQuery.isFetching}
-              loadingLabel="Loading sinks…"
-              loadingClassName="px-5 py-6"
-              errorTitle="Unable to load target sinks."
-              errorClassName="p-5"
-              empty={
-                <EmptyState
-                  surface="plain"
-                  icon={Server}
-                  title="No target sinks yet"
-                  description={
-                    canRegister
-                      ? 'Add a ClickHouse or Apache Iceberg destination for transformed outputs.'
-                      : 'No target sinks have been configured yet.'
-                  }
-                  note={
-                    !canRegister
-                      ? formatRbacRequirement('connections:manage', 'register target sinks')
-                      : undefined
-                  }
-                  action={
-                    canRegister
-                      ? {
-                          label: 'Register Target Sink',
-                          onClick: () => setShowSinkForm(true),
-                          variant: 'outlined',
-                        }
-                      : undefined
-                  }
-                />
-              }
-            >
-              {sinks.map((sink) => {
-                const isEditing = editingSinkId === sink.id;
-                const isProbingRow = probingSinkId === sink.id;
-                const rowProbe = sinkRowProbes[sink.id];
-                const rowProbeError = sinkRowProbeErrors[sink.id];
-
-                return (
-                  <div key={sink.id} className="px-5 py-3.5">
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <Layers className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
-                          <span className="text-sm font-semibold text-slate-900">{sink.name}</span>
-                          <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-mono text-indigo-700">
-                            {sink.kind}
-                          </span>
-                        </div>
-                        {sink.object_store_url && (
-                          <div className="mt-1 text-xs font-mono text-slate-600 truncate">
-                            {sink.object_store_url}
-                          </div>
-                        )}
-                        <div className="mt-1 text-xs font-mono text-slate-500 truncate">
-                          {configSummary(sink.config)}
-                        </div>
-                        {sink.secret_id && (
-                          <div className="mt-1 text-xs text-slate-500">
-                            Secret:{' '}
-                            <span className="font-mono">
-                              {formatSecretLabel(sink.secret_id, keysById)}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <OutlinedButton
-                          disabled={!canRegister || isProbingRow}
-                          disabledReason={
-                            !canRegister
-                              ? 'Testing target sinks requires the Operator or Admin role.'
-                              : undefined
-                          }
-                          onClick={() => handleTestSinkRow(sink.id)}
-                          aria-label={`Test ${sink.name}`}
-                          className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium"
-                        >
-                          {isProbingRow && (
-                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                          )}
-                          Test
-                        </OutlinedButton>
-                        <OutlinedButton
-                          disabled={!canRegister}
-                          disabledReason="Editing target sinks requires the Operator or Admin role."
-                          onClick={() => handleOpenEditSink(sink)}
-                          aria-label={`Edit ${sink.name}`}
-                          aria-expanded={isEditing}
-                          className={`rounded-md px-2.5 py-1 text-xs font-medium ${
-                            isEditing ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''
-                          }`}
-                        >
-                          Edit
-                        </OutlinedButton>
-                        <OutlinedButton
-                          tone="danger"
-                          disabled={!canRegister}
-                          disabledReason="Deleting target sinks requires the Operator or Admin role."
-                          onClick={() => {
-                            setDeleteError(null);
-                            setDeleteTarget({ kind: 'sink', id: sink.id, name: sink.name });
-                          }}
-                          aria-label={`Delete ${sink.name}`}
-                          className="inline-flex items-center justify-center rounded-md p-1.5"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        </OutlinedButton>
-                      </div>
-                    </div>
-
-                    {rowProbeError && (
-                      <div role="alert" className="mt-2.5 text-xs text-rose-700">
-                        {rowProbeError}
-                      </div>
-                    )}
-
-                    {rowProbe && !isEditing && (
-                      <div className="mt-3">
-                        <TestResultBox
-                          result={rowProbe}
-                          onDismiss={() =>
-                            setSinkRowProbes((prev) => {
-                              const next = { ...prev };
-                              delete next[sink.id];
-                              return next;
-                            })
-                          }
-                          onRetry={() => handleTestSinkRow(sink.id)}
-                          retrying={isProbingRow}
-                        />
-                      </div>
-                    )}
-
-                    {isEditing && (
-                      <form
-                        onSubmit={(e) => handleSaveSink(e, sink.id)}
-                        noValidate
-                        aria-label={`Edit target sink ${sink.name}`}
-                        className="mt-3.5 rounded-lg border border-slate-200 bg-slate-50/80 p-4 space-y-3.5"
-                      >
-                        <SinkStructuredFields
-                          idPrefix={`edit-sink-${sink.id}`}
-                          value={editSinkForm}
-                          onChange={(next) => {
-                            setEditSinkForm(next);
-                            setEditSinkError(null);
-                          }}
-                          canReadKeys={canReadKeys}
-                          canManageKeys={canManageKeys}
-                          keys={keysQuery.data ?? []}
-                          onCreateSecret={() => setSecretDialogTarget('edit-sink')}
-                        />
-                        {editSinkError && (
-                          <div role="alert" className="text-xs text-rose-700">
-                            {editSinkError}
-                          </div>
-                        )}
-                        {editSinkProbe && (
-                          <TestResultBox
-                            result={editSinkProbe}
-                            onDismiss={() => setEditSinkProbe(null)}
-                            onRetry={handleTestEditSink}
-                            retrying={testSink.isPending}
-                            onSaveWithoutLiveVerification={() =>
-                              void handleSaveSinkWithoutLiveVerification(sink.id)
-                            }
-                            savingWithoutLiveVerification={updateSink.isPending}
-                          />
-                        )}
-                        <div className="flex flex-wrap justify-end gap-2 pt-1">
-                          <OutlinedButton
-                            onClick={() => {
-                              setEditingSinkId(null);
-                              setEditSinkError(null);
-                              setEditSinkProbe(null);
-                            }}
-                            disabled={testSink.isPending || updateSink.isPending}
-                            className="rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
-                          >
-                            Cancel
-                          </OutlinedButton>
-                          <OutlinedButton
-                            onClick={handleTestEditSink}
-                            disabled={testSink.isPending || updateSink.isPending}
-                            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
-                          >
-                            {testSink.isPending && (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                            )}
-                            Test Sink
-                          </OutlinedButton>
-                          <ActionButton
-                            type="submit"
-                            disabled={testSink.isPending}
-                            pending={updateSink.isPending}
-                            pendingLabel="Saving…"
-                            className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-                          >
-                            Save Changes
-                          </ActionButton>
-                        </div>
-                      </form>
-                    )}
-                  </div>
-                );
-              })}
-            </AsyncSection>
-          </div>
-        </section>
+        <ConnectorResourceSection
+          headingId="sinks-heading"
+          title="Target Sinks"
+          subtitle="ClickHouse and Apache Iceberg destinations"
+          headerIcon={Server}
+          rowIcon={Layers}
+          kindBadgeClassName="bg-indigo-50 text-indigo-700"
+          configSummaryClassName="text-slate-500"
+          resourcePluralLabel="target sinks"
+          addButtonLabel="Add Sink"
+          addFormAriaLabel="Register target sink"
+          editFormAriaLabel="Edit target sink"
+          idPrefix="sink"
+          testButtonLabel="Test Sink"
+          saveAddButtonLabel="Save Sink"
+          loadingLabel="Loading sinks…"
+          errorTitle="Unable to load target sinks."
+          emptyState={{
+            title: 'No target sinks yet',
+            description: 'Add a ClickHouse or Apache Iceberg destination for transformed outputs.',
+            readOnlyDescription: 'No target sinks have been configured yet.',
+            actionLabel: 'Register Target Sink',
+            actionVariant: 'outlined',
+          }}
+          items={sinks}
+          isLoading={sinksQuery.isLoading}
+          error={sinksQuery.error}
+          isFetching={sinksQuery.isFetching}
+          onRetry={() => void sinksQuery.refetch()}
+          canRegister={canRegister}
+          keysById={keysById}
+          crud={sinkCrud}
+          renderFields={({ idPrefix, value, onChange, fieldErrors, onCreateSecret }) => (
+            <SinkStructuredFields
+              idPrefix={idPrefix}
+              value={value}
+              onChange={onChange}
+              fieldErrors={fieldErrors}
+              canReadKeys={canReadKeys}
+              canManageKeys={canManageKeys}
+              keys={keysQuery.data ?? []}
+              onCreateSecret={onCreateSecret}
+            />
+          )}
+          renderRowExtra={(sink) =>
+            sink.object_store_url ? (
+              <div className="mt-1 text-xs font-mono text-slate-600 whitespace-normal break-words [overflow-wrap:anywhere]">
+                {sink.object_store_url}
+              </div>
+            ) : null
+          }
+          onRequestDelete={(sink) => {
+            setDeleteError(null);
+            setDeleteTarget({ kind: 'sink', id: sink.id, name: sink.name });
+          }}
+          onCreateSecret={(mode) =>
+            setSecretDialogTarget(mode === 'add' ? 'add-sink' : 'edit-sink')
+          }
+        />
       </div>
 
       {/* Discovered Snapshots */}
@@ -1596,17 +856,18 @@ export function ConnectionsSnapshotsScreen({
       <CreateSecretDialog
         open={secretDialogTarget !== null}
         defaultPurpose="connection_credential"
+        allowedPurposes={['connection_credential', 'backup_cert']}
         title="New Credential Secret"
         onClose={() => setSecretDialogTarget(null)}
         onCreated={(created) => {
           if (secretDialogTarget === 'add-connection') {
-            setAddConnForm((prev) => ({ ...prev, secretId: created.id }));
+            connCrud.setAddSecretId(created.id);
           } else if (secretDialogTarget === 'edit-connection') {
-            setEditConnForm((prev) => ({ ...prev, secretId: created.id }));
+            connCrud.setEditSecretId(created.id);
           } else if (secretDialogTarget === 'add-sink') {
-            setAddSinkForm((prev) => ({ ...prev, secretId: created.id }));
+            sinkCrud.setAddSecretId(created.id);
           } else if (secretDialogTarget === 'edit-sink') {
-            setEditSinkForm((prev) => ({ ...prev, secretId: created.id }));
+            sinkCrud.setEditSecretId(created.id);
           }
           setSecretDialogTarget(null);
         }}
@@ -1920,11 +1181,11 @@ function ConnectionSnapshots({
                   <span>Discovered {new Date(snap.discovered_at).toLocaleString()}</span>
                 </div>
               </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                 <OutlinedButton
                   onClick={() => onInspect({ connectionId: connection.id, snapshotId: snap.id })}
                   aria-label={`Inspect catalog of ${snap.snapshot_key}`}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap max-w-full"
                 >
                   Inspect Catalog
                   <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1936,7 +1197,7 @@ function ConnectionSnapshots({
                       onReviewClassifications({ connectionId: connection.id, snapshotId: snap.id })
                     }
                     aria-label={`Review classifications of ${snap.snapshot_key}`}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap max-w-full"
                   >
                     Review Classifications
                     <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />

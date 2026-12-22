@@ -5,12 +5,12 @@ import {
   useMemo,
   useRef,
   useState,
-  type FormEvent,
   type KeyboardEvent,
   type RefObject,
+  type SubmitEvent,
 } from 'react';
 import { ChevronUp, KeyRound, MoreVertical, Search, UserPlus, Users } from 'lucide-react';
-import { apiCall, errorMessage } from '../../api/client';
+import { errorMessage } from '../../api/client';
 import {
   useCreateUser,
   useDeleteUser,
@@ -35,14 +35,25 @@ import { EmptyState } from '../../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
+  FieldError,
+  FormField,
   OutlinedButton,
   Select,
   TextInput,
+  focusFieldById,
 } from '../../components/FormControls';
 import { InlineDisclosure } from '../../components/InlineDisclosure';
 import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
+import { SecureContextBanner } from '../../components/SecureContextBanner';
 import { formatRoleLabel } from '../../context/SessionContext';
+import { sealChallengedPassword } from '../../lib/pqcChallenge';
+import { isWebCryptoAvailable } from '../../lib/pqcCommon';
+import {
+  sameStringSet,
+  type RegisterDirtyGuard,
+  type RequestNavigation,
+} from '../../lib/dirtyGuard';
 import { formatTimestamp } from '../../lib/format';
 import {
   DELEGABLE_APPROVER_PERMISSIONS,
@@ -50,14 +61,29 @@ import {
   HighRiskConfirmationBanner,
   InlineErrorAlert,
   KpiCard,
+  PendingOverridePrompt,
   PermissionOverridesEditor,
+  canApplyOverrideDraft,
   computeLocalEffectivePermissions,
   groupPermissions,
   hasFullAdminPermissions,
   isDelegatedApproverRole,
   missingGrantablePermissions,
+  usePermissionOverrideDraft,
   type FeedbackMessage,
 } from './shared';
+
+function sameOverrides(
+  a: readonly PermissionOverride[],
+  b: readonly PermissionOverride[],
+): boolean {
+  if (a.length !== b.length) return false;
+  const mapB = new Map(b.map((ov) => [ov.permission, ov]));
+  return a.every((ov) => {
+    const other = mapB.get(ov.permission);
+    return other !== undefined && other.effect === ov.effect && other.reason === ov.reason;
+  });
+}
 
 type PendingUserActionKind = 'revoke_sessions' | 'deactivate' | 'delete';
 
@@ -71,6 +97,8 @@ export interface UsersTabProps {
   callerPermissions: readonly Permission[];
   permissions: readonly PermissionInfo[];
   selectedUserId?: string | null;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
 }
 
 export function UsersTab({
@@ -78,7 +106,16 @@ export function UsersTab({
   callerPermissions,
   permissions,
   selectedUserId = null,
+  onRegisterDirtyGuard,
+  onRequestNavigation,
 }: UsersTabProps) {
+  const guardAction = (action: () => void) => {
+    if (onRequestNavigation) {
+      onRequestNavigation(action);
+    } else {
+      action();
+    }
+  };
   const usersHeadingId = useId();
   const usersQuery = useUsers(true);
   const rolesQuery = useRoles(true);
@@ -397,11 +434,15 @@ export function UsersTab({
                   key={u.id}
                   open={isEditing}
                   onOpenChange={(next) => {
-                    setEditingUserId(next ? u.id : null);
-                    if (next) {
-                      setResetUserId(null);
-                      setPendingAction(null);
-                    }
+                    if (next && isEditing) return;
+                    if (!next && !isEditing) return;
+                    guardAction(() => {
+                      setEditingUserId(next ? u.id : null);
+                      if (next) {
+                        setResetUserId(null);
+                        setPendingAction(null);
+                      }
+                    });
                   }}
                 >
                   {(editDisclosure) => (
@@ -503,30 +544,40 @@ export function UsersTab({
                                 else moreTriggerRefs.current.delete(u.id);
                               }}
                               onResetPassword={() => {
-                                setEditingUserId(null);
-                                setPendingAction(null);
-                                setResetUserId(u.id);
+                                guardAction(() => {
+                                  setEditingUserId(null);
+                                  setPendingAction(null);
+                                  setResetUserId(u.id);
+                                });
                               }}
                               onRevokeSessions={() => {
-                                setEditingUserId(null);
-                                setResetUserId(null);
-                                setPendingAction({ userId: u.id, kind: 'revoke_sessions' });
+                                guardAction(() => {
+                                  setEditingUserId(null);
+                                  setResetUserId(null);
+                                  setPendingAction({ userId: u.id, kind: 'revoke_sessions' });
+                                });
                               }}
                               onDeactivate={() => {
-                                setEditingUserId(null);
-                                setResetUserId(null);
-                                setPendingAction({ userId: u.id, kind: 'deactivate' });
+                                guardAction(() => {
+                                  setEditingUserId(null);
+                                  setResetUserId(null);
+                                  setPendingAction({ userId: u.id, kind: 'deactivate' });
+                                });
                               }}
                               onActivate={() => {
-                                setEditingUserId(null);
-                                setResetUserId(null);
-                                setPendingAction(null);
-                                void handleToggleActive(u);
+                                guardAction(() => {
+                                  setEditingUserId(null);
+                                  setResetUserId(null);
+                                  setPendingAction(null);
+                                  void handleToggleActive(u);
+                                });
                               }}
                               onDelete={() => {
-                                setEditingUserId(null);
-                                setResetUserId(null);
-                                setPendingAction({ userId: u.id, kind: 'delete' });
+                                guardAction(() => {
+                                  setEditingUserId(null);
+                                  setResetUserId(null);
+                                  setPendingAction({ userId: u.id, kind: 'delete' });
+                                });
                               }}
                             />
                           </div>
@@ -554,6 +605,7 @@ export function UsersTab({
                               });
                             }}
                             onCancel={() => setEditingUserId(null)}
+                            onRegisterDirtyGuard={onRegisterDirtyGuard}
                           />
                         </div>
                       )}
@@ -575,24 +627,12 @@ export function UsersTab({
                                   : 'PQC keys are still loading.',
                               );
                             }
-                            const [initialChallengeRes, { encapsulateChallengedPassword }] =
-                              await Promise.all([
-                                apiCall('post', '/crypto/pqc-challenge'),
-                                import('../../lib/pqcKem'),
-                              ]);
-                            let challengeRes = initialChallengeRes;
-                            const activeKeys =
-                              pqcKeys.credential_kem.key_id === challengeRes.key_id
-                                ? pqcKeys
-                                : await apiCall('get', '/crypto/pqc-keys');
-                            if (activeKeys.credential_kem.key_id !== challengeRes.key_id) {
-                              challengeRes = await apiCall('post', '/crypto/pqc-challenge');
-                            }
-                            const env = await encapsulateChallengedPassword(
-                              activeKeys.credential_kem,
-                              `users.reset-password:${u.id}`,
-                              challengeRes.challenge,
-                              newPassword,
+                            const env = await sealChallengedPassword(
+                              {
+                                aadPrefix: `users.reset-password:${u.id}`,
+                                plaintext: newPassword,
+                              },
+                              { cachedKeys: pqcKeys },
                             );
                             const res = await resetPassword.mutateAsync({
                               userId: u.id,
@@ -963,8 +1003,26 @@ function CreateUserForm({
   const [password, setPassword] = useState('');
   const [selectedRoles, setSelectedRoles] = useState<string[]>(['viewer']);
   const [overrides, setOverrides] = useState<PermissionOverride[]>([]);
+  const overrideDraft = usePermissionOverrideDraft('grant');
+  const [showPendingOverridePrompt, setShowPendingOverridePrompt] = useState(false);
   const [highRiskConfirmed, setHighRiskConfirmed] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState<{
+    username?: string;
+    displayName?: string;
+    password?: string;
+    roles?: string;
+    highRisk?: string;
+  }>({});
   const [error, setError] = useState<string | null>(null);
+  const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
+  const webCryptoAvailable = isWebCryptoAvailable();
+
+  const canApplyDraft = canApplyOverrideDraft(
+    callerPermissions,
+    overrideDraft.permission,
+    overrideDraft.effect,
+    false,
+  );
 
   const effectiveMap = useMemo(
     () => computeLocalEffectivePermissions(selectedRoles, overrides, roles),
@@ -990,14 +1048,64 @@ function CreateUserForm({
   );
 
   const toggleRole = (roleName: string) => {
+    setFieldErrors((prev) => (prev.roles ? { ...prev, roles: undefined } : prev));
     setSelectedRoles((prev) =>
       prev.includes(roleName) ? prev.filter((r) => r !== roleName) : [...prev, roleName],
     );
   };
 
-  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
+  const submitCreateUser = async (effectiveOverrides: PermissionOverride[]) => {
     setError(null);
+    if (!webCryptoAvailable) return;
+    const nextEffective = computeLocalEffectivePermissions(
+      selectedRoles,
+      effectiveOverrides,
+      roles,
+    );
+    const nextGrantedHighRisk = [...nextEffective.entries()]
+      .filter(([perm, src]) => src !== 'deny' && HIGH_RISK_PERMISSIONS.has(perm))
+      .map(([perm]) => perm);
+    const nextFieldErrors: {
+      username?: string;
+      displayName?: string;
+      password?: string;
+      roles?: string;
+      highRisk?: string;
+    } = {};
+    if (!username.trim()) {
+      nextFieldErrors.username = 'Username is required.';
+    }
+    if (!displayName.trim()) {
+      nextFieldErrors.displayName = 'Display name is required.';
+    }
+    if (password.length < 8) {
+      nextFieldErrors.password = 'Initial password must be at least 8 characters.';
+    }
+    if (selectedRoles.length === 0) {
+      nextFieldErrors.roles = 'Select at least one role.';
+    }
+    if (nextGrantedHighRisk.length > 0 && !highRiskConfirmed) {
+      nextFieldErrors.highRisk =
+        'Confirm granting high-risk permissions before creating this user.';
+    }
+    if (Object.keys(nextFieldErrors).length > 0) {
+      setFieldErrors(nextFieldErrors);
+      if (nextFieldErrors.username) {
+        focusFieldById('new-user-username');
+      } else if (nextFieldErrors.displayName) {
+        focusFieldById('new-user-display-name');
+      } else if (nextFieldErrors.password) {
+        focusFieldById('new-user-password');
+      } else if (nextFieldErrors.roles) {
+        rolesFieldsetRef.current
+          ?.querySelector<HTMLInputElement>('input[type="checkbox"]:not(:disabled)')
+          ?.focus();
+      } else if (nextFieldErrors.highRisk) {
+        focusFieldById('create-user-high-risk-confirm');
+      }
+      return;
+    }
+    setFieldErrors({});
     if (!pqcKeys) {
       setError(
         pqcKeysError
@@ -1006,61 +1114,75 @@ function CreateUserForm({
       );
       return;
     }
-    if (selectedRoles.length === 0) {
-      setError('Select at least one role.');
-      return;
-    }
-    if (grantedHighRisk.length > 0 && !highRiskConfirmed) {
-      setError('Confirm granting high-risk permissions before creating this user.');
-      return;
-    }
     try {
       const trimmedUser = username.trim();
-      const [initialChallengeRes, { encapsulateChallengedPassword }] = await Promise.all([
-        apiCall('post', '/crypto/pqc-challenge'),
-        import('../../lib/pqcKem'),
-      ]);
-      let challengeRes = initialChallengeRes;
-      const activeKeys =
-        pqcKeys.credential_kem.key_id === challengeRes.key_id
-          ? pqcKeys
-          : await apiCall('get', '/crypto/pqc-keys');
-      if (activeKeys.credential_kem.key_id !== challengeRes.key_id) {
-        challengeRes = await apiCall('post', '/crypto/pqc-challenge');
-      }
-      const envelope = await encapsulateChallengedPassword(
-        activeKeys.credential_kem,
-        `users.create:${trimmedUser}`,
-        challengeRes.challenge,
-        password,
+      const envelope = await sealChallengedPassword(
+        {
+          aadPrefix: `users.create:${trimmedUser}`,
+          plaintext: password,
+        },
+        { cachedKeys: pqcKeys },
       );
       await onSubmit({
         username: trimmedUser,
         display_name: displayName.trim(),
         pqc_encrypted_password: envelope,
         roles: selectedRoles,
-        permission_overrides: overrides,
+        permission_overrides: effectiveOverrides,
       });
     } catch (err) {
       setError(errorMessage(err, 'Failed to create user.'));
     }
   };
 
+  const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setError(null);
+    if (overrideDraft.hasPendingDraft) {
+      setShowPendingOverridePrompt(true);
+      return;
+    }
+    setShowPendingOverridePrompt(false);
+    await submitCreateUser(overrides);
+  };
+
+  const handleApplyPendingOverrideAndSave = async () => {
+    if (!canApplyDraft) return;
+    const nextOverrides = [
+      ...overrides.filter((ov) => ov.permission !== overrideDraft.permission),
+      overrideDraft.buildOverride(),
+    ];
+    setOverrides(nextOverrides);
+    overrideDraft.clearDraft();
+    setShowPendingOverridePrompt(false);
+    await submitCreateUser(nextOverrides);
+  };
+
+  const handleClearPendingOverride = () => {
+    overrideDraft.clearDraft();
+    setShowPendingOverridePrompt(false);
+  };
+
   return (
     <form
+      noValidate
       onSubmit={(e) => void handleSubmit(e)}
       aria-label="Create user"
       className="rounded-xl border border-indigo-200 bg-white p-5 space-y-4"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-base font-semibold text-slate-900">Create local user account</h3>
-        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
-          <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
-          Encrypted transport
-        </span>
+        {webCryptoAvailable && (
+          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
+            <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+            Encrypted transport
+          </span>
+        )}
       </div>
 
-      {pqcKeysError ? (
+      {!webCryptoAvailable ? (
+        <SecureContextBanner ariaLabel="Post-quantum transport status" />
+      ) : pqcKeysError ? (
         <QueryErrorBanner
           error={pqcKeysError}
           title="Unable to load encryption key."
@@ -1078,55 +1200,75 @@ function CreateUserForm({
       )}
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <div>
-          <label htmlFor="new-user-username" className="block text-xs font-medium text-slate-700">
-            Username
-          </label>
-          <TextInput
-            id="new-user-username"
-            type="text"
-            required
-            placeholder="taylor.auditor"
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-            className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
-          />
-        </div>
-        <div>
-          <label
-            htmlFor="new-user-display-name"
-            className="block text-xs font-medium text-slate-700"
-          >
-            Display name
-          </label>
-          <TextInput
-            id="new-user-display-name"
-            type="text"
-            required
-            placeholder="Taylor Auditor"
-            value={displayName}
-            onChange={(e) => setDisplayName(e.target.value)}
-            className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
-          />
-        </div>
-        <div>
-          <label htmlFor="new-user-password" className="block text-xs font-medium text-slate-700">
-            Initial password (min 8 chars)
-          </label>
-          <TextInput
-            id="new-user-password"
-            type="password"
-            required
-            minLength={8}
-            autoComplete="new-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
-          />
-        </div>
+        <FormField id="new-user-username" label="Username" error={fieldErrors.username}>
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              type="text"
+              required
+              placeholder="taylor.auditor"
+              value={username}
+              onChange={(e) => {
+                setUsername(e.target.value);
+                if (fieldErrors.username) {
+                  setFieldErrors((prev) => ({ ...prev, username: undefined }));
+                }
+              }}
+              className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+            />
+          )}
+        </FormField>
+        <FormField id="new-user-display-name" label="Display name" error={fieldErrors.displayName}>
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              type="text"
+              required
+              placeholder="Taylor Auditor"
+              value={displayName}
+              onChange={(e) => {
+                setDisplayName(e.target.value);
+                if (fieldErrors.displayName) {
+                  setFieldErrors((prev) => ({ ...prev, displayName: undefined }));
+                }
+              }}
+              className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+            />
+          )}
+        </FormField>
+        <FormField
+          id="new-user-password"
+          label="Initial password (min 8 chars)"
+          error={fieldErrors.password}
+        >
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              type="password"
+              required
+              minLength={8}
+              autoComplete="new-password"
+              value={password}
+              onChange={(e) => {
+                setPassword(e.target.value);
+                if (fieldErrors.password) {
+                  setFieldErrors((prev) => ({ ...prev, password: undefined }));
+                }
+              }}
+              className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+            />
+          )}
+        </FormField>
       </div>
 
-      <fieldset className="rounded-xl border border-slate-200 bg-white px-3.5 pb-3 pt-2">
+      <fieldset
+        ref={rolesFieldsetRef}
+        aria-invalid={fieldErrors.roles ? true : undefined}
+        aria-describedby={fieldErrors.roles ? 'create-user-roles-error' : undefined}
+        className={`rounded-xl border bg-white px-3.5 pb-3 pt-2 ${
+          fieldErrors.roles ? 'border-rose-600 ring-2 ring-rose-600/20' : 'border-slate-200'
+        }`}
+      >
         <legend className="px-1.5 text-xs font-medium text-slate-700">Assign roles</legend>
         <div className="flex flex-wrap gap-2 pt-1">
           {roles.map((r) => {
@@ -1171,6 +1313,7 @@ function CreateUserForm({
             );
           })}
         </div>
+        <FieldError id="create-user-roles-error" error={fieldErrors.roles} />
       </fieldset>
 
       <PermissionOverridesEditor
@@ -1179,7 +1322,9 @@ function CreateUserForm({
         callerPermissions={callerPermissions}
         isSelf={false}
         defaultEffect="grant"
+        draft={overrideDraft}
         onChange={setOverrides}
+        onDraftApplied={() => setShowPendingOverridePrompt(false)}
         heading="Optional per-user permission overrides (deny always overrides grant)"
         permissionAriaLabel="Override permission"
         effectAriaLabel="Override effect"
@@ -1188,6 +1333,16 @@ function CreateUserForm({
         actionLabel="Add override"
         removeAriaLabel={(permission) => `Remove override ${permission}`}
       />
+
+      {showPendingOverridePrompt && overrideDraft.hasPendingDraft && (
+        <PendingOverridePrompt
+          draft={overrideDraft}
+          canApply={canApplyDraft}
+          pending={pending}
+          onApplyAndSave={() => void handleApplyPendingOverrideAndSave()}
+          onClearDraft={handleClearPendingOverride}
+        />
+      )}
 
       <HighRiskConfirmationBanner
         permissions={grantedHighRisk}
@@ -1199,7 +1354,14 @@ function CreateUserForm({
             : undefined
         }
         confirmed={highRiskConfirmed}
-        onConfirmedChange={setHighRiskConfirmed}
+        onConfirmedChange={(next) => {
+          setHighRiskConfirmed(next);
+          if (next && fieldErrors.highRisk) {
+            setFieldErrors((prev) => ({ ...prev, highRisk: undefined }));
+          }
+        }}
+        checkboxId="create-user-high-risk-confirm"
+        error={fieldErrors.highRisk}
       />
 
       <InlineErrorAlert error={error} />
@@ -1210,6 +1372,7 @@ function CreateUserForm({
           tone="primary"
           pending={pending}
           pendingLabel="Creating user…"
+          disabled={!webCryptoAvailable}
           icon={<UserPlus className="h-4 w-4" aria-hidden="true" />}
           className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
         >
@@ -1239,6 +1402,7 @@ interface EditUserAccessPanelProps {
     permission_overrides: PermissionOverride[];
   }) => Promise<void>;
   onCancel: () => void;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
 }
 
 function EditUserAccessPanel({
@@ -1250,14 +1414,30 @@ function EditUserAccessPanel({
   pending,
   onSave,
   onCancel,
+  onRegisterDirtyGuard,
 }: EditUserAccessPanelProps) {
   const [displayName, setDisplayName] = useState(user.display_name);
   const [selectedRoles, setSelectedRoles] = useState<string[]>([...user.roles]);
   const [overrides, setOverrides] = useState<PermissionOverride[]>(
     user.permission_overrides.map((ov) => ({ ...ov })),
   );
+  const overrideDraft = usePermissionOverrideDraft('deny');
+  const [showPendingOverridePrompt, setShowPendingOverridePrompt] = useState(false);
   const [highRiskConfirmed, setHighRiskConfirmed] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState<{
+    displayName?: string;
+    roles?: string;
+    highRisk?: string;
+  }>({});
   const [error, setError] = useState<string | null>(null);
+  const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
+
+  const canApplyDraft = canApplyOverrideDraft(
+    callerPermissions,
+    overrideDraft.permission,
+    overrideDraft.effect,
+    isSelf,
+  );
 
   const effectiveMap = useMemo(
     () => computeLocalEffectivePermissions(selectedRoles, overrides, roles),
@@ -1286,52 +1466,212 @@ function EditUserAccessPanel({
 
   const grouped = useMemo(() => groupPermissions(permissions), [permissions]);
 
-  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    setError(null);
-    if (selectedRoles.length === 0) {
-      setError('User must retain at least one role.');
-      return;
-    }
-    if (newlyGrantedHighRisk.length > 0 && !highRiskConfirmed) {
-      setError('Confirm granting new high-risk permissions before saving.');
-      return;
-    }
-    try {
+  const isDirty =
+    displayName !== user.display_name ||
+    !sameStringSet(selectedRoles, user.roles) ||
+    !sameOverrides(overrides, user.permission_overrides) ||
+    overrideDraft.hasPendingDraft;
+
+  const saveDisabledReason =
+    displayName.trim().length === 0
+      ? 'Display name is required before saving.'
+      : selectedRoles.length === 0
+        ? 'User must retain at least one role.'
+        : overrideDraft.hasPendingDraft
+          ? 'Apply or clear the uncommitted permission override before saving.'
+          : newlyGrantedHighRisk.length > 0 && !highRiskConfirmed
+            ? 'Confirm granting new high-risk permissions before saving.'
+            : undefined;
+  const canSave = saveDisabledReason === undefined;
+
+  const validateEditFields = useCallback(
+    (effectiveOverrides: PermissionOverride[]): string | null => {
+      const nextEffective = computeLocalEffectivePermissions(
+        selectedRoles,
+        effectiveOverrides,
+        roles,
+      );
+      const nextNewlyGrantedHighRisk = [...nextEffective.entries()]
+        .filter(
+          ([perm, src]) =>
+            src !== 'deny' && HIGH_RISK_PERMISSIONS.has(perm) && !user.permissions.includes(perm),
+        )
+        .map(([perm]) => perm);
+      const nextFieldErrors: { displayName?: string; roles?: string; highRisk?: string } = {};
+      if (!displayName.trim()) {
+        nextFieldErrors.displayName = 'Display name is required.';
+      }
+      if (selectedRoles.length === 0) {
+        nextFieldErrors.roles = 'User must retain at least one role.';
+      }
+      if (nextNewlyGrantedHighRisk.length > 0 && !highRiskConfirmed) {
+        nextFieldErrors.highRisk = 'Confirm granting new high-risk permissions before saving.';
+      }
+      if (Object.keys(nextFieldErrors).length > 0) {
+        setFieldErrors(nextFieldErrors);
+        if (nextFieldErrors.displayName) {
+          focusFieldById(`edit-display-${user.id}`);
+          return nextFieldErrors.displayName;
+        }
+        if (nextFieldErrors.roles) {
+          rolesFieldsetRef.current
+            ?.querySelector<HTMLInputElement>('input[type="checkbox"]:not(:disabled)')
+            ?.focus();
+          return nextFieldErrors.roles;
+        }
+        focusFieldById(`edit-high-risk-confirm-${user.id}`);
+        return nextFieldErrors.highRisk!;
+      }
+      setFieldErrors({});
+      return null;
+    },
+    [displayName, selectedRoles, roles, user.permissions, user.id, highRiskConfirmed],
+  );
+
+  const persistUserAccess = useCallback(
+    async (effectiveOverrides: PermissionOverride[]) => {
+      setError(null);
+      const validationError = validateEditFields(effectiveOverrides);
+      if (validationError) {
+        throw new Error(validationError);
+      }
       await onSave({
         display_name: displayName.trim(),
         roles: selectedRoles,
-        permission_overrides: overrides,
+        permission_overrides: effectiveOverrides,
       });
+    },
+    [validateEditFields, displayName, selectedRoles, onSave],
+  );
+
+  const discardChanges = useCallback(() => {
+    setDisplayName(user.display_name);
+    setSelectedRoles([...user.roles]);
+    setOverrides(user.permission_overrides.map((ov) => ({ ...ov })));
+    overrideDraft.clearDraft();
+    setShowPendingOverridePrompt(false);
+    setHighRiskConfirmed(false);
+    setFieldErrors({});
+    setError(null);
+  }, [user.display_name, user.roles, user.permission_overrides, overrideDraft]);
+
+  const saveRef = useRef(() => persistUserAccess(overrides));
+  const discardRef = useRef(discardChanges);
+
+  useEffect(() => {
+    saveRef.current = () => persistUserAccess(overrides);
+    discardRef.current = discardChanges;
+  }, [persistUserAccess, overrides, discardChanges]);
+
+  useEffect(() => {
+    if (!onRegisterDirtyGuard) return;
+    if (!isDirty) {
+      onRegisterDirtyGuard(null);
+      return;
+    }
+    onRegisterDirtyGuard({
+      title: 'Unsaved user access changes',
+      description: (
+        <>
+          You have unsaved access edits for <strong>{user.display_name}</strong> (@{user.username}).
+          Save them, discard them, or stay on this user?
+        </>
+      ),
+      saveLabel: 'Save & continue',
+      canSave,
+      saveDisabledReason,
+      discard: () => discardRef.current(),
+      save: () => saveRef.current(),
+    });
+    return () => onRegisterDirtyGuard(null);
+  }, [
+    isDirty,
+    onRegisterDirtyGuard,
+    user.display_name,
+    user.username,
+    canSave,
+    saveDisabledReason,
+  ]);
+
+  const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setError(null);
+    if (overrideDraft.hasPendingDraft) {
+      setShowPendingOverridePrompt(true);
+      return;
+    }
+    setShowPendingOverridePrompt(false);
+    if (validateEditFields(overrides)) {
+      return;
+    }
+    try {
+      await persistUserAccess(overrides);
     } catch (err) {
       setError(errorMessage(err, 'Could not save user changes.'));
     }
   };
 
+  const handleApplyPendingOverrideAndSave = async () => {
+    if (!canApplyDraft) return;
+    const nextOverrides = [
+      ...overrides.filter((ov) => ov.permission !== overrideDraft.permission),
+      overrideDraft.buildOverride(),
+    ];
+    setOverrides(nextOverrides);
+    overrideDraft.clearDraft();
+    setShowPendingOverridePrompt(false);
+    if (validateEditFields(nextOverrides)) {
+      return;
+    }
+    try {
+      await persistUserAccess(nextOverrides);
+    } catch (err) {
+      setError(errorMessage(err, 'Could not save user changes.'));
+    }
+  };
+
+  const handleClearPendingOverride = () => {
+    overrideDraft.clearDraft();
+    setShowPendingOverridePrompt(false);
+  };
+
   return (
     <form
+      noValidate
       onSubmit={(e) => void handleSubmit(e)}
       aria-label={`Edit access for ${user.username}`}
       className="border-t border-slate-200 pt-4 space-y-4"
     >
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <div>
-          <label
-            htmlFor={`edit-display-${user.id}`}
-            className="block text-xs font-medium text-slate-700"
-          >
-            Display name
-          </label>
-          <TextInput
-            id={`edit-display-${user.id}`}
-            type="text"
-            required
-            value={displayName}
-            onChange={(e) => setDisplayName(e.target.value)}
-            className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
-          />
-        </div>
-        <fieldset className="rounded-xl border border-slate-200 bg-white px-3.5 pb-3 pt-2">
+        <FormField
+          id={`edit-display-${user.id}`}
+          label="Display name"
+          error={fieldErrors.displayName}
+        >
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              type="text"
+              required
+              value={displayName}
+              onChange={(e) => {
+                setDisplayName(e.target.value);
+                if (fieldErrors.displayName) {
+                  setFieldErrors((prev) => ({ ...prev, displayName: undefined }));
+                }
+              }}
+              className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
+            />
+          )}
+        </FormField>
+        <fieldset
+          ref={rolesFieldsetRef}
+          aria-invalid={fieldErrors.roles ? true : undefined}
+          aria-describedby={fieldErrors.roles ? `edit-roles-error-${user.id}` : undefined}
+          className={`rounded-xl border bg-white px-3.5 pb-3 pt-2 ${
+            fieldErrors.roles ? 'border-rose-600 ring-2 ring-rose-600/20' : 'border-slate-200'
+          }`}
+        >
           <legend className="px-1.5 text-xs font-medium text-slate-700">Assigned roles</legend>
           <div className="flex flex-wrap gap-1.5 pt-1">
             {roles.map((r) => {
@@ -1360,13 +1700,16 @@ function EditUserAccessPanel({
                     <Checkbox
                       checked={checked}
                       disabled={disabled}
-                      onChange={() =>
+                      onChange={() => {
+                        setFieldErrors((prev) =>
+                          prev.roles ? { ...prev, roles: undefined } : prev,
+                        );
                         setSelectedRoles((prev) =>
                           prev.includes(r.name)
                             ? prev.filter((item) => item !== r.name)
                             : [...prev, r.name],
-                        )
-                      }
+                        );
+                      }}
                     />
                     <span>{r.display_name}</span>
                   </label>
@@ -1385,6 +1728,7 @@ function EditUserAccessPanel({
               own account.
             </p>
           )}
+          <FieldError id={`edit-roles-error-${user.id}`} error={fieldErrors.roles} />
         </fieldset>
       </div>
 
@@ -1394,7 +1738,9 @@ function EditUserAccessPanel({
         callerPermissions={callerPermissions}
         isSelf={isSelf}
         defaultEffect="deny"
+        draft={overrideDraft}
         onChange={setOverrides}
+        onDraftApplied={() => setShowPendingOverridePrompt(false)}
         heading="Per-user permission overrides (deny overrides role & grant)"
         permissionAriaLabel="Edit override permission"
         effectAriaLabel="Edit override effect"
@@ -1403,6 +1749,16 @@ function EditUserAccessPanel({
         actionLabel="Apply override"
         removeAriaLabel={(permission) => `Remove ${permission} override`}
       />
+
+      {showPendingOverridePrompt && overrideDraft.hasPendingDraft && (
+        <PendingOverridePrompt
+          draft={overrideDraft}
+          canApply={canApplyDraft}
+          pending={pending}
+          onApplyAndSave={() => void handleApplyPendingOverrideAndSave()}
+          onClearDraft={handleClearPendingOverride}
+        />
+      )}
 
       {/* Live Effective Permissions Inspector */}
       <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2">
@@ -1467,7 +1823,14 @@ function EditUserAccessPanel({
             : undefined
         }
         confirmed={highRiskConfirmed}
-        onConfirmedChange={setHighRiskConfirmed}
+        onConfirmedChange={(next) => {
+          setHighRiskConfirmed(next);
+          if (next && fieldErrors.highRisk) {
+            setFieldErrors((prev) => ({ ...prev, highRisk: undefined }));
+          }
+        }}
+        checkboxId={`edit-high-risk-confirm-${user.id}`}
+        error={fieldErrors.highRisk}
       />
 
       <InlineErrorAlert error={error} />
@@ -1517,20 +1880,25 @@ function ResetPasswordPanel({
   onCancel,
 }: ResetPasswordPanelProps) {
   const [newPassword, setNewPassword] = useState('');
+  const [passwordError, setPasswordError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const inputRef: RefObject<HTMLInputElement | null> = useRef(null);
+  const webCryptoAvailable = isWebCryptoAvailable();
 
   useEffect(() => {
     inputRef.current?.focus();
   }, [user.id]);
 
-  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     setError(null);
+    if (!webCryptoAvailable) return;
     if (newPassword.length < 8) {
-      setError('Password must be at least 8 characters.');
+      setPasswordError('Password must be at least 8 characters.');
+      inputRef.current?.focus();
       return;
     }
+    setPasswordError(null);
     try {
       await onSubmit(newPassword);
     } catch (err) {
@@ -1549,12 +1917,17 @@ function ResetPasswordPanel({
   return (
     // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
     <form
+      noValidate
       onSubmit={(e) => void handleSubmit(e)}
       onKeyDown={handleKeyDown}
       aria-label={`Reset password for ${user.username}`}
       className="border-t border-slate-200 pt-3 flex flex-wrap items-end gap-3"
     >
-      {pqcKeysError ? (
+      {!webCryptoAvailable ? (
+        <div className="w-full">
+          <SecureContextBanner ariaLabel="Post-quantum transport status" />
+        </div>
+      ) : pqcKeysError ? (
         <div className="w-full">
           <QueryErrorBanner
             error={pqcKeysError}
@@ -1572,29 +1945,36 @@ function ResetPasswordPanel({
           </LoadingStatus>
         )
       )}
-      <div className="flex-1 min-w-[200px]">
-        <label htmlFor={`reset-pw-${user.id}`} className="block text-xs font-medium text-slate-700">
-          New password for {user.username} (encrypted · revokes sessions)
-        </label>
-        <TextInput
-          ref={inputRef}
-          id={`reset-pw-${user.id}`}
-          type="password"
-          required
-          minLength={8}
-          autoComplete="new-password"
-          value={newPassword}
-          onChange={(e) => setNewPassword(e.target.value)}
-          className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
-        />
-      </div>
+      <FormField
+        id={`reset-pw-${user.id}`}
+        label={`New password for ${user.username} (encrypted · revokes sessions)`}
+        error={passwordError}
+        className="flex-1 min-w-[200px]"
+      >
+        {(controlProps) => (
+          <TextInput
+            ref={inputRef}
+            {...controlProps}
+            type="password"
+            required
+            minLength={8}
+            autoComplete="new-password"
+            value={newPassword}
+            onChange={(e) => {
+              setNewPassword(e.target.value);
+              if (passwordError) setPasswordError(null);
+            }}
+            className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
+          />
+        )}
+      </FormField>
       <div className="flex items-center gap-2">
         <ActionButton
           type="submit"
           tone="primary"
           pending={pending}
           pendingLabel="Setting password…"
-          disabled={!pqcKeys}
+          disabled={!webCryptoAvailable || !pqcKeys}
           className="min-h-9 rounded-full px-4 py-1.5 text-xs font-semibold"
         >
           Set password
@@ -1604,11 +1984,8 @@ function ResetPasswordPanel({
         </OutlinedButton>
       </div>
       {error && (
-        <div
-          role="alert"
-          className="w-full rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-800"
-        >
-          {error}
+        <div className="w-full">
+          <InlineErrorAlert error={error} />
         </div>
       )}
     </form>

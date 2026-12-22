@@ -401,4 +401,57 @@ describe('AppShell sticky header offset', () => {
 
     expect(document.documentElement.style.getPropertyValue('--app-header-offset')).toBe('');
   });
+
+  it('marks restricted navigation rail items with lock cues and "(restricted)" accessible labels', async () => {
+    renderAppAs('pat.viewer', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const nav = screen.getByRole('navigation', { name: /primary navigation/i });
+    const connectionsLink = within(nav).getByRole('link', { name: /connections & snapshots/i });
+    expect(connectionsLink).not.toHaveAttribute('data-restricted');
+    expect(screen.queryByTestId('nav-restricted-lock-connections')).not.toBeInTheDocument();
+
+    const keysLink = within(nav).getByRole('link', { name: 'Keys & Secrets (restricted)' });
+    expect(keysLink).toHaveAttribute('data-restricted', 'true');
+    expect(within(keysLink).getByTestId('nav-restricted-lock-keys')).toBeInTheDocument();
+
+    const usersLink = within(nav).getByRole('link', { name: 'Users & Access (restricted)' });
+    expect(usersLink).toHaveAttribute('data-restricted', 'true');
+    expect(within(usersLink).getByTestId('nav-restricted-lock-users')).toBeInTheDocument();
+
+    const securityLink = within(nav).getByRole('link', { name: 'Security & Audit (restricted)' });
+    expect(securityLink).toHaveAttribute('data-restricted', 'true');
+    expect(within(securityLink).getByTestId('nav-restricted-lock-security')).toBeInTheDocument();
+  });
+
+  it('restores focus to the desktop and mobile account menu buttons when ChangePasswordDialog closes', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('banner');
+
+    // Desktop account menu -> Change password -> Escape restores focus to desktop menu button.
+    const desktopMenuButton = screen.getByRole('button', {
+      name: /casey\.admin account menu/i,
+    });
+    await user.click(desktopMenuButton);
+    await user.click(screen.getByRole('menuitem', { name: /change password/i }));
+
+    expect(await screen.findByRole('dialog', { name: /change password/i })).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: /change password/i })).not.toBeInTheDocument();
+    expect(desktopMenuButton).toHaveFocus();
+
+    // Mobile account menu -> Change password -> Cancel restores focus to mobile menu button.
+    const mobileMenuButton = screen.getByRole('button', {
+      name: /account and theme menu for casey\.admin/i,
+    });
+    await user.click(mobileMenuButton);
+    const mobileMenu = screen.getByRole('dialog', { name: /account and theme menu/i });
+    await user.click(within(mobileMenu).getByRole('button', { name: /change password/i }));
+
+    const passwordDialog = await screen.findByRole('dialog', { name: /change password/i });
+    await user.click(within(passwordDialog).getByRole('button', { name: /^cancel$/i }));
+    expect(screen.queryByRole('dialog', { name: /change password/i })).not.toBeInTheDocument();
+    expect(mobileMenuButton).toHaveFocus();
+  });
 });

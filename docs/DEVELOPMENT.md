@@ -13,7 +13,7 @@ propose* a change read [CONTRIBUTING.md](../CONTRIBUTING.md).
 | Tool | Version | Needed for |
 |---|---|---|
 | Git | 2.42 or newer (any version with SHA-256 repository support) | Cloning. This repository uses **SHA-256 object IDs** |
-| [rustup](https://rustup.rs) | any | Installs the pinned Rust toolchain from `rust-toolchain.toml` (Rust `1.100.0`, edition 2024, with `rustfmt` and `clippy`) |
+| [rustup](https://rustup.rs) | any | Installs the pinned Rust toolchain from `rust-toolchain.toml` (Rust `1.100.1`, edition 2024, with `rustfmt` and `clippy`) |
 | `cargo-deny` | 0.22.x | Licence and advisory checks (`cargo deny check`) |
 | Node.js | 26 (with npm; CI and the compose `ui` service use 26, and 22 LTS also works) | `ui/` (`npm run format:check`, `lint`, `typecheck`, `test`, `build`, `test:e2e`) |
 | Playwright Chromium | installed via `cd ui && npx playwright install --with-deps chromium` | Running the CI-enforced Playwright E2E suite (`npm run test:e2e`) locally |
@@ -58,7 +58,7 @@ If you plan to contribute, fork first and clone your fork instead, then add this
 The first `cargo` command inside the checkout downloads the pinned toolchain automatically. Confirm it:
 
 ```bash
-rustc --version   # rustc 1.100.0
+rustc --version   # rustc 1.100.1
 ```
 
 ## 3. Repository tour
@@ -145,7 +145,7 @@ mkdir -p .dev-secrets && openssl rand -base64 18 > .dev-secrets/admin-password &
 `.dev-secrets/` is git-ignored. Start the server with both `Bootstrap Administrator` and `Bootstrap Approver` provisioned for four-eyes policy approval:
 
 ```bash
-RUST_LOG=unbak_server=info cargo run -p unbak-server -- --bind 127.0.0.1:8080 --bootstrap-admin-user admin --bootstrap-admin-password-file .dev-secrets/admin-password --bootstrap-approver-user approver --bootstrap-approver-password-file .dev-secrets/approver-password --cors-origin http://localhost:5173
+RUST_LOG=unbak_server=info cargo run -p unbak-server -- --bind 127.0.0.1:8080 --bootstrap-admin-user admin --bootstrap-admin-password-file .dev-secrets/admin-password --bootstrap-approver-user approver --bootstrap-approver-password-file .dev-secrets/approver-password --cors-origin http://localhost:5173 --cors-origin http://127.0.0.1:5173
 ```
 
 Check it from another terminal:
@@ -178,9 +178,10 @@ separation of duties), `--bootstrap-worker-user` + `--bootstrap-worker-password-
 provisions a worker account with the built-in `operator` role: `catalog:read`, `connections:manage`,
 `pipelines:manage`, `pipelines:dry_run`, `runs:execute`, and `notifications:manage`), `--allowed-backup-dir`
 (explicit allowed directory prefix for absolute local `mssql-bak` connection paths), and
-`--probe-allow-private-networks` (allows synchronous connection/sink test probes to reach RFC 1918,
-CGNAT, and IPv6 ULA private networks while keeping loopback, link-local, and cloud metadata
-addresses blocked). Passing only one flag from any bootstrap pair returns a CLI argument error.
+`--probe-allow-private-networks` (allows control-plane pre-flight hostname checks and outbound
+notification webhooks to target RFC 1918, CGNAT, and IPv6 ULA private networks while keeping
+loopback, link-local, and cloud metadata addresses blocked; live data-plane probes are governed
+independently by `unbak-worker --allow-private-probe-networks`). Passing only one flag from any bootstrap pair returns a CLI argument error.
 Omitting all bootstrap flags starts `InMemoryStore` with zero users and logs a startup warning.
 `unbak-server` loads `UNBAK_KEK_FILE` via `InMemoryStore::try_from_env()` /
 `FileKekProvider::from_env()`, falling back to `EphemeralKekProvider` only when `UNBAK_KEK_FILE` is
@@ -241,9 +242,17 @@ npm run dev
 ```
 
 Open <http://localhost:5173> (open a second tab signed in as another mock persona to watch live
-cross-tab sync & notifications over `BroadcastChannel`). To use a running `unbak-server` instead,
+cross-tab sync & notifications over `BroadcastChannel`). Browser sign-in and password management
+require a secure context (HTTPS or `localhost`) because `ML-KEM-768` credential encryption relies
+on the browser Web Crypto API (`crypto.subtle`); if Vite is running on a remote host, forward the
+port with `ssh -L 5173:localhost:5173 <host>` and open <http://localhost:5173>, or terminate TLS in
+front of the console. To use a running `unbak-server` instead,
 turn the mocks off. Vite proxies `/api` (including WebSocket upgrades to `/api/events/ws`) to
-`VITE_API_PROXY_TARGET` (default `http://localhost:8080`):
+`VITE_API_PROXY_TARGET` (default `http://localhost:8080`) while preserving the browser `Host` header
+by default (`changeOrigin: false`) so `unbak-server`'s same-origin WebSocket check passes for
+`http://localhost:5173`, `http://127.0.0.1:5173`, and custom local ports. Set
+`VITE_API_PROXY_CHANGE_ORIGIN=true` only when proxying to a remote HTTPS target that requires `Host`
+rewriting:
 
 ```bash
 VITE_USE_MOCKS=false VITE_API_PROXY_TARGET=http://127.0.0.1:8080 npm run dev
@@ -282,12 +291,16 @@ Instead of running the server, worker and UI natively (§5.2 to §5.4), you can 
 as well. The `app` profile builds and runs the server and a sandboxed worker, and the `ui` profile
 adds the Vite dev server with the mocks off, proxying `/api` to that server. `ui` needs `app`.
 
-They need three **dev-only** files in `.dev-secrets/`: the KEK keyring `kek.json` (§5.6), the
+They need three **dev-only** files in `.dev-secrets/` — the KEK keyring `kek.json` (§5.6), the
 bootstrap admin password `admin-password`, and the bootstrap approver password `approver-password`
-(both password files as in §5.2). Create all three as shown in
-[deploy/README.md §1](../deploy/README.md#1-local-development-stack-docker-compose), then:
+(both password files as in §5.2) — plus the local `.dev-backups/` directory (git-ignored,
+overridable via `UNBAK_BACKUPS_DIR`; mounted read-only into `unbak-worker` as in §5.3). Create them
+as shown in [deploy/README.md §1](../deploy/README.md#1-local-development-stack-docker-compose) (at
+minimum `mkdir -p .dev-backups` before first startup so Docker does not auto-create it as `root`),
+then:
 
 ```bash
+mkdir -p .dev-backups
 docker compose -f deploy/docker-compose.yml --profile app --profile ui up
 ```
 
@@ -300,11 +313,21 @@ container, into a Docker volume rather than your `target/`. The server bootstrap
 `approver` users from `admin-password` and `approver-password`. A one-shot `worker-secrets` container then logs in as `admin` and hands the
 worker its bearer token and a copy of the KEK, so there is no token to create by hand. The worker
 runs the built binary as a non-root user with a read-only filesystem and no capabilities. The UI
-is on <http://localhost:5173>.
+is on <http://localhost:5173> (for remote hosts, use HTTPS or forward the port with
+`ssh -L 5173:localhost:5173 <host>` and open <http://localhost:5173>, since browsers disable
+`crypto.subtle` on non-localhost HTTP).
 
-The server keeps its state in memory, so a restart logs the worker out and the worker exits. After
-changing Rust code, or when the worker has stopped, rebuild and restart the app services, which
-also mints a fresh token:
+The server keeps its state and sessions in memory, so restarting `unbak-server` (or letting the
+12-hour session expire) invalidates the static `--token-file` staged for `unbak-worker`. In
+static-token mode (`--token-file`, used by Docker Compose), `unbak-worker` retries transient
+transport errors, HTTP 429, and HTTP 5xx responses with bounded backoff capped at 5 seconds, and
+exits immediately with a non-zero exit code (logging the HTTP status code) on unrecoverable HTTP 401
+(expired token or server restart) or HTTP 403 (missing `runs:execute` permission). In credential
+mode (`--username` and `--password-file`), `unbak-worker` automatically re-authenticates once via
+`POST /api/auth/login` on HTTP 401 and continues polling when re-login succeeds, exiting non-zero
+immediately only if re-login fails with a 4xx status, if HTTP 401 repeats after refresh, or on
+HTTP 403. After changing Rust code, restarting `unbak-server`, or when the Compose worker has
+stopped, rebuild and recreate the app services so `worker-secrets` mints a fresh token:
 
 ```bash
 docker compose -f deploy/docker-compose.yml --profile app --profile ui up -d --force-recreate unbak-build unbak-server worker-secrets unbak-worker
@@ -399,8 +422,18 @@ cd fuzz && cargo +nightly fuzz run --target x86_64-unknown-linux-gnu mssql_xpres
 
 ### 6.5 Benchmarks (optional)
 
+Manual benchmarks live in `crates/<crate>/benches/` as zero-dependency `[[bench]]` targets (`harness = false`) so they stay separate from `#[ignore]` Docker and factory integration tests:
+
 ```bash
 cargo bench -p source-mssql-bak --bench decode_throughput
+cargo bench -p source-mssql-bak --bench selective_planning
+cargo bench -p source-mssql-bak --bench multi_partition_range_read
+cargo bench -p source-postgres --bench spawn_blocking_decode
+cargo bench -p sink-clickhouse --bench coalescing_throughput
+cargo bench -p unbak-deid --bench deid_batch_throughput
+cargo bench -p unbak-deid --bench deid_throughput_50k
+cargo bench -p unbak-server --bench list_runs_latency
+cargo bench -p unbak-worker --bench deid_pipeline_overlap
 ```
 
 ### 6.6 UI end-to-end
@@ -419,7 +452,7 @@ If you edited `docs/deck/source/`, rebuild the deck and commit the result (CI ch
 python3 docs/deck/build.py
 ```
 
-Check doc-sync contracts (`.github/CODEOWNERS` paths, `ui/README.md` screen inventory, and documented `unbak-server` / `unbak-worker` CLI flags) the way CI does:
+Check doc-sync contracts (`.github/CODEOWNERS` paths, UI screen inventory and screen counts in `ui/README.md`, plan docs, and deck slides, classification labels, RBAC permissions, realtime event kinds, superseded engine/crate terms, deploy toolchain pins, stale probe wording, and documented `unbak-server` / `unbak-worker` CLI flags) the way CI does:
 
 ```bash
 python3 .github/scripts/check_doc_sync.py

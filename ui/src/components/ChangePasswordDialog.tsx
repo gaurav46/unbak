@@ -1,12 +1,21 @@
-import { useId, useRef, useState, type FormEvent } from 'react';
+import { useId, useRef, useState, type RefObject, type SubmitEvent } from 'react';
 import { AlertTriangle, KeyRound, Loader2, RefreshCw, X } from 'lucide-react';
 import { ApiClientError, errorMessage } from '../api/client';
 import { useApiTokens } from '../api/hooks';
 import { usePqcKeys } from '../api/pqcKeys';
 import { useSession } from '../context/SessionContext';
-import { shortFingerprint } from '../lib/pqcCommon';
-import { ActionButton, Checkbox, OutlinedButton, TextInput } from './FormControls';
+import { isWebCryptoAvailable, shortFingerprint } from '../lib/pqcCommon';
+import {
+  ActionButton,
+  Checkbox,
+  FormErrorSummary,
+  FormField,
+  OutlinedButton,
+  TextInput,
+  focusFieldById,
+} from './FormControls';
 import { ModalDialog } from './ModalDialog';
+import { SecureContextBanner } from './SecureContextBanner';
 
 export interface ChangePasswordSuccess {
   revokedSessions: number;
@@ -18,20 +27,34 @@ export interface ChangePasswordDialogProps {
   open: boolean;
   onClose: () => void;
   onSuccess: (result: ChangePasswordSuccess) => void;
+  /** Optional fallback focus target when the dialog is opened from an unmounted menu item. */
+  returnFocusRef?: RefObject<HTMLElement | null>;
 }
 
 const MIN_PASSWORD_LEN = 8;
 const MAX_PASSWORD_LEN = 256;
 const OFFLINE_KEY_FETCH_MESSAGE = 'Cannot reach unbak-server to fetch the encryption key.';
 
-export function ChangePasswordDialog({ open, onClose, onSuccess }: ChangePasswordDialogProps) {
+export function ChangePasswordDialog({
+  open,
+  onClose,
+  onSuccess,
+  returnFocusRef,
+}: ChangePasswordDialogProps) {
   if (!open) return null;
-  return <ChangePasswordDialogContent onClose={onClose} onSuccess={onSuccess} />;
+  return (
+    <ChangePasswordDialogContent
+      onClose={onClose}
+      onSuccess={onSuccess}
+      returnFocusRef={returnFocusRef}
+    />
+  );
 }
 
 function ChangePasswordDialogContent({
   onClose,
   onSuccess,
+  returnFocusRef,
 }: Omit<ChangePasswordDialogProps, 'open'>) {
   const { user, changePassword } = useSession();
   const pqcKeysQuery = usePqcKeys({ refetchOnWindowFocus: true });
@@ -48,9 +71,10 @@ function ChangePasswordDialogContent({
   const [serverError, setServerError] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
 
+  const webCryptoAvailable = isWebCryptoAvailable();
   const kemKey = pqcKeysQuery.data?.credential_kem;
   const isOffline = pqcKeysQuery.isError;
-  const canSubmit = Boolean(kemKey) && !isOffline && !pending;
+  const canSubmit = webCryptoAvailable && Boolean(kemKey) && !isOffline && !pending;
   const activeApiTokenCount = apiTokensQuery.data
     ? apiTokensQuery.data.filter((tok) => tok.status === 'active').length
     : undefined;
@@ -87,19 +111,30 @@ function ChangePasswordDialogContent({
     }
   };
 
-  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     setSubmitted(true);
     setServerError(null);
 
-    const invalid =
-      currentPassword.length === 0 ||
+    const currentInvalid = currentPassword.length === 0;
+    const newInvalid =
       newPassword.length < MIN_PASSWORD_LEN ||
       newPassword.length > MAX_PASSWORD_LEN ||
-      newPassword === currentPassword ||
-      confirmPassword !== newPassword;
+      newPassword === currentPassword;
+    const confirmInvalid = confirmPassword !== newPassword;
 
-    if (invalid || !canSubmit) return;
+    if (currentInvalid || newInvalid || confirmInvalid) {
+      if (currentInvalid) {
+        focusFieldById('change-password-current');
+      } else if (newInvalid) {
+        focusFieldById('change-password-new');
+      } else {
+        focusFieldById('change-password-confirm');
+      }
+      return;
+    }
+
+    if (!canSubmit) return;
 
     setPending(true);
     try {
@@ -135,6 +170,7 @@ function ChangePasswordDialogContent({
       onClose={onClose}
       labelledBy={titleId}
       initialFocusRef={currentInputRef}
+      returnFocusRef={returnFocusRef}
       preventClose={pending}
       className="w-full max-w-[440px] rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden"
     >
@@ -170,7 +206,9 @@ function ChangePasswordDialogContent({
         aria-label="Change password"
         className="px-6 py-5 space-y-4"
       >
-        {isOffline ? (
+        {!webCryptoAvailable ? (
+          <SecureContextBanner ariaLabel="Post-quantum transport status" />
+        ) : isOffline ? (
           <section
             aria-label="Post-quantum transport status"
             className="flex items-center justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900"
@@ -225,111 +263,79 @@ function ChangePasswordDialogContent({
           </section>
         )}
 
-        <div>
-          <label
-            htmlFor="change-password-current"
-            className="block text-xs font-medium text-slate-700 mb-1.5"
-          >
-            Current password
-          </label>
-          <TextInput
-            ref={currentInputRef}
-            id="change-password-current"
-            name="current-password"
-            type="password"
-            autoComplete="current-password"
-            placeholder="••••••••••••"
-            disabled={pending}
-            aria-invalid={currentError ? true : undefined}
-            aria-describedby={currentError ? 'change-password-current-error' : undefined}
-            value={currentPassword}
-            onChange={(e) => {
-              setCurrentPassword(e.target.value);
-              if (serverError) setServerError(null);
-            }}
-            className="w-full rounded-lg px-3 py-2 text-sm placeholder:text-slate-400"
-          />
-          {currentError && (
-            <p
-              id="change-password-current-error"
-              role="alert"
-              className="mt-1 text-xs text-rose-700"
-            >
-              {currentError}
-            </p>
+        <FormField
+          id="change-password-current"
+          label="Current password"
+          labelClassName="block text-xs font-medium text-slate-700 mb-1.5"
+          error={currentError}
+        >
+          {(controlProps) => (
+            <TextInput
+              ref={currentInputRef}
+              {...controlProps}
+              name="current-password"
+              type="password"
+              autoComplete="current-password"
+              placeholder="••••••••••••"
+              disabled={pending}
+              value={currentPassword}
+              onChange={(e) => {
+                setCurrentPassword(e.target.value);
+                if (serverError) setServerError(null);
+              }}
+              className="w-full rounded-lg px-3 py-2 text-sm"
+            />
           )}
-        </div>
+        </FormField>
 
-        <div>
-          <label
-            htmlFor="change-password-new"
-            className="block text-xs font-medium text-slate-700 mb-1.5"
-          >
-            New password
-          </label>
-          <TextInput
-            id="change-password-new"
-            name="new-password"
-            type="password"
-            autoComplete="new-password"
-            placeholder="••••••••••••"
-            disabled={pending}
-            aria-invalid={newPasswordError ? true : undefined}
-            aria-describedby={
-              newPasswordError
-                ? 'change-password-new-help change-password-new-error'
-                : 'change-password-new-help'
-            }
-            value={newPassword}
-            onChange={(e) => {
-              setNewPassword(e.target.value);
-              if (serverError) setServerError(null);
-            }}
-            className="w-full rounded-lg px-3 py-2 text-sm placeholder:text-slate-400"
-          />
-          <p id="change-password-new-help" className="mt-1.5 text-[11px] text-slate-500">
-            8 to 256 characters. Other active browser sessions will be signed out.
-          </p>
-          {newPasswordError && (
-            <p id="change-password-new-error" role="alert" className="mt-1 text-xs text-rose-700">
-              {newPasswordError}
-            </p>
+        <FormField
+          id="change-password-new"
+          label="New password"
+          labelClassName="block text-xs font-medium text-slate-700 mb-1.5"
+          hint="8 to 256 characters. Other active browser sessions will be signed out."
+          error={newPasswordError}
+        >
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              name="new-password"
+              type="password"
+              autoComplete="new-password"
+              placeholder="••••••••••••"
+              disabled={pending}
+              value={newPassword}
+              onChange={(e) => {
+                setNewPassword(e.target.value);
+                if (serverError) setServerError(null);
+              }}
+              className="w-full rounded-lg px-3 py-2 text-sm"
+            />
           )}
-        </div>
+        </FormField>
 
-        <div>
-          <label
-            htmlFor="change-password-confirm"
-            className="block text-xs font-medium text-slate-700 mb-1.5"
-          >
-            Confirm new password
-          </label>
-          <TextInput
-            id="change-password-confirm"
-            name="confirm-new-password"
-            type="password"
-            autoComplete="new-password"
-            placeholder="••••••••••••"
-            disabled={pending}
-            aria-invalid={confirmError ? true : undefined}
-            aria-describedby={confirmError ? 'change-password-confirm-error' : undefined}
-            value={confirmPassword}
-            onChange={(e) => {
-              setConfirmPassword(e.target.value);
-              if (serverError) setServerError(null);
-            }}
-            className="w-full rounded-lg px-3 py-2 text-sm placeholder:text-slate-400"
-          />
-          {confirmError && (
-            <p
-              id="change-password-confirm-error"
-              role="alert"
-              className="mt-1 text-xs text-rose-700"
-            >
-              {confirmError}
-            </p>
+        <FormField
+          id="change-password-confirm"
+          label="Confirm new password"
+          labelClassName="block text-xs font-medium text-slate-700 mb-1.5"
+          error={confirmError}
+        >
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              name="confirm-new-password"
+              type="password"
+              autoComplete="new-password"
+              placeholder="••••••••••••"
+              disabled={pending}
+              value={confirmPassword}
+              onChange={(e) => {
+                setConfirmPassword(e.target.value);
+                if (serverError) setServerError(null);
+              }}
+              className="w-full rounded-lg px-3 py-2 text-sm"
+            />
           )}
-        </div>
+        </FormField>
 
         <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
           <div className="flex items-start gap-2.5">
@@ -358,14 +364,7 @@ function ChangePasswordDialogContent({
           </div>
         </div>
 
-        {serverError && (
-          <div
-            role="alert"
-            className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-          >
-            {serverError}
-          </div>
-        )}
+        <FormErrorSummary error={serverError} />
 
         <div className="pt-2 flex items-center justify-end gap-2.5">
           <OutlinedButton

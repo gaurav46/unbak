@@ -2,9 +2,10 @@
 //! wave execution for multi-table [`CompiledPolicyPlan`] runs.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
+use std::fmt;
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use arrow_array::builder::BooleanBuilder;
@@ -15,17 +16,20 @@ use arrow_array::{
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use arrow_schema::{DataType, SchemaRef, TimeUnit};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow_select::filter::filter_record_batch;
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use unbak_core::{
-    CommitInfo, Ctx, Error, Sink, Source, TableId, TargetSchema, Transform, WriteMode,
+    BudgetPermit, ByteBudget, CommitInfo, Ctx, Error, Sink, Source, TableId, TargetSchema,
+    Transform, WriteMode,
 };
 use unbak_policy::{
-    CompiledPolicyPlan, ForeignKeyFilter, KeySetExport, KeySetId, RowPredicate, SubsetTableRole,
-    TableMode,
+    CompiledPolicyPlan, CompiledTablePlan, ForeignKeyFilter, KeySetExport, KeySetId, RowPredicate,
+    SubsetTableRole, TableMode,
 };
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::error::{Result, WorkerError};
 use crate::lineage::PartitionExecutionReport;
@@ -35,70 +39,71 @@ use crate::runner::WorkerRunner;
 /// (16 MiB).
 pub const DEFAULT_KEPT_KEY_MEMORY_BUDGET: usize = 16 * 1024 * 1024;
 
-/// On-disk sorted key chunk with an appended offset table enabling O(log N) binary search
-/// without loading keys back into RAM.
+/// Fixed byte width of each per-run keyed HMAC-SHA256 digest stored in memory and spilled to disk
+/// by [`KeptKeyStore`] (ADR 0008: no plaintext PK/FK values ever touch disk).
+pub const KEY_DIGEST_BYTES: usize = 32;
+
+type KeyDigest = [u8; KEY_DIGEST_BYTES];
+type HmacSha256 = Hmac<Sha256>;
+
+/// On-disk sorted, deduplicated fixed-width 32-byte keyed-digest chunk enabling O(log N) binary
+/// search without loading digests back into RAM or persisting plaintext PK/FK values (ADR 0008).
 #[derive(Debug)]
 struct SpillChunk {
     path: PathBuf,
     count: u64,
-    index_offset: u64,
 }
 
 impl SpillChunk {
-    fn write_sorted(path: PathBuf, keys: &mut [Vec<u8>]) -> std::io::Result<Self> {
-        keys.sort();
-        let file = File::create(&path)?;
-        let mut writer = BufWriter::new(file);
-        let mut offsets = Vec::with_capacity(keys.len());
-        let mut pos: u64 = 0;
+    fn write_sorted(path: PathBuf, digests: &mut Vec<KeyDigest>) -> std::io::Result<Self> {
+        digests.sort_unstable();
+        digests.dedup();
 
-        for key in keys.iter() {
-            offsets.push(pos);
-            let len_u32 = u32::try_from(key.len())
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "key too big"))?;
-            writer.write_all(&len_u32.to_le_bytes())?;
-            writer.write_all(key)?;
-            pos = pos.saturating_add(4).saturating_add(u64::from(len_u32));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         }
 
-        let index_offset = pos;
-        for off in &offsets {
-            writer.write_all(&off.to_le_bytes())?;
+        let mut writer = BufWriter::new(file);
+        for digest in digests.iter() {
+            writer.write_all(digest)?;
         }
         writer.flush()?;
 
         Ok(Self {
             path,
-            count: u64::try_from(keys.len()).unwrap_or(0),
-            index_offset,
+            count: u64::try_from(digests.len()).unwrap_or(0),
         })
     }
 
-    fn contains(&self, target: &[u8]) -> std::io::Result<bool> {
+    fn contains(&self, target: &KeyDigest) -> std::io::Result<bool> {
         if self.count == 0 {
             return Ok(false);
         }
         let mut file = File::open(&self.path)?;
         let mut lo: u64 = 0;
         let mut hi: u64 = self.count;
-        let mut off_buf = [0_u8; 8];
-        let mut len_buf = [0_u8; 4];
-        let mut key_buf = Vec::new();
+        let mut buf = [0_u8; KEY_DIGEST_BYTES];
+        let stride = u64::try_from(KEY_DIGEST_BYTES).unwrap_or(32);
 
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let idx_pos = self.index_offset.saturating_add(mid.saturating_mul(8));
-            file.seek(SeekFrom::Start(idx_pos))?;
-            file.read_exact(&mut off_buf)?;
-            let key_offset = u64::from_le_bytes(off_buf);
+            let pos = mid.checked_mul(stride).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "offset overflow")
+            })?;
+            file.seek(SeekFrom::Start(pos))?;
+            file.read_exact(&mut buf)?;
 
-            file.seek(SeekFrom::Start(key_offset))?;
-            file.read_exact(&mut len_buf)?;
-            let key_len = usize::try_from(u32::from_le_bytes(len_buf)).unwrap_or(0);
-            key_buf.resize(key_len, 0);
-            file.read_exact(&mut key_buf)?;
-
-            match key_buf.as_slice().cmp(target) {
+            match buf.cmp(target) {
                 std::cmp::Ordering::Equal => return Ok(true),
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
@@ -110,53 +115,105 @@ impl SpillChunk {
 
 #[derive(Debug, Default)]
 struct KeySetBucket {
-    in_memory: HashSet<Vec<u8>>,
-    in_memory_bytes: usize,
+    in_memory: HashSet<KeyDigest>,
+    permit: Option<BudgetPermit>,
     spilled: Vec<SpillChunk>,
+}
+
+impl KeySetBucket {
+    fn in_memory_bytes(&self) -> usize {
+        self.permit.as_ref().map_or(0, BudgetPermit::bytes)
+    }
 }
 
 #[derive(Debug)]
 struct KeptKeyStoreInner {
-    memory_budget_bytes: usize,
-    total_memory_bytes: usize,
-    spill_dir: PathBuf,
     spill_seq: u64,
     spill_count: u64,
     buckets: BTreeMap<KeySetId, KeySetBucket>,
 }
 
-/// Memory-bounded kept-key store that spills sorted key chunks to local temporary disk when
-/// accumulated key sets exceed `memory_budget_bytes`.
-#[derive(Debug)]
+/// Memory-bounded kept-key store backed by [`ByteBudget`] that stores and spills only sorted,
+/// deduplicated 32-byte per-run HMAC-SHA256 keyed digests (never plaintext PK/FK values, per
+/// ADR 0008).
 pub struct KeptKeyStore {
+    hmac_key: Zeroizing<[u8; KEY_DIGEST_BYTES]>,
+    budget: ByteBudget,
+    spill_dir: PathBuf,
     inner: Mutex<KeptKeyStoreInner>,
 }
 
+impl fmt::Debug for KeptKeyStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeptKeyStore")
+            .field("hmac_key", &"[REDACTED]")
+            .field("budget", &self.budget)
+            .field("spill_dir", &self.spill_dir)
+            .field("spill_count", &self.spill_count())
+            .finish()
+    }
+}
+
 impl KeptKeyStore {
-    /// Create a new [`KeptKeyStore`] bounded by `memory_budget_bytes` using a fresh temporary
-    /// spill directory under `parent_dir`.
+    /// Create a new [`KeptKeyStore`] bounded by `budget` using a fresh `0700` temporary spill
+    /// directory under `parent_dir` and a fresh per-run random 256-bit HMAC-SHA256 key.
     ///
     /// # Errors
-    /// Returns [`WorkerError::InvalidConfig`] if `memory_budget_bytes == 0` or directory creation
-    /// fails.
-    pub fn new(memory_budget_bytes: usize, parent_dir: PathBuf) -> Result<Self> {
-        if memory_budget_bytes == 0 {
-            return Err(WorkerError::InvalidConfig(
-                "kept-key memory_budget_bytes must be positive".to_owned(),
-            ));
+    /// Returns [`WorkerError::InvalidConfig`] if `budget.capacity() < KEY_DIGEST_BYTES`, or
+    /// [`WorkerError::Core`] if CSPRNG key generation or spill directory creation fails.
+    pub fn with_budget(budget: ByteBudget, parent_dir: PathBuf) -> Result<Self> {
+        if budget.capacity() < KEY_DIGEST_BYTES {
+            return Err(WorkerError::InvalidConfig(format!(
+                "kept-key budget capacity ({}) must be at least {KEY_DIGEST_BYTES} bytes",
+                budget.capacity()
+            )));
         }
+
+        let mut raw_key = [0_u8; KEY_DIGEST_BYTES];
+        getrandom::fill(&mut raw_key).map_err(|err| {
+            WorkerError::Core(Error::transient(
+                "kept_key_csprng",
+                format!("failed to generate per-run HMAC key: {err}"),
+            ))
+        })?;
+        let hmac_key = Zeroizing::new(raw_key);
+
+        fs::create_dir_all(&parent_dir).map_err(|err| {
+            WorkerError::Core(Error::transient(
+                "kept_key_spill_dir",
+                format!("failed to create spill parent directory: {err}"),
+            ))
+        })?;
         let spill_dir = parent_dir.join(format!("unbak-kept-keys-{}", Uuid::new_v4()));
-        fs::create_dir_all(&spill_dir).map_err(|err| {
+        let mut dir_builder = DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir_builder.mode(0o700);
+        }
+        dir_builder.create(&spill_dir).map_err(|err| {
             WorkerError::Core(Error::transient(
                 "kept_key_spill_dir",
                 format!("failed to create spill directory: {err}"),
             ))
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&spill_dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+                let _ = fs::remove_dir_all(&spill_dir);
+                WorkerError::Core(Error::transient(
+                    "kept_key_spill_dir",
+                    format!("failed to set 0700 permissions on spill directory: {err}"),
+                ))
+            })?;
+        }
+
         Ok(Self {
+            hmac_key,
+            budget,
+            spill_dir,
             inner: Mutex::new(KeptKeyStoreInner {
-                memory_budget_bytes,
-                total_memory_bytes: 0,
-                spill_dir,
                 spill_seq: 0,
                 spill_count: 0,
                 buckets: BTreeMap::new(),
@@ -164,19 +221,47 @@ impl KeptKeyStore {
         })
     }
 
+    /// Create a new [`KeptKeyStore`] with a dedicated [`ByteBudget`] of `memory_budget_bytes`
+    /// using a fresh `0700` temporary spill directory under `parent_dir`.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::InvalidConfig`] if `memory_budget_bytes < KEY_DIGEST_BYTES` or
+    /// budget/directory initialization fails.
+    pub fn new(memory_budget_bytes: usize, parent_dir: PathBuf) -> Result<Self> {
+        if memory_budget_bytes < KEY_DIGEST_BYTES {
+            return Err(WorkerError::InvalidConfig(format!(
+                "kept-key memory_budget_bytes ({memory_budget_bytes}) must be at least {KEY_DIGEST_BYTES} bytes"
+            )));
+        }
+        let budget = ByteBudget::new(memory_budget_bytes)?;
+        Self::with_budget(budget, parent_dir)
+    }
+
     /// Create a new [`KeptKeyStore`] backed by `std::env::temp_dir()`.
     ///
     /// # Errors
-    /// Returns [`WorkerError`] if `memory_budget_bytes == 0` or temp directory creation fails.
+    /// Returns [`WorkerError`] if `memory_budget_bytes < KEY_DIGEST_BYTES` or initialization fails.
     pub fn in_temp_dir(memory_budget_bytes: usize) -> Result<Self> {
         Self::new(memory_budget_bytes, std::env::temp_dir())
     }
 
-    /// Insert a batch of encoded keys into `key_set`, spilling to disk if needed to stay within
-    /// `memory_budget_bytes`.
+    fn digest_key(&self, key_bytes: &[u8]) -> unbak_core::Result<KeyDigest> {
+        let mut mac = HmacSha256::new_from_slice(&*self.hmac_key)
+            .map_err(|_| Error::bug("HMAC-SHA256 accepts any key length"))?;
+        mac.update(key_bytes);
+        let tag = mac.finalize().into_bytes();
+        let mut digest = [0_u8; KEY_DIGEST_BYTES];
+        digest.copy_from_slice(&tag);
+        Ok(digest)
+    }
+
+    /// Insert a batch of encoded keys into `key_set`, hashing each key with the per-run HMAC key
+    /// and acquiring a [`KEY_DIGEST_BYTES`] [`BudgetPermit`] per unique digest (spilling the
+    /// largest bucket to disk on budget exhaustion).
     ///
     /// # Errors
-    /// Returns [`unbak_core::Error`] on lock poisoning or spill I/O failure.
+    /// Returns [`unbak_core::Error`] on lock poisoning, budget exhaustion/closure, or spill I/O
+    /// failure.
     pub fn insert_batch(&self, key_set: &KeySetId, keys: Vec<Vec<u8>>) -> unbak_core::Result<()> {
         if keys.is_empty() {
             return Ok(());
@@ -186,23 +271,34 @@ impl KeptKeyStore {
             .lock()
             .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
         for key in keys {
-            let key_cost = key.len().saturating_add(std::mem::size_of::<Vec<u8>>());
+            let digest = self.digest_key(&key)?;
             let already_present = guard
                 .buckets
                 .get(key_set)
-                .is_some_and(|b| b.in_memory.contains(&key));
+                .is_some_and(|b| b.in_memory.contains(&digest));
             if already_present {
                 continue;
             }
-            if guard.total_memory_bytes.saturating_add(key_cost) > guard.memory_budget_bytes
-                && guard.total_memory_bytes > 0
-            {
-                spill_largest_bucket(&mut guard)?;
-            }
+
+            let permit = match self.budget.try_acquire(KEY_DIGEST_BYTES)? {
+                Some(permit) => permit,
+                None => {
+                    spill_largest_bucket(&mut guard, &self.spill_dir)?;
+                    self.budget
+                        .try_acquire(KEY_DIGEST_BYTES)?
+                        .ok_or(Error::BudgetExceeded {
+                            requested: KEY_DIGEST_BYTES,
+                            capacity: self.budget.capacity(),
+                        })?
+                }
+            };
+
             let bucket = guard.buckets.entry(key_set.clone()).or_default();
-            if bucket.in_memory.insert(key) {
-                bucket.in_memory_bytes = bucket.in_memory_bytes.saturating_add(key_cost);
-                guard.total_memory_bytes = guard.total_memory_bytes.saturating_add(key_cost);
+            if bucket.in_memory.insert(digest) {
+                match bucket.permit.as_mut() {
+                    Some(existing) => existing.merge(permit)?,
+                    None => bucket.permit = Some(permit),
+                }
             }
         }
         Ok(())
@@ -232,13 +328,14 @@ impl KeptKeyStore {
                 results.push(false);
                 continue;
             };
-            if bucket.in_memory.contains(key) {
+            let digest = self.digest_key(key)?;
+            if bucket.in_memory.contains(&digest) {
                 results.push(true);
                 continue;
             }
             let mut found = false;
             for chunk in &bucket.spilled {
-                if chunk.contains(key).map_err(|err| {
+                if chunk.contains(&digest).map_err(|err| {
                     Error::transient("kept_key_spill_read", format!("spill lookup failed: {err}"))
                 })? {
                     found = true;
@@ -255,25 +352,29 @@ impl KeptKeyStore {
         self.inner.lock().map(|g| g.spill_count).unwrap_or(0)
     }
 
-    /// Path to the temporary directory holding spilled key chunks.
-    pub fn spill_dir(&self) -> Option<PathBuf> {
-        self.inner.lock().ok().map(|g| g.spill_dir.clone())
+    /// Path to the temporary directory holding spilled keyed-digest chunks.
+    pub fn spill_dir(&self) -> &Path {
+        &self.spill_dir
+    }
+
+    /// Reference to the [`ByteBudget`] governing in-memory kept-key digests.
+    pub fn budget(&self) -> &ByteBudget {
+        &self.budget
     }
 }
 
 impl Drop for KeptKeyStore {
     fn drop(&mut self) {
-        if let Ok(guard) = self.inner.lock() {
-            let _ = fs::remove_dir_all(&guard.spill_dir);
-        }
+        // Unconditionally clean up spill directory even if the inner mutex was poisoned.
+        let _ = fs::remove_dir_all(&self.spill_dir);
     }
 }
 
-fn spill_largest_bucket(inner: &mut KeptKeyStoreInner) -> unbak_core::Result<()> {
+fn spill_largest_bucket(inner: &mut KeptKeyStoreInner, spill_dir: &Path) -> unbak_core::Result<()> {
     let target_key = inner
         .buckets
         .iter()
-        .max_by_key(|(_, b)| b.in_memory_bytes)
+        .max_by_key(|(_, b)| b.in_memory_bytes())
         .filter(|(_, b)| !b.in_memory.is_empty())
         .map(|(k, _)| k.clone());
 
@@ -282,26 +383,23 @@ fn spill_largest_bucket(inner: &mut KeptKeyStoreInner) -> unbak_core::Result<()>
     };
 
     inner.spill_seq = inner.spill_seq.saturating_add(1);
-    let spill_path = inner
-        .spill_dir
-        .join(format!("chunk-{:06}.bin", inner.spill_seq));
+    let spill_path = spill_dir.join(format!("chunk-{:06}.bin", inner.spill_seq));
 
     let bucket = inner
         .buckets
         .get_mut(&bucket_id)
         .ok_or_else(|| Error::bug("selected spill bucket missing"))?;
-    let mut keys: Vec<Vec<u8>> = bucket.in_memory.drain().collect();
-    let freed = bucket.in_memory_bytes;
-    bucket.in_memory_bytes = 0;
+    let mut digests: Vec<KeyDigest> = bucket.in_memory.drain().collect();
 
-    let chunk = SpillChunk::write_sorted(spill_path, &mut keys).map_err(|err| {
+    let chunk = SpillChunk::write_sorted(spill_path, &mut digests).map_err(|err| {
         Error::transient(
             "kept_key_spill_write",
             format!("failed to spill kept-key chunk: {err}"),
         )
     })?;
     bucket.spilled.push(chunk);
-    inner.total_memory_bytes = inner.total_memory_bytes.saturating_sub(freed);
+    // Drop the bucket's ByteBudget permit after spilling so bytes are immediately released.
+    let _ = bucket.permit.take();
     inner.spill_count = inner.spill_count.saturating_add(1);
     Ok(())
 }
@@ -913,9 +1011,6 @@ impl WorkerRunner {
                     continue;
                 }
 
-                let read_plan = source.plan(ctx, &table_plan.selection).await?;
-                let stage = sink.prepare(ctx, &target_schema, write_mode).await?;
-
                 let mut chain: Vec<Arc<dyn Transform>> = Vec::new();
                 match &step.role {
                     SubsetTableRole::Root {
@@ -960,6 +1055,13 @@ impl WorkerRunner {
                     chain.extend(extra.iter().cloned());
                 }
 
+                // ADR 0006 fail-closed guard: verify that hidden helper columns and any unapproved
+                // columns are stripped by the transform chain *before* touching source or sink.
+                verify_transform_chain_strips_hidden_columns(&step.table, table_plan, &chain)?;
+
+                let read_plan = source.plan(ctx, &table_plan.selection).await?;
+                let stage = sink.prepare(ctx, &target_schema, write_mode).await?;
+
                 let (commit_info, partition_reports) = Self::run_coordinated_pool(
                     ctx,
                     worker_count,
@@ -994,5 +1096,532 @@ impl WorkerRunner {
             wave_order,
             kept_key_spills,
         })
+    }
+}
+
+/// Fail-closed ADR 0006 guard verifying that `chain` strips all hidden helper columns and emits
+/// only policy-approved output columns before `source.plan` or `sink.prepare` is invoked.
+fn verify_transform_chain_strips_hidden_columns(
+    table: &TableId,
+    table_plan: &CompiledTablePlan,
+    chain: &[Arc<dyn Transform>],
+) -> Result<()> {
+    let expected_output = table_plan
+        .output_schema()
+        .map_err(|err| WorkerError::Core(Error::data("output_schema", err.to_string())))?;
+
+    let output_fields_by_name: BTreeMap<&str, &Field> = expected_output
+        .fields()
+        .iter()
+        .map(|f| (f.name().as_str(), f.as_ref()))
+        .collect();
+
+    let input_fields: Vec<Field> = table_plan
+        .selection
+        .projection
+        .columns()
+        .iter()
+        .map(|col_name| {
+            if let Some(field) = output_fields_by_name.get(col_name.as_str()) {
+                (*field).clone()
+            } else {
+                Field::new(col_name, DataType::Binary, true)
+            }
+        })
+        .collect();
+    let mut current_schema: SchemaRef = Arc::new(Schema::new(input_fields));
+
+    for transform in chain {
+        current_schema = transform.output_schema(&current_schema)?;
+    }
+
+    let hidden_set: HashSet<&str> = table_plan
+        .hidden_columns
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let approved_set: HashSet<&str> = expected_output
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .collect();
+
+    for field in current_schema.fields() {
+        let name = field.name().as_str();
+        if hidden_set.contains(name) {
+            return Err(WorkerError::InvalidConfig(format!(
+                "transform chain for table `{table}` violates ADR 0006: hidden helper column `{name}` survives to sink output"
+            )));
+        }
+        if !approved_set.contains(name) {
+            return Err(WorkerError::InvalidConfig(format!(
+                "transform chain for table `{table}` violates ADR 0006: unapproved column `{name}` survives to sink output"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use tokio_util::sync::CancellationToken;
+    use unbak_core::{
+        Catalog, ColumnMeta, Partition, PartitionSpec, PartitionWrite, Projection, ReadMode,
+        ReadPlan, RunId, SampleRequest, Selection, SendableBatchStream, SourceCaps, StageHandle,
+        TableMeta, TypeMapper,
+    };
+    use unbak_policy::{
+        ClassificationLabel, ColumnRule, CompiledColumnPlan, EnvironmentTag, ExecutionWave,
+        TableExecutionStep,
+    };
+    use unbak_types::{LogicalType, NativeType, TypeError};
+
+    use super::*;
+
+    fn key_set(table: &str, col: &str) -> KeySetId {
+        KeySetId {
+            source_table: TableId::new("dbo", table),
+            columns: vec![col.to_owned()],
+        }
+    }
+
+    #[test]
+    fn kept_key_store_spills_keyed_hmac_digests_without_plaintext_canary() {
+        // Budget of 64 bytes holds 2 digests; inserting 10 unique keys forces multiple spills.
+        let store = KeptKeyStore::in_temp_dir(KEY_DIGEST_BYTES * 2).expect("store");
+        let ks = key_set("patients", "mrn");
+        let canary = b"CANARY-SENSITIVE-PK-9988776655";
+        let mut keys: Vec<Vec<u8>> = (0_u32..10)
+            .map(|i| format!("{}-{i}", std::str::from_utf8(canary).expect("utf8")).into_bytes())
+            .collect();
+        // Add duplicates to verify deduplication in-memory and on disk.
+        keys.push(keys[0].clone());
+        keys.push(keys[5].clone());
+
+        store.insert_batch(&ks, keys.clone()).expect("insert");
+        assert!(store.spill_count() > 0, "expected disk spills");
+
+        // Verify exact membership across both spilled chunks and in-memory bucket.
+        let mut probes: Vec<Option<Vec<u8>>> = keys.iter().take(10).cloned().map(Some).collect();
+        probes.push(Some(b"CANARY-ABSENT-KEY".to_vec()));
+        probes.push(None);
+        let hits = store.contains_batch(&ks, &probes).expect("contains");
+        assert_eq!(hits[..10], vec![true; 10]);
+        assert!(!hits[10]);
+        assert!(!hits[11]);
+
+        // Verify spill directory & files contain NO plaintext canary bytes and enforce 0700/0600.
+        let spill_dir = store.spill_dir();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(spill_dir)
+                .expect("dir meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "spill dir must have 0700 permissions");
+        }
+
+        let mut file_count = 0_usize;
+        for entry in fs::read_dir(spill_dir).expect("read_dir") {
+            let entry = entry.expect("entry");
+            let path = entry.path();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let file_mode =
+                    fs::metadata(&path).expect("file meta").permissions().mode() & 0o777;
+                assert_eq!(file_mode, 0o600, "spill file must have 0600 permissions");
+            }
+            let raw = fs::read(&path).expect("read spill file");
+            assert_eq!(
+                raw.len() % KEY_DIGEST_BYTES,
+                0,
+                "spill file must consist of fixed-width 32-byte digests"
+            );
+            assert!(
+                !raw.windows(canary.len()).any(|w| w == canary),
+                "plaintext PK/FK canary MUST NEVER appear in spill files"
+            );
+            file_count += 1;
+        }
+        assert!(file_count > 0, "expected at least one spill file on disk");
+    }
+
+    #[test]
+    fn kept_key_store_enforces_byte_budget_bounds_and_releases_on_spill_and_drop() {
+        let budget = ByteBudget::new(KEY_DIGEST_BYTES * 3).expect("budget");
+        let store = KeptKeyStore::with_budget(budget.clone(), std::env::temp_dir()).expect("store");
+        let ks = key_set("orders", "order_id");
+
+        let debug_str = format!("{store:?}");
+        assert!(
+            debug_str.contains("[REDACTED]"),
+            "Debug must redact hmac_key"
+        );
+
+        let keys: Vec<Vec<u8>> = (0_u32..12)
+            .map(|i| format!("order-{i}").into_bytes())
+            .collect();
+        store.insert_batch(&ks, keys).expect("insert");
+
+        let stats = budget.stats();
+        assert!(
+            stats.peak_in_use <= budget.capacity(),
+            "ByteBudget peak {} exceeded capacity {}",
+            stats.peak_in_use,
+            budget.capacity()
+        );
+        assert!(
+            stats.in_use <= budget.capacity(),
+            "ByteBudget in_use {} exceeded capacity {}",
+            stats.in_use,
+            budget.capacity()
+        );
+        assert!(store.spill_count() > 0);
+
+        drop(store);
+        assert_eq!(
+            budget.stats().in_use,
+            0,
+            "dropping KeptKeyStore must release all ByteBudget permits"
+        );
+    }
+
+    #[test]
+    fn kept_key_store_drop_removes_spill_dir_even_when_mutex_poisoned() {
+        let store = Arc::new(KeptKeyStore::in_temp_dir(KEY_DIGEST_BYTES * 2).expect("store"));
+        let spill_dir = store.spill_dir().to_path_buf();
+        assert!(
+            spill_dir.exists(),
+            "spill_dir must exist while store is alive"
+        );
+
+        // Poison the inner mutex on a separate thread.
+        let store_clone = Arc::clone(&store);
+        let handle = std::thread::spawn(move || {
+            let _guard = store_clone.inner.lock().expect("lock");
+            panic!("intentional poison");
+        });
+        assert!(handle.join().is_err());
+
+        drop(store);
+        assert!(
+            !spill_dir.exists(),
+            "Drop must remove spill_dir even when internal mutex is poisoned"
+        );
+    }
+
+    struct StripToSchemaTransform {
+        schema: SchemaRef,
+    }
+
+    impl Transform for StripToSchemaTransform {
+        fn name(&self) -> &'static str {
+            "strip_to_schema"
+        }
+
+        fn output_schema(&self, _input: &SchemaRef) -> unbak_core::Result<SchemaRef> {
+            Ok(Arc::clone(&self.schema))
+        }
+
+        fn apply(&self, batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
+            Ok(batch)
+        }
+    }
+
+    fn plan_with_hidden_column() -> CompiledTablePlan {
+        let table = TableId::new("dbo", "orders");
+        CompiledTablePlan {
+            policy_id: "pol-1".to_owned(),
+            policy_version: 1,
+            environment: EnvironmentTag::LowerEnv,
+            table: table.clone(),
+            mode: TableMode::DeIdentify,
+            selection: Selection {
+                table,
+                projection: Projection::new(vec!["order_id".to_owned(), "customer_id".to_owned()])
+                    .expect("projection"),
+                row_predicate: None,
+            },
+            output_columns: vec![CompiledColumnPlan {
+                name: "order_id".to_owned(),
+                source_type: LogicalType::Int64,
+                output_type: LogicalType::Int64,
+                nullable: false,
+                classification: ClassificationLabel::Public,
+                rule: ColumnRule::Keep,
+                entity_type: None,
+                entity_key_column: None,
+            }],
+            hidden_columns: vec!["customer_id".to_owned()],
+            exclude_predicates: Vec::new(),
+            conditional_rules: Vec::new(),
+            entity_binding: None,
+            required_key_refs: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn verify_transform_chain_strips_hidden_columns_fail_closed() {
+        let plan = plan_with_hidden_column();
+        let table = plan.table.clone();
+
+        // Empty chain leaves hidden `customer_id` intact -> MUST fail closed.
+        let err = verify_transform_chain_strips_hidden_columns(&table, &plan, &[])
+            .expect_err("empty chain must be rejected when hidden column exists");
+        assert!(err.to_string().contains("customer_id"));
+
+        // Transform emitting an unapproved column -> MUST fail closed.
+        let rogue_schema = Arc::new(Schema::new(vec![
+            Field::new("order_id", DataType::Int64, false),
+            Field::new("secret_unapproved", DataType::Utf8, true),
+        ]));
+        let rogue: Vec<Arc<dyn Transform>> = vec![Arc::new(StripToSchemaTransform {
+            schema: rogue_schema,
+        })];
+        let err = verify_transform_chain_strips_hidden_columns(&table, &plan, &rogue)
+            .expect_err("unapproved column must be rejected");
+        assert!(err.to_string().contains("secret_unapproved"));
+
+        // Transform stripping down to exact approved output schema -> MUST pass.
+        let approved_schema = plan.output_schema().expect("output_schema");
+        let valid: Vec<Arc<dyn Transform>> = vec![Arc::new(StripToSchemaTransform {
+            schema: approved_schema,
+        })];
+        verify_transform_chain_strips_hidden_columns(&table, &plan, &valid)
+            .expect("valid stripping chain must pass");
+    }
+
+    struct CountingFailSource {
+        plan_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Source for CountingFailSource {
+        fn kind(&self) -> &'static str {
+            "counting-fail"
+        }
+
+        fn capabilities(&self) -> SourceCaps {
+            SourceCaps::default()
+        }
+
+        async fn discover(&self, _ctx: &Ctx) -> unbak_core::Result<Catalog> {
+            Ok(Catalog {
+                source_kind: "counting-fail".to_owned(),
+                database_name: None,
+                snapshot_id: None,
+                tables: vec![TableMeta {
+                    id: TableId::new("dbo", "orders"),
+                    columns: vec![
+                        ColumnMeta {
+                            name: "order_id".to_owned(),
+                            ordinal: 0,
+                            native_type: NativeType::new("bigint"),
+                            logical_type: LogicalType::Int64,
+                            nullable: false,
+                            is_primary_key: true,
+                        },
+                        ColumnMeta {
+                            name: "customer_id".to_owned(),
+                            ordinal: 1,
+                            native_type: NativeType::new("bigint"),
+                            logical_type: LogicalType::Int64,
+                            nullable: false,
+                            is_primary_key: false,
+                        },
+                    ],
+                    primary_key: vec!["order_id".to_owned()],
+                    foreign_keys: Vec::new(),
+                    estimated_rows: Some(1),
+                    estimated_bytes: None,
+                }],
+            })
+        }
+
+        async fn sample(
+            &self,
+            _ctx: &Ctx,
+            _req: SampleRequest,
+        ) -> unbak_core::Result<SendableBatchStream> {
+            Err(Error::bug("sample not expected"))
+        }
+
+        async fn plan(&self, _ctx: &Ctx, sel: &Selection) -> unbak_core::Result<ReadPlan> {
+            self.plan_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ReadPlan {
+                mode: ReadMode::Selective,
+                partitions: vec![Partition::new(
+                    self.kind(),
+                    sel.clone(),
+                    PartitionSpec::Range {
+                        ordinal: 0,
+                        start_offset: 0,
+                        end_offset: 1,
+                    },
+                    None,
+                )],
+                estimated_bytes: None,
+                estimated_rows: Some(1),
+                warnings: Vec::new(),
+            })
+        }
+
+        async fn read(
+            &self,
+            _ctx: &Ctx,
+            _part: &Partition,
+        ) -> unbak_core::Result<SendableBatchStream> {
+            Err(Error::bug("read not expected"))
+        }
+    }
+
+    #[derive(Default)]
+    struct DummyMapper;
+
+    impl TypeMapper for DummyMapper {
+        fn kind(&self) -> &'static str {
+            "counting-fail-sink"
+        }
+
+        fn to_sink_ddl(
+            &self,
+            _logical: &LogicalType,
+            _nullable: bool,
+        ) -> std::result::Result<String, TypeError> {
+            Ok("TEXT".to_owned())
+        }
+    }
+
+    struct CountingFailSink {
+        mapper: DummyMapper,
+        prepare_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Sink for CountingFailSink {
+        fn kind(&self) -> &'static str {
+            "counting-fail-sink"
+        }
+
+        fn type_mapper(&self) -> &dyn TypeMapper {
+            &self.mapper
+        }
+
+        async fn prepare(
+            &self,
+            _ctx: &Ctx,
+            schema: &TargetSchema,
+            mode: WriteMode,
+        ) -> unbak_core::Result<StageHandle> {
+            self.prepare_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(StageHandle {
+                stage_id: "stage-0".to_owned(),
+                target_table: schema.table.clone(),
+                mode,
+            })
+        }
+
+        async fn write(
+            &self,
+            _ctx: &Ctx,
+            _handle: &StageHandle,
+            _part: &Partition,
+            _batches: SendableBatchStream,
+        ) -> unbak_core::Result<PartitionWrite> {
+            Err(Error::bug("write not expected"))
+        }
+
+        async fn commit(
+            &self,
+            _ctx: &Ctx,
+            _handle: StageHandle,
+            _writes: Vec<PartitionWrite>,
+        ) -> unbak_core::Result<CommitInfo> {
+            Err(Error::bug("commit not expected"))
+        }
+
+        async fn abort(&self, _ctx: &Ctx, _handle: StageHandle) -> unbak_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn run_policy_plan_rejects_unstripped_hidden_columns_before_source_or_sink() {
+        let table_plan = plan_with_hidden_column();
+        let table_id = table_plan.table.clone();
+        let mut tables = BTreeMap::new();
+        tables.insert(table_id.clone(), table_plan);
+        let compiled = CompiledPolicyPlan {
+            policy_id: "pol-1".to_owned(),
+            policy_version: 1,
+            environment: EnvironmentTag::LowerEnv,
+            tables,
+            waves: vec![ExecutionWave {
+                index: 0,
+                tables: vec![TableExecutionStep {
+                    table: table_id,
+                    mode: TableMode::DeIdentify,
+                    role: SubsetTableRole::Full,
+                    emit_key_sets: Vec::new(),
+                }],
+            }],
+        };
+
+        let plan_calls = Arc::new(AtomicUsize::new(0));
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let source = Arc::new(CountingFailSource {
+            plan_calls: Arc::clone(&plan_calls),
+        });
+        let sink = Arc::new(CountingFailSink {
+            mapper: DummyMapper,
+            prepare_calls: Arc::clone(&prepare_calls),
+        });
+        let ctx = Ctx::new(
+            RunId::new("run-hidden-guard"),
+            Arc::new(ByteBudget::new(1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+
+        let err = WorkerRunner::run_policy_plan(
+            &ctx,
+            1,
+            1024 * 1024,
+            DEFAULT_KEPT_KEY_MEMORY_BUDGET,
+            source,
+            sink,
+            &compiled,
+            WriteMode::Raw,
+            &BTreeMap::new(),
+        )
+        .await
+        .expect_err("run_policy_plan must fail closed when hidden column is not stripped");
+
+        assert!(err.to_string().contains("customer_id"));
+        assert_eq!(
+            plan_calls.load(Ordering::SeqCst),
+            0,
+            "source.plan must NOT be called before ADR 0006 transform chain check passes"
+        );
+        assert_eq!(
+            prepare_calls.load(Ordering::SeqCst),
+            0,
+            "sink.prepare must NOT be called before ADR 0006 transform chain check passes"
+        );
+    }
+
+    #[test]
+    fn kept_key_store_rejects_budget_smaller_than_single_digest() {
+        let err = KeptKeyStore::in_temp_dir(KEY_DIGEST_BYTES - 1)
+            .expect_err("budget smaller than KEY_DIGEST_BYTES must fail");
+        assert!(matches!(err, WorkerError::InvalidConfig(_)));
     }
 }

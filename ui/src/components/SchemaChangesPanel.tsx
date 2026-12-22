@@ -25,12 +25,14 @@ import type {
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { AsyncSection } from './AsyncSection';
+import { DetailPopover } from './DetailPopover';
 import { EmptyState } from './EmptyState';
 import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
 import { ScrollableRegion } from './ScrollableRegion';
 
 const MAX_NOTE_BYTES = 1024;
+const LONG_RESOLUTION_NOTE_THRESHOLD = 140;
 type TriageTargetStatus = 'acknowledged' | 'resolved';
 
 function utf8ByteLength(text: string): number {
@@ -120,6 +122,7 @@ export function SchemaChangesPanel({
   onOpenPolicy,
 }: SchemaChangesPanelProps) {
   const { hasPermission } = useSession();
+  const canReadCatalog = hasPermission('catalog:read');
   const canAuthorPolicies = hasPermission('policies:author');
   const announce = useLiveAnnounce();
   const queryClient = useQueryClient();
@@ -142,13 +145,15 @@ export function SchemaChangesPanel({
   const [bulkPendingStatus, setBulkPendingStatus] = useState<TriageTargetStatus | null>(null);
 
   const selectAllRef = useRef<HTMLInputElement | null>(null);
+  const tableScrollRef = useRef<HTMLDivElement | null>(null);
+  const popoverResetKey = `${connectionId ?? ''}:${snapshotId ?? ''}:${statusFilter}:${severityFilter}:${searchTerm}`;
 
   const changesQuery = useSchemaChanges({
     connection_id: connectionId,
     snapshot_id: snapshotId,
-    enabled: Boolean(connectionId || snapshotId),
+    enabled: canReadCatalog && Boolean(connectionId || snapshotId),
   });
-  const pipelinesQuery = usePipelines();
+  const pipelinesQuery = usePipelines(canReadCatalog);
   const resolveMutation = useResolveSchemaChange();
 
   const allChanges = useMemo(() => changesQuery.data ?? [], [changesQuery.data]);
@@ -651,7 +656,7 @@ export function SchemaChangesPanel({
                 )}
               </div>
             ) : (
-              <ScrollableRegion axis="x" ariaLabel="Schema changes table">
+              <ScrollableRegion ref={tableScrollRef} axis="x" ariaLabel="Schema changes table">
                 <table className="w-full min-w-[920px] border-collapse text-left">
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
@@ -766,14 +771,30 @@ export function SchemaChangesPanel({
                           {/* Status */}
                           <td className="px-4 py-3">
                             <StatusPill status={change.status} />
-                            {change.resolution_note && (
-                              <p
-                                className="mt-1 max-w-[220px] text-[11px] text-slate-500 line-clamp-2"
-                                title={change.resolution_note}
-                              >
-                                {change.resolution_note}
-                              </p>
-                            )}
+                            {change.resolution_note &&
+                              (change.resolution_note.length > LONG_RESOLUTION_NOTE_THRESHOLD ? (
+                                <DetailPopover
+                                  heading="Resolution note"
+                                  content={change.resolution_note}
+                                  ariaLabel={`Resolution note for ${targetLabel}`}
+                                  scrollContainerRef={tableScrollRef}
+                                  resetKey={popoverResetKey}
+                                  triggerClassName="mt-1 block max-w-[220px] rounded-xs text-left text-[11px] text-slate-600 hover:text-slate-900 whitespace-normal break-words [overflow-wrap:anywhere] cursor-pointer"
+                                >
+                                  <span>
+                                    {`${change.resolution_note
+                                      .slice(0, LONG_RESOLUTION_NOTE_THRESHOLD)
+                                      .trimEnd()}…`}
+                                  </span>
+                                  <span className="ml-1 font-medium text-indigo-700 underline underline-offset-2">
+                                    Read note
+                                  </span>
+                                </DetailPopover>
+                              ) : (
+                                <p className="mt-1 max-w-[220px] text-[11px] text-slate-500 whitespace-normal break-words [overflow-wrap:anywhere]">
+                                  {change.resolution_note}
+                                </p>
+                              ))}
                           </td>
 
                           {/* Actions */}

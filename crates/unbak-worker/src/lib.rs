@@ -32,6 +32,6 @@ pub use probes::{
 };
 pub use runner::{DEFAULT_BYTE_BUDGET, DEFAULT_CHANNEL_CAPACITY, WorkerConfig, WorkerRunner};
 pub use subset::{
-    DEFAULT_KEPT_KEY_MEMORY_BUDGET, FilterCombineMode, ForeignKeyFilterTransform, KeptKeyStore,
-    MultiTableExecutionReport, RootSampleTransform, TableExecutionReport,
+    DEFAULT_KEPT_KEY_MEMORY_BUDGET, FilterCombineMode, ForeignKeyFilterTransform, KEY_DIGEST_BYTES,
+    KeptKeyStore, MultiTableExecutionReport, RootSampleTransform, TableExecutionReport,
 };

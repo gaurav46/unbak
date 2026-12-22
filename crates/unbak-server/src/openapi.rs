@@ -453,8 +453,8 @@ fn build_paths() -> Value {
         "/api/connections/test",
         json!({
             "post": with_429_response(
-                op("testConnectionDraft", "connections", "Run a bounded synchronous test probe for a draft source connection (connections:manage)", true, json!([]), Some(req_body("TestConnectionRequest")), "200", ref_schema("ConnectionTestResponse")),
-                "Synchronous test probe concurrency limit reached; retry shortly"
+                op("testConnectionDraft", "connections", "Run a worker-dispatched test probe for a draft source connection (connections:manage)", true, json!([]), Some(req_body("TestConnectionRequest")), "200", ref_schema("ConnectionTestResponse")),
+                "Test probe concurrency limit reached; retry shortly"
             )
         }),
     );
@@ -469,8 +469,8 @@ fn build_paths() -> Value {
         "/api/connections/{id}/test",
         json!({
             "post": with_429_response(
-                op("testConnection", "connections", "Run a bounded synchronous test probe for a registered source connection (connections:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("ConnectionTestResponse")),
-                "Synchronous test probe concurrency limit reached; retry shortly"
+                op("testConnection", "connections", "Run a worker-dispatched test probe for a registered source connection (connections:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("ConnectionTestResponse")),
+                "Test probe concurrency limit reached; retry shortly"
             )
         }),
     );
@@ -485,8 +485,8 @@ fn build_paths() -> Value {
         "/api/sinks/test",
         json!({
             "post": with_429_response(
-                op("testSinkDraft", "sinks", "Run a bounded synchronous test probe for a draft target sink (connections:manage)", true, json!([]), Some(req_body("TestSinkRequest")), "200", ref_schema("ConnectionTestResponse")),
-                "Synchronous test probe concurrency limit reached; retry shortly"
+                op("testSinkDraft", "sinks", "Run a worker-dispatched test probe for a draft target sink (connections:manage)", true, json!([]), Some(req_body("TestSinkRequest")), "200", ref_schema("ConnectionTestResponse")),
+                "Test probe concurrency limit reached; retry shortly"
             )
         }),
     );
@@ -858,9 +858,74 @@ fn build_paths() -> Value {
     add(
         "/api/pipelines",
         json!({
-            "get": op("listPipelines", "pipelines", "List configured pipelines", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("Pipeline") })),
+            "get": op(
+                "listPipelines",
+                "pipelines",
+                "List configured pipelines with optional name substring and schedule status filters",
+                true,
+                json!([
+                    {
+                        "name": "q",
+                        "in": "query",
+                        "required": false,
+                        "description": "Optional case-insensitive substring match on pipeline name",
+                        "schema": { "type": "string" }
+                    },
+                    {
+                        "name": "schedule_status",
+                        "in": "query",
+                        "required": false,
+                        "description": "Optional schedule status filter (active, paused, or manual)",
+                        "schema": ref_schema("PipelineScheduleStatus")
+                    }
+                ]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("Pipeline") })
+            ),
             "post": create_pipeline_op
         }),
+    );
+    add(
+        "/api/pipelines/bulk-schedule",
+        json!({
+            "post": op(
+                "bulkUpdatePipelineSchedule",
+                "pipelines",
+                "Bulk pause or resume schedules across multiple pipelines with per-pipeline results (pipelines:manage)",
+                true,
+                json!([]),
+                Some(req_body("BulkPipelineScheduleRequest")),
+                "200",
+                ref_schema("BulkPipelineScheduleResponse")
+            )
+        }),
+    );
+    let mut clone_pipeline_op = op(
+        "clonePipeline",
+        "pipelines",
+        "Clone an existing pipeline configuration with optional overrides; defaults schedule_enabled to false (pipelines:manage)",
+        true,
+        json!([id_param.clone()]),
+        Some(req_body("ClonePipelineRequest")),
+        "201",
+        ref_schema("Pipeline"),
+    );
+    if let Some(responses) = clone_pipeline_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "400".to_owned(),
+            json!({
+                "description": "Invalid 5-field UTC cron schedule expression or enabling schedule without cron",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
+    }
+    add(
+        "/api/pipelines/{id}/clone",
+        json!({ "post": clone_pipeline_op }),
     );
     let mut update_schedule_op = op(
         "updatePipelineSchedule",
@@ -939,6 +1004,13 @@ fn build_paths() -> Value {
                         "required": false,
                         "description": "Zero-based starting offset into the newest-first run history (default 0)",
                         "schema": { "type": "integer", "minimum": 0 }
+                    },
+                    {
+                        "name": "include_partitions",
+                        "in": "query",
+                        "required": false,
+                        "description": "Whether to hydrate full RunPartition rows on each returned run (default true). Pass false to return empty partitions arrays alongside partitions_total and partitions_completed.",
+                        "schema": { "type": "boolean", "default": true }
                     }
                 ]),
                 None,
@@ -1314,6 +1386,21 @@ fn build_paths() -> Value {
                 "200",
                 json!({ "type": "array", "items": ref_schema("NotificationDelivery") })
             )
+        }),
+    );
+    add(
+        "/api/notifications/deliveries/{id}/retry",
+        json!({
+            "post": with_rate_limit_response(op(
+                "retryNotificationDelivery",
+                "notifications",
+                "Manually replay a stored notification delivery against its target channel with fresh SSRF validation and record a new linked delivery (notifications:manage)",
+                true,
+                json!([{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }]),
+                None,
+                "200",
+                ref_schema("NotificationDelivery")
+            ))
         }),
     );
 
@@ -2928,6 +3015,78 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "PipelineScheduleStatus",
+        json!({ "type": "string", "enum": ["active", "paused", "manual"] }),
+    );
+    add(
+        "ClonePipelineRequest",
+        json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string" },
+                "connection_id": { "type": "string", "format": "uuid" },
+                "sink_id": { "type": "string", "format": "uuid" },
+                "policy_id": { "type": "string", "format": "uuid" },
+                "policy_version": { "type": "integer", "minimum": 1 },
+                "target_mode": ref_schema("TargetMode"),
+                "drift_policy": ref_schema("DriftPolicy"),
+                "schedule_cron": { "type": ["string", "null"] },
+                "schedule_enabled": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "BulkPipelineScheduleRequest",
+        json!({
+            "type": "object",
+            "required": ["pipeline_ids", "schedule_enabled"],
+            "properties": {
+                "pipeline_ids": {
+                    "type": "array",
+                    "items": { "type": "string", "format": "uuid" },
+                    "minItems": 1
+                },
+                "schedule_enabled": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "BulkPipelineScheduleSkipped",
+        json!({
+            "type": "object",
+            "required": ["pipeline_id", "reason"],
+            "properties": {
+                "pipeline_id": { "type": "string", "format": "uuid" },
+                "reason": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "BulkPipelineScheduleError",
+        json!({
+            "type": "object",
+            "required": ["pipeline_id", "code", "message"],
+            "properties": {
+                "pipeline_id": { "type": "string", "format": "uuid" },
+                "code": { "type": "string" },
+                "message": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "BulkPipelineScheduleResponse",
+        json!({
+            "type": "object",
+            "required": ["updated", "skipped", "errors"],
+            "properties": {
+                "updated": { "type": "array", "items": ref_schema("Pipeline") },
+                "skipped": { "type": "array", "items": ref_schema("BulkPipelineScheduleSkipped") },
+                "errors": { "type": "array", "items": ref_schema("BulkPipelineScheduleError") }
+            }
+        }),
+    );
+    add(
         "PlannedReadMode",
         json!({ "type": "string", "enum": ["streaming", "selective", "columnstore"] }),
     );
@@ -2997,7 +3156,7 @@ fn build_schemas() -> Value {
         "Run",
         json!({
             "type": "object",
-            "required": ["id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions"],
+            "required": ["id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions_total", "partitions_completed", "partitions"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "pipeline_id": { "type": ["string", "null"], "format": "uuid" },
@@ -3015,6 +3174,8 @@ fn build_schemas() -> Value {
                 "triggered_by": { "type": "string", "format": "uuid" },
                 "started_at": { "type": "string", "format": "date-time" },
                 "finished_at": { "type": ["string", "null"], "format": "date-time" },
+                "partitions_total": { "type": "integer", "minimum": 0 },
+                "partitions_completed": { "type": "integer", "minimum": 0 },
                 "partitions": { "type": "array", "items": ref_schema("RunPartition") }
             }
         }),
@@ -3296,7 +3457,9 @@ fn build_schemas() -> Value {
                 "connection_id": { "type": ["string", "null"], "format": "uuid" },
                 "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
                 "table": { "type": ["string", "null"] },
-                "column": { "type": ["string", "null"] }
+                "column": { "type": ["string", "null"] },
+                "pipeline_id": { "type": ["string", "null"], "format": "uuid" },
+                "environment": { "oneOf": [ref_schema("PolicyEnvironment"), { "type": "null" }] }
             }
         }),
     );
@@ -3311,13 +3474,15 @@ fn build_schemas() -> Value {
         "NotificationChannel",
         json!({
             "type": "object",
-            "required": ["id", "name", "kind", "url", "events", "enabled", "created_at", "updated_at"],
+            "required": ["id", "name", "kind", "url", "events", "pipeline_ids", "environments", "enabled", "created_at", "updated_at"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "name": { "type": "string" },
                 "kind": ref_schema("NotificationChannelKind"),
                 "url": { "type": "string", "format": "uri" },
                 "events": { "type": "array", "items": ref_schema("RealtimeEventKind") },
+                "pipeline_ids": { "type": "array", "items": { "type": "string", "format": "uuid" } },
+                "environments": { "type": "array", "items": ref_schema("PolicyEnvironment") },
                 "enabled": { "type": "boolean" },
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
@@ -3335,6 +3500,8 @@ fn build_schemas() -> Value {
                 "kind": ref_schema("NotificationChannelKind"),
                 "url": { "type": "string", "format": "uri" },
                 "events": { "type": "array", "items": ref_schema("RealtimeEventKind"), "minItems": 1 },
+                "pipeline_ids": { "type": "array", "items": { "type": "string", "format": "uuid" }, "default": [] },
+                "environments": { "type": "array", "items": ref_schema("PolicyEnvironment"), "default": [] },
                 "enabled": { "type": "boolean", "default": true },
                 "secret_id": { "type": ["string", "null"], "format": "uuid" }
             }
@@ -3349,6 +3516,8 @@ fn build_schemas() -> Value {
                 "kind": { "oneOf": [ref_schema("NotificationChannelKind"), { "type": "null" }] },
                 "url": { "type": ["string", "null"], "format": "uri" },
                 "events": { "type": ["array", "null"], "items": ref_schema("RealtimeEventKind") },
+                "pipeline_ids": { "type": ["array", "null"], "items": { "type": "string", "format": "uuid" } },
+                "environments": { "type": ["array", "null"], "items": ref_schema("PolicyEnvironment") },
                 "enabled": { "type": ["boolean", "null"] },
                 "secret_id": { "type": ["string", "null"], "format": "uuid" }
             }
@@ -3400,6 +3569,9 @@ fn build_schemas() -> Value {
                 "http_status": { "type": ["integer", "null"], "minimum": 100, "maximum": 599 },
                 "attempts": { "type": "integer", "minimum": 1 },
                 "error_detail": { "type": ["string", "null"] },
+                "request_payload_preview": { "type": ["string", "null"] },
+                "response_body_snippet": { "type": ["string", "null"] },
+                "replayed_from_delivery_id": { "type": ["string", "null"], "format": "uuid" },
                 "attempted_at": { "type": "string", "format": "date-time" }
             }
         }),

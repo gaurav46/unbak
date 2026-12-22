@@ -1,0 +1,277 @@
+import { fireEvent, screen } from '@testing-library/react';
+import { http, HttpResponse } from 'msw';
+import { describe, expect, it, vi } from 'vitest';
+import { API_BASE } from '../api/client';
+import type {
+  CatalogTable,
+  Policy,
+  PolicyColumnRule,
+  PolicyDefinition,
+  PolicyExport,
+  PolicyVersion,
+} from '../api/types';
+import * as policyColumnRows from '../lib/policyColumnRows';
+import * as policyDiff from '../lib/policyDiff';
+import * as policyDraftStorage from '../lib/policyDraftStorage';
+import { CONN_CLINICAL, POLICY_CLINICAL, SINK_CLICKHOUSE, SNAP_CLINICAL_FULL } from '../mocks/data';
+import { server } from '../mocks/server';
+import { renderAppAs } from '../test/renderApp';
+
+function buildSyntheticEnterprisePolicy(): {
+  policy: Policy;
+  approvedVersion: PolicyVersion;
+  draftVersion: PolicyVersion;
+  catalog: { snapshot_id: string; tables: CatalogTable[] };
+} {
+  // 50 tables and 500 total columns: table 0 has 108 columns, tables 1..49 have 8 columns each.
+  const catalogTables: CatalogTable[] = [];
+  const approvedTables: PolicyDefinition['tables'] = [];
+  const draftTables: PolicyDefinition['tables'] = [];
+
+  for (let t = 0; t < 50; t += 1) {
+    const colCount = t === 0 ? 108 : 8;
+    const tableName = `SyntheticTable_${String(t).padStart(2, '0')}`;
+    const catalogColumns: CatalogTable['columns'] = [];
+    const approvedColumns: PolicyColumnRule[] = [];
+    const draftColumns: PolicyColumnRule[] = [];
+
+    for (let c = 0; c < colCount; c += 1) {
+      const colName = `col_${String(c).padStart(3, '0')}`;
+      catalogColumns.push({
+        id: `00000000-0000-4000-8900-${String(t * 1000 + c).padStart(12, '0')}`,
+        name: colName,
+        ordinal: c + 1,
+        native_type: 'nvarchar(128)',
+        logical_type: 'string',
+        nullable: true,
+        is_primary_key: c === 0,
+        classification_label: c % 3 === 0 ? 'phi.direct' : c % 3 === 1 ? 'phi.quasi' : 'public',
+        description: null,
+        unsupported_reason: null,
+      });
+
+      const baseRule: PolicyColumnRule = {
+        column: colName,
+        action: c % 3 === 0 ? 'redact' : 'keep',
+        classification: c % 3 === 0 ? 'phi.direct' : c % 3 === 1 ? 'phi.quasi' : 'public',
+      };
+      approvedColumns.push(baseRule);
+      draftColumns.push(t === 0 && c === 0 ? { ...baseRule, action: 'null' } : { ...baseRule });
+    }
+
+    catalogTables.push({
+      id: `00000000-0000-4000-8800-${String(t).padStart(12, '0')}`,
+      schema_name: 'dbo',
+      table_name: tableName,
+      estimated_rows: 10000,
+      estimated_bytes: 1024000,
+      description: null,
+      primary_key: ['col_000'],
+      foreign_keys: [],
+      columns: catalogColumns,
+    });
+
+    approvedTables.push({
+      schema_name: 'dbo',
+      table_name: tableName,
+      entity_type: 'synthetic_entity',
+      entity_key_column: 'col_000',
+      columns: approvedColumns,
+      rows: [],
+    });
+
+    draftTables.push({
+      schema_name: 'dbo',
+      table_name: tableName,
+      entity_type: 'synthetic_entity',
+      entity_key_column: 'col_000',
+      columns: draftColumns,
+      rows: [],
+    });
+  }
+
+  const policy: Policy = {
+    id: POLICY_CLINICAL,
+    name: 'Synthetic Enterprise 50x500 Policy',
+    description: 'Synthetic 50-table, 500-column benchmark policy.',
+    connection_id: CONN_CLINICAL,
+    sink_id: SINK_CLICKHOUSE,
+    environment: 'lower-env',
+    target_mode: 'lake',
+    latest_version: 2,
+    latest_version_state: 'draft',
+    latest_approved_version: 1,
+    archived_at: null,
+    archived_by: null,
+    created_by: '00000000-0000-4000-8001-000000000002',
+    created_at: '2026-12-01T00:00:00Z',
+  };
+
+  const approvedVersion: PolicyVersion = {
+    id: '00000000-0000-4000-8700-000000000001',
+    policy_id: POLICY_CLINICAL,
+    version: 1,
+    state: 'approved',
+    definition: { tables: approvedTables },
+    definition_hash: 'synthetic-hash-v1',
+    author_id: '00000000-0000-4000-8001-000000000002',
+    created_at: '2026-12-01T00:00:00Z',
+    submitted_at: '2026-12-01T01:00:00Z',
+    finalized_at: '2026-12-01T02:00:00Z',
+  };
+
+  const draftVersion: PolicyVersion = {
+    id: '00000000-0000-4000-8700-000000000002',
+    policy_id: POLICY_CLINICAL,
+    version: 2,
+    state: 'draft',
+    definition: { tables: draftTables },
+    definition_hash: 'synthetic-hash-v2',
+    author_id: '00000000-0000-4000-8001-000000000002',
+    created_at: '2026-12-02T00:00:00Z',
+    submitted_at: null,
+    finalized_at: null,
+  };
+
+  const catalog = {
+    snapshot_id: SNAP_CLINICAL_FULL,
+    tables: catalogTables,
+  };
+
+  return { policy, approvedVersion, draftVersion, catalog };
+}
+
+describe('PolicyEditorScreen performance benchmark (50 tables, 500 columns)', () => {
+  it('measures per-edit latency and redundant work counts on a 50-table, 500-column policy', async () => {
+    const { policy, approvedVersion, draftVersion, catalog } = buildSyntheticEnterprisePolicy();
+
+    const totalColumns = draftVersion.definition.tables.reduce(
+      (sum, t) => sum + t.columns.length,
+      0,
+    );
+    expect(draftVersion.definition.tables).toHaveLength(50);
+    expect(totalColumns).toBe(500);
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([policy])),
+      http.get(`${API_BASE}/policies/${policy.id}/versions`, () =>
+        HttpResponse.json([draftVersion, approvedVersion]),
+      ),
+      http.get(`${API_BASE}/policies/${policy.id}/export`, ({ request }) => {
+        const url = new URL(request.url);
+        const ver = Number(url.searchParams.get('version') ?? '2');
+        const payload: PolicyExport = {
+          export_version: '1',
+          policy,
+          version: ver === 1 ? approvedVersion : draftVersion,
+          approvals: [],
+        };
+        return HttpResponse.json(payload);
+      }),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL_FULL}/catalog`, () =>
+        HttpResponse.json(catalog),
+      ),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Synthetic Enterprise 50x500 Policy' });
+    const entityTypeInput = await screen.findByLabelText(/entity type/i);
+    const filterInput = screen.getByLabelText(/filter columns/i);
+
+    const diffSpy = vi.spyOn(policyDiff, 'diffPolicyDefinitions');
+    const saveSpy = vi.spyOn(policyDraftStorage, 'savePolicyDraft');
+    const buildRowsSpy = vi.spyOn(policyColumnRows, 'buildColumnRows');
+    const filterRowsSpy = vi.spyOn(policyColumnRows, 'filterColumnRows');
+
+    diffSpy.mockClear();
+    saveSpy.mockClear();
+    buildRowsSpy.mockClear();
+    filterRowsSpy.mockClear();
+
+    // 1. 10 rapid keystrokes in #entity-type while diff panel is collapsed.
+    const t0 = performance.now();
+    for (let i = 1; i <= 10; i += 1) {
+      fireEvent.change(entityTypeInput, { target: { value: `synthetic_${i}` } });
+    }
+    const entityTypingMs = performance.now() - t0;
+    const entityDiffCalls = diffSpy.mock.calls.length;
+    const entityImmediateSaveCalls = saveSpy.mock.calls.length;
+
+    // 2. 5 column allow-checkbox toggles while selectedColumns.size === 0 and diff is collapsed.
+    diffSpy.mockClear();
+    saveSpy.mockClear();
+    buildRowsSpy.mockClear();
+    filterRowsSpy.mockClear();
+
+    const allowCheckboxes = Array.from({ length: 5 }, (_, i) => {
+      const colName = `col_${String(i).padStart(3, '0')}`;
+      return screen.getByRole('checkbox', {
+        name: new RegExp(`^allow column ${colName}$`, 'i'),
+      });
+    });
+
+    const t1 = performance.now();
+    for (const allowCheckbox of allowCheckboxes) {
+      fireEvent.click(allowCheckbox);
+    }
+    const columnToggleMs = performance.now() - t1;
+    const columnDiffCalls = diffSpy.mock.calls.length;
+    const columnBuildRowsCalls = buildRowsSpy.mock.calls.length;
+    const columnFilterRowsCalls = filterRowsSpy.mock.calls.length;
+    const columnImmediateSaveCalls = saveSpy.mock.calls.length;
+
+    // 3. 5 filter edits while selectedColumns.size === 0.
+    buildRowsSpy.mockClear();
+    filterRowsSpy.mockClear();
+
+    const t2 = performance.now();
+    for (const q of ['c', 'co', 'col', 'col_', 'col_0']) {
+      fireEvent.change(filterInput, { target: { value: q } });
+    }
+    const filterTypingMs = performance.now() - t2;
+    const filterFilterRowsCalls = filterRowsSpy.mock.calls.length;
+
+    console.info(
+      JSON.stringify({
+        benchmark: '50-tables-500-columns',
+        entityTyping: {
+          edits: 10,
+          totalMs: Number(entityTypingMs.toFixed(2)),
+          msPerEdit: Number((entityTypingMs / 10).toFixed(2)),
+          diffCalls: entityDiffCalls,
+          immediateSaveCalls: entityImmediateSaveCalls,
+        },
+        columnToggles: {
+          edits: 5,
+          totalMs: Number(columnToggleMs.toFixed(2)),
+          msPerEdit: Number((columnToggleMs / 5).toFixed(2)),
+          diffCalls: columnDiffCalls,
+          buildRowsCalls: columnBuildRowsCalls,
+          filterRowsCalls: columnFilterRowsCalls,
+          immediateSaveCalls: columnImmediateSaveCalls,
+        },
+        filterEdits: {
+          edits: 5,
+          totalMs: Number(filterTypingMs.toFixed(2)),
+          msPerEdit: Number((filterTypingMs / 5).toFixed(2)),
+          filterRowsCalls: filterFilterRowsCalls,
+        },
+      }),
+    );
+
+    // Post-fix invariants: zero collapsed diff calls, zero immediate draft saves during rapid edits,
+    // and zero duplicate buildColumnRows/filterColumnRows calls when selectedColumns is empty.
+    expect(entityDiffCalls).toBe(0);
+    expect(entityImmediateSaveCalls).toBe(0);
+    expect(columnDiffCalls).toBe(0);
+    expect(columnBuildRowsCalls).toBe(5);
+    expect(columnFilterRowsCalls).toBe(5);
+    expect(columnImmediateSaveCalls).toBe(0);
+    expect(filterFilterRowsCalls).toBe(5);
+
+    diffSpy.mockRestore();
+    saveSpy.mockRestore();
+    buildRowsSpy.mockRestore();
+    filterRowsSpy.mockRestore();
+  });
+});

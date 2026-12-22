@@ -70,20 +70,20 @@ npm run gen:api:check # Verify src/api/generated/schema.ts matches src/api/opena
 npm run dev           # Vite dev server with MSW mocks + cross-tab BroadcastChannel sync
 npm run format        # Prettier auto-format (src/ and e2e/)
 npm run format:check  # Prettier formatting check
-npm run lint          # ESLint (typescript-eslint, react-hooks, jsx-a11y)
+npm run lint          # ESLint (typescript-eslint, react-hooks, jsx-a11y; --max-warnings 0)
 npm run typecheck     # TypeScript strict + noUncheckedIndexedAccess check
-npm test              # Vitest + Testing Library + MSW single run (73 test files, 569 tests)
+npm test              # Vitest + Testing Library + MSW single run
 npm run build         # Production bundle in ui/dist/ (including bundled SharedWorker chunk)
-npm run test:e2e      # 14 Playwright E2E suites (61 tests) in e2e/ (a11y-navigation.spec.ts, catalog-a11y.spec.ts, contrast.spec.ts, focus-scroll-padding.spec.ts, governance-flows.spec.ts, modal-focus-trap.spec.ts, realtime-sync.spec.ts, responsive.spec.ts, review-focus-status.spec.ts, router-and-drafts.spec.ts, scrollable-region-a11y.spec.ts, self-service-password-logout.spec.ts, smoke.spec.ts, user-management-pqc.spec.ts)
+npm run test:e2e      # 16 Playwright E2E suites in e2e/ (a11y-navigation.spec.ts, catalog-a11y.spec.ts, contrast.spec.ts, focus-scroll-padding.spec.ts, form-validation-a11y.spec.ts, governance-flows.spec.ts, modal-focus-trap.spec.ts, realtime-sync.spec.ts, responsive.spec.ts, review-focus-status.spec.ts, router-and-drafts.spec.ts, scrollable-region-a11y.spec.ts, self-service-password-logout.spec.ts, smoke.spec.ts, text-spacing.spec.ts, user-management-pqc.spec.ts)
 ```
 
-Against a running server instead of the mocks (Vite proxies `/api` including WebSocket upgrades via `ws: true`):
+Against a running server instead of the mocks (Vite proxies `/api` including WebSocket upgrades via `ws: true` while preserving the browser `Host` header by default with `changeOrigin: false`, so same-origin `/api/events/ws` upgrades succeed on `localhost`, `127.0.0.1`, and custom local ports; set `VITE_API_PROXY_CHANGE_ORIGIN=true` only for remote HTTPS targets that require `Host` rewriting, and pass `--cors-origin http://localhost:5173 --cors-origin http://127.0.0.1:5173` on `unbak-server` when running cross-origin):
 
 ```bash
 VITE_USE_MOCKS=false VITE_API_PROXY_TARGET=http://localhost:8080 npm run dev
 ```
 
-The compose `ui` profile (`docker compose -f deploy/docker-compose.yml --profile app --profile ui up`) sets both variables.
+The compose `ui` profile (`docker compose -f deploy/docker-compose.yml --profile app --profile ui up`) sets both variables and configures `unbak-server` with `--cors-origin http://localhost:5173` and `--cors-origin http://127.0.0.1:5173`.
 
 ## Security & Governance Invariants
 

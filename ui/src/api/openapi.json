@@ -320,6 +320,90 @@
         ],
         "type": "object"
       },
+      "BulkPipelineScheduleError": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "pipeline_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pipeline_id",
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "BulkPipelineScheduleRequest": {
+        "properties": {
+          "pipeline_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "schedule_enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "pipeline_ids",
+          "schedule_enabled"
+        ],
+        "type": "object"
+      },
+      "BulkPipelineScheduleResponse": {
+        "properties": {
+          "errors": {
+            "items": {
+              "$ref": "#/components/schemas/BulkPipelineScheduleError"
+            },
+            "type": "array"
+          },
+          "skipped": {
+            "items": {
+              "$ref": "#/components/schemas/BulkPipelineScheduleSkipped"
+            },
+            "type": "array"
+          },
+          "updated": {
+            "items": {
+              "$ref": "#/components/schemas/Pipeline"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "updated",
+          "skipped",
+          "errors"
+        ],
+        "type": "object"
+      },
+      "BulkPipelineScheduleSkipped": {
+        "properties": {
+          "pipeline_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pipeline_id",
+          "reason"
+        ],
+        "type": "object"
+      },
       "CatalogColumnDto": {
         "properties": {
           "classification_label": {
@@ -764,6 +848,48 @@
           "evidence_hash",
           "masked_samples",
           "status"
+        ],
+        "type": "object"
+      },
+      "ClonePipelineRequest": {
+        "properties": {
+          "connection_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "drift_policy": {
+            "$ref": "#/components/schemas/DriftPolicy"
+          },
+          "name": {
+            "type": "string"
+          },
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy_version": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "schedule_cron": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schedule_enabled": {
+            "type": "boolean"
+          },
+          "sink_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "target_mode": {
+            "$ref": "#/components/schemas/TargetMode"
+          }
+        },
+        "required": [
+          "name"
         ],
         "type": "object"
       },
@@ -1398,6 +1524,13 @@
             "default": true,
             "type": "boolean"
           },
+          "environments": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/PolicyEnvironment"
+            },
+            "type": "array"
+          },
           "events": {
             "items": {
               "$ref": "#/components/schemas/RealtimeEventKind"
@@ -1410,6 +1543,14 @@
           },
           "name": {
             "type": "string"
+          },
+          "pipeline_ids": {
+            "default": [],
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
           },
           "secret_id": {
             "format": "uuid",
@@ -2429,6 +2570,12 @@
           "enabled": {
             "type": "boolean"
           },
+          "environments": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyEnvironment"
+            },
+            "type": "array"
+          },
           "events": {
             "items": {
               "$ref": "#/components/schemas/RealtimeEventKind"
@@ -2444,6 +2591,13 @@
           },
           "name": {
             "type": "string"
+          },
+          "pipeline_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
           },
           "secret_id": {
             "format": "uuid",
@@ -2467,6 +2621,8 @@
           "kind",
           "url",
           "events",
+          "pipeline_ids",
+          "environments",
           "enabled",
           "created_at",
           "updated_at"
@@ -2527,6 +2683,25 @@
           },
           "is_test": {
             "type": "boolean"
+          },
+          "replayed_from_delivery_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request_payload_preview": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "response_body_snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "status": {
             "$ref": "#/components/schemas/NotificationDeliveryStatus"
@@ -2749,6 +2924,14 @@
           "created_at"
         ],
         "type": "object"
+      },
+      "PipelineScheduleStatus": {
+        "enum": [
+          "active",
+          "paused",
+          "manual"
+        ],
+        "type": "string"
       },
       "PlannedReadMode": {
         "enum": [
@@ -3736,6 +3919,23 @@
               "null"
             ]
           },
+          "environment": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PolicyEnvironment"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pipeline_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "snapshot_id": {
             "format": "uuid",
             "type": [
@@ -4131,6 +4331,14 @@
             },
             "type": "array"
           },
+          "partitions_completed": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "partitions_total": {
+            "minimum": 0,
+            "type": "integer"
+          },
           "pipeline_id": {
             "format": "uuid",
             "type": [
@@ -4195,6 +4403,8 @@
           "bytes_written",
           "triggered_by",
           "started_at",
+          "partitions_total",
+          "partitions_completed",
           "partitions"
         ],
         "type": "object"
@@ -4820,6 +5030,15 @@
               "null"
             ]
           },
+          "environments": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyEnvironment"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "events": {
             "items": {
               "$ref": "#/components/schemas/RealtimeEventKind"
@@ -4842,6 +5061,16 @@
           "name": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "pipeline_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": [
+              "array",
               "null"
             ]
           },
@@ -7280,7 +7509,7 @@
                 }
               }
             },
-            "description": "Synchronous test probe concurrency limit reached; retry shortly"
+            "description": "Test probe concurrency limit reached; retry shortly"
           }
         },
         "security": [
@@ -7288,7 +7517,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Run a bounded synchronous test probe for a draft source connection (connections:manage)",
+        "summary": "Run a worker-dispatched test probe for a draft source connection (connections:manage)",
         "tags": [
           "connections"
         ]
@@ -7854,7 +8083,7 @@
                 }
               }
             },
-            "description": "Synchronous test probe concurrency limit reached; retry shortly"
+            "description": "Test probe concurrency limit reached; retry shortly"
           }
         },
         "security": [
@@ -7862,7 +8091,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Run a bounded synchronous test probe for a registered source connection (connections:manage)",
+        "summary": "Run a worker-dispatched test probe for a registered source connection (connections:manage)",
         "tags": [
           "connections"
         ]
@@ -9144,6 +9373,106 @@
         ]
       }
     },
+    "/api/notifications/deliveries/{id}/retry": {
+      "post": {
+        "operationId": "retryNotificationDelivery",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationDelivery"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Too many concurrent audit verifications; retry shortly"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Manually replay a stored notification delivery against its target channel with fresh SSRF validation and record a new linked delivery (notifications:manage)",
+        "tags": [
+          "notifications"
+        ]
+      }
+    },
     "/api/openapi.json": {
       "get": {
         "operationId": "getOpenApi",
@@ -9303,6 +9632,26 @@
     "/api/pipelines": {
       "get": {
         "operationId": "listPipelines",
+        "parameters": [
+          {
+            "description": "Optional case-insensitive substring match on pipeline name",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional schedule status filter (active, paused, or manual)",
+            "in": "query",
+            "name": "schedule_status",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/PipelineScheduleStatus"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -9376,7 +9725,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List configured pipelines",
+        "summary": "List configured pipelines with optional name substring and schedule status filters",
         "tags": [
           "pipelines"
         ]
@@ -9474,6 +9823,95 @@
           }
         ],
         "summary": "Create a pipeline referencing an approved policy version (pipelines:manage)",
+        "tags": [
+          "pipelines"
+        ]
+      }
+    },
+    "/api/pipelines/bulk-schedule": {
+      "post": {
+        "operationId": "bulkUpdatePipelineSchedule",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BulkPipelineScheduleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BulkPipelineScheduleResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Bulk pause or resume schedules across multiple pipelines with per-pipeline results (pipelines:manage)",
         "tags": [
           "pipelines"
         ]
@@ -9662,6 +10100,116 @@
           }
         ],
         "summary": "Update an idle pipeline (pipelines:manage; 409 Conflict if an active run exists)",
+        "tags": [
+          "pipelines"
+        ]
+      }
+    },
+    "/api/pipelines/{id}/clone": {
+      "post": {
+        "operationId": "clonePipeline",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClonePipelineRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pipeline"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid 5-field UTC cron schedule expression or enabling schedule without cron"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Clone an existing pipeline configuration with optional overrides; defaults schedule_enabled to false (pipelines:manage)",
         "tags": [
           "pipelines"
         ]
@@ -11737,6 +12285,16 @@
               "minimum": 0,
               "type": "integer"
             }
+          },
+          {
+            "description": "Whether to hydrate full RunPartition rows on each returned run (default true). Pass false to return empty partitions arrays alongside partitions_total and partitions_completed.",
+            "in": "query",
+            "name": "include_partitions",
+            "required": false,
+            "schema": {
+              "default": true,
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -12984,7 +13542,7 @@
                 }
               }
             },
-            "description": "Synchronous test probe concurrency limit reached; retry shortly"
+            "description": "Test probe concurrency limit reached; retry shortly"
           }
         },
         "security": [
@@ -12992,7 +13550,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Run a bounded synchronous test probe for a draft target sink (connections:manage)",
+        "summary": "Run a worker-dispatched test probe for a draft target sink (connections:manage)",
         "tags": [
           "sinks"
         ]

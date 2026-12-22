@@ -1,10 +1,14 @@
-import { act, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import type { PolicyExport } from '../api/types';
+import * as policyColumnRows from '../lib/policyColumnRows';
+import * as policyDiff from '../lib/policyDiff';
+import * as policyDraftStorage from '../lib/policyDraftStorage';
 import { loadPolicyDraft } from '../lib/policyDraftStorage';
+import { POLICY_DRAFT_SAVE_DEBOUNCE_MS } from './PolicyEditorScreen';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { CONN_CLAIMS, MOCK_USERS, SINK_ICEBERG } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
@@ -794,7 +798,7 @@ describe('PolicyEditorScreen', () => {
     expect(within(overrideColumn).queryByRole('option', { name: 'mrn' })).not.toBeInTheDocument();
   });
 
-  it('opens Column Preview drawer, updates live on action/key edits, surfaces warnings, and falls back to synthetic inputs', async () => {
+  it('opens Column Preview drawer, reflects action/key edits on reopen, surfaces warnings, and falls back to synthetic inputs', async () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward', 'policies');
 
@@ -802,7 +806,7 @@ describe('PolicyEditorScreen', () => {
     const previewMrnButton = await screen.findByRole('button', { name: /^preview mrn$/i });
     await user.click(previewMrnButton);
 
-    const drawer = await screen.findByRole('complementary', { name: /column preview/i });
+    const drawer = await screen.findByRole('dialog', { name: /column preview/i });
     expect(within(drawer).getByTestId('column-preview-target')).toHaveTextContent(
       'dbo.Patients.mrn',
     );
@@ -829,32 +833,43 @@ describe('PolicyEditorScreen', () => {
       within(drawer).queryByRole('region', { name: /audited unmasked preview/i }),
     ).not.toBeInTheDocument();
 
-    // Changing Key name triggers a live debounced update with a different token output.
+    // Close modal drawer before editing Key name, then reopen preview to verify updated token output.
+    await user.click(within(drawer).getByRole('button', { name: /close column preview/i }));
+    expect(screen.queryByRole('dialog', { name: /column preview/i })).not.toBeInTheDocument();
+
     const keyInput = screen.getByLabelText(/key name for mrn/i);
     await user.clear(keyInput);
     await user.type(keyInput, 'alternate-mrn-key');
+    await user.click(previewMrnButton);
+    const updatedKeyDrawer = await screen.findByRole('dialog', { name: /column preview/i });
     await waitFor(() => {
       const updatedToken =
-        within(drawer)
+        within(updatedKeyDrawer)
           .getByTestId('column-preview-table')
           .querySelector('tbody tr:first-child td:last-child')?.textContent ?? '';
       expect(updatedToken).toMatch(/^tok_[0-9a-f]{12}$/);
       expect(updatedToken).not.toBe(initialToken);
     });
 
-    // Changing Action to `keep` on phi.direct in lower-env surfaces validation warnings without failing preview.
+    // Close modal drawer before changing Action to `keep` on phi.direct in lower-env, then reopen to verify warnings.
+    await user.click(
+      within(updatedKeyDrawer).getByRole('button', { name: /close column preview/i }),
+    );
     await user.selectOptions(screen.getByLabelText('Action for mrn'), 'keep');
-    const warningsBox = await within(drawer).findByTestId('column-preview-warnings');
+    await user.click(previewMrnButton);
+    const warningsDrawer = await screen.findByRole('dialog', { name: /column preview/i });
+    const warningsBox = await within(warningsDrawer).findByTestId('column-preview-warnings');
     expect(warningsBox).toHaveTextContent(/cannot use action `keep` in lower-env/i);
     expect(
-      within(drawer)
+      within(warningsDrawer)
         .getByTestId('column-preview-table')
         .querySelector('tbody tr:first-child td:last-child'),
     ).toHaveTextContent('MRN-****-4821');
 
-    // Switching to date_of_birth (no cached samples) uses deterministic synthetic fallback.
+    // Close modal drawer, then open date_of_birth (no cached samples) to verify deterministic synthetic fallback.
+    await user.click(within(warningsDrawer).getByRole('button', { name: /close column preview/i }));
     await user.click(screen.getByRole('button', { name: /^preview date_of_birth$/i }));
-    const dobDrawer = await screen.findByRole('complementary', { name: /column preview/i });
+    const dobDrawer = await screen.findByRole('dialog', { name: /column preview/i });
     expect(await within(dobDrawer).findByText('Synthetic Input')).toBeInTheDocument();
     expect(within(dobDrawer).getByTestId('column-preview-info')).toHaveTextContent(
       /no cached samples for this column/i,
@@ -862,9 +877,7 @@ describe('PolicyEditorScreen', () => {
 
     // Close drawer via Close button.
     await user.click(within(dobDrawer).getByRole('button', { name: /close column preview/i }));
-    expect(
-      screen.queryByRole('complementary', { name: /column preview/i }),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: /column preview/i })).not.toBeInTheDocument();
   });
 
   it('allows approvers to run audited unmasked previews with a mandatory reason and hides preview from viewers', async () => {
@@ -873,7 +886,7 @@ describe('PolicyEditorScreen', () => {
 
     await screen.findByText('v3');
     await user.click(await screen.findByRole('button', { name: /^preview mrn$/i }));
-    const drawer = await screen.findByRole('complementary', { name: /column preview/i });
+    const drawer = await screen.findByRole('dialog', { name: /column preview/i });
     expect(await within(drawer).findByText('MRN-****-4821')).toBeInTheDocument();
 
     const unmaskSection = within(drawer).getByRole('region', { name: /audited unmasked preview/i });
@@ -905,7 +918,7 @@ describe('PolicyEditorScreen', () => {
     expect(screen.queryByRole('button', { name: /^preview mrn$/i })).not.toBeInTheDocument();
   });
 
-  it('manages drawer focus, dismisses unmask form before closing on Escape, and clears stale samples on error', async () => {
+  it('traps modal drawer focus, dismisses unmask form before closing on Escape, and clears stale samples on error', async () => {
     const user = userEvent.setup();
     renderAppAs('morgan.approver', 'policies');
 
@@ -913,29 +926,39 @@ describe('PolicyEditorScreen', () => {
     const previewMrnButton = await screen.findByRole('button', { name: /^preview mrn$/i });
     await user.click(previewMrnButton);
 
-    const drawer = await screen.findByRole('complementary', { name: /column preview/i });
-    expect(drawer).toHaveFocus();
+    const drawer = await screen.findByRole('dialog', { name: /column preview/i });
+    expect(drawer).toHaveAttribute('aria-modal', 'true');
+    const closeButton = within(drawer).getByRole('button', { name: /close column preview/i });
+    expect(closeButton).toHaveFocus();
     expect(await within(drawer).findByText('MRN-****-4821')).toBeInTheDocument();
 
-    // Open inline unmask form, press Escape -> form dismisses but drawer stays open.
+    // Tab and Shift+Tab wrap inside the modal drawer without escaping to background controls.
     const unmaskSection = within(drawer).getByRole('region', { name: /audited unmasked preview/i });
-    await user.click(within(unmaskSection).getByRole('button', { name: /preview unmasked/i }));
+    const unmaskToggle = within(unmaskSection).getByRole('button', { name: /preview unmasked/i });
+    await user.tab();
+    expect(unmaskToggle).toHaveFocus();
+    await user.tab();
+    expect(closeButton).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(unmaskToggle).toHaveFocus();
+
+    // Open inline unmask form, press Escape -> form dismisses, focus returns to toggle, drawer stays open.
+    await user.click(unmaskToggle);
     expect(within(unmaskSection).getByLabelText(/business reason/i)).toBeInTheDocument();
 
     await user.keyboard('{Escape}');
     expect(within(unmaskSection).queryByLabelText(/business reason/i)).not.toBeInTheDocument();
-    expect(screen.getByRole('complementary', { name: /column preview/i })).toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: /column preview/i })).toBeInTheDocument();
+    expect(unmaskToggle).toHaveFocus();
 
     // Second Escape closes drawer and restores focus to the Preview mrn button.
     await user.keyboard('{Escape}');
-    expect(
-      screen.queryByRole('complementary', { name: /column preview/i }),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: /column preview/i })).not.toBeInTheDocument();
     expect(previewMrnButton).toHaveFocus();
 
     // Reopen drawer, wait for data, then simulate a server error on next edit -> stale data is cleared.
     await user.click(previewMrnButton);
-    const reopened = await screen.findByRole('complementary', { name: /column preview/i });
+    const reopened = await screen.findByRole('dialog', { name: /column preview/i });
     expect(await within(reopened).findByTestId('column-preview-table')).toBeInTheDocument();
 
     server.use(
@@ -1503,7 +1526,9 @@ describe('PolicyEditorScreen', () => {
 
     const userId = '00000000-0000-4000-8001-000000000002';
     const policyId = '00000000-0000-4000-8008-000000000001';
-    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('UNDO01');
+    await waitFor(() => {
+      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('UNDO01');
+    });
 
     await user.click(screen.getByRole('button', { name: /discard draft/i }));
     expect(screen.queryByText(/exclude when facility_code = 'UNDO01'/i)).not.toBeInTheDocument();
@@ -1604,10 +1629,20 @@ describe('PolicyEditorScreen', () => {
     expect(
       await screen.findByRole('heading', { name: 'Clinical De-ID Analytics Clone' }),
     ).toBeInTheDocument();
+    // Lifted confirmation banner stays visible after switching to the newly cloned policy.
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+      'Cloned policy "Clinical De-ID Analytics Clone" with draft v1 rules.',
+    );
     // Clone starts as draft v1 (not approved) with copied rules.
     expect(await screen.findByText('v1')).toBeInTheDocument();
     expect(screen.getByText(/^draft$/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /submit v1 for approval/i })).toBeEnabled();
+
+    // Clicking another policy in the sidebar clears the screen-level banner.
+    const sidebar = screen.getByRole('complementary', { name: /^policies$/i });
+    await user.click(within(sidebar).getByRole('button', { name: /lower-env clinical de-id/i }));
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent('');
   });
 
   it('edits policy metadata inline and hides structural bindings when versions exist', async () => {
@@ -1673,9 +1708,14 @@ describe('PolicyEditorScreen', () => {
         within(sidebar).queryByRole('button', { name: /analytics prod export/i }),
       ).not.toBeInTheDocument();
     });
+    // Lifted archive confirmation banner remains visible after switching away from the archived policy.
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+      'Archived policy "Analytics Prod Export".',
+    );
 
     // 3. Toggle "Show archived" to reveal Legacy Billing Masking and Analytics Prod Export.
     await user.click(within(sidebar).getByRole('switch', { name: /show archived/i }));
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent('');
     const legacyBtn = await within(sidebar).findByRole('button', {
       name: /legacy billing masking/i,
     });
@@ -1694,5 +1734,644 @@ describe('PolicyEditorScreen', () => {
       await screen.findByText(/restored policy "Legacy Billing Masking"/i),
     ).toBeInTheDocument();
     expect(screen.queryByText(/this policy is archived and read-only/i)).not.toBeInTheDocument();
+  });
+
+  it('shows drawer unsaved-changes notice and restores prior dirty draft via inline undo after version restore, while clean restore shows no undo banner', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const userId = '00000000-0000-4000-8001-000000000002';
+    const policyId = '00000000-0000-4000-8008-000000000001';
+
+    // 1. Clean editor: Version History drawer hides unsaved-changes notice and Restore shows no undo banner.
+    await user.click(screen.getByRole('button', { name: /version history/i }));
+    const cleanDrawer = await screen.findByRole('dialog', { name: /version history/i });
+    await within(cleanDrawer).findByTestId('version-history-item-v2');
+    expect(
+      within(cleanDrawer).queryByTestId('version-history-unsaved-notice'),
+    ).not.toBeInTheDocument();
+    await user.click(within(cleanDrawer).getByRole('button', { name: /restore v2 as draft/i }));
+
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+      /restored v2 as an unsaved draft/i,
+    );
+
+    // 2. Dirty editor: edit entity type, reopen drawer -> notice appears in sticky footer.
+    const entityType = screen.getByLabelText(/entity type/i);
+    await user.clear(entityType);
+    await user.type(entityType, 'dirty_restore_entity');
+    await waitFor(() => {
+      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('dirty_restore_entity');
+    });
+
+    await user.click(screen.getByRole('button', { name: /version history/i }));
+    const dirtyDrawer = await screen.findByRole('dialog', { name: /version history/i });
+    await within(dirtyDrawer).findByTestId('version-history-item-v2');
+    const notice = within(dirtyDrawer).getByTestId('version-history-unsaved-notice');
+    expect(notice).toHaveAttribute('role', 'note');
+    expect(notice).toHaveTextContent(/unsaved draft changes exist/i);
+
+    // Restore v2 -> replaces draft and shows inline amber Undo banner.
+    await user.click(within(dirtyDrawer).getByRole('button', { name: /restore v2 as draft/i }));
+    expect(screen.queryByRole('dialog', { name: /version history/i })).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('patient');
+
+    const undoBanner = screen.getByTestId('policy-undo-banner');
+    expect(undoBanner).toHaveTextContent(
+      /restored v2 as an unsaved draft\. your previous unsaved edits can be restored\./i,
+    );
+
+    // Click Undo -> restores exact prior draft in UI and sessionStorage, and announces restoration.
+    await user.click(within(undoBanner).getByRole('button', { name: /^undo$/i }));
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('dirty_restore_entity');
+    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('dirty_restore_entity');
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+      /previous unsaved draft restored\./i,
+    );
+  });
+
+  it('shows inline undo banner when importing policy JSON over a dirty draft and skips it when clean', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const userId = '00000000-0000-4000-8001-000000000002';
+    const policyId = '00000000-0000-4000-8008-000000000001';
+    const fileInput = screen.getByTestId<HTMLInputElement>('policy-import-input');
+
+    const makeFile = (entityType: string, filename: string) =>
+      new File(
+        [
+          JSON.stringify({
+            tables: [
+              {
+                schema_name: 'dbo',
+                table_name: 'Patients',
+                entity_type: entityType,
+                entity_key_column: 'patient_id',
+                columns: [
+                  {
+                    column: 'patient_id',
+                    classification: 'public',
+                    action: 'tokenize',
+                    key_name: 'patient-token-key',
+                  },
+                ],
+                rows: [],
+              },
+            ],
+          }),
+        ],
+        filename,
+        { type: 'application/json' },
+      );
+
+    // 1. Clean import shows no undo banner.
+    await user.upload(fileInput, makeFile('clean_imported_entity', 'clean-import.json'));
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('clean_imported_entity');
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+
+    // 2. Editor is now dirty; importing another JSON file shows undo banner naming the file.
+    await user.upload(fileInput, makeFile('second_imported_entity', 'override-rules.json'));
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('second_imported_entity');
+    await waitFor(() => {
+      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('second_imported_entity');
+    });
+
+    const undoBanner = screen.getByTestId('policy-undo-banner');
+    expect(undoBanner).toHaveTextContent(
+      /imported 1 table from override-rules\.json as an unsaved draft/i,
+    );
+
+    // 3. Clicking Undo restores the prior dirty draft in UI and sessionStorage.
+    await user.click(within(undoBanner).getByRole('button', { name: /^undo$/i }));
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('clean_imported_entity');
+    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('clean_imported_entity');
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+      /previous unsaved draft restored\./i,
+    );
+  });
+
+  it('restores local draft and conflict banner when undoing conflict Reload', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    expect(await screen.findByLabelText(/live sync status: connected/i)).toBeInTheDocument();
+
+    const userId = '00000000-0000-4000-8001-000000000002';
+    const policyId = '00000000-0000-4000-8008-000000000001';
+
+    // Steward edits local draft based on v3.
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'CONFLICT_UNDO'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+    expect(screen.getByText(/exclude when facility_code = 'CONFLICT_UNDO'/i)).toBeInTheDocument();
+
+    // Another user saves v4 via API and broadcasts policy_version_created.
+    const adminSession = issueMockSession('casey.admin');
+    const exportRes = await fetch(`${API_BASE}/policies/${policyId}/export?version=3`, {
+      headers: { Authorization: `Bearer ${adminSession.accessToken}` },
+    });
+    const exported = (await exportRes.json()) as {
+      version: { definition: { tables: unknown[] } };
+    };
+    const createRes = await fetch(`${API_BASE}/policies/${policyId}/versions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${adminSession.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ definition: exported.version.definition }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as { id: string; version: number };
+
+    const adminUser = MOCK_USERS.find((u) => u.username === 'casey.admin')!;
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000889',
+          seq: 101,
+          occurred_at: '2026-12-13T10:05:00Z',
+          kind: 'policy_version_created',
+          screen: 'policies',
+          actor_id: adminUser.id,
+          actor_username: adminUser.username,
+          actor_role: 'admin',
+          resource_kind: 'policy_version',
+          resource_id: created.id,
+          parent_id: policyId,
+          summary: 'casey.admin saved draft Lower-Env Clinical De-ID v4',
+          affected_user_ids: null,
+          severity: 'info',
+        },
+      });
+    });
+
+    const conflictBanner = await screen.findByTestId('policy-conflict-banner');
+    await user.click(within(conflictBanner).getByRole('button', { name: /reload v4/i }));
+
+    // Reloading clears the local draft and conflict banner, and shows the inline Undo banner.
+    expect(screen.queryByTestId('policy-conflict-banner')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/exclude when facility_code = 'CONFLICT_UNDO'/i),
+    ).not.toBeInTheDocument();
+    expect(loadPolicyDraft(userId, policyId)).toBeNull();
+
+    const undoBanner = screen.getByTestId('policy-undo-banner');
+    expect(undoBanner).toHaveTextContent(
+      /reloaded v4\. your previous unsaved edits can be restored\./i,
+    );
+
+    // Clicking Undo restores the local draft, sessionStorage entry, and conflict banner.
+    await user.click(within(undoBanner).getByRole('button', { name: /^undo$/i }));
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+    expect(screen.getByText(/exclude when facility_code = 'CONFLICT_UNDO'/i)).toBeInTheDocument();
+    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('CONFLICT_UNDO');
+    expect(screen.getByTestId('policy-conflict-banner')).toBeInTheDocument();
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+      /previous unsaved draft restored\./i,
+    );
+  });
+
+  it('keeps whole-policy replacement undo banner visible for 15 seconds before auto-expiring', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const entityType = screen.getByLabelText(/entity type/i);
+    await user.clear(entityType);
+    await user.type(entityType, 'timer_check_entity');
+
+    await user.click(screen.getByRole('button', { name: /version history/i }));
+    const drawer = await screen.findByRole('dialog', { name: /version history/i });
+    await within(drawer).findByTestId('version-history-item-v2');
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await user.click(within(drawer).getByRole('button', { name: /restore v2 as draft/i }));
+      expect(screen.getByTestId('policy-undo-banner')).toBeInTheDocument();
+
+      // Still visible after 11 seconds (longer than the 10-second discard/row-rule window).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(11_000);
+      });
+      expect(screen.getByTestId('policy-undo-banner')).toBeInTheDocument();
+
+      // Expires after 15 seconds total.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_200);
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('refreshes the policy list and latest version when Show archived is enabled', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    const sidebar = screen.getByRole('complementary', { name: /^policies$/i });
+
+    // Enable Show archived so PolicyEditorScreen reads ['policies', 'include-archived'].
+    await user.click(within(sidebar).getByRole('switch', { name: /show archived/i }));
+    await within(sidebar).findByRole('button', { name: /legacy billing masking/i });
+
+    // 1. Create a new policy and verify it appears in the Show archived list.
+    await user.click(within(sidebar).getByRole('button', { name: /new policy/i }));
+    await user.type(within(sidebar).getByLabelText(/^name$/i), 'Archived Mode New Policy');
+    await user.click(within(sidebar).getByRole('button', { name: /^create policy$/i }));
+
+    expect(
+      await within(sidebar).findByRole('button', { name: /archived mode new policy/i }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: 'Archived Mode New Policy' }),
+    ).toBeInTheDocument();
+
+    // 2. Switch to Lower-Env Clinical De-ID (v3), make an edit, save as v4, and verify
+    //    the Show archived cache updates policy.latest_version to v4.
+    await user.click(within(sidebar).getByRole('button', { name: /lower-env clinical de-id/i }));
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    const entityType = await screen.findByLabelText(/entity type/i);
+    await user.clear(entityType);
+    await user.type(entityType, 'clinical_patient');
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+
+    expect(await screen.findByText(/saved as draft v4\./i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        within(sidebar).getByRole('button', { name: /lower-env clinical de-id/i }),
+      ).toHaveTextContent(/v4/);
+    });
+    expect(screen.getByRole('button', { name: /submit v4 for approval/i })).toBeEnabled();
+  });
+
+  it('skips diffPolicyDefinitions while the baseline diff panel is collapsed and computes it when expanded', async () => {
+    const user = userEvent.setup();
+    const diffSpy = vi.spyOn(policyDiff, 'diffPolicyDefinitions');
+    try {
+      renderAppAs('alex.steward', 'policies');
+      await screen.findByText('v3');
+      const entityType = await screen.findByLabelText(/entity type/i);
+
+      diffSpy.mockClear();
+
+      // Edits while collapsed must not invoke diffPolicyDefinitions.
+      fireEvent.change(entityType, { target: { value: 'patient_collapsed_1' } });
+      fireEvent.change(entityType, { target: { value: 'patient_collapsed_2' } });
+      expect(diffSpy).toHaveBeenCalledTimes(0);
+
+      // Collapsed compare button omits the numeric diff count badge.
+      const compareBtn = screen.getByRole('button', { name: /compare vs approved v2/i });
+      expect(compareBtn).toHaveAttribute('aria-expanded', 'false');
+      expect(compareBtn).toHaveTextContent(/^Compare vs approved v2$/);
+
+      // Expanding computes baselineDiff and renders PolicyDiffTable with the latest edits.
+      await user.click(compareBtn);
+      expect(compareBtn).toHaveAttribute('aria-expanded', 'true');
+      expect(diffSpy).toHaveBeenCalled();
+
+      const diffPanel = screen.getByTestId('policy-baseline-diff');
+      expect(diffPanel).toHaveTextContent(/patient_collapsed_2/i);
+      expect(diffPanel).toHaveTextContent(/column zip_code/i);
+
+      // Collapsing again resumes skipping diffPolicyDefinitions on subsequent edits.
+      await user.click(compareBtn);
+      expect(compareBtn).toHaveAttribute('aria-expanded', 'false');
+      diffSpy.mockClear();
+
+      fireEvent.change(entityType, { target: { value: 'patient_collapsed_3' } });
+      expect(diffSpy).toHaveBeenCalledTimes(0);
+    } finally {
+      diffSpy.mockRestore();
+    }
+  });
+
+  it('debounces rapid draft saves and flushes pending writes on beforeunload, pagehide, and unmount', async () => {
+    const userId = '00000000-0000-4000-8001-000000000002';
+    const policyId = '00000000-0000-4000-8008-000000000001';
+    const saveSpy = vi.spyOn(policyDraftStorage, 'savePolicyDraft');
+    try {
+      const view = renderAppAs('alex.steward', 'policies');
+      await screen.findByText('v3');
+      const entityType = await screen.findByLabelText(/entity type/i);
+
+      saveSpy.mockClear();
+
+      // 1. Typing 10 rapid characters batches into a single debounced savePolicyDraft call.
+      for (let i = 1; i <= 10; i += 1) {
+        fireEvent.change(entityType, { target: { value: `rapid_${'x'.repeat(i)}` } });
+      }
+      expect(saveSpy).toHaveBeenCalledTimes(0);
+
+      await waitFor(
+        () => {
+          expect(saveSpy).toHaveBeenCalledTimes(1);
+        },
+        { timeout: POLICY_DRAFT_SAVE_DEBOUNCE_MS + 1000 },
+      );
+      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('rapid_xxxxxxxxxx');
+
+      // 2. Pending write flushes synchronously on beforeunload (and pagehide does not double-write).
+      saveSpy.mockClear();
+      fireEvent.change(entityType, { target: { value: 'flush_beforeunload' } });
+      expect(saveSpy).toHaveBeenCalledTimes(0);
+      act(() => {
+        window.dispatchEvent(new Event('beforeunload'));
+      });
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('flush_beforeunload');
+      act(() => {
+        window.dispatchEvent(new Event('pagehide'));
+      });
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+
+      // 3. Pending write flushes synchronously on pagehide when beforeunload did not run.
+      saveSpy.mockClear();
+      fireEvent.change(entityType, { target: { value: 'flush_pagehide' } });
+      expect(saveSpy).toHaveBeenCalledTimes(0);
+      act(() => {
+        window.dispatchEvent(new Event('pagehide'));
+      });
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('flush_pagehide');
+
+      // 4. Discarding a draft cancels any pending debounced write so storage stays empty.
+      saveSpy.mockClear();
+      fireEvent.change(entityType, { target: { value: 'will_be_discarded' } });
+      expect(saveSpy).toHaveBeenCalledTimes(0);
+      fireEvent.click(screen.getByRole('button', { name: /discard draft/i }));
+      expect(loadPolicyDraft(userId, policyId)).toBeNull();
+      await new Promise((resolve) => {
+        window.setTimeout(resolve, POLICY_DRAFT_SAVE_DEBOUNCE_MS + 80);
+      });
+      expect(saveSpy).toHaveBeenCalledTimes(0);
+      expect(loadPolicyDraft(userId, policyId)).toBeNull();
+
+      // 5. Pending write flushes synchronously on unmount (e.g. switching policies / navigating away).
+      saveSpy.mockClear();
+      fireEvent.change(entityType, { target: { value: 'flush_on_unmount' } });
+      expect(saveSpy).toHaveBeenCalledTimes(0);
+      view.unmount();
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('flush_on_unmount');
+    } finally {
+      saveSpy.mockRestore();
+    }
+  });
+
+  it('short-circuits selection pruning when selectedColumns is empty and preserves pruning when non-empty', async () => {
+    const buildRowsSpy = vi.spyOn(policyColumnRows, 'buildColumnRows');
+    const filterRowsSpy = vi.spyOn(policyColumnRows, 'filterColumnRows');
+    try {
+      renderAppAs('alex.steward', 'policies');
+      await screen.findByText('v3');
+      const allowSsn = await screen.findByRole('checkbox', { name: /^allow column ssn$/i });
+      const filterInput = screen.getByLabelText(/filter columns/i);
+
+      // 1. Column edit with selectedColumns.size === 0 runs buildColumnRows/filterColumnRows once (memoized render only).
+      buildRowsSpy.mockClear();
+      filterRowsSpy.mockClear();
+      fireEvent.click(allowSsn);
+      expect(buildRowsSpy).toHaveBeenCalledTimes(1);
+      expect(filterRowsSpy).toHaveBeenCalledTimes(1);
+
+      // 2. Filter edit with selectedColumns.size === 0 runs filterColumnRows once (memoized render only) and buildColumnRows 0 times.
+      buildRowsSpy.mockClear();
+      filterRowsSpy.mockClear();
+      fireEvent.change(filterInput, { target: { value: 'zip' } });
+      expect(buildRowsSpy).toHaveBeenCalledTimes(0);
+      expect(filterRowsSpy).toHaveBeenCalledTimes(1);
+
+      // 3. When selectedColumns.size > 0, filtering out a selected column still prunes it.
+      fireEvent.change(filterInput, { target: { value: '' } });
+      const selectZip = screen.getByRole('checkbox', { name: /^select column zip_code$/i });
+      fireEvent.click(selectZip);
+      expect(selectZip).toBeChecked();
+
+      filterRowsSpy.mockClear();
+      fireEvent.change(filterInput, { target: { value: 'mrn' } });
+      expect(filterRowsSpy).toHaveBeenCalledTimes(2);
+      // Clearing the filter confirms zip_code was pruned from selectedColumns.
+      fireEvent.change(filterInput, { target: { value: '' } });
+      expect(screen.getByRole('checkbox', { name: /^select column zip_code$/i })).not.toBeChecked();
+    } finally {
+      buildRowsSpy.mockRestore();
+      filterRowsSpy.mockRestore();
+    }
+  });
+
+  it('filters the Policy Editor table sidebar case-insensitively while preserving checkboxes and drift badges', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    await within(tableList).findByRole('checkbox', {
+      name: /include table registry\.WideClinicalRegistry/i,
+    });
+
+    const tableSearch = within(tableList).getByLabelText(/filter tables/i);
+    const matchCount = within(tableList).getByTestId('policy-table-match-count');
+    expect(matchCount).toHaveTextContent(/showing 4 of 4 tables/i);
+
+    // Filter by schema name case-insensitively.
+    await user.type(tableSearch, 'REGISTRY');
+    expect(matchCount).toHaveTextContent(/showing 1 of 4 tables/i);
+    expect(
+      within(tableList).getByRole('checkbox', {
+        name: /include table registry\.WideClinicalRegistry/i,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(tableList).queryByRole('button', { name: 'dbo.Patients' }),
+    ).not.toBeInTheDocument();
+
+    // Filter by table name preserving checked state and drift badge on dbo.Patients.
+    await user.clear(tableSearch);
+    await user.type(tableSearch, 'patients');
+    expect(matchCount).toHaveTextContent(/showing 1 of 4 tables/i);
+    const patientsCb = within(tableList).getByRole('checkbox', {
+      name: /include table dbo\.Patients/i,
+    });
+    expect(patientsCb).toBeChecked();
+    expect(within(tableList).getByTitle(/unresolved schema change/i)).toBeInTheDocument();
+
+    // Non-matching query shows empty message.
+    await user.clear(tableSearch);
+    await user.type(tableSearch, 'nonexistent_table');
+    expect(matchCount).toHaveTextContent(/showing 0 of 4 tables/i);
+    expect(within(tableList).getByText(/no tables match/i)).toBeInTheDocument();
+  });
+
+  it('supports All Columns cross-table bulk actions, multi-table undo, selection pruning, and single-request save', async () => {
+    const user = userEvent.setup();
+    const savedBodies: unknown[] = [];
+    server.use(
+      http.post(`${API_BASE}/policies/:id/versions`, async ({ request }) => {
+        const body = await request.json();
+        savedBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000999',
+            policy_id: '00000000-0000-4000-8008-000000000001',
+            version: 4,
+            state: 'draft',
+            definition: body,
+            created_by: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-12-21T12:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    await within(tableList).findByRole('checkbox', { name: /include table dbo\.Encounters/i });
+
+    // Switch to All Columns mode.
+    const allColumnsBtn = within(tableList).getByRole('button', { name: /^all columns$/i });
+    await user.click(allColumnsBtn);
+    expect(allColumnsBtn).toHaveAttribute('aria-pressed', 'true');
+
+    const grid = screen.getByTestId('policy-all-columns-grid');
+    expect(within(grid).getByRole('columnheader', { name: 'Table' })).toBeInTheDocument();
+    expect(within(grid).getByRole('columnheader', { name: 'Column' })).toBeInTheDocument();
+    expect(within(grid).getByRole('columnheader', { name: 'Classification' })).toBeInTheDocument();
+    expect(within(grid).getByRole('columnheader', { name: 'Action' })).toBeInTheDocument();
+    expect(within(grid).getByRole('columnheader', { name: 'Key name' })).toBeInTheDocument();
+
+    // Filter by column name "patient_id" and Included tables only.
+    const colFilter = screen.getByLabelText(/^filter columns$/i);
+    await user.type(colFilter, 'patient_id');
+    await user.click(screen.getByLabelText(/included tables only/i));
+
+    expect(screen.getByTestId('policy-all-columns-match-count')).toHaveTextContent(
+      /showing 2 matching columns/i,
+    );
+
+    // Select all visible (dbo.Patients.patient_id and dbo.Encounters.patient_id).
+    const selectAllCb = within(grid).getByRole('checkbox', { name: /select all visible columns/i });
+    await user.click(selectAllCb);
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    expect(within(bulkBar).getByText('2 selected')).toBeInTheDocument();
+
+    // Filter by table name narrows visible rows and prunes hidden selection.
+    const tableFilter = screen.getByLabelText(/filter by table name/i);
+    await user.type(tableFilter, 'Encounters');
+    expect(within(bulkBar).getByText('1 selected')).toBeInTheDocument();
+    await user.clear(tableFilter);
+    // Re-select both visible rows across dbo.Patients and dbo.Encounters.
+    await user.click(selectAllCb);
+    expect(within(bulkBar).getByText('2 selected')).toBeInTheDocument();
+
+    // Apply bulk action = redact across both tables in one mutation.
+    await user.selectOptions(within(bulkBar).getByLabelText(/bulk action/i), 'redact');
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+
+    // Both rows update to redact and multi-table Undo banner appears.
+    expect(within(grid).getByLabelText('Action for dbo.Patients.patient_id')).toHaveValue('redact');
+    expect(within(grid).getByLabelText('Action for dbo.Encounters.patient_id')).toHaveValue(
+      'redact',
+    );
+    const undoBanner = screen.getByTestId('policy-undo-banner');
+    expect(undoBanner).toHaveTextContent(/updated 2 columns across 2 tables/i);
+
+    // Clicking Undo reverts both tables cleanly.
+    await user.click(within(undoBanner).getByRole('button', { name: /^undo$/i }));
+    expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
+    expect(within(grid).getByLabelText('Action for dbo.Patients.patient_id')).not.toHaveValue(
+      'redact',
+    );
+    expect(within(grid).getByLabelText('Action for dbo.Encounters.patient_id')).not.toHaveValue(
+      'redact',
+    );
+
+    // Apply bulk action = tokenize + key name across both tables and save in one POST request.
+    await user.selectOptions(within(bulkBar).getByLabelText(/bulk action/i), 'tokenize');
+    await user.type(within(bulkBar).getByLabelText(/bulk key name/i), 'shared-patient-key');
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+    expect(within(grid).getByLabelText('Action for dbo.Patients.patient_id')).toHaveValue(
+      'tokenize',
+    );
+    expect(within(grid).getByLabelText('Action for dbo.Encounters.patient_id')).toHaveValue(
+      'tokenize',
+    );
+
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+    expect(await screen.findByText(/saved as draft v4\./i)).toBeInTheDocument();
+
+    expect(savedBodies).toHaveLength(1);
+    const savedPayload = savedBodies[0] as {
+      definition: {
+        tables: Array<{
+          schema_name: string;
+          table_name: string;
+          columns: Array<{ column: string; action: string; key_name?: string | null }>;
+        }>;
+      };
+    };
+    const savedPatients = savedPayload.definition.tables.find(
+      (t) => t.schema_name === 'dbo' && t.table_name === 'Patients',
+    );
+    const savedEncounters = savedPayload.definition.tables.find(
+      (t) => t.schema_name === 'dbo' && t.table_name === 'Encounters',
+    );
+    expect(savedPatients?.columns.find((c) => c.column === 'patient_id')).toMatchObject({
+      action: 'tokenize',
+      key_name: 'shared-patient-key',
+    });
+    expect(savedEncounters?.columns.find((c) => c.column === 'patient_id')).toMatchObject({
+      action: 'tokenize',
+      key_name: 'shared-patient-key',
+    });
+  });
+
+  it('keeps excluded tables out of scope by default in All Columns bulk actions unless Auto-include is enabled', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    const featureKeysCb = await within(tableList).findByRole('checkbox', {
+      name: /include table dbo\.FeatureKeys/i,
+    });
+    expect(featureKeysCb).not.toBeChecked();
+
+    await user.click(within(tableList).getByRole('button', { name: /^all columns$/i }));
+    const grid = screen.getByTestId('policy-all-columns-grid');
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+
+    // Filter to the excluded table dbo.FeatureKeys.
+    await user.type(screen.getByLabelText(/filter by table name/i), 'FeatureKeys');
+    await user.click(within(grid).getByRole('checkbox', { name: /select all visible columns/i }));
+
+    // Guardrail note warns that excluded-table columns will be skipped by default.
+    expect(screen.getByTestId('excluded-tables-guardrail-note')).toBeInTheDocument();
+
+    // Clicking Bulk Allow without Auto-include leaves dbo.FeatureKeys excluded.
+    await user.click(within(bulkBar).getByRole('button', { name: /^allow$/i }));
+    expect(featureKeysCb).not.toBeChecked();
+
+    // Enabling Auto-include excluded tables allows Bulk Allow to include the table and its columns.
+    await user.click(within(bulkBar).getByLabelText(/auto-include excluded tables/i));
+    expect(screen.queryByTestId('excluded-tables-guardrail-note')).not.toBeInTheDocument();
+    await user.click(within(bulkBar).getByRole('button', { name: /^allow$/i }));
+    expect(featureKeysCb).toBeChecked();
   });
 });

@@ -13,11 +13,13 @@ use uuid::Uuid;
 use crate::audit::AuditEvent;
 use crate::auth::{Argon2Limiter, AuthUser, ZeroizingSecret};
 use crate::error::{Result, ServerError};
+use crate::events::RealtimeEventRouteContext;
 use crate::models::{
     AbortRunRequest, AffectedPolicyRef, ApiTokenSummary, ApprovalDecisionRequest,
-    ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse, CatalogColumnDto,
-    CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
-    ClassificationRulePackRecord, ClassificationSuggestion, ClonePolicyRequest, ColumnAction,
+    ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse,
+    BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, CatalogColumnDto, CatalogResponse,
+    CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
+    ClassificationSuggestion, ClonePipelineRequest, ClonePolicyRequest, ColumnAction,
     CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
     CompletePartitionRequest, CompleteProbeJobRequest, ComplianceReport, Connection,
     ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
@@ -30,19 +32,20 @@ use crate::models::{
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob, LeasedProbeJob, LineageEdge,
     LogoutResponse, NotificationChannel, NotificationDelivery, Permission, PermissionOverride,
-    Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
-    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobTargetSpec, ProbeStepResult,
-    ReportProbeProgressRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition, RunStatus,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest,
-    UserProfile,
+    Pipeline, PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyDefinition,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
+    ProbeStepResult, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
+    Run, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
+use crate::notifications::ResolvedEventScope;
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
 const MAX_SQL_IDENT_LEN: usize = 128;
@@ -66,6 +69,276 @@ const FORBIDDEN_CONFIG_CREDENTIAL_TOKENS: &[&str] = &[
     "api_key",
     "connection_string",
 ];
+
+/// Explicit allow-list of secret `purpose` tags permitted for source connections, target sinks,
+/// and worker probe credential unwrapping (ADR 0008).
+///
+/// Non-credential purposes (such as `"tokenization"`, `"date_shift"`, `"fake_seed"`,
+/// `"webhook_signing"`, `"audit_signing"`, `"token_signing"`, and `"credential_kem"`) are strictly
+/// rejected so callers cannot attach de-identification or signing keys to outbound probes.
+pub const ALLOWED_CREDENTIAL_SECRET_PURPOSES: &[&str] = &[
+    "connection_credential",
+    "sink_credential",
+    "backup_cert",
+    "connection_auth",
+];
+
+/// Returns `true` if `purpose` is in [`ALLOWED_CREDENTIAL_SECRET_PURPOSES`].
+#[must_use]
+pub fn is_allowed_credential_secret_purpose(purpose: &str) -> bool {
+    let trimmed = purpose.trim();
+    ALLOWED_CREDENTIAL_SECRET_PURPOSES.contains(&trimmed)
+}
+
+/// Canonical endpoint identity binding a credential secret to an authorized connector target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretTargetBinding {
+    /// Whether the target is a source connection or a target sink.
+    pub target_kind: ProbeJobTargetKind,
+    /// Canonical lowercase connector kind (for example `"postgres"`, `"mssql-bak"`,
+    /// `"clickhouse"`, `"iceberg"`).
+    pub connector_kind: String,
+    /// Primary normalized endpoint host or storage authority (including cloud account/region
+    /// qualifiers when they govern the worker's outbound destination).
+    pub primary_target: String,
+    /// Optional secondary endpoint host (for example `mssql-bak` `endpoint`/`endpoint_url` or
+    /// Iceberg `catalog_url`/`catalog_uri`).
+    pub secondary_target: Option<String>,
+    /// Optional custom object-store endpoint host (`endpoint`/`endpoint_url`) for storage-backed
+    /// targets such as `mssql-bak` and `iceberg`.
+    pub storage_endpoint: Option<String>,
+}
+
+fn normalize_binding_host(host: &str) -> String {
+    host.trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn normalize_http_target_host(raw: &str) -> Option<String> {
+    let (host, _port) = crate::probes::parse_http_host_port(raw)?;
+    let normalized = normalize_binding_host(&host);
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn normalize_uri_target(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(host) = normalize_http_target_host(trimmed) {
+        return Some(format!("http-host:{host}"));
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let scheme_lower = scheme.to_ascii_lowercase();
+        if scheme_lower == "file" {
+            return Some(format!("file:{}", rest.trim_end_matches('/')));
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+        if authority.is_empty() {
+            return None;
+        }
+        return Some(format!(
+            "{scheme_lower}://{}",
+            authority.to_ascii_lowercase()
+        ));
+    }
+    Some(format!("local:{}", trimmed.trim_end_matches('/')))
+}
+
+fn config_trimmed_str<'a>(config: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    config
+        .as_object()
+        .and_then(|obj| obj.get(key))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Resolve an optional HTTP(S) target host across alias keys (ordered by worker precedence).
+///
+/// Returns:
+/// - `Some(None)` if none of `keys` is configured;
+/// - `Some(Some(host))` if all configured keys parse to the exact same normalized host;
+/// - `None` (fail closed) if any configured key is malformed or if two alias keys disagree.
+fn resolve_consistent_http_host(
+    config: &serde_json::Value,
+    keys: &[&str],
+) -> Option<Option<String>> {
+    let mut resolved: Option<String> = None;
+    for &key in keys {
+        if let Some(raw) = config_trimmed_str(config, key) {
+            let host = normalize_http_target_host(raw)?;
+            match &resolved {
+                Some(prev) if prev != &host => return None,
+                None => resolved = Some(host),
+                Some(_) => {}
+            }
+        }
+    }
+    Some(resolved)
+}
+
+/// Resolve a required URI/location target across alias keys (ordered by worker precedence),
+/// failing closed if none is present, any is invalid, or multiple alias keys disagree.
+fn resolve_consistent_uri_target(config: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    let mut resolved: Option<String> = None;
+    for &key in keys {
+        if let Some(raw) = config_trimmed_str(config, key) {
+            let target = normalize_uri_target(raw)?;
+            match &resolved {
+                Some(prev) if prev != &target => return None,
+                None => resolved = Some(target),
+                Some(_) => {}
+            }
+        }
+    }
+    resolved
+}
+
+/// Qualify an object-store URI target with cloud-provider host qualifiers (`region` for S3,
+/// `account_name` for Azure Blob) that influence the worker's resolved outbound host.
+fn qualify_object_store_target(base_target: String, config: &serde_json::Value) -> String {
+    if base_target.starts_with("s3://") || base_target.starts_with("s3a://") {
+        let region = config_trimmed_str(config, "region")
+            .unwrap_or("us-east-1")
+            .to_ascii_lowercase();
+        format!("{base_target}|region={region}")
+    } else if base_target.starts_with("az://")
+        || base_target.starts_with("abfs://")
+        || base_target.starts_with("abfss://")
+    {
+        let account = config_trimmed_str(config, "account_name")
+            .unwrap_or("storageaccount")
+            .to_ascii_lowercase();
+        format!("{base_target}|account={account}")
+    } else {
+        base_target
+    }
+}
+
+/// Extract the canonical [`SecretTargetBinding`] for a connection or sink configuration.
+///
+/// Matches the exact target-key precedence used by `unbak-worker` probes (`url`/`endpoint`,
+/// `catalog_url`/`catalog_uri`, `uri`/`backup_uri`/`backup_path`/`path`, `endpoint`/`endpoint_url`,
+/// `account_name`, `region`) and fails closed (`None`) whenever required target fields are missing,
+/// malformed, or disagree across alias keys.
+#[must_use]
+pub fn extract_secret_target_binding(
+    target_kind: ProbeJobTargetKind,
+    connector_kind: &str,
+    object_store_url: Option<&str>,
+    config: &serde_json::Value,
+) -> Option<SecretTargetBinding> {
+    let kind = connector_kind.trim().to_ascii_lowercase();
+    match (target_kind, kind.as_str()) {
+        (ProbeJobTargetKind::Connection, "postgres") => {
+            let host = config_trimmed_str(config, "host").map(normalize_binding_host)?;
+            if host.is_empty() {
+                return None;
+            }
+            Some(SecretTargetBinding {
+                target_kind,
+                connector_kind: kind,
+                primary_target: host,
+                secondary_target: None,
+                storage_endpoint: None,
+            })
+        }
+        (ProbeJobTargetKind::Connection, "mssql-bak") => {
+            let raw_primary = resolve_consistent_uri_target(
+                config,
+                &["uri", "backup_uri", "backup_path", "path"],
+            )?;
+            let primary_target = qualify_object_store_target(raw_primary, config);
+            let custom_endpoint =
+                resolve_consistent_http_host(config, &["endpoint", "endpoint_url"])?;
+            Some(SecretTargetBinding {
+                target_kind,
+                connector_kind: kind,
+                primary_target,
+                secondary_target: custom_endpoint.clone(),
+                storage_endpoint: custom_endpoint,
+            })
+        }
+        (ProbeJobTargetKind::Sink, "clickhouse") => {
+            let primary_target = resolve_consistent_http_host(config, &["url", "endpoint"])??;
+            Some(SecretTargetBinding {
+                target_kind,
+                connector_kind: kind,
+                primary_target,
+                secondary_target: None,
+                storage_endpoint: None,
+            })
+        }
+        (ProbeJobTargetKind::Sink, "iceberg") => {
+            let warehouse = object_store_url.map(str::trim).filter(|s| !s.is_empty())?;
+            let raw_primary = normalize_uri_target(warehouse)?;
+            let primary_target = qualify_object_store_target(raw_primary, config);
+            let secondary_target =
+                resolve_consistent_http_host(config, &["catalog_url", "catalog_uri"])?;
+            let storage_endpoint =
+                resolve_consistent_http_host(config, &["endpoint", "endpoint_url"])?;
+            Some(SecretTargetBinding {
+                target_kind,
+                connector_kind: kind,
+                primary_target,
+                secondary_target,
+                storage_endpoint,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` if a connection or sink update changes the connector kind, target host, or any
+/// target-directing field (`host`, `url`, `endpoint`, `endpoint_url`, `catalog_url`,
+/// `catalog_uri`, `uri`, `backup_uri`, `backup_path`, `path`, `account_name`, `region`,
+/// `object_store_url`).
+#[must_use]
+pub fn target_endpoint_changed(
+    target_kind: ProbeJobTargetKind,
+    existing_kind: &str,
+    existing_url: Option<&str>,
+    existing_config: &serde_json::Value,
+    next_kind: &str,
+    next_url: Option<&str>,
+    next_config: &serde_json::Value,
+) -> bool {
+    if !existing_kind.trim().eq_ignore_ascii_case(next_kind.trim()) {
+        return true;
+    }
+    if existing_url.map(str::trim) != next_url.map(str::trim) {
+        return true;
+    }
+    for key in [
+        "host",
+        "url",
+        "endpoint",
+        "endpoint_url",
+        "catalog_url",
+        "catalog_uri",
+        "uri",
+        "backup_uri",
+        "backup_path",
+        "path",
+        "account_name",
+        "region",
+    ] {
+        if config_trimmed_str(existing_config, key) != config_trimmed_str(next_config, key) {
+            return true;
+        }
+    }
+    let existing_binding =
+        extract_secret_target_binding(target_kind, existing_kind, existing_url, existing_config);
+    let next_binding = extract_secret_target_binding(target_kind, next_kind, next_url, next_config);
+    existing_binding != next_binding
+}
 
 /// Default number of audit entries returned by `GET /api/audit` when `limit` is omitted.
 pub const DEFAULT_AUDIT_PAGE_LIMIT: usize = 100;
@@ -122,6 +395,15 @@ pub const MAX_NOTIFICATION_CHANNEL_NAME_LEN: usize = 80;
 
 /// Maximum character length of a notification webhook URL.
 pub const MAX_NOTIFICATION_URL_LEN: usize = 2048;
+
+/// Maximum number of explicit pipeline IDs allowed in a notification channel scope filter.
+pub const MAX_NOTIFICATION_SCOPE_PIPELINES: usize = 200;
+
+/// Maximum UTF-8 byte length persisted for a redacted notification request payload preview (4 KiB).
+pub const MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES: usize = 4096;
+
+/// Maximum UTF-8 byte length persisted for a sanitized notification receiver response snippet (1 KiB).
+pub const MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES: usize = 1024;
 
 /// Validate and normalize a notification channel name.
 ///
@@ -212,6 +494,44 @@ pub fn validate_notification_events(
         }
     }
     Ok(deduped)
+}
+
+/// Validate and deduplicate a notification channel's optional `pipeline_ids` scope filter.
+///
+/// An empty list is valid and represents a workspace-wide wildcard.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if more than [`MAX_NOTIFICATION_SCOPE_PIPELINES`] unique
+/// pipeline IDs are supplied.
+pub fn validate_notification_pipeline_ids(pipeline_ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    let mut deduped = Vec::with_capacity(pipeline_ids.len());
+    for &id in pipeline_ids {
+        if !deduped.contains(&id) {
+            deduped.push(id);
+        }
+    }
+    if deduped.len() > MAX_NOTIFICATION_SCOPE_PIPELINES {
+        return Err(ServerError::Validation(format!(
+            "notification channel pipeline scope must have at most {MAX_NOTIFICATION_SCOPE_PIPELINES} pipelines"
+        )));
+    }
+    Ok(deduped)
+}
+
+/// Deduplicate a notification channel's optional `environments` scope filter, preserving order.
+///
+/// An empty list represents a workspace-wide wildcard.
+#[must_use]
+pub fn validate_notification_environments(
+    environments: &[PolicyEnvironment],
+) -> Vec<PolicyEnvironment> {
+    let mut deduped = Vec::with_capacity(environments.len());
+    for &env in environments {
+        if !deduped.contains(&env) {
+            deduped.push(env);
+        }
+    }
+    deduped
 }
 
 /// Validate and normalize a [`CreateApiTokenRequest`] name and expiration duration.
@@ -319,6 +639,15 @@ pub const DEFAULT_RUNS_PAGE_LIMIT: usize = 50;
 /// Maximum number of runs returned by a single `GET /api/runs` page request.
 pub const MAX_RUNS_PAGE_LIMIT: usize = 500;
 
+/// Filter parameters for [`MetadataStore::list_pipelines_filtered`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PipelineListParams {
+    /// Optional case-insensitive substring filter on pipeline name.
+    pub q: Option<String>,
+    /// Optional schedule status filter (`active`, `paused`, or `manual`).
+    pub schedule_status: Option<PipelineScheduleStatus>,
+}
+
 /// Filter and pagination parameters for [`MetadataStore::list_runs`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RunListParams {
@@ -330,6 +659,8 @@ pub struct RunListParams {
     pub limit: Option<usize>,
     /// Zero-based starting offset into the `started_at DESC` run history.
     pub offset: Option<usize>,
+    /// Whether to hydrate full [`RunPartition`] rows on each returned run (default: `true`).
+    pub include_partitions: Option<bool>,
 }
 
 /// Default number of schema changes returned by `GET /api/schema-changes` when `limit` is omitted.
@@ -792,11 +1123,22 @@ pub trait MetadataStore: Send + Sync {
     /// List all pipelines.
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>>;
 
+    /// List pipelines filtered by optional name substring and schedule status.
+    async fn list_pipelines_filtered(&self, params: PipelineListParams) -> Result<Vec<Pipeline>>;
+
     /// Create a pipeline referencing an approved policy version and append an audit entry.
     async fn create_pipeline(
         &self,
         actor: &AuthUser,
         req: CreatePipelineRequest,
+    ) -> Result<Pipeline>;
+
+    /// Clone an existing pipeline with optional overrides and append an audit entry.
+    async fn clone_pipeline(
+        &self,
+        actor: &AuthUser,
+        source_pipeline_id: Uuid,
+        req: ClonePipelineRequest,
     ) -> Result<Pipeline>;
 
     /// Update an existing pipeline when no active run exists and append an audit entry.
@@ -822,6 +1164,13 @@ pub trait MetadataStore: Send + Sync {
         req: UpdatePipelineScheduleRequest,
     ) -> Result<Pipeline>;
 
+    /// Bulk pause or resume scheduled pipelines and append an audit entry for updated records.
+    async fn bulk_update_pipeline_schedule(
+        &self,
+        actor: &AuthUser,
+        req: BulkPipelineScheduleRequest,
+    ) -> Result<BulkPipelineScheduleResponse>;
+
     /// Evaluate all due scheduled pipelines at `now`, enforcing approved-policy governance,
     /// schema-drift gates, and single-active-run overlap protection, and return the recorded
     /// outcomes.
@@ -846,6 +1195,16 @@ pub trait MetadataStore: Send + Sync {
 
     /// Fetch a run with its current partition states.
     async fn get_run(&self, run_id: Uuid) -> Result<Run>;
+
+    /// Resolve pipeline and policy environment notification routing scope for a real-time event
+    /// using direct point lookups and secondary indexes under a single store read lock.
+    async fn resolve_notification_scope(
+        &self,
+        resource_kind: &str,
+        resource_id: &str,
+        parent_id: Option<&str>,
+        route_context: Option<&RealtimeEventRouteContext>,
+    ) -> Result<ResolvedEventScope>;
 
     /// Commit a run once all partitions are completed, generating an immutable compliance report
     /// and appending an audit entry.
@@ -1199,6 +1558,9 @@ pub trait MetadataStore: Send + Sync {
 
     /// Record a completed outbound notification delivery attempt in the bounded recent delivery log.
     async fn record_notification_delivery(&self, delivery: NotificationDelivery) -> Result<()>;
+
+    /// Look up a single recent outbound notification delivery by ID.
+    async fn get_notification_delivery(&self, delivery_id: Uuid) -> Result<NotificationDelivery>;
 
     /// List recent outbound notification deliveries ordered newest-first, optionally filtered by
     /// `channel_id` and bounded by `limit`.
@@ -2017,6 +2379,44 @@ pub fn sanitize_error_detail(raw: &str) -> String {
     truncate_error_detail(&scrubbed_kv, MAX_ERROR_DETAIL_CHARS)
 }
 
+/// Sanitize arbitrary diagnostic text (such as a webhook response body snippet or redacted
+/// payload preview) by stripping control characters, scrubbing credentials/tokens/signatures,
+/// and truncating safely at a UTF-8 character boundary to at most `max_bytes` bytes.
+#[must_use]
+pub fn sanitize_text_bounded_bytes(raw: &str, max_bytes: usize) -> String {
+    let normalized = strip_control_chars(raw);
+    let scrubbed_uris = scrub_uri_credentials(&normalized);
+    let scrubbed_unbak = scrub_unbak_tokens(&scrubbed_uris);
+    let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
+    let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
+    truncate_utf8_bytes(&scrubbed_kv, max_bytes)
+}
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes without splitting a multi-byte character.
+///
+/// When truncation occurs and `max_bytes >= 3`, appends `"..."` within the `max_bytes` budget.
+#[must_use]
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    if max_bytes < 3 {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        return s.get(..end).unwrap_or("").to_owned();
+    }
+    let mut end = max_bytes - 3;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + 3);
+    out.push_str(s.get(..end).unwrap_or(""));
+    out.push_str("...");
+    out
+}
+
 fn strip_control_chars(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_space = false;
@@ -2482,10 +2882,95 @@ pub fn format_schema_drift_warning(change: &SchemaChange) -> String {
     )
 }
 
+struct SchemaDriftContext {
+    connection_id: Uuid,
+    previous_snapshot_id: Uuid,
+    snapshot_id: Uuid,
+    detected_at: Timestamp,
+}
+
+struct SchemaChangeBuilder(SchemaChange);
+
+impl SchemaDriftContext {
+    fn change(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+        change_kind: SchemaChangeKind,
+        severity: SchemaChangeSeverity,
+        details: String,
+    ) -> SchemaChangeBuilder {
+        SchemaChangeBuilder(SchemaChange {
+            id: Uuid::new_v4(),
+            connection_id: self.connection_id,
+            previous_snapshot_id: self.previous_snapshot_id,
+            snapshot_id: self.snapshot_id,
+            schema_name: schema_name.to_owned(),
+            table_name: table_name.to_owned(),
+            column_name: None,
+            change_kind,
+            severity,
+            status: SchemaChangeStatus::Unresolved,
+            previous_native_type: None,
+            new_native_type: None,
+            previous_logical_type: None,
+            new_logical_type: None,
+            previous_nullable: None,
+            new_nullable: None,
+            previous_is_primary_key: None,
+            new_is_primary_key: None,
+            details,
+            affected_policy_ids: Vec::new(),
+            affected_policies: Vec::new(),
+            detected_at: self.detected_at,
+            resolved_by: None,
+            resolved_at: None,
+            resolution_note: None,
+        })
+    }
+}
+
+impl SchemaChangeBuilder {
+    fn column(mut self, column_name: &str) -> Self {
+        self.0.column_name = Some(column_name.to_owned());
+        self
+    }
+
+    fn previous_column(mut self, col: &CatalogColumnDto) -> Self {
+        self.0.previous_native_type = Some(col.native_type.clone());
+        self.0.previous_logical_type = Some(col.logical_type.clone());
+        self.0.previous_nullable = Some(col.nullable);
+        self.0.previous_is_primary_key = Some(col.is_primary_key);
+        self
+    }
+
+    fn new_column(mut self, col: &CatalogColumnDto) -> Self {
+        self.0.new_native_type = Some(col.native_type.clone());
+        self.0.new_logical_type = Some(col.logical_type.clone());
+        self.0.new_nullable = Some(col.nullable);
+        self.0.new_is_primary_key = Some(col.is_primary_key);
+        self
+    }
+
+    fn affected_policies(
+        mut self,
+        affected_policy_ids: Vec<Uuid>,
+        affected_policies: Vec<AffectedPolicyRef>,
+    ) -> Self {
+        self.0.affected_policy_ids = affected_policy_ids;
+        self.0.affected_policies = affected_policies;
+        self
+    }
+
+    fn build(self) -> SchemaChange {
+        self.0
+    }
+}
+
 /// Compare `previous_tables` against `new_tables` and return all detected [`SchemaChange`] records.
 ///
 /// Pure, deterministic, metadata-only diff (zero raw data samples or PHI).
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub fn compute_schema_drift(
     connection_id: Uuid,
     previous_snapshot_id: Uuid,
@@ -2505,6 +2990,12 @@ pub fn compute_schema_drift(
         .collect();
 
     let policy_index = PolicyLookupIndex::new(active_policies);
+    let ctx = SchemaDriftContext {
+        connection_id,
+        previous_snapshot_id,
+        snapshot_id,
+        detected_at,
+    };
     let mut changes = Vec::new();
 
     // 1. Removed tables.
@@ -2512,74 +3003,41 @@ pub fn compute_schema_drift(
         if !new_map.contains_key(&(schema, table)) {
             let (affected_policy_ids, affected_policies) =
                 policy_index.affected_for_table(schema, table);
-            changes.push(SchemaChange {
-                id: Uuid::new_v4(),
-                connection_id,
-                previous_snapshot_id,
-                snapshot_id,
-                schema_name: schema.to_owned(),
-                table_name: table.to_owned(),
-                column_name: None,
-                change_kind: SchemaChangeKind::TableRemoved,
-                severity: SchemaChangeSeverity::Breaking,
-                status: SchemaChangeStatus::Unresolved,
-                previous_native_type: None,
-                new_native_type: None,
-                previous_logical_type: None,
-                new_logical_type: None,
-                previous_nullable: None,
-                new_nullable: None,
-                previous_is_primary_key: None,
-                new_is_primary_key: None,
-                details: format!(
-                    "Table dropped from source (had {} column{})",
-                    prev_tbl.columns.len(),
-                    if prev_tbl.columns.len() == 1 { "" } else { "s" }
-                ),
-                affected_policy_ids,
-                affected_policies,
-                detected_at,
-                resolved_by: None,
-                resolved_at: None,
-                resolution_note: None,
-            });
+            changes.push(
+                ctx.change(
+                    schema,
+                    table,
+                    SchemaChangeKind::TableRemoved,
+                    SchemaChangeSeverity::Breaking,
+                    format!(
+                        "Table dropped from source (had {} column{})",
+                        prev_tbl.columns.len(),
+                        if prev_tbl.columns.len() == 1 { "" } else { "s" }
+                    ),
+                )
+                .affected_policies(affected_policy_ids, affected_policies)
+                .build(),
+            );
         }
     }
 
     // 2. Added tables.
     for (&(schema, table), new_tbl) in &new_map {
         if !prev_map.contains_key(&(schema, table)) {
-            changes.push(SchemaChange {
-                id: Uuid::new_v4(),
-                connection_id,
-                previous_snapshot_id,
-                snapshot_id,
-                schema_name: schema.to_owned(),
-                table_name: table.to_owned(),
-                column_name: None,
-                change_kind: SchemaChangeKind::TableAdded,
-                severity: SchemaChangeSeverity::NonBreaking,
-                status: SchemaChangeStatus::Unresolved,
-                previous_native_type: None,
-                new_native_type: None,
-                previous_logical_type: None,
-                new_logical_type: None,
-                previous_nullable: None,
-                new_nullable: None,
-                previous_is_primary_key: None,
-                new_is_primary_key: None,
-                details: format!(
-                    "New table discovered ({} column{})",
-                    new_tbl.columns.len(),
-                    if new_tbl.columns.len() == 1 { "" } else { "s" }
-                ),
-                affected_policy_ids: Vec::new(),
-                affected_policies: Vec::new(),
-                detected_at,
-                resolved_by: None,
-                resolved_at: None,
-                resolution_note: None,
-            });
+            changes.push(
+                ctx.change(
+                    schema,
+                    table,
+                    SchemaChangeKind::TableAdded,
+                    SchemaChangeSeverity::NonBreaking,
+                    format!(
+                        "New table discovered ({} column{})",
+                        new_tbl.columns.len(),
+                        if new_tbl.columns.len() == 1 { "" } else { "s" }
+                    ),
+                )
+                .build(),
+            );
         }
     }
 
@@ -2604,33 +3062,19 @@ pub fn compute_schema_drift(
             if !new_cols.contains_key(col_name) {
                 let (affected_policy_ids, affected_policies) =
                     policy_index.affected_for_column(schema, table, col_name);
-                changes.push(SchemaChange {
-                    id: Uuid::new_v4(),
-                    connection_id,
-                    previous_snapshot_id,
-                    snapshot_id,
-                    schema_name: schema.to_owned(),
-                    table_name: table.to_owned(),
-                    column_name: Some(col_name.to_owned()),
-                    change_kind: SchemaChangeKind::ColumnRemoved,
-                    severity: SchemaChangeSeverity::Breaking,
-                    status: SchemaChangeStatus::Unresolved,
-                    previous_native_type: Some(prev_col.native_type.clone()),
-                    new_native_type: None,
-                    previous_logical_type: Some(prev_col.logical_type.clone()),
-                    new_logical_type: None,
-                    previous_nullable: Some(prev_col.nullable),
-                    new_nullable: None,
-                    previous_is_primary_key: Some(prev_col.is_primary_key),
-                    new_is_primary_key: None,
-                    details: format!("Dropped from source (was {})", prev_col.native_type),
-                    affected_policy_ids,
-                    affected_policies,
-                    detected_at,
-                    resolved_by: None,
-                    resolved_at: None,
-                    resolution_note: None,
-                });
+                changes.push(
+                    ctx.change(
+                        schema,
+                        table,
+                        SchemaChangeKind::ColumnRemoved,
+                        SchemaChangeSeverity::Breaking,
+                        format!("Dropped from source (was {})", prev_col.native_type),
+                    )
+                    .column(col_name)
+                    .previous_column(prev_col)
+                    .affected_policies(affected_policy_ids, affected_policies)
+                    .build(),
+                );
             }
         }
 
@@ -2642,37 +3086,22 @@ pub fn compute_schema_drift(
                     .as_deref()
                     .map(|l| format!(" · {l}"))
                     .unwrap_or_else(|| " · unclassified".to_owned());
-                changes.push(SchemaChange {
-                    id: Uuid::new_v4(),
-                    connection_id,
-                    previous_snapshot_id,
-                    snapshot_id,
-                    schema_name: schema.to_owned(),
-                    table_name: table.to_owned(),
-                    column_name: Some(col_name.to_owned()),
-                    change_kind: SchemaChangeKind::ColumnAdded,
-                    severity: SchemaChangeSeverity::NonBreaking,
-                    status: SchemaChangeStatus::Unresolved,
-                    previous_native_type: None,
-                    new_native_type: Some(new_col.native_type.clone()),
-                    previous_logical_type: None,
-                    new_logical_type: Some(new_col.logical_type.clone()),
-                    previous_nullable: None,
-                    new_nullable: Some(new_col.nullable),
-                    previous_is_primary_key: None,
-                    new_is_primary_key: Some(new_col.is_primary_key),
-                    details: format!(
-                        "{}, {}{label_hint}",
-                        new_col.native_type,
-                        nullable_label(new_col.nullable)
-                    ),
-                    affected_policy_ids: Vec::new(),
-                    affected_policies: Vec::new(),
-                    detected_at,
-                    resolved_by: None,
-                    resolved_at: None,
-                    resolution_note: None,
-                });
+                changes.push(
+                    ctx.change(
+                        schema,
+                        table,
+                        SchemaChangeKind::ColumnAdded,
+                        SchemaChangeSeverity::NonBreaking,
+                        format!(
+                            "{}, {}{label_hint}",
+                            new_col.native_type,
+                            nullable_label(new_col.nullable)
+                        ),
+                    )
+                    .column(col_name)
+                    .new_column(new_col)
+                    .build(),
+                );
             }
         }
 
@@ -2708,33 +3137,20 @@ pub fn compute_schema_drift(
                         nullable_label(new_col.nullable)
                     )
                 };
-                changes.push(SchemaChange {
-                    id: Uuid::new_v4(),
-                    connection_id,
-                    previous_snapshot_id,
-                    snapshot_id,
-                    schema_name: schema.to_owned(),
-                    table_name: table.to_owned(),
-                    column_name: Some(col_name.to_owned()),
-                    change_kind: SchemaChangeKind::TypeChanged,
-                    severity: SchemaChangeSeverity::Breaking,
-                    status: SchemaChangeStatus::Unresolved,
-                    previous_native_type: Some(prev_col.native_type.clone()),
-                    new_native_type: Some(new_col.native_type.clone()),
-                    previous_logical_type: Some(prev_col.logical_type.clone()),
-                    new_logical_type: Some(new_col.logical_type.clone()),
-                    previous_nullable: Some(prev_col.nullable),
-                    new_nullable: Some(new_col.nullable),
-                    previous_is_primary_key: Some(prev_col.is_primary_key),
-                    new_is_primary_key: Some(new_col.is_primary_key),
-                    details,
-                    affected_policy_ids: affected_policy_ids.clone(),
-                    affected_policies: affected_policies.clone(),
-                    detected_at,
-                    resolved_by: None,
-                    resolved_at: None,
-                    resolution_note: None,
-                });
+                changes.push(
+                    ctx.change(
+                        schema,
+                        table,
+                        SchemaChangeKind::TypeChanged,
+                        SchemaChangeSeverity::Breaking,
+                        details,
+                    )
+                    .column(col_name)
+                    .previous_column(prev_col)
+                    .new_column(new_col)
+                    .affected_policies(affected_policy_ids.clone(), affected_policies.clone())
+                    .build(),
+                );
             }
 
             if nullability_changed {
@@ -2745,73 +3161,47 @@ pub fn compute_schema_drift(
                 } else {
                     SchemaChangeSeverity::NonBreaking
                 };
-                changes.push(SchemaChange {
-                    id: Uuid::new_v4(),
-                    connection_id,
-                    previous_snapshot_id,
-                    snapshot_id,
-                    schema_name: schema.to_owned(),
-                    table_name: table.to_owned(),
-                    column_name: Some(col_name.to_owned()),
-                    change_kind: SchemaChangeKind::NullabilityChanged,
-                    severity,
-                    status: SchemaChangeStatus::Unresolved,
-                    previous_native_type: Some(prev_col.native_type.clone()),
-                    new_native_type: Some(new_col.native_type.clone()),
-                    previous_logical_type: Some(prev_col.logical_type.clone()),
-                    new_logical_type: Some(new_col.logical_type.clone()),
-                    previous_nullable: Some(prev_col.nullable),
-                    new_nullable: Some(new_col.nullable),
-                    previous_is_primary_key: Some(prev_col.is_primary_key),
-                    new_is_primary_key: Some(new_col.is_primary_key),
-                    details: format!(
-                        "{} -> {} ({})",
-                        nullable_label(prev_col.nullable),
-                        nullable_label(new_col.nullable),
-                        new_col.native_type
-                    ),
-                    affected_policy_ids: affected_policy_ids.clone(),
-                    affected_policies: affected_policies.clone(),
-                    detected_at,
-                    resolved_by: None,
-                    resolved_at: None,
-                    resolution_note: None,
-                });
+                changes.push(
+                    ctx.change(
+                        schema,
+                        table,
+                        SchemaChangeKind::NullabilityChanged,
+                        severity,
+                        format!(
+                            "{} -> {} ({})",
+                            nullable_label(prev_col.nullable),
+                            nullable_label(new_col.nullable),
+                            new_col.native_type
+                        ),
+                    )
+                    .column(col_name)
+                    .previous_column(prev_col)
+                    .new_column(new_col)
+                    .affected_policies(affected_policy_ids.clone(), affected_policies.clone())
+                    .build(),
+                );
             }
 
             if pk_changed {
                 emitted_column_pk_change = true;
-                changes.push(SchemaChange {
-                    id: Uuid::new_v4(),
-                    connection_id,
-                    previous_snapshot_id,
-                    snapshot_id,
-                    schema_name: schema.to_owned(),
-                    table_name: table.to_owned(),
-                    column_name: Some(col_name.to_owned()),
-                    change_kind: SchemaChangeKind::PrimaryKeyChanged,
-                    severity: SchemaChangeSeverity::Breaking,
-                    status: SchemaChangeStatus::Unresolved,
-                    previous_native_type: Some(prev_col.native_type.clone()),
-                    new_native_type: Some(new_col.native_type.clone()),
-                    previous_logical_type: Some(prev_col.logical_type.clone()),
-                    new_logical_type: Some(new_col.logical_type.clone()),
-                    previous_nullable: Some(prev_col.nullable),
-                    new_nullable: Some(new_col.nullable),
-                    previous_is_primary_key: Some(prev_col.is_primary_key),
-                    new_is_primary_key: Some(new_col.is_primary_key),
-                    details: if new_col.is_primary_key {
-                        "Added to primary key".to_owned()
-                    } else {
-                        "Removed from primary key".to_owned()
-                    },
-                    affected_policy_ids,
-                    affected_policies,
-                    detected_at,
-                    resolved_by: None,
-                    resolved_at: None,
-                    resolution_note: None,
-                });
+                changes.push(
+                    ctx.change(
+                        schema,
+                        table,
+                        SchemaChangeKind::PrimaryKeyChanged,
+                        SchemaChangeSeverity::Breaking,
+                        if new_col.is_primary_key {
+                            "Added to primary key".to_owned()
+                        } else {
+                            "Removed from primary key".to_owned()
+                        },
+                    )
+                    .column(col_name)
+                    .previous_column(prev_col)
+                    .new_column(new_col)
+                    .affected_policies(affected_policy_ids, affected_policies)
+                    .build(),
+                );
             }
         }
 
@@ -2829,33 +3219,17 @@ pub fn compute_schema_drift(
             } else {
                 new_tbl.primary_key.join(", ")
             };
-            changes.push(SchemaChange {
-                id: Uuid::new_v4(),
-                connection_id,
-                previous_snapshot_id,
-                snapshot_id,
-                schema_name: schema.to_owned(),
-                table_name: table.to_owned(),
-                column_name: None,
-                change_kind: SchemaChangeKind::PrimaryKeyChanged,
-                severity: SchemaChangeSeverity::Breaking,
-                status: SchemaChangeStatus::Unresolved,
-                previous_native_type: None,
-                new_native_type: None,
-                previous_logical_type: None,
-                new_logical_type: None,
-                previous_nullable: None,
-                new_nullable: None,
-                previous_is_primary_key: None,
-                new_is_primary_key: None,
-                details: format!("Primary key changed: ({prev_pk}) -> ({new_pk})"),
-                affected_policy_ids,
-                affected_policies,
-                detected_at,
-                resolved_by: None,
-                resolved_at: None,
-                resolution_note: None,
-            });
+            changes.push(
+                ctx.change(
+                    schema,
+                    table,
+                    SchemaChangeKind::PrimaryKeyChanged,
+                    SchemaChangeSeverity::Breaking,
+                    format!("Primary key changed: ({prev_pk}) -> ({new_pk})"),
+                )
+                .affected_policies(affected_policy_ids, affected_policies)
+                .build(),
+            );
         }
     }
 
@@ -3843,5 +4217,521 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    fn test_column(
+        ordinal: u32,
+        name: &str,
+        native_type: &str,
+        logical_type: &str,
+        nullable: bool,
+        is_primary_key: bool,
+        classification_label: Option<&str>,
+    ) -> CatalogColumnDto {
+        CatalogColumnDto {
+            id: Uuid::new_v4(),
+            ordinal,
+            name: name.to_owned(),
+            native_type: native_type.to_owned(),
+            logical_type: logical_type.to_owned(),
+            nullable,
+            is_primary_key,
+            unsupported_reason: None,
+            classification_label: classification_label.map(str::to_owned),
+            description: None,
+        }
+    }
+
+    fn test_table(
+        schema_name: &str,
+        table_name: &str,
+        primary_key: &[&str],
+        columns: Vec<CatalogColumnDto>,
+    ) -> CatalogTableDto {
+        CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: schema_name.to_owned(),
+            table_name: table_name.to_owned(),
+            primary_key: primary_key.iter().map(|s| (*s).to_owned()).collect(),
+            estimated_rows: None,
+            estimated_bytes: None,
+            description: None,
+            columns,
+            foreign_keys: Vec::new(),
+        }
+    }
+
+    fn test_active_policy(
+        policy_id: Uuid,
+        name: &str,
+        version: u32,
+        tables: Vec<(&str, &str, Vec<&str>)>,
+    ) -> (Policy, PolicyVersion) {
+        let now = Timestamp::UNIX_EPOCH;
+        let policy = Policy {
+            id: policy_id,
+            name: name.to_owned(),
+            description: String::new(),
+            connection_id: Uuid::from_u128(1),
+            sink_id: Uuid::from_u128(2),
+            environment: PolicyEnvironment::ProdAnalytics,
+            target_mode: crate::models::TargetMode::Lake,
+            created_by: Uuid::from_u128(3),
+            created_at: now,
+            latest_version: version,
+            latest_version_state: Some(PolicyVersionState::Approved),
+            latest_approved_version: Some(version),
+            archived_at: None,
+            archived_by: None,
+        };
+        let definition = PolicyDefinition {
+            tables: tables
+                .into_iter()
+                .map(|(schema_name, table_name, cols)| PolicyTableRule {
+                    schema_name: schema_name.to_owned(),
+                    table_name: table_name.to_owned(),
+                    mode: crate::models::TableMode::default(),
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: cols
+                        .into_iter()
+                        .map(|column| PolicyColumnRule {
+                            column: column.to_owned(),
+                            classification: Some(ClassificationLabel::Public),
+                            action: ColumnAction::Keep,
+                            entity_type: None,
+                            key_name: None,
+                        })
+                        .collect(),
+                    rows: Vec::new(),
+                })
+                .collect(),
+            subsetting: None,
+        };
+        let policy_version = PolicyVersion {
+            id: Uuid::new_v4(),
+            policy_id,
+            version,
+            state: PolicyVersionState::Approved,
+            author_id: Uuid::from_u128(3),
+            author_display_name: None,
+            author_username: None,
+            definition,
+            definition_hash: "0".repeat(64),
+            created_at: now,
+            submitted_at: Some(now),
+            finalized_at: Some(now),
+        };
+        (policy, policy_version)
+    }
+
+    #[test]
+    fn compute_schema_drift_covers_all_eight_branches_and_fields() {
+        let connection_id = Uuid::from_u128(0x10);
+        let prev_snapshot_id = Uuid::from_u128(0x20);
+        let snapshot_id = Uuid::from_u128(0x30);
+        let detected_at = Timestamp::from_second(1_700_000_000).expect("valid timestamp");
+
+        let policy_id = Uuid::from_u128(0x40);
+        let (policy, policy_version) = test_active_policy(
+            policy_id,
+            "analytics-core",
+            3,
+            vec![
+                ("dbo", "dropped_tbl", vec!["id"]),
+                (
+                    "dbo",
+                    "events",
+                    vec!["old_col", "multi_col", "tight_allowed"],
+                ),
+                ("dbo", "pk_order", vec!["a", "b"]),
+            ],
+        );
+        let expected_policy_ref = AffectedPolicyRef {
+            policy_id,
+            policy_name: "analytics-core".to_owned(),
+            policy_version: 3,
+        };
+        let active_policies = [ActivePolicyContext {
+            policy: &policy,
+            version: &policy_version,
+        }];
+
+        let previous_tables = vec![
+            // Branch 1: TableRemoved (1 column -> singular "column")
+            test_table(
+                "dbo",
+                "dropped_tbl",
+                &["id"],
+                vec![test_column(0, "id", "INT", "int32", false, true, None)],
+            ),
+            // Branch 3 (3a, 3b, 3c): matching table with removed, added, and modified columns
+            test_table(
+                "dbo",
+                "events",
+                &["id"],
+                vec![
+                    test_column(0, "id", "INT", "int32", false, true, None),
+                    test_column(1, "old_col", "VARCHAR(32)", "string", true, false, None),
+                    // Triggers TypeChanged + NullabilityChanged + PrimaryKeyChanged on same column
+                    test_column(2, "multi_col", "INT", "int32", true, false, None),
+                    // Tightening NULL -> NOT NULL on allow-listed column (Breaking)
+                    test_column(3, "tight_allowed", "INT", "int32", true, false, None),
+                    // Tightening NULL -> NOT NULL on unreferenced column (NonBreaking)
+                    test_column(4, "tight_unlisted", "INT", "int32", true, false, None),
+                    // Logical-only type change + loosening NOT NULL -> NULL (NonBreaking)
+                    test_column(
+                        5,
+                        "logical_and_loosen",
+                        "TEXT",
+                        "string",
+                        false,
+                        false,
+                        None,
+                    ),
+                ],
+            ),
+            // Branch 3d: table-level PK order change without column-level is_primary_key change
+            test_table(
+                "dbo",
+                "pk_order",
+                &["a", "b"],
+                vec![
+                    test_column(0, "a", "INT", "int32", false, true, None),
+                    test_column(1, "b", "INT", "int32", false, true, None),
+                ],
+            ),
+        ];
+
+        let new_tables = vec![
+            // Branch 2: TableAdded (2 columns -> plural "columns")
+            test_table(
+                "dbo",
+                "added_tbl",
+                &["id"],
+                vec![
+                    test_column(0, "id", "INT", "int32", false, true, None),
+                    test_column(1, "label", "TEXT", "string", true, false, None),
+                ],
+            ),
+            // Matching table `events` (also changes table.primary_key, which MUST be suppressed by
+            // `emitted_column_pk_change` because `multi_col` already emitted a column PK change).
+            test_table(
+                "dbo",
+                "events",
+                &["id", "multi_col"],
+                vec![
+                    test_column(0, "id", "INT", "int32", false, true, None),
+                    test_column(
+                        1,
+                        "new_classified",
+                        "NVARCHAR(64)",
+                        "string",
+                        true,
+                        false,
+                        Some("phi_direct"),
+                    ),
+                    test_column(2, "new_unclassified", "INT", "int32", false, false, None),
+                    test_column(3, "multi_col", "BIGINT", "int64", false, true, None),
+                    test_column(4, "tight_allowed", "INT", "int32", false, false, None),
+                    test_column(5, "tight_unlisted", "INT", "int32", false, false, None),
+                    test_column(6, "logical_and_loosen", "TEXT", "json", true, false, None),
+                ],
+            ),
+            // Branch 3d: table-level primary key list changed from (a, b) -> (b, a)
+            test_table(
+                "dbo",
+                "pk_order",
+                &["b", "a"],
+                vec![
+                    test_column(0, "a", "INT", "int32", false, true, None),
+                    test_column(1, "b", "INT", "int32", false, true, None),
+                ],
+            ),
+        ];
+
+        let changes = compute_schema_drift(
+            connection_id,
+            prev_snapshot_id,
+            snapshot_id,
+            &previous_tables,
+            &new_tables,
+            &active_policies,
+            detected_at,
+        );
+
+        // Check deterministic output order:
+        // 1. TableRemoved (dbo.dropped_tbl)
+        // 2. TableAdded (dbo.added_tbl)
+        // 3. Matching tables in BTreeMap order: dbo.events, then dbo.pk_order
+        //    Within dbo.events:
+        //      3a. ColumnRemoved: old_col
+        //      3b. ColumnAdded: new_classified, new_unclassified
+        //      3c. Modified columns in BTreeMap order:
+        //          - logical_and_loosen: TypeChanged, NullabilityChanged
+        //          - multi_col: TypeChanged, NullabilityChanged, PrimaryKeyChanged
+        //          - tight_allowed: NullabilityChanged
+        //          - tight_unlisted: NullabilityChanged
+        //      (3d suppressed for dbo.events by emitted_column_pk_change)
+        //    Within dbo.pk_order:
+        //      3d. PrimaryKeyChanged (table-level)
+        let summary: Vec<(&str, Option<&str>, SchemaChangeKind, SchemaChangeSeverity)> = changes
+            .iter()
+            .map(|c| {
+                (
+                    c.table_name.as_str(),
+                    c.column_name.as_deref(),
+                    c.change_kind,
+                    c.severity,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    "dropped_tbl",
+                    None,
+                    SchemaChangeKind::TableRemoved,
+                    SchemaChangeSeverity::Breaking,
+                ),
+                (
+                    "added_tbl",
+                    None,
+                    SchemaChangeKind::TableAdded,
+                    SchemaChangeSeverity::NonBreaking,
+                ),
+                (
+                    "events",
+                    Some("old_col"),
+                    SchemaChangeKind::ColumnRemoved,
+                    SchemaChangeSeverity::Breaking,
+                ),
+                (
+                    "events",
+                    Some("new_classified"),
+                    SchemaChangeKind::ColumnAdded,
+                    SchemaChangeSeverity::NonBreaking,
+                ),
+                (
+                    "events",
+                    Some("new_unclassified"),
+                    SchemaChangeKind::ColumnAdded,
+                    SchemaChangeSeverity::NonBreaking,
+                ),
+                (
+                    "events",
+                    Some("logical_and_loosen"),
+                    SchemaChangeKind::TypeChanged,
+                    SchemaChangeSeverity::Breaking,
+                ),
+                (
+                    "events",
+                    Some("logical_and_loosen"),
+                    SchemaChangeKind::NullabilityChanged,
+                    SchemaChangeSeverity::NonBreaking,
+                ),
+                (
+                    "events",
+                    Some("multi_col"),
+                    SchemaChangeKind::TypeChanged,
+                    SchemaChangeSeverity::Breaking,
+                ),
+                (
+                    "events",
+                    Some("multi_col"),
+                    SchemaChangeKind::NullabilityChanged,
+                    SchemaChangeSeverity::Breaking,
+                ),
+                (
+                    "events",
+                    Some("multi_col"),
+                    SchemaChangeKind::PrimaryKeyChanged,
+                    SchemaChangeSeverity::Breaking,
+                ),
+                (
+                    "events",
+                    Some("tight_allowed"),
+                    SchemaChangeKind::NullabilityChanged,
+                    SchemaChangeSeverity::Breaking,
+                ),
+                (
+                    "events",
+                    Some("tight_unlisted"),
+                    SchemaChangeKind::NullabilityChanged,
+                    SchemaChangeSeverity::NonBreaking,
+                ),
+                (
+                    "pk_order",
+                    None,
+                    SchemaChangeKind::PrimaryKeyChanged,
+                    SchemaChangeSeverity::Breaking,
+                ),
+            ]
+        );
+
+        // Verify all 11 invariant fields across every emitted change and distinct UUIDs.
+        let unique_ids: BTreeSet<Uuid> = changes.iter().map(|c| c.id).collect();
+        assert_eq!(unique_ids.len(), changes.len());
+        for change in &changes {
+            assert_eq!(change.connection_id, connection_id);
+            assert_eq!(change.previous_snapshot_id, prev_snapshot_id);
+            assert_eq!(change.snapshot_id, snapshot_id);
+            assert_eq!(change.schema_name, "dbo");
+            assert_eq!(change.status, SchemaChangeStatus::Unresolved);
+            assert_eq!(change.detected_at, detected_at);
+            assert_eq!(change.resolved_by, None);
+            assert_eq!(change.resolved_at, None);
+            assert_eq!(change.resolution_note, None);
+        }
+
+        // Branch 1: TableRemoved
+        let c = &changes[0];
+        assert_eq!(c.previous_native_type, None);
+        assert_eq!(c.new_native_type, None);
+        assert_eq!(c.previous_logical_type, None);
+        assert_eq!(c.new_logical_type, None);
+        assert_eq!(c.previous_nullable, None);
+        assert_eq!(c.new_nullable, None);
+        assert_eq!(c.previous_is_primary_key, None);
+        assert_eq!(c.new_is_primary_key, None);
+        assert_eq!(c.details, "Table dropped from source (had 1 column)");
+        assert_eq!(c.affected_policy_ids, vec![policy_id]);
+        assert_eq!(c.affected_policies, vec![expected_policy_ref.clone()]);
+
+        // Branch 2: TableAdded
+        let c = &changes[1];
+        assert_eq!(c.previous_native_type, None);
+        assert_eq!(c.new_native_type, None);
+        assert_eq!(c.previous_logical_type, None);
+        assert_eq!(c.new_logical_type, None);
+        assert_eq!(c.previous_nullable, None);
+        assert_eq!(c.new_nullable, None);
+        assert_eq!(c.previous_is_primary_key, None);
+        assert_eq!(c.new_is_primary_key, None);
+        assert_eq!(c.details, "New table discovered (2 columns)");
+        assert!(c.affected_policy_ids.is_empty());
+        assert!(c.affected_policies.is_empty());
+
+        // Branch 3a: ColumnRemoved
+        let c = &changes[2];
+        assert_eq!(c.previous_native_type.as_deref(), Some("VARCHAR(32)"));
+        assert_eq!(c.new_native_type, None);
+        assert_eq!(c.previous_logical_type.as_deref(), Some("string"));
+        assert_eq!(c.new_logical_type, None);
+        assert_eq!(c.previous_nullable, Some(true));
+        assert_eq!(c.new_nullable, None);
+        assert_eq!(c.previous_is_primary_key, Some(false));
+        assert_eq!(c.new_is_primary_key, None);
+        assert_eq!(c.details, "Dropped from source (was VARCHAR(32))");
+        assert_eq!(c.affected_policy_ids, vec![policy_id]);
+        assert_eq!(c.affected_policies, vec![expected_policy_ref.clone()]);
+
+        // Branch 3b: ColumnAdded (classified & unclassified)
+        let c = &changes[3];
+        assert_eq!(c.previous_native_type, None);
+        assert_eq!(c.new_native_type.as_deref(), Some("NVARCHAR(64)"));
+        assert_eq!(c.previous_logical_type, None);
+        assert_eq!(c.new_logical_type.as_deref(), Some("string"));
+        assert_eq!(c.previous_nullable, None);
+        assert_eq!(c.new_nullable, Some(true));
+        assert_eq!(c.previous_is_primary_key, None);
+        assert_eq!(c.new_is_primary_key, Some(false));
+        assert_eq!(c.details, "NVARCHAR(64), NULL · phi_direct");
+        assert!(c.affected_policy_ids.is_empty());
+        assert!(c.affected_policies.is_empty());
+
+        assert_eq!(changes[4].details, "INT, NOT NULL · unclassified");
+
+        // Branch 3c: logical-only TypeChanged + loosening NullabilityChanged
+        assert_eq!(changes[5].details, "string -> json (logical), NULL");
+        assert_eq!(changes[6].details, "NOT NULL -> NULL (TEXT)");
+
+        // Branch 3c: multi_col (TypeChanged, NullabilityChanged, PrimaryKeyChanged)
+        for c in &changes[7..=9] {
+            assert_eq!(c.previous_native_type.as_deref(), Some("INT"));
+            assert_eq!(c.new_native_type.as_deref(), Some("BIGINT"));
+            assert_eq!(c.previous_logical_type.as_deref(), Some("int32"));
+            assert_eq!(c.new_logical_type.as_deref(), Some("int64"));
+            assert_eq!(c.previous_nullable, Some(true));
+            assert_eq!(c.new_nullable, Some(false));
+            assert_eq!(c.previous_is_primary_key, Some(false));
+            assert_eq!(c.new_is_primary_key, Some(true));
+            assert_eq!(c.affected_policy_ids, vec![policy_id]);
+            assert_eq!(c.affected_policies, vec![expected_policy_ref.clone()]);
+        }
+        assert_eq!(changes[7].details, "INT -> BIGINT, NOT NULL");
+        assert_eq!(changes[8].details, "NULL -> NOT NULL (BIGINT)");
+        assert_eq!(changes[9].details, "Added to primary key");
+
+        // Branch 3d: table-level PrimaryKeyChanged
+        let c = &changes[12];
+        assert_eq!(c.previous_native_type, None);
+        assert_eq!(c.new_native_type, None);
+        assert_eq!(c.previous_logical_type, None);
+        assert_eq!(c.new_logical_type, None);
+        assert_eq!(c.previous_nullable, None);
+        assert_eq!(c.new_nullable, None);
+        assert_eq!(c.previous_is_primary_key, None);
+        assert_eq!(c.new_is_primary_key, None);
+        assert_eq!(c.details, "Primary key changed: (a, b) -> (b, a)");
+        assert_eq!(c.affected_policy_ids, vec![policy_id]);
+        assert_eq!(c.affected_policies, vec![expected_policy_ref]);
+    }
+
+    #[test]
+    fn compute_schema_drift_pk_removed_and_table_pk_from_none() {
+        let connection_id = Uuid::from_u128(0x11);
+        let prev_snapshot_id = Uuid::from_u128(0x21);
+        let snapshot_id = Uuid::from_u128(0x31);
+        let detected_at = Timestamp::UNIX_EPOCH;
+
+        let previous_tables = vec![
+            test_table(
+                "dbo",
+                "col_pk_drop",
+                &["id"],
+                vec![test_column(0, "id", "INT", "int32", false, true, None)],
+            ),
+            test_table(
+                "dbo",
+                "tbl_pk_add",
+                &[],
+                vec![test_column(0, "id", "INT", "int32", false, false, None)],
+            ),
+        ];
+        let new_tables = vec![
+            test_table(
+                "dbo",
+                "col_pk_drop",
+                &[],
+                vec![test_column(0, "id", "INT", "int32", false, false, None)],
+            ),
+            test_table(
+                "dbo",
+                "tbl_pk_add",
+                &["id"],
+                vec![test_column(0, "id", "INT", "int32", false, false, None)],
+            ),
+        ];
+
+        let changes = compute_schema_drift(
+            connection_id,
+            prev_snapshot_id,
+            snapshot_id,
+            &previous_tables,
+            &new_tables,
+            &[],
+            detected_at,
+        );
+
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].table_name, "col_pk_drop");
+        assert_eq!(changes[0].column_name.as_deref(), Some("id"));
+        assert_eq!(changes[0].details, "Removed from primary key");
+
+        assert_eq!(changes[1].table_name, "tbl_pk_add");
+        assert_eq!(changes[1].column_name, None);
+        assert_eq!(changes[1].details, "Primary key changed: (none) -> (id)");
     }
 }

@@ -6,7 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
-  type FormEvent,
+  type SubmitEvent,
 } from 'react';
 import { useWindowVirtualizer } from '@tanstack/react-virtual';
 import {
@@ -39,17 +39,23 @@ import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
+  FieldError,
+  FormErrorSummary,
+  FormField,
   OutlinedButton,
   Select,
   TextInput,
+  focusFieldById,
 } from '../components/FormControls';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { NotificationChannelsPanel } from '../components/NotificationChannelsPanel';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { ScrollableRegion } from '../components/ScrollableRegion';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
+import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { triggerBlobDownload } from '../lib/export';
 import { formatTimestamp } from '../lib/format';
 import { shortFingerprint } from '../lib/pqcCommon';
@@ -83,6 +89,7 @@ const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'notification.channel.create',
   'notification.channel.delete',
   'notification.channel.update',
+  'notification.delivery.retry',
   'pipeline.create',
   'pipeline.delete',
   'pipeline.schedule.skipped',
@@ -193,11 +200,15 @@ function formatMetadataEntries(metadata: unknown): Array<{ key: string; value: s
 export interface SecurityAuditScreenProps {
   selectedTab?: SecurityTab | null;
   onSelectTab?: (tab: SecurityTab) => void;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
 }
 
 export function SecurityAuditScreen({
   selectedTab: routeTab = null,
   onSelectTab,
+  onRegisterDirtyGuard,
+  onRequestNavigation,
 }: SecurityAuditScreenProps = {}) {
   const currentUser = useCurrentUser();
   const { hasPermission } = useSession();
@@ -230,8 +241,16 @@ export function SecurityAuditScreen({
       : (availableTabs[0]?.id ?? null);
 
   const handleSelectTab = (nextTab: SecurityTab) => {
-    setLocalTab(nextTab);
-    onSelectTab?.(nextTab);
+    if (nextTab === activeTab) return;
+    const apply = () => {
+      setLocalTab(nextTab);
+      onSelectTab?.(nextTab);
+    };
+    if (onRequestNavigation) {
+      onRequestNavigation(apply);
+    } else {
+      apply();
+    }
   };
 
   const pqcKeysQuery = usePqcKeys();
@@ -295,6 +314,7 @@ export function SecurityAuditScreen({
   const serverVerify = useVerifyAuditLog();
 
   const [rotateReason, setRotateReason] = useState('');
+  const [rotateReasonError, setRotateReasonError] = useState<string | null>(null);
   const [rotateKem, setRotateKem] = useState(true);
   const [rotateSigning, setRotateSigning] = useState(true);
   const [confirmRotateOpen, setConfirmRotateOpen] = useState(false);
@@ -425,11 +445,17 @@ export function SecurityAuditScreen({
     }
   };
 
-  const handleRotate = (e: FormEvent<HTMLFormElement>) => {
+  const handleRotate = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!rotateReason.trim() || (!rotateKem && !rotateSigning)) {
+    if (!rotateKem && !rotateSigning) {
       return;
     }
+    if (!rotateReason.trim()) {
+      setRotateReasonError('Rotation justification is required.');
+      focusFieldById('pqc-rotate-reason');
+      return;
+    }
+    setRotateReasonError(null);
     setRotateFeedback(null);
     setRotateModalError(null);
     setConfirmRotateOpen(true);
@@ -501,10 +527,12 @@ export function SecurityAuditScreen({
         return;
       }
       if (verifyAbortRef.current === controller) {
+        verifyAbortRef.current = null;
         setClientVerifyResult(null);
         setClientVerifyError(
           errorMessage(err, 'Client-side ML-DSA-65 signature verification failed.'),
         );
+        setIsVerifying(false);
       }
     } finally {
       if (verifyAbortRef.current === controller) {
@@ -626,7 +654,12 @@ export function SecurityAuditScreen({
             className="space-y-4"
             renderPanel={(tabId) => {
               if (tabId === 'notifications') {
-                return <NotificationChannelsPanel />;
+                return (
+                  <NotificationChannelsPanel
+                    onRegisterDirtyGuard={onRegisterDirtyGuard}
+                    onRequestNavigation={onRequestNavigation}
+                  />
+                );
               }
               if (tabId === 'pqc') {
                 return (
@@ -672,6 +705,7 @@ export function SecurityAuditScreen({
                     {canManageKeys && (
                       <>
                         <form
+                          noValidate
                           onSubmit={handleRotate}
                           aria-label="Rotate post-quantum keys"
                           className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3"
@@ -707,23 +741,27 @@ export function SecurityAuditScreen({
 
                           <div>
                             <div className="flex flex-wrap items-end gap-3">
-                              <div className="flex-1 min-w-[220px]">
-                                <label
-                                  htmlFor="pqc-rotate-reason"
-                                  className="block text-xs font-medium text-slate-700"
-                                >
-                                  Rotation justification (recorded in audit log)
-                                </label>
-                                <TextInput
-                                  id="pqc-rotate-reason"
-                                  type="text"
-                                  required
-                                  placeholder="Quarterly scheduled PQC key rotation"
-                                  value={rotateReason}
-                                  onChange={(e) => setRotateReason(e.target.value)}
-                                  className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
-                                />
-                              </div>
+                              <FormField
+                                id="pqc-rotate-reason"
+                                label="Rotation justification (recorded in audit log)"
+                                error={rotateReasonError}
+                                className="flex-1 min-w-[220px]"
+                              >
+                                {(controlProps) => (
+                                  <TextInput
+                                    {...controlProps}
+                                    type="text"
+                                    required
+                                    placeholder="Quarterly scheduled PQC key rotation"
+                                    value={rotateReason}
+                                    onChange={(e) => {
+                                      setRotateReason(e.target.value);
+                                      if (rotateReasonError) setRotateReasonError(null);
+                                    }}
+                                    className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+                                  />
+                                )}
+                              </FormField>
                               <ActionButton
                                 type="submit"
                                 tone="primary"
@@ -834,11 +872,7 @@ export function SecurityAuditScreen({
                               </p>
                             </div>
 
-                            {rotateModalError && (
-                              <div role="alert" className="text-xs text-rose-700">
-                                {rotateModalError}
-                              </div>
-                            )}
+                            <FormErrorSummary error={rotateModalError} />
 
                             <div className="flex justify-end gap-2 pt-1">
                               <OutlinedButton
@@ -972,6 +1006,10 @@ export function SecurityAuditScreen({
                             id="audit-filter-start-date"
                             type="date"
                             value={startDate}
+                            invalid={dateRangeInvalid}
+                            aria-describedby={
+                              dateRangeInvalid ? 'audit-filter-date-range-error' : undefined
+                            }
                             onChange={(e) => updateFilter(setStartDate)(e.target.value)}
                             className="h-9 w-full rounded-lg px-2.5 py-1 text-xs"
                           />
@@ -987,6 +1025,10 @@ export function SecurityAuditScreen({
                             id="audit-filter-end-date"
                             type="date"
                             value={endDate}
+                            invalid={dateRangeInvalid}
+                            aria-describedby={
+                              dateRangeInvalid ? 'audit-filter-date-range-error' : undefined
+                            }
                             onChange={(e) => updateFilter(setEndDate)(e.target.value)}
                             className="h-9 w-full rounded-lg px-2.5 py-1 text-xs"
                           />
@@ -1070,23 +1112,20 @@ export function SecurityAuditScreen({
                                 placeholder="Actor UUID"
                                 value={actorIdFilter}
                                 onChange={(e) => updateFilter(setActorIdFilter)(e.target.value)}
-                                aria-invalid={actorIdInvalid || undefined}
+                                invalid={actorIdInvalid}
                                 aria-describedby={
                                   actorIdInvalid ? 'audit-filter-actor-error' : undefined
                                 }
-                                className={`h-9 w-full rounded-lg px-2.5 py-1 text-xs font-mono ${
-                                  actorIdInvalid ? 'border-rose-600' : ''
-                                }`}
+                                className="h-9 w-full rounded-lg px-2.5 py-1 text-xs font-mono"
                               />
-                              {actorIdInvalid && (
-                                <p
-                                  id="audit-filter-actor-error"
-                                  role="alert"
-                                  className="mt-1 text-[11px] text-rose-700"
-                                >
-                                  Enter a valid actor UUID (8-4-4-4-12 hex format).
-                                </p>
-                              )}
+                              <FieldError
+                                id="audit-filter-actor-error"
+                                error={
+                                  actorIdInvalid
+                                    ? 'Enter a valid actor UUID (8-4-4-4-12 hex format).'
+                                    : null
+                                }
+                              />
                             </>
                           )}
                         </div>
@@ -1140,18 +1179,11 @@ export function SecurityAuditScreen({
                       </div>
                     </div>
 
-                    {dateRangeInvalid && (
-                      <div
-                        role="alert"
-                        className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2"
-                      >
-                        <AlertTriangle
-                          className="h-4 w-4 shrink-0 text-rose-700"
-                          aria-hidden="true"
-                        />
-                        <span>Start date must be on or before end date.</span>
-                      </div>
-                    )}
+                    <FieldError
+                      id="audit-filter-date-range-error"
+                      error={dateRangeInvalid ? 'Start date must be on or before end date.' : null}
+                      className="mt-3"
+                    />
 
                     {exportError && (
                       <div
@@ -1907,12 +1939,18 @@ function AuditEventDetailDrawer({
             Event Metadata
           </h4>
           {formattedMetadata ? (
-            <pre
-              data-testid="audit-event-metadata-json"
-              className="bg-slate-50 border border-slate-200 rounded-lg p-3 font-mono text-[11px] text-slate-800 overflow-x-auto leading-relaxed"
+            <ScrollableRegion
+              axis="x"
+              ariaLabel="Audit event metadata JSON"
+              className="bg-slate-50 border border-slate-200 rounded-lg p-3"
             >
-              {formattedMetadata}
-            </pre>
+              <pre
+                data-testid="audit-event-metadata-json"
+                className="font-mono text-[11px] text-slate-800 leading-relaxed"
+              >
+                {formattedMetadata}
+              </pre>
+            </ScrollableRegion>
           ) : (
             <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
               No event metadata recorded.

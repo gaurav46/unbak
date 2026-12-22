@@ -1,19 +1,22 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ScreenLoadingFallback } from './components/ScreenLoadingFallback';
 import { LiveAnnouncerProvider, useLiveAnnounce } from './context/LiveAnnouncerContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { SessionProvider, useSession, type Session } from './context/SessionContext';
+import { lazyWithRetry } from './lib/lazyWithRetry';
 import { clearAllPolicyDrafts } from './lib/policyDraftStorage';
 import { queryRetryDelay, shouldRetryQuery } from './lib/queryRetry';
 import { resolveInitialRoute, serializeRoute, type AppRoute } from './lib/router';
+import { resolveDefaultScreen } from './lib/screenAccess';
 import { getScreenMeta, type ScreenId } from './lib/screenMeta';
 import { useDocumentTitle } from './lib/useDocumentTitle';
 import { LoginScreen } from './screens/LoginScreen';
 
-const AuthenticatedWorkspace = lazy(() =>
-  import('./AuthenticatedWorkspace').then((m) => ({ default: m.AuthenticatedWorkspace })),
+const AuthenticatedWorkspace = lazyWithRetry(
+  () => import('./AuthenticatedWorkspace').then((m) => ({ default: m.AuthenticatedWorkspace })),
+  { id: 'workspace' },
 );
 
 export interface AppProps {
@@ -22,7 +25,7 @@ export interface AppProps {
   initialSession?: Session;
 }
 
-export function App({ initialScreen = 'connections', initialSession }: AppProps) {
+export function App({ initialScreen, initialSession }: AppProps) {
   const queryClient = useMemo(
     () =>
       new QueryClient({
@@ -50,21 +53,28 @@ export function App({ initialScreen = 'connections', initialSession }: AppProps)
   );
 }
 
-function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
+function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   const { user } = useSession();
   const announce = useLiveAnnounce();
+  const defaultScreen: ScreenId =
+    initialScreen ?? (user ? resolveDefaultScreen(user.permissions) : 'connections');
   const [activeScreen, setActiveScreen] = useState<ScreenId>(
-    () => resolveInitialRoute(initialScreen).screen,
+    () => resolveInitialRoute(defaultScreen).screen,
   );
 
   const nextUserId = user?.id ?? null;
   const [trackedUserId, setTrackedUserId] = useState<string | null>(nextUserId);
+  const [hasSignedOutOrSwitched, setHasSignedOutOrSwitched] = useState<boolean>(false);
   if (trackedUserId !== nextUserId) {
+    const leavingSignedInSession = trackedUserId !== null;
     setTrackedUserId(nextUserId);
-    // Reset cross-session active screen when leaving a signed-in session
-    // (preserving initial reload deep-links when trackedUserId === null).
-    if (trackedUserId !== null) {
-      setActiveScreen(initialScreen);
+    if (leavingSignedInSession) {
+      setHasSignedOutOrSwitched(true);
+      setActiveScreen(defaultScreen);
+    } else if (nextUserId !== null) {
+      setActiveScreen(
+        hasSignedOutOrSwitched ? defaultScreen : resolveInitialRoute(defaultScreen).screen,
+      );
     }
   }
 
@@ -74,15 +84,19 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
     const prevUserId = prevUserIdRef.current;
     if (prevUserId !== null && prevUserId !== nextUserId) {
       clearAllPolicyDrafts(prevUserId);
-      const defaultRoute: AppRoute = { screen: initialScreen, params: {} };
-      const nextUrl = serializeRoute(defaultRoute);
+      const nextUrl =
+        nextUserId === null
+          ? initialScreen
+            ? serializeRoute({ screen: initialScreen, params: {} })
+            : '/'
+          : serializeRoute({ screen: defaultScreen, params: {} } satisfies AppRoute);
       const currentUrl = `${window.location.pathname}${window.location.search}`;
       if (nextUrl !== currentUrl) {
         window.history.replaceState(null, '', nextUrl);
       }
     }
     prevUserIdRef.current = nextUserId;
-  }, [nextUserId, initialScreen]);
+  }, [nextUserId, initialScreen, defaultScreen]);
 
   const activeNav = getScreenMeta(activeScreen);
   useDocumentTitle(user ? activeNav.label : null);
@@ -96,6 +110,12 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
     prevViewRef.current = currentView;
   }, [announce, currentView, user, activeNav.label]);
 
+  useEffect(() => {
+    return () => {
+      AuthenticatedWorkspace.resetIfFailed();
+    };
+  }, [nextUserId]);
+
   if (!user) {
     return <LoginScreen />;
   }
@@ -105,10 +125,14 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
       key={user.id}
       title="Unable to load workspace."
       description="Your session is still active. Click Try again to reload the console."
+      onReset={() => {
+        AuthenticatedWorkspace.reset();
+      }}
     >
       <Suspense fallback={<ScreenLoadingFallback />}>
         <AuthenticatedWorkspace
-          initialScreen={initialScreen}
+          initialScreen={defaultScreen}
+          resetToDefaultOnMount={hasSignedOutOrSwitched}
           user={user}
           onActiveScreenChange={setActiveScreen}
         />

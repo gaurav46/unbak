@@ -294,9 +294,16 @@ pub async fn poll_probe_once<C: ProbeLeaseClient>(
                 tracing::warn!(
                     worker_id = %worker_id,
                     probe_job_id = %job_id,
+                    operation = err.operation_context().unwrap_or("complete_probe"),
+                    status = err.http_status(),
+                    detail = err.detail_label(),
                     error_kind = err.kind_label(),
+                    error = %err,
                     "failed to report probe completion"
                 );
+                if err.is_fatal_auth() {
+                    return Err(err);
+                }
             }
         }
         Err(_) => {
@@ -320,23 +327,32 @@ pub async fn poll_probe_once<C: ProbeLeaseClient>(
                 total_latency_ms: elapsed_ms,
             };
             if let Err(err) = client.complete_probe(job_id, req).await {
-                let _ = client
-                    .fail_probe(
-                        job_id,
-                        FailProbeJobRequest {
-                            worker_id: worker_id.to_owned(),
-                            error_detail: "worker probe timed out".to_owned(),
-                            steps,
-                            total_latency_ms: elapsed_ms,
-                        },
-                    )
-                    .await;
+                if !err.is_fatal_auth() {
+                    let _ = client
+                        .fail_probe(
+                            job_id,
+                            FailProbeJobRequest {
+                                worker_id: worker_id.to_owned(),
+                                error_detail: "worker probe timed out".to_owned(),
+                                steps,
+                                total_latency_ms: elapsed_ms,
+                            },
+                        )
+                        .await;
+                }
                 tracing::warn!(
                     worker_id = %worker_id,
                     probe_job_id = %job_id,
+                    operation = err.operation_context().unwrap_or("complete_probe"),
+                    status = err.http_status(),
+                    detail = err.detail_label(),
                     error_kind = err.kind_label(),
+                    error = %err,
                     "failed to report probe timeout completion"
                 );
+                if err.is_fatal_auth() {
+                    return Err(err);
+                }
             }
         }
     }
@@ -468,6 +484,20 @@ async fn unwrap_lease_credentials(
     let started = Instant::now();
     match (&lease.wrapped_secret, lease.target.secret_id) {
         (Some(wrapped), _) => {
+            if !unbak_server::store::is_allowed_credential_secret_purpose(&wrapped.purpose) {
+                return Err(ProbeStepResult {
+                    name: "TLS & Credentials".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message:
+                        "Attached secret envelope purpose is not permitted for connection or sink probes"
+                            .to_owned(),
+                    hint: Some(
+                        "Attach a credential-purpose secret (`connection_credential`, `sink_credential`, or `backup_cert`) rather than a de-identification or signing key."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(started)),
+                });
+            }
             let Some(kek) = runtime.kek_provider.as_ref() else {
                 return Err(ProbeStepResult {
                     name: "TLS & Credentials".to_owned(),

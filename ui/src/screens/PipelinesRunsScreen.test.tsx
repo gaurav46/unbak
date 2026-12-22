@@ -573,6 +573,8 @@ describe('PipelinesRunsScreen', () => {
       snapshot_id: null,
       status: 'failed',
       read_mode: 'selective',
+      partitions_total: 2,
+      partitions_completed: 1,
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000301',
@@ -688,6 +690,8 @@ describe('PipelinesRunsScreen', () => {
       snapshot_id: null,
       status: 'failed',
       read_mode: 'selective',
+      partitions_total: 2,
+      partitions_completed: 1,
       partitions: [
         {
           id: '00000000-0000-4000-800d-000000000311',
@@ -1842,5 +1846,333 @@ describe('PipelinesRunsScreen', () => {
     await user.click(within(detail).getByRole('button', { name: /^abort run$/i }));
     await user.click(within(detail).getByRole('button', { name: /^confirm abort$/i }));
     await waitFor(() => expect(abortCalls).toBe(1));
+  });
+
+  it('requests include_partitions=false for run history, renders summary counts, and hydrates RunDetail via GET /runs/{id}', async () => {
+    const runId = '9f4a21c8-0000-4000-800c-000000000499';
+    const seenIncludePartitionsParams: (string | null)[] = [];
+    const fullRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'running',
+      read_mode: 'selective',
+      partitions_total: 4,
+      partitions_completed: 3,
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000401',
+          run_id: runId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000402',
+          run_id: runId,
+          partition_id: 'dbo.Patients#1',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000403',
+          run_id: runId,
+          partition_id: 'dbo.Encounters#0',
+          table_schema: 'dbo',
+          table_name: 'Encounters',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000404',
+          run_id: runId,
+          partition_id: 'dbo.Encounters#1',
+          table_schema: 'dbo',
+          table_name: 'Encounters',
+          spec: {},
+          status: 'leased',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-09',
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+      ],
+      rows_in: 75_000,
+      rows_out: 74_880,
+      bytes_written: 7_200_000,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-13T14:02:00Z',
+      finished_at: null,
+      commit_id: null,
+      stage_id: 'stage_include_parts_ui',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, ({ request }) => {
+        const url = new URL(request.url);
+        const raw = url.searchParams.get('include_partitions');
+        seenIncludePartitionsParams.push(raw);
+        return HttpResponse.json([
+          {
+            ...fullRun,
+            partitions: raw === 'false' ? [] : fullRun.partitions,
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(fullRun)),
+    );
+
+    setRunPollIntervalMs(60_000);
+    renderAppAs('riley.operator', 'pipelines');
+
+    // Run history row displays 3 / 4 from summary counts even though list returned partitions: [].
+    const runTable = await screen.findByRole('table', { name: /run history/i });
+    expect(await within(runTable).findByText('3 / 4')).toBeInTheDocument();
+    expect(seenIncludePartitionsParams.length).toBeGreaterThan(0);
+    expect(seenIncludePartitionsParams.every((v) => v === 'false')).toBe(true);
+
+    // RunDetail fetches GET /api/runs/{id} and still renders the full per-partition table.
+    const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+    expect(within(detail).getByText('dbo.Encounters#1')).toBeInTheDocument();
+    expect(within(detail).getByText('worker-09')).toBeInTheDocument();
+  });
+
+  it('filters pipelines by search text and schedule status with a clearable empty state', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    expect(screen.getByRole('heading', { name: 'claims-to-iceberg-lake' })).toBeInTheDocument();
+
+    const searchInput = screen.getByLabelText(/search pipelines/i);
+    await user.type(searchInput, 'claims');
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
+      ).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole('heading', { name: 'claims-to-iceberg-lake' })).toBeInTheDocument();
+
+    await user.clear(searchInput);
+    const statusSelect = screen.getByLabelText(/filter pipelines by schedule status/i);
+    await user.selectOptions(statusSelect, 'manual');
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('heading', { name: 'claims-to-iceberg-lake' }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
+    ).toBeInTheDocument();
+
+    // Non-matching search shows filtered empty state with Clear Filters action.
+    await user.type(searchInput, 'nonexistent-pipeline-xyz');
+    expect(await screen.findByText(/no matching pipelines/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /clear filters/i }));
+    expect(
+      await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
+    ).toBeInTheDocument();
+  });
+
+  it('clones a scheduled pipeline from its card modal with schedule paused by default', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    await user.click(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByLabelText(/new pipeline name/i)).toHaveValue(
+      'claims-to-iceberg-lake (Copy)',
+    );
+    expect(within(dialog).getByLabelText(/schedule \(5-field utc cron/i)).toHaveValue('0 2 * * *');
+    expect(within(dialog).getByLabelText(/enable schedule immediately/i)).not.toBeChecked();
+
+    await user.click(within(dialog).getByRole('button', { name: /^clone pipeline$/i }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(
+      await screen.findByRole('heading', { name: 'claims-to-iceberg-lake (Copy)' }),
+    ).toBeInTheDocument();
+
+    // Filtering by paused shows the newly cloned pipeline.
+    await user.selectOptions(
+      screen.getByLabelText(/filter pipelines by schedule status/i),
+      'paused',
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('heading', { name: 'claims-to-iceberg-lake' }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole('heading', { name: 'claims-to-iceberg-lake (Copy)' }),
+    ).toBeInTheDocument();
+  });
+
+  it('bulk pauses and resumes selected pipelines with partial skipped feedback', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    const main = screen.getByRole('main');
+
+    // Bulk toolbar is hidden until at least one pipeline is selected.
+    expect(
+      within(main).queryByRole('region', { name: /bulk schedule actions/i }),
+    ).not.toBeInTheDocument();
+
+    await user.click(within(main).getByLabelText(/select pipeline claims-to-iceberg-lake/i));
+    const toolbar = await within(main).findByRole('region', { name: /bulk schedule actions/i });
+    expect(within(toolbar).getByText(/1 pipeline selected/i)).toBeInTheDocument();
+
+    // Select All Visible adds the manual-only clinical pipeline.
+    await user.click(within(toolbar).getByRole('button', { name: /select all visible/i }));
+    expect(within(toolbar).getByText(/2 pipelines selected/i)).toBeInTheDocument();
+
+    // Pause Selected updates the active claims pipeline and skips the manual-only clinical pipeline.
+    await user.click(within(toolbar).getByRole('button', { name: /pause selected/i }));
+    const summary = await within(main).findByRole('status');
+    expect(summary).toHaveTextContent(/bulk pause complete: 1 updated, 1 skipped/i);
+    expect(summary).toHaveTextContent(/manual-only pipeline has no cron schedule/i);
+
+    // Selection is cleared after bulk action; re-select claims pipeline and resume it.
+    await user.click(within(main).getByLabelText(/select pipeline claims-to-iceberg-lake/i));
+    const resumeToolbar = await within(main).findByRole('region', {
+      name: /bulk schedule actions/i,
+    });
+    await user.click(within(resumeToolbar).getByRole('button', { name: /resume selected/i }));
+
+    const resumeSummary = await within(main).findByRole('status');
+    expect(resumeSummary).toHaveTextContent(/bulk resume complete: 1 updated/i);
+  });
+
+  it('disables clone buttons and multi-select checkboxes for read-only viewers', async () => {
+    renderAppAs('pat.viewer', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    expect(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i })).toBeDisabled();
+    expect(screen.getByLabelText(/select pipeline claims-to-iceberg-lake/i)).toBeDisabled();
+    expect(
+      screen.queryByRole('region', { name: /bulk schedule actions/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('wires aria-controls and restores focus on Cancel, Escape, and schedule save for pipeline and schedule inline editors', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    // Pipeline edit disclosure: aria-controls matches panel id, Cancel and Escape restore focus.
+    const editPipelineBtn = screen.getByRole('button', {
+      name: /^edit clinical-lowerenv-to-clickhouse$/i,
+    });
+    expect(editPipelineBtn).toHaveAttribute('aria-expanded', 'false');
+    const editPanelId = editPipelineBtn.getAttribute('aria-controls');
+    expect(editPanelId).toBeTruthy();
+
+    await user.click(editPipelineBtn);
+    expect(editPipelineBtn).toHaveAttribute('aria-expanded', 'true');
+    const editForm = screen.getByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(document.getElementById(editPanelId!)).toContainElement(editForm);
+
+    await user.click(within(editForm).getByRole('button', { name: /^cancel$/i }));
+    expect(editPipelineBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editPipelineBtn).toHaveFocus();
+
+    await user.click(editPipelineBtn);
+    await user.keyboard('{Escape}');
+    expect(editPipelineBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editPipelineBtn).toHaveFocus();
+
+    // Schedule edit disclosure on scheduled pipeline: aria-controls matches panel id, Escape restores focus.
+    const editScheduleBtn = screen.getByRole('button', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    expect(editScheduleBtn).toHaveAttribute('aria-expanded', 'false');
+    const schedulePanelId = editScheduleBtn.getAttribute('aria-controls');
+    expect(schedulePanelId).toBeTruthy();
+
+    await user.click(editScheduleBtn);
+    expect(editScheduleBtn).toHaveAttribute('aria-expanded', 'true');
+    const scheduleForm = screen.getByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    expect(document.getElementById(schedulePanelId!)).toContainElement(scheduleForm);
+
+    await user.keyboard('{Escape}');
+    expect(editScheduleBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editScheduleBtn).toHaveFocus();
+
+    // Manual pipeline Add Schedule: saving unmounts Add Schedule and moves focus to a connected control in the row.
+    const addScheduleBtn = screen.getByRole('button', {
+      name: /add schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(addScheduleBtn).toHaveAttribute('aria-expanded', 'false');
+    const addSchedulePanelId = addScheduleBtn.getAttribute('aria-controls');
+    expect(addSchedulePanelId).toBeTruthy();
+
+    await user.click(addScheduleBtn);
+    expect(addScheduleBtn).toHaveAttribute('aria-expanded', 'true');
+    const addScheduleForm = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(document.getElementById(addSchedulePanelId!)).toContainElement(addScheduleForm);
+
+    const cronInput = within(addScheduleForm).getByLabelText(/cron expression/i);
+    await user.type(cronInput, '0 3 * * *');
+    await user.click(within(addScheduleForm).getByRole('button', { name: /save schedule/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('form', { name: /edit schedule for clinical-lowerenv-to-clickhouse/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement?.isConnected).toBe(true);
   });
 });

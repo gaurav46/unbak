@@ -417,6 +417,224 @@ describe('SharedWorkerHub WebSocket multiplexer', () => {
     });
     expect(hub.activeChannelCount).toBe(0);
   });
+
+  it('transitions to blocked and stops reconnect timers after three pre-open failures when REST is reachable, and retries on demand', async () => {
+    vi.useFakeTimers();
+    const sockets: FakeWebSocket[] = [];
+    const checkRestReachable = vi.fn(() => Promise.resolve(true));
+    const hub = new SharedWorkerHub({
+      transport: 'shared-worker',
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      baseReconnectDelayMs: 1_000,
+      maxReconnectDelayMs: 15_000,
+      checkRestReachable,
+    });
+
+    const tab1 = createFakePortPair();
+    hub.attachPort(tab1.workerPort);
+    tab1.tabPort.postMessage({
+      type: 'connect',
+      wsUrl: 'ws://localhost:5173/api/events/ws',
+      token: 'tok-blocked',
+      sessionKey: deriveSessionKey('user-blocked', 'tok-blocked'),
+    });
+
+    // Failure 1 before onopen (simulated HTTP 403 upgrade rejection) -> reconnecting after 1s.
+    expect(sockets).toHaveLength(1);
+    sockets[0]!.simulateClose(1006, '');
+    expect(tab1.receivedByTab.at(-1)).toEqual({
+      type: 'status',
+      state: 'reconnecting',
+      transport: 'shared-worker',
+    });
+    expect(checkRestReachable).not.toHaveBeenCalled();
+
+    // Failure 2 before onopen -> reconnecting after 2s.
+    vi.advanceTimersByTime(1_000);
+    expect(sockets).toHaveLength(2);
+    sockets[1]!.simulateClose(1006, '');
+    expect(tab1.receivedByTab.at(-1)).toEqual({
+      type: 'status',
+      state: 'reconnecting',
+      transport: 'shared-worker',
+    });
+    expect(checkRestReachable).not.toHaveBeenCalled();
+
+    // Failure 3 before onopen -> REST probe runs, confirms reachable, emits blocked and halts timers.
+    vi.advanceTimersByTime(2_000);
+    expect(sockets).toHaveLength(3);
+    sockets[2]!.simulateClose(1006, '');
+    expect(checkRestReachable).toHaveBeenCalledTimes(1);
+    expect(checkRestReachable).toHaveBeenCalledWith(
+      'ws://localhost:5173/api/events/ws',
+      'tok-blocked',
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(tab1.receivedByTab.at(-1)).toEqual({
+      type: 'status',
+      state: 'blocked',
+      transport: 'shared-worker',
+    });
+
+    // Advancing well past 15s max reconnect delay must NOT open any further WebSockets.
+    vi.advanceTimersByTime(60_000);
+    expect(sockets).toHaveLength(3);
+
+    // A second tab joining the same user channel receives blocked without restarting the loop.
+    const tab2 = createFakePortPair();
+    hub.attachPort(tab2.workerPort);
+    tab2.tabPort.postMessage({
+      type: 'connect',
+      wsUrl: 'ws://localhost:5173/api/events/ws',
+      token: 'tok-blocked-2',
+      sessionKey: deriveSessionKey('user-blocked', 'tok-blocked-2'),
+    });
+    expect(tab2.receivedByTab.at(-1)).toEqual({
+      type: 'status',
+      state: 'blocked',
+      transport: 'shared-worker',
+    });
+    expect(sockets).toHaveLength(3);
+
+    // Clicking Retry connection resets the counter and opens a fresh WebSocket immediately.
+    tab1.tabPort.postMessage({ type: 'retry' });
+    expect(sockets).toHaveLength(4);
+    expect(tab1.receivedByTab.at(-1)).toEqual({
+      type: 'status',
+      state: 'connecting',
+      transport: 'shared-worker',
+    });
+
+    sockets[3]!.simulateOpen();
+    expect(sockets[3]!.sent).toEqual([JSON.stringify({ type: 'auth', token: 'tok-blocked' })]);
+    sockets[3]!.simulateFrame({
+      type: 'authenticated',
+      user_id: 'user-blocked',
+      connection_id: 'conn-recovered',
+    });
+    expect(tab1.receivedByTab.at(-1)).toEqual({
+      type: 'status',
+      state: 'connected',
+      transport: 'shared-worker',
+    });
+    expect(tab2.receivedByTab.at(-1)).toEqual({
+      type: 'status',
+      state: 'connected',
+      transport: 'shared-worker',
+    });
+  });
+
+  it('continues normal reconnecting backoff when REST reachability check fails after three pre-open failures', async () => {
+    vi.useFakeTimers();
+    const sockets: FakeWebSocket[] = [];
+    const checkRestReachable = vi.fn(() => Promise.resolve(false));
+    const hub = new SharedWorkerHub({
+      transport: 'shared-worker',
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      baseReconnectDelayMs: 500,
+      maxReconnectDelayMs: 4_000,
+      checkRestReachable,
+    });
+
+    const tab = createFakePortPair();
+    hub.attachPort(tab.workerPort);
+    tab.tabPort.postMessage({
+      type: 'connect',
+      wsUrl: 'ws://localhost:5173/api/events/ws',
+      token: 'tok-offline',
+      sessionKey: deriveSessionKey('user-offline', 'tok-offline'),
+    });
+
+    sockets[0]!.simulateClose(1006, '');
+    vi.advanceTimersByTime(500);
+    sockets[1]!.simulateClose(1006, '');
+    vi.advanceTimersByTime(1_000);
+    sockets[2]!.simulateClose(1006, '');
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(checkRestReachable).toHaveBeenCalledTimes(1);
+    expect(tab.receivedByTab.at(-1)).toEqual({
+      type: 'status',
+      state: 'reconnecting',
+      transport: 'shared-worker',
+    });
+
+    // Server is down, so backoff timer still schedules attempt 4.
+    vi.advanceTimersByTime(2_000);
+    expect(sockets).toHaveLength(4);
+  });
+
+  it('probes /auth/me over HTTP via default fetch check and resets pre-open failures after onopen', async () => {
+    vi.useFakeTimers();
+    const fetchSpy = vi.fn(() => Promise.resolve(new Response('{}', { status: 200 })));
+    vi.stubGlobal('fetch', fetchSpy);
+    try {
+      const sockets: FakeWebSocket[] = [];
+      const hub = new SharedWorkerHub({
+        transport: 'direct-ws',
+        createWebSocket: (url) => {
+          const ws = new FakeWebSocket(url);
+          sockets.push(ws);
+          return ws;
+        },
+        baseReconnectDelayMs: 100,
+        maxReconnectDelayMs: 400,
+      });
+
+      const tab = createFakePortPair();
+      hub.attachPort(tab.workerPort);
+      tab.tabPort.postMessage({
+        type: 'connect',
+        wsUrl: 'ws://localhost:5173/api/events/ws',
+        token: 'tok-probe',
+        sessionKey: deriveSessionKey('user-probe', 'tok-probe'),
+      });
+
+      // Two pre-open failures followed by a successful open reset the failure counter.
+      sockets[0]!.simulateClose(1006, '');
+      vi.advanceTimersByTime(100);
+      sockets[1]!.simulateClose(1006, '');
+      vi.advanceTimersByTime(200);
+      sockets[2]!.simulateOpen();
+      sockets[2]!.simulateClose(1006, '');
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Three consecutive pre-open failures now trigger the default REST probe to /auth/me.
+      vi.advanceTimersByTime(400);
+      sockets[3]!.simulateClose(1006, '');
+      vi.advanceTimersByTime(400);
+      sockets[4]!.simulateClose(1006, '');
+      vi.advanceTimersByTime(400);
+      sockets[5]!.simulateClose(1006, '');
+
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const [probeUrl, probeInit] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
+      expect(probeUrl).toBe('http://localhost:5173/api/auth/me');
+      expect(probeInit.method).toBe('GET');
+      expect(probeInit.credentials).toBe('same-origin');
+      expect((probeInit.headers as Record<string, string>).Authorization).toBe('Bearer tok-probe');
+      expect(tab.receivedByTab.at(-1)).toEqual({
+        type: 'status',
+        state: 'blocked',
+        transport: 'direct-ws',
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe('RealtimeClient transport selection & WebSocket URL builder', () => {
@@ -771,7 +989,7 @@ describe('canUserReceiveEvent RBAC parity', () => {
     const userEvent = makeEvent({ kind: 'user_created', screen: 'users' });
     const unmaskEvent = makeEvent({ kind: 'sample_unmasked', screen: 'classifications' });
     const keyEvent = makeEvent({ kind: 'key_rotated', screen: 'users' });
-    const pqcEvent = makeEvent({ kind: 'pqc_keys_rotated', screen: 'users' });
+    const pqcEvent = makeEvent({ kind: 'pqc_keys_rotated', screen: 'security' });
 
     // Viewer sees standard governance events and global PQC key rotations, never admin/unmask/key events.
     expect(canUserReceiveEvent(viewerPerms, connEvent)).toBe(true);
