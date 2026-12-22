@@ -147,6 +147,10 @@ pub enum RealtimeEventKind {
     PipelineUpdated,
     /// An existing extraction pipeline was deleted.
     PipelineDeleted,
+    /// A scheduled pipeline reached its consecutive failure warning threshold.
+    PipelineFailureWarning,
+    /// A scheduled pipeline reached its consecutive failure auto-disable threshold and was paused.
+    PipelineAutoDisabled,
     /// A pipeline run was started.
     RunStarted,
     /// A pipeline run or partition state progressed.
@@ -211,6 +215,8 @@ impl RealtimeEventKind {
             Self::PipelineCreated
             | Self::PipelineUpdated
             | Self::PipelineDeleted
+            | Self::PipelineFailureWarning
+            | Self::PipelineAutoDisabled
             | Self::RunStarted
             | Self::RunUpdated
             | Self::RunCommitted
@@ -846,6 +852,8 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         | RealtimeEventKind::PipelineCreated
         | RealtimeEventKind::PipelineUpdated
         | RealtimeEventKind::PipelineDeleted
+        | RealtimeEventKind::PipelineFailureWarning
+        | RealtimeEventKind::PipelineAutoDisabled
         | RealtimeEventKind::RunStarted
         | RealtimeEventKind::RunUpdated
         | RealtimeEventKind::RunCommitted

@@ -26,8 +26,8 @@ use crate::models::{
     CreateSecretRequest, CreateSinkRequest, DeleteClassificationRulePackResponse,
     DeleteConnectionResponse, DeleteNotificationChannelResponse, DeletePipelineResponse,
     DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
-    DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    DryRunResponse, FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest,
+    FailProbeJobRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob, LeasedProbeJob, LineageEdge,
     LogoutResponse, NotificationChannel, NotificationDelivery, Permission, PermissionOverride,
     Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
@@ -901,7 +901,20 @@ pub trait MetadataStore: Send + Sync {
         &self,
         partition_row_id: Uuid,
         req: FailPartitionRequest,
-    ) -> Result<RunPartition>;
+    ) -> Result<RunPartition> {
+        self.fail_partition_at(partition_row_id, req, Timestamp::now())
+            .await
+            .map(|outcome| outcome.partition)
+    }
+
+    /// Report a partition failure at an explicit timestamp, updating consecutive failure streaks
+    /// and returning any warning or auto-disable alert triggered on the parent pipeline.
+    async fn fail_partition_at(
+        &self,
+        partition_row_id: Uuid,
+        req: FailPartitionRequest,
+        now: Timestamp,
+    ) -> Result<FailPartitionOutcome>;
 
     /// Append a custom audit event directly into the hash-chained & ML-DSA-65 signed audit log.
     async fn append_audit(&self, event: AuditEvent) -> Result<AuditEntry>;

@@ -370,6 +370,30 @@ export function PipelinesRunsScreen({
     );
   };
 
+  const handleResetAndResume = (pipeline: Pipeline) => {
+    setActionError(null);
+    setPendingScheduleIds((prev) => new Set(prev).add(pipeline.id));
+    updateSchedule.mutate(
+      {
+        pipelineId: pipeline.id,
+        body: { schedule_enabled: true },
+      },
+      {
+        onSuccess: () => {
+          announce(`Reset failure streak and resumed schedule for ${pipeline.name}.`);
+        },
+        onError: (err) => setActionError(errorMessage(err)),
+        onSettled: () => {
+          setPendingScheduleIds((prev) => {
+            const next = new Set(prev);
+            next.delete(pipeline.id);
+            return next;
+          });
+        },
+      },
+    );
+  };
+
   const stageAction =
     onNavigate || onSelectScreen
       ? {
@@ -499,6 +523,16 @@ export function PipelinesRunsScreen({
               const isEditing = editingPipelineId === pipe.id;
               const isTogglingSchedule = pendingScheduleIds.has(pipe.id);
               const isEditingSchedule = editingScheduleId === pipe.id;
+              const isAutoPaused = Boolean(pipe.auto_disabled_at);
+              const showWarningStreak =
+                !isAutoPaused &&
+                pipe.consecutive_failures > 0 &&
+                pipe.failure_warning_count !== null &&
+                pipe.failure_warning_count !== undefined;
+              const warningReached =
+                showWarningStreak &&
+                (Boolean(pipe.failure_warning_sent_at) ||
+                  pipe.consecutive_failures >= (pipe.failure_warning_count ?? 0));
               return (
                 <div
                   key={pipe.id}
@@ -531,20 +565,28 @@ export function PipelinesRunsScreen({
                           <>
                             <span
                               className={
-                                pipe.schedule_enabled
-                                  ? 'inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800'
-                                  : 'inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800'
+                                isAutoPaused
+                                  ? 'inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800'
+                                  : pipe.schedule_enabled
+                                    ? 'inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800'
+                                    : 'inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800'
                               }
                             >
                               <span
                                 className={
-                                  pipe.schedule_enabled
-                                    ? 'h-1.5 w-1.5 rounded-full bg-emerald-600'
-                                    : 'h-1.5 w-1.5 rounded-full bg-amber-600'
+                                  isAutoPaused
+                                    ? 'h-1.5 w-1.5 rounded-full bg-rose-600'
+                                    : pipe.schedule_enabled
+                                      ? 'h-1.5 w-1.5 rounded-full bg-emerald-600'
+                                      : 'h-1.5 w-1.5 rounded-full bg-amber-600'
                                 }
                                 aria-hidden="true"
                               />
-                              {pipe.schedule_enabled ? 'Active' : 'Paused'}
+                              {isAutoPaused
+                                ? 'Auto-paused'
+                                : pipe.schedule_enabled
+                                  ? 'Active'
+                                  : 'Paused'}
                             </span>
                             <span className="inline-flex items-center gap-1 font-mono text-slate-700">
                               <Clock className="h-3 w-3 text-slate-500" aria-hidden="true" />
@@ -554,8 +596,21 @@ export function PipelinesRunsScreen({
                               <span className="text-slate-500">
                                 · Next run: {formatUtcScheduleTime(pipe.next_run_at)}
                               </span>
-                            ) : (
+                            ) : !isAutoPaused ? (
                               <span className="text-slate-500">· Schedule paused</span>
+                            ) : null}
+                            {showWarningStreak && (
+                              <span
+                                data-testid={`pipeline-failure-streak-${pipe.id}`}
+                                className="font-medium text-rose-700"
+                              >
+                                {pipe.consecutive_failures} of {pipe.failure_warning_count} failures
+                                (
+                                {warningReached
+                                  ? 'warning threshold reached'
+                                  : 'warning threshold approaching'}
+                                )
+                              </span>
                             )}
                           </>
                         ) : (
@@ -617,6 +672,36 @@ export function PipelinesRunsScreen({
                       </OutlinedButton>
                     </div>
                   </div>
+                  {isAutoPaused && (
+                    <div
+                      role="alert"
+                      data-testid={`pipeline-auto-paused-banner-${pipe.id}`}
+                      className="rounded-lg border border-rose-200 bg-rose-50/70 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <AlertTriangle
+                          className="h-4 w-4 text-rose-700 shrink-0 mt-0.5"
+                          aria-hidden="true"
+                        />
+                        <p className="text-xs text-rose-900 leading-relaxed">
+                          {pipe.auto_disable_reason ??
+                            `Schedule auto-paused after ${pipe.consecutive_failures} consecutive failures.`}
+                        </p>
+                      </div>
+                      {canCreate && (
+                        <ActionButton
+                          tone="outlined"
+                          pending={isTogglingSchedule}
+                          pendingLabel="Resuming…"
+                          onClick={() => handleResetAndResume(pipe)}
+                          aria-label={`Reset and resume schedule for ${pipe.name}`}
+                          className="shrink-0 rounded-full border-rose-600 bg-white px-3.5 py-1.5 text-xs font-semibold text-rose-800 hover:bg-rose-50"
+                        >
+                          Reset &amp; Resume
+                        </ActionButton>
+                      )}
+                    </div>
+                  )}
                   <div className="flex flex-wrap gap-2">
                     <ActionButton
                       tone="outlined"
@@ -649,27 +734,29 @@ export function PipelinesRunsScreen({
                     </ActionButton>
                     {canCreate && pipe.schedule_cron && (
                       <>
-                        <ActionButton
-                          tone="outlined"
-                          pending={isTogglingSchedule}
-                          pendingLabel={pipe.schedule_enabled ? 'Pausing…' : 'Resuming…'}
-                          onClick={() => handleToggleSchedule(pipe)}
-                          aria-label={
-                            pipe.schedule_enabled
-                              ? `Pause schedule for ${pipe.name}`
-                              : `Resume schedule for ${pipe.name}`
-                          }
-                          icon={
-                            pipe.schedule_enabled ? (
-                              <Pause className="h-3.5 w-3.5" aria-hidden="true" />
-                            ) : (
-                              <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                            )
-                          }
-                          className="rounded-full px-3 py-1.5 text-xs font-semibold"
-                        >
-                          {pipe.schedule_enabled ? 'Pause' : 'Resume'}
-                        </ActionButton>
+                        {!isAutoPaused && (
+                          <ActionButton
+                            tone="outlined"
+                            pending={isTogglingSchedule}
+                            pendingLabel={pipe.schedule_enabled ? 'Pausing…' : 'Resuming…'}
+                            onClick={() => handleToggleSchedule(pipe)}
+                            aria-label={
+                              pipe.schedule_enabled
+                                ? `Pause schedule for ${pipe.name}`
+                                : `Resume schedule for ${pipe.name}`
+                            }
+                            icon={
+                              pipe.schedule_enabled ? (
+                                <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                              ) : (
+                                <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                              )
+                            }
+                            className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                          >
+                            {pipe.schedule_enabled ? 'Pause' : 'Resume'}
+                          </ActionButton>
+                        )}
                         <OutlinedButton
                           aria-expanded={isEditingSchedule}
                           aria-label={`Edit schedule for ${pipe.name}`}
@@ -1143,12 +1230,49 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const updateSchedule = useUpdatePipelineSchedule();
   const [cronInput, setCronInput] = useState(pipeline.schedule_cron ?? '');
   const [enabled, setEnabled] = useState(pipeline.schedule_cron ? pipeline.schedule_enabled : true);
+  const [warnCountInput, setWarnCountInput] = useState(
+    String(pipeline.failure_warning_count ?? 20),
+  );
+  const [warnDaysInput, setWarnDaysInput] = useState(
+    String(Math.max(1, Math.round((pipeline.failure_warning_window_hours ?? 96) / 24))),
+  );
+  const [autoPauseEnabled, setAutoPauseEnabled] = useState(
+    pipeline.failure_auto_disable_count !== null &&
+      pipeline.failure_auto_disable_count !== undefined,
+  );
+  const [pauseCountInput, setPauseCountInput] = useState(
+    String(pipeline.failure_auto_disable_count ?? 30),
+  );
+  const [pauseDaysInput, setPauseDaysInput] = useState(
+    String(Math.max(1, Math.round((pipeline.failure_auto_disable_window_hours ?? 168) / 24))),
+  );
   const [error, setError] = useState<string | null>(null);
 
   const trimmedCron = cronInput.trim();
   const validation = trimmedCron ? validateCronExpression(trimmedCron) : null;
-  const canSave = trimmedCron === '' || Boolean(validation?.valid);
   const effectiveEnabled = trimmedCron !== '' && enabled;
+
+  const parsedWarnCount = Number.parseInt(warnCountInput, 10);
+  const parsedWarnDays = Number.parseInt(warnDaysInput, 10);
+  const parsedPauseCount = Number.parseInt(pauseCountInput, 10);
+  const parsedPauseDays = Number.parseInt(pauseDaysInput, 10);
+
+  let guardrailError: string | null = null;
+  if (!Number.isInteger(parsedWarnCount) || parsedWarnCount < 1) {
+    guardrailError = 'Warning failure count must be at least 1.';
+  } else if (!Number.isInteger(parsedWarnDays) || parsedWarnDays < 1) {
+    guardrailError = 'Warning window must be at least 1 day.';
+  } else if (autoPauseEnabled) {
+    if (!Number.isInteger(parsedPauseCount) || parsedPauseCount < 1) {
+      guardrailError = 'Auto-pause failure count must be at least 1.';
+    } else if (!Number.isInteger(parsedPauseDays) || parsedPauseDays < 1) {
+      guardrailError = 'Auto-pause window must be at least 1 day.';
+    } else if (parsedWarnCount >= parsedPauseCount) {
+      guardrailError = 'Warning failure count must be strictly less than auto-pause failure count.';
+    }
+  }
+
+  const canSave = (trimmedCron === '' || Boolean(validation?.valid)) && guardrailError === null;
 
   const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -1160,6 +1284,10 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         body: {
           schedule_cron: trimmedCron ? trimmedCron : null,
           schedule_enabled: effectiveEnabled,
+          failure_warning_count: parsedWarnCount,
+          failure_warning_window_hours: parsedWarnDays * 24,
+          failure_auto_disable_count: autoPauseEnabled ? parsedPauseCount : null,
+          failure_auto_disable_window_hours: parsedPauseDays * 24,
         },
       },
       {
@@ -1231,9 +1359,86 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         </button>
       </div>
 
-      {error && (
+      <div className="space-y-2.5 pt-2 border-t border-slate-200">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+            Failure Guardrails
+          </span>
+          <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={autoPauseEnabled}
+              onChange={(e) => {
+                setAutoPauseEnabled(e.target.checked);
+                setError(null);
+              }}
+              className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+            />
+            Auto-pause enabled
+          </label>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5">
+          <label className="block space-y-1">
+            <span className="text-slate-600 font-medium">Warn after failures</span>
+            <TextInput
+              type="number"
+              min={1}
+              value={warnCountInput}
+              onChange={(e) => {
+                setWarnCountInput(e.target.value);
+                setError(null);
+              }}
+              className="w-full rounded-md px-2.5 py-1.5 text-xs"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className="text-slate-600 font-medium">Within days (warning)</span>
+            <TextInput
+              type="number"
+              min={1}
+              value={warnDaysInput}
+              onChange={(e) => {
+                setWarnDaysInput(e.target.value);
+                setError(null);
+              }}
+              className="w-full rounded-md px-2.5 py-1.5 text-xs"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className="text-slate-600 font-medium">Auto-pause after failures</span>
+            <TextInput
+              type="number"
+              min={2}
+              disabled={!autoPauseEnabled}
+              value={pauseCountInput}
+              onChange={(e) => {
+                setPauseCountInput(e.target.value);
+                setError(null);
+              }}
+              className="w-full rounded-md px-2.5 py-1.5 text-xs disabled:opacity-50"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className="text-slate-600 font-medium">Within days (auto-pause)</span>
+            <TextInput
+              type="number"
+              min={1}
+              disabled={!autoPauseEnabled}
+              value={pauseDaysInput}
+              onChange={(e) => {
+                setPauseDaysInput(e.target.value);
+                setError(null);
+              }}
+              className="w-full rounded-md px-2.5 py-1.5 text-xs disabled:opacity-50"
+            />
+          </label>
+        </div>
+      </div>
+
+      {(guardrailError || error) && (
         <div role="alert" className="text-rose-700 font-medium">
-          {error}
+          {guardrailError ?? error}
         </div>
       )}
 

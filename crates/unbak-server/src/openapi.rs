@@ -883,6 +883,13 @@ fn build_paths() -> Value {
                 "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
             }),
         );
+        responses.insert(
+            "422".to_owned(),
+            json!({
+                "description": "Invalid failure threshold configuration (e.g. warning count >= auto-disable count)",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
     }
     add(
         "/api/pipelines/{id}/schedule",
@@ -2815,7 +2822,22 @@ fn build_schemas() -> Value {
         "Pipeline",
         json!({
             "type": "object",
-            "required": ["id", "name", "connection_id", "sink_id", "policy_id", "policy_version", "target_mode", "drift_policy", "schedule_enabled", "created_by", "created_at"],
+            "required": [
+                "id",
+                "name",
+                "connection_id",
+                "sink_id",
+                "policy_id",
+                "policy_version",
+                "target_mode",
+                "drift_policy",
+                "schedule_enabled",
+                "consecutive_failures",
+                "failure_warning_window_hours",
+                "failure_auto_disable_window_hours",
+                "created_by",
+                "created_at"
+            ],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "name": { "type": "string" },
@@ -2829,6 +2851,15 @@ fn build_schemas() -> Value {
                 "schedule_enabled": { "type": "boolean" },
                 "next_run_at": { "type": ["string", "null"], "format": "date-time" },
                 "last_scheduled_at": { "type": ["string", "null"], "format": "date-time" },
+                "consecutive_failures": { "type": "integer", "minimum": 0 },
+                "first_failure_at": { "type": ["string", "null"], "format": "date-time" },
+                "failure_warning_sent_at": { "type": ["string", "null"], "format": "date-time" },
+                "auto_disabled_at": { "type": ["string", "null"], "format": "date-time" },
+                "auto_disable_reason": { "type": ["string", "null"] },
+                "failure_warning_count": { "type": ["integer", "null"], "minimum": 1 },
+                "failure_warning_window_hours": { "type": "integer", "minimum": 1 },
+                "failure_auto_disable_count": { "type": ["integer", "null"], "minimum": 1 },
+                "failure_auto_disable_window_hours": { "type": "integer", "minimum": 1 },
                 "created_by": { "type": "string", "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" }
             }
@@ -2883,7 +2914,11 @@ fn build_schemas() -> Value {
             "type": "object",
             "properties": {
                 "schedule_cron": { "type": ["string", "null"] },
-                "schedule_enabled": { "type": "boolean" }
+                "schedule_enabled": { "type": "boolean" },
+                "failure_warning_count": { "type": ["integer", "null"], "minimum": 1 },
+                "failure_warning_window_hours": { "type": "integer", "minimum": 1 },
+                "failure_auto_disable_count": { "type": ["integer", "null"], "minimum": 1 },
+                "failure_auto_disable_window_hours": { "type": "integer", "minimum": 1 }
             }
         }),
     );
@@ -3222,6 +3257,8 @@ fn build_schemas() -> Value {
                 "pipeline_created",
                 "pipeline_updated",
                 "pipeline_deleted",
+                "pipeline_failure_warning",
+                "pipeline_auto_disabled",
                 "run_started",
                 "run_updated",
                 "run_committed",

@@ -97,6 +97,14 @@ pub const MIGRATION_0012_UP: &str = include_str!("../../../migrations/0012_polic
 pub const MIGRATION_0012_DOWN: &str =
     include_str!("../../../migrations/0012_policy_archive.down.sql");
 
+/// Embedded SQL for `migrations/0013_pipeline_failure_thresholds.up.sql`.
+pub const MIGRATION_0013_UP: &str =
+    include_str!("../../../migrations/0013_pipeline_failure_thresholds.up.sql");
+
+/// Embedded SQL for `migrations/0013_pipeline_failure_thresholds.down.sql`.
+pub const MIGRATION_0013_DOWN: &str =
+    include_str!("../../../migrations/0013_pipeline_failure_thresholds.down.sql");
+
 /// List all persisted custom sensitivity rule packs in deterministic creation order.
 pub const LIST_CUSTOM_RULE_PACKS_SQL: &str = r#"
 SELECT id, name, version, description, rules, enabled,
@@ -830,6 +838,23 @@ mod tests {
         assert!(MIGRATION_0012_UP.contains("WHERE archived_at IS NULL"));
         assert!(MIGRATION_0012_DOWN.contains("DROP INDEX IF EXISTS uq_policies_active_name;"));
         assert!(MIGRATION_0012_DOWN.contains("DROP COLUMN IF EXISTS archived_at;"));
+
+        // Migration 0013: pipeline failure streak tracking and auto-pause thresholds.
+        assert!(MIGRATION_0013_UP.contains("ADD COLUMN consecutive_failures"));
+        assert!(MIGRATION_0013_UP.contains("ADD COLUMN first_failure_at"));
+        assert!(MIGRATION_0013_UP.contains("ADD COLUMN failure_warning_sent_at"));
+        assert!(MIGRATION_0013_UP.contains("ADD COLUMN auto_disabled_at"));
+        assert!(MIGRATION_0013_UP.contains("ADD COLUMN auto_disable_reason"));
+        assert!(MIGRATION_0013_UP.contains("ADD COLUMN failure_warning_count"));
+        assert!(MIGRATION_0013_UP.contains("ADD COLUMN failure_warning_window_hours"));
+        assert!(MIGRATION_0013_UP.contains("ADD COLUMN failure_auto_disable_count"));
+        assert!(MIGRATION_0013_UP.contains("ADD COLUMN failure_auto_disable_window_hours"));
+        assert!(MIGRATION_0013_UP.contains("chk_pipelines_failure_thresholds"));
+        assert!(
+            MIGRATION_0013_DOWN
+                .contains("DROP CONSTRAINT IF EXISTS chk_pipelines_failure_thresholds")
+        );
+        assert!(MIGRATION_0013_DOWN.contains("DROP COLUMN IF EXISTS consecutive_failures;"));
     }
 
     #[test]

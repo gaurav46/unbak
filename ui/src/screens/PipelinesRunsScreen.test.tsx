@@ -4,7 +4,7 @@ import { http, HttpResponse } from 'msw';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { setRunPollIntervalMs } from '../api/hooks';
-import type { Run } from '../api/types';
+import type { Pipeline, Run } from '../api/types';
 import { PIPELINE_CLAIMS, PIPELINE_CLINICAL, POLICY_CLINICAL, POLICY_PROD } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -1842,5 +1842,161 @@ describe('PipelinesRunsScreen', () => {
     await user.click(within(detail).getByRole('button', { name: /^abort run$/i }));
     await user.click(within(detail).getByRole('button', { name: /^confirm abort$/i }));
     await waitFor(() => expect(abortCalls).toBe(1));
+  });
+
+  it('shows warning streak indicator, auto-paused recovery banner with Reset & Resume, and Failure Guardrails editor', async () => {
+    const user = userEvent.setup();
+    const patchBodies: Array<Record<string, unknown>> = [];
+    let currentPipelines: Pipeline[] = [
+      {
+        id: PIPELINE_CLINICAL,
+        name: 'orders-hourly-sync',
+        connection_id: '00000000-0000-4000-8002-000000000001',
+        policy_id: POLICY_CLINICAL,
+        policy_version: 2,
+        sink_id: '00000000-0000-4000-8003-000000000001',
+        target_mode: 'raw',
+        drift_policy: 'block_breaking',
+        schedule_cron: '0 * * * *',
+        schedule_enabled: false,
+        next_run_at: null,
+        last_scheduled_at: '2026-12-20T12:00:00Z',
+        consecutive_failures: 30,
+        first_failure_at: '2026-12-13T12:00:00Z',
+        failure_warning_sent_at: '2026-12-17T12:00:00Z',
+        auto_disabled_at: '2026-12-20T12:00:00Z',
+        auto_disable_reason:
+          'Schedule auto-paused after 30 consecutive failures over 7 days (last error: source_connection_timeout).',
+        failure_warning_count: 20,
+        failure_warning_window_hours: 96,
+        failure_auto_disable_count: 30,
+        failure_auto_disable_window_hours: 168,
+        created_by: '00000000-0000-4000-8001-000000000002',
+        created_at: '2026-11-19T09:00:00Z',
+      },
+      {
+        id: PIPELINE_CLAIMS,
+        name: 'prod-claims-nightly',
+        connection_id: '00000000-0000-4000-8002-000000000002',
+        policy_id: POLICY_CLINICAL,
+        policy_version: 2,
+        sink_id: '00000000-0000-4000-8003-000000000002',
+        target_mode: 'lake',
+        drift_policy: 'warn',
+        schedule_cron: '0 2 * * *',
+        schedule_enabled: true,
+        next_run_at: '2026-12-22T02:00:00Z',
+        last_scheduled_at: '2026-12-21T02:00:00Z',
+        consecutive_failures: 18,
+        first_failure_at: '2026-12-18T02:00:00Z',
+        failure_warning_sent_at: null,
+        auto_disabled_at: null,
+        auto_disable_reason: null,
+        failure_warning_count: 20,
+        failure_warning_window_hours: 96,
+        failure_auto_disable_count: 30,
+        failure_auto_disable_window_hours: 168,
+        created_by: '00000000-0000-4000-8001-000000000002',
+        created_at: '2026-11-14T09:00:00Z',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(currentPipelines)),
+      http.patch(`${API_BASE}/pipelines/:id/schedule`, async ({ params, request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        patchBodies.push(body);
+        currentPipelines = currentPipelines.map((p) => {
+          if (p.id !== params.id) return p;
+          const nextEnabled =
+            typeof body.schedule_enabled === 'boolean' ? body.schedule_enabled : p.schedule_enabled;
+          const reset = nextEnabled && (!p.schedule_enabled || Boolean(p.auto_disabled_at));
+          return {
+            ...p,
+            schedule_enabled: nextEnabled,
+            next_run_at: nextEnabled ? '2026-12-22T03:00:00Z' : null,
+            consecutive_failures: reset ? 0 : p.consecutive_failures,
+            first_failure_at: reset ? null : p.first_failure_at,
+            failure_warning_sent_at: reset ? null : p.failure_warning_sent_at,
+            auto_disabled_at: reset ? null : p.auto_disabled_at,
+            auto_disable_reason: reset ? null : p.auto_disable_reason,
+            failure_warning_count:
+              'failure_warning_count' in body
+                ? (body.failure_warning_count as number | null)
+                : p.failure_warning_count,
+            failure_warning_window_hours:
+              typeof body.failure_warning_window_hours === 'number'
+                ? body.failure_warning_window_hours
+                : p.failure_warning_window_hours,
+            failure_auto_disable_count:
+              'failure_auto_disable_count' in body
+                ? (body.failure_auto_disable_count as number | null)
+                : p.failure_auto_disable_count,
+            failure_auto_disable_window_hours:
+              typeof body.failure_auto_disable_window_hours === 'number'
+                ? body.failure_auto_disable_window_hours
+                : p.failure_auto_disable_window_hours,
+          };
+        });
+        const updated = currentPipelines.find((p) => p.id === params.id);
+        return HttpResponse.json(updated);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    // Auto-paused banner and warning streak both render.
+    const banner = await screen.findByTestId(`pipeline-auto-paused-banner-${PIPELINE_CLINICAL}`);
+    expect(banner).toHaveTextContent(/30 consecutive failures over 7 days/i);
+    expect(screen.getByText('Auto-paused')).toBeInTheDocument();
+    expect(screen.getByTestId(`pipeline-failure-streak-${PIPELINE_CLAIMS}`)).toHaveTextContent(
+      /18 of 20 failures \(warning threshold approaching\)/i,
+    );
+
+    // Clicking Reset & Resume calls PATCH /schedule and clears the auto-paused banner.
+    await user.click(
+      within(banner).getByRole('button', {
+        name: /reset and resume schedule for orders-hourly-sync/i,
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId(`pipeline-auto-paused-banner-${PIPELINE_CLINICAL}`)).toBeNull(),
+    );
+    expect(patchBodies[0]).toEqual({ schedule_enabled: true });
+
+    // Open Edit Schedule on prod-claims-nightly and verify Failure Guardrails defaults & validation.
+    await user.click(
+      screen.getByRole('button', { name: /edit schedule for prod-claims-nightly/i }),
+    );
+    const form = screen.getByRole('form', { name: /edit schedule for prod-claims-nightly/i });
+    const warnInput = within(form).getByLabelText(/warn after failures/i);
+    const pauseInput = within(form).getByLabelText(/auto-pause after failures/i);
+    expect(warnInput).toHaveValue(20);
+    expect(pauseInput).toHaveValue(30);
+
+    // Invalid threshold (warn >= auto-pause) disables Save Schedule and shows validation alert.
+    await user.clear(warnInput);
+    await user.type(warnInput, '30');
+    expect(within(form).getByRole('alert')).toHaveTextContent(
+      /warning failure count must be strictly less than auto-pause failure count/i,
+    );
+    expect(within(form).getByRole('button', { name: /save schedule/i })).toBeDisabled();
+
+    // Lower limits to 5 warnings and 10 auto-pause and save.
+    await user.clear(warnInput);
+    await user.type(warnInput, '5');
+    await user.clear(pauseInput);
+    await user.type(pauseInput, '10');
+    await user.click(within(form).getByRole('button', { name: /save schedule/i }));
+
+    await waitFor(() => expect(patchBodies).toHaveLength(2));
+    expect(patchBodies[1]).toMatchObject({
+      schedule_cron: '0 2 * * *',
+      schedule_enabled: true,
+      failure_warning_count: 5,
+      failure_warning_window_hours: 96,
+      failure_auto_disable_count: 10,
+      failure_auto_disable_window_hours: 168,
+    });
   });
 });

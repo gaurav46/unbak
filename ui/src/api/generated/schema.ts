@@ -2190,13 +2190,25 @@ export interface components {
             reason: string;
         };
         Pipeline: {
+            auto_disable_reason?: string | null;
+            /** Format: date-time */
+            auto_disabled_at?: string | null;
             /** Format: uuid */
             connection_id: string;
+            consecutive_failures: number;
             /** Format: date-time */
             created_at: string;
             /** Format: uuid */
             created_by: string;
             drift_policy: components["schemas"]["DriftPolicy"];
+            failure_auto_disable_count?: number | null;
+            failure_auto_disable_window_hours: number;
+            failure_warning_count?: number | null;
+            /** Format: date-time */
+            failure_warning_sent_at?: string | null;
+            failure_warning_window_hours: number;
+            /** Format: date-time */
+            first_failure_at?: string | null;
             /** Format: uuid */
             id: string;
             /** Format: date-time */
@@ -2426,7 +2438,7 @@ export interface components {
             summary: string;
         };
         /** @enum {string} */
-        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "discovery_job_updated" | "probe_job_updated" | "schema_drift_detected" | "catalog_doc_updated" | "classification_reviewed" | "classification_rule_pack_created" | "classification_rule_pack_updated" | "classification_rule_pack_deleted" | "sample_unmasked" | "policy_created" | "policy_updated" | "policy_archived" | "policy_restored" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "pipeline_updated" | "pipeline_deleted" | "run_started" | "run_updated" | "run_committed" | "run_failed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_rotated" | "pqc_keys_rotated";
+        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "discovery_job_updated" | "probe_job_updated" | "schema_drift_detected" | "catalog_doc_updated" | "classification_reviewed" | "classification_rule_pack_created" | "classification_rule_pack_updated" | "classification_rule_pack_deleted" | "sample_unmasked" | "policy_created" | "policy_updated" | "policy_archived" | "policy_restored" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "pipeline_updated" | "pipeline_deleted" | "pipeline_failure_warning" | "pipeline_auto_disabled" | "run_started" | "run_updated" | "run_committed" | "run_failed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_rotated" | "pqc_keys_rotated";
         RealtimeEventRouteContext: {
             column?: string | null;
             /** Format: uuid */
@@ -2723,6 +2735,10 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"];
         };
         UpdatePipelineScheduleRequest: {
+            failure_auto_disable_count?: number | null;
+            failure_auto_disable_window_hours?: number;
+            failure_warning_count?: number | null;
+            failure_warning_window_hours?: number;
             schedule_cron?: string | null;
             schedule_enabled?: boolean;
         };
@@ -6723,7 +6739,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Validation error */
+            /** @description Invalid failure threshold configuration (e.g. warning count >= auto-disable count) */
             422: {
                 headers: {
                     [name: string]: unknown;

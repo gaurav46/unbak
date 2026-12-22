@@ -2270,6 +2270,34 @@ impl DriftPolicy {
     }
 }
 
+/// Default consecutive failures required before emitting a `PipelineFailureWarning` alert (Airbyte default).
+pub const DEFAULT_FAILURE_WARNING_COUNT: u32 = 20;
+
+/// Default minimum streak window (in hours) before emitting a `PipelineFailureWarning` alert (4 days).
+pub const DEFAULT_FAILURE_WARNING_WINDOW_HOURS: u32 = 96;
+
+/// Default consecutive failures required before auto-pausing a scheduled pipeline (Airbyte default).
+pub const DEFAULT_FAILURE_AUTO_DISABLE_COUNT: u32 = 30;
+
+/// Default minimum streak window (in hours) before auto-pausing a scheduled pipeline (7 days).
+pub const DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS: u32 = 168;
+
+const fn default_failure_warning_count() -> Option<u32> {
+    Some(DEFAULT_FAILURE_WARNING_COUNT)
+}
+
+const fn default_failure_warning_window_hours() -> u32 {
+    DEFAULT_FAILURE_WARNING_WINDOW_HOURS
+}
+
+const fn default_failure_auto_disable_count() -> Option<u32> {
+    Some(DEFAULT_FAILURE_AUTO_DISABLE_COUNT)
+}
+
+const fn default_failure_auto_disable_window_hours() -> u32 {
+    DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS
+}
+
 /// Pipeline binding a connection, sink, and approved policy version.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Pipeline {
@@ -2300,6 +2328,33 @@ pub struct Pipeline {
     /// UTC timestamp of the most recent run triggered by the scheduler.
     #[serde(default)]
     pub last_scheduled_at: Option<Timestamp>,
+    /// Count of consecutive terminal run failures since the last committed run or manual resume.
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    /// UTC timestamp of the first terminal failure in the current consecutive failure streak.
+    #[serde(default)]
+    pub first_failure_at: Option<Timestamp>,
+    /// UTC timestamp when `PipelineFailureWarning` was emitted for the current failure streak.
+    #[serde(default)]
+    pub failure_warning_sent_at: Option<Timestamp>,
+    /// UTC timestamp when the pipeline schedule was automatically paused due to repeated failures.
+    #[serde(default)]
+    pub auto_disabled_at: Option<Timestamp>,
+    /// Safe metadata-only summary explaining why the schedule was automatically paused.
+    #[serde(default)]
+    pub auto_disable_reason: Option<String>,
+    /// Consecutive terminal failures required before emitting a warning (`None` disables warnings).
+    #[serde(default = "default_failure_warning_count")]
+    pub failure_warning_count: Option<u32>,
+    /// Minimum hours spanned by the failure streak before emitting a warning (default: 96 / 4 days).
+    #[serde(default = "default_failure_warning_window_hours")]
+    pub failure_warning_window_hours: u32,
+    /// Consecutive terminal failures required before auto-pausing the schedule (`None` disables auto-pause).
+    #[serde(default = "default_failure_auto_disable_count")]
+    pub failure_auto_disable_count: Option<u32>,
+    /// Minimum hours spanned by the failure streak before auto-pausing (default: 168 / 7 days).
+    #[serde(default = "default_failure_auto_disable_window_hours")]
+    pub failure_auto_disable_window_hours: u32,
     /// Creator user ID.
     pub created_by: Uuid,
     /// Creation timestamp.
@@ -2385,6 +2440,58 @@ pub struct UpdatePipelineScheduleRequest {
     /// Whether automated recurring runs are active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_enabled: Option<bool>,
+    /// Optional warning failure count threshold.
+    ///
+    /// - Omitted: preserve the pipeline's existing `failure_warning_count`.
+    /// - `null`: explicitly disable failure warning alerts.
+    /// - Integer (`>= 1`, strictly less than `failure_auto_disable_count` when both enabled): update threshold.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub failure_warning_count: Option<Option<u32>>,
+    /// Optional warning window duration in hours (`>= 1`). Omitted preserves the existing value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_warning_window_hours: Option<u32>,
+    /// Optional auto-disable failure count threshold.
+    ///
+    /// - Omitted: preserve the pipeline's existing `failure_auto_disable_count` (never silently disabled).
+    /// - `null`: explicitly disable automatic schedule pausing.
+    /// - Integer (`>= 1`, strictly greater than `failure_warning_count` when both enabled): update threshold.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub failure_auto_disable_count: Option<Option<u32>>,
+    /// Optional auto-disable window duration in hours (`>= 1`). Omitted preserves the existing value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_auto_disable_window_hours: Option<u32>,
+}
+
+/// Repeated-failure alert triggered on a pipeline when a partition fails terminally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipelineFailureAlert {
+    /// The pipeline reached its consecutive failure warning threshold for the first time in this streak.
+    Warning {
+        /// Snapshot of the updated pipeline after recording the warning.
+        pipeline: Pipeline,
+    },
+    /// The pipeline reached its consecutive failure auto-disable threshold and was paused.
+    AutoDisabled {
+        /// Snapshot of the updated pipeline after pausing its schedule.
+        pipeline: Pipeline,
+    },
+}
+
+/// Result returned by [`crate::store::MetadataStore::fail_partition_at`].
+#[derive(Debug, Clone)]
+pub struct FailPartitionOutcome {
+    /// Updated partition record.
+    pub partition: RunPartition,
+    /// Optional repeated-failure alert triggered on the parent pipeline.
+    pub pipeline_alert: Option<PipelineFailureAlert>,
 }
 
 /// Outcome recorded by the in-process cron scheduler for a single due pipeline.

@@ -49,6 +49,16 @@ const PRIMARY_EVENT_OPTIONS: readonly EventOption[] = [
     description: 'Terminal partition or pipeline execution failure',
   },
   {
+    kind: 'pipeline_failure_warning',
+    label: 'Pipeline failure warning',
+    description: 'Scheduled pipeline reached its consecutive failure warning threshold',
+  },
+  {
+    kind: 'pipeline_auto_disabled',
+    label: 'Pipeline auto-paused',
+    description: 'Scheduled pipeline auto-paused after repeated consecutive failures',
+  },
+  {
     kind: 'run_aborted',
     label: 'Run aborted',
     description: 'Operator-initiated abort of an active pipeline run',

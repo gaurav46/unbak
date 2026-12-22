@@ -21,8 +21,10 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use unbak_server::models::{
-    AuditListResponse, AuditVerifyResponse, LoginResponse, Pipeline, Role, Run, RunStatus,
-    ScheduledTickOutcome,
+    AuditListResponse, AuditVerifyResponse, DEFAULT_FAILURE_AUTO_DISABLE_COUNT,
+    DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS, DEFAULT_FAILURE_WARNING_COUNT,
+    DEFAULT_FAILURE_WARNING_WINDOW_HOURS, FailPartitionRequest, LeasePartitionRequest,
+    LoginResponse, Pipeline, PipelineFailureAlert, Role, Run, RunStatus, ScheduledTickOutcome,
 };
 use unbak_server::{
     AppState, EventHub, InMemoryStore, MetadataStore, NewUser, RealtimeEventKind, build_router,
@@ -644,4 +646,526 @@ async fn patch_pipeline_validates_cron_and_recomputes_schedule_state() {
     assert_eq!(cleared.schedule_cron, None);
     assert!(!cleared.schedule_enabled);
     assert_eq!(cleared.next_run_at, None);
+}
+
+#[tokio::test]
+async fn failure_thresholds_warning_auto_pause_commit_reset_and_resume() {
+    let fx = setup_fixture().await;
+
+    let (st, created_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "hourly-orders-sync",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake",
+            "schedule_cron": "0 * * * *"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create: {created_body}");
+    let pipe: Pipeline = serde_json::from_value(created_body).expect("pipeline");
+    assert_eq!(pipe.consecutive_failures, 0);
+    assert_eq!(
+        pipe.failure_warning_count,
+        Some(DEFAULT_FAILURE_WARNING_COUNT)
+    );
+    assert_eq!(
+        pipe.failure_warning_window_hours,
+        DEFAULT_FAILURE_WARNING_WINDOW_HOURS
+    );
+    assert_eq!(
+        pipe.failure_auto_disable_count,
+        Some(DEFAULT_FAILURE_AUTO_DISABLE_COUNT)
+    );
+    assert_eq!(
+        pipe.failure_auto_disable_window_hours,
+        DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS
+    );
+
+    let t0 = jiff::Timestamp::from_second(1_800_000_000).expect("t0");
+
+    // Helper: start a run, lease its first partition, and fail it at `ts`.
+    async fn start_and_fail(
+        fx: &TestFixture,
+        pipeline_id: Uuid,
+        ts: jiff::Timestamp,
+        retryable: bool,
+    ) -> unbak_server::models::FailPartitionOutcome {
+        let (st, run_body) = send_json(
+            &fx.app,
+            Method::POST,
+            &format!("/api/pipelines/{pipeline_id}/runs"),
+            Some(&fx.operator_tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "start run: {run_body}");
+        let leased = fx
+            .store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-test".to_owned(),
+                    run_id: None,
+                    lease_ttl_secs: Some(60),
+                },
+                ts,
+            )
+            .await
+            .expect("lease")
+            .expect("expected pending partition");
+        fx.store
+            .fail_partition_at(
+                leased.id,
+                FailPartitionRequest {
+                    worker_id: "worker-test".to_owned(),
+                    error_kind: "source_connection_timeout".to_owned(),
+                    error_detail: "connection timed out".to_owned(),
+                    retryable,
+                },
+                ts,
+            )
+            .await
+            .expect("fail_partition_at")
+    }
+
+    // 1. Non-terminal retryable failure and manual abort must NOT increment consecutive_failures.
+    let retry_outcome = start_and_fail(&fx, pipe.id, t0, true).await;
+    assert!(retry_outcome.pipeline_alert.is_none());
+    let run_to_abort_id = retry_outcome.partition.run_id;
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/runs/{run_to_abort_id}/abort"),
+        Some(&fx.operator_tok),
+        Some(json!({ "reason": "operator cancelled" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let fetched = fx
+        .store
+        .list_pipelines()
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|p| p.id == pipe.id)
+        .expect("pipeline");
+    assert_eq!(fetched.consecutive_failures, 0);
+    assert_eq!(fetched.first_failure_at, None);
+
+    // 2. 19 consecutive terminal failures spanning 4 days -> no warning yet.
+    for i in 0..19_i64 {
+        let ts = t0 + SignedDuration::from_hours(i * 5);
+        let outcome = start_and_fail(&fx, pipe.id, ts, false).await;
+        assert!(
+            outcome.pipeline_alert.is_none(),
+            "unexpected alert on failure {}",
+            i + 1
+        );
+    }
+
+    // 3. 20th failure at >= 96h (4 days) -> emits Warning exactly once.
+    let t_warn = t0 + SignedDuration::from_hours(96);
+    let warn_outcome = start_and_fail(&fx, pipe.id, t_warn, false).await;
+    match warn_outcome.pipeline_alert {
+        Some(PipelineFailureAlert::Warning { pipeline }) => {
+            assert_eq!(pipeline.consecutive_failures, 20);
+            assert_eq!(pipeline.first_failure_at, Some(t0));
+            assert_eq!(pipeline.failure_warning_sent_at, Some(t_warn));
+            assert!(pipeline.schedule_enabled);
+        }
+        other => panic!("expected Warning alert at 20 failures / 4 days, got {other:?}"),
+    }
+
+    // 4. Failures 21..29 do NOT re-emit Warning and do NOT auto-disable yet.
+    for i in 21..=29_i64 {
+        let ts = t_warn + SignedDuration::from_hours((i - 20) * 6);
+        let outcome = start_and_fail(&fx, pipe.id, ts, false).await;
+        assert!(
+            outcome.pipeline_alert.is_none(),
+            "expected no repeat alert on failure {i}, got {:?}",
+            outcome.pipeline_alert
+        );
+    }
+
+    // 5. 30th failure at >= 168h (7 days) -> AutoDisabled, schedule_enabled = false, next_run_at = None.
+    let t_disable = t0 + SignedDuration::from_hours(168);
+    let disable_outcome = start_and_fail(&fx, pipe.id, t_disable, false).await;
+    match disable_outcome.pipeline_alert {
+        Some(PipelineFailureAlert::AutoDisabled { pipeline }) => {
+            assert_eq!(pipeline.consecutive_failures, 30);
+            assert!(!pipeline.schedule_enabled);
+            assert_eq!(pipeline.next_run_at, None);
+            assert_eq!(pipeline.auto_disabled_at, Some(t_disable));
+            let reason = pipeline.auto_disable_reason.expect("auto_disable_reason");
+            assert!(reason.contains("30 consecutive failures"));
+            assert!(reason.contains("7 days"));
+            assert!(reason.contains("source_connection_timeout"));
+        }
+        other => panic!("expected AutoDisabled alert at 30 failures / 7 days, got {other:?}"),
+    }
+
+    // 6. Scheduler stops firing the auto-disabled pipeline.
+    let outcomes = fx
+        .store
+        .evaluate_scheduled_pipelines(t_disable + SignedDuration::from_hours(2))
+        .await
+        .expect("evaluate_scheduled_pipelines");
+    assert!(outcomes.is_empty(), "auto-disabled pipeline must not fire");
+
+    // 7. Reset & Resume via PATCH /api/pipelines/{id}/schedule clears streak and auto-disable state.
+    let (st, resumed_body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "schedule_enabled": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "resume: {resumed_body}");
+    let resumed: Pipeline = serde_json::from_value(resumed_body).expect("resumed");
+    assert!(resumed.schedule_enabled);
+    assert!(resumed.next_run_at.is_some());
+    assert_eq!(resumed.consecutive_failures, 0);
+    assert_eq!(resumed.first_failure_at, None);
+    assert_eq!(resumed.failure_warning_sent_at, None);
+    assert_eq!(resumed.auto_disabled_at, None);
+    assert_eq!(resumed.auto_disable_reason, None);
+
+    // 8. Fail twice, then commit a successful run -> resets streak to 0.
+    start_and_fail(
+        &fx,
+        pipe.id,
+        t_disable + SignedDuration::from_hours(1),
+        false,
+    )
+    .await;
+    start_and_fail(
+        &fx,
+        pipe.id,
+        t_disable + SignedDuration::from_hours(2),
+        false,
+    )
+    .await;
+    let before_commit = fx
+        .store
+        .list_pipelines()
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|p| p.id == pipe.id)
+        .expect("pipeline");
+    assert_eq!(before_commit.consecutive_failures, 2);
+    assert!(before_commit.first_failure_at.is_some());
+
+    let (st, run_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ok_run: Run = serde_json::from_value(run_body).expect("run");
+    for _ in 0..ok_run.partitions.len() {
+        let leased = fx
+            .store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-test".to_owned(),
+                    run_id: Some(ok_run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                jiff::Timestamp::now(),
+            )
+            .await
+            .expect("lease")
+            .expect("partition");
+        let (st, complete_body) = send_json(
+            &fx.app,
+            Method::POST,
+            &format!("/api/worker/partitions/{}/complete", leased.id),
+            Some(&fx.operator_tok),
+            Some(json!({
+                "worker_id": "worker-test",
+                "write_manifest": {
+                    "rows_in": 10,
+                    "rows_out": 10,
+                    "bytes_written": 128,
+                    "staged_files": ["part-0.parquet"]
+                },
+                "lineage_edges": []
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "complete: {complete_body}");
+    }
+    let (st, commit_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/runs/{}/commit", ok_run.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "commit_id": "commit-ok-1",
+            "leak_scan_passed": true,
+            "fuzzy_pages_measured": 0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "commit: {commit_body}");
+    let after_commit = fx
+        .store
+        .list_pipelines()
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|p| p.id == pipe.id)
+        .expect("pipeline");
+    assert_eq!(after_commit.consecutive_failures, 0);
+    assert_eq!(after_commit.first_failure_at, None);
+    assert_eq!(after_commit.failure_warning_sent_at, None);
+}
+
+#[tokio::test]
+async fn failure_thresholds_validation_explicit_disable_and_http_events() {
+    let fx = setup_fixture().await;
+    let mut rx = fx.events.subscribe();
+
+    let (st, created_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "custom-threshold-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake",
+            "schedule_cron": "0 * * * *"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pipe: Pipeline = serde_json::from_value(created_body).expect("pipeline");
+
+    // 1. Validation: warning count >= auto-disable count returns 422.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "failure_warning_count": 10,
+            "failure_auto_disable_count": 10
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st, _) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "failure_warning_count": 0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st, _) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "failure_warning_window_hours": 0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 2. Omitting threshold fields preserves existing values (never silently disables auto-pause).
+    let (st, updated_body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "schedule_cron": "*/30 * * * *" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let updated: Pipeline = serde_json::from_value(updated_body).expect("updated");
+    assert_eq!(updated.failure_warning_count, Some(20));
+    assert_eq!(updated.failure_auto_disable_count, Some(30));
+
+    // 3. Explicit null disables auto-pause.
+    let (st, disabled_ap_body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "failure_auto_disable_count": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let disabled_ap: Pipeline = serde_json::from_value(disabled_ap_body).expect("disabled ap");
+    assert_eq!(disabled_ap.failure_auto_disable_count, None);
+
+    // 4. Lower thresholds (warn=2/1h, disable=3/1h) and verify HTTP fail_partition emits both events.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "failure_warning_count": 2,
+            "failure_warning_window_hours": 1,
+            "failure_auto_disable_count": 3,
+            "failure_auto_disable_window_hours": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Seed failure #1 at now - 2 hours so window criteria are satisfied on failures #2 and #3.
+    let two_hours_ago = jiff::Timestamp::now() - SignedDuration::from_hours(2);
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let p1 = fx
+        .store
+        .lease_next_partition(
+            LeasePartitionRequest {
+                worker_id: "worker-http".to_owned(),
+                run_id: None,
+                lease_ttl_secs: Some(60),
+            },
+            two_hours_ago,
+        )
+        .await
+        .expect("lease")
+        .expect("p1");
+    fx.store
+        .fail_partition_at(
+            p1.id,
+            FailPartitionRequest {
+                worker_id: "worker-http".to_owned(),
+                error_kind: "source_io".to_owned(),
+                error_detail: "io error".to_owned(),
+                retryable: false,
+            },
+            two_hours_ago,
+        )
+        .await
+        .expect("fail 1");
+
+    // Drain prior events.
+    while rx.try_recv().is_ok() {}
+
+    // Failure #2 via HTTP POST /api/worker/partitions/{id}/fail -> emits PipelineFailureWarning.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let p2 = fx
+        .store
+        .lease_next_partition(
+            LeasePartitionRequest {
+                worker_id: "worker-http".to_owned(),
+                run_id: None,
+                lease_ttl_secs: Some(60),
+            },
+            jiff::Timestamp::now(),
+        )
+        .await
+        .expect("lease")
+        .expect("p2");
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/worker/partitions/{}/fail", p2.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "worker_id": "worker-http",
+            "error_kind": "source_io",
+            "error_detail": "io error",
+            "retryable": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let mut kinds = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        kinds.push(ev.event.kind);
+    }
+    assert!(
+        kinds.contains(&RealtimeEventKind::PipelineFailureWarning),
+        "expected PipelineFailureWarning event, got {kinds:?}"
+    );
+
+    // Failure #3 via HTTP POST /api/worker/partitions/{id}/fail -> emits PipelineAutoDisabled.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let p3 = fx
+        .store
+        .lease_next_partition(
+            LeasePartitionRequest {
+                worker_id: "worker-http".to_owned(),
+                run_id: None,
+                lease_ttl_secs: Some(60),
+            },
+            jiff::Timestamp::now(),
+        )
+        .await
+        .expect("lease")
+        .expect("p3");
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/worker/partitions/{}/fail", p3.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "worker_id": "worker-http",
+            "error_kind": "source_io",
+            "error_detail": "io error",
+            "retryable": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let mut kinds_after = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        kinds_after.push(ev.event.kind);
+    }
+    assert!(
+        kinds_after.contains(&RealtimeEventKind::PipelineAutoDisabled),
+        "expected PipelineAutoDisabled event, got {kinds_after:?}"
+    );
 }

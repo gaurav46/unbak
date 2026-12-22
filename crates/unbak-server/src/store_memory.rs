@@ -51,18 +51,21 @@ use crate::models::{
     Connection, ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
     CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
     CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, DeleteClassificationRulePackResponse,
+    CreateSecretRequest, CreateSinkRequest, DEFAULT_FAILURE_AUTO_DISABLE_COUNT,
+    DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS, DEFAULT_FAILURE_WARNING_COUNT,
+    DEFAULT_FAILURE_WARNING_WINDOW_HOURS, DeleteClassificationRulePackResponse,
     DeleteConnectionResponse, DeleteNotificationChannelResponse, DeletePipelineResponse,
     DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
     DocEntry, DocObjectKind, DriftPolicy, DryRunResponse, EntityType, FailDiscoveryJobRequest,
-    FailPartitionRequest, FailProbeJobRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob,
-    LeasedProbeJob, LineageEdge, LogoutResponse, NotificationChannel, NotificationDelivery,
-    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode,
-    Policy, PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion,
-    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetSpec, ProbeStepResult,
-    ProbeStepStatus, ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
+    FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest, HeartbeatDiscoveryJobRequest,
+    HeartbeatRequest, LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest,
+    LeasedDiscoveryJob, LeasedProbeJob, LineageEdge, LogoutResponse, NotificationChannel,
+    NotificationDelivery, PartitionStatus, Permission, PermissionEffect, PermissionOverride,
+    Pipeline, PipelineFailureAlert, PlannedReadMode, Policy, PolicyDecisionResponse,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob,
+    ProbeJobStatus, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
     RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
     RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
     RotateSecretRequest, RulePack, Run, RunPartition, RunStatus, ScheduledTickOutcome,
@@ -6927,6 +6930,15 @@ impl MetadataStore for InMemoryStore {
                     schedule_enabled,
                     next_run_at,
                     last_scheduled_at: None,
+                    consecutive_failures: 0,
+                    first_failure_at: None,
+                    failure_warning_sent_at: None,
+                    auto_disabled_at: None,
+                    auto_disable_reason: None,
+                    failure_warning_count: Some(DEFAULT_FAILURE_WARNING_COUNT),
+                    failure_warning_window_hours: DEFAULT_FAILURE_WARNING_WINDOW_HOURS,
+                    failure_auto_disable_count: Some(DEFAULT_FAILURE_AUTO_DISABLE_COUNT),
+                    failure_auto_disable_window_hours: DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS,
                     created_by: actor.id(),
                     created_at: now,
                 };
@@ -7098,6 +7110,15 @@ impl MetadataStore for InMemoryStore {
                     schedule_enabled: next_schedule_enabled,
                     next_run_at,
                     last_scheduled_at: existing.last_scheduled_at,
+                    consecutive_failures: existing.consecutive_failures,
+                    first_failure_at: existing.first_failure_at,
+                    failure_warning_sent_at: existing.failure_warning_sent_at,
+                    auto_disabled_at: existing.auto_disabled_at,
+                    auto_disable_reason: existing.auto_disable_reason,
+                    failure_warning_count: existing.failure_warning_count,
+                    failure_warning_window_hours: existing.failure_warning_window_hours,
+                    failure_auto_disable_count: existing.failure_auto_disable_count,
+                    failure_auto_disable_window_hours: existing.failure_auto_disable_window_hours,
                     created_by: existing.created_by,
                     created_at: existing.created_at,
                 };
@@ -7216,6 +7237,57 @@ impl MetadataStore for InMemoryStore {
                             id: pipeline_id.to_string(),
                         })?;
 
+                let next_warn_count = match req.failure_warning_count {
+                    Some(v) => v,
+                    None => pipeline.failure_warning_count,
+                };
+                let next_warn_window_hours = req
+                    .failure_warning_window_hours
+                    .unwrap_or(pipeline.failure_warning_window_hours);
+                let next_auto_disable_count = match req.failure_auto_disable_count {
+                    Some(v) => v,
+                    None => pipeline.failure_auto_disable_count,
+                };
+                let next_auto_disable_window_hours = req
+                    .failure_auto_disable_window_hours
+                    .unwrap_or(pipeline.failure_auto_disable_window_hours);
+
+                if let Some(warn) = next_warn_count
+                    && warn < 1
+                {
+                    return Err(ServerError::Validation(
+                        "failure_warning_count must be at least 1".to_owned(),
+                    ));
+                }
+                if let Some(disable) = next_auto_disable_count
+                    && disable < 1
+                {
+                    return Err(ServerError::Validation(
+                        "failure_auto_disable_count must be at least 1".to_owned(),
+                    ));
+                }
+                if let (Some(warn), Some(disable)) = (next_warn_count, next_auto_disable_count)
+                    && warn >= disable
+                {
+                    return Err(ServerError::Validation(
+                        "failure_warning_count must be strictly less than failure_auto_disable_count"
+                            .to_owned(),
+                    ));
+                }
+                if next_warn_window_hours < 1 {
+                    return Err(ServerError::Validation(
+                        "failure_warning_window_hours must be at least 1".to_owned(),
+                    ));
+                }
+                if next_auto_disable_window_hours < 1 {
+                    return Err(ServerError::Validation(
+                        "failure_auto_disable_window_hours must be at least 1".to_owned(),
+                    ));
+                }
+
+                let was_enabled = pipeline.schedule_enabled;
+                let was_auto_disabled = pipeline.auto_disabled_at.is_some();
+
                 match parsed_incoming {
                     Some(None) => {
                         if req.schedule_enabled == Some(true) {
@@ -7226,6 +7298,8 @@ impl MetadataStore for InMemoryStore {
                         pipeline.schedule_cron = None;
                         pipeline.schedule_enabled = false;
                         pipeline.next_run_at = None;
+                        pipeline.auto_disabled_at = None;
+                        pipeline.auto_disable_reason = None;
                     }
                     Some(Some(parsed)) => {
                         let was_manual = pipeline.schedule_cron.is_none();
@@ -7269,6 +7343,19 @@ impl MetadataStore for InMemoryStore {
                     }
                 }
 
+                pipeline.failure_warning_count = next_warn_count;
+                pipeline.failure_warning_window_hours = next_warn_window_hours;
+                pipeline.failure_auto_disable_count = next_auto_disable_count;
+                pipeline.failure_auto_disable_window_hours = next_auto_disable_window_hours;
+
+                if pipeline.schedule_enabled && (!was_enabled || was_auto_disabled) {
+                    pipeline.consecutive_failures = 0;
+                    pipeline.first_failure_at = None;
+                    pipeline.failure_warning_sent_at = None;
+                    pipeline.auto_disabled_at = None;
+                    pipeline.auto_disable_reason = None;
+                }
+
                 let updated = pipeline.clone();
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
@@ -7281,6 +7368,10 @@ impl MetadataStore for InMemoryStore {
                         "schedule_cron": updated.schedule_cron,
                         "schedule_enabled": updated.schedule_enabled,
                         "next_run_at": updated.next_run_at,
+                        "failure_warning_count": updated.failure_warning_count,
+                        "failure_warning_window_hours": updated.failure_warning_window_hours,
+                        "failure_auto_disable_count": updated.failure_auto_disable_count,
+                        "failure_auto_disable_window_hours": updated.failure_auto_disable_window_hours,
                     }),
                 };
                 (updated, audit_event)
@@ -7735,7 +7826,7 @@ impl MetadataStore for InMemoryStore {
                 });
                 Err(audit_rx)
             } else {
-                let (policy_version_id, snapshot_id, key_versions, rows_in, rows_out) = {
+                let (pipeline_id, policy_version_id, snapshot_id, key_versions, rows_in, rows_out) = {
                     let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
                         resource: "run",
                         id: run_id.to_string(),
@@ -7744,6 +7835,7 @@ impl MetadataStore for InMemoryStore {
                     run.commit_id = Some(req.commit_id.clone());
                     run.finished_at = Some(Timestamp::now());
                     (
+                        run.pipeline_id,
                         run.policy_version_id,
                         run.snapshot_id,
                         run.key_versions.clone(),
@@ -7751,6 +7843,14 @@ impl MetadataStore for InMemoryStore {
                         run.rows_out,
                     )
                 };
+
+                if let Some(pid) = pipeline_id
+                    && let Some(pipeline) = guard.pipelines.get_mut(&pid)
+                {
+                    pipeline.consecutive_failures = 0;
+                    pipeline.first_failure_at = None;
+                    pipeline.failure_warning_sent_at = None;
+                }
 
                 let pv = guard
                     .policy_versions
@@ -8413,13 +8513,14 @@ impl MetadataStore for InMemoryStore {
         Ok(completed)
     }
 
-    async fn fail_partition(
+    async fn fail_partition_at(
         &self,
         partition_row_id: Uuid,
         req: FailPartitionRequest,
-    ) -> Result<RunPartition> {
+        now: Timestamp,
+    ) -> Result<FailPartitionOutcome> {
         let mut guard = self.write()?;
-        let (run_id, partition_id, old_exp, terminal_failure, updated) = {
+        let (run_id, partition_id, old_exp, terminal_failure, safe_error_kind, updated) = {
             let part =
                 guard
                     .partitions
@@ -8444,6 +8545,7 @@ impl MetadataStore for InMemoryStore {
             };
             part.lease_owner = None;
             part.lease_expires_at = None;
+            let safe_kind = crate::store::sanitize_error_detail(&req.error_kind);
             part.error_kind = Some(req.error_kind);
             part.error_detail = Some(crate::store::sanitize_error_detail(&req.error_detail));
             (
@@ -8451,6 +8553,7 @@ impl MetadataStore for InMemoryStore {
                 part.partition_id.clone(),
                 old_exp,
                 !can_retry,
+                safe_kind,
                 part.clone(),
             )
         };
@@ -8459,17 +8562,84 @@ impl MetadataStore for InMemoryStore {
             guard.lease_expiries.remove(&(exp, partition_row_id));
         }
 
+        let mut pipeline_alert = None;
+
         if terminal_failure {
-            if let Some(run) = guard.runs.get_mut(&run_id) {
+            let transitioned_pipeline_id = if let Some(run) = guard.runs.get_mut(&run_id) {
+                let already_failed = run.status == RunStatus::Failed;
                 run.status = RunStatus::Failed;
-                run.finished_at = Some(Timestamp::now());
-            }
+                run.finished_at = Some(now);
+                if already_failed {
+                    None
+                } else {
+                    run.pipeline_id
+                }
+            } else {
+                None
+            };
             guard.deactivate_run_indexes(run_id);
+
+            if let Some(pid) = transitioned_pipeline_id
+                && let Some(pipeline) = guard.pipelines.get_mut(&pid)
+            {
+                if pipeline.consecutive_failures == 0 || pipeline.first_failure_at.is_none() {
+                    pipeline.first_failure_at = Some(now);
+                }
+                pipeline.consecutive_failures = pipeline.consecutive_failures.saturating_add(1);
+
+                if pipeline.schedule_cron.is_some()
+                    && pipeline.schedule_enabled
+                    && let Some(first_at) = pipeline.first_failure_at
+                {
+                    let elapsed_secs = now.as_second().saturating_sub(first_at.as_second());
+                    let mut auto_disabled = false;
+
+                    if let Some(disable_count) = pipeline.failure_auto_disable_count {
+                        let required_secs = i64::from(pipeline.failure_auto_disable_window_hours)
+                            .saturating_mul(3600);
+                        if pipeline.consecutive_failures >= disable_count
+                            && elapsed_secs >= required_secs
+                        {
+                            pipeline.schedule_enabled = false;
+                            pipeline.next_run_at = None;
+                            pipeline.auto_disabled_at = Some(now);
+                            pipeline.auto_disable_reason = Some(format_auto_disable_reason(
+                                pipeline.consecutive_failures,
+                                pipeline.failure_auto_disable_window_hours,
+                                &safe_error_kind,
+                            ));
+                            auto_disabled = true;
+                            pipeline_alert = Some(PipelineFailureAlert::AutoDisabled {
+                                pipeline: pipeline.clone(),
+                            });
+                        }
+                    }
+
+                    if !auto_disabled
+                        && pipeline.failure_warning_sent_at.is_none()
+                        && let Some(warn_count) = pipeline.failure_warning_count
+                    {
+                        let required_secs =
+                            i64::from(pipeline.failure_warning_window_hours).saturating_mul(3600);
+                        if pipeline.consecutive_failures >= warn_count
+                            && elapsed_secs >= required_secs
+                        {
+                            pipeline.failure_warning_sent_at = Some(now);
+                            pipeline_alert = Some(PipelineFailureAlert::Warning {
+                                pipeline: pipeline.clone(),
+                            });
+                        }
+                    }
+                }
+            }
         } else if guard.is_run_active(run_id) {
             guard.index_pending_partition(run_id, partition_id, partition_row_id);
         }
 
-        Ok(updated)
+        Ok(FailPartitionOutcome {
+            partition: updated,
+            pipeline_alert,
+        })
     }
 
     async fn append_audit(&self, event: AuditEvent) -> Result<AuditEntry> {
@@ -10476,6 +10646,35 @@ fn parse_incoming_schedule_cron(
                 Ok(Some(Some(parsed)))
             }
         }
+    }
+}
+
+fn format_auto_disable_reason(
+    consecutive_failures: u32,
+    window_hours: u32,
+    safe_error_kind: &str,
+) -> String {
+    let window_label = if window_hours.is_multiple_of(24) {
+        let days = window_hours / 24;
+        if days == 1 {
+            "1 day".to_owned()
+        } else {
+            format!("{days} days")
+        }
+    } else if window_hours == 1 {
+        "1 hour".to_owned()
+    } else {
+        format!("{window_hours} hours")
+    };
+    let kind = safe_error_kind.trim();
+    if kind.is_empty() {
+        format!(
+            "Schedule auto-paused after {consecutive_failures} consecutive failures over {window_label}."
+        )
+    } else {
+        format!(
+            "Schedule auto-paused after {consecutive_failures} consecutive failures over {window_label} (last error: {kind})."
+        )
     }
 }
 

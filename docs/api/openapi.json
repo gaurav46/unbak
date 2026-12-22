@@ -2667,9 +2667,26 @@
       },
       "Pipeline": {
         "properties": {
+          "auto_disable_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "auto_disabled_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "connection_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "consecutive_failures": {
+            "minimum": 0,
+            "type": "integer"
           },
           "created_at": {
             "format": "date-time",
@@ -2681,6 +2698,42 @@
           },
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
+          },
+          "failure_auto_disable_count": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failure_auto_disable_window_hours": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "failure_warning_count": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failure_warning_sent_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failure_warning_window_hours": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "first_failure_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "id": {
             "format": "uuid",
@@ -2738,6 +2791,9 @@
           "target_mode",
           "drift_policy",
           "schedule_enabled",
+          "consecutive_failures",
+          "failure_warning_window_hours",
+          "failure_auto_disable_window_hours",
           "created_by",
           "created_at"
         ],
@@ -3623,6 +3679,8 @@
           "pipeline_created",
           "pipeline_updated",
           "pipeline_deleted",
+          "pipeline_failure_warning",
+          "pipeline_auto_disabled",
           "run_started",
           "run_updated",
           "run_committed",
@@ -4811,6 +4869,28 @@
       },
       "UpdatePipelineScheduleRequest": {
         "properties": {
+          "failure_auto_disable_count": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failure_auto_disable_window_hours": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "failure_warning_count": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failure_warning_window_hours": {
+            "minimum": 1,
+            "type": "integer"
+          },
           "schedule_cron": {
             "type": [
               "string",
@@ -9867,7 +9947,7 @@
                 }
               }
             },
-            "description": "Validation error"
+            "description": "Invalid failure threshold configuration (e.g. warning count >= auto-disable count)"
           }
         },
         "security": [
