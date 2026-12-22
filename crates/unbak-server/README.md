@@ -267,12 +267,13 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     authenticated data-plane probes and report status via `/api/worker/probes/lease`,
     `/api/worker/probes/{job_id}/progress`, `/api/worker/probes/{job_id}/complete`, and
     `/api/worker/probes/{job_id}/fail` (`runs:execute`).
-  - **Control-plane SSRF policy (`probes::ProbePolicy` & `--probe-allow-private-networks`):**
+  - **Control-plane SSRF policy (`probes::ProbePolicy`, `--probe-allow-private-networks`, & dev-only `--probe-allow-loopback`):**
     unconditionally blocks cloud metadata (`169.254.169.254`/`fd00:ec2::254`), link-local,
-    loopback, unspecified, multicast, broadcast, reserved, and IPv4-mapped/compatible IPv6
-    equivalents; blocks RFC 1918, CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`) by default
-    unless `--probe-allow-private-networks` is set. On `unbak-server`,
-    `--probe-allow-private-networks` governs control-plane pre-flight hostname checks and outbound
-    notification webhooks; live data-plane probe egress is enforced independently on `unbak-worker`.
+    unspecified, multicast, broadcast, reserved, and IPv4-mapped/compatible IPv6 equivalents; blocks
+    loopback (`127.0.0.0/8`, `::1`, `localhost`) by default unless dev-only `--probe-allow-loopback`
+    is set; and blocks RFC 1918, CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`) by default
+    unless `--probe-allow-private-networks` is set. On `unbak-server`, these flags govern
+    control-plane pre-flight hostname checks and outbound notification webhooks; live data-plane
+    probe egress is enforced independently on `unbak-worker`.
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so
   `ui/` generates TypeScript types directly from the server contract.

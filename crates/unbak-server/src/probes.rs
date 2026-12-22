@@ -1052,17 +1052,26 @@ async fn check_secret_reference(
     }
 }
 
+/// Classification of an SSRF policy denial for generating targeted remediation hints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SsrfBlockKind {
+pub enum SsrfBlockKind {
+    /// RFC 1918, CGNAT (`100.64.0.0/10`), or IPv6 ULA (`fc00::/7`) private network.
     PrivateNetwork,
+    /// Loopback hostname or address (`localhost`, `127.0.0.0/8`, `::1`).
     Loopback,
+    /// Unconditionally blocked address (link-local, cloud metadata, unspecified, multicast,
+    /// broadcast, or reserved).
     AlwaysBlocked,
 }
 
+/// Classified SSRF policy rejection returned by [`validate_probe_hostname_classified`] and
+/// [`validate_probe_ip_classified`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SsrfRejection {
-    kind: SsrfBlockKind,
-    reason: &'static str,
+pub struct SsrfRejection {
+    /// Category of the SSRF denial.
+    pub kind: SsrfBlockKind,
+    /// Static human-readable reason describing the blocked address or hostname range.
+    pub reason: &'static str,
 }
 
 impl SsrfRejection {
@@ -1071,18 +1080,20 @@ impl SsrfRejection {
     }
 }
 
-fn ssrf_rejection_hint(kind: SsrfBlockKind) -> String {
+/// Return a deployment-neutral remediation hint for an [`SsrfBlockKind`] denial.
+#[must_use]
+pub fn ssrf_rejection_hint(kind: SsrfBlockKind) -> String {
     match kind {
         SsrfBlockKind::PrivateNetwork => {
-            "Start unbak-server with --probe-allow-private-networks to probe private RFC 1918, CGNAT, or IPv6 ULA addresses."
+            "Probing private RFC 1918, CGNAT, or IPv6 ULA addresses is blocked by default. For native or custom deployments, start unbak-server with --probe-allow-private-networks and unbak-worker with --allow-private-probe-networks. In Helm, set probes.allowPrivateNetworks=true in values.yaml. In Docker Compose, both flags are enabled for bundled services."
                 .to_owned()
         }
         SsrfBlockKind::Loopback => {
-            "Probing control-plane loopback addresses is blocked by security policy. In Docker Compose, use the container service hostname (for example, postgres, clickhouse, or minio) instead of localhost or 127.0.0.1."
+            "Probing loopback addresses (localhost, 127.0.0.0/8, ::1) is blocked by security policy. For native local development, start unbak-server with --probe-allow-loopback and unbak-worker with --allow-loopback-probes (dev-only). In Docker Compose, use the container service hostname (for example, postgres, clickhouse, or minio) instead of localhost or 127.0.0.1. In Helm, target a ClusterIP Service or VPC address rather than loopback."
                 .to_owned()
         }
         SsrfBlockKind::AlwaysBlocked => {
-            "Probing link-local, cloud metadata, and reserved addresses is unconditionally blocked by control-plane security policy."
+            "Probing link-local, cloud metadata, and reserved addresses is unconditionally blocked by security policy."
                 .to_owned()
         }
     }
@@ -1099,7 +1110,9 @@ pub fn validate_probe_ip(ip: IpAddr, policy: ProbePolicy) -> std::result::Result
     validate_probe_ip_classified(ip, policy).map_err(|rej| rej.reason)
 }
 
-fn validate_probe_ip_classified(
+/// Validate a single resolved IP address against [`ProbePolicy`], returning a classified
+/// [`SsrfRejection`] when blocked.
+pub fn validate_probe_ip_classified(
     ip: IpAddr,
     policy: ProbePolicy,
 ) -> std::result::Result<(), SsrfRejection> {
@@ -1315,7 +1328,9 @@ pub fn validate_probe_hostname(
     validate_probe_hostname_classified(host, policy).map_err(|r| r.reason)
 }
 
-fn validate_probe_hostname_classified(
+/// Validate a probe target hostname or literal IP string against [`ProbePolicy`], returning a
+/// classified [`SsrfRejection`] when blocked.
+pub fn validate_probe_hostname_classified(
     host: &str,
     policy: ProbePolicy,
 ) -> std::result::Result<(), SsrfRejection> {

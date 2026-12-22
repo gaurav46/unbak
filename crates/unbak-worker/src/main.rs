@@ -67,6 +67,21 @@ struct WorkerArgs {
     /// Allow worker-side probes to connect to RFC 1918 / CGNAT / IPv6 ULA private networks.
     #[arg(long, default_value_t = false)]
     allow_private_probe_networks: bool,
+
+    /// DEV-ONLY: allow worker-side probes to connect to loopback addresses (`127.0.0.0/8`, `::1`,
+    /// `localhost`). Never enable in production; link-local and cloud metadata addresses remain
+    /// unconditionally blocked.
+    #[arg(long, default_value_t = false)]
+    allow_loopback_probes: bool,
+}
+
+impl WorkerArgs {
+    const fn probe_policy(&self) -> ProbePolicy {
+        ProbePolicy {
+            allow_private_networks: self.allow_private_probe_networks,
+            allow_loopback: self.allow_loopback_probes,
+        }
+    }
 }
 
 async fn run_worker(
@@ -74,6 +89,7 @@ async fn run_worker(
     cancel: CancellationToken,
     max_idle_polls: Option<usize>,
 ) -> anyhow::Result<usize> {
+    let probe_policy = args.probe_policy();
     let client = match (args.token_file, args.username, args.password_file) {
         (Some(token_file), None, None) => {
             let raw_token =
@@ -124,10 +140,12 @@ async fn run_worker(
             }
         }
     }
-    cfg.probe_policy = ProbePolicy {
-        allow_private_networks: args.allow_private_probe_networks,
-        allow_loopback: false,
-    };
+    cfg.probe_policy = probe_policy;
+    if probe_policy.allow_loopback {
+        tracing::warn!(
+            "DEV-ONLY: --allow-loopback-probes is enabled; worker-side probes may target loopback addresses (127.0.0.0/8, ::1, localhost). Never enable this flag in production."
+        );
+    }
     let runner = WorkerRunner::new(cfg)?;
 
     tracing::info!(
@@ -464,5 +482,45 @@ mod tests {
         server_task.await.expect("server join");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn worker_probe_policy_flags_default_deny_and_wire_explicit_opt_ins() {
+        let default_args =
+            WorkerArgs::try_parse_from(["unbak-worker", "--token-file", "/tmp/worker.tok"])
+                .expect("parse defaults");
+        assert!(!default_args.allow_private_probe_networks);
+        assert!(!default_args.allow_loopback_probes);
+        assert_eq!(default_args.probe_policy(), ProbePolicy::strict());
+
+        let private_args = WorkerArgs::try_parse_from([
+            "unbak-worker",
+            "--token-file",
+            "/tmp/worker.tok",
+            "--allow-private-probe-networks",
+        ])
+        .expect("parse private flag");
+        assert_eq!(
+            private_args.probe_policy(),
+            ProbePolicy {
+                allow_private_networks: true,
+                allow_loopback: false,
+            }
+        );
+
+        let loopback_args = WorkerArgs::try_parse_from([
+            "unbak-worker",
+            "--token-file",
+            "/tmp/worker.tok",
+            "--allow-loopback-probes",
+        ])
+        .expect("parse loopback flag");
+        assert_eq!(
+            loopback_args.probe_policy(),
+            ProbePolicy {
+                allow_private_networks: false,
+                allow_loopback: true,
+            }
+        );
     }
 }

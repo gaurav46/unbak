@@ -78,6 +78,19 @@ postgres:
   runMigrationsOnStartup: false
 
 # ------------------------------------------------------------------------------
+# Connection & sink probe SSRF policy
+# ------------------------------------------------------------------------------
+probes:
+  # Allow control-plane pre-flight checks / outbound notification webhooks
+  # (`unbak-server --probe-allow-private-networks`) and live worker probes
+  # (`unbak-worker --allow-private-probe-networks`) to target RFC 1918, CGNAT
+  # (100.64.0.0/10), and IPv6 ULA (fc00::/7) private networks.
+  # Keep false unless probing databases or sinks inside a private VPC/cluster.
+  # Loopback, link-local, and cloud metadata addresses remain unconditionally
+  # blocked (this chart intentionally never exposes dev-only loopback probe flags).
+  allowPrivateNetworks: false
+
+# ------------------------------------------------------------------------------
 # Control plane: unbak-server (Axum REST + OpenAPI)
 # ------------------------------------------------------------------------------
 # Stateless API server. Never streams raw row data; enforces RBAC, four-eyes

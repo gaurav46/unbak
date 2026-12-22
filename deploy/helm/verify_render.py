@@ -260,6 +260,8 @@ def verify_default_render(server_flags: set[str], worker_flags: set[str]) -> Non
     assert server_args == expected_server_args, (
         f"unexpected server args:\n  got:      {server_args}\n  expected: {expected_server_args}"
     )
+    assert "--probe-allow-private-networks" not in server_args
+    assert "--probe-allow-loopback" not in server_args
     unknown_server = extract_flag_names(server_args) - server_flags
     assert not unknown_server, f"unsupported server flags: {unknown_server}"
 
@@ -311,6 +313,8 @@ def verify_default_render(server_flags: set[str], worker_flags: set[str]) -> Non
     assert worker_args == expected_worker_args, (
         f"unexpected worker args:\n  got:      {worker_args}\n  expected: {expected_worker_args}"
     )
+    assert "--allow-private-probe-networks" not in worker_args
+    assert "--allow-loopback-probes" not in worker_args
     budget_arg = next(a for a in worker_args if a.startswith("--memory-limit-bytes="))
     budget_val = int(budget_arg.split("=", 1)[1])
     assert 1 <= budget_val <= MAX_BUDGET_CAPACITY, (
@@ -903,9 +907,37 @@ def verify_network_policy_fail_closed_guards() -> None:
     )
 
 
+def verify_private_probe_networks_render(server_flags: set[str], worker_flags: set[str]) -> None:
+    docs = render_chart(["probes.allowPrivateNetworks=true"])
+
+    server = find_deployment(docs, "-server")
+    server_args = server["spec"]["template"]["spec"]["containers"][0].get("args", [])
+    assert "--probe-allow-private-networks" in server_args, (
+        f"expected --probe-allow-private-networks when probes.allowPrivateNetworks=true: {server_args}"
+    )
+    assert "--probe-allow-loopback" not in server_args, (
+        f"Helm chart must never render --probe-allow-loopback: {server_args}"
+    )
+    unknown_server = extract_flag_names(server_args) - server_flags
+    assert not unknown_server, f"unsupported server flags: {unknown_server}"
+
+    worker = find_deployment(docs, "-worker")
+    worker_args = worker["spec"]["template"]["spec"]["containers"][0].get("args", [])
+    assert "--allow-private-probe-networks" in worker_args, (
+        f"expected --allow-private-probe-networks when probes.allowPrivateNetworks=true: {worker_args}"
+    )
+    assert "--allow-loopback-probes" not in worker_args, (
+        f"Helm chart must never render --allow-loopback-probes: {worker_args}"
+    )
+    unknown_worker = extract_flag_names(worker_args) - worker_flags
+    assert not unknown_worker, f"unsupported worker flags: {unknown_worker}"
+
+
 def verify_helm_lint() -> None:
     # Opt-out lint check (networkPolicy.enabled=false)
     run_helm_lint(BASE_VALID_SETS)
+    # Private-network probes opt-in lint check
+    run_helm_lint(BASE_VALID_SETS + ["probes.allowPrivateNetworks=true"])
     # Dedicated operator worker account lint check
     run_helm_lint(
         BASE_VALID_SETS + ["server.bootstrap.worker.existingSecretName=unbak-bootstrap-worker"]
@@ -921,6 +953,7 @@ def main() -> int:
     verify_default_render(server_flags, worker_flags)
     verify_dedicated_worker_render(server_flags)
     verify_custom_overrides(server_flags, worker_flags)
+    verify_private_probe_networks_render(server_flags, worker_flags)
     verify_fail_closed_guards()
     verify_network_policy_render()
     verify_network_policy_fail_closed_guards()
