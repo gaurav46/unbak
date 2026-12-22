@@ -256,6 +256,29 @@ def _create_valid_fixture(root: Path) -> None:
         '      "post": { "summary": "Run a worker-dispatched test probe" }\n'
         "    }\n  }\n}\n",
     )
+    _write(
+        root,
+        "rust-toolchain.toml",
+        '[toolchain]\nchannel = "1.100.0"\n',
+    )
+    _write(
+        root,
+        "deploy/docker-compose.yml",
+        "services:\n"
+        "  unbak-build:\n"
+        "    image: rust:1.100.1-bookworm\n"
+        "    environment:\n"
+        '      RUSTUP_TOOLCHAIN: "1.100.0"\n',
+    )
+    _write(
+        root,
+        "deploy/helm/unbak/values.yaml",
+        "postgres:\n"
+        "  # Dedicated Postgres schema for unbak's LakeCatalog Iceberg v2 SQL catalog in crates/sink-iceberg (ADR 0004).\n"
+        '  icebergCatalogSchema: "iceberg"\n'
+        "  # Run embedded raw SQL migrations (crates/unbak-server/src/sql.rs) automatically on server startup.\n"
+        "  runMigrationsOnStartup: false\n",
+    )
 
 
 class CheckDocSyncTest(unittest.TestCase):
@@ -284,6 +307,7 @@ class CheckDocSyncTest(unittest.TestCase):
             self.assertIn("3 UI screen(s)", proc.stdout)
             self.assertIn("3 RBAC permission(s)", proc.stdout)
             self.assertIn("4 realtime event kind(s)", proc.stdout)
+            self.assertIn("1 deploy toolchain pin(s)", proc.stdout)
             self.assertIn("3 server flag(s)", proc.stdout)
             self.assertIn("3 worker flag(s)", proc.stdout)
 
@@ -770,6 +794,96 @@ struct SampleArgs {
             {"--server-url", "--help", "--version"},
         )
         self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
+
+    def test_helm_values_stale_crate_comments_fail_and_plan_risks_note_is_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "deploy/helm/unbak/values.yaml",
+                "postgres:\n"
+                "  # Dedicated Postgres schema used by iceberg-rust SQL catalog (ADR 0004).\n"
+                '  icebergCatalogSchema: "iceberg"\n'
+                "  # Run sqlx migrations automatically on server startup.\n"
+                "  runMigrationsOnStartup: false\n",
+            )
+            _write(
+                root,
+                "docs/plan/08-risks-open-questions.md",
+                "# Risks\n\n"
+                "| R8 | `crates/sink-iceberg` does not depend on `iceberg-rust`. |\n",
+            )
+            _, errors = check_doc_sync.check_banned_terms(root)
+            self.assertTrue(
+                any(
+                    "deploy/helm/unbak/values.yaml:2" in err and "iceberg-rust" in err
+                    for err in errors
+                ),
+                msg=f"expected iceberg-rust error in Helm values, got {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "deploy/helm/unbak/values.yaml:4" in err and "sqlx" in err
+                    for err in errors
+                ),
+                msg=f"expected sqlx error in Helm values, got {errors}",
+            )
+            self.assertFalse(
+                any("docs/plan/08-risks-open-questions.md" in err for err in errors),
+                msg=f"expected risks doc iceberg-rust note to remain allowed, got {errors}",
+            )
+
+    def test_deploy_toolchain_sync_mismatch_and_missing_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "deploy/docker-compose.yml",
+                "services:\n"
+                "  unbak-build:\n"
+                "    image: rust:1.100.1-bookworm\n"
+                "    environment:\n"
+                '      RUSTUP_TOOLCHAIN: "1.99.0"\n',
+            )
+            checked, errors = check_doc_sync.check_deploy_toolchain_sync(root)
+            self.assertEqual(checked, 1)
+            self.assertEqual(len(errors), 1, msg=f"unexpected errors: {errors}")
+            self.assertIn("deploy/docker-compose.yml:5", errors[0])
+            self.assertIn("1.99.0", errors[0])
+            self.assertIn("1.100.0", errors[0])
+
+            _write(
+                root,
+                "deploy/docker-compose.yml",
+                "services:\n"
+                "  unbak-build:\n"
+                "    image: rust:1.100.1-bookworm\n",
+            )
+            checked_missing, missing_errors = check_doc_sync.check_deploy_toolchain_sync(root)
+            self.assertEqual(checked_missing, 0)
+            self.assertTrue(
+                any("missing RUSTUP_TOOLCHAIN" in err for err in missing_errors),
+                msg=f"expected missing RUSTUP_TOOLCHAIN error, got {missing_errors}",
+            )
+
+    def test_deploy_toolchain_sync_allows_different_rust_image_patch_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "deploy/docker-compose.yml",
+                "services:\n"
+                "  unbak-build:\n"
+                "    image: rust:1.100.2-bookworm\n"
+                "    environment:\n"
+                '      RUSTUP_TOOLCHAIN: "1.100.0"\n',
+            )
+            checked, errors = check_doc_sync.check_deploy_toolchain_sync(root)
+            self.assertEqual(checked, 1)
+            self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
 
 
 if __name__ == "__main__":

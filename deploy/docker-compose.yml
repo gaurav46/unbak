@@ -98,11 +98,13 @@ services:
       timeout: 3s
       retries: 15
 
-  # One-shot build of the server and worker binaries (profile: app). The image tag and
-  # RUSTUP_TOOLCHAIN match rust-toolchain.toml exactly, so rustup never downloads a toolchain or
-  # the rustfmt/clippy components the file lists. The source is mounted read-only and the build
-  # goes to the `cargo_target` volume, so it never mixes with a native `target/` on the host.
-  # `docker compose up` re-runs it, and cargo rebuilds only what changed.
+  # One-shot build of the server and worker binaries (profile: app). RUSTUP_TOOLCHAIN matches
+  # rust-toolchain.toml (1.100.0) so builds stay pinned to the workspace toolchain without
+  # pulling the rustfmt/clippy components listed in rust-toolchain.toml; when the base `rust`
+  # image tag differs from RUSTUP_TOOLCHAIN, rustup downloads 1.100.0 into the container.
+  # The source is mounted read-only and the build goes to the `cargo_target` volume, so it
+  # never mixes with a native `target/` on the host. `docker compose up` re-runs it, and
+  # cargo rebuilds only what changed.
   unbak-build:
     profiles: ["app"]
     image: rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
