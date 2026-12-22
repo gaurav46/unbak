@@ -161,6 +161,8 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     }
     case 'pipeline_created':
     case 'pipeline_updated':
+    case 'pipeline_failure_warning':
+    case 'pipeline_auto_disabled':
       return [
         opTarget(['pipelines']),
         opTarget(['connections'], { exact: true }),

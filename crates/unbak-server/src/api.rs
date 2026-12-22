@@ -49,18 +49,19 @@ use crate::models::{
     LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
     LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LineageEdge, LoginRequest,
     LoginResponse, LogoutResponse, NotificationChannel, NotificationDelivery, PartitionStatus,
-    Permission, PermissionInfo, Pipeline, PipelineScheduleStatus, Policy, PolicyDecisionResponse,
-    PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepStatus, ReportProbeProgressRequest, ResetPasswordRequest, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
-    RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
-    RunListResponse, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSecretRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    Permission, PermissionInfo, Pipeline, PipelineFailureAlert, PipelineScheduleStatus, Policy,
+    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
+    ProbeJobTargetSpec, ProbeStepStatus, ReportProbeProgressRequest, ResetPasswordRequest,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, Run, RunListResponse, RunPartition, RunStatus, SchemaChange,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, publish_delivery_recorded_event, replay_notification_delivery,
@@ -2905,7 +2906,11 @@ async fn fail_partition(
     ApiJson(req): ApiJson<FailPartitionRequest>,
 ) -> Result<Json<RunPartition>> {
     user.require_permission(Permission::RunsExecute)?;
-    let partition = state.store.fail_partition(partition_row_id, req).await?;
+    let outcome = state
+        .store
+        .fail_partition_at(partition_row_id, req, Timestamp::now())
+        .await?;
+    let partition = outcome.partition;
     let (event_kind, summary) = if partition.status == PartitionStatus::Failed {
         (
             RealtimeEventKind::RunFailed,
@@ -2936,6 +2941,44 @@ async fn fail_partition(
         None,
         EventSeverity::Warning,
     );
+    if let Some(alert) = outcome.pipeline_alert {
+        match alert {
+            PipelineFailureAlert::Warning { pipeline } => {
+                emit_event(
+                    &state,
+                    &user,
+                    RealtimeEventKind::PipelineFailureWarning,
+                    "pipeline",
+                    pipeline.id.to_string(),
+                    Some(partition.run_id.to_string()),
+                    format!(
+                        "Pipeline \"{}\" reached {} consecutive failures (warning threshold: {})",
+                        pipeline.name,
+                        pipeline.consecutive_failures,
+                        pipeline.failure_warning_count.unwrap_or(0),
+                    ),
+                    None,
+                    EventSeverity::Warning,
+                );
+            }
+            PipelineFailureAlert::AutoDisabled { pipeline } => {
+                emit_event(
+                    &state,
+                    &user,
+                    RealtimeEventKind::PipelineAutoDisabled,
+                    "pipeline",
+                    pipeline.id.to_string(),
+                    Some(partition.run_id.to_string()),
+                    format!(
+                        "Pipeline \"{}\" schedule was auto-paused after {} consecutive failures",
+                        pipeline.name, pipeline.consecutive_failures,
+                    ),
+                    None,
+                    EventSeverity::Warning,
+                );
+            }
+        }
+    }
     Ok(Json(partition))
 }
 

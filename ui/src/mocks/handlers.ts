@@ -305,6 +305,8 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   pipeline_created: 'pipelines',
   pipeline_updated: 'pipelines',
   pipeline_deleted: 'pipelines',
+  pipeline_failure_warning: 'pipelines',
+  pipeline_auto_disabled: 'pipelines',
   run_started: 'pipelines',
   run_updated: 'pipelines',
   run_committed: 'pipelines',
@@ -4962,6 +4964,11 @@ export const handlers: HttpHandler[] = [
         }
         pipe.schedule_enabled = true;
         pipe.next_run_at = validated.nextRunIso;
+        pipe.consecutive_failures = 0;
+        pipe.first_failure_at = null;
+        pipe.failure_warning_sent_at = null;
+        pipe.auto_disabled_at = null;
+        pipe.auto_disable_reason = null;
       } else {
         pipe.schedule_enabled = false;
         pipe.next_run_at = null;
@@ -5090,6 +5097,15 @@ export const handlers: HttpHandler[] = [
         schedule_enabled: desiredEnabled,
         next_run_at: nextRunAt,
         last_scheduled_at: null,
+        consecutive_failures: 0,
+        first_failure_at: null,
+        failure_warning_sent_at: null,
+        auto_disabled_at: null,
+        auto_disable_reason: null,
+        failure_warning_count: source.failure_warning_count,
+        failure_warning_window_hours: source.failure_warning_window_hours,
+        failure_auto_disable_count: source.failure_auto_disable_count,
+        failure_auto_disable_window_hours: source.failure_auto_disable_window_hours,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -5163,6 +5179,15 @@ export const handlers: HttpHandler[] = [
         schedule_enabled: scheduleEnabled,
         next_run_at: nextRunAt,
         last_scheduled_at: null,
+        consecutive_failures: 0,
+        first_failure_at: null,
+        failure_warning_sent_at: null,
+        auto_disabled_at: null,
+        auto_disable_reason: null,
+        failure_warning_count: 20,
+        failure_warning_window_hours: 96,
+        failure_auto_disable_count: 30,
+        failure_auto_disable_window_hours: 168,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -5384,9 +5409,63 @@ export const handlers: HttpHandler[] = [
       nextRunAt = validated.nextRunIso;
     }
 
+    const nextWarnCount = Object.prototype.hasOwnProperty.call(body, 'failure_warning_count')
+      ? (body.failure_warning_count ?? null)
+      : (pipe.failure_warning_count ?? null);
+    const nextWarnWindowHours =
+      body.failure_warning_window_hours ?? pipe.failure_warning_window_hours;
+    const nextAutoDisableCount = Object.prototype.hasOwnProperty.call(
+      body,
+      'failure_auto_disable_count',
+    )
+      ? (body.failure_auto_disable_count ?? null)
+      : (pipe.failure_auto_disable_count ?? null);
+    const nextAutoDisableWindowHours =
+      body.failure_auto_disable_window_hours ?? pipe.failure_auto_disable_window_hours;
+
+    if (nextWarnCount !== null && nextWarnCount < 1) {
+      throw validation('failure_warning_count must be at least 1');
+    }
+    if (nextAutoDisableCount !== null && nextAutoDisableCount < 1) {
+      throw validation('failure_auto_disable_count must be at least 1');
+    }
+    if (
+      nextWarnCount !== null &&
+      nextAutoDisableCount !== null &&
+      nextWarnCount >= nextAutoDisableCount
+    ) {
+      throw validation(
+        'failure_warning_count must be strictly less than failure_auto_disable_count',
+      );
+    }
+    if (nextWarnWindowHours < 1) {
+      throw validation('failure_warning_window_hours must be at least 1');
+    }
+    if (nextAutoDisableWindowHours < 1) {
+      throw validation('failure_auto_disable_window_hours must be at least 1');
+    }
+
+    const wasEnabled = pipe.schedule_enabled;
+    const wasAutoDisabled = Boolean(pipe.auto_disabled_at);
+
     pipe.schedule_cron = nextCron;
     pipe.schedule_enabled = nextEnabled;
     pipe.next_run_at = nextRunAt;
+    pipe.failure_warning_count = nextWarnCount;
+    pipe.failure_warning_window_hours = nextWarnWindowHours;
+    pipe.failure_auto_disable_count = nextAutoDisableCount;
+    pipe.failure_auto_disable_window_hours = nextAutoDisableWindowHours;
+
+    if (nextCron === null) {
+      pipe.auto_disabled_at = null;
+      pipe.auto_disable_reason = null;
+    } else if (nextEnabled && (!wasEnabled || wasAutoDisabled)) {
+      pipe.consecutive_failures = 0;
+      pipe.first_failure_at = null;
+      pipe.failure_warning_sent_at = null;
+      pipe.auto_disabled_at = null;
+      pipe.auto_disable_reason = null;
+    }
 
     emitMockEvent(caller, {
       kind: 'pipeline_updated',
