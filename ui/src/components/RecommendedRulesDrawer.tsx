@@ -11,9 +11,11 @@ import type {
   RecommendedColumnRule,
   SensitivityRecommendationGroup,
 } from '../api/types';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
+import { LoadingStatus } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
@@ -53,6 +55,10 @@ export interface RecommendedRulesDrawerProps {
 
 function itemKey(item: Pick<RecommendedColumnRule, 'table_ref' | 'column_name'>): string {
   return `${item.table_ref}.${item.column_name}`;
+}
+
+function sanitizeIdSegment(value: string): string {
+  return value.replace(/[^a-zA-Z0-9_-]/g, '-');
 }
 
 export function RecommendedRulesDrawer({
@@ -105,7 +111,11 @@ function RecommendedRulesDrawerContent({
   onApplyRules,
 }: Omit<RecommendedRulesDrawerProps, 'open' | 'openKey'>) {
   const titleId = useId();
+  const groupPanelIdPrefix = useId();
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const loadingPreviewKeysRef = useRef<Set<string>>(new Set());
+  const previewRequestSeqRef = useRef<Record<string, number>>({});
+  const announce = useLiveAnnounce();
   const { hasPermission } = useSession();
   const canReadKeys = hasPermission('keys:read');
   const keysQuery = useKeys(canReadKeys);
@@ -171,18 +181,36 @@ function RecommendedRulesDrawerContent({
     });
   };
 
+  const clearPreview = (key: string) => {
+    previewRequestSeqRef.current[key] = (previewRequestSeqRef.current[key] ?? 0) + 1;
+    loadingPreviewKeysRef.current.delete(key);
+    setPreviews((prev) => {
+      if (!Object.hasOwn(prev, key)) return prev;
+      const copy = { ...prev };
+      delete copy[key];
+      return copy;
+    });
+  };
+
   const handleLoadPreview = async (item: RecommendedColumnRule) => {
     const key = itemKey(item);
+    if (previews[key]?.loading || loadingPreviewKeysRef.current.has(key)) return;
+
     const action = effectiveActionFor(item);
     const keyName = action === 'tokenize' ? effectiveKeyFor(item) || null : null;
     const tableRule = definition.tables.find(
       (t) => t.schema_name === item.schema_name && t.table_name === item.table_name,
     );
 
+    const requestSeq = (previewRequestSeqRef.current[key] ?? 0) + 1;
+    previewRequestSeqRef.current[key] = requestSeq;
+    loadingPreviewKeysRef.current.add(key);
+
     setPreviews((prev) => ({
       ...prev,
       [key]: { loading: true, pair: null, dropped: false, error: null },
     }));
+    announce(`Loading masked preview for ${key}.`);
 
     try {
       const resp = await previewPolicyColumns(policy.id, {
@@ -207,17 +235,28 @@ function RecommendedRulesDrawerContent({
         use_unmasked: false,
         reason: null,
       });
+      if (previewRequestSeqRef.current[key] !== requestSeq) return;
       const colResult = resp.columns[0];
+      const pair = colResult?.samples[0] ?? null;
+      const dropped = Boolean(colResult?.dropped);
       setPreviews((prev) => ({
         ...prev,
         [key]: {
           loading: false,
-          pair: colResult?.samples[0] ?? null,
-          dropped: Boolean(colResult?.dropped),
+          pair,
+          dropped,
           error: null,
         },
       }));
+      if (dropped) {
+        announce(`Preview loaded for ${key}: column omitted from output.`);
+      } else if (pair) {
+        announce(`Masked preview loaded for ${key}.`);
+      } else {
+        announce(`No sample rows available for preview for ${key}.`);
+      }
     } catch {
+      if (previewRequestSeqRef.current[key] !== requestSeq) return;
       setPreviews((prev) => ({
         ...prev,
         [key]: {
@@ -227,6 +266,10 @@ function RecommendedRulesDrawerContent({
           error: 'Preview unavailable for this column.',
         },
       }));
+    } finally {
+      if (previewRequestSeqRef.current[key] === requestSeq) {
+        loadingPreviewKeysRef.current.delete(key);
+      }
     }
   };
 
@@ -323,6 +366,7 @@ function RecommendedRulesDrawerContent({
         ) : (
           summary.recommendation_groups.map((group) => {
             const isExpanded = expandedGroups.has(group.label);
+            const panelId = `${groupPanelIdPrefix}-group-${sanitizeIdSegment(group.label)}`;
             const groupKeys = group.items.map((i) => itemKey(i));
             const checkedInGroup = groupKeys.filter((k) => checkedKeys.has(k)).length;
             const allChecked = groupKeys.length > 0 && checkedInGroup === groupKeys.length;
@@ -362,6 +406,7 @@ function RecommendedRulesDrawerContent({
                     <button
                       type="button"
                       aria-expanded={isExpanded}
+                      aria-controls={panelId}
                       aria-label={`${isExpanded ? 'Collapse' : 'Expand'} ${group.label} group`}
                       onClick={() => toggleGroupExpanded(group.label)}
                       className="inline-flex items-center justify-center rounded-md px-2 py-1 text-xs text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
@@ -375,9 +420,9 @@ function RecommendedRulesDrawerContent({
                   </div>
                 </div>
 
-                {isExpanded && (
-                  <div className="divide-y divide-slate-200">
-                    {group.items.map((item) => {
+                <div id={panelId} hidden={!isExpanded} className="divide-y divide-slate-200">
+                  {isExpanded &&
+                    group.items.map((item) => {
                       const key = itemKey(item);
                       const isChecked = checkedKeys.has(key);
                       const action = effectiveActionFor(item);
@@ -426,12 +471,7 @@ function RecommendedRulesDrawerContent({
                               onChange={(e) => {
                                 const nextAction = e.target.value as ColumnAction;
                                 setActionOverrides((prev) => ({ ...prev, [key]: nextAction }));
-                                setPreviews((prev) => {
-                                  if (!Object.hasOwn(prev, key)) return prev;
-                                  const copy = { ...prev };
-                                  delete copy[key];
-                                  return copy;
-                                });
+                                clearPreview(key);
                               }}
                               className="shrink-0 font-mono text-xs py-1 px-2"
                             >
@@ -457,9 +497,10 @@ function RecommendedRulesDrawerContent({
                                   aria-label={`Tokenization key for ${key}`}
                                   value={tokenKey}
                                   disabled={!canAuthor || !editable}
-                                  onChange={(e) =>
-                                    setKeyOverrides((prev) => ({ ...prev, [key]: e.target.value }))
-                                  }
+                                  onChange={(e) => {
+                                    setKeyOverrides((prev) => ({ ...prev, [key]: e.target.value }));
+                                    clearPreview(key);
+                                  }}
                                   className="flex-1 font-mono text-xs py-1 px-2"
                                 >
                                   <option value="">Default key</option>
@@ -476,9 +517,10 @@ function RecommendedRulesDrawerContent({
                                   value={tokenKey}
                                   disabled={!canAuthor || !editable}
                                   placeholder="Key name (e.g. patient-token-key)"
-                                  onChange={(e) =>
-                                    setKeyOverrides((prev) => ({ ...prev, [key]: e.target.value }))
-                                  }
+                                  onChange={(e) => {
+                                    setKeyOverrides((prev) => ({ ...prev, [key]: e.target.value }));
+                                    clearPreview(key);
+                                  }}
                                   className="flex-1 rounded-md font-mono text-xs py-1 px-2"
                                 />
                               )}
@@ -486,14 +528,32 @@ function RecommendedRulesDrawerContent({
                           )}
 
                           {canPreview && (
-                            <div className="ml-6">
-                              {preview ? (
-                                preview.loading ? (
-                                  <div className="rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600">
+                            <div className="ml-6 space-y-1.5">
+                              <button
+                                type="button"
+                                aria-busy={preview?.loading ?? false}
+                                aria-disabled={preview?.loading ?? false}
+                                onClick={() => void handleLoadPreview(item)}
+                                className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:text-indigo-900 hover:underline aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+                              >
+                                <Eye className="h-3 w-3" aria-hidden="true" />
+                                {!preview || preview.loading
+                                  ? 'Preview masked output'
+                                  : preview.error
+                                    ? 'Retry masked preview'
+                                    : 'Refresh masked preview'}
+                              </button>
+
+                              {preview &&
+                                (preview.loading ? (
+                                  <LoadingStatus className="rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600">
                                     Loading masked preview…
-                                  </div>
+                                  </LoadingStatus>
                                 ) : preview.error ? (
-                                  <div className="rounded border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800">
+                                  <div
+                                    role="alert"
+                                    className="rounded border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800"
+                                  >
                                     {preview.error}
                                   </div>
                                 ) : preview.dropped ? (
@@ -510,33 +570,34 @@ function RecommendedRulesDrawerContent({
                                     data-testid={`recommendation-preview-${key}`}
                                     className="flex items-center gap-2 rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-700"
                                   >
-                                    <span className="truncate">{preview.pair.input ?? 'NULL'}</span>
+                                    <span className="whitespace-nowrap shrink-0">
+                                      {preview.pair.input ?? 'NULL'}
+                                    </span>
                                     <ArrowRight
                                       className="h-3.5 w-3.5 shrink-0 text-slate-500"
                                       aria-hidden="true"
                                     />
-                                    <span className="truncate font-medium text-emerald-800">
+                                    <span className="whitespace-nowrap shrink-0 font-medium text-emerald-800">
                                       {preview.pair.output ?? 'NULL'}
                                     </span>
                                   </ScrollableRegion>
-                                ) : null
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => void handleLoadPreview(item)}
-                                  className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:text-indigo-900 hover:underline"
-                                >
-                                  <Eye className="h-3 w-3" aria-hidden="true" />
-                                  Preview masked output
-                                </button>
-                              )}
+                                ) : (
+                                  <div
+                                    role="status"
+                                    aria-live="polite"
+                                    aria-atomic="true"
+                                    data-testid={`recommendation-preview-${key}`}
+                                    className="rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600"
+                                  >
+                                    No sample rows available for preview.
+                                  </div>
+                                ))}
                             </div>
                           )}
                         </div>
                       );
                     })}
-                  </div>
-                )}
+                </div>
               </div>
             );
           })
