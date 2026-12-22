@@ -136,16 +136,29 @@ and `lake views`. Run any of them with `--help` for its options.
 The server currently keeps its state **in memory** (`InMemoryStore`); the Postgres-backed store is
 still to come, so data is lost on restart and no database is needed to run it.
 
-Create throwaway bootstrap admin and approver passwords in files (never pass passwords on the command line):
+Create a dev-only shared KEK keyring (mode `0400`; rerunning preserves an existing key file) and throwaway bootstrap admin and approver passwords in files (never pass passwords on the command line):
 
 ```bash
-mkdir -p .dev-secrets && openssl rand -base64 18 > .dev-secrets/admin-password && chmod 0600 .dev-secrets/admin-password && openssl rand -base64 18 > .dev-secrets/approver-password && chmod 0600 .dev-secrets/approver-password
+mkdir -p .dev-secrets
+if [ ! -f .dev-secrets/kek.json ]; then
+  DEV_KEK_B64="$(openssl rand -base64 32)"
+  cat > .dev-secrets/kek.json <<EOF
+{
+  "active_kek_id": "dev-kek-01",
+  "keys": {
+    "dev-kek-01": "${DEV_KEK_B64}"
+  }
+}
+EOF
+fi
+chmod 0400 .dev-secrets/kek.json
+openssl rand -base64 18 > .dev-secrets/admin-password && chmod 0600 .dev-secrets/admin-password && openssl rand -base64 18 > .dev-secrets/approver-password && chmod 0600 .dev-secrets/approver-password
 ```
 
-`.dev-secrets/` is git-ignored. Start the server with both `Bootstrap Administrator` and `Bootstrap Approver` provisioned for four-eyes policy approval:
+`.dev-secrets/` is git-ignored. Start the server with `UNBAK_KEK_FILE=.dev-secrets/kek.json` (shared with `unbak-worker` for secret-backed probes) and both `Bootstrap Administrator` and `Bootstrap Approver` provisioned for four-eyes policy approval:
 
 ```bash
-RUST_LOG=unbak_server=info cargo run -p unbak-server -- --bind 127.0.0.1:8080 --bootstrap-admin-user admin --bootstrap-admin-password-file .dev-secrets/admin-password --bootstrap-approver-user approver --bootstrap-approver-password-file .dev-secrets/approver-password --cors-origin http://localhost:5173
+UNBAK_KEK_FILE=.dev-secrets/kek.json RUST_LOG=unbak_server=info cargo run -p unbak-server -- --bind 127.0.0.1:8080 --bootstrap-admin-user admin --bootstrap-admin-password-file .dev-secrets/admin-password --bootstrap-approver-user approver --bootstrap-approver-password-file .dev-secrets/approver-password --cors-origin http://localhost:5173
 ```
 
 Check it from another terminal:
@@ -209,7 +222,7 @@ Pass `--server-url` explicitly whenever the control-plane server is not running 
 
 ```bash
 mkdir -p .dev-backups
-RUST_LOG=unbak_worker=info cargo run -p unbak-worker -- --server-url http://127.0.0.1:8080 --worker-id worker-local-1 --token-file .dev-secrets/worker-token --memory-limit-bytes 67108864 --allowed-backup-dir "$(pwd)/.dev-backups"
+RUST_LOG=unbak_worker=info cargo run -p unbak-worker -- --server-url http://127.0.0.1:8080 --worker-id worker-local-1 --token-file .dev-secrets/worker-token --memory-limit-bytes 67108864 --allowed-backup-dir "$(pwd)/.dev-backups" --kek-file .dev-secrets/kek.json
 ```
 
 Pass the same `--allowed-backup-dir` path to `unbak-server` if you register absolute `file:///` backup URIs (relative paths such as `sample.bak` are always resolved inside the worker's `--allowed-backup-dir`). In the Docker Compose dev stack (`deploy/docker-compose.yml`), `.dev-backups/` (overridable via `UNBAK_BACKUPS_DIR`) is mounted read-only at `/var/lib/unbak/backups` into `unbak-worker` only, and both `unbak-server` and `unbak-worker` are started with `--allowed-backup-dir /var/lib/unbak/backups`.

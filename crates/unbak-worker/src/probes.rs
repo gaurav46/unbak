@@ -489,7 +489,7 @@ async fn unwrap_lease_credentials(
                     message: "Worker has no KEK provider configured to unwrap credentials"
                         .to_owned(),
                     hint: Some(
-                        "Configure unbak-worker with --kek-file so it can unwrap KEK-protected credentials (ADR 0008)."
+                        "Configure both unbak-worker (--kek-file or UNBAK_KEK_FILE) and unbak-server (UNBAK_KEK_FILE) with the same KEK file so credentials can be unwrapped (ADR 0008)."
                             .to_owned(),
                     ),
                     latency_ms: Some(elapsed_ms(started)),
@@ -501,7 +501,7 @@ async fn unwrap_lease_credentials(
                     status: ProbeStepStatus::Fatal,
                     message: format!("Failed to unwrap KEK-protected credential envelope: {err}"),
                     hint: Some(
-                        "Verify that unbak-worker is configured with the KEK matching this secret's kek_id."
+                        "Verify that unbak-server (UNBAK_KEK_FILE) and unbak-worker (--kek-file or UNBAK_KEK_FILE) share the same KEK file matching this secret's kek_id, and that unbak-server is not using ephemeral in-memory keys."
                             .to_owned(),
                     ),
                     latency_ms: Some(elapsed_ms(started)),
@@ -3031,4 +3031,139 @@ pub fn sanitize_error(raw: &str) -> String {
 /// ADR 0008) before applying control-character stripping and length bounding.
 fn sanitize_reqwest_error(err: reqwest::Error) -> String {
     sanitize_error(&err.without_url().to_string())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use async_trait::async_trait;
+    use serde_json::json;
+    use unbak_keys::{KEK_LEN, KekMaterial, KeyError};
+    use unbak_server::models::{ProbeJob, ProbeJobStatus, ProbeJobTargetSpec};
+
+    use super::*;
+
+    struct StaticKekProvider {
+        kek_id: String,
+        key: [u8; KEK_LEN],
+    }
+
+    impl StaticKekProvider {
+        fn new(kek_id: &str, fill: u8) -> Self {
+            Self {
+                kek_id: kek_id.to_owned(),
+                key: [fill; KEK_LEN],
+            }
+        }
+    }
+
+    #[async_trait]
+    impl KekProvider for StaticKekProvider {
+        async fn active_kek_id(&self) -> unbak_keys::Result<String> {
+            Ok(self.kek_id.clone())
+        }
+
+        async fn get_kek(&self, kek_id: &str) -> unbak_keys::Result<KekMaterial> {
+            if kek_id == self.kek_id {
+                KekMaterial::from_bytes(kek_id, self.key.to_vec())
+            } else {
+                Err(KeyError::KekNotFound {
+                    kek_id: kek_id.to_owned(),
+                })
+            }
+        }
+    }
+
+    fn make_secret_lease(wrapped: WrappedSecret) -> LeasedProbeJob {
+        let now = jiff::Timestamp::now();
+        LeasedProbeJob {
+            job: ProbeJob {
+                id: Uuid::new_v4(),
+                target_kind: ProbeJobTargetKind::Connection,
+                target_id: None,
+                connector_kind: "postgres".to_owned(),
+                status: ProbeJobStatus::Leased,
+                requested_by: None,
+                lease_owner: Some("worker-unit-test".to_owned()),
+                lease_expires_at: None,
+                steps: Vec::new(),
+                result: None,
+                error_detail: None,
+                created_at: now,
+                started_at: Some(now),
+                finished_at: None,
+            },
+            target: ProbeJobTargetSpec {
+                target_kind: ProbeJobTargetKind::Connection,
+                target_id: None,
+                connector_kind: "postgres".to_owned(),
+                config: json!({"host": "db.example.invalid", "port": 5432, "database": "app"}),
+                object_store_url: None,
+                secret_id: Some(Uuid::new_v4()),
+            },
+            wrapped_secret: Some(wrapped),
+        }
+    }
+
+    #[tokio::test]
+    async fn unwrap_lease_credentials_missing_kek_hint_mentions_server_and_worker() {
+        let server_kek: Arc<dyn KekProvider> = Arc::new(StaticKekProvider::new("dev-kek-01", 0x11));
+        let cipher = EnvelopeCipher::new(server_kek);
+        let wrapped = cipher
+            .wrap_secret(
+                "sec-missing-kek",
+                "connection_credential",
+                br#"{"username":"u","password":"p"}"#,
+            )
+            .await
+            .expect("wrap credential");
+        let lease = make_secret_lease(wrapped);
+        let runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2);
+
+        let err = unwrap_lease_credentials(&lease, &runtime)
+            .await
+            .err()
+            .expect("missing KEK provider must fail fatally");
+        assert_eq!(err.status, ProbeStepStatus::Fatal);
+        let hint = err.hint.expect("missing KEK step must include a hint");
+        assert!(
+            hint.contains("unbak-worker")
+                && hint.contains("--kek-file")
+                && hint.contains("UNBAK_KEK_FILE")
+                && hint.contains("unbak-server"),
+            "missing-KEK hint must reference both unbak-worker and unbak-server, got: {hint}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unwrap_lease_credentials_mismatch_hint_mentions_server_worker_and_ephemeral_keys() {
+        let server_kek: Arc<dyn KekProvider> = Arc::new(StaticKekProvider::new("default", 0x22));
+        let worker_kek: Arc<dyn KekProvider> = Arc::new(StaticKekProvider::new("dev-kek-01", 0x33));
+        let cipher = EnvelopeCipher::new(server_kek);
+        let wrapped = cipher
+            .wrap_secret(
+                "sec-mismatched-kek",
+                "connection_credential",
+                br#"{"username":"u","password":"p"}"#,
+            )
+            .await
+            .expect("wrap credential");
+        let lease = make_secret_lease(wrapped);
+        let runtime = WorkerProbeRuntime::new(Some(worker_kek), ProbePolicy::strict(), None, 2);
+
+        let err = unwrap_lease_credentials(&lease, &runtime)
+            .await
+            .err()
+            .expect("mismatched KEK must fail fatally");
+        assert_eq!(err.status, ProbeStepStatus::Fatal);
+        let hint = err.hint.expect("unwrap failure step must include a hint");
+        assert!(
+            hint.contains("unbak-server")
+                && hint.contains("unbak-worker")
+                && hint.contains("UNBAK_KEK_FILE")
+                && hint.contains("--kek-file")
+                && hint.contains("ephemeral"),
+            "unwrap-failure hint must reference unbak-server, unbak-worker, and ephemeral keys, got: {hint}"
+        );
+    }
 }
