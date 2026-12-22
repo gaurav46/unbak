@@ -1173,3 +1173,126 @@ async fn failure_thresholds_validation_explicit_disable_and_http_events() {
         "expected PipelineAutoDisabled event, got {kinds_after:?}"
     );
 }
+
+assert_eq!(cleared.schedule_timezone, None);
+
+#[tokio::test]
+async fn pipeline_schedule_supports_iana_timezones_and_clears_on_manual() {
+    let fx = setup_fixture().await;
+
+    // 1. Invalid IANA timezone on POST /api/pipelines returns HTTP 400.
+    let (status, err_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "bad-tz-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake",
+            "schedule_cron": "0 2 * * *",
+            "schedule_timezone": "Mars/Olympus_Mons"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {err_body}");
+    assert_eq!(err_body["error"]["code"], "bad_request");
+
+    // 1b. Control characters (checked before trim) return HTTP 400.
+    let (status, ctrl_err) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "ctrl-tz-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake",
+            "schedule_cron": "0 2 * * *",
+            "schedule_timezone": "America/New_York\n"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {ctrl_err}");
+    assert_eq!(ctrl_err["error"]["code"], "bad_request");
+
+    // 2. Valid IANA timezone on POST /api/pipelines persists schedule_timezone.
+    let (status, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "ny-scheduled-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake",
+            "schedule_cron": "0 2 * * *",
+            "schedule_timezone": "America/New_York"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    let pipe: Pipeline = serde_json::from_value(body).expect("pipeline");
+    assert_eq!(pipe.schedule_cron.as_deref(), Some("0 2 * * *"));
+    assert_eq!(pipe.schedule_timezone.as_deref(), Some("America/New_York"));
+    assert!(pipe.schedule_enabled);
+    assert!(pipe.next_run_at.is_some());
+
+    // 3. Invalid timezone on PATCH /api/pipelines/{id}/schedule returns HTTP 400.
+    let (status, err_body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "schedule_timezone": "Not/A_Zone" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {err_body}");
+
+    // 4. Updating timezone via PATCH /api/pipelines/{id}/schedule updates timezone & event summary.
+    let mut rx = fx.events.subscribe();
+    let (status, body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "schedule_timezone": "Europe/London" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let london: Pipeline = serde_json::from_value(body).expect("london pipeline");
+    assert_eq!(london.schedule_timezone.as_deref(), Some("Europe/London"));
+    assert!(london.schedule_enabled);
+    assert!(london.next_run_at.is_some());
+    let ev = rx.try_recv().expect("expected pipeline_updated event");
+    assert!(
+        ev.event.summary.contains("Europe/London"),
+        "expected timezone in event summary, got: {}",
+        ev.event.summary
+    );
+
+    // 5. Clearing schedule to manual-only clears schedule_timezone to null.
+    let (status, body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "schedule_cron": null, "schedule_enabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let manual: Pipeline = serde_json::from_value(body).expect("manual pipeline");
+    assert_eq!(manual.schedule_cron, None);
+    assert_eq!(manual.schedule_timezone, None);
+    assert!(!manual.schedule_enabled);
+    assert_eq!(manual.next_run_at, None);
+}

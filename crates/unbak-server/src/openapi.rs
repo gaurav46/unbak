@@ -3227,6 +3227,7 @@ fn build_schemas() -> Value {
                 "target_mode": ref_schema("TargetMode"),
                 "drift_policy": ref_schema("DriftPolicy"),
                 "schedule_cron": { "type": ["string", "null"] },
+                "schedule_timezone": { "type": ["string", "null"] },
                 "schedule_enabled": { "type": "boolean" },
                 "next_run_at": { "type": ["string", "null"], "format": "date-time" },
                 "last_scheduled_at": { "type": ["string", "null"], "format": "date-time" },
@@ -3257,7 +3258,8 @@ fn build_schemas() -> Value {
                 "policy_version": { "type": "integer", "minimum": 1 },
                 "target_mode": ref_schema("TargetMode"),
                 "drift_policy": ref_schema("DriftPolicy"),
-                "schedule_cron": { "type": ["string", "null"] }
+                "schedule_cron": { "type": ["string", "null"] },
+                "schedule_timezone": { "type": ["string", "null"] }
             }
         }),
     );
@@ -3272,7 +3274,8 @@ fn build_schemas() -> Value {
                 "policy_id": { "type": "string", "format": "uuid" },
                 "policy_version": { "type": "integer", "minimum": 1 },
                 "target_mode": ref_schema("TargetMode"),
-                "schedule_cron": { "type": ["string", "null"] }
+                "schedule_cron": { "type": ["string", "null"] },
+                "schedule_timezone": { "type": ["string", "null"] }
             }
         }),
     );
@@ -3293,6 +3296,7 @@ fn build_schemas() -> Value {
             "type": "object",
             "properties": {
                 "schedule_cron": { "type": ["string", "null"] },
+                "schedule_timezone": { "type": ["string", "null"] },
                 "schedule_enabled": { "type": "boolean" },
                 "failure_warning_count": { "type": ["integer", "null"], "minimum": 1 },
                 "failure_warning_window_hours": { "type": "integer", "minimum": 1 },
@@ -3319,6 +3323,7 @@ fn build_schemas() -> Value {
                 "target_mode": ref_schema("TargetMode"),
                 "drift_policy": ref_schema("DriftPolicy"),
                 "schedule_cron": { "type": ["string", "null"] },
+                "schedule_timezone": { "type": ["string", "null"] },
                 "schedule_enabled": { "type": "boolean" }
             }
         }),

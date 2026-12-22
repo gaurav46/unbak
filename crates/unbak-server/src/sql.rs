@@ -105,6 +105,14 @@ pub const MIGRATION_0013_UP: &str =
 pub const MIGRATION_0013_DOWN: &str =
     include_str!("../../../migrations/0013_pipeline_failure_thresholds.down.sql");
 
+/// Embedded SQL for `migrations/0014_pipeline_schedule_timezone.up.sql`.
+pub const MIGRATION_0014_UP: &str =
+    include_str!("../../../migrations/0014_pipeline_schedule_timezone.up.sql");
+
+/// Embedded SQL for `migrations/0014_pipeline_schedule_timezone.down.sql`.
+pub const MIGRATION_0014_DOWN: &str =
+    include_str!("../../../migrations/0014_pipeline_schedule_timezone.down.sql");
+
 /// List all persisted custom sensitivity rule packs in deterministic creation order.
 pub const LIST_CUSTOM_RULE_PACKS_SQL: &str = r#"
 SELECT id, name, version, description, rules, enabled,
@@ -856,6 +864,10 @@ mod tests {
                 .contains("DROP CONSTRAINT IF EXISTS chk_pipelines_failure_thresholds")
         );
         assert!(MIGRATION_0013_DOWN.contains("DROP COLUMN IF EXISTS consecutive_failures;"));
+
+        // Migration 0014: optional IANA schedule timezone on pipelines.
+        assert!(MIGRATION_0014_UP.contains("ADD COLUMN schedule_timezone TEXT"));
+        assert!(MIGRATION_0014_DOWN.contains("DROP COLUMN IF EXISTS schedule_timezone;"));
     }
 
     #[test]

@@ -86,7 +86,14 @@ import { StageHandoffBar } from '../components/StageHandoffBar';
 import { RunStatusBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
-import { formatUtcScheduleTime, validateCronExpression } from '../lib/cron';
+import {
+  DEFAULT_PRESET_CRON,
+  SCHEDULE_INTERVAL_PRESETS,
+  findSchedulePreset,
+  formatScheduleTime,
+  getTimeZoneOptions,
+  validateCronExpression,
+} from '../lib/cron';
 import {
   formatComplianceReportCsv,
   formatComplianceReportJson,
@@ -983,11 +990,15 @@ export function PipelinesRunsScreen({
                                           className="h-3 w-3 text-slate-500"
                                           aria-hidden="true"
                                         />
-                                        {pipe.schedule_cron} (UTC)
+                                        {pipe.schedule_cron} ({pipe.schedule_timezone ?? 'UTC'})
                                       </span>
                                       {pipe.schedule_enabled && pipe.next_run_at ? (
                                         <span className="text-slate-500">
-                                          · Next run: {formatUtcScheduleTime(pipe.next_run_at)}
+                                          · Next run:{' '}
+                                          {formatScheduleTime(
+                                            pipe.next_run_at,
+                                            pipe.schedule_timezone,
+                                          )}
                                         </span>
                                       ) : !isAutoPaused ? (
                                         <span className="text-slate-500">· Schedule paused</span>
@@ -1823,6 +1834,218 @@ function RunOptionsModal({
   );
 }
 
+type ScheduleMode = 'manual' | 'scheduled' | 'cron';
+
+function initialScheduleMode(
+  cron: string | null | undefined,
+  defaultWhenEmpty: ScheduleMode = 'manual',
+): ScheduleMode {
+  const trimmed = cron?.trim() ?? '';
+  if (!trimmed) return defaultWhenEmpty;
+  return findSchedulePreset(trimmed) ? 'scheduled' : 'cron';
+}
+
+function serializeScheduleTimezone(mode: ScheduleMode, timezone: string): string | null {
+  if (mode === 'manual') return null;
+  const trimmed = timezone.trim();
+  return !trimmed || trimmed === 'UTC' ? null : trimmed;
+}
+
+const SCHEDULE_MODE_TABS: readonly { id: ScheduleMode; label: string }[] = [
+  { id: 'manual', label: 'Manual' },
+  { id: 'scheduled', label: 'Scheduled' },
+  { id: 'cron', label: 'Cron' },
+];
+
+const QUICK_PICK_PRESETS = SCHEDULE_INTERVAL_PRESETS.filter((preset) => preset.quickPick);
+
+function ScheduleEditorFields({
+  cronFieldId,
+  mode,
+  cron,
+  timezone,
+  onModeChange,
+  onCronChange,
+  onTimezoneChange,
+}: {
+  cronFieldId: string;
+  mode: ScheduleMode;
+  cron: string;
+  timezone: string;
+  onModeChange: (nextMode: ScheduleMode) => void;
+  onCronChange: (nextCron: string) => void;
+  onTimezoneChange: (nextTimezone: string) => void;
+}) {
+  const trimmedCron = cron.trim();
+  const validation =
+    mode !== 'manual' && trimmedCron
+      ? validateCronExpression(trimmedCron, undefined, timezone)
+      : null;
+  const cronError = validation !== null && !validation.valid ? validation.error : null;
+  const tzOptions = getTimeZoneOptions(timezone);
+  const selectedPreset = findSchedulePreset(trimmedCron);
+
+  const handleSelectMode = (nextMode: ScheduleMode) => {
+    onModeChange(nextMode);
+    if (nextMode === 'scheduled' && !findSchedulePreset(cron)) {
+      onCronChange(DEFAULT_PRESET_CRON);
+    }
+  };
+
+  return (
+    <div className="space-y-2.5">
+      <div className="space-y-1">
+        <span className="block font-medium text-slate-700">Schedule type</span>
+        <div
+          role="tablist"
+          aria-label="Schedule type"
+          className="inline-flex rounded-lg border border-slate-200 bg-slate-100/90 p-0.5"
+        >
+          {SCHEDULE_MODE_TABS.map((tab) => {
+            const active = mode === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => handleSelectMode(tab.id)}
+                className={`rounded-md px-3 py-1 text-xs font-semibold transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600 ${
+                  active
+                    ? 'bg-white text-indigo-700 shadow-xs ring-1 ring-slate-200/80'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {mode === 'manual' && (
+        <p className="text-slate-500">Manual-only execution (no scheduled runs).</p>
+      )}
+
+      {mode === 'scheduled' && (
+        <div className="space-y-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="block space-y-1">
+              <span className="font-medium text-slate-700">Interval preset</span>
+              <Select
+                value={selectedPreset?.cron ?? DEFAULT_PRESET_CRON}
+                onChange={(e) => onCronChange(e.target.value)}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs"
+              >
+                {SCHEDULE_INTERVAL_PRESETS.map((preset) => (
+                  <option key={preset.id} value={preset.cron}>
+                    {preset.label}
+                  </option>
+                ))}
+              </Select>
+            </label>
+            <label className="block space-y-1">
+              <span className="font-medium text-slate-700">Time zone</span>
+              <Select
+                value={timezone}
+                onChange={(e) => onTimezoneChange(e.target.value)}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs"
+              >
+                {tzOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </Select>
+            </label>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Quick interval presets"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            {QUICK_PICK_PRESETS.map((preset) => {
+              const active = trimmedCron === preset.cron;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  aria-pressed={active}
+                  title={preset.label}
+                  onClick={() => onCronChange(preset.cron)}
+                  className={`rounded-full border px-2.5 py-0.5 text-[11px] transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600 ${
+                    active
+                      ? 'border-indigo-300 bg-indigo-50 font-semibold text-indigo-800'
+                      : 'border-slate-200 bg-white font-medium text-slate-600 hover:border-slate-300 hover:text-slate-900'
+                  }`}
+                >
+                  {preset.shortLabel}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {mode === 'cron' && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <FormField
+            id={cronFieldId}
+            label="Cron expression (5-field)"
+            error={cronError}
+            errorLive="polite"
+            labelClassName="font-medium text-slate-700"
+          >
+            {(fieldProps) => (
+              <TextInput
+                {...fieldProps}
+                value={cron}
+                onChange={(e) => onCronChange(e.target.value)}
+                placeholder="0 2 * * *"
+                className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+              />
+            )}
+          </FormField>
+          <label className="block space-y-1">
+            <span className="font-medium text-slate-700">Time zone</span>
+            <Select
+              value={timezone}
+              onChange={(e) => onTimezoneChange(e.target.value)}
+              className="w-full rounded-md px-2.5 py-1.5 text-xs"
+            >
+              {tzOptions.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </Select>
+          </label>
+        </div>
+      )}
+
+      {mode !== 'manual' &&
+        (validation ? (
+          validation.valid ? (
+            <p className="flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
+              <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                {mode === 'scheduled' ? 'Valid schedule' : 'Valid cron'} · {validation.description}{' '}
+                · Next: {formatScheduleTime(validation.nextRunAt, timezone)}
+              </span>
+            </p>
+          ) : mode !== 'cron' ? (
+            <p className="text-rose-700 font-medium">{validation.error}</p>
+          ) : null
+        ) : (
+          <p className="text-slate-500">
+            Enter a 5-field cron expression (minute hour day-of-month month day-of-week).
+          </p>
+        ))}
+    </div>
+  );
+}
+
 function ClonePipelineModal({
   source,
   onClose,
@@ -1843,7 +2066,13 @@ function ClonePipelineModal({
   );
   const [targetMode, setTargetMode] = useState<TargetMode>(() => source?.target_mode ?? 'raw');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy>(() => source?.drift_policy ?? 'warn');
+  const [scheduleMode, setScheduleMode] = useState<ScheduleMode>(() =>
+    initialScheduleMode(source?.schedule_cron),
+  );
   const [scheduleCron, setScheduleCron] = useState(() => source?.schedule_cron ?? '');
+  const [scheduleTimezone, setScheduleTimezone] = useState(
+    () => source?.schedule_timezone ?? 'UTC',
+  );
   const [scheduleEnabled, setScheduleEnabled] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1860,10 +2089,14 @@ function ClonePipelineModal({
       : (approvedVersions[0]?.version ??
         (source && policyId === source.policy_id ? source.policy_version : null));
 
-  const trimmedCron = scheduleCron.trim();
-  const cronValidation = trimmedCron ? validateCronExpression(trimmedCron) : null;
-  const isCronInvalid = cronValidation !== null && !cronValidation.valid;
-  const cronError = isCronInvalid ? cronValidation.error : null;
+  const trimmedCron = scheduleMode === 'manual' ? '' : scheduleCron.trim();
+  const cronValidation =
+    scheduleMode !== 'manual' && trimmedCron
+      ? validateCronExpression(trimmedCron, undefined, scheduleTimezone)
+      : null;
+  const isCronInvalid =
+    (scheduleMode === 'cron' && trimmedCron === '') ||
+    (cronValidation !== null && !cronValidation.valid);
   const effectiveEnabled = trimmedCron !== '' && scheduleEnabled;
 
   if (!source) return null;
@@ -1894,6 +2127,7 @@ function ClonePipelineModal({
           target_mode: targetMode,
           drift_policy: driftPolicy,
           schedule_cron: trimmedCron || null,
+          schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
           schedule_enabled: effectiveEnabled,
         },
       },
@@ -2033,36 +2267,26 @@ function ClonePipelineModal({
           </label>
 
           <div className="sm:col-span-2">
-            <FormField
-              id="clone-pipeline-schedule-cron"
-              label="Schedule (5-field UTC cron, optional)"
-              error={cronError}
-              errorLive="polite"
-              labelClassName="font-medium text-slate-700"
-            >
-              {(fieldProps) => (
-                <TextInput
-                  {...fieldProps}
-                  value={scheduleCron}
-                  onChange={(e) => {
-                    setScheduleCron(e.target.value);
-                    if (!e.target.value.trim()) setScheduleEnabled(false);
-                    setError(null);
-                  }}
-                  placeholder="0 2 * * *"
-                  className="w-full rounded-md px-2.5 py-1.5 font-mono"
-                />
-              )}
-            </FormField>
-            {cronValidation?.valid && (
-              <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
-                <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>
-                  Valid cron · {cronValidation.description} · Next:{' '}
-                  {formatUtcScheduleTime(cronValidation.nextRunAt)}
-                </span>
-              </span>
-            )}
+            <ScheduleEditorFields
+              cronFieldId="clone-pipeline-schedule-cron"
+              mode={scheduleMode}
+              cron={scheduleCron}
+              timezone={scheduleTimezone}
+              onModeChange={(nextMode) => {
+                setScheduleMode(nextMode);
+                if (nextMode === 'manual') setScheduleEnabled(false);
+                setError(null);
+              }}
+              onCronChange={(nextCron) => {
+                setScheduleCron(nextCron);
+                if (!nextCron.trim()) setScheduleEnabled(false);
+                setError(null);
+              }}
+              onTimezoneChange={(nextTimezone) => {
+                setScheduleTimezone(nextTimezone);
+                setError(null);
+              }}
+            />
           </div>
 
           <div className="flex items-start gap-2 sm:col-span-2">
@@ -2117,7 +2341,11 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   const [name, setName] = useState(pipeline.name);
   const [policyVersion, setPolicyVersion] = useState<number>(pipeline.policy_version);
   const [targetMode, setTargetMode] = useState<TargetMode>(pipeline.target_mode);
+  const [scheduleMode, setScheduleMode] = useState<ScheduleMode>(() =>
+    initialScheduleMode(pipeline.schedule_cron),
+  );
   const [scheduleCron, setScheduleCron] = useState(pipeline.schedule_cron ?? '');
+  const [scheduleTimezone, setScheduleTimezone] = useState(pipeline.schedule_timezone ?? 'UTC');
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -2131,10 +2359,14 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
         },
       ];
 
-  const trimmedCron = scheduleCron.trim();
-  const cronValidation = trimmedCron ? validateCronExpression(trimmedCron) : null;
-  const isCronInvalid = cronValidation !== null && !cronValidation.valid;
-  const cronError = isCronInvalid ? cronValidation.error : null;
+  const trimmedCron = scheduleMode === 'manual' ? '' : scheduleCron.trim();
+  const cronValidation =
+    scheduleMode !== 'manual' && trimmedCron
+      ? validateCronExpression(trimmedCron, undefined, scheduleTimezone)
+      : null;
+  const isCronInvalid =
+    (scheduleMode === 'cron' && trimmedCron === '') ||
+    (cronValidation !== null && !cronValidation.valid);
 
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -2157,6 +2389,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
           policy_version: policyVersion,
           target_mode: targetMode,
           schedule_cron: trimmedCron || null,
+          schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
         },
       },
       {
@@ -2226,36 +2459,25 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
             <option value="lake">lake</option>
           </Select>
         </label>
-        <div>
-          <FormField
-            id={`edit-pipeline-schedule-cron-${pipeline.id}`}
-            label="Schedule (cron, optional)"
-            error={cronError}
-            errorLive="polite"
-            labelClassName="font-medium text-slate-700"
-          >
-            {(fieldProps) => (
-              <TextInput
-                {...fieldProps}
-                value={scheduleCron}
-                onChange={(e) => {
-                  setScheduleCron(e.target.value);
-                  setError(null);
-                }}
-                placeholder="0 3 * * *"
-                className="w-full rounded-md px-2 py-1 font-mono"
-              />
-            )}
-          </FormField>
-          {cronValidation?.valid && (
-            <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
-              <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>
-                Valid cron · {cronValidation.description} · Next:{' '}
-                {formatUtcScheduleTime(cronValidation.nextRunAt)}
-              </span>
-            </span>
-          )}
+        <div className="sm:col-span-2">
+          <ScheduleEditorFields
+            cronFieldId={`edit-pipeline-schedule-cron-${pipeline.id}`}
+            mode={scheduleMode}
+            cron={scheduleCron}
+            timezone={scheduleTimezone}
+            onModeChange={(nextMode) => {
+              setScheduleMode(nextMode);
+              setError(null);
+            }}
+            onCronChange={(nextCron) => {
+              setScheduleCron(nextCron);
+              setError(null);
+            }}
+            onTimezoneChange={(nextTimezone) => {
+              setScheduleTimezone(nextTimezone);
+              setError(null);
+            }}
+          />
         </div>
       </div>
 
@@ -2295,7 +2517,11 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
 
 function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClose: () => void }) {
   const updateSchedule = useUpdatePipelineSchedule();
-  const [cronInput, setCronInput] = useState(pipeline.schedule_cron ?? '');
+  const [mode, setMode] = useState<ScheduleMode>(() =>
+    initialScheduleMode(pipeline.schedule_cron, 'scheduled'),
+  );
+  const [cronInput, setCronInput] = useState(pipeline.schedule_cron ?? DEFAULT_PRESET_CRON);
+  const [timezone, setTimezone] = useState(pipeline.schedule_timezone ?? 'UTC');
   const [enabled, setEnabled] = useState(pipeline.schedule_cron ? pipeline.schedule_enabled : true);
   const [warnCountInput, setWarnCountInput] = useState(
     String(pipeline.failure_warning_count ?? 20),
@@ -2315,8 +2541,11 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   );
   const [error, setError] = useState<string | null>(null);
 
-  const trimmedCron = cronInput.trim();
-  const validation = trimmedCron ? validateCronExpression(trimmedCron) : null;
+  const trimmedCron = mode === 'manual' ? '' : cronInput.trim();
+  const validation =
+    mode !== 'manual' && trimmedCron
+      ? validateCronExpression(trimmedCron, undefined, timezone)
+      : null;
   const cronError = validation && !validation.valid ? validation.error : null;
   const effectiveEnabled = trimmedCron !== '' && enabled;
   const cronFieldId = `inline-schedule-cron-${pipeline.id}`;
@@ -2357,6 +2586,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         pipelineId: pipeline.id,
         body: {
           schedule_cron: trimmedCron ? trimmedCron : null,
+          schedule_timezone: serializeScheduleTimezone(mode, timezone),
           schedule_enabled: effectiveEnabled,
           failure_warning_count: parsedWarnCount,
           failure_warning_window_hours: parsedWarnDays * 24,
@@ -2378,41 +2608,24 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
       aria-label={`Edit schedule for ${pipeline.name}`}
       className="rounded-lg border border-outline bg-slate-50 p-3.5 space-y-3 text-xs"
     >
-      <FormField
-        id={cronFieldId}
-        label="Cron expression (5-field UTC)"
-        hint={
-          !validation
-            ? 'Leave blank to switch to manual-only execution (no scheduled runs).'
-            : undefined
-        }
-        error={cronError}
-        errorLive="polite"
-        labelClassName="font-medium text-slate-700"
-      >
-        {(fieldProps) => (
-          <TextInput
-            {...fieldProps}
-            value={cronInput}
-            onChange={(e) => {
-              setCronInput(e.target.value);
-              setError(null);
-            }}
-            placeholder="0 2 * * *"
-            className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
-          />
-        )}
-      </FormField>
-
-      {validation?.valid && (
-        <p className="flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
-          <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          <span>
-            Valid cron · {validation.description} · Next:{' '}
-            {formatUtcScheduleTime(validation.nextRunAt)}
-          </span>
-        </p>
-      )}
+      <ScheduleEditorFields
+        cronFieldId={cronFieldId}
+        mode={mode}
+        cron={cronInput}
+        timezone={timezone}
+        onModeChange={(nextMode) => {
+          setMode(nextMode);
+          setError(null);
+        }}
+        onCronChange={(nextCron) => {
+          setCronInput(nextCron);
+          setError(null);
+        }}
+        onTimezoneChange={(nextTimezone) => {
+          setTimezone(nextTimezone);
+          setError(null);
+        }}
+      />
 
       <div className="flex items-center justify-between gap-3 pt-1">
         <span id={`schedule-active-label-${pipeline.id}`} className="font-medium text-slate-700">
@@ -2557,7 +2770,9 @@ function CreatePipelineForm({
       setSelectedVersion(null);
     }
   }
+  const [scheduleMode, setScheduleMode] = useState<ScheduleMode>('manual');
   const [cron, setCron] = useState('');
+  const [scheduleTimezone, setScheduleTimezone] = useState('UTC');
   const [targetMode, setTargetMode] = useState<TargetMode | ''>('');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
   const [nameError, setNameError] = useState<string | null>(null);
@@ -2577,10 +2792,14 @@ function CreatePipelineForm({
     !approvedVersionsQuery.error &&
     approvedVersions.length === 0;
 
-  const trimmedCron = cron.trim();
-  const cronValidation = trimmedCron ? validateCronExpression(trimmedCron) : null;
-  const isCronInvalid = cronValidation !== null && !cronValidation.valid;
-  const cronError = isCronInvalid ? cronValidation.error : null;
+  const trimmedCron = scheduleMode === 'manual' ? '' : cron.trim();
+  const cronValidation =
+    scheduleMode !== 'manual' && trimmedCron
+      ? validateCronExpression(trimmedCron, undefined, scheduleTimezone)
+      : null;
+  const isCronInvalid =
+    (scheduleMode === 'cron' && trimmedCron === '') ||
+    (cronValidation !== null && !cronValidation.valid);
 
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -2606,6 +2825,7 @@ function CreatePipelineForm({
         target_mode: targetMode || policy.target_mode,
         ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
         schedule_cron: trimmedCron || null,
+        schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
       },
       { onSuccess: onDone, onError: (err) => setError(errorMessage(err)) },
     );
@@ -2734,36 +2954,25 @@ function CreatePipelineForm({
           <option value="block_all">block_all (block any unresolved drift)</option>
         </Select>
       </label>
-      <div>
-        <FormField
-          id="create-pipeline-schedule-cron"
-          label="Schedule (5-field UTC cron, optional)"
-          error={cronError}
-          errorLive="polite"
-          labelClassName="font-medium text-slate-700"
-        >
-          {(fieldProps) => (
-            <TextInput
-              {...fieldProps}
-              value={cron}
-              onChange={(e) => {
-                setCron(e.target.value);
-                setError(null);
-              }}
-              placeholder="0 2 * * *"
-              className="w-full rounded-md px-2 py-1 font-mono"
-            />
-          )}
-        </FormField>
-        {cronValidation?.valid && (
-          <span className="mt-1 flex flex-wrap items-center gap-1 text-emerald-800 font-medium">
-            <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>
-              Valid cron · {cronValidation.description} · Next run:{' '}
-              {formatUtcScheduleTime(cronValidation.nextRunAt)}
-            </span>
-          </span>
-        )}
+      <div className="sm:col-span-2">
+        <ScheduleEditorFields
+          cronFieldId="create-pipeline-schedule-cron"
+          mode={scheduleMode}
+          cron={cron}
+          timezone={scheduleTimezone}
+          onModeChange={(nextMode) => {
+            setScheduleMode(nextMode);
+            setError(null);
+          }}
+          onCronChange={(nextCron) => {
+            setCron(nextCron);
+            setError(null);
+          }}
+          onTimezoneChange={(nextTimezone) => {
+            setScheduleTimezone(nextTimezone);
+            setError(null);
+          }}
+        />
       </div>
       {hasNoApprovedVersions && policy && (
         <div className="sm:col-span-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-amber-900 space-y-2">

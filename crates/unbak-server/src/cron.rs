@@ -1,6 +1,7 @@
-//! Standard 5-field UTC cron expression parser and next-run evaluator.
+//! Standard 5-field cron expression parser and timezone-aware next-run evaluator.
 //!
-//! Supported format: `minute hour day-of-month month day-of-week` (all evaluated in UTC).
+//! Supported format: `minute hour day-of-month month day-of-week` (evaluated in UTC by default,
+//! or in any valid IANA timezone via [`CronSchedule::next_run_after_in_tz`]).
 //!
 //! - `minute`: `0..=59`
 //! - `hour`: `0..=23`
@@ -15,12 +16,15 @@
 #![forbid(unsafe_code)]
 
 use jiff::civil::{Date, DateTime};
-use jiff::tz::Offset;
+use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use thiserror::Error;
 
 /// Maximum accepted byte length of a cron expression.
 pub const MAX_CRON_EXPR_BYTES: usize = 256;
+
+/// Maximum accepted byte length of an IANA timezone identifier.
+pub const MAX_TIMEZONE_BYTES: usize = 128;
 
 /// Maximum number of calendar years to search ahead when computing `next_run_after`.
 /// Eight years covers leap-year boundaries including century transitions.
@@ -51,10 +55,49 @@ pub enum CronError {
         reason: String,
     },
     /// Expression is syntactically valid per field but never matches any calendar date (e.g. Feb 31).
-    #[error(
-        "cron expression never matches a valid UTC calendar date within {MAX_SEARCH_YEARS} years"
-    )]
+    #[error("cron expression never matches a valid calendar date within {MAX_SEARCH_YEARS} years")]
     UnreachableSchedule,
+    /// Supplied timezone is not a valid IANA timezone identifier.
+    #[error("invalid IANA timezone `{timezone}`: {reason}")]
+    InvalidTimezone {
+        /// The offending timezone identifier.
+        timezone: String,
+        /// Actionable explanation of why validation failed.
+        reason: String,
+    },
+}
+
+/// Parse and validate an IANA timezone identifier (e.g., `"UTC"`, `"America/New_York"`).
+pub fn parse_timezone(raw: &str) -> Result<TimeZone, CronError> {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err(CronError::InvalidTimezone {
+            timezone: raw.trim().to_owned(),
+            reason: "timezone must not contain control characters".to_owned(),
+        });
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CronError::InvalidTimezone {
+            timezone: trimmed.to_owned(),
+            reason: "timezone must not be empty".to_owned(),
+        });
+    }
+    if trimmed.len() > MAX_TIMEZONE_BYTES {
+        return Err(CronError::InvalidTimezone {
+            timezone: trimmed.to_owned(),
+            reason: format!("timezone exceeds maximum length of {MAX_TIMEZONE_BYTES} bytes"),
+        });
+    }
+    if !trimmed.is_ascii() {
+        return Err(CronError::InvalidTimezone {
+            timezone: trimmed.to_owned(),
+            reason: "timezone must contain only printable ASCII characters".to_owned(),
+        });
+    }
+    TimeZone::get(trimmed).map_err(|err| CronError::InvalidTimezone {
+        timezone: trimmed.to_owned(),
+        reason: err.to_string(),
+    })
 }
 
 /// Bitmask representation of a parsed cron field.
@@ -159,14 +202,28 @@ impl CronSchedule {
 
     /// Compute the earliest UTC [`Timestamp`] strictly after `after` that matches this schedule.
     pub fn next_run_after(&self, after: Timestamp) -> Result<Timestamp, CronError> {
-        // Advance strictly past `after` to the next whole UTC minute.
-        let after_utc = Offset::UTC.to_datetime(after);
+        self.next_run_after_in_tz(after, &TimeZone::UTC)
+    }
+
+    /// Compute the earliest [`Timestamp`] strictly after `after` that matches this schedule
+    /// when evaluated in the given IANA [`TimeZone`].
+    ///
+    /// Local wall-clock matches are resolved with `jiff` compatible disambiguation:
+    /// - Spring-forward gaps shift forward to the next valid local instant so the run executes once.
+    /// - Fall-back repeats select the earlier offset and advance past `after` to prevent double triggers.
+    pub fn next_run_after_in_tz(
+        &self,
+        after: Timestamp,
+        tz: &TimeZone,
+    ) -> Result<Timestamp, CronError> {
+        // Advance strictly past `after` to the next whole local wall-clock minute.
+        let after_dt = tz.to_datetime(after);
         let base_dt = DateTime::new(
-            after_utc.year(),
-            after_utc.month(),
-            after_utc.day(),
-            after_utc.hour(),
-            after_utc.minute(),
+            after_dt.year(),
+            after_dt.month(),
+            after_dt.day(),
+            after_dt.hour(),
+            after_dt.minute(),
             0,
             0,
         )
@@ -285,9 +342,25 @@ impl CronSchedule {
                 0,
             )
             .map_err(|_| CronError::UnreachableSchedule)?;
-            return Offset::UTC
-                .to_timestamp(matched_dt)
-                .map_err(|_| CronError::UnreachableSchedule);
+            let candidate_ts = tz
+                .to_ambiguous_zoned_datetime(matched_dt)
+                .compatible()
+                .map_err(|_| CronError::UnreachableSchedule)?
+                .timestamp();
+            if candidate_ts > after {
+                return Ok(candidate_ts);
+            }
+
+            // During a fall-back repeat, the earlier offset for this wall-clock slot may be
+            // at or before `after`. Advance the local cursor by one minute to prevent double runs.
+            let advanced = matched_dt
+                .checked_add(1.minute())
+                .map_err(|_| CronError::UnreachableSchedule)?;
+            year = advanced.year();
+            month = advanced.month() as u8;
+            day = advanced.day() as u8;
+            hour = advanced.hour() as u8;
+            minute = advanced.minute() as u8;
         }
 
         Err(CronError::UnreachableSchedule)
@@ -616,5 +689,105 @@ mod tests {
                 "expected cron `{expr}` to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn validates_iana_timezones_and_rejects_invalid_names() {
+        assert!(parse_timezone("UTC").is_ok());
+        assert!(parse_timezone("America/New_York").is_ok());
+        assert!(parse_timezone("  Asia/Kolkata  ").is_ok());
+        assert!(parse_timezone("Europe/London").is_ok());
+
+        for bad in [
+            "",
+            "   ",
+            "Mars/Olympus_Mons",
+            "EST5EDT_INVALID",
+            "America/New_York\n",
+            "UTC/Invalid",
+            "non-ascii-é",
+        ] {
+            assert!(
+                matches!(parse_timezone(bad), Err(CronError::InvalidTimezone { .. })),
+                "expected timezone `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn evaluates_schedules_in_iana_timezones_and_matches_utc_default() {
+        let daily = CronSchedule::parse("0 2 * * *").expect("daily cron");
+        let ny = parse_timezone("America/New_York").expect("ny tz");
+
+        // Standard time (EST = UTC-5): Dec 15, 2026 02:00 EST == 2026-12-15T07:00:00Z.
+        assert_eq!(
+            daily
+                .next_run_after_in_tz(ts("2026-12-15T06:59:00Z"), &ny)
+                .expect("next EST"),
+            ts("2026-12-15T07:00:00Z")
+        );
+
+        // Daylight saving time (EDT = UTC-4): Jul 15, 2026 02:00 EDT == 2026-07-15T06:00:00Z.
+        assert_eq!(
+            daily
+                .next_run_after_in_tz(ts("2026-07-15T05:59:00Z"), &ny)
+                .expect("next EDT"),
+            ts("2026-07-15T06:00:00Z")
+        );
+
+        // UTC wrapper matches next_run_after_in_tz with TimeZone::UTC.
+        let probe = ts("2026-12-14T19:52:00Z");
+        assert_eq!(
+            daily.next_run_after(probe).expect("utc"),
+            daily
+                .next_run_after_in_tz(probe, &TimeZone::UTC)
+                .expect("utc explicit")
+        );
+    }
+
+    #[test]
+    fn handles_dst_spring_forward_gap_and_fall_back_repeat() {
+        let ny = parse_timezone("America/New_York").expect("ny tz");
+
+        // Spring-forward gap: 2026-03-08 02:00 EST jumps to 03:00 EDT (07:00Z).
+        // Schedule 02:30 shifts forward via compatible disambiguation to 03:30 EDT (07:30Z).
+        let gap_cron = CronSchedule::parse("30 2 * * *").expect("02:30 cron");
+        let gap_run = gap_cron
+            .next_run_after_in_tz(ts("2026-03-08T06:00:00Z"), &ny)
+            .expect("spring forward run");
+        assert_eq!(gap_run, ts("2026-03-08T07:30:00Z"));
+        // After executing at 07:30Z, next run is the following day at 02:30 EDT (06:30Z).
+        assert_eq!(
+            gap_cron
+                .next_run_after_in_tz(gap_run, &ny)
+                .expect("day after spring forward"),
+            ts("2026-03-09T06:30:00Z")
+        );
+
+        // Fall-back repeat: 2026-11-01 01:00..01:59 occurs twice (EDT UTC-4, then EST UTC-5).
+        // Schedule 01:30 selects the earlier offset (01:30 EDT = 05:30Z).
+        let fold_cron = CronSchedule::parse("30 1 * * *").expect("01:30 cron");
+        let first_fold_run = fold_cron
+            .next_run_after_in_tz(ts("2026-11-01T05:00:00Z"), &ny)
+            .expect("fall back earlier offset");
+        assert_eq!(first_fold_run, ts("2026-11-01T05:30:00Z"));
+
+        // After executing at 05:30Z (01:30 EDT), next run must NOT double-trigger at 06:30Z
+        // (01:30 EST); it advances to 2026-11-02 01:30 EST (06:30Z).
+        assert_eq!(
+            fold_cron
+                .next_run_after_in_tz(first_fold_run, &ny)
+                .expect("after fall back run"),
+            ts("2026-11-02T06:30:00Z")
+        );
+
+        // Even when `after` is during the repeated hour (06:00Z == 01:00 EST), the earlier
+        // offset (05:30Z) is <= after, so evaluation advances past `after` to Nov 2.
+        assert_eq!(
+            fold_cron
+                .next_run_after_in_tz(ts("2026-11-01T06:00:00Z"), &ny)
+                .expect("during repeated hour"),
+            ts("2026-11-02T06:30:00Z")
+        );
     }
 }

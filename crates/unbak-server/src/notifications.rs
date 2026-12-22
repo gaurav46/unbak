@@ -1883,6 +1883,7 @@ mod tests {
                     target_mode: TargetMode::Raw,
                     drift_policy: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
@@ -1899,6 +1900,7 @@ mod tests {
                     target_mode: TargetMode::Raw,
                     drift_policy: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
@@ -2201,6 +2203,7 @@ mod tests {
                     target_mode: TargetMode::Raw,
                     drift_policy: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
@@ -2258,6 +2261,7 @@ mod tests {
                     target_mode: None,
                     drift_policy: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                     schedule_enabled: None,
                 },
             )
@@ -2291,6 +2295,7 @@ mod tests {
                     policy_version: Some(pv_a2),
                     target_mode: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
@@ -2341,6 +2346,7 @@ mod tests {
                     policy_version: Some(pv_b),
                     target_mode: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
