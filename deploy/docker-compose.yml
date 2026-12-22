@@ -11,7 +11,7 @@
 #   - unbak-worker  : Sandboxed stateless partition worker (profile: app, non-root, read-only rootfs, no inbound ports)
 #   - ui            : React + Vite dev server against the real API (profile: ui, needs the app profile)
 #
-# The app profile needs .dev-secrets/kek.json, .dev-secrets/admin-password, and .dev-secrets/approver-password (deploy/README.md §1).
+# The app profile needs .dev-secrets/kek.json, .dev-secrets/admin-password, .dev-secrets/approver-password, and .dev-backups/ (or UNBAK_BACKUPS_DIR) (deploy/README.md §1).
 #
 # Usage:
 #   docker compose -f deploy/docker-compose.yml up -d                                # infrastructure only
@@ -99,18 +99,19 @@ services:
       timeout: 3s
       retries: 15
 
-  # One-shot build of the server and worker binaries (profile: app). The image tag and
-  # RUSTUP_TOOLCHAIN match rust-toolchain.toml exactly, so rustup never downloads a toolchain or
-  # the rustfmt/clippy components the file lists. The source is mounted read-only and the build
-  # goes to the `cargo_target` volume, so it never mixes with a native `target/` on the host.
-  # `docker compose up` re-runs it, and cargo rebuilds only what changed.
+  # One-shot build of the server and worker binaries (profile: app). Both the base `rust`
+  # image tag and RUSTUP_TOOLCHAIN match rust-toolchain.toml (1.100.1), so rustup never
+  # downloads a toolchain or the rustfmt/clippy components listed in rust-toolchain.toml.
+  # The source is mounted read-only and the build goes to the `cargo_target` volume, so it
+  # never mixes with a native `target/` on the host. `docker compose up` re-runs it, and
+  # cargo rebuilds only what changed.
   unbak-build:
     profiles: ["app"]
     image: rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
     working_dir: /workspace
     command: ["cargo", "build", "--locked", "-p", "unbak-server", "-p", "unbak-worker"]
     environment:
-      RUSTUP_TOOLCHAIN: "1.100.0"
+      RUSTUP_TOOLCHAIN: "1.100.1"
       CARGO_TARGET_DIR: /cargo-target
     volumes:
       - ..:/workspace:ro

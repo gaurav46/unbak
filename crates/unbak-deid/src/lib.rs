@@ -11,6 +11,8 @@
 #![forbid(unsafe_code)]
 #![warn(clippy::pedantic)]
 
+use arrow_array::Array;
+
 pub mod date_shift;
 pub mod entity;
 pub mod error;
@@ -37,3 +39,17 @@ pub use redact::{
 };
 pub use tokenize::{tokenize_array, tokenize_str};
 pub use transform::DeidTransform;
+
+pub(crate) fn downcast<'a, T: 'static>(
+    arr: &'a dyn Array,
+    column: &str,
+    operation: &'static str,
+) -> Result<&'a T> {
+    arr.as_any()
+        .downcast_ref::<T>()
+        .ok_or_else(|| DeidError::UnsupportedType {
+            column: column.to_owned(),
+            operation,
+            data_type: format!("{:?}", arr.data_type()),
+        })
+}
