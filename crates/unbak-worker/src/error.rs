@@ -18,6 +18,17 @@ pub enum WorkerError {
         detail: String,
     },
 
+    /// Fatal control-plane authentication or authorization failure (for example HTTP 401 or 403).
+    #[error("control-plane auth error in {context} (HTTP {status}): {detail}")]
+    ControlPlaneAuth {
+        /// Operation name (for example `"lease_next"`, `"login"`).
+        context: &'static str,
+        /// HTTP status code (for example `401` or `403`).
+        status: u16,
+        /// Value-free status summary.
+        detail: String,
+    },
+
     /// Worker configuration or pool parameter validation failure.
     #[error("invalid worker configuration: {0}")]
     InvalidConfig(String),
@@ -39,11 +50,20 @@ impl WorkerError {
         match self {
             Self::Core(e) => e.is_retryable(),
             Self::ControlPlaneHttp { .. } => true,
-            Self::InvalidConfig(_) | Self::LocalSourceUnavailable(_) | Self::TaskJoin(_) => false,
+            Self::ControlPlaneAuth { .. }
+            | Self::InvalidConfig(_)
+            | Self::LocalSourceUnavailable(_)
+            | Self::TaskJoin(_) => false,
         }
     }
 
-    /// Coarse error classification string (`"data"`, `"transient"`, or `"bug"`).
+    /// Returns `true` when this error is a non-retryable control-plane authentication or
+    /// authorization failure that should terminate the worker immediately.
+    pub fn is_fatal_auth(&self) -> bool {
+        matches!(self, Self::ControlPlaneAuth { .. })
+    }
+
+    /// Coarse error classification string (`"data"`, `"transient"`, `"auth"`, or `"bug"`).
     pub fn kind_label(&self) -> &'static str {
         match self {
             Self::Core(e) => match e.kind() {
@@ -52,8 +72,57 @@ impl WorkerError {
                 unbak_core::ErrorKind::Bug => "bug",
             },
             Self::ControlPlaneHttp { .. } => "transient",
+            Self::ControlPlaneAuth { .. } => "auth",
             Self::InvalidConfig(_) | Self::LocalSourceUnavailable(_) => "data",
             Self::TaskJoin(_) => "bug",
+        }
+    }
+
+    /// Control-plane operation context when this error originated from an HTTP call.
+    pub fn operation_context(&self) -> Option<&'static str> {
+        match self {
+            Self::ControlPlaneHttp { context, .. } | Self::ControlPlaneAuth { context, .. } => {
+                Some(context)
+            }
+            Self::Core(_)
+            | Self::InvalidConfig(_)
+            | Self::LocalSourceUnavailable(_)
+            | Self::TaskJoin(_) => None,
+        }
+    }
+
+    /// HTTP status code when this error originated from a non-success HTTP status response.
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::ControlPlaneAuth { status, .. } => Some(*status),
+            Self::ControlPlaneHttp { detail, .. } => detail
+                .strip_prefix("unexpected HTTP status ")
+                .and_then(|code| code.parse::<u16>().ok())
+                .or_else(|| {
+                    detail
+                        .split_whitespace()
+                        .next()
+                        .and_then(|tok| tok.parse::<u16>().ok())
+                }),
+            Self::Core(_)
+            | Self::InvalidConfig(_)
+            | Self::LocalSourceUnavailable(_)
+            | Self::TaskJoin(_) => None,
+        }
+    }
+
+    /// Value-free transport or error detail category suitable for structured log fields.
+    pub fn detail_label(&self) -> &str {
+        match self {
+            Self::ControlPlaneHttp { detail, .. } | Self::ControlPlaneAuth { detail, .. } => detail,
+            Self::Core(e) => match e.kind() {
+                unbak_core::ErrorKind::Data => "core_data",
+                unbak_core::ErrorKind::Transient => "core_transient",
+                unbak_core::ErrorKind::Bug => "core_bug",
+            },
+            Self::InvalidConfig(_) => "invalid_config",
+            Self::LocalSourceUnavailable(_) => "local_source_unavailable",
+            Self::TaskJoin(_) => "task_join",
         }
     }
 }
@@ -69,6 +138,7 @@ mod tests {
     fn worker_error_retryability_kind_labels_and_display() {
         let core_data = WorkerError::from(unbak_core::Error::data("decode", "bad frame"));
         assert!(!core_data.is_retryable());
+        assert!(!core_data.is_fatal_auth());
         assert_eq!(core_data.kind_label(), "data");
         assert!(core_data.to_string().contains("bad frame"));
 
@@ -85,13 +155,50 @@ mod tests {
         assert!(!core_bug.is_retryable());
         assert_eq!(core_bug.kind_label(), "bug");
 
-        let http_err = WorkerError::ControlPlaneHttp {
+        let http_transport_err = WorkerError::ControlPlaneHttp {
             context: "lease_next",
             detail: "connection failed".to_owned(),
         };
-        assert!(http_err.is_retryable());
-        assert_eq!(http_err.kind_label(), "transient");
-        assert!(http_err.to_string().contains("lease_next"));
+        assert!(http_transport_err.is_retryable());
+        assert!(!http_transport_err.is_fatal_auth());
+        assert_eq!(http_transport_err.kind_label(), "transient");
+        assert_eq!(http_transport_err.operation_context(), Some("lease_next"));
+        assert_eq!(http_transport_err.http_status(), None);
+        assert_eq!(http_transport_err.detail_label(), "connection failed");
+        assert!(http_transport_err.to_string().contains("lease_next"));
+
+        let http_503_err = WorkerError::ControlPlaneHttp {
+            context: "lease_next",
+            detail: "unexpected HTTP status 503".to_owned(),
+        };
+        assert!(http_503_err.is_retryable());
+        assert!(!http_503_err.is_fatal_auth());
+        assert_eq!(http_503_err.kind_label(), "transient");
+        assert_eq!(http_503_err.http_status(), Some(503));
+
+        let auth_401 = WorkerError::ControlPlaneAuth {
+            context: "lease_next_probe",
+            status: 401,
+            detail: "Unauthorized".to_owned(),
+        };
+        assert!(!auth_401.is_retryable());
+        assert!(auth_401.is_fatal_auth());
+        assert_eq!(auth_401.kind_label(), "auth");
+        assert_eq!(auth_401.operation_context(), Some("lease_next_probe"));
+        assert_eq!(auth_401.http_status(), Some(401));
+        assert_eq!(auth_401.detail_label(), "Unauthorized");
+        assert!(auth_401.to_string().contains("401"));
+        assert!(auth_401.to_string().contains("lease_next_probe"));
+
+        let auth_403 = WorkerError::ControlPlaneAuth {
+            context: "lease_next",
+            status: 403,
+            detail: "Forbidden".to_owned(),
+        };
+        assert!(!auth_403.is_retryable());
+        assert!(auth_403.is_fatal_auth());
+        assert_eq!(auth_403.kind_label(), "auth");
+        assert_eq!(auth_403.http_status(), Some(403));
 
         let cfg_err = WorkerError::InvalidConfig("bad config".to_owned());
         assert!(!cfg_err.is_retryable());

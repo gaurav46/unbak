@@ -5,7 +5,8 @@ import {
   useRef,
   useState,
   type ChangeEvent,
-  type FormEvent,
+  type ReactNode,
+  type SubmitEvent,
 } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
@@ -33,6 +34,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
+import type { RegisterDirtyGuard, RequestNavigation, WorkspaceDirtyGuard } from '../lib/dirtyGuard';
 import {
   latestSnapshot,
   useArchivePolicy,
@@ -74,14 +76,19 @@ import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
+  FormErrorSummary,
+  FormField,
   OutlinedButton,
   Select,
+  Switch,
   TextInput,
+  focusFieldById,
 } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import {
   LiveStatusRegion,
   LoadingStatus,
+  restoreFocusOrFallback,
   type LiveStatusAction,
 } from '../components/LiveStatusRegion';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
@@ -104,6 +111,17 @@ import { useCurrentUser, useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
 import { pipelineHandoff } from '../lib/pipelineHandoff';
 import { formatNumber, formatTimestamp } from '../lib/format';
+import {
+  asLabel,
+  buildColumnRows,
+  DENIED_ACTION_FILTER,
+  filterColumnRows,
+  UNCLASSIFIED_FILTER,
+  type ActionFilterValue,
+  type AllowStateFilter,
+  type ClassificationFilterValue,
+  type ColumnRowView,
+} from '../lib/policyColumnRows';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
 import {
   clearPolicyDraft,
@@ -130,8 +148,9 @@ const ROW_OVERRIDE_ACTIONS = POLICY_ROW_OVERRIDE_ACTIONS;
 const LABELS = POLICY_CLASSIFICATION_LABELS;
 const UNDO_WINDOW_MS = 10_000;
 const WHOLE_POLICY_UNDO_WINDOW_MS = 15_000;
+export const POLICY_DRAFT_SAVE_DEBOUNCE_MS = 300;
 
-type PendingUndoKind = 'discard' | 'row-rule' | 'restore' | 'import' | 'reload';
+type PendingUndoKind = 'discard' | 'row-rule' | 'restore' | 'import' | 'reload' | 'bulk-columns';
 
 interface PendingUndoState {
   kind: PendingUndoKind;
@@ -139,24 +158,13 @@ interface PendingUndoState {
   snapshot: PolicyDraftState | null;
 }
 
-type AllowStateFilter = 'all' | 'allowed' | 'denied';
-type ClassificationFilterValue = '' | '__unclassified__' | ClassificationLabel;
-type ActionFilterValue = '' | '__denied__' | ColumnAction;
 type BulkClassificationValue = '__unchanged__' | '' | ClassificationLabel;
 type BulkActionValue = '__unchanged__' | ColumnAction;
 
 const UNCHANGED = '__unchanged__' as const;
-const UNCLASSIFIED_FILTER = '__unclassified__' as const;
-const DENIED_ACTION_FILTER = '__denied__' as const;
 
 function tableKey(t: { schema_name: string; table_name: string }): string {
   return `${t.schema_name}.${t.table_name}`;
-}
-
-function asLabel(value: string | null | undefined): ClassificationLabel | null {
-  return value && (LABELS as readonly string[]).includes(value)
-    ? (value as ClassificationLabel)
-    : null;
 }
 
 function defaultColumnAction(
@@ -170,12 +178,7 @@ function defaultColumnAction(
   return 'keep';
 }
 
-export interface PolicyDirtyGuard {
-  policyName: string;
-  nextVersion: number;
-  discard: () => void;
-  save: () => Promise<void>;
-}
+export type PolicyDirtyGuard = WorkspaceDirtyGuard;
 
 export interface PolicyEditorScreenProps {
   selectedPolicyId?: string | null;
@@ -184,8 +187,8 @@ export interface PolicyEditorScreenProps {
   onSelectPolicy?: (policyId: string) => void;
   onSelectTable?: (policyId: string, tableKey: string | null) => void;
   onConsumePanel?: () => void;
-  onRegisterDirtyGuard?: (guard: PolicyDirtyGuard | null) => void;
-  onRequestNavigation?: (action: () => void) => boolean;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
   onOpenKeys?: () => void;
   onSelectScreen?: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute) => boolean;
@@ -218,6 +221,7 @@ export function PolicyEditorScreen({
     text: string;
     action?: LiveStatusAction;
   } | null>(null);
+  const policiesHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const effectivePolicyId = onSelectPolicy ? routePolicyId : localPolicyId;
   const policy = policies.find((p) => p.id === effectivePolicyId) ?? policies[0];
   const activeVersionQuery = usePolicyVersion(
@@ -306,7 +310,13 @@ export function PolicyEditorScreen({
             {({ open, triggerProps, panelProps, toggle }) => (
               <>
                 <div className="border-b border-slate-200 px-4 py-3 flex items-center justify-between gap-2">
-                  <h2 className="text-sm font-semibold text-slate-900">Policies</h2>
+                  <h2
+                    ref={policiesHeadingRef}
+                    tabIndex={-1}
+                    className="text-sm font-semibold text-slate-900 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                  >
+                    Policies
+                  </h2>
                   <ActionButton
                     {...triggerProps}
                     disabled={!canAuthor}
@@ -336,26 +346,15 @@ export function PolicyEditorScreen({
             <span id="show-archived-policies-label" className="text-xs font-medium text-slate-600">
               Show archived
             </span>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={showArchived}
+            <Switch
+              size="sm"
+              checked={showArchived}
               aria-labelledby="show-archived-policies-label"
               onClick={() => {
                 setScreenMessage(null);
                 setShowArchived((prev) => !prev);
               }}
-              className={`relative inline-flex h-4 w-7 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
-                showArchived ? 'bg-indigo-600' : 'bg-slate-200'
-              }`}
-            >
-              <span
-                aria-hidden="true"
-                className={`pointer-events-none inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${
-                  showArchived ? 'translate-x-3' : 'translate-x-0'
-                }`}
-              />
-            </button>
+            />
           </div>
           {!canAuthor && (
             <div className="border-b border-slate-200 p-3">
@@ -439,6 +438,7 @@ export function PolicyEditorScreen({
             testId="policy-status-region"
             alertTestId="policy-status-alert"
             className="mb-4"
+            returnFocusRef={policiesHeadingRef}
             onDismiss={() => setScreenMessage(null)}
           />
           {policy ? (
@@ -511,6 +511,7 @@ function CreatePolicyForm({
   const [targetMode, setTargetMode] = useState<TargetMode>('raw');
   const [connectionId, setConnectionId] = useState('');
   const [sinkId, setSinkId] = useState('');
+  const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const depsLoading = connectionsQuery.isLoading || sinksQuery.isLoading;
@@ -539,8 +540,15 @@ function CreatePolicyForm({
         ? 'a source connection'
         : 'a target sink';
 
-  const submit = (e: FormEvent<HTMLFormElement>) => {
+  const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (!name.trim()) {
+      setNameError('Policy name is required.');
+      setError(null);
+      focusFieldById('create-policy-name');
+      return;
+    }
+    setNameError(null);
     if (depsLoading) {
       setError('Loading source connections and sinks. Please wait.');
       return;
@@ -572,6 +580,7 @@ function CreatePolicyForm({
   return (
     <form
       onSubmit={submit}
+      noValidate
       aria-label="Create policy"
       className="border-b border-slate-200 bg-slate-50 p-3 space-y-2 text-xs"
     >
@@ -596,15 +605,25 @@ function CreatePolicyForm({
           )}
         </div>
       )}
-      <label className="block">
-        <span className="font-medium text-slate-700">Name</span>
-        <TextInput
-          required
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          className="mt-1 w-full rounded-md px-2 py-1"
-        />
-      </label>
+      <FormField
+        id="create-policy-name"
+        label="Name"
+        error={nameError}
+        labelClassName="font-medium text-slate-700"
+      >
+        {(fieldProps) => (
+          <TextInput
+            {...fieldProps}
+            required
+            value={name}
+            onChange={(e) => {
+              setName(e.target.value);
+              setNameError(null);
+            }}
+            className="w-full rounded-md px-2 py-1"
+          />
+        )}
+      </FormField>
       <label className="block">
         <span className="font-medium text-slate-700">Description</span>
         <TextInput
@@ -691,11 +710,7 @@ function CreatePolicyForm({
           )}
         </Select>
       </label>
-      {error && (
-        <div role="alert" className="text-rose-700">
-          {error}
-        </div>
-      )}
+      <FormErrorSummary error={error} />
       <ActionButton
         type="submit"
         disabled={
@@ -721,7 +736,7 @@ interface PolicyVersionEditorProps {
   onSelectPolicy?: (policyId: string) => void;
   onSelectTable?: (policyId: string, tableKey: string | null) => void;
   onConsumePanel?: () => void;
-  onRegisterDirtyGuard?: (guard: PolicyDirtyGuard | null) => void;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
   onOpenKeys?: () => void;
   onNavigate?: (route: AppRoute) => boolean;
   onScreenMessage?: (
@@ -779,6 +794,7 @@ function PolicyVersionEditor({
   const [editEnvironment, setEditEnvironment] = useState<PolicyEnvironment>(policy.environment);
   const [editTargetMode, setEditTargetMode] = useState<TargetMode>(policy.target_mode);
   const [editSinkId, setEditSinkId] = useState(policy.sink_id);
+  const [editNameError, setEditNameError] = useState<string | null>(null);
   const [editError, setEditError] = useState<string | null>(null);
 
   const [cloneName, setCloneName] = useState(`${policy.name} (Copy)`);
@@ -786,6 +802,7 @@ function PolicyVersionEditor({
   const [cloneEnvironment, setCloneEnvironment] = useState<PolicyEnvironment>(policy.environment);
   const [cloneSinkId, setCloneSinkId] = useState(policy.sink_id);
   const [cloneCopyRules, setCloneCopyRules] = useState(policy.latest_version > 0);
+  const [cloneNameError, setCloneNameError] = useState<string | null>(null);
   const [cloneError, setCloneError] = useState<string | null>(null);
 
   const [archiveError, setArchiveError] = useState<string | null>(null);
@@ -813,7 +830,48 @@ function PolicyVersionEditor({
   const [editState, setEditState] = useState<PolicyDraftState | null>(() =>
     loadPolicyDraft(user.id, policy.id),
   );
+  const lastPersistedDraftRef = useRef<PolicyDraftState | null>(editState);
+  const pendingDraftSaveRef = useRef<{ userId: string; state: PolicyDraftState } | null>(null);
+  const draftSaveTimerRef = useRef<number | null>(null);
+
+  const cancelPendingDraftSave = useCallback(() => {
+    if (draftSaveTimerRef.current !== null) {
+      window.clearTimeout(draftSaveTimerRef.current);
+      draftSaveTimerRef.current = null;
+    }
+    pendingDraftSaveRef.current = null;
+  }, []);
+
+  const flushPendingDraftSave = useCallback(() => {
+    if (draftSaveTimerRef.current !== null) {
+      window.clearTimeout(draftSaveTimerRef.current);
+      draftSaveTimerRef.current = null;
+    }
+    const pending = pendingDraftSaveRef.current;
+    if (pending) {
+      pendingDraftSaveRef.current = null;
+      lastPersistedDraftRef.current = pending.state;
+      savePolicyDraft(pending.userId, pending.state);
+    }
+  }, []);
   const [pendingUndo, setPendingUndo] = useState<PendingUndoState | null>(null);
+  const wasPendingUndoVisibleRef = useRef(false);
+  const pendingUndoDismissFocusRef = useRef(false);
+
+  useEffect(() => {
+    const wasVisible = wasPendingUndoVisibleRef.current;
+    const isVisible = pendingUndo !== null;
+    wasPendingUndoVisibleRef.current = isVisible;
+
+    if (wasVisible && !isVisible) {
+      const shouldRestore = pendingUndoDismissFocusRef.current;
+      pendingUndoDismissFocusRef.current = false;
+      const active = document.activeElement;
+      if (shouldRestore && (active === null || active === document.body)) {
+        restoreFocusOrFallback();
+      }
+    }
+  }, [pendingUndo]);
   const setMessage = useCallback(
     (next: { tone: 'ok' | 'error'; text: string; action?: LiveStatusAction } | null) => {
       onScreenMessage?.(next);
@@ -821,6 +879,8 @@ function PolicyVersionEditor({
     [onScreenMessage],
   );
   const [localSelectedTable, setLocalSelectedTable] = useState<string | null>(null);
+  const [tableSearch, setTableSearch] = useState('');
+  const [editorViewMode, setEditorViewMode] = useState<'table' | 'all-columns'>('table');
   const [showConflictDiff, setShowConflictDiff] = useState(false);
   const [showBaselineDiff, setShowBaselineDiff] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -862,18 +922,54 @@ function PolicyVersionEditor({
   }, [versions]);
 
   const baselineDiff = useMemo(
-    () => diffPolicyDefinitions(latestApprovedVersion?.definition, displayedDefinition),
-    [latestApprovedVersion, displayedDefinition],
+    () =>
+      showBaselineDiff
+        ? diffPolicyDefinitions(latestApprovedVersion?.definition, displayedDefinition)
+        : [],
+    [showBaselineDiff, latestApprovedVersion, displayedDefinition],
   );
 
   const baselineDiffPanelId = `policy-baseline-diff-${policy.id}`;
 
-  // Persist active unsaved draft in sessionStorage scoped to (user.id, policy.id).
+  // Persist active unsaved draft in sessionStorage scoped to (user.id, policy.id),
+  // debounced so rapid edits batch instead of serializing synchronously on every keystroke.
   useEffect(() => {
-    if (dirty && editState) {
-      savePolicyDraft(user.id, editState);
+    if (!dirty || !editState) {
+      cancelPendingDraftSave();
+      return;
     }
-  }, [dirty, editState, user.id]);
+    if (lastPersistedDraftRef.current === editState) {
+      cancelPendingDraftSave();
+      return;
+    }
+    if (draftSaveTimerRef.current !== null) {
+      window.clearTimeout(draftSaveTimerRef.current);
+    }
+    pendingDraftSaveRef.current = { userId: user.id, state: editState };
+    draftSaveTimerRef.current = window.setTimeout(() => {
+      draftSaveTimerRef.current = null;
+      const pending = pendingDraftSaveRef.current;
+      if (pending) {
+        pendingDraftSaveRef.current = null;
+        lastPersistedDraftRef.current = pending.state;
+        savePolicyDraft(pending.userId, pending.state);
+      }
+    }, POLICY_DRAFT_SAVE_DEBOUNCE_MS);
+  }, [dirty, editState, user.id, cancelPendingDraftSave]);
+
+  // Flush any pending debounced draft write synchronously before tab unload, pagehide, or unmount.
+  useEffect(() => {
+    const handleFlush = () => {
+      flushPendingDraftSave();
+    };
+    window.addEventListener('beforeunload', handleFlush);
+    window.addEventListener('pagehide', handleFlush);
+    return () => {
+      window.removeEventListener('beforeunload', handleFlush);
+      window.removeEventListener('pagehide', handleFlush);
+      flushPendingDraftSave();
+    };
+  }, [flushPendingDraftSave]);
 
   // Automatically expire pending undo snapshot (15s for whole-policy replacements, 10s otherwise).
   useEffect(() => {
@@ -972,6 +1068,18 @@ function PolicyVersionEditor({
         : allTableKeys,
     [allTableKeys, atRiskOnly, tablePrivacyByRef],
   );
+  const filteredTableKeys = useMemo(() => {
+    const term = tableSearch.trim().toLowerCase();
+    if (!term) return visibleTableKeys;
+    return visibleTableKeys.filter((key) => key.toLowerCase().includes(term));
+  }, [visibleTableKeys, tableSearch]);
+  const atRiskColumnsByTable = useMemo(() => {
+    const map = new Map<string, ReadonlySet<string>>();
+    for (const [key, entry] of tablePrivacyByRef.entries()) {
+      map.set(key, entry.atRiskColumns);
+    }
+    return map;
+  }, [tablePrivacyByRef]);
   const firstIncluded = displayedDefinition.tables[0];
   const selectedTable = onSelectTable ? routeTable : localSelectedTable;
   const baseActiveKey =
@@ -989,6 +1097,7 @@ function PolicyVersionEditor({
   );
 
   const handleSelectTable = (key: string) => {
+    setEditorViewMode('table');
     if (onSelectTable) {
       onSelectTable(policy.id, key);
     } else {
@@ -1014,6 +1123,38 @@ function PolicyVersionEditor({
       };
     });
     setMessage(null);
+  };
+
+  const updateBulkColumns = (
+    mutator: (tables: PolicyTableRule[]) => PolicyTableRule[],
+    undoMessage: string | null,
+  ) => {
+    const snapshot = undoMessage ? (dirty && editState ? structuredClone(editState) : null) : null;
+    setEditState((prev) => {
+      const hasActiveDraft = prev !== null && prev.policyId === policy.id;
+      const current = hasActiveDraft
+        ? prev.draft
+        : structuredClone(latest?.definition ?? { tables: [] });
+      return {
+        policyId: policy.id,
+        baseVersionId: hasActiveDraft ? prev.baseVersionId : (latest?.id ?? null),
+        baseVersionNumber: hasActiveDraft
+          ? prev.baseVersionNumber
+          : (latest?.version ?? policy.latest_version),
+        draft: { tables: mutator(current.tables) },
+        updatedAt: new Date().toISOString(),
+      };
+    });
+    setMessage(null);
+    if (undoMessage) {
+      setPendingUndo({
+        kind: 'bulk-columns',
+        message: undoMessage,
+        snapshot,
+      });
+    } else {
+      setPendingUndo(null);
+    }
   };
 
   const deleteRowRule = (
@@ -1055,7 +1196,9 @@ function PolicyVersionEditor({
         ? [...tables, { schema_name, table_name, columns: [], rows: [] }]
         : tables.filter((t) => tableKey(t) !== key),
     );
-    handleSelectTable(key);
+    if (editorViewMode === 'table') {
+      handleSelectTable(key);
+    }
   };
 
   const handleApplyRecommendedRules = (rules: readonly AppliedRecommendedRule[]) => {
@@ -1108,6 +1251,8 @@ function PolicyVersionEditor({
 
   const discardDraft = useCallback(() => {
     const snapshot = dirty && editState ? structuredClone(editState) : null;
+    cancelPendingDraftSave();
+    lastPersistedDraftRef.current = null;
     clearPolicyDraft(user.id, policy.id);
     setEditState(null);
     setShowConflictDiff(false);
@@ -1122,35 +1267,42 @@ function PolicyVersionEditor({
       setPendingUndo(null);
       setMessage({ tone: 'ok', text: 'Unsaved draft discarded.' });
     }
-  }, [dirty, editState, user.id, policy.id, setMessage]);
+  }, [dirty, editState, user.id, policy.id, setMessage, cancelPendingDraftSave]);
 
   const handleUndo = useCallback(() => {
     if (!pendingUndo) return;
     const { kind, snapshot } = pendingUndo;
     setPendingUndo(null);
+    cancelPendingDraftSave();
     if (snapshot) {
       const restored = structuredClone(snapshot);
+      lastPersistedDraftRef.current = restored;
       savePolicyDraft(user.id, restored);
       setEditState(restored);
     } else {
+      lastPersistedDraftRef.current = null;
       clearPolicyDraft(user.id, policy.id);
       setEditState(null);
     }
     const statusText =
       kind === 'row-rule'
         ? 'Row rule restored.'
-        : kind === 'restore' || kind === 'import' || kind === 'reload'
-          ? 'Previous unsaved draft restored.'
-          : 'Unsaved draft restored.';
+        : kind === 'bulk-columns'
+          ? 'Cross-table bulk changes undone.'
+          : kind === 'restore' || kind === 'import' || kind === 'reload'
+            ? 'Previous unsaved draft restored.'
+            : 'Unsaved draft restored.';
     setMessage({
       tone: 'ok',
       text: statusText,
     });
-  }, [pendingUndo, user.id, policy.id, setMessage]);
+  }, [pendingUndo, user.id, policy.id, setMessage, cancelPendingDraftSave]);
 
   const reloadLatestVersion = useCallback(() => {
     const snapshot = dirty && editState ? structuredClone(editState) : null;
     const versionNumber = latest?.version ?? policy.latest_version;
+    cancelPendingDraftSave();
+    lastPersistedDraftRef.current = null;
     clearPolicyDraft(user.id, policy.id);
     setEditState(null);
     setShowConflictDiff(false);
@@ -1168,16 +1320,27 @@ function PolicyVersionEditor({
         text: `Reloaded v${versionNumber}.`,
       });
     }
-  }, [dirty, editState, user.id, policy.id, latest?.version, policy.latest_version, setMessage]);
+  }, [
+    dirty,
+    editState,
+    user.id,
+    policy.id,
+    latest?.version,
+    policy.latest_version,
+    setMessage,
+    cancelPendingDraftSave,
+  ]);
 
   const saveVersionAsync = useCallback(async (): Promise<void> => {
     const created = await createVersion.mutateAsync(draft);
+    cancelPendingDraftSave();
+    lastPersistedDraftRef.current = null;
     clearPolicyDraft(user.id, policy.id);
     setEditState(null);
     setPendingUndo(null);
     setShowConflictDiff(false);
     setMessage({ tone: 'ok', text: `Saved as draft v${created.version}.` });
-  }, [createVersion, draft, user.id, policy.id, setMessage]);
+  }, [createVersion, draft, user.id, policy.id, setMessage, cancelPendingDraftSave]);
 
   const saveVersion = () => {
     void saveVersionAsync().catch((err: unknown) => {
@@ -1198,9 +1361,17 @@ function PolicyVersionEditor({
       onRegisterDirtyGuard(null);
       return;
     }
+    const nextVersion = policy.latest_version + 1;
     onRegisterDirtyGuard({
-      policyName: policy.name,
-      nextVersion: policy.latest_version + 1,
+      title: 'Unsaved policy changes',
+      description: (
+        <>
+          You have unsaved draft edits on <strong>{policy.name}</strong>. Save them as draft v
+          {nextVersion}, discard them, or stay on this policy?
+        </>
+      ),
+      saveLabel: `Save as v${nextVersion} & continue`,
+      canSave: true,
       discard: () => discardDraftRef.current(),
       save: () => saveVersionRef.current(),
     });
@@ -1365,32 +1536,31 @@ function PolicyVersionEditor({
 
   const activeRule = displayedDefinition.tables.find((t) => tableKey(t) === activeKey);
   const activeCatalog = catalogTables.find((t) => tableKey(t) === activeKey);
+  const previewRule =
+    canPreview && previewTarget
+      ? displayedDefinition.tables.find((t) => tableKey(t) === previewTarget.tableKey)
+      : undefined;
   const activePreviewColumn =
-    canPreview && activeKey && activeRule && previewTarget?.tableKey === activeKey
-      ? (activeRule.columns.find((c) => c.column === previewTarget.column) ?? null)
+    previewRule && (editorViewMode === 'all-columns' || previewTarget?.tableKey === activeKey)
+      ? (previewRule.columns.find((c) => c.column === previewTarget?.column) ?? null)
       : null;
 
-  const previewTriggerRef = useRef<HTMLButtonElement | null>(null);
-
-  const handlePreviewColumn = (column: string, trigger?: HTMLButtonElement | null) => {
-    if (!activeKey) return;
+  const handlePreviewColumnForTable = (targetTableKey: string, column: string) => {
     setPreviewTarget((prev) => {
-      if (prev && prev.tableKey === activeKey && prev.column === column) {
-        previewTriggerRef.current = null;
+      if (prev && prev.tableKey === targetTableKey && prev.column === column) {
         return null;
       }
-      previewTriggerRef.current = trigger ?? null;
-      return { tableKey: activeKey, column };
+      return { tableKey: targetTableKey, column };
     });
+  };
+
+  const handlePreviewColumn = (column: string) => {
+    if (!activeKey) return;
+    handlePreviewColumnForTable(activeKey, column);
   };
 
   const handleClosePreview = useCallback(() => {
     setPreviewTarget(null);
-    const trigger = previewTriggerRef.current;
-    previewTriggerRef.current = null;
-    if (trigger && trigger.isConnected) {
-      trigger.focus();
-    }
   }, []);
 
   const saveDisabledReason = !canAuthor
@@ -1427,6 +1597,7 @@ function PolicyVersionEditor({
     setEditEnvironment(policy.environment);
     setEditTargetMode(policy.target_mode);
     setEditSinkId(policy.sink_id);
+    setEditNameError(null);
     setEditError(null);
     setActivePanel((prev) => (prev === 'edit' ? 'none' : 'edit'));
   };
@@ -1437,6 +1608,7 @@ function PolicyVersionEditor({
     setCloneEnvironment(policy.environment);
     setCloneSinkId(policy.sink_id);
     setCloneCopyRules(policy.latest_version > 0);
+    setCloneNameError(null);
     setCloneError(null);
     setActivePanel((prev) => (prev === 'clone' ? 'none' : 'clone'));
   };
@@ -1446,8 +1618,15 @@ function PolicyVersionEditor({
     setActivePanel((prev) => (prev === 'archive' ? 'none' : 'archive'));
   };
 
-  const handleSaveDetails = async (e: FormEvent) => {
+  const handleSaveDetails = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (!editName.trim()) {
+      setEditNameError('Policy name is required.');
+      setEditError(null);
+      focusFieldById('edit-policy-name');
+      return;
+    }
+    setEditNameError(null);
     setEditError(null);
     try {
       const payload: {
@@ -1473,8 +1652,15 @@ function PolicyVersionEditor({
     }
   };
 
-  const handleCreateClone = async (e: FormEvent) => {
+  const handleCreateClone = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (!cloneName.trim()) {
+      setCloneNameError('New policy name is required.');
+      setCloneError(null);
+      focusFieldById('clone-policy-name');
+      return;
+    }
+    setCloneNameError(null);
     setCloneError(null);
     try {
       const cloned = await clonePolicy.mutateAsync({
@@ -1823,7 +2009,10 @@ function PolicyVersionEditor({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setPendingUndo(null)}
+                  onClick={() => {
+                    pendingUndoDismissFocusRef.current = true;
+                    setPendingUndo(null);
+                  }}
                   className="min-h-8 rounded-full border border-amber-600 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100 transition-colors"
                 >
                   Dismiss
@@ -1835,6 +2024,7 @@ function PolicyVersionEditor({
           {activePanel === 'edit' && canAuthor && !isArchived && (
             <form
               aria-label="Edit policy details"
+              noValidate
               onSubmit={(e) => void handleSaveDetails(e)}
               className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3"
             >
@@ -1842,15 +2032,25 @@ function PolicyVersionEditor({
                 Edit policy details · {policy.name}
               </h3>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <label className="block text-[11px] font-medium text-slate-600">
-                  Policy name
-                  <TextInput
-                    required
-                    value={editName}
-                    onChange={(e) => setEditName(e.target.value)}
-                    className="mt-1 w-full bg-white text-xs"
-                  />
-                </label>
+                <FormField
+                  id="edit-policy-name"
+                  label="Policy name"
+                  error={editNameError}
+                  labelClassName="text-[11px] font-medium text-slate-600"
+                >
+                  {(fieldProps) => (
+                    <TextInput
+                      {...fieldProps}
+                      required
+                      value={editName}
+                      onChange={(e) => {
+                        setEditName(e.target.value);
+                        setEditNameError(null);
+                      }}
+                      className="w-full bg-white text-xs"
+                    />
+                  )}
+                </FormField>
                 <label className="block text-[11px] font-medium text-slate-600">
                   Description
                   <TextInput
@@ -1900,11 +2100,7 @@ function PolicyVersionEditor({
                   </>
                 )}
               </div>
-              {editError && (
-                <p role="alert" className="text-xs font-medium text-rose-700">
-                  {editError}
-                </p>
-              )}
+              <FormErrorSummary error={editError} />
               <div className="flex items-center justify-end gap-2 border-t border-slate-200/80 pt-3">
                 <OutlinedButton
                   onClick={() => setActivePanel('none')}
@@ -1927,6 +2123,7 @@ function PolicyVersionEditor({
           {activePanel === 'clone' && canAuthor && (
             <form
               aria-label="Clone policy"
+              noValidate
               onSubmit={(e) => void handleCreateClone(e)}
               className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4"
             >
@@ -1935,15 +2132,25 @@ function PolicyVersionEditor({
               </h3>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                 <div className="space-y-3">
-                  <label className="block text-[11px] font-medium text-slate-600">
-                    New policy name
-                    <TextInput
-                      required
-                      value={cloneName}
-                      onChange={(e) => setCloneName(e.target.value)}
-                      className="mt-1 w-full bg-white text-xs"
-                    />
-                  </label>
+                  <FormField
+                    id="clone-policy-name"
+                    label="New policy name"
+                    error={cloneNameError}
+                    labelClassName="text-[11px] font-medium text-slate-600"
+                  >
+                    {(fieldProps) => (
+                      <TextInput
+                        {...fieldProps}
+                        required
+                        value={cloneName}
+                        onChange={(e) => {
+                          setCloneName(e.target.value);
+                          setCloneNameError(null);
+                        }}
+                        className="w-full bg-white text-xs"
+                      />
+                    )}
+                  </FormField>
                   <label className="block text-[11px] font-medium text-slate-600">
                     Description
                     <TextInput
@@ -1981,11 +2188,7 @@ function PolicyVersionEditor({
                   </label>
                 </div>
               </div>
-              {cloneError && (
-                <p role="alert" className="mt-3 text-xs font-medium text-rose-700">
-                  {cloneError}
-                </p>
-              )}
+              <FormErrorSummary error={cloneError} className="mt-3" />
               <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/80 pt-3">
                 {policy.latest_version > 0 ? (
                   <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
@@ -2347,22 +2550,60 @@ function PolicyVersionEditor({
           aria-label="Table allow-list"
           className="2xl:col-span-4 min-w-0 rounded-xl border border-slate-200 bg-white shadow-xs self-start"
         >
-          <div className="border-b border-slate-200 px-4 py-3 flex items-center justify-between gap-2">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900">Tables</h3>
-              <p className="text-[11px] text-slate-500">
-                {snapshotsQuery.isLoading
-                  ? 'Loading snapshots…'
-                  : snapshotsQuery.error
-                    ? 'Unable to load snapshots'
-                    : snapshot
-                      ? `From ${snapshot.snapshot_key}`
-                      : 'No snapshot discovered for this source'}
-              </p>
+          <div className="border-b border-slate-200 px-4 py-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-slate-900">Tables</h3>
+                <p className="text-[11px] text-slate-500 truncate">
+                  {snapshotsQuery.isLoading
+                    ? 'Loading snapshots…'
+                    : snapshotsQuery.error
+                      ? 'Unable to load snapshots'
+                      : snapshot
+                        ? `From ${snapshot.snapshot_key}`
+                        : 'No snapshot discovered for this source'}
+                </p>
+              </div>
+              {allTableKeys.length > 0 && (
+                <button
+                  type="button"
+                  aria-pressed={editorViewMode === 'all-columns'}
+                  onClick={() =>
+                    setEditorViewMode((m) => (m === 'all-columns' ? 'table' : 'all-columns'))
+                  }
+                  className={`shrink-0 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                    editorViewMode === 'all-columns'
+                      ? 'bg-indigo-600 text-white hover:bg-indigo-700'
+                      : 'border border-outline bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  All Columns
+                </button>
+              )}
             </div>
-            <span className="text-xs font-medium text-slate-600 tabular-nums">
-              {visibleTableKeys.length}
-            </span>
+            {allTableKeys.length > 0 && (
+              <div className="space-y-1">
+                <div className="relative">
+                  <Search
+                    className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400"
+                    aria-hidden="true"
+                  />
+                  <TextInput
+                    type="search"
+                    aria-label="Filter tables"
+                    value={tableSearch}
+                    onChange={(e) => setTableSearch(e.target.value)}
+                    placeholder="Search schema or table…"
+                    className="w-full rounded-md pl-8 pr-2.5 py-1 text-xs"
+                  />
+                </div>
+                <div data-testid="policy-table-match-count" className="text-[11px] text-slate-500">
+                  Showing {formatNumber(filteredTableKeys.length)} of{' '}
+                  {formatNumber(allTableKeys.length)}{' '}
+                  {allTableKeys.length === 1 ? 'table' : 'tables'}
+                </div>
+              </div>
+            )}
           </div>
           <AsyncSection
             isLoading={snapshotsQuery.isLoading || (Boolean(snapshot) && catalogQuery.isLoading)}
@@ -2404,63 +2645,87 @@ function PolicyVersionEditor({
               </div>
             }
           >
-            <ul className="p-2 space-y-1">
-              {visibleTableKeys.map((key) => {
-                const included = displayedDefinition.tables.some((t) => tableKey(t) === key);
-                const tableDrift = unresolvedDriftByTable.get(key) ?? [];
-                const hasBreakingDrift = tableDrift.some((d) => d.severity === 'breaking');
-                const tableAtRisk = tablePrivacyByRef.get(key)?.atRisk ?? 0;
-                return (
-                  <li
-                    key={key}
-                    className="flex items-center gap-2 rounded-md px-2 py-1 hover:bg-slate-50"
-                  >
-                    <Checkbox
-                      aria-label={`Include table ${key}`}
-                      checked={included}
-                      disabled={!editable}
-                      onChange={(e) => toggleTable(key, e.target.checked)}
-                    />
-                    <button
-                      type="button"
-                      aria-pressed={activeKey === key}
-                      onClick={() => handleSelectTable(key)}
-                      className={`flex-1 text-left font-mono text-xs ${
-                        activeKey === key ? 'font-bold text-indigo-800' : 'text-slate-700'
-                      }`}
+            {filteredTableKeys.length === 0 ? (
+              <div className="px-4 py-4 text-xs text-slate-500">
+                No tables match &ldquo;{tableSearch.trim()}&rdquo;.
+              </div>
+            ) : (
+              <ul className="p-2 space-y-1">
+                {filteredTableKeys.map((key) => {
+                  const included = displayedDefinition.tables.some((t) => tableKey(t) === key);
+                  const tableDrift = unresolvedDriftByTable.get(key) ?? [];
+                  const hasBreakingDrift = tableDrift.some((d) => d.severity === 'breaking');
+                  const tableAtRisk = tablePrivacyByRef.get(key)?.atRisk ?? 0;
+                  const isActiveTable = editorViewMode === 'table' && activeKey === key;
+                  return (
+                    <li
+                      key={key}
+                      className="flex items-center gap-2 rounded-md px-2 py-1 hover:bg-slate-50"
                     >
-                      {key}
-                    </button>
-                    {tableAtRisk > 0 && (
-                      <span
-                        data-testid={`table-at-risk-badge-${key}`}
-                        title={`${tableAtRisk} at-risk sensitive ${tableAtRisk === 1 ? 'column' : 'columns'}`}
-                        className="shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 tabular-nums"
-                      >
-                        {tableAtRisk} at risk
-                      </span>
-                    )}
-                    {tableDrift.length > 0 && (
-                      <span
-                        title={`${tableDrift.length} unresolved schema change(s)`}
-                        className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
-                          hasBreakingDrift
-                            ? 'bg-rose-100 text-rose-800'
-                            : 'bg-amber-100 text-amber-900'
+                      <Checkbox
+                        aria-label={`Include table ${key}`}
+                        checked={included}
+                        disabled={!editable}
+                        onChange={(e) => toggleTable(key, e.target.checked)}
+                      />
+                      <button
+                        type="button"
+                        aria-pressed={isActiveTable}
+                        onClick={() => handleSelectTable(key)}
+                        className={`flex-1 text-left font-mono text-xs ${
+                          isActiveTable ? 'font-bold text-indigo-800' : 'text-slate-700'
                         }`}
                       >
-                        {tableDrift.length}
-                      </span>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
+                        {key}
+                      </button>
+                      {tableAtRisk > 0 && (
+                        <span
+                          data-testid={`table-at-risk-badge-${key}`}
+                          title={`${tableAtRisk} at-risk sensitive ${tableAtRisk === 1 ? 'column' : 'columns'}`}
+                          className="shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 tabular-nums"
+                        >
+                          {tableAtRisk} at risk
+                        </span>
+                      )}
+                      {tableDrift.length > 0 && (
+                        <span
+                          title={`${tableDrift.length} unresolved schema change(s)`}
+                          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+                            hasBreakingDrift
+                              ? 'bg-rose-100 text-rose-800'
+                              : 'bg-amber-100 text-amber-900'
+                          }`}
+                        >
+                          {tableDrift.length}
+                        </span>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
           </AsyncSection>
         </section>
 
         <div className="2xl:col-span-8 min-w-0 space-y-4">
-          {activeKey && activeRule ? (
+          {editorViewMode === 'all-columns' ? (
+            <AllColumnsRuleEditor
+              allTableKeys={allTableKeys}
+              tables={displayedDefinition.tables}
+              catalogTables={catalogTables}
+              unresolvedDriftByTable={unresolvedDriftByTable}
+              environment={policy.environment}
+              editable={editable}
+              canPreview={canPreview}
+              previewTarget={previewTarget}
+              atRiskOnly={atRiskOnly}
+              atRiskColumnsByTable={atRiskColumnsByTable}
+              onPreviewColumn={handlePreviewColumnForTable}
+              onSelectTable={handleSelectTable}
+              onOpenKeys={onOpenKeys}
+              onUpdateTables={updateBulkColumns}
+            />
+          ) : activeKey && activeRule ? (
             <TableRuleEditor
               key={activeKey}
               rule={activeRule}
@@ -2491,12 +2756,12 @@ function PolicyVersionEditor({
         </div>
       </div>
 
-      {activeRule && activePreviewColumn && (
+      {previewRule && activePreviewColumn && (
         <ColumnPreviewDrawer
-          key={`${policy.id}:${activeKey}:${activePreviewColumn.column}`}
+          key={`${policy.id}:${tableKey(previewRule)}:${activePreviewColumn.column}`}
           policyId={policy.id}
           snapshotId={snapshot?.id ?? null}
-          tableRule={activeRule}
+          tableRule={previewRule}
           columnRule={activePreviewColumn}
           onClose={handleClosePreview}
         />
@@ -2555,72 +2820,124 @@ interface TableRuleEditorProps {
   previewColumn: string | null;
   atRiskOnly?: boolean;
   atRiskColumnNames?: ReadonlySet<string>;
-  onPreviewColumn?: (column: string, trigger?: HTMLButtonElement | null) => void;
+  onPreviewColumn?: (column: string) => void;
   onOpenKeys?: () => void;
   onDeleteRowRule?: (next: PolicyTableRule, ruleLabel: string) => void;
   onChange: (next: PolicyTableRule) => void;
 }
 
-interface ColumnRowView {
-  name: string;
-  catalogLabel: string | null;
-  rule: PolicyColumnRule | undefined;
+interface CrossTableColumnRow extends ColumnRowView {
+  rowKey: string;
+  tableKey: string;
+  tableIncluded: boolean;
+  drift: SchemaChange | undefined;
 }
 
-function buildColumnRows(
-  catalogColumns: CatalogTable['columns'] | undefined,
-  ruleColumns: readonly PolicyColumnRule[],
-): ColumnRowView[] {
-  const ruleByName = new Map<string, PolicyColumnRule>();
-  for (const c of ruleColumns) ruleByName.set(c.column, c);
-
-  const names = new Map<string, string | null>();
-  for (const c of catalogColumns ?? []) names.set(c.name, c.classification_label ?? null);
-  for (const c of ruleColumns) if (!names.has(c.column)) names.set(c.column, null);
-
-  return [...names.entries()].map(([name, catalogLabel]) => ({
-    name,
-    catalogLabel,
-    rule: ruleByName.get(name),
-  }));
+interface BulkColumnActionBarProps {
+  editable: boolean;
+  selectedCount: number;
+  bulkClassification: BulkClassificationValue;
+  onChangeBulkClassification: (value: BulkClassificationValue) => void;
+  bulkAction: BulkActionValue;
+  onChangeBulkAction: (value: BulkActionValue) => void;
+  bulkKeyName: string;
+  onChangeBulkKeyName: (value: string) => void;
+  canApplyBulkAttributes: boolean;
+  onBulkAllow: () => void;
+  onBulkDeny: () => void;
+  onBulkApply: () => void;
+  extraControls?: ReactNode;
 }
 
-function filterColumnRows(
-  candidateRows: readonly ColumnRowView[],
-  nameQuery: string,
-  clsFilter: ClassificationFilterValue,
-  allowFilter: AllowStateFilter,
-  actFilter: ActionFilterValue,
-  atRiskOnly = false,
-  atRiskColumnNames?: ReadonlySet<string>,
-): ColumnRowView[] {
-  const term = nameQuery.trim().toLowerCase();
-  return candidateRows.filter((r) => {
-    if (atRiskOnly && atRiskColumnNames && !atRiskColumnNames.has(r.name)) return false;
-    if (term && !r.name.toLowerCase().includes(term)) return false;
-
-    if (allowFilter === 'allowed' && !r.rule) return false;
-    if (allowFilter === 'denied' && r.rule) return false;
-
-    if (clsFilter) {
-      const effectiveLabel = r.rule ? (r.rule.classification ?? null) : asLabel(r.catalogLabel);
-      if (clsFilter === UNCLASSIFIED_FILTER) {
-        if (effectiveLabel !== null) return false;
-      } else if (effectiveLabel !== clsFilter) {
-        return false;
-      }
-    }
-
-    if (actFilter) {
-      if (actFilter === DENIED_ACTION_FILTER) {
-        if (r.rule) return false;
-      } else if (r.rule?.action !== actFilter) {
-        return false;
-      }
-    }
-
-    return true;
-  });
+function BulkColumnActionBar({
+  editable,
+  selectedCount,
+  bulkClassification,
+  onChangeBulkClassification,
+  bulkAction,
+  onChangeBulkAction,
+  bulkKeyName,
+  onChangeBulkKeyName,
+  canApplyBulkAttributes,
+  onBulkAllow,
+  onBulkDeny,
+  onBulkApply,
+  extraControls,
+}: BulkColumnActionBarProps) {
+  return (
+    <div
+      role="region"
+      aria-label="Bulk column actions"
+      className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 flex flex-wrap items-center gap-2"
+    >
+      <span className="text-xs font-semibold text-indigo-900">
+        {formatNumber(selectedCount)} selected
+      </span>
+      <OutlinedButton
+        disabled={!editable || selectedCount === 0}
+        onClick={onBulkAllow}
+        className="rounded-md px-2.5 py-1 text-xs font-medium"
+      >
+        Allow
+      </OutlinedButton>
+      <OutlinedButton
+        disabled={!editable || selectedCount === 0}
+        onClick={onBulkDeny}
+        className="rounded-md px-2.5 py-1 text-xs font-medium"
+      >
+        Deny
+      </OutlinedButton>
+      <div className="hidden sm:block h-4 w-px bg-indigo-200" aria-hidden="true" />
+      <Select
+        aria-label="Bulk classification"
+        disabled={!editable || selectedCount === 0}
+        value={bulkClassification}
+        onChange={(e) => onChangeBulkClassification(e.target.value as BulkClassificationValue)}
+        className="rounded-md px-2 py-1 text-xs"
+      >
+        <option value={UNCHANGED}>Keep classification</option>
+        <option value="">Unclassified</option>
+        {LABELS.map((l) => (
+          <option key={l} value={l}>
+            {formatClassificationLabel(l)}
+          </option>
+        ))}
+      </Select>
+      <Select
+        aria-label="Bulk action"
+        disabled={!editable || selectedCount === 0}
+        value={bulkAction}
+        onChange={(e) => onChangeBulkAction(e.target.value as BulkActionValue)}
+        className="rounded-md px-2 py-1 text-xs"
+      >
+        <option value={UNCHANGED}>Keep action</option>
+        {COLUMN_ACTIONS.map((a) => (
+          <option key={a} value={a}>
+            {a}
+          </option>
+        ))}
+      </Select>
+      {bulkAction === 'tokenize' && (
+        <TextInput
+          aria-label="Bulk key name"
+          disabled={!editable || selectedCount === 0}
+          value={bulkKeyName}
+          onChange={(e) => onChangeBulkKeyName(e.target.value)}
+          placeholder="Key name…"
+          className="w-36 rounded-md px-2 py-1 text-xs font-mono"
+        />
+      )}
+      <button
+        type="button"
+        disabled={!canApplyBulkAttributes}
+        onClick={onBulkApply}
+        className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        Apply
+      </button>
+      {extraControls}
+    </div>
+  );
 }
 
 function TableRuleEditor({
@@ -2668,6 +2985,11 @@ function TableRuleEditor({
     [catalog, rule.columns],
   );
 
+  const isRowAtRisk = useMemo(
+    () => (atRiskColumnNames ? (r: ColumnRowView) => atRiskColumnNames.has(r.name) : undefined),
+    [atRiskColumnNames],
+  );
+
   const visible = useMemo(
     () =>
       filterColumnRows(
@@ -2676,18 +2998,12 @@ function TableRuleEditor({
         classificationFilter,
         allowStateFilter,
         actionFilter,
+        '',
+        false,
         atRiskOnly,
-        atRiskColumnNames,
+        isRowAtRisk,
       ),
-    [
-      rows,
-      filter,
-      classificationFilter,
-      allowStateFilter,
-      actionFilter,
-      atRiskOnly,
-      atRiskColumnNames,
-    ],
+    [rows, filter, classificationFilter, allowStateFilter, actionFilter, atRiskOnly, isRowAtRisk],
   );
 
   const visibleNameSet = useMemo(() => new Set(visible.map((r) => r.name)), [visible]);
@@ -2723,6 +3039,7 @@ function TableRuleEditor({
     nextAllow: AllowStateFilter,
     nextAct: ActionFilterValue,
   ) => {
+    if (selectedColumns.size === 0) return;
     const nextVisible = new Set(
       filterColumnRows(
         rows,
@@ -2730,14 +3047,17 @@ function TableRuleEditor({
         nextCls,
         nextAllow,
         nextAct,
+        '',
+        false,
         atRiskOnly,
-        atRiskColumnNames,
+        isRowAtRisk,
       ).map((r) => r.name),
     );
     pruneSelectionToVisible(nextVisible);
   };
 
   const pruneSelectionForColumns = (nextColumns: readonly PolicyColumnRule[]) => {
+    if (selectedColumns.size === 0) return;
     const nextRows = buildColumnRows(catalog?.columns, nextColumns);
     const nextVisible = new Set(
       filterColumnRows(
@@ -2746,8 +3066,10 @@ function TableRuleEditor({
         classificationFilter,
         allowStateFilter,
         actionFilter,
+        '',
+        false,
         atRiskOnly,
-        atRiskColumnNames,
+        isRowAtRisk,
       ).map((r) => r.name),
     );
     pruneSelectionToVisible(nextVisible);
@@ -3138,77 +3460,20 @@ function TableRuleEditor({
           </div>
 
           {/* Inline bulk action bar */}
-          <div
-            role="region"
-            aria-label="Bulk column actions"
-            className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 flex flex-wrap items-center gap-2"
-          >
-            <span className="text-xs font-semibold text-indigo-900">
-              {formatNumber(selectedCount)} selected
-            </span>
-            <OutlinedButton
-              disabled={!editable || selectedCount === 0}
-              onClick={applyBulkAllow}
-              className="rounded-md px-2.5 py-1 text-xs font-medium"
-            >
-              Allow
-            </OutlinedButton>
-            <OutlinedButton
-              disabled={!editable || selectedCount === 0}
-              onClick={applyBulkDeny}
-              className="rounded-md px-2.5 py-1 text-xs font-medium"
-            >
-              Deny
-            </OutlinedButton>
-            <div className="hidden sm:block h-4 w-px bg-indigo-200" aria-hidden="true" />
-            <Select
-              aria-label="Bulk classification"
-              disabled={!editable || selectedCount === 0}
-              value={bulkClassification}
-              onChange={(e) => setBulkClassification(e.target.value as BulkClassificationValue)}
-              className="rounded-md px-2 py-1 text-xs"
-            >
-              <option value={UNCHANGED}>Keep classification</option>
-              <option value="">Unclassified</option>
-              {LABELS.map((l) => (
-                <option key={l} value={l}>
-                  {formatClassificationLabel(l)}
-                </option>
-              ))}
-            </Select>
-            <Select
-              aria-label="Bulk action"
-              disabled={!editable || selectedCount === 0}
-              value={bulkAction}
-              onChange={(e) => setBulkAction(e.target.value as BulkActionValue)}
-              className="rounded-md px-2 py-1 text-xs"
-            >
-              <option value={UNCHANGED}>Keep action</option>
-              {COLUMN_ACTIONS.map((a) => (
-                <option key={a} value={a}>
-                  {a}
-                </option>
-              ))}
-            </Select>
-            {bulkAction === 'tokenize' && (
-              <TextInput
-                aria-label="Bulk key name"
-                disabled={!editable || selectedCount === 0}
-                value={bulkKeyName}
-                onChange={(e) => setBulkKeyName(e.target.value)}
-                placeholder="Key name…"
-                className="w-36 rounded-md px-2 py-1 text-xs font-mono"
-              />
-            )}
-            <button
-              type="button"
-              disabled={!canApplyBulkAttributes}
-              onClick={applyBulkAttributes}
-              className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              Apply
-            </button>
-          </div>
+          <BulkColumnActionBar
+            editable={editable}
+            selectedCount={selectedCount}
+            bulkClassification={bulkClassification}
+            onChangeBulkClassification={setBulkClassification}
+            bulkAction={bulkAction}
+            onChangeBulkAction={setBulkAction}
+            bulkKeyName={bulkKeyName}
+            onChangeBulkKeyName={setBulkKeyName}
+            canApplyBulkAttributes={canApplyBulkAttributes}
+            onBulkAllow={applyBulkAllow}
+            onBulkDeny={applyBulkDeny}
+            onBulkApply={applyBulkAttributes}
+          />
         </div>
 
         {/* Virtualized column table */}
@@ -3449,7 +3714,7 @@ function TableRuleEditor({
                               aria-label={`Preview ${name}`}
                               aria-pressed={isPreviewing}
                               title={isPreviewing ? `Previewing ${name}` : `Preview ${name}`}
-                              onClick={(e) => onPreviewColumn?.(name, e.currentTarget)}
+                              onClick={() => onPreviewColumn?.(name)}
                               className={`inline-flex items-center justify-center rounded-md p-1.5 transition-colors ${
                                 isPreviewing
                                   ? 'bg-indigo-100 text-indigo-800 ring-1 ring-indigo-300'
@@ -3599,5 +3864,1116 @@ function TableRuleEditor({
         )}
       </section>
     </>
+  );
+}
+
+interface AllColumnsRuleEditorProps {
+  allTableKeys: readonly string[];
+  tables: readonly PolicyTableRule[];
+  catalogTables: readonly CatalogTable[];
+  unresolvedDriftByTable: ReadonlyMap<string, SchemaChange[]>;
+  environment: PolicyEnvironment;
+  editable: boolean;
+  canPreview: boolean;
+  previewTarget: { tableKey: string; column: string } | null;
+  atRiskOnly?: boolean;
+  atRiskColumnsByTable?: ReadonlyMap<string, ReadonlySet<string>>;
+  onPreviewColumn?: (targetTableKey: string, column: string) => void;
+  onSelectTable: (targetTableKey: string) => void;
+  onOpenKeys?: () => void;
+  onUpdateTables: (
+    mutator: (tables: PolicyTableRule[]) => PolicyTableRule[],
+    undoMessage: string | null,
+  ) => void;
+}
+
+function crossTableRowKey(tKey: string, columnName: string): string {
+  return `${tKey}\0${columnName}`;
+}
+
+function buildCrossTableRows(
+  allTableKeys: readonly string[],
+  tables: readonly PolicyTableRule[],
+  catalogTables: readonly CatalogTable[],
+  unresolvedDriftByTable: ReadonlyMap<string, SchemaChange[]>,
+): CrossTableColumnRow[] {
+  const ruleByTable = new Map<string, PolicyTableRule>();
+  for (const t of tables) ruleByTable.set(tableKey(t), t);
+
+  const catalogByTable = new Map<string, CatalogTable>();
+  for (const c of catalogTables) catalogByTable.set(tableKey(c), c);
+
+  const result: CrossTableColumnRow[] = [];
+  for (const tKey of allTableKeys) {
+    const tableRule = ruleByTable.get(tKey);
+    const catalog = catalogByTable.get(tKey);
+    const tableIncluded = Boolean(tableRule);
+    const driftByCol = new Map<string, SchemaChange>();
+    for (const change of unresolvedDriftByTable.get(tKey) ?? []) {
+      if (change.column_name) {
+        const key = change.column_name.toLowerCase();
+        const existing = driftByCol.get(key);
+        if (!existing || (existing.severity !== 'breaking' && change.severity === 'breaking')) {
+          driftByCol.set(key, change);
+        }
+      }
+    }
+    const colRows = buildColumnRows(catalog?.columns, tableRule?.columns ?? []);
+    for (const col of colRows) {
+      result.push({
+        ...col,
+        rowKey: crossTableRowKey(tKey, col.name),
+        tableKey: tKey,
+        tableIncluded,
+        drift: driftByCol.get(col.name.toLowerCase()),
+      });
+    }
+  }
+  return result;
+}
+
+function splitTableKey(
+  tKey: string,
+  catalogByTable: ReadonlyMap<string, CatalogTable>,
+): { schema_name: string; table_name: string } {
+  const catalog = catalogByTable.get(tKey);
+  if (catalog) {
+    return { schema_name: catalog.schema_name, table_name: catalog.table_name };
+  }
+  const [schema_name = '', ...rest] = tKey.split('.');
+  return { schema_name, table_name: rest.join('.') };
+}
+
+function AllColumnsRuleEditor({
+  allTableKeys,
+  tables,
+  catalogTables,
+  unresolvedDriftByTable,
+  environment,
+  editable,
+  canPreview,
+  previewTarget,
+  atRiskOnly = false,
+  atRiskColumnsByTable,
+  onPreviewColumn,
+  onSelectTable,
+  onOpenKeys,
+  onUpdateTables,
+}: AllColumnsRuleEditorProps) {
+  const announce = useLiveAnnounce();
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const { hasPermission } = useSession();
+  const canReadKeys = hasPermission('keys:read');
+  const keysQuery = useKeys(canReadKeys);
+  const tokenizationKeys = useMemo(
+    () => (keysQuery.data ?? []).filter((k) => k.purpose === 'tokenization'),
+    [keysQuery.data],
+  );
+
+  const [filter, setFilter] = useState('');
+  const [tableFilter, setTableFilter] = useState('');
+  const [classificationFilter, setClassificationFilter] = useState<ClassificationFilterValue>('');
+  const [allowStateFilter, setAllowStateFilter] = useState<AllowStateFilter>('all');
+  const [actionFilter, setActionFilter] = useState<ActionFilterValue>('');
+  const [includedTablesOnly, setIncludedTablesOnly] = useState(false);
+
+  const [selectedRowKeys, setSelectedRowKeys] = useState<Set<string>>(() => new Set());
+  const [bulkClassification, setBulkClassification] = useState<BulkClassificationValue>(UNCHANGED);
+  const [bulkAction, setBulkAction] = useState<BulkActionValue>(UNCHANGED);
+  const [bulkKeyName, setBulkKeyName] = useState('');
+  const [autoIncludeExcludedTables, setAutoIncludeExcludedTables] = useState(false);
+
+  const catalogByTable = useMemo(() => {
+    const map = new Map<string, CatalogTable>();
+    for (const c of catalogTables) map.set(tableKey(c), c);
+    return map;
+  }, [catalogTables]);
+
+  const rows = useMemo(
+    () => buildCrossTableRows(allTableKeys, tables, catalogTables, unresolvedDriftByTable),
+    [allTableKeys, tables, catalogTables, unresolvedDriftByTable],
+  );
+
+  const isCrossTableRowAtRisk = useMemo(
+    () =>
+      atRiskColumnsByTable
+        ? (r: CrossTableColumnRow) => atRiskColumnsByTable.get(r.tableKey)?.has(r.name) ?? false
+        : undefined,
+    [atRiskColumnsByTable],
+  );
+
+  const visible = useMemo(
+    () =>
+      filterColumnRows(
+        rows,
+        filter,
+        classificationFilter,
+        allowStateFilter,
+        actionFilter,
+        tableFilter,
+        includedTablesOnly,
+        atRiskOnly,
+        isCrossTableRowAtRisk,
+      ),
+    [
+      rows,
+      filter,
+      classificationFilter,
+      allowStateFilter,
+      actionFilter,
+      tableFilter,
+      includedTablesOnly,
+      atRiskOnly,
+      isCrossTableRowAtRisk,
+    ],
+  );
+
+  const visibleRowKeySet = useMemo(() => new Set(visible.map((r) => r.rowKey)), [visible]);
+  const visibleSelectedRows = useMemo(
+    () => visible.filter((r) => selectedRowKeys.has(r.rowKey)),
+    [visible, selectedRowKeys],
+  );
+  const selectedCount = visibleSelectedRows.length;
+  const selectedExcludedCount = useMemo(
+    () => visibleSelectedRows.filter((r) => !r.tableIncluded).length,
+    [visibleSelectedRows],
+  );
+  const allVisibleSelected = visible.length > 0 && selectedCount === visible.length;
+  const someVisibleSelected = selectedCount > 0 && !allVisibleSelected;
+  const totalAllowedCount = useMemo(
+    () => tables.reduce((sum, t) => sum + t.columns.length, 0),
+    [tables],
+  );
+  const hasActiveFilters =
+    filter.trim().length > 0 ||
+    tableFilter.trim().length > 0 ||
+    classificationFilter !== '' ||
+    allowStateFilter !== 'all' ||
+    actionFilter !== '' ||
+    includedTablesOnly;
+
+  const pruneSelectionToVisible = (nextVisible: ReadonlySet<string>) => {
+    setSelectedRowKeys((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const pruned = new Set<string>();
+      for (const key of prev) {
+        if (nextVisible.has(key)) pruned.add(key);
+        else changed = true;
+      }
+      return changed ? pruned : prev;
+    });
+  };
+
+  const pruneSelectionForFilters = (
+    nextFilter: string,
+    nextTableFilter: string,
+    nextCls: ClassificationFilterValue,
+    nextAllow: AllowStateFilter,
+    nextAct: ActionFilterValue,
+    nextIncludedOnly: boolean,
+  ) => {
+    if (selectedRowKeys.size === 0) return;
+    const nextVisible = new Set(
+      filterColumnRows(
+        rows,
+        nextFilter,
+        nextCls,
+        nextAllow,
+        nextAct,
+        nextTableFilter,
+        nextIncludedOnly,
+        atRiskOnly,
+        isCrossTableRowAtRisk,
+      ).map((r) => r.rowKey),
+    );
+    pruneSelectionToVisible(nextVisible);
+  };
+
+  const pruneSelectionForNextTables = (nextTables: readonly PolicyTableRule[]) => {
+    if (selectedRowKeys.size === 0) return;
+    const nextRows = buildCrossTableRows(
+      allTableKeys,
+      nextTables,
+      catalogTables,
+      unresolvedDriftByTable,
+    );
+    const nextVisible = new Set(
+      filterColumnRows(
+        nextRows,
+        filter,
+        classificationFilter,
+        allowStateFilter,
+        actionFilter,
+        tableFilter,
+        includedTablesOnly,
+        atRiskOnly,
+        isCrossTableRowAtRisk,
+      ).map((r) => r.rowKey),
+    );
+    pruneSelectionToVisible(nextVisible);
+  };
+
+  const clearFilters = () => {
+    setFilter('');
+    setTableFilter('');
+    setClassificationFilter('');
+    setAllowStateFilter('all');
+    setActionFilter('');
+    setIncludedTablesOnly(false);
+  };
+
+  const toggleSelectRow = (rowKey: string) => {
+    setSelectedRowKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(rowKey)) next.delete(rowKey);
+      else next.add(rowKey);
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = () => {
+    setSelectedRowKeys(allVisibleSelected ? new Set() : new Set(visible.map((r) => r.rowKey)));
+  };
+
+  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
+  const rowVirtualizer = useVirtualizer({
+    count: visible.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => 50,
+    overscan: 8,
+    initialRect: { width: 920, height: 460 },
+    observeElementRect: (instance, cb) => {
+      const element = instance.scrollElement;
+      if (!element) return;
+      const emit = () => {
+        const rect = element.getBoundingClientRect();
+        cb({
+          width: rect.width > 0 ? rect.width : 920,
+          height: rect.height > 0 ? rect.height : 460,
+        });
+      };
+      emit();
+      if (typeof ResizeObserver === 'undefined') return;
+      const observer = new ResizeObserver(emit);
+      observer.observe(element);
+      return () => observer.disconnect();
+    },
+  });
+
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const totalHeight = rowVirtualizer.getTotalSize();
+
+  const setColumnForTable = (tKey: string, colName: string, next: PolicyColumnRule | null) => {
+    const nextTables = tables.map((t) => {
+      if (tableKey(t) !== tKey) return t;
+      const others = t.columns.filter((c) => c.column !== colName);
+      return { ...t, columns: next ? [...others, next] : others };
+    });
+    pruneSelectionForNextTables(nextTables);
+    onUpdateTables(
+      (currentTables) =>
+        currentTables.map((t) => {
+          if (tableKey(t) !== tKey) return t;
+          const others = t.columns.filter((c) => c.column !== colName);
+          return { ...t, columns: next ? [...others, next] : others };
+        }),
+      null,
+    );
+  };
+
+  const patchColumnForTable = (tKey: string, colName: string, patch: Partial<PolicyColumnRule>) => {
+    const nextTables = tables.map((t) => {
+      if (tableKey(t) !== tKey) return t;
+      return {
+        ...t,
+        columns: t.columns.map((c) => (c.column === colName ? { ...c, ...patch } : c)),
+      };
+    });
+    pruneSelectionForNextTables(nextTables);
+    onUpdateTables(
+      (currentTables) =>
+        currentTables.map((t) => {
+          if (tableKey(t) !== tKey) return t;
+          return {
+            ...t,
+            columns: t.columns.map((c) => (c.column === colName ? { ...c, ...patch } : c)),
+          };
+        }),
+      null,
+    );
+  };
+
+  const applyBulkAllow = () => {
+    if (!editable || visibleSelectedRows.length === 0) return;
+    const eligible = visibleSelectedRows.filter(
+      (r) => r.tableIncluded || autoIncludeExcludedTables,
+    );
+    const skippedExcluded = visibleSelectedRows.length - eligible.length;
+    if (eligible.length === 0) {
+      announce(
+        `Skipped ${skippedExcluded} ${skippedExcluded === 1 ? 'column' : 'columns'} in excluded tables. Enable "Auto-include excluded tables" to include them.`,
+      );
+      return;
+    }
+
+    const targetsByTable = new Map<string, CrossTableColumnRow[]>();
+    for (const row of eligible) {
+      const list = targetsByTable.get(row.tableKey) ?? [];
+      list.push(row);
+      targetsByTable.set(row.tableKey, list);
+    }
+
+    const mutateTables = (currentTables: PolicyTableRule[]): PolicyTableRule[] => {
+      const existingByKey = new Map(currentTables.map((t) => [tableKey(t), t]));
+      const nextTables: PolicyTableRule[] = currentTables.map((t) => {
+        const tKey = tableKey(t);
+        const targets = targetsByTable.get(tKey);
+        if (!targets) return t;
+        const existingCols = new Set(t.columns.map((c) => c.column));
+        const additions: PolicyColumnRule[] = [];
+        for (const row of targets) {
+          if (!existingCols.has(row.name)) {
+            const label = asLabel(row.catalogLabel);
+            additions.push({
+              column: row.name,
+              action: defaultColumnAction(label, environment),
+              classification: label,
+            });
+          }
+        }
+        return additions.length > 0 ? { ...t, columns: [...t.columns, ...additions] } : t;
+      });
+
+      if (autoIncludeExcludedTables) {
+        for (const [tKey, targets] of targetsByTable.entries()) {
+          if (existingByKey.has(tKey)) continue;
+          const { schema_name, table_name } = splitTableKey(tKey, catalogByTable);
+          const columns: PolicyColumnRule[] = targets.map((row) => {
+            const label = asLabel(row.catalogLabel);
+            return {
+              column: row.name,
+              action: defaultColumnAction(label, environment),
+              classification: label,
+            };
+          });
+          nextTables.push({ schema_name, table_name, columns, rows: [] });
+        }
+      }
+      return nextTables;
+    };
+
+    const previewNext = mutateTables([...tables]);
+    const modifiedTables = new Set<string>();
+    const prevByKey = new Map(tables.map((t) => [tableKey(t), t]));
+    for (const nextTable of previewNext) {
+      const tKey = tableKey(nextTable);
+      const prevTable = prevByKey.get(tKey);
+      if (!prevTable || prevTable.columns.length !== nextTable.columns.length) {
+        modifiedTables.add(tKey);
+      }
+    }
+
+    if (modifiedTables.size > 0) {
+      pruneSelectionForNextTables(previewNext);
+      const undoMessage =
+        modifiedTables.size > 1
+          ? `Allowed ${formatNumber(eligible.length)} ${eligible.length === 1 ? 'column' : 'columns'} across ${formatNumber(modifiedTables.size)} tables.`
+          : null;
+      onUpdateTables(mutateTables, undoMessage);
+    }
+
+    announce(
+      skippedExcluded > 0
+        ? `Allowed ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} (${skippedExcluded} in excluded tables skipped).`
+        : `Allowed ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} across ${targetsByTable.size} ${targetsByTable.size === 1 ? 'table' : 'tables'}.`,
+    );
+  };
+
+  const applyBulkDeny = () => {
+    if (!editable || visibleSelectedRows.length === 0) return;
+    const targetsByTable = new Map<string, Set<string>>();
+    for (const row of visibleSelectedRows) {
+      if (!row.tableIncluded) continue;
+      const set = targetsByTable.get(row.tableKey) ?? new Set<string>();
+      set.add(row.name);
+      targetsByTable.set(row.tableKey, set);
+    }
+
+    const mutateTables = (currentTables: PolicyTableRule[]): PolicyTableRule[] =>
+      currentTables.map((t) => {
+        const targetSet = targetsByTable.get(tableKey(t));
+        if (!targetSet) return t;
+        const nextCols = t.columns.filter((c) => !targetSet.has(c.column));
+        return nextCols.length !== t.columns.length ? { ...t, columns: nextCols } : t;
+      });
+
+    const previewNext = mutateTables([...tables]);
+    const modifiedTables = new Set<string>();
+    const prevByKey = new Map(tables.map((t) => [tableKey(t), t]));
+    for (const nextTable of previewNext) {
+      const tKey = tableKey(nextTable);
+      const prevTable = prevByKey.get(tKey);
+      if (prevTable && prevTable.columns.length !== nextTable.columns.length) {
+        modifiedTables.add(tKey);
+      }
+    }
+
+    if (modifiedTables.size > 0) {
+      pruneSelectionForNextTables(previewNext);
+      const undoMessage =
+        modifiedTables.size > 1
+          ? `Denied ${formatNumber(visibleSelectedRows.length)} ${visibleSelectedRows.length === 1 ? 'column' : 'columns'} across ${formatNumber(modifiedTables.size)} tables.`
+          : null;
+      onUpdateTables(mutateTables, undoMessage);
+    }
+
+    announce(
+      `Denied ${visibleSelectedRows.length} ${visibleSelectedRows.length === 1 ? 'column' : 'columns'}.`,
+    );
+  };
+
+  const canApplyBulkAttributes =
+    editable && selectedCount > 0 && (bulkClassification !== UNCHANGED || bulkAction !== UNCHANGED);
+
+  const applyBulkAttributes = () => {
+    if (!canApplyBulkAttributes) return;
+    const eligible = visibleSelectedRows.filter(
+      (r) => r.tableIncluded || autoIncludeExcludedTables,
+    );
+    const skippedExcluded = visibleSelectedRows.length - eligible.length;
+    if (eligible.length === 0) {
+      announce(
+        `Skipped ${skippedExcluded} ${skippedExcluded === 1 ? 'column' : 'columns'} in excluded tables. Enable "Auto-include excluded tables" to include them.`,
+      );
+      return;
+    }
+
+    const trimmedKey = bulkKeyName.trim();
+    const targetsByTable = new Map<string, CrossTableColumnRow[]>();
+    for (const row of eligible) {
+      const list = targetsByTable.get(row.tableKey) ?? [];
+      list.push(row);
+      targetsByTable.set(row.tableKey, list);
+    }
+
+    const mutateTables = (currentTables: PolicyTableRule[]): PolicyTableRule[] => {
+      const existingByKey = new Map(currentTables.map((t) => [tableKey(t), t]));
+      const nextTables: PolicyTableRule[] = currentTables.map((t) => {
+        const tKey = tableKey(t);
+        const targets = targetsByTable.get(tKey);
+        if (!targets) return t;
+        const targetNames = new Set(targets.map((r) => r.name));
+        const existingCols = new Map(t.columns.map((c) => [c.column, c]));
+
+        const updatedExisting = t.columns.map((col) => {
+          if (!targetNames.has(col.column)) return col;
+          const nextAction = bulkAction !== UNCHANGED ? bulkAction : col.action;
+          const nextClassification =
+            bulkClassification !== UNCHANGED ? asLabel(bulkClassification) : col.classification;
+          const next: PolicyColumnRule = {
+            ...col,
+            action: nextAction,
+            classification: nextClassification,
+          };
+          if (bulkAction === 'tokenize') {
+            next.key_name = trimmedKey || col.key_name || null;
+          } else if (bulkAction !== UNCHANGED) {
+            next.key_name = null;
+          }
+          return next;
+        });
+
+        const additions: PolicyColumnRule[] = [];
+        for (const row of targets) {
+          if (existingCols.has(row.name)) continue;
+          const nextClassification =
+            bulkClassification !== UNCHANGED
+              ? asLabel(bulkClassification)
+              : asLabel(row.catalogLabel);
+          const nextAction: ColumnAction =
+            bulkAction !== UNCHANGED
+              ? bulkAction
+              : defaultColumnAction(nextClassification, environment);
+          const added: PolicyColumnRule = {
+            column: row.name,
+            action: nextAction,
+            classification: nextClassification,
+          };
+          if (nextAction === 'tokenize') {
+            added.key_name = trimmedKey || null;
+          }
+          additions.push(added);
+        }
+
+        return { ...t, columns: [...updatedExisting, ...additions] };
+      });
+
+      if (autoIncludeExcludedTables) {
+        for (const [tKey, targets] of targetsByTable.entries()) {
+          if (existingByKey.has(tKey)) continue;
+          const { schema_name, table_name } = splitTableKey(tKey, catalogByTable);
+          const columns: PolicyColumnRule[] = targets.map((row) => {
+            const nextClassification =
+              bulkClassification !== UNCHANGED
+                ? asLabel(bulkClassification)
+                : asLabel(row.catalogLabel);
+            const nextAction: ColumnAction =
+              bulkAction !== UNCHANGED
+                ? bulkAction
+                : defaultColumnAction(nextClassification, environment);
+            const added: PolicyColumnRule = {
+              column: row.name,
+              action: nextAction,
+              classification: nextClassification,
+            };
+            if (nextAction === 'tokenize') {
+              added.key_name = trimmedKey || null;
+            }
+            return added;
+          });
+          nextTables.push({ schema_name, table_name, columns, rows: [] });
+        }
+      }
+
+      return nextTables;
+    };
+
+    const previewNext = mutateTables([...tables]);
+    pruneSelectionForNextTables(previewNext);
+    const affectedTableCount = targetsByTable.size;
+    const undoMessage =
+      affectedTableCount > 1
+        ? `Updated ${formatNumber(eligible.length)} ${eligible.length === 1 ? 'column' : 'columns'} across ${formatNumber(affectedTableCount)} tables.`
+        : null;
+    onUpdateTables(mutateTables, undoMessage);
+
+    announce(
+      skippedExcluded > 0
+        ? `Updated ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} (${skippedExcluded} in excluded tables skipped).`
+        : `Updated ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} across ${affectedTableCount} ${affectedTableCount === 1 ? 'table' : 'tables'}.`,
+    );
+  };
+
+  const isRowSelected = (rowKey: string) =>
+    visibleRowKeySet.has(rowKey) && selectedRowKeys.has(rowKey);
+
+  return (
+    <section
+      aria-labelledby="all-columns-rules-heading"
+      className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden"
+    >
+      <div className="border-b border-slate-200 px-4 py-3 space-y-3">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <div>
+            <h3 id="all-columns-rules-heading" className="text-sm font-semibold text-slate-900">
+              All Columns ({formatNumber(totalAllowedCount)} of {formatNumber(rows.length)} allowed
+              across {formatNumber(allTableKeys.length)}{' '}
+              {allTableKeys.length === 1 ? 'table' : 'tables'})
+            </h3>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Apply column rules across multiple tables in one draft update. Row rules and entity
+              bindings remain scoped to individual tables.
+            </p>
+          </div>
+          <span className="text-xs text-slate-600" data-testid="policy-all-columns-match-count">
+            Showing {formatNumber(visible.length)} matching{' '}
+            {visible.length === 1 ? 'column' : 'columns'}
+          </span>
+        </div>
+
+        {/* Filter row */}
+        <div className="flex flex-wrap items-center gap-2">
+          <TextInput
+            type="search"
+            aria-label="Filter columns"
+            value={filter}
+            onChange={(e) => {
+              const next = e.target.value;
+              setFilter(next);
+              pruneSelectionForFilters(
+                next,
+                tableFilter,
+                classificationFilter,
+                allowStateFilter,
+                actionFilter,
+                includedTablesOnly,
+              );
+            }}
+            placeholder="Filter columns…"
+            className="min-w-0 w-full sm:w-40 rounded-md px-2.5 py-1 text-xs"
+          />
+          <TextInput
+            type="search"
+            aria-label="Filter by table name"
+            value={tableFilter}
+            onChange={(e) => {
+              const next = e.target.value;
+              setTableFilter(next);
+              pruneSelectionForFilters(
+                filter,
+                next,
+                classificationFilter,
+                allowStateFilter,
+                actionFilter,
+                includedTablesOnly,
+              );
+            }}
+            placeholder="Filter tables…"
+            className="min-w-0 w-full sm:w-40 rounded-md px-2.5 py-1 text-xs"
+          />
+          <Select
+            aria-label="Filter by classification"
+            value={classificationFilter}
+            onChange={(e) => {
+              const next = e.target.value as ClassificationFilterValue;
+              setClassificationFilter(next);
+              pruneSelectionForFilters(
+                filter,
+                tableFilter,
+                next,
+                allowStateFilter,
+                actionFilter,
+                includedTablesOnly,
+              );
+            }}
+            className="rounded-md px-2 py-1 text-xs"
+          >
+            <option value="">All classifications</option>
+            <option value={UNCLASSIFIED_FILTER}>Unclassified</option>
+            {LABELS.map((l) => (
+              <option key={l} value={l}>
+                {formatClassificationLabel(l)}
+              </option>
+            ))}
+          </Select>
+          <Select
+            aria-label="Filter by allow state"
+            value={allowStateFilter}
+            onChange={(e) => {
+              const next = e.target.value as AllowStateFilter;
+              setAllowStateFilter(next);
+              pruneSelectionForFilters(
+                filter,
+                tableFilter,
+                classificationFilter,
+                next,
+                actionFilter,
+                includedTablesOnly,
+              );
+            }}
+            className="rounded-md px-2 py-1 text-xs"
+          >
+            <option value="all">All states</option>
+            <option value="allowed">Allowed</option>
+            <option value="denied">Denied</option>
+          </Select>
+          <Select
+            aria-label="Filter by action"
+            value={actionFilter}
+            onChange={(e) => {
+              const next = e.target.value as ActionFilterValue;
+              setActionFilter(next);
+              pruneSelectionForFilters(
+                filter,
+                tableFilter,
+                classificationFilter,
+                allowStateFilter,
+                next,
+                includedTablesOnly,
+              );
+            }}
+            className="rounded-md px-2 py-1 text-xs"
+          >
+            <option value="">All actions</option>
+            <option value={DENIED_ACTION_FILTER}>Denied (excluded)</option>
+            {COLUMN_ACTIONS.map((a) => (
+              <option key={a} value={a}>
+                {a}
+              </option>
+            ))}
+          </Select>
+          <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer whitespace-nowrap">
+            <Checkbox
+              checked={includedTablesOnly}
+              onChange={(e) => {
+                const next = e.target.checked;
+                setIncludedTablesOnly(next);
+                pruneSelectionForFilters(
+                  filter,
+                  tableFilter,
+                  classificationFilter,
+                  allowStateFilter,
+                  actionFilter,
+                  next,
+                );
+              }}
+            />
+            Included tables only
+          </label>
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={clearFilters}
+              className="text-xs font-medium text-indigo-800 hover:underline px-1 py-1"
+            >
+              Clear filters
+            </button>
+          )}
+          {onOpenKeys && (
+            <button
+              type="button"
+              onClick={onOpenKeys}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50 whitespace-nowrap"
+            >
+              <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+              Manage keys
+            </button>
+          )}
+        </div>
+
+        {/* Shared bulk action bar with excluded-table opt-in */}
+        <BulkColumnActionBar
+          editable={editable}
+          selectedCount={selectedCount}
+          bulkClassification={bulkClassification}
+          onChangeBulkClassification={setBulkClassification}
+          bulkAction={bulkAction}
+          onChangeBulkAction={setBulkAction}
+          bulkKeyName={bulkKeyName}
+          onChangeBulkKeyName={setBulkKeyName}
+          canApplyBulkAttributes={canApplyBulkAttributes}
+          onBulkAllow={applyBulkAllow}
+          onBulkDeny={applyBulkDeny}
+          onBulkApply={applyBulkAttributes}
+          extraControls={
+            <label className="inline-flex items-center gap-1.5 text-xs font-medium text-indigo-950 cursor-pointer whitespace-nowrap ml-auto">
+              <Checkbox
+                disabled={!editable}
+                checked={autoIncludeExcludedTables}
+                onChange={(e) => setAutoIncludeExcludedTables(e.target.checked)}
+              />
+              Auto-include excluded tables
+            </label>
+          }
+        />
+        {selectedExcludedCount > 0 && !autoIncludeExcludedTables && (
+          <p className="text-[11px] text-amber-800" data-testid="excluded-tables-guardrail-note">
+            {formatNumber(selectedExcludedCount)} selected{' '}
+            {selectedExcludedCount === 1 ? 'column belongs' : 'columns belong'} to excluded tables
+            and will be skipped unless &ldquo;Auto-include excluded tables&rdquo; is enabled.
+          </p>
+        )}
+      </div>
+
+      {/* Virtualized cross-table column grid */}
+      <ScrollableRegion
+        ref={scrollContainerRef}
+        axis="both"
+        data-testid="policy-all-columns-grid"
+        ariaLabel="Virtualized cross-table column allow-list"
+        className="h-[460px] sm:h-[520px] scroll-pt-12"
+      >
+        <div
+          role="table"
+          aria-labelledby="all-columns-rules-heading"
+          aria-rowcount={visible.length > 0 ? visible.length + 1 : 2}
+          aria-colcount={canPreview ? 8 : 7}
+          className={`${canPreview ? 'min-w-[874px]' : 'min-w-[810px]'} text-left text-xs`}
+        >
+          <div role="rowgroup" className="sticky top-0 z-10">
+            <div
+              role="row"
+              aria-rowindex={1}
+              className={`grid ${
+                canPreview
+                  ? 'grid-cols-[36px_48px_180px_minmax(130px,1fr)_136px_112px_144px_64px]'
+                  : 'grid-cols-[36px_48px_180px_minmax(130px,1fr)_136px_112px_144px]'
+              } items-center border-b border-slate-200 bg-slate-50 px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-slate-500`}
+            >
+              <div role="columnheader" aria-colindex={1}>
+                <Checkbox
+                  ref={(el) => {
+                    if (el) el.indeterminate = someVisibleSelected;
+                  }}
+                  aria-label="Select all visible columns"
+                  checked={allVisibleSelected}
+                  disabled={visible.length === 0}
+                  onChange={toggleSelectAllVisible}
+                />
+              </div>
+              <div role="columnheader" aria-colindex={2}>
+                Allow
+              </div>
+              <div role="columnheader" aria-colindex={3}>
+                Table
+              </div>
+              <div role="columnheader" aria-colindex={4}>
+                Column
+              </div>
+              <div role="columnheader" aria-colindex={5}>
+                Classification
+              </div>
+              <div role="columnheader" aria-colindex={6}>
+                Action
+              </div>
+              <div role="columnheader" aria-colindex={7}>
+                Key name
+              </div>
+              {canPreview && (
+                <div role="columnheader" aria-colindex={8} className="text-center">
+                  Preview
+                </div>
+              )}
+            </div>
+          </div>
+
+          {visible.length === 0 ? (
+            <div role="rowgroup">
+              <div role="row" aria-rowindex={2}>
+                <div
+                  role="cell"
+                  aria-colindex={1}
+                  aria-colspan={canPreview ? 8 : 7}
+                  className="px-4 py-8 text-xs text-slate-500"
+                >
+                  No columns match the current filter.
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div role="rowgroup" style={{ height: `${totalHeight}px`, position: 'relative' }}>
+              {virtualRows.map((virtualRow) => {
+                const item = visible[virtualRow.index];
+                if (!item) return null;
+                const {
+                  rowKey,
+                  tableKey: tKey,
+                  tableIncluded,
+                  name,
+                  catalogLabel,
+                  rule: col,
+                  drift,
+                } = item;
+                const selected = isRowSelected(rowKey);
+                const isPreviewing =
+                  previewTarget?.tableKey === tKey && previewTarget?.column === name;
+                const qualifiedName = `${tKey}.${name}`;
+                return (
+                  <div
+                    key={rowKey}
+                    role="row"
+                    aria-rowindex={virtualRow.index + 2}
+                    data-index={virtualRow.index}
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      width: '100%',
+                      height: `${virtualRow.size}px`,
+                      transform: `translateY(${virtualRow.start}px)`,
+                    }}
+                    className={`grid ${
+                      canPreview
+                        ? 'grid-cols-[36px_48px_180px_minmax(130px,1fr)_136px_112px_144px_64px]'
+                        : 'grid-cols-[36px_48px_180px_minmax(130px,1fr)_136px_112px_144px]'
+                    } items-center border-b border-slate-100 px-3 ${
+                      selected || isPreviewing ? 'bg-indigo-50/70' : 'hover:bg-slate-50/90'
+                    }`}
+                  >
+                    <div role="cell" aria-colindex={1}>
+                      <Checkbox
+                        aria-label={`Select column ${qualifiedName}`}
+                        checked={selected}
+                        onChange={() => toggleSelectRow(rowKey)}
+                      />
+                    </div>
+                    <div role="cell" aria-colindex={2}>
+                      <Checkbox
+                        aria-label={`Allow column ${qualifiedName}`}
+                        checked={Boolean(col)}
+                        disabled={!editable || !tableIncluded}
+                        title={
+                          !tableIncluded
+                            ? `${tKey} is excluded from the policy allow-list. Include the table in the sidebar or use bulk auto-include.`
+                            : undefined
+                        }
+                        onChange={(e) => {
+                          const label = asLabel(catalogLabel);
+                          setColumnForTable(
+                            tKey,
+                            name,
+                            e.target.checked
+                              ? {
+                                  column: name,
+                                  action: defaultColumnAction(label, environment),
+                                  classification: label,
+                                }
+                              : null,
+                          );
+                        }}
+                      />
+                    </div>
+                    <div
+                      role="cell"
+                      aria-colindex={3}
+                      className="pr-2 min-w-0 flex items-center gap-1"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onSelectTable(tKey)}
+                        title={`Open ${tKey} table rules`}
+                        className="truncate font-mono text-[11px] font-medium text-indigo-800 hover:underline cursor-pointer"
+                      >
+                        {tKey}
+                      </button>
+                      {!tableIncluded && (
+                        <span className="shrink-0 rounded bg-slate-100 px-1 py-0.5 text-[10px] font-medium text-slate-600">
+                          excl
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      role="cell"
+                      aria-colindex={4}
+                      className={`pr-2 min-w-0 flex items-center gap-1.5 ${
+                        isPreviewing ? 'font-semibold text-indigo-900' : ''
+                      }`}
+                    >
+                      <span className="font-mono truncate" title={name}>
+                        {name}
+                      </span>
+                      {drift ? <SchemaDriftInlineBadge change={drift} /> : null}
+                    </div>
+                    <div role="cell" aria-colindex={5} className="pr-2 min-w-0">
+                      {col ? (
+                        <Select
+                          aria-label={`Classification for ${qualifiedName}`}
+                          disabled={!editable}
+                          value={col.classification ?? ''}
+                          onChange={(e) =>
+                            patchColumnForTable(tKey, name, {
+                              classification: asLabel(e.target.value),
+                            })
+                          }
+                          className="w-full rounded-md px-2 py-1 text-xs"
+                        >
+                          <option value="">Unclassified</option>
+                          {LABELS.map((l) => (
+                            <option key={l} value={l}>
+                              {formatClassificationLabel(l)}
+                            </option>
+                          ))}
+                        </Select>
+                      ) : (
+                        <ClassificationBadge label={catalogLabel} />
+                      )}
+                    </div>
+                    <div role="cell" aria-colindex={6} className="pr-2 min-w-0">
+                      {col ? (
+                        <Select
+                          aria-label={`Action for ${qualifiedName}`}
+                          disabled={!editable}
+                          value={col.action}
+                          onChange={(e) =>
+                            patchColumnForTable(tKey, name, {
+                              action: e.target.value as ColumnAction,
+                            })
+                          }
+                          className="w-full rounded-md px-2 py-1 text-xs"
+                        >
+                          {COLUMN_ACTIONS.map((a) => (
+                            <option key={a} value={a}>
+                              {a}
+                            </option>
+                          ))}
+                        </Select>
+                      ) : (
+                        <span className="text-slate-500">
+                          {tableIncluded ? 'denied' : 'table excluded'}
+                        </span>
+                      )}
+                    </div>
+                    <div role="cell" aria-colindex={7} className="min-w-0">
+                      {col && col.action === 'tokenize' ? (
+                        canReadKeys ? (
+                          <Select
+                            aria-label={`Key name for ${qualifiedName}`}
+                            disabled={!editable}
+                            value={col.key_name ?? ''}
+                            onChange={(e) =>
+                              patchColumnForTable(tKey, name, {
+                                key_name: e.target.value || null,
+                              })
+                            }
+                            className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
+                          >
+                            <option value="">Select key…</option>
+                            {col.key_name &&
+                              !tokenizationKeys.some((k) => k.name === col.key_name) && (
+                                <option value={col.key_name}>{col.key_name} (unregistered)</option>
+                              )}
+                            {tokenizationKeys.map((k) => (
+                              <option key={k.id} value={k.name}>
+                                {k.name} (v{k.version})
+                              </option>
+                            ))}
+                          </Select>
+                        ) : (
+                          <TextInput
+                            aria-label={`Key name for ${qualifiedName}`}
+                            disabled={!editable}
+                            value={col.key_name ?? ''}
+                            onChange={(e) =>
+                              patchColumnForTable(tKey, name, {
+                                key_name: e.target.value || null,
+                              })
+                            }
+                            placeholder="patient-token-key"
+                            className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
+                          />
+                        )
+                      ) : (
+                        <span className="text-slate-400" aria-hidden="true">
+                          —
+                        </span>
+                      )}
+                    </div>
+                    {canPreview && (
+                      <div role="cell" aria-colindex={8} className="flex justify-center">
+                        {col ? (
+                          <button
+                            type="button"
+                            aria-label={`Preview ${qualifiedName}`}
+                            aria-pressed={isPreviewing}
+                            title={
+                              isPreviewing
+                                ? `Previewing ${qualifiedName}`
+                                : `Preview ${qualifiedName}`
+                            }
+                            onClick={() => onPreviewColumn?.(tKey, name)}
+                            className={`inline-flex items-center justify-center rounded-md p-1.5 transition-colors ${
+                              isPreviewing
+                                ? 'bg-indigo-100 text-indigo-800 ring-1 ring-indigo-300'
+                                : 'text-slate-500 hover:bg-indigo-50 hover:text-indigo-700'
+                            }`}
+                          >
+                            <Search className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        ) : (
+                          <span className="text-slate-400" aria-hidden="true">
+                            —
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </ScrollableRegion>
+    </section>
   );
 }

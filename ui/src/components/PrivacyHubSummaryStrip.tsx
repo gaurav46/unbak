@@ -115,7 +115,7 @@ export function PrivacyHubSummaryStrip({
           className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold transition-colors ${
             atRiskOnly
               ? 'border-rose-700 bg-rose-50 text-rose-800'
-              : 'border-slate-300 bg-slate-50 text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+              : 'border-outline bg-slate-50 text-slate-700 hover:bg-slate-100 hover:text-slate-900'
           }`}
         >
           <span className="h-2 w-2 rounded-full bg-rose-600 shrink-0" aria-hidden="true" />

@@ -38,6 +38,8 @@ updates:
   - package-ecosystem: docker
     directory: /
     schedule: { interval: weekly, day: monday }
+    ignore:
+      - dependency-name: "rust"
     groups:
       docker:
         patterns: ["*"]
@@ -46,6 +48,8 @@ updates:
   - package-ecosystem: docker-compose
     directory: /deploy
     schedule: { interval: weekly, day: monday }
+    ignore:
+      - dependency-name: "rust"
     groups:
       docker-compose:
         patterns: ["*"]

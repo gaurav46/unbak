@@ -108,24 +108,22 @@ async fn setup_harness() -> PrivacyHarness {
     let store = Arc::new(InMemoryStore::new());
     let app = build_router(AppState::new(store.clone()));
 
-    let viewer_tok = create_and_login(
-        &app,
-        &store,
-        "ph_viewer",
-        "ViewerPass!123",
-        vec![Role::Viewer],
-    )
-    .await;
+    let viewer_cred = format!("synth-vw-{}!Aa1", Uuid::new_v4());
+    let steward_cred = format!("synth-st-{}!Aa1", Uuid::new_v4());
+    let admin_cred = format!("synth-ad-{}!Aa1", Uuid::new_v4());
+
+    let viewer_tok =
+        create_and_login(&app, &store, "ph_viewer", &viewer_cred, vec![Role::Viewer]).await;
     let steward_tok = create_and_login(
         &app,
         &store,
         "ph_steward",
-        "StewardPass!123",
+        &steward_cred,
         vec![Role::DataSteward],
     )
     .await;
     let admin_tok =
-        create_and_login(&app, &store, "ph_admin", "AdminPass!123", vec![Role::Admin]).await;
+        create_and_login(&app, &store, "ph_admin", &admin_cred, vec![Role::Admin]).await;
 
     let (st, conn) = send_json(
         &app,

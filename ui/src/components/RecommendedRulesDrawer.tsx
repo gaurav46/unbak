@@ -15,6 +15,7 @@ import { useSession } from '../context/SessionContext';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
 import { ModalDialog } from './ModalDialog';
+import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
 
 const PROTECTIVE_ACTIONS: readonly ColumnAction[] = [
@@ -501,9 +502,11 @@ function RecommendedRulesDrawerContent({
                                     Column omitted from output (drop)
                                   </div>
                                 ) : preview.pair ? (
-                                  <div
+                                  <ScrollableRegion
+                                    axis="x"
+                                    ariaLabel={`Masked preview for ${item.schema_name}.${item.table_name}.${item.column_name}`}
                                     data-testid={`recommendation-preview-${key}`}
-                                    className="flex items-center gap-2 overflow-x-auto rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-700"
+                                    className="flex items-center gap-2 rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-700"
                                   >
                                     <span className="truncate">{preview.pair.input ?? 'NULL'}</span>
                                     <ArrowRight
@@ -513,7 +516,7 @@ function RecommendedRulesDrawerContent({
                                     <span className="truncate font-medium text-emerald-800">
                                       {preview.pair.output ?? 'NULL'}
                                     </span>
-                                  </div>
+                                  </ScrollableRegion>
                                 ) : null
                               ) : (
                                 <button

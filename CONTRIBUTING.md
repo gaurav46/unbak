@@ -32,7 +32,7 @@ Read [docs/CODING_GUIDELINES.md](docs/CODING_GUIDELINES.md) for how to write it.
 running the CLI, server, worker and UI, and running every kind of test. In short, you need:
 
 - Git with SHA-256 repository support (2.42 or newer recommended)
-- Rust via `rustup` (`rust-toolchain.toml` pins `1.100.0` and its components), plus `cargo-deny`
+- Rust via `rustup` (`rust-toolchain.toml` pins `1.100.1` and its components), plus `cargo-deny`
 - Node.js 26 (22 LTS also works), for `ui/` (plus Playwright Chromium via `cd ui && npx playwright install --with-deps chromium` for `npm run test:e2e`)
 - Docker, for the local stack (Postgres, ClickHouse, an S3-compatible object store), the backup factory and `smoke_*` tests
 - Python 3.10 or newer, for the backup factory and the deck in `docs/deck/`, plus PyYAML (`python3-yaml`) for `deploy/helm/verify_render.py` and `.github/scripts/` workflow checks

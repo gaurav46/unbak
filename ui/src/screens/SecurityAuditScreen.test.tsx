@@ -1262,4 +1262,30 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       server.events.removeListener('request:start', onRequest);
     }
   });
+
+  it('renders audit event metadata JSON inside a keyboard-focusable ScrollableRegion without raw overflow-x-auto on pre', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    const auditSection = await screen.findByRole('region', {
+      name: /post-quantum signed audit log/i,
+    });
+    const bootstrapRow = await within(auditSection).findByRole('button', {
+      name: /system\.pqc\.bootstrap/i,
+    });
+    await user.click(bootstrapRow);
+
+    const drawer = await within(auditSection).findByTestId('audit-event-detail-drawer');
+    const metadataRegion = within(drawer).getByRole('region', {
+      name: 'Audit event metadata JSON',
+    });
+    expect(metadataRegion).toHaveAttribute('role', 'region');
+    expect(metadataRegion).toHaveAttribute('tabindex', '0');
+    expect(metadataRegion).toHaveClass('overflow-x-auto', 'focus-visible:outline-offset-[-2px]');
+
+    const metadataPre = within(metadataRegion).getByTestId('audit-event-metadata-json');
+    expect(metadataPre.tagName).toBe('PRE');
+    expect(metadataPre).not.toHaveClass('overflow-x-auto');
+    expect(metadataPre).toHaveTextContent('"audit_signing"');
+  });
 });

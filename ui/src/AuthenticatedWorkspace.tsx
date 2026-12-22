@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { errorMessage } from './api/client';
 import type { UserProfile } from './api/types';
 import { AppShell } from './components/AppShell';
@@ -6,6 +6,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { ScreenLoadingFallback } from './components/ScreenLoadingFallback';
 import type { SnapshotChangeOptions, SnapshotSelection } from './components/SnapshotPicker';
 import { RealtimeProvider } from './context/RealtimeContext';
+import { lazyWithRetry, type ResettableLazyHandle } from './lib/lazyWithRetry';
 import {
   parseRoute,
   resolveInitialRoute,
@@ -18,50 +19,83 @@ import {
   type SecurityTab,
 } from './lib/router';
 import { getScreenMeta, type ScreenId } from './lib/screenMeta';
-import type { PolicyDirtyGuard } from './screens/PolicyEditorScreen';
+import type { WorkspaceDirtyGuard } from './lib/dirtyGuard';
 
-const AccountScreen = lazy(() =>
-  import('./screens/AccountScreen').then((m) => ({ default: m.AccountScreen })),
+const AccountScreen = lazyWithRetry(
+  () => import('./screens/AccountScreen').then((m) => ({ default: m.AccountScreen })),
+  { id: 'account' },
 );
-const ApprovalsScreen = lazy(() =>
-  import('./screens/ApprovalsScreen').then((m) => ({ default: m.ApprovalsScreen })),
+const ApprovalsScreen = lazyWithRetry(
+  () => import('./screens/ApprovalsScreen').then((m) => ({ default: m.ApprovalsScreen })),
+  { id: 'approvals' },
 );
-const CatalogExplorerScreen = lazy(() =>
-  import('./screens/CatalogExplorerScreen').then((m) => ({ default: m.CatalogExplorerScreen })),
+const CatalogExplorerScreen = lazyWithRetry(
+  () =>
+    import('./screens/CatalogExplorerScreen').then((m) => ({ default: m.CatalogExplorerScreen })),
+  { id: 'catalog' },
 );
-const ClassificationQueueScreen = lazy(() =>
-  import('./screens/ClassificationQueueScreen').then((m) => ({
-    default: m.ClassificationQueueScreen,
-  })),
+const ClassificationQueueScreen = lazyWithRetry(
+  () =>
+    import('./screens/ClassificationQueueScreen').then((m) => ({
+      default: m.ClassificationQueueScreen,
+    })),
+  { id: 'classifications' },
 );
-const ConnectionsSnapshotsScreen = lazy(() =>
-  import('./screens/ConnectionsSnapshotsScreen').then((m) => ({
-    default: m.ConnectionsSnapshotsScreen,
-  })),
+const ConnectionsSnapshotsScreen = lazyWithRetry(
+  () =>
+    import('./screens/ConnectionsSnapshotsScreen').then((m) => ({
+      default: m.ConnectionsSnapshotsScreen,
+    })),
+  { id: 'connections' },
 );
-const KeysSecretsScreen = lazy(() =>
-  import('./screens/KeysSecretsScreen').then((m) => ({ default: m.KeysSecretsScreen })),
+const KeysSecretsScreen = lazyWithRetry(
+  () => import('./screens/KeysSecretsScreen').then((m) => ({ default: m.KeysSecretsScreen })),
+  { id: 'keys' },
 );
-const PipelinesRunsScreen = lazy(() =>
-  import('./screens/PipelinesRunsScreen').then((m) => ({ default: m.PipelinesRunsScreen })),
+const PipelinesRunsScreen = lazyWithRetry(
+  () => import('./screens/PipelinesRunsScreen').then((m) => ({ default: m.PipelinesRunsScreen })),
+  { id: 'pipelines' },
 );
-const PolicyEditorScreen = lazy(() =>
-  import('./screens/PolicyEditorScreen').then((m) => ({ default: m.PolicyEditorScreen })),
+const PolicyEditorScreen = lazyWithRetry(
+  () => import('./screens/PolicyEditorScreen').then((m) => ({ default: m.PolicyEditorScreen })),
+  { id: 'policies' },
 );
-const SecurityAuditScreen = lazy(() =>
-  import('./screens/SecurityAuditScreen').then((m) => ({ default: m.SecurityAuditScreen })),
+const SecurityAuditScreen = lazyWithRetry(
+  () => import('./screens/SecurityAuditScreen').then((m) => ({ default: m.SecurityAuditScreen })),
+  { id: 'security' },
 );
-const UserManagementScreen = lazy(() =>
-  import('./screens/UserManagementScreen').then((m) => ({ default: m.UserManagementScreen })),
+const UserManagementScreen = lazyWithRetry(
+  () => import('./screens/UserManagementScreen').then((m) => ({ default: m.UserManagementScreen })),
+  { id: 'users' },
 );
-const UnsavedChangesDialog = lazy(() =>
-  import('./components/UnsavedChangesDialog').then((m) => ({ default: m.UnsavedChangesDialog })),
+const UnsavedChangesDialog = lazyWithRetry(
+  () =>
+    import('./components/UnsavedChangesDialog').then((m) => ({
+      default: m.UnsavedChangesDialog,
+    })),
+  { id: 'unsaved-changes-dialog' },
 );
+
+const SCREEN_LOADERS: Record<ScreenId, ResettableLazyHandle> = {
+  account: AccountScreen,
+  approvals: ApprovalsScreen,
+  catalog: CatalogExplorerScreen,
+  classifications: ClassificationQueueScreen,
+  connections: ConnectionsSnapshotsScreen,
+  keys: KeysSecretsScreen,
+  pipelines: PipelinesRunsScreen,
+  policies: PolicyEditorScreen,
+  security: SecurityAuditScreen,
+  users: UserManagementScreen,
+};
 
 interface PendingNavigation {
   execute: () => void;
-  policyName: string;
-  nextVersion: number;
+  title: string;
+  description: ReactNode;
+  saveLabel: string;
+  canSave: boolean;
+  saveDisabledReason?: string;
 }
 
 export interface AuthenticatedWorkspaceProps {
@@ -119,7 +153,7 @@ function AuthenticatedWorkspaceContent({
     setGuardError(null);
   }
 
-  const dirtyGuardRef = useRef<PolicyDirtyGuard | null>(null);
+  const dirtyGuardRef = useRef<WorkspaceDirtyGuard | null>(null);
   const routeRef = useRef(route);
   const activeUserIdRef = useRef<string | null>(user.id);
 
@@ -146,6 +180,19 @@ function AuthenticatedWorkspaceContent({
   useEffect(() => {
     onActiveScreenChange(activeScreen);
   }, [activeScreen, onActiveScreenChange]);
+
+  // Reset a failed screen loader when navigating away so returning later fetches fresh.
+  useEffect(() => {
+    return () => {
+      SCREEN_LOADERS[activeScreen].resetIfFailed();
+    };
+  }, [activeScreen]);
+
+  useEffect(() => {
+    if (pendingNav === null) {
+      UnsavedChangesDialog.resetIfFailed();
+    }
+  }, [pendingNav]);
 
   // Reflect resolved default route in the browser URL when landing on root `/` or after sign-out.
   useEffect(() => {
@@ -199,8 +246,11 @@ function AuthenticatedWorkspaceContent({
     setGuardError(null);
     setPendingNav({
       execute,
-      policyName: guard.policyName,
-      nextVersion: guard.nextVersion,
+      title: guard.title,
+      description: guard.description,
+      saveLabel: guard.saveLabel ?? 'Save & continue',
+      canSave: guard.canSave ?? true,
+      saveDisabledReason: guard.saveDisabledReason,
     });
     return false;
   }, []);
@@ -232,8 +282,11 @@ function AuthenticatedWorkspaceContent({
         setGuardError(null);
         setPendingNav({
           execute: () => commitRoute(nextRoute, { replace: true }),
-          policyName: guard.policyName,
-          nextVersion: guard.nextVersion,
+          title: guard.title,
+          description: guard.description,
+          saveLabel: guard.saveLabel ?? 'Save & continue',
+          canSave: guard.canSave ?? true,
+          saveDisabledReason: guard.saveDisabledReason,
         });
         return;
       }
@@ -252,7 +305,7 @@ function AuthenticatedWorkspaceContent({
     return () => window.removeEventListener('popstate', handlePopState);
   }, [commitRoute, initialScreen]);
 
-  const registerDirtyGuard = useCallback((guard: PolicyDirtyGuard | null) => {
+  const registerDirtyGuard = useCallback((guard: WorkspaceDirtyGuard | null) => {
     dirtyGuardRef.current = guard;
   }, []);
 
@@ -554,6 +607,9 @@ function AuthenticatedWorkspaceContent({
         key={activeScreen}
         title={`Unable to display ${activeNav.label}.`}
         description="Your session is still active. Click Try again or choose another screen from the navigation rail."
+        onReset={() => {
+          SCREEN_LOADERS[activeScreen].reset();
+        }}
       >
         <Suspense fallback={<ScreenLoadingFallback />}>
           {activeScreen === 'connections' && (
@@ -562,6 +618,8 @@ function AuthenticatedWorkspaceContent({
               onInspectSnapshot={handleInspectSnapshot}
               onSelectScreen={handleSelectScreen}
               onNavigate={navigate}
+              onRegisterDirtyGuard={registerDirtyGuard}
+              onRequestNavigation={requestNavigation}
             />
           )}
           {activeScreen === 'catalog' && (
@@ -654,6 +712,8 @@ function AuthenticatedWorkspaceContent({
               selectedRoleId={route.params.roleId ?? null}
               onSelectTab={handleSelectAccessTab}
               onSelectRole={handleSelectRole}
+              onRegisterDirtyGuard={registerDirtyGuard}
+              onRequestNavigation={requestNavigation}
             />
           )}
           {activeScreen === 'security' && (
@@ -666,6 +726,8 @@ function AuthenticatedWorkspaceContent({
                   : null
               }
               onSelectTab={handleSelectSecurityTab}
+              onRegisterDirtyGuard={registerDirtyGuard}
+              onRequestNavigation={requestNavigation}
             />
           )}
           {activeScreen === 'account' && <AccountScreen />}
@@ -676,8 +738,11 @@ function AuthenticatedWorkspaceContent({
         <Suspense fallback={null}>
           <UnsavedChangesDialog
             open={true}
-            policyName={pendingNav.policyName}
-            nextVersion={pendingNav.nextVersion}
+            title={pendingNav.title}
+            description={pendingNav.description}
+            saveLabel={pendingNav.saveLabel}
+            canSave={pendingNav.canSave}
+            saveDisabledReason={pendingNav.saveDisabledReason}
             saving={guardSaving}
             saveError={guardError}
             onStay={() => {
@@ -695,7 +760,7 @@ function AuthenticatedWorkspaceContent({
             onSaveAndContinue={() => {
               const guard = dirtyGuardRef.current;
               const pending = pendingNav;
-              if (!guard || !pending) return;
+              if (!guard || !pending || guard.canSave === false) return;
               const sessionUserId = user.id;
               setGuardSaving(true);
               setGuardError(null);
