@@ -73,11 +73,14 @@ CI never hangs waiting for an unavailable runner.
   binary and uses GNU `install` flags), `deny` (`EmbarkStudios/cargo-deny-action` is a Linux-only
   Docker container action), `fuzz-smoke-target` (`--target x86_64-unknown-linux-gnu`),
   `fuzz-smoke`, `integration-smoke`, `compose`, and `containers` (Docker-backed jobs).
-- **Linux Rust cache refresh**: `Swatinem/rust-cache` embeds runner OS and architecture in cache
-  keys, so macOS `rust` builds cannot populate the Linux x64 `rust-workspace` cache.
-  `integration-smoke` therefore sets `save-if: ${{ needs.detect.outputs.use_self_hosted == 'true' }}`
-  so it populates and refreshes the Linux x64 cache when `rust` runs on macOS and skips duplicate
-  saves when `rust` runs on `ubuntu-latest`.
+- **Rust cache behavior**: `rust` guards `Swatinem/rust-cache` with
+  `if: needs.detect.outputs.use_self_hosted != 'true'`, so `GPXMacbookProMax` skips remote cache
+  restore and save while `ubuntu-latest` fallback runs restore and save the Linux x64
+  `rust-workspace` cache normally. Because `Swatinem/rust-cache` embeds runner OS and architecture
+  in cache keys and macOS `rust` builds skip remote caching, `integration-smoke` sets
+  `save-if: ${{ needs.detect.outputs.use_self_hosted == 'true' }}` so it populates and refreshes
+  the Linux x64 cache when `rust` runs on macOS and skips duplicate saves when `rust` runs on
+  `ubuntu-latest`.
 - **Security on a public repo**: `select_runner.py` always routes fork PRs to `ubuntu-latest` and
   `ci.yml` withholds `RUNNER_CHECK_TOKEN` from them, but a fork PR can edit workflow files itself.
   Keep **Require approval for all outside collaborators** enabled under **Settings → Actions →
