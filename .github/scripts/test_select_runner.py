@@ -319,6 +319,16 @@ class CiWorkflowRoutingTest(unittest.TestCase):
         for linux_job in ("ui", "helm", "workflows", "deploy-scripts", "dco", "internal-terms"):
             self.assertEqual(jobs[linux_job]["runs-on"], "ubuntu-latest")
 
+        rust_steps = jobs["rust"]["steps"]
+        rust_job_cache_steps = [
+            step for step in rust_steps if str(step.get("uses", "")).startswith("Swatinem/rust-cache@")
+        ]
+        self.assertEqual(len(rust_job_cache_steps), 1)
+        self.assertEqual(
+            rust_job_cache_steps[0].get("if"),
+            "needs.detect.outputs.use_self_hosted != 'true'",
+        )
+
         smoke_steps = jobs["integration-smoke"]["steps"]
         rust_cache_steps = [
             step for step in smoke_steps if str(step.get("uses", "")).startswith("Swatinem/rust-cache@")
