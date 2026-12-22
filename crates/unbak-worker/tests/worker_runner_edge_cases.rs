@@ -592,6 +592,20 @@ impl PartitionLeaseClient for MockLeaseClient {
         p.status = PartitionStatus::Pending;
         Ok(p)
     }
+
+    async fn push_partition_logs(
+        &self,
+        _partition_row_id: Uuid,
+        _worker_id: &str,
+        entries: Vec<unbak_server::models::PushPartitionLogItem>,
+    ) -> WorkerResult<unbak_server::models::PushPartitionLogsResponse> {
+        let count = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+        Ok(unbak_server::models::PushPartitionLogsResponse {
+            accepted: count,
+            truncated: false,
+            total_retained: count,
+        })
+    }
 }
 
 #[tokio::test]
@@ -758,6 +772,20 @@ impl PartitionLeaseClient for MockDiscoveryLeaseClient {
         p.id = partition_row_id;
         p.status = PartitionStatus::Pending;
         Ok(p)
+    }
+
+    async fn push_partition_logs(
+        &self,
+        _partition_row_id: Uuid,
+        _worker_id: &str,
+        entries: Vec<unbak_server::models::PushPartitionLogItem>,
+    ) -> WorkerResult<unbak_server::models::PushPartitionLogsResponse> {
+        let count = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+        Ok(unbak_server::models::PushPartitionLogsResponse {
+            accepted: count,
+            truncated: false,
+            total_retained: count,
+        })
     }
 }
 
@@ -1014,4 +1042,170 @@ async fn run_lease_loop_with_discovery_handles_cancelled_and_complete_errors() {
     assert_eq!(client.complete_attempts.load(Ordering::SeqCst), 2);
     // Only part-exec-err called fail; part-cancelled was left to expire without calling fail.
     assert_eq!(client.failures.load(Ordering::SeqCst), 1);
+}
+
+struct RecordingLogLeaseClient {
+    queue: Mutex<VecDeque<RunPartition>>,
+    fail_first_n_log_pushes: Mutex<usize>,
+    events: Mutex<Vec<String>>,
+    pushed_logs: Mutex<Vec<unbak_server::models::PushPartitionLogItem>>,
+}
+
+impl RecordingLogLeaseClient {
+    fn new(partitions: Vec<RunPartition>, fail_first_n_log_pushes: usize) -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::from(partitions)),
+            fail_first_n_log_pushes: Mutex::new(fail_first_n_log_pushes),
+            events: Mutex::new(Vec::new()),
+            pushed_logs: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl PartitionLeaseClient for RecordingLogLeaseClient {
+    async fn lease_next(
+        &self,
+        _worker_id: &str,
+        _run_id: Option<Uuid>,
+        _lease_ttl_secs: i64,
+    ) -> WorkerResult<Option<RunPartition>> {
+        Ok(self.queue.lock().expect("lock").pop_front())
+    }
+
+    async fn heartbeat(
+        &self,
+        partition_row_id: Uuid,
+        _worker_id: &str,
+        _lease_ttl_secs: i64,
+        _checkpoint: Option<serde_json::Value>,
+    ) -> WorkerResult<RunPartition> {
+        let mut p = mk_run_partition("hb");
+        p.id = partition_row_id;
+        Ok(p)
+    }
+
+    async fn complete(
+        &self,
+        partition_row_id: Uuid,
+        _worker_id: &str,
+        _write_manifest: PartitionWriteManifest,
+        _lineage_edges: Vec<ReportedLineageEdge>,
+    ) -> WorkerResult<RunPartition> {
+        self.events
+            .lock()
+            .expect("lock")
+            .push("complete".to_owned());
+        let mut p = mk_run_partition("done");
+        p.id = partition_row_id;
+        p.status = PartitionStatus::Completed;
+        Ok(p)
+    }
+
+    async fn fail(
+        &self,
+        partition_row_id: Uuid,
+        _worker_id: &str,
+        _error_kind: &str,
+        _error_detail: &str,
+        _retryable: bool,
+    ) -> WorkerResult<RunPartition> {
+        self.events.lock().expect("lock").push("fail".to_owned());
+        let mut p = mk_run_partition("failed");
+        p.id = partition_row_id;
+        p.status = PartitionStatus::Failed;
+        Ok(p)
+    }
+
+    async fn push_partition_logs(
+        &self,
+        _partition_row_id: Uuid,
+        _worker_id: &str,
+        entries: Vec<unbak_server::models::PushPartitionLogItem>,
+    ) -> WorkerResult<unbak_server::models::PushPartitionLogsResponse> {
+        {
+            let mut rem = self.fail_first_n_log_pushes.lock().expect("lock");
+            if *rem > 0 {
+                *rem -= 1;
+                return Err(transient_http_err("push_partition_logs"));
+            }
+        }
+        self.events
+            .lock()
+            .expect("lock")
+            .push("push_logs".to_owned());
+        let count = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+        self.pushed_logs.lock().expect("lock").extend(entries);
+        Ok(unbak_server::models::PushPartitionLogsResponse {
+            accepted: count,
+            truncated: false,
+            total_retained: count,
+        })
+    }
+}
+
+#[tokio::test]
+async fn worker_emits_redacted_lifecycle_logs_before_complete_and_fail_and_fails_open() {
+    let mut cfg = WorkerConfig::new("worker-log-test");
+    cfg.poll_interval = Duration::from_millis(1);
+    let runner = WorkerRunner::new(cfg).expect("runner");
+
+    // Fail the first 2 log push attempts (1st flush exhausts its 2 retries and drops),
+    // then allow subsequent flushes to succeed so a synthetic WARN marker is prepended.
+    let client = RecordingLogLeaseClient::new(
+        vec![mk_run_partition("part-ok"), mk_run_partition("part-fail")],
+        2,
+    );
+    let secret_pw = format!("pw_{}", Uuid::new_v4().simple());
+    let secret_pw_clone = secret_pw.clone();
+
+    let cancel = CancellationToken::new();
+    let completed = runner
+        .run_lease_loop(&client, None, &cancel, Some(1), move |part| {
+            let pw = secret_pw_clone.clone();
+            async move {
+                if part.partition_id == "part-ok" {
+                    Ok((mk_manifest(part.partition_id), vec![]))
+                } else {
+                    Err(WorkerError::Core(Error::transient(
+                        "sink",
+                        format!("sink rejected postgres://svc:{pw}@db.example.com/app"),
+                    )))
+                }
+            }
+        })
+        .await
+        .expect("lease loop should succeed despite initial log push failures");
+
+    // Partition execution was never aborted by log shipping failures.
+    assert_eq!(completed, 1);
+
+    let events = client.events.lock().expect("lock").clone();
+    // For part-ok: 1st push failed (2 retries), 2nd push succeeded BEFORE complete.
+    let complete_idx = events
+        .iter()
+        .position(|e| e == "complete")
+        .expect("complete");
+    assert!(events[..complete_idx].iter().any(|e| e == "push_logs"));
+    // For part-fail: push_logs occurred BEFORE fail.
+    let fail_idx = events.iter().position(|e| e == "fail").expect("fail");
+    assert!(
+        events[complete_idx..fail_idx]
+            .iter()
+            .any(|e| e == "push_logs")
+    );
+
+    let logs = client.pushed_logs.lock().expect("lock").clone();
+    // Synthetic truncation marker emitted after the dropped batch.
+    assert!(logs.iter().any(|l| {
+        l.level == unbak_server::models::RunLogLevel::Warn
+            && l.stage == "log_shipper"
+            && l.message.contains("dropped")
+    }));
+    // Complete and fail lifecycle logs present, and credentials scrubbed before shipping.
+    assert!(logs.iter().any(|l| l.stage == "complete"));
+    let fail_log = logs.iter().find(|l| l.stage == "fail").expect("fail log");
+    assert_eq!(fail_log.level, unbak_server::models::RunLogLevel::Error);
+    assert!(!fail_log.message.contains(&secret_pw));
+    assert!(fail_log.message.contains("<redacted>"));
 }

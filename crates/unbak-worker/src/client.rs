@@ -15,7 +15,8 @@ use unbak_server::models::{
     FailProbeJobRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LeaseProbeJobRequest,
     LeaseProbeJobResponse, LeasedDiscoveryJob, LeasedProbeJob, PartitionWriteManifest, ProbeJob,
-    ProbeStepResult, ReportProbeProgressRequest, ReportedLineageEdge, RunPartition,
+    ProbeStepResult, PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    ReportProbeProgressRequest, ReportedLineageEdge, RunPartition,
 };
 use uuid::Uuid;
 
@@ -125,6 +126,14 @@ pub trait PartitionLeaseClient: Send + Sync {
         error_detail: &str,
         retryable: bool,
     ) -> Result<RunPartition>;
+
+    /// Push a bounded batch of structured, redacted execution logs for an actively leased partition.
+    async fn push_partition_logs(
+        &self,
+        partition_row_id: Uuid,
+        worker_id: &str,
+        entries: Vec<PushPartitionLogItem>,
+    ) -> Result<PushPartitionLogsResponse>;
 }
 
 /// Control-plane asynchronous snapshot discovery lease API client contract.
@@ -718,6 +727,24 @@ impl PartitionLeaseClient for HttpLeaseClient {
         self.post_json(
             "fail",
             &format!("/api/worker/partitions/{partition_row_id}/fail"),
+            &req,
+        )
+        .await
+    }
+
+    async fn push_partition_logs(
+        &self,
+        partition_row_id: Uuid,
+        worker_id: &str,
+        entries: Vec<PushPartitionLogItem>,
+    ) -> Result<PushPartitionLogsResponse> {
+        let req = PushPartitionLogsRequest {
+            worker_id: worker_id.to_owned(),
+            entries,
+        };
+        self.post_json(
+            "push_partition_logs",
+            &format!("/api/worker/partitions/{partition_row_id}/logs"),
             &req,
         )
         .await

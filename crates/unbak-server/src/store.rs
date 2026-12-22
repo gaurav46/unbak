@@ -35,10 +35,11 @@ use crate::models::{
     Pipeline, PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyDefinition,
     PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
     PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepResult, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
-    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
-    Run, RunListResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange,
+    ProbeStepResult, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    ReportProbeProgressRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
+    RunLogLevel, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange,
     SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord,
     SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
@@ -711,6 +712,47 @@ pub const DEFAULT_RUNS_PAGE_LIMIT: usize = 50;
 
 /// Maximum number of runs returned by a single `GET /api/runs` page request.
 pub const MAX_RUNS_PAGE_LIMIT: usize = 500;
+
+/// Maximum Unicode scalar values retained per structured run log message.
+pub const MAX_RUN_LOG_MESSAGE_CHARS: usize = 1_024;
+
+/// Maximum Unicode scalar values retained per structured run log stage label.
+pub const MAX_RUN_LOG_STAGE_CHARS: usize = 64;
+
+/// Maximum number of log entries accepted in a single worker batch push.
+pub const MAX_RUN_LOG_BATCH_ENTRIES: usize = 200;
+
+/// Maximum total UTF-8 byte size of log fields accepted in a single worker batch push (64 KiB).
+pub const MAX_RUN_LOG_BATCH_BYTES: usize = 64 * 1024;
+
+/// Maximum number of log entries retained per run in the bounded ring buffer.
+pub const MAX_RUN_LOGS_PER_RUN: usize = 5_000;
+
+/// Maximum total byte footprint retained per run and streamed per download (1 MiB).
+pub const MAX_RUN_LOG_BYTES_PER_RUN: usize = 1024 * 1024;
+
+/// Default number of log entries returned by `GET /api/runs/{id}/logs` when `limit` is omitted.
+pub const DEFAULT_RUN_LOGS_PAGE_LIMIT: usize = 200;
+
+/// Maximum number of log entries returned by a single `GET /api/runs/{id}/logs` page request.
+pub const MAX_RUN_LOGS_PAGE_LIMIT: usize = 500;
+
+/// Filter and pagination parameters for [`MetadataStore::list_run_logs`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunLogListParams {
+    /// Optional exact partition identifier filter.
+    pub partition_id: Option<String>,
+    /// Optional 1-based partition execution attempt filter.
+    pub attempt: Option<u32>,
+    /// Optional severity level filter.
+    pub level: Option<RunLogLevel>,
+    /// Optional case-insensitive substring search filter.
+    pub q: Option<String>,
+    /// Optional exclusive sequence cursor (returns entries with `seq > cursor`).
+    pub cursor: Option<u64>,
+    /// Maximum number of entries to return (clamped to `1..=MAX_RUN_LOGS_PAGE_LIMIT`).
+    pub limit: Option<usize>,
+}
 
 /// Filter parameters for [`MetadataStore::list_pipelines_filtered`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1395,6 +1437,29 @@ pub trait MetadataStore: Send + Sync {
         req: FailPartitionRequest,
         now: Timestamp,
     ) -> Result<FailPartitionOutcome>;
+
+    /// Append a bounded batch of structured, redacted log entries for an actively leased partition.
+    ///
+    /// Returns the parent `run_id` alongside the ingestion summary so the API layer can emit a
+    /// `RunUpdated` real-time hint.
+    async fn push_partition_logs(
+        &self,
+        partition_row_id: Uuid,
+        req: PushPartitionLogsRequest,
+        now: Timestamp,
+    ) -> Result<(Uuid, PushPartitionLogsResponse)>;
+
+    /// Fetch paginated, filtered structured logs for a run.
+    async fn list_run_logs(
+        &self,
+        run_id: Uuid,
+        params: RunLogListParams,
+    ) -> Result<RunLogsResponse>;
+
+    /// Fetch all retained structured logs across all partition attempts for download (capped at 1 MiB).
+    ///
+    /// Returns `(entries, truncated)`.
+    async fn list_run_logs_for_download(&self, run_id: Uuid) -> Result<(Vec<RunLogEntry>, bool)>;
 
     /// Append a custom audit event directly into the hash-chained & ML-DSA-65 signed audit log.
     async fn append_audit(&self, event: AuditEvent) -> Result<AuditEntry>;
@@ -2511,6 +2576,30 @@ pub fn sanitize_error_detail(raw: &str) -> String {
     let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
     let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
     truncate_error_detail(&scrubbed_kv, MAX_ERROR_DETAIL_CHARS)
+}
+
+/// Sanitize a structured run log message by running the full credential/token/control-character
+/// redaction pipeline and capping the output at [`MAX_RUN_LOG_MESSAGE_CHARS`] Unicode scalar
+/// values.
+#[must_use]
+pub fn sanitize_run_log_message(raw: &str) -> String {
+    let normalized = strip_control_chars(raw);
+    let scrubbed_uris = scrub_uri_credentials(&normalized);
+    let scrubbed_unbak = scrub_unbak_tokens(&scrubbed_uris);
+    let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
+    let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
+    truncate_error_detail(&scrubbed_kv, MAX_RUN_LOG_MESSAGE_CHARS)
+}
+
+/// Sanitize a structured run log stage label by stripping control characters, defaulting empty
+/// values to `"execute"`, and capping at [`MAX_RUN_LOG_STAGE_CHARS`] Unicode scalar values.
+#[must_use]
+pub fn sanitize_run_log_stage(raw: &str) -> String {
+    let normalized = strip_control_chars(raw);
+    if normalized.is_empty() {
+        return "execute".to_owned();
+    }
+    truncate_error_detail(&normalized, MAX_RUN_LOG_STAGE_CHARS)
 }
 
 /// Sanitize arbitrary diagnostic text (such as a webhook response body snippet or redacted

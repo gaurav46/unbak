@@ -75,6 +75,9 @@ import type {
   RotatePqcKeysRequest,
   RotateSecretRequest,
   Run,
+  RunLogEntry,
+  RunLogLevel,
+  RunLogsResponse,
   RunPartition,
   SecretRef,
   SecretUsageRef,
@@ -156,6 +159,7 @@ interface MockStateSyncSnapshot {
   approvals: MockState['approvals'];
   pipelines: MockState['pipelines'];
   runs: MockState['runs'];
+  runLogs: [string, NonNullable<ReturnType<MockState['runLogs']['get']>>][];
   reports: MockState['reports'];
   lineage: MockState['lineage'];
   notificationChannels: MockState['notificationChannels'];
@@ -217,6 +221,14 @@ function serializeStateSync(): MockStateSyncSnapshot {
     approvals: state.approvals.map((a) => ({ ...a })),
     pipelines: state.pipelines.map((p) => ({ ...p })),
     runs: state.runs.map((r) => ({ ...r, partitions: r.partitions.map((p) => ({ ...p })) })),
+    runLogs: [...state.runLogs.entries()].map(([id, buf]) => [
+      id,
+      {
+        entries: buf.entries.map((e) => ({ ...e })),
+        truncated: buf.truncated,
+        droppedCount: buf.droppedCount,
+      },
+    ]),
     reports: state.reports.map((r) => ({ ...r })),
     lineage: state.lineage.map((l) => ({ ...l })),
     notificationChannels: state.notificationChannels.map((c) => ({
@@ -262,6 +274,9 @@ function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
   state.approvals = snap.approvals;
   state.pipelines = snap.pipelines;
   state.runs = snap.runs;
+  if (Array.isArray(snap.runLogs)) {
+    state.runLogs = new Map(snap.runLogs);
+  }
   state.reports = snap.reports;
   state.lineage = snap.lineage;
   if (Array.isArray(snap.notificationChannels)) {
@@ -1500,6 +1515,146 @@ function findRun(id: string): Run {
   const run = state.runs.find((r) => r.id === id);
   if (!run) throw notFound('run', id);
   return run;
+}
+
+function ensureMockRunLogs(run: Run): {
+  entries: RunLogEntry[];
+  truncated: boolean;
+  droppedCount: number;
+} {
+  const existing = state.runLogs.get(run.id);
+  if (existing) {
+    return existing;
+  }
+
+  const baseMs = Date.parse(run.started_at);
+  const startMs = Number.isFinite(baseMs) ? baseMs : Date.now();
+  const entries: RunLogEntry[] = [];
+  let seq = 1;
+  let offsetMs = 1_100;
+
+  const pushEntry = (
+    partitionId: string,
+    attempt: number,
+    workerId: string,
+    level: RunLogLevel,
+    stage: string,
+    message: string,
+  ) => {
+    entries.push({
+      seq: seq++,
+      run_id: run.id,
+      partition_id: partitionId,
+      attempt,
+      worker_id: workerId,
+      level,
+      stage,
+      timestamp: new Date(startMs + offsetMs).toISOString(),
+      message,
+    });
+    offsetMs += 1_250;
+  };
+
+  for (const part of run.partitions) {
+    const workerId = part.lease_owner ?? 'worker-01';
+    const attempts = Math.max(1, part.attempts);
+    if (part.status === 'pending' && part.attempts === 0) {
+      pushEntry(
+        part.partition_id,
+        1,
+        'scheduler',
+        'info',
+        'plan',
+        `Queued partition ${part.partition_id} awaiting worker lease`,
+      );
+      continue;
+    }
+
+    pushEntry(
+      part.partition_id,
+      1,
+      workerId,
+      'info',
+      'lease',
+      `${workerId} leased partition ${part.partition_id} (attempt 1/${part.max_attempts})`,
+    );
+    pushEntry(
+      part.partition_id,
+      1,
+      workerId,
+      'info',
+      'execute',
+      `Streaming snapshot pages for ${part.partition_id} using ${run.read_mode} read mode`,
+    );
+
+    if (attempts > 1) {
+      pushEntry(
+        part.partition_id,
+        1,
+        workerId,
+        'warn',
+        'execute',
+        `Transient sink timeout on ${part.partition_id}; retrying attempt 2/${part.max_attempts}`,
+      );
+      pushEntry(
+        part.partition_id,
+        attempts,
+        workerId,
+        'info',
+        'lease',
+        `${workerId} re-acquired partition lease for ${part.partition_id} (attempt ${attempts}/${part.max_attempts})`,
+      );
+    }
+
+    if (part.status === 'completed') {
+      const rowsOut = part.write_manifest?.rows_out ?? 0;
+      const bytesWritten = part.write_manifest?.bytes_written ?? 0;
+      pushEntry(
+        part.partition_id,
+        attempts,
+        workerId,
+        'info',
+        'complete',
+        `Completed partition ${part.partition_id} (${rowsOut} rows out, ${bytesWritten} bytes written)`,
+      );
+    } else if (part.status === 'failed') {
+      pushEntry(
+        part.partition_id,
+        attempts,
+        workerId,
+        'error',
+        'fail',
+        part.error_detail
+          ? `Partition ${part.partition_id} failed: ${part.error_detail}`
+          : `Partition ${part.partition_id} failed (${part.error_kind ?? 'execution_error'})`,
+      );
+    } else if (run.status === 'aborted') {
+      pushEntry(
+        part.partition_id,
+        attempts,
+        workerId,
+        'warn',
+        'cancelled',
+        `Partition ${part.partition_id} execution cancelled after run abort`,
+      );
+    }
+  }
+
+  const buf = { entries, truncated: false, droppedCount: 0 };
+  state.runLogs.set(run.id, buf);
+  return buf;
+}
+
+/** Test helper to override retained logs and truncation flags for a mock run. */
+export function seedMockRunLogs(
+  runId: string,
+  buf: { entries: RunLogEntry[]; truncated?: boolean; droppedCount?: number },
+): void {
+  state.runLogs.set(runId, {
+    entries: buf.entries.map((e) => ({ ...e })),
+    truncated: buf.truncated ?? false,
+    droppedCount: buf.droppedCount ?? 0,
+  });
 }
 
 function resolveMockActor(userId: string): {
@@ -5840,6 +5995,122 @@ export const handlers: HttpHandler[] = [
     requirePermission(caller, 'catalog:read');
     findRun(params.id ?? '');
     return state.lineage.filter((e) => e.run_id === params.id);
+  }),
+  route('get', '/runs/{id}/logs', ({ request, params, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const run = findRun(params.id ?? '');
+    const buf = ensureMockRunLogs(run);
+    const url = new URL(request.url);
+    const partitionId = url.searchParams.get('partition_id')?.trim() || null;
+    const rawAttempt = url.searchParams.get('attempt');
+    const attempt =
+      rawAttempt !== null && rawAttempt.trim() !== '' ? Number.parseInt(rawAttempt, 10) : null;
+    const rawLevel = url.searchParams.get('level')?.trim().toLowerCase() || null;
+    let level: RunLogLevel | null = null;
+    if (rawLevel !== null) {
+      if (rawLevel === 'info' || rawLevel === 'warn' || rawLevel === 'error') {
+        level = rawLevel;
+      } else {
+        throw badRequest('invalid log level filter; expected `info`, `warn`, or `error`');
+      }
+    }
+    const q = url.searchParams.get('q')?.trim().toLowerCase() || null;
+    const rawCursor = url.searchParams.get('cursor');
+    const cursor =
+      rawCursor !== null && rawCursor.trim() !== '' ? Number.parseInt(rawCursor, 10) : null;
+    const rawLimit = url.searchParams.get('limit');
+    const parsedLimit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : 200;
+    const limit = Number.isFinite(parsedLimit) ? Math.min(500, Math.max(1, parsedLimit)) : 200;
+
+    const availablePartitions = new Set<string>();
+    const availableAttempts = new Set<number>();
+    const matching: RunLogEntry[] = [];
+
+    for (const entry of buf.entries) {
+      availablePartitions.add(entry.partition_id);
+      availableAttempts.add(entry.attempt);
+      if (partitionId && entry.partition_id !== partitionId) continue;
+      if (attempt !== null && Number.isFinite(attempt) && entry.attempt !== attempt) continue;
+      if (level && entry.level !== level) continue;
+      if (q) {
+        const hay =
+          `${entry.message} ${entry.stage} ${entry.partition_id} ${entry.worker_id}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      matching.push(entry);
+    }
+
+    const afterCursor =
+      cursor !== null && Number.isFinite(cursor)
+        ? matching.filter((e) => e.seq > cursor)
+        : matching;
+    const page = afterCursor.slice(0, limit).map((e) => ({ ...e }));
+    const hasMore = afterCursor.length > limit;
+    const nextCursor = hasMore && page.length > 0 ? page[page.length - 1]!.seq : null;
+
+    const resp: RunLogsResponse = {
+      run_id: run.id,
+      entries: page,
+      total_retained: buf.entries.length,
+      total_matching: matching.length,
+      truncated: buf.truncated,
+      dropped_count: buf.droppedCount,
+      next_cursor: nextCursor,
+      available_partitions: [...availablePartitions].sort(),
+      available_attempts: [...availableAttempts].sort((a, b) => a - b),
+    };
+    return resp;
+  }),
+  http.get(`${API_BASE}/runs/:id/logs/download`, ({ request, params }) => {
+    try {
+      const caller = authenticate(request);
+      requirePermission(caller, 'catalog:read');
+      const runId = typeof params.id === 'string' ? params.id : '';
+      const run = findRun(runId);
+      const buf = ensureMockRunLogs(run);
+      const url = new URL(request.url);
+      const rawFormat = (url.searchParams.get('format') ?? 'text').trim().toLowerCase();
+      if (
+        rawFormat !== '' &&
+        rawFormat !== 'text' &&
+        rawFormat !== 'txt' &&
+        rawFormat !== 'log' &&
+        rawFormat !== 'jsonl' &&
+        rawFormat !== 'ndjson'
+      ) {
+        throw badRequest('unsupported run log download format; expected `text` or `jsonl`');
+      }
+      const isJsonl = rawFormat === 'jsonl' || rawFormat === 'ndjson';
+      const shortId = run.id.slice(0, 8);
+      const body = isJsonl
+        ? buf.entries.map((e) => JSON.stringify(e)).join('\n') +
+          (buf.entries.length > 0 ? '\n' : '')
+        : buf.entries
+            .map(
+              (e) =>
+                `${e.timestamp} [${e.level.toUpperCase()}] ${e.partition_id} #${e.attempt} [${e.stage}] ${e.message}\n`,
+            )
+            .join('');
+      return new HttpResponse(body, {
+        status: 200,
+        headers: {
+          'Content-Type': isJsonl
+            ? 'application/x-ndjson; charset=utf-8'
+            : 'text/plain; charset=utf-8',
+          'Content-Disposition': `attachment; filename="unbak-run-${shortId}.${isJsonl ? 'jsonl' : 'log'}"`,
+          'Cache-Control': 'no-store',
+          'X-Run-Logs-Truncated': buf.truncated ? 'true' : 'false',
+        },
+      });
+    } catch (err) {
+      if (err instanceof MockHttpError) {
+        return HttpResponse.json(
+          { error: { code: err.code, message: err.message } },
+          { status: err.status },
+        );
+      }
+      throw err;
+    }
   }),
   route('get', '/notifications/channels', ({ caller }) => {
     requirePermission(caller, 'notifications:manage');

@@ -113,6 +113,76 @@ pub const MIGRATION_0014_UP: &str =
 pub const MIGRATION_0014_DOWN: &str =
     include_str!("../../../migrations/0014_pipeline_schedule_timezone.down.sql");
 
+/// Embedded SQL for `migrations/0015_run_logs.up.sql`.
+pub const MIGRATION_0015_UP: &str = include_str!("../../../migrations/0015_run_logs.up.sql");
+
+/// Embedded SQL for `migrations/0015_run_logs.down.sql`.
+pub const MIGRATION_0015_DOWN: &str = include_str!("../../../migrations/0015_run_logs.down.sql");
+
+/// Ensure a `run_log_meta` row exists and lock it for monotonic `seq` allocation.
+pub const UPSERT_AND_LOCK_RUN_LOG_META_SQL: &str = r#"
+INSERT INTO run_log_meta (run_id, next_seq, truncated, dropped_count, updated_at)
+VALUES ($1, 1, FALSE, 0, now())
+ON CONFLICT (run_id) DO UPDATE SET updated_at = now()
+RETURNING next_seq, truncated, dropped_count;
+"#;
+
+/// Insert a sanitized structured log entry into `run_logs`.
+pub const INSERT_RUN_LOG_SQL: &str = r#"
+INSERT INTO run_logs (
+    run_id, seq, timestamp, partition_id, attempt, worker_id, level, stage, message
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);
+"#;
+
+/// Evict oldest `run_logs` entries exceeding the per-run retention cap (`$2` max entries).
+pub const PRUNE_RUN_LOGS_BY_COUNT_SQL: &str = r#"
+WITH evicted AS (
+    DELETE FROM run_logs
+    WHERE run_id = $1
+      AND seq IN (
+          SELECT seq
+          FROM run_logs
+          WHERE run_id = $1
+          ORDER BY seq DESC
+          OFFSET $2
+      )
+    RETURNING seq
+)
+UPDATE run_log_meta
+SET next_seq = $3,
+    truncated = truncated OR (SELECT count(*) > 0 FROM evicted),
+    dropped_count = dropped_count + (SELECT count(*) FROM evicted),
+    updated_at = now()
+WHERE run_id = $1
+RETURNING truncated, dropped_count;
+"#;
+
+/// Query filtered, cursor-paginated structured log entries for a run in ascending `seq` order.
+pub const LIST_RUN_LOGS_SQL: &str = r#"
+SELECT seq, timestamp, run_id, partition_id, attempt, worker_id, level, stage, message
+FROM run_logs
+WHERE run_id = $1
+  AND ($2::TEXT IS NULL OR partition_id = $2)
+  AND ($3::INTEGER IS NULL OR attempt = $3)
+  AND ($4::TEXT IS NULL OR level = $4)
+  AND ($5::TEXT IS NULL OR position(lower($5) in lower(message)) > 0
+       OR position(lower($5) in lower(stage)) > 0
+       OR position(lower($5) in lower(partition_id)) > 0
+       OR position(lower($5) in lower(worker_id)) > 0)
+  AND ($6::BIGINT IS NULL OR seq > $6)
+ORDER BY seq ASC
+LIMIT $7;
+"#;
+
+/// Stream all retained structured log entries across all partition attempts for download.
+pub const LIST_RUN_LOGS_FOR_DOWNLOAD_SQL: &str = r#"
+SELECT seq, timestamp, run_id, partition_id, attempt, worker_id, level, stage, message
+FROM run_logs
+WHERE run_id = $1
+ORDER BY seq ASC;
+"#;
+
 /// List all persisted custom sensitivity rule packs in deterministic creation order.
 pub const LIST_CUSTOM_RULE_PACKS_SQL: &str = r#"
 SELECT id, name, version, description, rules, enabled,
@@ -868,6 +938,14 @@ mod tests {
         // Migration 0014: optional IANA schedule timezone on pipelines.
         assert!(MIGRATION_0014_UP.contains("ADD COLUMN schedule_timezone TEXT"));
         assert!(MIGRATION_0014_DOWN.contains("DROP COLUMN IF EXISTS schedule_timezone;"));
+
+        // Migration 0015: bounded per-run structured execution logs.
+        assert!(MIGRATION_0015_UP.contains("CREATE TABLE IF NOT EXISTS run_log_meta"));
+        assert!(MIGRATION_0015_UP.contains("CREATE TABLE IF NOT EXISTS run_logs"));
+        assert!(MIGRATION_0015_UP.contains("idx_run_logs_run_partition_attempt"));
+        assert!(MIGRATION_0015_UP.contains("idx_run_logs_run_level"));
+        assert!(MIGRATION_0015_DOWN.contains("DROP TABLE IF EXISTS run_logs;"));
+        assert!(MIGRATION_0015_DOWN.contains("DROP TABLE IF EXISTS run_log_meta;"));
     }
 
     #[test]

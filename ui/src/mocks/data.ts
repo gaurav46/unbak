@@ -29,6 +29,7 @@ import type {
   PqcPublicKeysResponse,
   RoleRecord,
   Run,
+  RunLogEntry,
   SchemaChange,
   SecretRef,
   SinkRecord,
@@ -1087,6 +1088,14 @@ export interface MockState {
   approvals: ApprovalRecord[];
   pipelines: Pipeline[];
   runs: Run[];
+  runLogs: Map<
+    string,
+    {
+      entries: RunLogEntry[];
+      truncated: boolean;
+      droppedCount: number;
+    }
+  >;
   reports: ComplianceReport[];
   lineage: LineageEdge[];
   notificationChannels: NotificationChannel[];
@@ -2069,6 +2078,7 @@ export function createInitialMockState(): MockState {
     approvals,
     pipelines,
     runs: [],
+    runLogs: new Map(),
     reports: [],
     lineage: [],
     notificationChannels,

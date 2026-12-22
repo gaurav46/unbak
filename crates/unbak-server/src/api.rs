@@ -52,11 +52,12 @@ use crate::models::{
     Permission, PermissionInfo, Pipeline, PipelineFailureAlert, PipelineScheduleStatus, Policy,
     PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
     PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
-    ProbeJobTargetSpec, ProbeStepStatus, ReportProbeProgressRequest, ResetPasswordRequest,
-    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
-    RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunListResponse, RunPartition, RunStatus, SchemaChange,
-    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
+    ProbeJobTargetSpec, ProbeStepStatus, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    ReportProbeProgressRequest, ResetPasswordRequest, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
+    RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
+    SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
     StartRunRequest, TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest,
     UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
     UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
@@ -73,9 +74,10 @@ use crate::probes::{
     partial_timeout_response, preflight_connection_probe_for_user, preflight_sink_probe_for_user,
 };
 use crate::store::{
-    AuditListParams, AuditSortOrder, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MetadataStore,
-    PipelineListParams, RunListParams, SchemaChangeListParams, extract_secret_target_binding,
-    is_allowed_credential_secret_purpose, validate_password_strength,
+    AuditListParams, AuditSortOrder, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
+    MAX_RUN_LOG_BYTES_PER_RUN, MetadataStore, PipelineListParams, RunListParams, RunLogListParams,
+    SchemaChangeListParams, extract_secret_target_binding, is_allowed_credential_secret_purpose,
+    validate_password_strength,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -391,6 +393,7 @@ fn build_cors_layer(allowed_origins: &[HeaderValue]) -> CorsLayer {
         .expose_headers([
             header::CONTENT_DISPOSITION,
             header::HeaderName::from_static("x-audit-export-truncated"),
+            header::HeaderName::from_static("x-run-logs-truncated"),
         ]);
     if allowed_origins.is_empty() {
         base
@@ -586,10 +589,16 @@ pub fn build_router(mut state: AppState) -> Router {
             get(get_compliance_report),
         )
         .route("/api/runs/{id}/lineage", get(get_run_lineage))
+        .route("/api/runs/{id}/logs", get(list_run_logs))
+        .route("/api/runs/{id}/logs/download", get(download_run_logs))
         .route("/api/worker/lease", post(lease_partition))
         .route(
             "/api/worker/partitions/{id}/heartbeat",
             post(heartbeat_partition),
+        )
+        .route(
+            "/api/worker/partitions/{id}/logs",
+            post(push_partition_logs),
         )
         .route(
             "/api/worker/partitions/{id}/complete",
@@ -2824,6 +2833,180 @@ async fn get_run_lineage(
 ) -> Result<Json<Vec<LineageEdge>>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.get_lineage(run_id).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct ListRunLogsQuery {
+    partition_id: Option<String>,
+    attempt: Option<u32>,
+    level: Option<String>,
+    q: Option<String>,
+    cursor: Option<u64>,
+    limit: Option<usize>,
+}
+
+async fn list_run_logs(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(run_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<ListRunLogsQuery>,
+) -> Result<Json<RunLogsResponse>> {
+    user.require_permission(Permission::CatalogRead)?;
+    let level = match query
+        .level
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(RunLogLevel::parse_str(raw).ok_or_else(|| {
+            ServerError::BadRequest(
+                "invalid log level filter; expected `info`, `warn`, or `error`".to_owned(),
+            )
+        })?),
+        None => None,
+    };
+    let resp = state
+        .store
+        .list_run_logs(
+            run_id,
+            RunLogListParams {
+                partition_id: query.partition_id,
+                attempt: query.attempt,
+                level,
+                q: query.q,
+                cursor: query.cursor,
+                limit: query.limit,
+            },
+        )
+        .await?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Deserialize)]
+struct DownloadRunLogsQuery {
+    format: Option<String>,
+}
+
+fn render_run_logs_text(entries: &[RunLogEntry], max_bytes: usize) -> (String, bool) {
+    let mut out = String::new();
+    let mut truncated_by_bytes = false;
+    for entry in entries {
+        let line = format!(
+            "{} [{}] {} #{} [{}] {}\n",
+            entry.timestamp,
+            entry.level.as_upper_str(),
+            entry.partition_id,
+            entry.attempt,
+            entry.stage,
+            entry.message,
+        );
+        if out.len().saturating_add(line.len()) > max_bytes {
+            truncated_by_bytes = true;
+            break;
+        }
+        out.push_str(&line);
+    }
+    (out, truncated_by_bytes)
+}
+
+fn render_run_logs_jsonl(entries: &[RunLogEntry], max_bytes: usize) -> Result<(String, bool)> {
+    let mut out = String::new();
+    let mut truncated_by_bytes = false;
+    for entry in entries {
+        let mut line = serde_json::to_string(entry)
+            .map_err(|err| ServerError::Internal(format!("failed to serialize run log: {err}")))?;
+        line.push('\n');
+        if out.len().saturating_add(line.len()) > max_bytes {
+            truncated_by_bytes = true;
+            break;
+        }
+        out.push_str(&line);
+    }
+    Ok((out, truncated_by_bytes))
+}
+
+async fn download_run_logs(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(run_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<DownloadRunLogsQuery>,
+) -> Result<Response> {
+    user.require_permission(Permission::CatalogRead)?;
+    let format_raw = query.format.as_deref().unwrap_or("text").trim();
+    let is_jsonl = match format_raw.to_ascii_lowercase().as_str() {
+        "" | "text" | "txt" | "log" => false,
+        "jsonl" | "ndjson" => true,
+        _ => {
+            return Err(ServerError::BadRequest(
+                "unsupported run log download format; expected `text` or `jsonl`".to_owned(),
+            ));
+        }
+    };
+
+    let (entries, ring_truncated) = state.store.list_run_logs_for_download(run_id).await?;
+    let (body, bytes_truncated) = if is_jsonl {
+        render_run_logs_jsonl(&entries, MAX_RUN_LOG_BYTES_PER_RUN)?
+    } else {
+        render_run_logs_text(&entries, MAX_RUN_LOG_BYTES_PER_RUN)
+    };
+    let truncated = ring_truncated || bytes_truncated;
+
+    let run_str = run_id.to_string();
+    let short_id = &run_str[..8];
+    let (content_type, filename) = if is_jsonl {
+        (
+            HeaderValue::from_static("application/x-ndjson; charset=utf-8"),
+            format!("attachment; filename=\"unbak-run-{short_id}.jsonl\""),
+        )
+    } else {
+        (
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+            format!("attachment; filename=\"unbak-run-{short_id}.log\""),
+        )
+    };
+    let disposition = HeaderValue::from_str(&filename)
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"unbak-run.log\""));
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, content_type);
+    headers.insert(header::CONTENT_DISPOSITION, disposition);
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::HeaderName::from_static("x-run-logs-truncated"),
+        HeaderValue::from_static(if truncated { "true" } else { "false" }),
+    );
+    Ok((StatusCode::OK, headers, body).into_response())
+}
+
+async fn push_partition_logs(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(partition_row_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<PushPartitionLogsRequest>,
+) -> Result<Json<PushPartitionLogsResponse>> {
+    user.require_permission(Permission::RunsExecute)?;
+    let (run_id, resp) = state
+        .store
+        .push_partition_logs(partition_row_id, req, Timestamp::now())
+        .await?;
+    if resp.accepted > 0 {
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::RunUpdated,
+            "run",
+            run_id.to_string(),
+            Some(partition_row_id.to_string()),
+            format!(
+                "Ingested {} log line(s) for run {}",
+                resp.accepted,
+                &run_id.to_string()[..8]
+            ),
+            None,
+            EventSeverity::Info,
+        );
+    }
+    Ok(Json(resp))
 }
 
 async fn lease_partition(

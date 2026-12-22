@@ -299,6 +299,8 @@ mod tests {
                     || req.contains("POST /api/worker/probes/lease ")
                 {
                     discovery_empty.clone()
+                } else if req.contains("POST /api/worker/partitions/") && req.contains("/logs ") {
+                    http_json(r#"{"accepted":0,"truncated":false,"total_retained":0}"#)
                 } else {
                     let Some(next) = responses.lock().expect("lock").pop_front() else {
                         break;
@@ -461,6 +463,8 @@ mod tests {
                     || req.contains("POST /api/worker/probes/lease ")
                 {
                     discovery_empty.clone()
+                } else if req.contains("POST /api/worker/partitions/") && req.contains("/logs ") {
+                    http_json(r#"{"accepted":0,"truncated":false,"total_retained":0}"#)
                 } else {
                     let Some(next) = responses.lock().expect("lock").pop_front() else {
                         break;
