@@ -2414,7 +2414,7 @@ function PolicyVersionEditor({
                   className={`shrink-0 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
                     editorViewMode === 'all-columns'
                       ? 'bg-indigo-600 text-white hover:bg-indigo-700'
-                      : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                      : 'border border-outline bg-white text-slate-700 hover:bg-slate-50'
                   }`}
                 >
                   All Columns
