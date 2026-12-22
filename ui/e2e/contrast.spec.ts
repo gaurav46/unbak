@@ -1,5 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
+import { waitForTransitionsSettled } from './helpers/waitForTransitionsSettled';
 
 const PASSWORD = 'demo-password';
 const MIN_NON_TEXT_CONTRAST = 3.0;
@@ -55,9 +56,11 @@ async function setTheme(page: Page, theme: 'Light' | 'Dark') {
   } else {
     await expect(page.locator('html')).not.toHaveAttribute('data-theme', 'dark');
   }
+  await waitForTransitionsSettled(page);
 }
 
 async function expectZeroContrastViolations(page: Page, context: string) {
+  await waitForTransitionsSettled(page);
   const results = await new AxeBuilder({ page })
     .withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'])
     .withRules(['color-contrast'])
@@ -90,6 +93,7 @@ async function auditScreenContrast(
   context: string,
   rootSelector = '#main-content',
 ): Promise<AuditSummary> {
+  await waitForTransitionsSettled(page);
   const result = await page.evaluate(
     ({ minRatio, minPlaceholderRatio, selector }) => {
       type Rgba = [number, number, number, number];

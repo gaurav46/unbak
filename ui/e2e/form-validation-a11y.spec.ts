@@ -1,5 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
+import { waitForTransitionsSettled } from './helpers/waitForTransitionsSettled';
 
 const PASSWORD = 'demo-password';
 
@@ -18,9 +19,11 @@ async function setTheme(page: Page, theme: 'Light' | 'Dark') {
   } else {
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
   }
+  await waitForTransitionsSettled(page);
 }
 
 async function expectZeroAxeViolations(page: Page, includeSelector?: string) {
+  await waitForTransitionsSettled(page);
   const builder = new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa']);
   if (includeSelector) {
     builder.include(includeSelector);
