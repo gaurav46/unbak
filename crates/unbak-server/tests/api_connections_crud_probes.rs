@@ -1803,6 +1803,8 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
         !op_err.to_string().contains("tokenization"),
         "operator without keys:read must not learn secret purpose: {op_err}"
     );
+    // Draft connection probe with an unbound secret requires `keys:manage`, so operator gets 403
+    // with no secret purpose leaked either.
     let (st, op_probe_val) = send_json(
         &h.app,
         Method::POST,
@@ -1815,18 +1817,10 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "op_probe_val: {op_probe_val}");
-    let op_probe: ConnectionTestResponse = serde_json::from_value(op_probe_val).expect("op probe");
-    let op_secret_step = op_probe
-        .steps
-        .iter()
-        .find(|s| s.name == "Secret reference")
-        .expect("Secret reference step");
-    assert_eq!(op_secret_step.status, ProbeStepStatus::Fatal);
+    assert_eq!(st, StatusCode::FORBIDDEN, "op_probe_val: {op_probe_val}");
     assert!(
-        !op_secret_step.message.contains("tokenization"),
-        "operator probe step without keys:read must not leak secret purpose: {}",
-        op_secret_step.message
+        !op_probe_val.to_string().contains("tokenization"),
+        "operator probe error without keys:read must not leak secret purpose: {op_probe_val}"
     );
 
     // 8. Per-connector credential purpose scoping:

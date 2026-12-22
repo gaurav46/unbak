@@ -101,17 +101,29 @@ use crate::store::{
     validate_policy_definition_with_lookup, validate_role_slug, validate_username,
 };
 
+struct CredentialSecretRefCheck<'a> {
+    target_kind: ProbeJobTargetKind,
+    connector_kind: &'a str,
+    target_binding: Option<&'a SecretTargetBinding>,
+    existing_resource: Option<(ProbeJobTargetKind, Uuid)>,
+    existing_secret_id: Option<Uuid>,
+    target_changed: bool,
+}
+
 fn validate_credential_secret_reference(
     guard: &StoreInner,
     actor: &AuthUser,
     secret_id: Uuid,
-    target_kind: ProbeJobTargetKind,
-    connector_kind: &str,
-    target_binding: Option<&SecretTargetBinding>,
-    existing_resource: Option<(ProbeJobTargetKind, Uuid)>,
-    existing_secret_id: Option<Uuid>,
-    target_changed: bool,
+    check: CredentialSecretRefCheck<'_>,
 ) -> Result<()> {
+    let CredentialSecretRefCheck {
+        target_kind,
+        connector_kind,
+        target_binding,
+        existing_resource,
+        existing_secret_id,
+        target_changed,
+    } = check;
     let stored = guard.secrets.get(&secret_id).ok_or_else(|| {
         ServerError::Validation("secret_id does not reference an existing key in Keys".to_owned())
     })?;
@@ -3931,12 +3943,14 @@ impl MetadataStore for InMemoryStore {
                     guard,
                     actor,
                     secret_id,
-                    ProbeJobTargetKind::Connection,
-                    &req.kind,
-                    target_binding.as_ref(),
-                    None,
-                    None,
-                    false,
+                    CredentialSecretRefCheck {
+                        target_kind: ProbeJobTargetKind::Connection,
+                        connector_kind: &req.kind,
+                        target_binding: target_binding.as_ref(),
+                        existing_resource: None,
+                        existing_secret_id: None,
+                        target_changed: false,
+                    },
                 )?;
                 record_secret_target_binding(guard, secret_id, target_binding);
             }
@@ -4046,12 +4060,14 @@ impl MetadataStore for InMemoryStore {
                     guard,
                     actor,
                     secret_id,
-                    ProbeJobTargetKind::Connection,
-                    &next_kind,
-                    target_binding.as_ref(),
-                    Some((ProbeJobTargetKind::Connection, connection_id)),
-                    existing.secret_id,
-                    target_changed,
+                    CredentialSecretRefCheck {
+                        target_kind: ProbeJobTargetKind::Connection,
+                        connector_kind: &next_kind,
+                        target_binding: target_binding.as_ref(),
+                        existing_resource: Some((ProbeJobTargetKind::Connection, connection_id)),
+                        existing_secret_id: existing.secret_id,
+                        target_changed,
+                    },
                 )?;
                 record_secret_target_binding(guard, secret_id, target_binding);
             }
@@ -4200,12 +4216,14 @@ impl MetadataStore for InMemoryStore {
                     guard,
                     actor,
                     secret_id,
-                    ProbeJobTargetKind::Sink,
-                    &req.kind,
-                    target_binding.as_ref(),
-                    None,
-                    None,
-                    false,
+                    CredentialSecretRefCheck {
+                        target_kind: ProbeJobTargetKind::Sink,
+                        connector_kind: &req.kind,
+                        target_binding: target_binding.as_ref(),
+                        existing_resource: None,
+                        existing_secret_id: None,
+                        target_changed: false,
+                    },
                 )?;
                 record_secret_target_binding(guard, secret_id, target_binding);
             }
@@ -4319,12 +4337,14 @@ impl MetadataStore for InMemoryStore {
                     guard,
                     actor,
                     secret_id,
-                    ProbeJobTargetKind::Sink,
-                    &next_kind,
-                    target_binding.as_ref(),
-                    Some((ProbeJobTargetKind::Sink, sink_id)),
-                    existing.secret_id,
-                    target_changed,
+                    CredentialSecretRefCheck {
+                        target_kind: ProbeJobTargetKind::Sink,
+                        connector_kind: &next_kind,
+                        target_binding: target_binding.as_ref(),
+                        existing_resource: Some((ProbeJobTargetKind::Sink, sink_id)),
+                        existing_secret_id: existing.secret_id,
+                        target_changed,
+                    },
                 )?;
                 record_secret_target_binding(guard, secret_id, target_binding);
             }
@@ -4624,7 +4644,7 @@ impl MetadataStore for InMemoryStore {
                 }
                 if *candidate_name != stored.meta.name {
                     let policy_refs =
-                        policy_versions_referencing_key_name(guard, &stored.meta.name);
+                        policy_versions_referencing_key_name(&guard, &stored.meta.name);
                     if !policy_refs.is_empty() {
                         let names = policy_refs
                             .into_iter()
@@ -21038,12 +21058,13 @@ mod tests {
         assert!(matches!(err, ServerError::Conflict(ref msg) if msg.contains("probe_job")));
         store
             .fail_probe_job(
+                &admin,
                 job.id,
                 FailProbeJobRequest {
                     worker_id: "w-1".to_owned(),
                     error_detail: "done".to_owned(),
                     steps: vec![],
-                    result: None,
+                    total_latency_ms: 0,
                 },
             )
             .await
@@ -21060,30 +21081,31 @@ mod tests {
             policy_id,
             version: 1,
             state: PolicyVersionState::Approved,
+            author_id: admin.id(),
+            author_display_name: None,
+            author_username: None,
             definition: PolicyDefinition {
-                tables: vec![crate::models::TablePolicyRule {
-                    table_ref: "dbo.patients".to_owned(),
-                    read_mode: crate::models::ReadMode::Full,
-                    filter: None,
-                    columns: vec![crate::models::ColumnPolicyRule {
-                        name: "mrn".to_owned(),
+                tables: vec![PolicyTableRule {
+                    schema_name: "dbo".to_owned(),
+                    table_name: "patients".to_owned(),
+                    mode: crate::models::TableMode::DeIdentify,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "mrn".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
                         action: ColumnAction::Tokenize,
+                        entity_type: None,
                         key_name: Some("sample-mask-key".to_owned()),
-                        shift_days_min: None,
-                        shift_days_max: None,
-                        bucket_size: None,
-                        noise_stddev: None,
-                        redact_literal: None,
                     }],
+                    rows: vec![],
                 }],
-                drift_policy: DriftPolicy::Fail,
+                subsetting: None,
             },
             definition_hash: "hash".to_owned(),
-            author_id: admin.id(),
-            approved_by: None,
             created_at: Timestamp::now(),
-            approved_at: None,
-            change_summary: None,
+            submitted_at: None,
+            finalized_at: None,
         };
         {
             let mut guard = store.write().expect("write lock");
@@ -21092,14 +21114,18 @@ mod tests {
                 Policy {
                     id: policy_id,
                     name: "Patient Policy".to_owned(),
-                    connection_id: None,
-                    sink_id: None,
+                    description: String::new(),
+                    connection_id: Uuid::new_v4(),
+                    sink_id: Uuid::new_v4(),
                     environment: PolicyEnvironment::LowerEnv,
-                    archived: false,
-                    latest_version: 1,
-                    approved_version: Some(1),
+                    target_mode: TargetMode::Lake,
                     created_by: admin.id(),
                     created_at: Timestamp::now(),
+                    latest_version: 1,
+                    latest_version_state: Some(PolicyVersionState::Approved),
+                    latest_approved_version: Some(1),
+                    archived_at: None,
+                    archived_by: None,
                 },
             );
             guard.policy_versions.insert((policy_id, 1), pv);

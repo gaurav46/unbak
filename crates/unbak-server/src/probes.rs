@@ -1908,18 +1908,21 @@ mod tests {
         let store = InMemoryStore::new();
         let cases = [
             (
+                ProbeJobTargetKind::Connection,
                 CONNECTION_PROBE_MESSAGES,
                 "No network endpoint probe required for this configuration",
             ),
             (
+                ProbeJobTargetKind::Sink,
                 SINK_PROBE_MESSAGES,
                 "No network endpoint probe required for this sink configuration",
             ),
         ];
 
-        for (messages, expected_message) in cases {
+        for (target_kind, messages, expected_message) in cases {
             let resp = run_probe_with_policy(
                 &store,
+                target_kind,
                 "synthetic",
                 None,
                 ProbePolicy::strict(),
