@@ -149,6 +149,8 @@ interface MockStateSyncSnapshot {
   runs: MockState['runs'];
   reports: MockState['reports'];
   lineage: MockState['lineage'];
+  notificationChannels: MockState['notificationChannels'];
+  notificationDeliveries: MockState['notificationDeliveries'];
 }
 
 function serializeStateSync(): MockStateSyncSnapshot {
@@ -208,6 +210,13 @@ function serializeStateSync(): MockStateSyncSnapshot {
     runs: state.runs.map((r) => ({ ...r, partitions: r.partitions.map((p) => ({ ...p })) })),
     reports: state.reports.map((r) => ({ ...r })),
     lineage: state.lineage.map((l) => ({ ...l })),
+    notificationChannels: state.notificationChannels.map((c) => ({
+      ...c,
+      events: [...c.events],
+      pipeline_ids: [...(c.pipeline_ids ?? [])],
+      environments: [...(c.environments ?? [])],
+    })),
+    notificationDeliveries: state.notificationDeliveries.map((d) => ({ ...d })),
   };
 }
 
@@ -246,6 +255,12 @@ function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
   state.runs = snap.runs;
   state.reports = snap.reports;
   state.lineage = snap.lineage;
+  if (Array.isArray(snap.notificationChannels)) {
+    state.notificationChannels = snap.notificationChannels;
+  }
+  if (Array.isArray(snap.notificationDeliveries)) {
+    state.notificationDeliveries = snap.notificationDeliveries;
+  }
   for (const uid of revokedUserIds) {
     revokeUserTokens(uid);
   }
@@ -297,6 +312,10 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   key_created: 'keys',
   key_rotated: 'keys',
   pqc_keys_rotated: 'security',
+  notification_channel_created: 'security',
+  notification_channel_updated: 'security',
+  notification_channel_deleted: 'security',
+  notification_delivery_recorded: 'security',
 };
 
 function emitMockEvent(
@@ -5222,6 +5241,13 @@ export const handlers: HttpHandler[] = [
         updated_at: now,
       };
       state.notificationChannels.push(channel);
+      emitMockEvent(caller, {
+        kind: 'notification_channel_created',
+        resourceKind: 'notification_channel',
+        resourceId: channel.id,
+        summary: `${caller.username} created alert channel ${channel.id}`,
+        severity: 'success',
+      });
       return channel;
     },
     { status: 201 },
@@ -5291,6 +5317,13 @@ export const handlers: HttpHandler[] = [
       channel.secret_id = body.secret_id;
     }
     channel.updated_at = new Date().toISOString();
+    emitMockEvent(caller, {
+      kind: 'notification_channel_updated',
+      resourceKind: 'notification_channel',
+      resourceId: channel.id,
+      summary: `${caller.username} updated alert channel ${channel.id}`,
+      severity: 'info',
+    });
     return channel;
   }),
   route('delete', '/notifications/channels/{id}', ({ params, caller }) => {
@@ -5298,6 +5331,13 @@ export const handlers: HttpHandler[] = [
     const idx = state.notificationChannels.findIndex((c) => c.id === params.id);
     if (idx === -1) throw notFound('notification_channel', params.id ?? '');
     const [removed] = state.notificationChannels.splice(idx, 1);
+    emitMockEvent(caller, {
+      kind: 'notification_channel_deleted',
+      resourceKind: 'notification_channel',
+      resourceId: removed!.id,
+      summary: `${caller.username} deleted alert channel ${removed!.id}`,
+      severity: 'warning',
+    });
     return { id: removed!.id, deleted: true };
   }),
   route('post', '/notifications/channels/{id}/test', ({ params, caller }) => {
@@ -5333,6 +5373,14 @@ export const handlers: HttpHandler[] = [
       attempted_at: new Date().toISOString(),
     };
     state.notificationDeliveries.unshift(delivery);
+    emitMockEvent(caller, {
+      kind: 'notification_delivery_recorded',
+      resourceKind: 'notification_delivery',
+      resourceId: delivery.id,
+      parentId: channel.id,
+      summary: `Notification delivery ${delivery.id} (delivered) recorded for channel ${channel.id}`,
+      severity: 'success',
+    });
     return delivery;
   }),
   route('get', '/notifications/deliveries', ({ request, caller }) => {
@@ -5371,6 +5419,14 @@ export const handlers: HttpHandler[] = [
       attempted_at: new Date().toISOString(),
     };
     state.notificationDeliveries.unshift(replayed);
+    emitMockEvent(caller, {
+      kind: 'notification_delivery_recorded',
+      resourceKind: 'notification_delivery',
+      resourceId: replayed.id,
+      parentId: channel.id,
+      summary: `Notification delivery ${replayed.id} (delivered) recorded for channel ${channel.id}`,
+      severity: 'success',
+    });
     return replayed;
   }),
 ];

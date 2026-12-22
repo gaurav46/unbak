@@ -402,6 +402,7 @@ async fn main() -> anyhow::Result<()> {
     let notification_handle = notification_rx.map(|rx| {
         spawn_notification_dispatcher(
             Arc::clone(&built.store),
+            built.events.clone(),
             rx,
             shutdown_token.clone(),
             NotificationDispatcherConfig::production(built.probe_policy),

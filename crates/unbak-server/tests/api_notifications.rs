@@ -799,3 +799,185 @@ async fn notification_channel_scoping_diagnostics_and_manual_retry_api() {
     assert_eq!(verify["chain_valid"], true);
     assert_eq!(verify["pqc_signatures_valid"], true);
 }
+
+#[tokio::test]
+async fn notification_channel_and_delivery_realtime_events_are_published_and_rbac_gated() {
+    use tokio_util::sync::CancellationToken;
+    use unbak_server::events::{EventSeverity, RealtimeEventDraft, can_receive_event};
+    use unbak_server::notifications::{
+        NotificationDispatcherConfig, spawn_notification_dispatcher,
+    };
+    use unbak_server::probes::ProbePolicy;
+
+    let (app, store, events) = setup_app().await;
+    let op_tok = login(&app, "operator.notif", "test-pass-123").await;
+    let viewer_tok = login(&app, "viewer.notif", "test-pass-123").await;
+    let mut sub = events.subscribe();
+
+    let webhook_url = "https://127.0.0.1/hooks/secret-token-should-never-leak";
+    let (st, created) = send_json(
+        &app,
+        Method::POST,
+        "/api/notifications/channels",
+        Some(&op_tok),
+        Some(json!({
+            "name": "Realtime Ops Hook",
+            "kind": "generic_webhook",
+            "url": webhook_url,
+            "events": ["run_failed"],
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let channel_id: Uuid = serde_json::from_value(created["id"].clone()).expect("channel id");
+
+    let created_ev = timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("created event timeout")
+        .expect("created event");
+    assert_eq!(
+        created_ev.event.kind,
+        RealtimeEventKind::NotificationChannelCreated
+    );
+    assert_eq!(created_ev.event.screen, "security");
+    assert_eq!(created_ev.event.resource_id, channel_id.to_string());
+    assert!(
+        !created_ev
+            .event
+            .summary
+            .contains("secret-token-should-never-leak")
+            && !created_ev.event.summary.contains("127.0.0.1"),
+        "realtime event summary must not leak webhook URLs: {}",
+        created_ev.event.summary
+    );
+
+    // RBAC check: operator/admin with notifications:manage can receive; viewer cannot.
+    let op_user = unbak_server::auth::authenticate_bearer_token(store.as_ref(), &op_tok)
+        .await
+        .expect("auth op");
+    let viewer_user = unbak_server::auth::authenticate_bearer_token(store.as_ref(), &viewer_tok)
+        .await
+        .expect("auth viewer");
+    assert!(can_receive_event(&op_user, &created_ev.event));
+    assert!(!can_receive_event(&viewer_user, &created_ev.event));
+
+    // Update channel -> NotificationChannelUpdated
+    let (st, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{channel_id}"),
+        Some(&op_tok),
+        Some(json!({ "name": "Realtime Ops Hook Renamed" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let updated_ev = timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("updated event timeout")
+        .expect("updated event");
+    assert_eq!(
+        updated_ev.event.kind,
+        RealtimeEventKind::NotificationChannelUpdated
+    );
+    assert_eq!(updated_ev.event.resource_id, channel_id.to_string());
+    assert!(can_receive_event(&op_user, &updated_ev.event));
+    assert!(!can_receive_event(&viewer_user, &updated_ev.event));
+
+    // Test delivery -> NotificationDeliveryRecorded
+    let (st, delivery) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/notifications/channels/{channel_id}/test"),
+        Some(&op_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let delivery_id: Uuid = serde_json::from_value(delivery["id"].clone()).expect("delivery id");
+    let test_delivery_ev = timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("test delivery event timeout")
+        .expect("test delivery event");
+    assert_eq!(
+        test_delivery_ev.event.kind,
+        RealtimeEventKind::NotificationDeliveryRecorded
+    );
+    assert_eq!(test_delivery_ev.event.resource_id, delivery_id.to_string());
+    assert_eq!(
+        test_delivery_ev.event.parent_id.as_deref(),
+        Some(channel_id.to_string().as_str())
+    );
+    assert!(!test_delivery_ev.event.summary.contains("127.0.0.1"));
+    assert!(can_receive_event(&op_user, &test_delivery_ev.event));
+    assert!(!can_receive_event(&viewer_user, &test_delivery_ev.event));
+
+    // Background dispatcher also emits NotificationDeliveryRecorded without looping.
+    let rx = events.take_notification_receiver().expect("rx");
+    let shutdown = CancellationToken::new();
+    let mut cfg = NotificationDispatcherConfig::production(ProbePolicy::strict());
+    cfg.max_retries = 0;
+    let dispatcher = spawn_notification_dispatcher(
+        Arc::clone(&store) as Arc<dyn MetadataStore>,
+        events.clone(),
+        rx,
+        shutdown.clone(),
+        cfg,
+    );
+
+    events.publish(RealtimeEventDraft {
+        kind: RealtimeEventKind::RunFailed,
+        actor_id: Some(op_user.id()),
+        actor_username: op_user.profile.username.clone(),
+        actor_role: op_user.primary_role_label(),
+        resource_kind: "run".to_owned(),
+        resource_id: Uuid::new_v4().to_string(),
+        parent_id: None,
+        route_context: None,
+        summary: "Synthetic run failed".to_owned(),
+        affected_user_ids: None,
+        severity: EventSeverity::Warning,
+    });
+
+    let mut saw_bg_delivery = false;
+    for _ in 0..5 {
+        let ev = timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("bg delivery event timeout")
+            .expect("bg delivery event");
+        if ev.event.kind == RealtimeEventKind::NotificationDeliveryRecorded
+            && ev.event.parent_id.as_deref() == Some(channel_id.to_string().as_str())
+        {
+            saw_bg_delivery = true;
+            break;
+        }
+    }
+    assert!(
+        saw_bg_delivery,
+        "expected NotificationDeliveryRecorded from background dispatcher"
+    );
+    shutdown.cancel();
+    let _ = dispatcher.await;
+
+    // Delete channel -> NotificationChannelDeleted
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/notifications/channels/{channel_id}"),
+        Some(&op_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let deleted_ev = timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("deleted event timeout")
+        .expect("deleted event");
+    assert_eq!(
+        deleted_ev.event.kind,
+        RealtimeEventKind::NotificationChannelDeleted
+    );
+    assert_eq!(deleted_ev.event.resource_id, channel_id.to_string());
+    assert!(can_receive_event(&op_user, &deleted_ev.event));
+    assert!(!can_receive_event(&viewer_user, &deleted_ev.event));
+}

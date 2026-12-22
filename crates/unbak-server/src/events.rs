@@ -179,6 +179,14 @@ pub enum RealtimeEventKind {
     KeyRotated,
     /// Active NIST FIPS 203/204 post-quantum keys were rotated.
     PqcKeysRotated,
+    /// An administrator created an outbound alert notification channel.
+    NotificationChannelCreated,
+    /// An administrator updated an outbound alert notification channel.
+    NotificationChannelUpdated,
+    /// An administrator deleted an outbound alert notification channel.
+    NotificationChannelDeleted,
+    /// An outbound alert notification delivery attempt finished and was recorded.
+    NotificationDeliveryRecorded,
 }
 
 impl RealtimeEventKind {
@@ -225,7 +233,11 @@ impl RealtimeEventKind {
             | Self::RoleCreated
             | Self::RoleUpdated
             | Self::RoleDeleted => "users",
-            Self::PqcKeysRotated => "security",
+            Self::PqcKeysRotated
+            | Self::NotificationChannelCreated
+            | Self::NotificationChannelUpdated
+            | Self::NotificationChannelDeleted
+            | Self::NotificationDeliveryRecorded => "security",
         }
     }
 
@@ -701,9 +713,11 @@ impl EventHub {
             let _ = self.sender.send(shared);
         }
         // Always forward every published event into the bounded notification dispatch queue even
-        // when zero WebSocket browser clients are connected.
-        if let Err(mpsc::error::TrySendError::Full(_)) =
-            self.notification_tx.try_send(event.clone())
+        // when zero WebSocket browser clients are connected, except delivery-recorded events to
+        // prevent recursive outbound delivery loops.
+        if event.kind != RealtimeEventKind::NotificationDeliveryRecorded
+            && let Err(mpsc::error::TrySendError::Full(_)) =
+                self.notification_tx.try_send(event.clone())
         {
             tracing::warn!(
                 event_id = %event.id,
@@ -828,6 +842,12 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
             Permission::RolesManage,
             Permission::AuditRead,
         ]),
+        RealtimeEventKind::NotificationChannelCreated
+        | RealtimeEventKind::NotificationChannelUpdated
+        | RealtimeEventKind::NotificationChannelDeleted
+        | RealtimeEventKind::NotificationDeliveryRecorded => {
+            user.has_permission(Permission::NotificationsManage)
+        }
         RealtimeEventKind::ConnectionCreated
         | RealtimeEventKind::ConnectionUpdated
         | RealtimeEventKind::ConnectionDeleted

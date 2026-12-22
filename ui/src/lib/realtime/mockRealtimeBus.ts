@@ -66,6 +66,11 @@ export function canUserReceiveEvent(
     case 'role_updated':
     case 'role_deleted':
       return hasAny('users:manage', 'roles:manage', 'audit:read');
+    case 'notification_channel_created':
+    case 'notification_channel_updated':
+    case 'notification_channel_deleted':
+    case 'notification_delivery_recorded':
+      return has('notifications:manage');
     default:
       return has('catalog:read');
   }

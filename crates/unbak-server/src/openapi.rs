@@ -3413,7 +3413,11 @@ fn build_schemas() -> Value {
                 "role_deleted",
                 "key_created",
                 "key_rotated",
-                "pqc_keys_rotated"
+                "pqc_keys_rotated",
+                "notification_channel_created",
+                "notification_channel_updated",
+                "notification_channel_deleted",
+                "notification_delivery_recorded"
             ]
         }),
     );
