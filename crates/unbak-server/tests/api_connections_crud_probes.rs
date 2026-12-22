@@ -1354,6 +1354,76 @@ async fn probe_endpoints_return_429_when_concurrency_semaphore_is_saturated() {
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{sink_err_val}");
     assert_eq!(sink_err_val["error"]["code"], "too_many_requests");
+
+    // Saved-by-ID probe endpoints acquire the semaphore before looking up the record,
+    // so they also return 429 (even for an unknown ID) when saturated.
+    let (status, conn_by_id_err) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/connections/{}/test", Uuid::new_v4()),
+        Some(&h.operator_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{conn_by_id_err}");
+    assert_eq!(conn_by_id_err["error"]["code"], "too_many_requests");
+
+    let (status, sink_by_id_err) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/sinks/{}/test", Uuid::new_v4()),
+        Some(&h.operator_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{sink_by_id_err}");
+    assert_eq!(sink_by_id_err["error"]["code"], "too_many_requests");
+
+    // Draft probes enforce secret-binding authorization before acquiring the semaphore,
+    // so unauthorized secret attachment returns 403 even while the semaphore is saturated.
+    let (status, conn_forbidden_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "postgres",
+            "config": {"host": "pg-prod.example.com", "port": 5432, "database": "claims"},
+            "secret_id": Uuid::new_v4()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{conn_forbidden_val}");
+    assert_eq!(conn_forbidden_val["error"]["code"], "forbidden");
+    assert!(
+        conn_forbidden_val["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("draft connection probe"),
+        "expected connection-specific forbidden message: {conn_forbidden_val}"
+    );
+
+    let (status, sink_forbidden_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "clickhouse",
+            "config": {"endpoint": "http://ch-prod.example.com:8123", "database": "clinical"},
+            "secret_id": Uuid::new_v4()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{sink_forbidden_val}");
+    assert_eq!(sink_forbidden_val["error"]["code"], "forbidden");
+    assert!(
+        sink_forbidden_val["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("draft sink probe"),
+        "expected sink-specific forbidden message: {sink_forbidden_val}"
+    );
 }
 
 #[tokio::test]
