@@ -5255,12 +5255,33 @@ export const handlers: HttpHandler[] = [
     const rawLimit = url.searchParams.get('limit');
     const rawOffset = url.searchParams.get('offset');
     const rawIncludePartitions = url.searchParams.get('include_partitions');
+    const rawFrom = url.searchParams.get('from')?.trim() || null;
+    const rawTo = url.searchParams.get('to')?.trim() || null;
     if (
       rawIncludePartitions !== null &&
       rawIncludePartitions !== 'true' &&
       rawIncludePartitions !== 'false'
     ) {
       throw validation('include_partitions must be a boolean');
+    }
+    let fromMs: number | null = null;
+    let toMs: number | null = null;
+    if (rawFrom) {
+      const parsed = Date.parse(rawFrom);
+      if (!Number.isFinite(parsed)) {
+        throw validation('invalid `from` timestamp');
+      }
+      fromMs = parsed;
+    }
+    if (rawTo) {
+      const parsed = Date.parse(rawTo);
+      if (!Number.isFinite(parsed)) {
+        throw validation('invalid `to` timestamp');
+      }
+      toMs = parsed;
+    }
+    if (fromMs !== null && toMs !== null && fromMs > toMs) {
+      throw badRequest('`from` timestamp must be less than or equal to `to` timestamp');
     }
     const includePartitions = rawIncludePartitions !== 'false';
     const parsedLimit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : 50;
@@ -5273,12 +5294,20 @@ export const handlers: HttpHandler[] = [
     const filtered = state.runs
       .filter((r) => !pipelineId || r.pipeline_id === pipelineId)
       .filter((r) => !status || r.status === status)
+      .filter((r) => {
+        if (fromMs === null && toMs === null) return true;
+        const startedMs = Date.parse(r.started_at);
+        if (fromMs !== null && startedMs < fromMs) return false;
+        if (toMs !== null && startedMs > toMs) return false;
+        return true;
+      })
       .slice()
       .sort((a, b) => b.started_at.localeCompare(a.started_at) || b.id.localeCompare(a.id));
 
-    const start = Math.min(effectiveOffset, filtered.length);
-    const end = Math.min(start + effectiveLimit, filtered.length);
-    return filtered.slice(start, end).map((run) => {
+    const total = filtered.length;
+    const start = Math.min(effectiveOffset, total);
+    const end = Math.min(start + effectiveLimit, total);
+    const runs = filtered.slice(start, end).map((run) => {
       const partitionsTotal = run.partitions.length;
       const partitionsCompleted = run.partitions.filter((p) => p.status === 'completed').length;
       return {
@@ -5288,6 +5317,13 @@ export const handlers: HttpHandler[] = [
         partitions: includePartitions ? run.partitions : [],
       };
     });
+    return {
+      runs,
+      total,
+      limit: effectiveLimit,
+      offset: effectiveOffset,
+      has_more: end < total,
+    };
   }),
   route('get', '/runs/{id}', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');

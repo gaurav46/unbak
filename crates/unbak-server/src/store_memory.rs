@@ -69,13 +69,13 @@ use crate::models::{
     ProbeStepResult, ProbeStepStatus, ReportProbeProgressRequest, ReportedLineageEdge,
     ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
     ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition, RunStatus,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SecretRef, SecretUsageRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus,
-    TargetMode, UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunPartition,
+    RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity,
+    SchemaChangeStatus, SecretRef, SecretUsageRef, SinkRecord, SourceSnapshot, StartRunRequest,
+    SuggestionStatus, TargetMode, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSecretRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::store::{
@@ -8794,7 +8794,8 @@ impl MetadataStore for InMemoryStore {
 }).await
     }
 
-    async fn list_runs(&self, params: RunListParams) -> Result<Vec<Run>> {
+    async fn list_runs(&self, params: RunListParams) -> Result<RunListResponse> {
+        let params = params.normalized()?;
         let limit = params
             .limit
             .unwrap_or(DEFAULT_RUNS_PAGE_LIMIT)
@@ -8806,24 +8807,56 @@ impl MetadataStore for InMemoryStore {
             None => Some(&guard.runs_by_started_at),
         };
         let Some(index) = index else {
-            return Ok(Vec::new());
+            return Ok(RunListResponse {
+                runs: Vec::new(),
+                total: 0,
+                limit: u64::try_from(limit).unwrap_or(u64::MAX),
+                offset: u64::try_from(offset).unwrap_or(u64::MAX),
+                has_more: false,
+            });
         };
         let include_partitions = params.include_partitions.unwrap_or(true);
-        let mut page: Vec<Run> = index
-            .iter()
-            .rev()
-            .filter_map(|(_, run_id)| guard.runs.get(run_id))
-            .filter(|run| params.status.is_none_or(|status| run.status == status))
-            .skip(offset)
-            .take(limit)
-            .cloned()
-            .collect();
+        let mut total: usize = 0;
+        let mut page: Vec<Run> = Vec::with_capacity(limit.min(index.len()));
+        for (_, run_id) in index.iter().rev() {
+            let Some(run) = guard.runs.get(run_id) else {
+                continue;
+            };
+            if let Some(status) = params.status
+                && run.status != status
+            {
+                continue;
+            }
+            if let Some(from) = params.from
+                && run.started_at < from
+            {
+                continue;
+            }
+            if let Some(to) = params.to
+                && run.started_at > to
+            {
+                continue;
+            }
+            if total >= offset && page.len() < limit {
+                page.push(run.clone());
+            }
+            total += 1;
+        }
         if include_partitions {
             for run in &mut page {
                 run.partitions = guard.run_partitions_for(run.id);
             }
         }
-        Ok(page)
+        let start = offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+        let has_more = end < total;
+        Ok(RunListResponse {
+            runs: page,
+            total: u64::try_from(total).unwrap_or(u64::MAX),
+            limit: u64::try_from(limit).unwrap_or(u64::MAX),
+            offset: u64::try_from(offset).unwrap_or(u64::MAX),
+            has_more,
+        })
     }
 
     async fn get_run(&self, run_id: Uuid) -> Result<Run> {
@@ -16309,10 +16342,12 @@ mod tests {
             })
             .await
             .expect("list_runs include_partitions=false");
-        assert_eq!(slim.len(), 1);
-        assert!(slim[0].partitions.is_empty());
-        assert_eq!(slim[0].partitions_total, 3);
-        assert_eq!(slim[0].partitions_completed, 1);
+        assert_eq!(slim.runs.len(), 1);
+        assert_eq!(slim.total, 1);
+        assert!(!slim.has_more);
+        assert!(slim.runs[0].partitions.is_empty());
+        assert_eq!(slim.runs[0].partitions_total, 3);
+        assert_eq!(slim.runs[0].partitions_completed, 1);
 
         // Default (None) and Some(true) hydrate partitions and return matching counts.
         for flag in [None, Some(true)] {
@@ -16324,10 +16359,12 @@ mod tests {
                 })
                 .await
                 .expect("list_runs full");
-            assert_eq!(full.len(), 1);
-            assert_eq!(full[0].partitions.len(), 3);
-            assert_eq!(full[0].partitions_total, 3);
-            assert_eq!(full[0].partitions_completed, 1);
+            assert_eq!(full.runs.len(), 1);
+            assert_eq!(full.total, 1);
+            assert!(!full.has_more);
+            assert_eq!(full.runs[0].partitions.len(), 3);
+            assert_eq!(full.runs[0].partitions_total, 3);
+            assert_eq!(full.runs[0].partitions_completed, 1);
         }
 
         // get_run still hydrates full partitions with matching counts.
@@ -16655,15 +16692,16 @@ mod tests {
                             limit: Some(limit),
                             offset: Some(offset),
                             include_partitions: None,
+                            ..Default::default()
                         })
                         .await
                         .expect("list_runs");
-                    let actual_ids: Vec<Uuid> = actual.iter().map(|r| r.id).collect();
+                    let actual_ids: Vec<Uuid> = actual.runs.iter().map(|r| r.id).collect();
                     assert_eq!(
                         actual_ids, expected,
                         "mismatch for pipeline_id={pipeline_id:?}, status={status:?}, limit={limit}, offset={offset}"
                     );
-                    for run in &actual {
+                    for run in &actual.runs {
                         assert!(
                             !run.partitions.is_empty(),
                             "returned page run {} must have hydrated partitions",
@@ -16684,6 +16722,7 @@ mod tests {
             .await
             .expect("list all");
         let tied_ids: Vec<Uuid> = all_runs
+            .runs
             .iter()
             .filter(|r| r.started_at == tied_ts)
             .map(|r| r.id)
@@ -16803,9 +16842,13 @@ mod tests {
             })
             .await
             .expect("list_runs page");
-        let page_ids: Vec<Uuid> = page.iter().map(|r| r.id).collect();
+        let page_ids: Vec<Uuid> = page.runs.iter().map(|r| r.id).collect();
         assert_eq!(page_ids, expected_newest_first[2..5]);
-        for run in &page {
+        assert_eq!(page.total, 21);
+        assert_eq!(page.limit, 3);
+        assert_eq!(page.offset, 2);
+        assert!(page.has_more);
+        for run in &page.runs {
             assert_eq!(run.partitions.len(), 1_024);
         }
 
@@ -21064,6 +21107,6 @@ mod tests {
             })
             .await
             .expect("list runs");
-        assert_eq!(runs.len(), 1);
+        assert_eq!(runs.runs.len(), 1);
     }
 }

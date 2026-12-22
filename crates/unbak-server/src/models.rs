@@ -2714,6 +2714,25 @@ pub struct Run {
     pub partitions: Vec<RunPartition>,
 }
 
+/// Paginated response returned by `GET /api/runs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunListResponse {
+    /// Runs for the requested page, ordered newest first (`started_at DESC, id DESC`).
+    pub runs: Vec<Run>,
+    /// Total number of runs matching the active filters prior to pagination.
+    #[serde(default)]
+    pub total: u64,
+    /// Effective page size limit applied to this response.
+    #[serde(default)]
+    pub limit: u64,
+    /// Zero-based starting offset applied to this response.
+    #[serde(default)]
+    pub offset: u64,
+    /// Whether additional matching runs exist beyond `offset + runs.len()`.
+    #[serde(default)]
+    pub has_more: bool,
+}
+
 /// Request body for `POST /api/pipelines/{id}/runs`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StartRunRequest {

@@ -9,6 +9,17 @@ import { PIPELINE_CLAIMS, PIPELINE_CLINICAL, POLICY_CLINICAL, POLICY_PROD } from
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
+function runListPage(
+  runs: unknown[],
+  overrides: { total?: number; limit?: number; offset?: number; has_more?: boolean } = {},
+) {
+  const total = overrides.total ?? runs.length;
+  const limit = overrides.limit ?? 50;
+  const offset = overrides.offset ?? 0;
+  const has_more = overrides.has_more ?? offset + runs.length < total;
+  return { runs, total, limit, offset, has_more };
+}
+
 describe('PipelinesRunsScreen', () => {
   beforeEach(() => setRunPollIntervalMs(20));
   afterEach(() => setRunPollIntervalMs(2000));
@@ -437,11 +448,10 @@ describe('PipelinesRunsScreen', () => {
         const url = new URL(request.url);
         const pipelineId = url.searchParams.get('pipeline_id');
         const status = url.searchParams.get('status');
-        return HttpResponse.json(
-          seededRuns
-            .filter((r) => !pipelineId || r.pipeline_id === pipelineId)
-            .filter((r) => !status || r.status === status),
-        );
+        const filtered = seededRuns
+          .filter((r) => !pipelineId || r.pipeline_id === pipelineId)
+          .filter((r) => !status || r.status === status);
+        return HttpResponse.json(runListPage(filtered));
       }),
       http.get(`${API_BASE}/runs/:id`, ({ params }) => {
         const found = seededRuns.find((r) => r.id === params.id);
@@ -549,7 +559,7 @@ describe('PipelinesRunsScreen', () => {
     };
 
     server.use(
-      http.get(`${API_BASE}/runs`, () => HttpResponse.json([failedRun])),
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([failedRun]))),
       http.get(`${API_BASE}/runs/${failedRunId}`, () => HttpResponse.json(failedRun)),
     );
 
@@ -632,7 +642,7 @@ describe('PipelinesRunsScreen', () => {
     const receivedBodies: unknown[] = [];
 
     server.use(
-      http.get(`${API_BASE}/runs`, () => HttpResponse.json([currentRun])),
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([currentRun]))),
       http.get(`${API_BASE}/runs/${failedRunId}`, () => HttpResponse.json(currentRun)),
       http.post(`${API_BASE}/runs/${failedRunId}/retry-failed`, async ({ request }) => {
         const body = (await request.json()) as { partition_ids?: string[] };
@@ -747,7 +757,7 @@ describe('PipelinesRunsScreen', () => {
 
     const receivedBodies: unknown[] = [];
     server.use(
-      http.get(`${API_BASE}/runs`, () => HttpResponse.json([currentRun])),
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([currentRun]))),
       http.get(`${API_BASE}/runs/${failedRunId}`, () => HttpResponse.json(currentRun)),
       http.post(`${API_BASE}/runs/${failedRunId}/retry-failed`, async ({ request }) => {
         const body = (await request.json()) as { partition_ids?: string[] };
@@ -872,7 +882,7 @@ describe('PipelinesRunsScreen', () => {
 
     const receivedBodies: unknown[] = [];
     server.use(
-      http.get(`${API_BASE}/runs`, () => HttpResponse.json([currentRun])),
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([currentRun]))),
       http.get(`${API_BASE}/runs/${partialRunId}`, () => HttpResponse.json(currentRun)),
       http.post(`${API_BASE}/runs/${partialRunId}/retry-failed`, async ({ request }) => {
         const body = (await request.json()) as { partition_ids?: string[] };
@@ -969,7 +979,7 @@ describe('PipelinesRunsScreen', () => {
     // Non-operator (viewer) sees role disabledReason on both retry controls.
     let currentRun = makeRun('stage_active');
     server.use(
-      http.get(`${API_BASE}/runs`, () => HttpResponse.json([currentRun])),
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([currentRun]))),
       http.get(`${API_BASE}/runs/${failedRunId}`, () => HttpResponse.json(currentRun)),
     );
 
@@ -1034,7 +1044,7 @@ describe('PipelinesRunsScreen', () => {
     ];
 
     server.use(
-      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runs)),
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage(runs))),
       http.get(`${API_BASE}/runs/:id`, ({ params }) => {
         const found = runs.find((r) => r.id === params.id);
         return found ? HttpResponse.json(found) : undefined;
@@ -1275,7 +1285,7 @@ describe('PipelinesRunsScreen', () => {
     };
 
     server.use(
-      http.get(`${API_BASE}/runs`, () => HttpResponse.json([committedRun])),
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([committedRun]))),
       http.get(`${API_BASE}/runs/${committedRunId}`, () => HttpResponse.json(committedRun)),
       http.get(`${API_BASE}/runs/${committedRunId}/compliance-report`, () =>
         HttpResponse.json({
@@ -1520,7 +1530,7 @@ describe('PipelinesRunsScreen', () => {
     });
 
     server.use(
-      http.get(`${API_BASE}/runs`, () => HttpResponse.json([historicalRun()])),
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([historicalRun()]))),
       http.get(`${API_BASE}/runs/${deletedRunId}`, () => HttpResponse.json(historicalRun())),
       http.get(`${API_BASE}/runs/${deletedRunId}/compliance-report`, () =>
         HttpResponse.json({
@@ -1739,7 +1749,7 @@ describe('PipelinesRunsScreen', () => {
   it('shows PermissionNotice, disabledReason explanations, and role-aware Runs empty state for Viewers', async () => {
     const failedRunId = '00000000-0000-4000-800c-000000000888';
     server.use(
-      http.get(`${API_BASE}/runs`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([]))),
       http.get(`${API_BASE}/runs/${failedRunId}`, () =>
         HttpResponse.json({
           id: failedRunId,
@@ -1878,82 +1888,84 @@ describe('PipelinesRunsScreen', () => {
 
     server.use(
       http.get(`${API_BASE}/runs`, () =>
-        HttpResponse.json([
-          {
-            id: runId,
-            pipeline_id: '00000000-0000-4000-8010-000000000001',
-            policy_version_id: '00000000-0000-4000-8009-000000000002',
-            snapshot_id: '00000000-0000-4000-8004-000000000001',
-            status: 'running',
-            read_mode: 'snapshot',
-            partitions: [
-              {
-                id: 'p-1',
-                run_id: runId,
-                partition_id: 'dbo.Patients#0',
-                table_schema: 'dbo',
-                table_name: 'Patients',
-                spec: {},
-                status: 'completed',
-                attempts: 1,
-                max_attempts: 3,
-                lease_owner: null,
-                lease_expires_at: null,
-                checkpoint: null,
-                error_kind: null,
-                error_detail: null,
-                write_manifest: {
+        HttpResponse.json(
+          runListPage([
+            {
+              id: runId,
+              pipeline_id: '00000000-0000-4000-8010-000000000001',
+              policy_version_id: '00000000-0000-4000-8009-000000000002',
+              snapshot_id: '00000000-0000-4000-8004-000000000001',
+              status: 'running',
+              read_mode: 'snapshot',
+              partitions: [
+                {
+                  id: 'p-1',
+                  run_id: runId,
                   partition_id: 'dbo.Patients#0',
-                  rows_in: 12_400,
-                  rows_out: 12_400,
-                  bytes_written: 1_048_576,
-                  artifact_ids: ['p-1'],
+                  table_schema: 'dbo',
+                  table_name: 'Patients',
+                  spec: {},
+                  status: 'completed',
+                  attempts: 1,
+                  max_attempts: 3,
+                  lease_owner: null,
+                  lease_expires_at: null,
+                  checkpoint: null,
+                  error_kind: null,
+                  error_detail: null,
+                  write_manifest: {
+                    partition_id: 'dbo.Patients#0',
+                    rows_in: 12_400,
+                    rows_out: 12_400,
+                    bytes_written: 1_048_576,
+                    artifact_ids: ['p-1'],
+                  },
                 },
-              },
-              {
-                id: 'p-2',
-                run_id: runId,
-                partition_id: 'dbo.Patients#1',
-                table_schema: 'dbo',
-                table_name: 'Patients',
-                spec: {},
-                status: 'leased',
-                attempts: 1,
-                max_attempts: 3,
-                lease_owner: 'worker-01',
-                lease_expires_at: null,
-                checkpoint: null,
-                error_kind: null,
-                error_detail: null,
-                write_manifest: null,
-              },
-              {
-                id: 'p-3',
-                run_id: runId,
-                partition_id: 'dbo.Encounters#0',
-                table_schema: 'dbo',
-                table_name: 'Encounters',
-                spec: {},
-                status: 'pending',
-                attempts: 0,
-                max_attempts: 3,
-                lease_owner: null,
-                lease_expires_at: null,
-                checkpoint: null,
-                error_kind: null,
-                error_detail: null,
-                write_manifest: null,
-              },
-            ],
-            rows_in: 12_400,
-            rows_out: 12_400,
-            bytes_written: 1_048_576,
-            commit_id: null,
-            started_at: '2026-12-08T10:00:00Z',
-            finished_at: null,
-            created_at: '2026-12-08T10:00:00Z',
-          },
-        ]),
+                {
+                  id: 'p-2',
+                  run_id: runId,
+                  partition_id: 'dbo.Patients#1',
+                  table_schema: 'dbo',
+                  table_name: 'Patients',
+                  spec: {},
+                  status: 'leased',
+                  attempts: 1,
+                  max_attempts: 3,
+                  lease_owner: 'worker-01',
+                  lease_expires_at: null,
+                  checkpoint: null,
+                  error_kind: null,
+                  error_detail: null,
+                  write_manifest: null,
+                },
+                {
+                  id: 'p-3',
+                  run_id: runId,
+                  partition_id: 'dbo.Encounters#0',
+                  table_schema: 'dbo',
+                  table_name: 'Encounters',
+                  spec: {},
+                  status: 'pending',
+                  attempts: 0,
+                  max_attempts: 3,
+                  lease_owner: null,
+                  lease_expires_at: null,
+                  checkpoint: null,
+                  error_kind: null,
+                  error_detail: null,
+                  write_manifest: null,
+                },
+              ],
+              rows_in: 12_400,
+              rows_out: 12_400,
+              bytes_written: 1_048_576,
+              commit_id: null,
+              started_at: '2026-12-08T10:00:00Z',
+              finished_at: null,
+              created_at: '2026-12-08T10:00:00Z',
+            },
+          ]),
+        ),
       ),
       http.get(`${API_BASE}/runs/${runId}`, () =>
         HttpResponse.json({
@@ -2160,12 +2172,14 @@ describe('PipelinesRunsScreen', () => {
         const url = new URL(request.url);
         const raw = url.searchParams.get('include_partitions');
         seenIncludePartitionsParams.push(raw);
-        return HttpResponse.json([
-          {
-            ...fullRun,
-            partitions: raw === 'false' ? [] : fullRun.partitions,
-          },
-        ]);
+        return HttpResponse.json(
+          runListPage([
+            {
+              ...fullRun,
+              partitions: raw === 'false' ? [] : fullRun.partitions,
+            },
+          ]),
+        );
       }),
       http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(fullRun)),
     );
@@ -2666,5 +2680,216 @@ describe('PipelinesRunsScreen', () => {
       /snapshot does not belong to connection/i,
     );
     expect(screen.getByRole('dialog', { name: /run with options/i })).toBeInTheDocument();
+  });
+
+  it('filters run history by UTC date range, blocks invalid ranges with an inline alert, and resets filters', async () => {
+    const user = userEvent.setup();
+    const seenQueries: Array<{ from: string | null; to: string | null }> = [];
+    const dec14Run: Run = {
+      id: 'aaaa1111-0000-4000-8011-000000000001',
+      pipeline_id: PIPELINE_CLAIMS,
+      pipeline_name: 'claims-to-iceberg-lake',
+      snapshot_id: null,
+      policy_version_id: '00000000-0000-4000-8009-000000000001',
+      status: 'committed',
+      read_mode: 'selective',
+      partitions_total: 4,
+      partitions_completed: 4,
+      partitions: [],
+      rows_in: 1000,
+      rows_out: 1000,
+      bytes_written: 1024,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-14T02:00:04Z',
+      finished_at: '2026-12-14T02:04:22Z',
+      commit_id: 'commit-1',
+      stage_id: 'stage-1',
+    };
+    const dec05Run: Run = {
+      ...dec14Run,
+      id: 'bbbb2222-0000-4000-8011-000000000002',
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      started_at: '2026-12-05T10:00:00Z',
+      finished_at: '2026-12-05T10:03:00Z',
+    };
+    const allRuns = [dec14Run, dec05Run];
+
+    server.use(
+      http.get(`${API_BASE}/runs`, ({ request }) => {
+        const url = new URL(request.url);
+        const from = url.searchParams.get('from');
+        const to = url.searchParams.get('to');
+        seenQueries.push({ from, to });
+        const fromMs = from ? Date.parse(from) : null;
+        const toMs = to ? Date.parse(to) : null;
+        const filtered = allRuns.filter((r) => {
+          const started = Date.parse(r.started_at);
+          if (fromMs !== null && started < fromMs) return false;
+          if (toMs !== null && started > toMs) return false;
+          return true;
+        });
+        return HttpResponse.json(runListPage(filtered));
+      }),
+      http.get(`${API_BASE}/runs/:id`, ({ params }) => {
+        const found = allRuns.find((r) => r.id === params.id);
+        return found ? HttpResponse.json(found) : undefined;
+      }),
+      http.get(`${API_BASE}/runs/:id/compliance-report`, () =>
+        HttpResponse.json({ error: { code: 'not_found', message: 'none' } }, { status: 404 }),
+      ),
+      http.get(`${API_BASE}/runs/:id/lineage`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const runsTable = await screen.findByRole('table', { name: /run history/i });
+    expect(within(runsTable).getByText('run-aaaa1111')).toBeInTheDocument();
+    expect(within(runsTable).getByText('run-bbbb2222')).toBeInTheDocument();
+
+    const startInput = screen.getByLabelText(/^start date$/i);
+    const endInput = screen.getByLabelText(/^end date$/i);
+    const resetBtn = screen.getByRole('button', { name: /reset filters/i });
+    expect(resetBtn).toBeDisabled();
+
+    // Filter to 2026-12-10 .. 2026-12-15 -> only dec14Run matches.
+    await user.type(startInput, '2026-12-10');
+    await user.type(endInput, '2026-12-15');
+    expect(resetBtn).toBeEnabled();
+
+    await waitFor(() => {
+      expect(within(runsTable).queryByText('run-bbbb2222')).not.toBeInTheDocument();
+    });
+    expect(within(runsTable).getByText('run-aaaa1111')).toBeInTheDocument();
+    expect(seenQueries).toContainEqual({
+      from: '2026-12-10T00:00:00Z',
+      to: '2026-12-15T23:59:59.999Z',
+    });
+
+    // Inverted range (start > end) shows inline alert and does not fire an invalid API request.
+    const callsBeforeInvalid = seenQueries.length;
+    await user.clear(endInput);
+    await user.type(endInput, '2026-12-01');
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /start date must be on or before end date/i,
+    );
+    expect(screen.queryByRole('table', { name: /run history/i })).not.toBeInTheDocument();
+    expect(
+      seenQueries
+        .slice(callsBeforeInvalid)
+        .some((q) => q.from === '2026-12-10T00:00:00Z' && q.to === '2026-12-01T23:59:59.999Z'),
+    ).toBe(false);
+
+    // Reset filters clears date bounds and restores both runs.
+    await user.click(resetBtn);
+    expect(startInput).toHaveValue('');
+    expect(endInput).toHaveValue('');
+    expect(resetBtn).toBeDisabled();
+
+    const restoredTable = await screen.findByRole('table', { name: /run history/i });
+    expect(within(restoredTable).getByText('run-aaaa1111')).toBeInTheDocument();
+    expect(within(restoredTable).getByText('run-bbbb2222')).toBeInTheDocument();
+  });
+
+  it('paginates run history with Previous/Next controls and resets offset when filters change', async () => {
+    const user = userEvent.setup();
+    const seenRequests: Array<{
+      limit: string | null;
+      offset: string | null;
+      status: string | null;
+    }> = [];
+
+    const makeRun = (index: number): Run => ({
+      id: `cccc0000-0000-4000-8011-${String(index).padStart(12, '0')}`,
+      pipeline_id: PIPELINE_CLAIMS,
+      pipeline_name: 'claims-to-iceberg-lake',
+      snapshot_id: null,
+      policy_version_id: '00000000-0000-4000-8009-000000000001',
+      status: 'committed',
+      read_mode: 'selective',
+      partitions_total: 4,
+      partitions_completed: 4,
+      partitions: [],
+      rows_in: 100,
+      rows_out: 100,
+      bytes_written: 512,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-14T02:00:04Z',
+      finished_at: '2026-12-14T02:01:04Z',
+      commit_id: `commit-${index}`,
+      stage_id: `stage-${index}`,
+    });
+
+    const page1Runs = [makeRun(1), makeRun(2)];
+    const page2Runs = [makeRun(51), makeRun(52)];
+
+    server.use(
+      http.get(`${API_BASE}/runs`, ({ request }) => {
+        const url = new URL(request.url);
+        const limit = url.searchParams.get('limit');
+        const offset = url.searchParams.get('offset');
+        const status = url.searchParams.get('status');
+        seenRequests.push({ limit, offset, status });
+        const numericOffset = Number.parseInt(offset ?? '0', 10);
+        if (numericOffset === 0) {
+          return HttpResponse.json({
+            runs: page1Runs,
+            total: 128,
+            limit: 50,
+            offset: 0,
+            has_more: true,
+          });
+        }
+        return HttpResponse.json({
+          runs: page2Runs,
+          total: 128,
+          limit: 50,
+          offset: numericOffset,
+          has_more: numericOffset + 50 < 128,
+        });
+      }),
+      http.get(`${API_BASE}/runs/:id`, ({ params }) => {
+        const found = [...page1Runs, ...page2Runs].find((r) => r.id === params.id);
+        return found ? HttpResponse.json(found) : undefined;
+      }),
+      http.get(`${API_BASE}/runs/:id/compliance-report`, () =>
+        HttpResponse.json({ error: { code: 'not_found', message: 'none' } }, { status: 404 }),
+      ),
+      http.get(`${API_BASE}/runs/:id/lineage`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const paginationNav = await screen.findByRole('navigation', {
+      name: /run history pagination/i,
+    });
+    expect(paginationNav).toHaveTextContent(/Page 1 of 3 · Showing 1–2 of 128 runs/i);
+    const prevBtn = within(paginationNav).getByRole('button', { name: /^previous$/i });
+    const nextBtn = within(paginationNav).getByRole('button', { name: /^next$/i });
+    expect(prevBtn).toBeDisabled();
+    expect(nextBtn).toBeEnabled();
+
+    await user.click(nextBtn);
+    await waitFor(() => {
+      expect(paginationNav).toHaveTextContent(/Page 2 of 3 · Showing 51–52 of 128 runs/i);
+    });
+    expect(prevBtn).toBeEnabled();
+    expect(nextBtn).toBeEnabled();
+
+    // Changing status filter resets offset back to 0.
+    await user.selectOptions(screen.getByLabelText(/filter by status/i), 'committed');
+    await waitFor(() => {
+      expect(paginationNav).toHaveTextContent(/Page 1 of 3/i);
+    });
+    expect(seenRequests.at(-1)).toEqual({ limit: '50', offset: '0', status: 'committed' });
+
+    // Navigate forward then back with Previous.
+    await user.click(nextBtn);
+    await waitFor(() => expect(paginationNav).toHaveTextContent(/Page 2 of 3/i));
+    await user.click(prevBtn);
+    await waitFor(() => expect(paginationNav).toHaveTextContent(/Page 1 of 3/i));
   });
 });

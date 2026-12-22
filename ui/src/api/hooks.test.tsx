@@ -763,7 +763,11 @@ describe('scoped policy mutation invalidations', () => {
       const slim = await apiCall('get', '/runs', {
         query: { pipeline_id: PIPELINE_CLINICAL, include_partitions: false },
       });
-      const slimRun = slim.find((r) => r.id === started.id);
+      expect(slim.total).toBeGreaterThanOrEqual(1);
+      expect(slim.limit).toBe(50);
+      expect(slim.offset).toBe(0);
+      expect(slim.has_more).toBe(false);
+      const slimRun = slim.runs.find((r) => r.id === started.id);
       expect(slimRun).toBeDefined();
       expect(slimRun?.partitions).toEqual([]);
       expect(slimRun?.partitions_total).toBe(4);
@@ -772,7 +776,7 @@ describe('scoped policy mutation invalidations', () => {
       const defaultList = await apiCall('get', '/runs', {
         query: { pipeline_id: PIPELINE_CLINICAL },
       });
-      const defaultRun = defaultList.find((r) => r.id === started.id);
+      const defaultRun = defaultList.runs.find((r) => r.id === started.id);
       expect(defaultRun?.partitions).toHaveLength(4);
       expect(defaultRun?.partitions_total).toBe(4);
       expect(defaultRun?.partitions_completed).toBe(0);
@@ -780,10 +784,23 @@ describe('scoped policy mutation invalidations', () => {
       const explicitTrue = await apiCall('get', '/runs', {
         query: { pipeline_id: PIPELINE_CLINICAL, include_partitions: true },
       });
-      const trueRun = explicitTrue.find((r) => r.id === started.id);
+      const trueRun = explicitTrue.runs.find((r) => r.id === started.id);
       expect(trueRun?.partitions).toHaveLength(4);
       expect(trueRun?.partitions_total).toBe(4);
       expect(trueRun?.partitions_completed).toBe(0);
+
+      const futureFiltered = await apiCall('get', '/runs', {
+        query: { from: '2099-01-01T00:00:00Z' },
+      });
+      expect(futureFiltered.runs).toEqual([]);
+      expect(futureFiltered.total).toBe(0);
+      expect(futureFiltered.has_more).toBe(false);
+
+      await expect(
+        apiCall('get', '/runs', {
+          query: { from: '2026-12-15T00:00:00Z', to: '2026-12-01T00:00:00Z' },
+        }),
+      ).rejects.toThrow(/from/);
     } finally {
       setBearerToken(null);
     }

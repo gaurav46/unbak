@@ -55,11 +55,12 @@ use crate::models::{
     ProbeStepStatus, ReportProbeProgressRequest, ResetPasswordRequest, ResolveSchemaChangeRequest,
     RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
     RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
-    RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SinkRecord, SourceSnapshot, StartRunRequest, TestConnectionRequest, TestSinkRequest,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    RunListResponse, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
+    SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
+    TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSecretRequest,
     UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::notifications::{
@@ -2658,13 +2659,15 @@ struct RunListQuery {
     limit: Option<usize>,
     offset: Option<usize>,
     include_partitions: Option<bool>,
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
 }
 
 async fn list_runs(
     user: AuthUser,
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<RunListQuery>,
-) -> Result<Json<Vec<Run>>> {
+) -> Result<Json<RunListResponse>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(
         state
@@ -2675,6 +2678,8 @@ async fn list_runs(
                 limit: query.limit,
                 offset: query.offset,
                 include_partitions: query.include_partitions,
+                from: query.from,
+                to: query.to,
             })
             .await?,
     ))

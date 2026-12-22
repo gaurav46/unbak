@@ -983,57 +983,86 @@ fn build_paths() -> Value {
         "/api/pipelines/{id}/runs",
         json!({ "post": op("startRun", "runs", "Start a pipeline run and emit deterministic partitions (runs:execute)", true, json!([id_param.clone()]), Some(req_body("StartRunRequest")), "201", ref_schema("Run")) }),
     );
-    add(
-        "/api/runs",
-        json!({
-            "get": op(
-                "listRuns",
-                "runs",
-                "List historical and active pipeline runs sorted newest first with optional filters",
-                true,
-                json!([
-                    {
-                        "name": "pipeline_id",
-                        "in": "query",
-                        "required": false,
-                        "description": "Filter runs to a specific pipeline UUID",
-                        "schema": { "type": "string", "format": "uuid" }
-                    },
-                    {
-                        "name": "status",
-                        "in": "query",
-                        "required": false,
-                        "description": "Filter runs by execution status",
-                        "schema": ref_schema("RunStatus")
-                    },
-                    {
-                        "name": "limit",
-                        "in": "query",
-                        "required": false,
-                        "description": "Maximum number of runs to return (default 50, max 500)",
-                        "schema": { "type": "integer", "minimum": 1, "maximum": 500 }
-                    },
-                    {
-                        "name": "offset",
-                        "in": "query",
-                        "required": false,
-                        "description": "Zero-based starting offset into the newest-first run history (default 0)",
-                        "schema": { "type": "integer", "minimum": 0 }
-                    },
-                    {
-                        "name": "include_partitions",
-                        "in": "query",
-                        "required": false,
-                        "description": "Whether to hydrate full RunPartition rows on each returned run (default true). Pass false to return empty partitions arrays alongside partitions_total and partitions_completed.",
-                        "schema": { "type": "boolean", "default": true }
-                    }
-                ]),
-                None,
-                "200",
-                json!({ "type": "array", "items": ref_schema("Run") })
-            )
-        }),
+    let mut list_runs_op = op(
+        "listRuns",
+        "runs",
+        "List historical and active pipeline runs sorted newest first with optional filters and pagination metadata",
+        true,
+        json!([
+            {
+                "name": "pipeline_id",
+                "in": "query",
+                "required": false,
+                "description": "Filter runs to a specific pipeline UUID",
+                "schema": { "type": "string", "format": "uuid" }
+            },
+            {
+                "name": "status",
+                "in": "query",
+                "required": false,
+                "description": "Filter runs by execution status",
+                "schema": ref_schema("RunStatus")
+            },
+            {
+                "name": "limit",
+                "in": "query",
+                "required": false,
+                "description": "Maximum number of runs to return (default 50, max 500)",
+                "schema": { "type": "integer", "minimum": 1, "maximum": 500 }
+            },
+            {
+                "name": "offset",
+                "in": "query",
+                "required": false,
+                "description": "Zero-based starting offset into the newest-first run history (default 0)",
+                "schema": { "type": "integer", "minimum": 0 }
+            },
+            {
+                "name": "include_partitions",
+                "in": "query",
+                "required": false,
+                "description": "Whether to hydrate full RunPartition rows on each returned run (default true). Pass false to return empty partitions arrays alongside partitions_total and partitions_completed.",
+                "schema": { "type": "boolean", "default": true }
+            },
+            {
+                "name": "from",
+                "in": "query",
+                "required": false,
+                "description": "Inclusive lower bound UTC timestamp on started_at (RFC 3339)",
+                "schema": { "type": "string", "format": "date-time" }
+            },
+            {
+                "name": "to",
+                "in": "query",
+                "required": false,
+                "description": "Inclusive upper bound UTC timestamp on started_at (RFC 3339)",
+                "schema": { "type": "string", "format": "date-time" }
+            }
+        ]),
+        None,
+        "200",
+        ref_schema("RunListResponse"),
     );
+    if let Some(responses) = list_runs_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "400".to_owned(),
+            json!({
+                "description": "Invalid query parameter or date range (from > to)",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
+        responses.insert(
+            "422".to_owned(),
+            json!({
+                "description": "Malformed query parameter (invalid UUID, RFC 3339 timestamp, boolean, or integer)",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
+    }
+    add("/api/runs", json!({ "get": list_runs_op }));
     add(
         "/api/runs/{id}",
         json!({ "get": op("getRun", "runs", "Get run status and partition progress", true, json!([id_param.clone()]), None, "200", ref_schema("Run")) }),
@@ -3402,6 +3431,20 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "RunListResponse",
+        json!({
+            "type": "object",
+            "required": ["runs", "total", "limit", "offset", "has_more"],
+            "properties": {
+                "runs": { "type": "array", "items": ref_schema("Run") },
+                "total": { "type": "integer", "minimum": 0 },
+                "limit": { "type": "integer", "minimum": 1 },
+                "offset": { "type": "integer", "minimum": 0 },
+                "has_more": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
         "AuditListResponse",
         json!({
             "type": "object",
@@ -3964,6 +4007,19 @@ mod tests {
                 .is_some_and(|d| d.contains("unbak_pqt_")),
             "bearerAuth description must reference the unbak_pqt_ prefix"
         );
+
+        let runs_required: Vec<&str> = schemas["RunListResponse"]["required"]
+            .as_array()
+            .expect("RunListResponse.required array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for field in ["runs", "total", "limit", "offset", "has_more"] {
+            assert!(
+                runs_required.contains(&field),
+                "RunListResponse.required missing {field}"
+            );
+        }
 
         let audit_required: Vec<&str> = schemas["AuditListResponse"]["required"]
             .as_array()

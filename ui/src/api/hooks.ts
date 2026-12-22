@@ -876,6 +876,8 @@ export interface RunListFilters {
   limit?: number;
   offset?: number;
   include_partitions?: boolean;
+  from?: string;
+  to?: string;
 }
 
 export function useStartRun() {
@@ -922,13 +924,15 @@ export function useRuns(filters: RunListFilters = {}, options?: { enabled?: bool
           limit: filters.limit,
           offset: filters.offset,
           include_partitions: filters.include_partitions,
+          from: filters.from,
+          to: filters.to,
         },
         signal,
       }),
     refetchInterval:
       connectionState === 'connected'
         ? false
-        : (query) => (query.state.data?.some(isRunActive) ? runPollIntervalMs : false),
+        : (query) => (query.state.data?.runs.some(isRunActive) ? runPollIntervalMs : false),
   });
 }
 
