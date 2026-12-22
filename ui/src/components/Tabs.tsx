@@ -7,6 +7,8 @@ export interface TabItem<T extends string> {
   badge?: ReactNode;
 }
 
+export type TabsVariant = 'pills' | 'segmented';
+
 export interface TabsProps<T extends string> {
   tabs: readonly TabItem<T>[];
   activeTab: T;
@@ -14,10 +16,24 @@ export interface TabsProps<T extends string> {
   ariaLabel: string;
   renderPanel: (tabId: T) => ReactNode;
   renderHeader?: (tabList: ReactNode) => ReactNode;
+  variant?: TabsVariant;
   className?: string;
   tabListClassName?: string;
   panelClassName?: string;
 }
+
+const DEFAULT_CONTAINER_CLASSES: Record<TabsVariant, string> = {
+  pills: 'space-y-5',
+  segmented: 'space-y-2.5',
+};
+
+const DEFAULT_TABLIST_CLASSES: Record<TabsVariant, string> = {
+  pills: 'flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2',
+  segmented: 'inline-flex rounded-lg border border-slate-200 bg-slate-100/90 p-0.5',
+};
+
+const ACTIVE_PANEL_FOCUS_CLASS =
+  'focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600';
 
 export function Tabs<T extends string>({
   tabs,
@@ -26,8 +42,9 @@ export function Tabs<T extends string>({
   ariaLabel,
   renderPanel,
   renderHeader,
-  className = 'space-y-5',
-  tabListClassName = 'flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2',
+  variant = 'pills',
+  className,
+  tabListClassName,
   panelClassName,
 }: TabsProps<T>) {
   const baseId = useId();
@@ -38,6 +55,11 @@ export function Tabs<T extends string>({
   }
 
   const resolvedActiveTab: T = tabs.some((t) => t.id === activeTab) ? activeTab : tabs[0]!.id;
+  const resolvedClassName = className ?? DEFAULT_CONTAINER_CLASSES[variant];
+  const resolvedTabListClassName = tabListClassName ?? DEFAULT_TABLIST_CLASSES[variant];
+  const resolvedPanelClassName = panelClassName
+    ? `${ACTIVE_PANEL_FOCUS_CLASS} ${panelClassName}`
+    : ACTIVE_PANEL_FOCUS_CLASS;
 
   const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
     let nextIndex: number;
@@ -68,11 +90,23 @@ export function Tabs<T extends string>({
   };
 
   const tabList = (
-    <div role="tablist" aria-label={ariaLabel} className={tabListClassName}>
+    <div role="tablist" aria-label={ariaLabel} className={resolvedTabListClassName}>
       {tabs.map((tab, index) => {
         const selected = tab.id === resolvedActiveTab;
         const tabId = `${baseId}-tab-${tab.id}`;
         const panelId = `${baseId}-panel-${tab.id}`;
+        const tabButtonClassName =
+          variant === 'segmented'
+            ? `inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-semibold transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600 ${
+                selected
+                  ? 'bg-white text-indigo-700 shadow-xs ring-1 ring-slate-200/80'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`
+            : `inline-flex items-center gap-1.5 min-h-11 sm:min-h-9 rounded-full px-4 py-1.5 text-sm font-semibold transition-colors ${
+                selected
+                  ? 'bg-indigo-600 text-white'
+                  : 'bg-white border border-outline text-slate-700 hover:bg-slate-50'
+              }`;
         return (
           <button
             key={tab.id}
@@ -91,11 +125,7 @@ export function Tabs<T extends string>({
             tabIndex={selected ? 0 : -1}
             onClick={() => onTabChange(tab.id)}
             onKeyDown={(event) => handleKeyDown(event, index)}
-            className={`inline-flex items-center gap-1.5 min-h-11 sm:min-h-9 rounded-full px-4 py-1.5 text-sm font-semibold transition-colors ${
-              selected
-                ? 'bg-indigo-600 text-white'
-                : 'bg-white border border-outline text-slate-700 hover:bg-slate-50'
-            }`}
+            className={tabButtonClassName}
           >
             {tab.icon}
             {tab.label}
@@ -107,7 +137,7 @@ export function Tabs<T extends string>({
   );
 
   return (
-    <div className={className}>
+    <div className={resolvedClassName}>
       {renderHeader ? renderHeader(tabList) : tabList}
 
       <div>
@@ -125,7 +155,7 @@ export function Tabs<T extends string>({
               role="tabpanel"
               aria-labelledby={tabId}
               tabIndex={0}
-              className={panelClassName}
+              className={resolvedPanelClassName}
             >
               {renderPanel(tab.id)}
             </div>

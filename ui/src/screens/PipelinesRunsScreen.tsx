@@ -1878,7 +1878,7 @@ function serializeScheduleTimezone(mode: ScheduleMode, timezone: string): string
   return !trimmed || trimmed === 'UTC' ? null : trimmed;
 }
 
-const SCHEDULE_MODE_TABS: readonly { id: ScheduleMode; label: string }[] = [
+const SCHEDULE_MODE_TABS: readonly TabItem<ScheduleMode>[] = [
   { id: 'manual', label: 'Manual' },
   { id: 'scheduled', label: 'Scheduled' },
   { id: 'cron', label: 'Cron' },
@@ -1921,135 +1921,123 @@ function ScheduleEditorFields({
 
   return (
     <div className="space-y-2.5">
-      <div className="space-y-1">
-        <span className="block font-medium text-slate-700">Schedule type</span>
-        <div
-          role="tablist"
-          aria-label="Schedule type"
-          className="inline-flex rounded-lg border border-slate-200 bg-slate-100/90 p-0.5"
-        >
-          {SCHEDULE_MODE_TABS.map((tab) => {
-            const active = mode === tab.id;
+      <Tabs
+        variant="segmented"
+        tabs={SCHEDULE_MODE_TABS}
+        activeTab={mode}
+        onTabChange={handleSelectMode}
+        ariaLabel="Schedule type"
+        renderHeader={(tabList) => (
+          <div className="space-y-1">
+            <span className="block font-medium text-slate-700">Schedule type</span>
+            {tabList}
+          </div>
+        )}
+        renderPanel={(tabId) => {
+          if (tabId === 'manual') {
+            return <p className="text-slate-500">Manual-only execution (no scheduled runs).</p>;
+          }
+
+          if (tabId === 'scheduled') {
             return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => handleSelectMode(tab.id)}
-                className={`rounded-md px-3 py-1 text-xs font-semibold transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600 ${
-                  active
-                    ? 'bg-white text-indigo-700 shadow-xs ring-1 ring-slate-200/80'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {tab.label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="block space-y-1">
+                    <span className="font-medium text-slate-700">Interval preset</span>
+                    <Select
+                      value={selectedPreset?.cron ?? DEFAULT_PRESET_CRON}
+                      onChange={(e) => onCronChange(e.target.value)}
+                      className="w-full rounded-md px-2.5 py-1.5 text-xs"
+                    >
+                      {SCHEDULE_INTERVAL_PRESETS.map((preset) => (
+                        <option key={preset.id} value={preset.cron}>
+                          {preset.label}
+                        </option>
+                      ))}
+                    </Select>
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="font-medium text-slate-700">Time zone</span>
+                    <Select
+                      value={timezone}
+                      onChange={(e) => onTimezoneChange(e.target.value)}
+                      className="w-full rounded-md px-2.5 py-1.5 text-xs"
+                    >
+                      {tzOptions.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </Select>
+                  </label>
+                </div>
 
-      {mode === 'manual' && (
-        <p className="text-slate-500">Manual-only execution (no scheduled runs).</p>
-      )}
-
-      {mode === 'scheduled' && (
-        <div className="space-y-2.5">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <label className="block space-y-1">
-              <span className="font-medium text-slate-700">Interval preset</span>
-              <Select
-                value={selectedPreset?.cron ?? DEFAULT_PRESET_CRON}
-                onChange={(e) => onCronChange(e.target.value)}
-                className="w-full rounded-md px-2.5 py-1.5 text-xs"
-              >
-                {SCHEDULE_INTERVAL_PRESETS.map((preset) => (
-                  <option key={preset.id} value={preset.cron}>
-                    {preset.label}
-                  </option>
-                ))}
-              </Select>
-            </label>
-            <label className="block space-y-1">
-              <span className="font-medium text-slate-700">Time zone</span>
-              <Select
-                value={timezone}
-                onChange={(e) => onTimezoneChange(e.target.value)}
-                className="w-full rounded-md px-2.5 py-1.5 text-xs"
-              >
-                {tzOptions.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </Select>
-            </label>
-          </div>
-
-          <div
-            role="group"
-            aria-label="Quick interval presets"
-            className="flex flex-wrap items-center gap-1.5"
-          >
-            {QUICK_PICK_PRESETS.map((preset) => {
-              const active = trimmedCron === preset.cron;
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  aria-pressed={active}
-                  title={preset.label}
-                  onClick={() => onCronChange(preset.cron)}
-                  className={`rounded-full border px-2.5 py-0.5 text-[11px] transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600 ${
-                    active
-                      ? 'border-primary bg-indigo-50 font-semibold text-indigo-800'
-                      : 'border-outline bg-white font-medium text-slate-600 hover:border-primary hover:text-slate-900'
-                  }`}
+                <div
+                  role="group"
+                  aria-label="Quick interval presets"
+                  className="flex flex-wrap items-center gap-1.5"
                 >
-                  {preset.shortLabel}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
+                  {QUICK_PICK_PRESETS.map((preset) => {
+                    const active = trimmedCron === preset.cron;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        aria-pressed={active}
+                        title={preset.label}
+                        onClick={() => onCronChange(preset.cron)}
+                        className={`rounded-full border px-2.5 py-0.5 text-[11px] transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600 ${
+                          active
+                            ? 'border-primary bg-indigo-50 font-semibold text-indigo-800'
+                            : 'border-outline bg-white font-medium text-slate-600 hover:border-primary hover:text-slate-900'
+                        }`}
+                      >
+                        {preset.shortLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          }
 
-      {mode === 'cron' && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <FormField
-            id={cronFieldId}
-            label="Cron expression (5-field)"
-            error={cronError}
-            errorLive="polite"
-            labelClassName="font-medium text-slate-700"
-          >
-            {(fieldProps) => (
-              <TextInput
-                {...fieldProps}
-                value={cron}
-                onChange={(e) => onCronChange(e.target.value)}
-                placeholder="0 2 * * *"
-                className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
-              />
-            )}
-          </FormField>
-          <label className="block space-y-1">
-            <span className="font-medium text-slate-700">Time zone</span>
-            <Select
-              value={timezone}
-              onChange={(e) => onTimezoneChange(e.target.value)}
-              className="w-full rounded-md px-2.5 py-1.5 text-xs"
-            >
-              {tzOptions.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </Select>
-          </label>
-        </div>
-      )}
+          return (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <FormField
+                id={cronFieldId}
+                label="Cron expression (5-field)"
+                error={cronError}
+                errorLive="polite"
+                labelClassName="font-medium text-slate-700"
+              >
+                {(fieldProps) => (
+                  <TextInput
+                    {...fieldProps}
+                    value={cron}
+                    onChange={(e) => onCronChange(e.target.value)}
+                    placeholder="0 2 * * *"
+                    className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+                  />
+                )}
+              </FormField>
+              <label className="block space-y-1">
+                <span className="font-medium text-slate-700">Time zone</span>
+                <Select
+                  value={timezone}
+                  onChange={(e) => onTimezoneChange(e.target.value)}
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs"
+                >
+                  {tzOptions.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </Select>
+              </label>
+            </div>
+          );
+        }}
+      />
 
       {mode !== 'manual' &&
         (validation ? (
