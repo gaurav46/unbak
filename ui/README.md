@@ -77,13 +77,13 @@ npm run build         # Production bundle in ui/dist/ (including bundled SharedW
 npm run test:e2e      # 15 Playwright E2E suites (66 tests) in e2e/ (a11y-navigation.spec.ts, catalog-a11y.spec.ts, contrast.spec.ts, focus-scroll-padding.spec.ts, governance-flows.spec.ts, modal-focus-trap.spec.ts, realtime-sync.spec.ts, responsive.spec.ts, review-focus-status.spec.ts, router-and-drafts.spec.ts, scrollable-region-a11y.spec.ts, self-service-password-logout.spec.ts, smoke.spec.ts, text-spacing.spec.ts, user-management-pqc.spec.ts)
 ```
 
-Against a running server instead of the mocks (Vite proxies `/api` including WebSocket upgrades via `ws: true`):
+Against a running server instead of the mocks (Vite proxies `/api` including WebSocket upgrades via `changeOrigin: true` and `ws: true` in `ui/vite.config.ts`). Because `changeOrigin: true` rewrites the `Host` header to the proxy target while preserving the browser's `Origin` header (`http://localhost:5173`), start `unbak-server` with `--cors-origin http://localhost:5173` or proxied `/api/events/ws` upgrades are rejected with HTTP 403:
 
 ```bash
 VITE_USE_MOCKS=false VITE_API_PROXY_TARGET=http://localhost:8080 npm run dev
 ```
 
-The compose `ui` profile (`docker compose -f deploy/docker-compose.yml --profile app --profile ui up`) sets both variables.
+The compose `ui` profile (`docker compose -f deploy/docker-compose.yml --profile app --profile ui up`) sets both variables, but `deploy/docker-compose.yml` currently starts `unbak-server` without `--cors-origin`, so proxied `/api/events/ws` WebSocket upgrades return HTTP 403 today.
 
 ## Security & Governance Invariants
 

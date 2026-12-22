@@ -142,7 +142,7 @@ Create throwaway bootstrap admin and approver passwords in files (never pass pas
 mkdir -p .dev-secrets && openssl rand -base64 18 > .dev-secrets/admin-password && chmod 0600 .dev-secrets/admin-password && openssl rand -base64 18 > .dev-secrets/approver-password && chmod 0600 .dev-secrets/approver-password
 ```
 
-`.dev-secrets/` is git-ignored. Start the server with both `Bootstrap Administrator` and `Bootstrap Approver` provisioned for four-eyes policy approval:
+`.dev-secrets/` is git-ignored. Start the server with both `Bootstrap Administrator` and `Bootstrap Approver` provisioned for four-eyes policy approval (`--cors-origin http://localhost:5173` is required when proxying the Vite dev server because `ui/vite.config.ts` sets `changeOrigin: true` and `ws: true`, rewriting `Host` while preserving the browser's `Origin` header on `/api/events/ws` upgrades):
 
 ```bash
 RUST_LOG=unbak_server=info cargo run -p unbak-server -- --bind 127.0.0.1:8080 --bootstrap-admin-user admin --bootstrap-admin-password-file .dev-secrets/admin-password --bootstrap-approver-user approver --bootstrap-approver-password-file .dev-secrets/approver-password --cors-origin http://localhost:5173
@@ -248,7 +248,10 @@ on the browser Web Crypto API (`crypto.subtle`); if Vite is running on a remote 
 port with `ssh -L 5173:localhost:5173 <host>` and open <http://localhost:5173>, or terminate TLS in
 front of the console. To use a running `unbak-server` instead,
 turn the mocks off. Vite proxies `/api` (including WebSocket upgrades to `/api/events/ws`) to
-`VITE_API_PROXY_TARGET` (default `http://localhost:8080`):
+`VITE_API_PROXY_TARGET` (default `http://localhost:8080`) with `changeOrigin: true` and `ws: true`
+in `ui/vite.config.ts`. Because `changeOrigin: true` rewrites `Host` to the target while keeping
+the browser's `Origin` (`http://localhost:5173`), start `unbak-server` with
+`--cors-origin http://localhost:5173` (as in §5.2) or `/api/events/ws` upgrades return HTTP 403:
 
 ```bash
 VITE_USE_MOCKS=false VITE_API_PROXY_TARGET=http://127.0.0.1:8080 npm run dev
@@ -307,7 +310,10 @@ worker its bearer token and a copy of the KEK, so there is no token to create by
 runs the built binary as a non-root user with a read-only filesystem and no capabilities. The UI
 is on <http://localhost:5173> (for remote hosts, use HTTPS or forward the port with
 `ssh -L 5173:localhost:5173 <host>` and open <http://localhost:5173>, since browsers disable
-`crypto.subtle` on non-localhost HTTP).
+`crypto.subtle` on non-localhost HTTP). Note that `deploy/docker-compose.yml` currently starts
+`unbak-server` without `--cors-origin` while `ui` proxies `/api` with `changeOrigin: true` to
+`http://unbak-server:8080`, so proxied `/api/events/ws` WebSocket upgrades return HTTP 403 today
+(unlike the native §5.2 command, which passes `--cors-origin http://localhost:5173`).
 
 The server keeps its state in memory, so a restart logs the worker out and the worker exits. After
 changing Rust code, or when the worker has stopped, rebuild and restart the app services, which
