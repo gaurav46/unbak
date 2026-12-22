@@ -32,8 +32,8 @@ use unbak_server::models::{
     ProbeJobTargetKind, ProbeStepResult, ProbeStepStatus,
 };
 use unbak_server::probes::{
-    ProbePolicy, finalize_response_with_meta, parse_http_host_port, validate_probe_hostname,
-    validate_probe_ip,
+    ProbePolicy, finalize_response_with_meta, parse_http_host_port, ssrf_rejection_hint,
+    validate_probe_hostname_classified, validate_probe_ip_classified,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -649,41 +649,63 @@ async fn execute_stage_two(
 // SSRF & Local Path Confinement
 // ---------------------------------------------------------------------------
 
+struct ResolveError {
+    message: String,
+    hint: String,
+}
+
 async fn resolve_and_validate(
     host: &str,
     port: u16,
     policy: ProbePolicy,
-) -> std::result::Result<SocketAddr, String> {
-    validate_probe_hostname(host, policy)
-        .map_err(|reason| format!("Target `{host}:{port}` is blocked by SSRF policy ({reason})"))?;
+) -> std::result::Result<SocketAddr, ResolveError> {
+    validate_probe_hostname_classified(host, policy).map_err(|rej| ResolveError {
+        message: format!(
+            "Target `{host}:{port}` is blocked by SSRF policy ({})",
+            rej.reason
+        ),
+        hint: ssrf_rejection_hint(rej.kind),
+    })?;
 
     if let Ok(ip) = host
         .trim_matches(|c| c == '[' || c == ']')
         .parse::<IpAddr>()
     {
-        validate_probe_ip(ip, policy).map_err(|reason| {
-            format!("Target `{host}:{port}` is blocked by SSRF policy ({reason})")
+        validate_probe_ip_classified(ip, policy).map_err(|rej| ResolveError {
+            message: format!(
+                "Target `{host}:{port}` is blocked by SSRF policy ({})",
+                rej.reason
+            ),
+            hint: ssrf_rejection_hint(rej.kind),
         })?;
         return Ok(SocketAddr::new(ip, port));
     }
 
     let addrs: Vec<SocketAddr> = lookup_host((host, port))
         .await
-        .map_err(|err| {
-            format!(
+        .map_err(|err| ResolveError {
+            message: format!(
                 "DNS resolution failed for `{host}`: {}",
                 sanitize_error(&err.to_string())
-            )
+            ),
+            hint: "Verify the target hostname and DNS resolution from the worker.".to_owned(),
         })?
         .collect();
 
     if addrs.is_empty() {
-        return Err(format!("DNS resolution returned no addresses for `{host}`"));
+        return Err(ResolveError {
+            message: format!("DNS resolution returned no addresses for `{host}`"),
+            hint: "Verify the target hostname and DNS resolution from the worker.".to_owned(),
+        });
     }
 
     for addr in &addrs {
-        validate_probe_ip(addr.ip(), policy).map_err(|reason| {
-            format!("Resolved IP for `{host}` is blocked by SSRF policy ({reason})")
+        validate_probe_ip_classified(addr.ip(), policy).map_err(|rej| ResolveError {
+            message: format!(
+                "Resolved IP for `{host}` is blocked by SSRF policy ({})",
+                rej.reason
+            ),
+            hint: ssrf_rejection_hint(rej.kind),
         })?;
     }
 
@@ -1044,10 +1066,8 @@ async fn probe_postgres_auth(
                 step: ProbeStepResult {
                     name: "TLS & Credentials".to_owned(),
                     status: ProbeStepStatus::Fatal,
-                    message: err,
-                    hint: Some(
-                        "Verify the PostgreSQL hostname and worker SSRF network policy.".to_owned(),
-                    ),
+                    message: err.message,
+                    hint: Some(err.hint),
                     latency_ms: Some(elapsed_ms(started)),
                 },
                 pg_session: None,
@@ -1997,12 +2017,7 @@ async fn probe_object_store_list(
         })?;
         let addr = resolve_and_validate(&host, port, runtime.probe_policy)
             .await
-            .map_err(|e| {
-                (
-                    e,
-                    "Verify endpoint host and worker SSRF network policy.".to_owned(),
-                )
-            })?;
+            .map_err(|err| (err.message, err.hint))?;
         let client = runtime
             .build_http_client(&host, addr)
             .map_err(|e| (e, "Check TLS/HTTP configuration.".to_owned()))?;
@@ -2085,12 +2100,7 @@ async fn probe_object_store_list(
         })?;
         let addr = resolve_and_validate(&host, port, runtime.probe_policy)
             .await
-            .map_err(|e| {
-                (
-                    e,
-                    "Verify endpoint host and worker SSRF network policy.".to_owned(),
-                )
-            })?;
+            .map_err(|err| (err.message, err.hint))?;
         let client = runtime
             .build_http_client(&host, addr)
             .map_err(|e| (e, "Check TLS/HTTP configuration.".to_owned()))?;
@@ -2174,12 +2184,7 @@ async fn probe_object_store_list(
         })?;
         let addr = resolve_and_validate(&host, port, runtime.probe_policy)
             .await
-            .map_err(|e| {
-                (
-                    e,
-                    "Verify endpoint host and worker SSRF network policy.".to_owned(),
-                )
-            })?;
+            .map_err(|err| (err.message, err.hint))?;
         let client = runtime
             .build_http_client(&host, addr)
             .map_err(|e| (e, "Check TLS/HTTP configuration.".to_owned()))?;
@@ -2273,8 +2278,8 @@ async fn probe_clickhouse_auth(
             return ProbeStepResult {
                 name: "TLS & Credentials".to_owned(),
                 status: ProbeStepStatus::Fatal,
-                message: err,
-                hint: Some("Verify the ClickHouse host and worker SSRF policy.".to_owned()),
+                message: err.message,
+                hint: Some(err.hint),
                 latency_ms: Some(elapsed_ms(started)),
             };
         }
@@ -2386,8 +2391,8 @@ async fn probe_clickhouse_database(
             return ProbeStepResult {
                 name: "Target Database".to_owned(),
                 status: ProbeStepStatus::Fatal,
-                message: err,
-                hint: None,
+                message: err.message,
+                hint: Some(err.hint),
                 latency_ms: Some(elapsed_ms(started)),
             };
         }
@@ -2537,8 +2542,8 @@ async fn probe_iceberg_catalog(
                 return ProbeStepResult {
                     name: "TLS & Credentials".to_owned(),
                     status: ProbeStepStatus::Fatal,
-                    message: err,
-                    hint: Some("Verify Iceberg catalog host and worker SSRF policy.".to_owned()),
+                    message: err.message,
+                    hint: Some(err.hint),
                     latency_ms: Some(elapsed_ms(started)),
                 };
             }
@@ -2793,8 +2798,8 @@ async fn probe_iceberg_warehouse_write(
             return ProbeStepResult {
                 name: "Warehouse Write Access".to_owned(),
                 status: ProbeStepStatus::Fatal,
-                message: err,
-                hint: Some("Verify Iceberg warehouse host and worker SSRF policy.".to_owned()),
+                message: err.message,
+                hint: Some(err.hint),
                 latency_ms: Some(elapsed_ms(started)),
             };
         }

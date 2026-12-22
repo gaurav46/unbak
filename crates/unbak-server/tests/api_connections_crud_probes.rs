@@ -1050,8 +1050,11 @@ async fn probes_reject_ssrf_targets_and_do_not_leak_local_filesystem_existence()
             .and_then(|s| s.hint.as_deref())
             .expect("private network rejection must include a hint");
         assert!(
-            hint.contains("--probe-allow-private-networks"),
-            "expected --probe-allow-private-networks in hint for `{private_host}`, got: {hint}"
+            hint.contains("--probe-allow-private-networks")
+                && hint.contains("--allow-private-probe-networks")
+                && hint.contains("probes.allowPrivateNetworks=true")
+                && hint.to_ascii_lowercase().contains("compose"),
+            "expected server/worker private-network flags + Helm/Compose guidance in hint for `{private_host}`, got: {hint}"
         );
     }
 
@@ -1078,12 +1081,41 @@ async fn probes_reject_ssrf_targets_and_do_not_leak_local_filesystem_existence()
             .expect("loopback rejection must include a hint");
         assert!(
             hint.to_ascii_lowercase().contains("loopback")
-                && hint.to_ascii_lowercase().contains("compose"),
-            "expected loopback + Compose service hostname hint for `{loopback_host}`, got: {hint}"
+                && hint.to_ascii_lowercase().contains("compose")
+                && hint.to_ascii_lowercase().contains("helm")
+                && hint.contains("--probe-allow-loopback")
+                && hint.contains("--allow-loopback-probes"),
+            "expected deployment-neutral loopback remediation hint for `{loopback_host}`, got: {hint}"
         );
         assert!(
             !hint.contains("--probe-allow-private-networks"),
             "loopback hint must not suggest --probe-allow-private-networks for `{loopback_host}`, got: {hint}"
+        );
+    }
+
+    // Verify allow_loopback opt-in allows loopback targets while still blocking private networks
+    // and unconditionally blocking link-local / cloud metadata addresses.
+    let loopback_ok = ProbePolicy {
+        allow_private_networks: false,
+        allow_loopback: true,
+    };
+    for allowed_loopback in ["127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"] {
+        assert!(
+            unbak_server::probes::validate_probe_hostname(allowed_loopback, loopback_ok).is_ok(),
+            "expected `{allowed_loopback}` allowed when allow_loopback=true"
+        );
+    }
+    for still_blocked in [
+        "169.254.169.254",
+        "fd00:ec2::254",
+        "metadata.google.internal",
+        "fe80::1",
+        "10.0.0.1",
+        "192.168.1.1",
+    ] {
+        assert!(
+            unbak_server::probes::validate_probe_hostname(still_blocked, loopback_ok).is_err(),
+            "expected `{still_blocked}` blocked when only allow_loopback=true"
         );
     }
 

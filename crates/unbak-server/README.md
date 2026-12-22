@@ -272,20 +272,25 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     authenticated data-plane probes and report status via `/api/worker/probes/lease`,
     `/api/worker/probes/{job_id}/progress`, `/api/worker/probes/{job_id}/complete`, and
     `/api/worker/probes/{job_id}/fail` (`runs:execute`).
-  - **Control-plane SSRF policy (`probes::ProbePolicy` & `--probe-allow-private-networks`):**
+  - **Control-plane SSRF policy (`probes::ProbePolicy`, `--probe-allow-private-networks`, & dev-only `--probe-allow-loopback`):**
     unconditionally blocks cloud metadata (`169.254.169.254`/`fd00:ec2::254`), link-local,
-    loopback, unspecified, multicast, broadcast, reserved, and IPv4-mapped/compatible IPv6
-    equivalents; blocks RFC 1918, CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`) by default
-    unless `--probe-allow-private-networks` is set. On `unbak-server`,
-    `--probe-allow-private-networks` governs control-plane pre-flight hostname checks and outbound
-    notification webhooks; live data-plane probe egress is enforced independently on `unbak-worker`.
+    unspecified, multicast, broadcast, reserved, and IPv4-mapped/compatible IPv6 equivalents; blocks
+    loopback (`127.0.0.0/8`, `::1`, `localhost`) by default unless dev-only `--probe-allow-loopback`
+    is set; and blocks RFC 1918, CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`) by default
+    unless `--probe-allow-private-networks` is set. On `unbak-server`, these flags govern
+    control-plane pre-flight hostname checks and outbound notification webhooks; live data-plane
+    probe egress is enforced independently on `unbak-worker`.
     Pre-flight rejections classify the blocked target via `probes::SsrfBlockKind` to emit targeted
-    operator remediation hints:
-    - `PrivateNetwork`: advises starting `unbak-server` with `--probe-allow-private-networks` to
-      probe private RFC 1918, CGNAT, or IPv6 ULA addresses.
-    - `Loopback`: explains that probing control-plane loopback addresses is blocked by security
-      policy and advises using Docker Compose container service hostnames (for example, `postgres`,
-      `clickhouse`, or `minio`) instead of `localhost` or `127.0.0.1`.
+    deployment-neutral operator remediation hints:
+    - `PrivateNetwork`: advises starting `unbak-server` with `--probe-allow-private-networks` and
+      enabling private-network probes on `unbak-worker` (or setting
+      `probes.allowPrivateNetworks=true` in Helm) to probe private RFC 1918, CGNAT, or IPv6 ULA
+      addresses.
+    - `Loopback`: explains that probing loopback addresses (`localhost`, `127.0.0.0/8`, `::1`) is
+      blocked by security policy and advises starting `unbak-server` with `--probe-allow-loopback`
+      (and enabling loopback probes on `unbak-worker`) for native local development (dev-only),
+      using container service hostnames (`postgres`, `clickhouse`, `minio`) in Docker Compose, or
+      targeting a ClusterIP Service / VPC address in Helm.
     - `AlwaysBlocked`: explains that probing link-local, cloud metadata, and reserved addresses is
       unconditionally blocked by control-plane security policy.
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so

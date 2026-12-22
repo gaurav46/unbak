@@ -230,7 +230,8 @@ services:
       - "67108864"
       - --allowed-backup-dir
       - /var/lib/unbak/backups
-      # `--allow-private-probe-networks` is intentionally omitted by default so live worker probes to RFC 1918 private networks stay blocked unless operators explicitly enable it.
+      # DEV-ONLY: allow worker-side live probes to target bundled RFC 1918 Compose services (postgres, clickhouse, minio).
+      - --allow-private-probe-networks
     stop_signal: SIGINT
     environment:
       RUST_LOG: ${RUST_LOG:-unbak_worker=info}
