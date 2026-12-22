@@ -91,4 +91,39 @@ describe('ScrollableRegion', () => {
     await user.tab();
     expect(region).toHaveFocus();
   });
+
+  it('applies scrollPaddingLeft and scrollPaddingTop inline styles and preserves caller style keys', () => {
+    const { rerender } = render(
+      <ScrollableRegion
+        ariaLabel="Virtualized column catalog grid"
+        axis="both"
+        scrollPaddingTop={56}
+        scrollPaddingLeft={232}
+        style={{ maxHeight: '460px' }}
+      >
+        <div>Grid</div>
+      </ScrollableRegion>,
+    );
+
+    const region = screen.getByRole('region', { name: 'Virtualized column catalog grid' });
+    expect(region.style.scrollPaddingTop).toBe('56px');
+    expect(region.style.scrollPaddingLeft).toBe('232px');
+    expect(region.style.maxHeight).toBe('460px');
+
+    rerender(
+      <ScrollableRegion
+        ariaLabel="Virtualized column catalog grid"
+        axis="both"
+        scrollPaddingTop="3.5rem"
+        scrollPaddingLeft={232}
+        style={{ scrollPaddingLeft: '18rem', maxWidth: '100%' }}
+      >
+        <div>Grid</div>
+      </ScrollableRegion>,
+    );
+
+    expect(region.style.scrollPaddingTop).toBe('3.5rem');
+    expect(region.style.scrollPaddingLeft).toBe('18rem');
+    expect(region.style.maxWidth).toBe('100%');
+  });
 });

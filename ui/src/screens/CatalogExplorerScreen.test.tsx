@@ -382,6 +382,9 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
       'bg-white',
       'group-hover:bg-slate-50',
     );
+
+    const columnGrid = screen.getByTestId('virtualized-column-grid');
+    expect(Number.parseFloat(columnGrid.style.scrollPaddingLeft)).toBeGreaterThanOrEqual(222);
   });
 
   it('links ClassificationBadge to Classification Queue filtered to the selected column', async () => {
