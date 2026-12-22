@@ -1823,7 +1823,6 @@ function PolicyVersionEditor({
                 <History className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
                 <span className="sr-only">Policy version</span>
                 <Select
-                  aria-label="Policy version"
                   value={String(isViewingHistory ? selectedVersionNumber : policy.latest_version)}
                   onChange={(e) => {
                     const next = Number(e.target.value);

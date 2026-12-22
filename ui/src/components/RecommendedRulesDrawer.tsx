@@ -353,24 +353,26 @@ function RecommendedRulesDrawerContent({
                       ({group.column_count} {group.column_count === 1 ? 'column' : 'columns'})
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    aria-expanded={isExpanded}
-                    aria-label={`${isExpanded ? 'Collapse' : 'Expand'} ${group.label} group`}
-                    onClick={() => toggleGroupExpanded(group.label)}
-                    className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
-                  >
+                  <div className="flex shrink-0 items-center gap-1.5">
                     {!isExpanded && (
                       <span className="rounded-full bg-slate-200 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-800">
                         {group.recommended_action}
                       </span>
                     )}
-                    {isExpanded ? (
-                      <ChevronUp className="h-4 w-4" aria-hidden="true" />
-                    ) : (
-                      <ChevronDown className="h-4 w-4" aria-hidden="true" />
-                    )}
-                  </button>
+                    <button
+                      type="button"
+                      aria-expanded={isExpanded}
+                      aria-label={`${isExpanded ? 'Collapse' : 'Expand'} ${group.label} group`}
+                      onClick={() => toggleGroupExpanded(group.label)}
+                      className="inline-flex items-center justify-center rounded-md px-2 py-1 text-xs text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
+                    >
+                      {isExpanded ? (
+                        <ChevronUp className="h-4 w-4" aria-hidden="true" />
+                      ) : (
+                        <ChevronDown className="h-4 w-4" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
                 </div>
 
                 {isExpanded && (

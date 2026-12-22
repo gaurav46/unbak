@@ -88,7 +88,11 @@ describe('SubsettingPanel', () => {
       />,
     );
 
-    await user.click(screen.getByLabelText('Enable FK-graph percentage subsetting'));
+    const toggle = screen.getByLabelText('Enable percentage subsetting');
+    expect(toggle).toHaveAccessibleName('Enable percentage subsetting');
+    expect(toggle).not.toHaveAttribute('aria-label');
+
+    await user.click(toggle);
     expect(onChange).toHaveBeenCalledTimes(1);
     const created = onChange.mock.calls[0]?.[0] as PolicySubsettingConfig;
     expect(created.target_table).toBe('Patients');
@@ -103,6 +107,23 @@ describe('SubsettingPanel', () => {
         onChange={onChange}
       />,
     );
+
+    const targetSelect = screen.getByRole('combobox', { name: 'Target root table' });
+    expect(targetSelect).not.toHaveAttribute('aria-label');
+
+    const sampleInput = screen.getByRole('spinbutton', { name: 'Sample percentage (1–100%)' });
+    expect(sampleInput).not.toHaveAttribute('aria-label');
+
+    const seedInput = screen.getByRole('textbox', { name: 'Deterministic seed ref' });
+    expect(seedInput).not.toHaveAttribute('aria-label');
+
+    const lookupSelect = screen.getByRole('combobox', { name: 'Upstream lookup tables' });
+    expect(lookupSelect).not.toHaveAttribute('aria-label');
+
+    const predicateInput = screen.getByRole('textbox', {
+      name: 'Optional root filter predicate (applied before sampling)',
+    });
+    expect(predicateInput).not.toHaveAttribute('aria-label');
 
     const preview = screen.getByTestId('fk-cascade-preview');
     expect(preview).toHaveTextContent('Wave 1');

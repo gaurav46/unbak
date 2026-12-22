@@ -64,6 +64,12 @@ export default defineConfig(
           message:
             'Use <ScrollableRegion axis="x" ariaLabel="..."> from src/components/ScrollableRegion.tsx instead of raw overflow-x-auto so keyboard users can focus and scroll overflowing content (WCAG 2.2 SC 2.1.1).',
         },
+        {
+          selector:
+            'JSXElement[openingElement.name.name="label"] JSXOpeningElement[name.name=/^(TextInput|Select|TextArea|Checkbox)$/] > JSXAttribute[name.name="aria-label"]',
+          message:
+            'Do not set aria-label on TextInput, Select, TextArea, or Checkbox inside <label>; let the visible <label> text compute the accessible name and use FormField/aria-describedby for extra context (WCAG 2.2 SC 2.5.3).',
+        },
       ],
     },
   },

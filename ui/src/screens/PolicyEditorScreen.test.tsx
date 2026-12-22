@@ -171,7 +171,7 @@ describe('PolicyEditorScreen', () => {
     // Edit tokenization key name via Transform & Preset drawer and verify summary pill updates.
     await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
     const presetDrawer = screen.getByRole('dialog', { name: /transform & preset/i });
-    const keyInput = within(presetDrawer).getByLabelText(/transform key name/i);
+    const keyInput = within(presetDrawer).getByLabelText(/^key name$/i);
     await user.clear(keyInput);
     await user.type(keyInput, 'custom-mrn-key');
     expect(keyInput).toHaveValue('custom-mrn-key');
@@ -304,7 +304,7 @@ describe('PolicyEditorScreen', () => {
     await screen.findByText('v3');
     await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
     const presetDrawer = screen.getByRole('dialog', { name: /transform & preset/i });
-    const keySelect = await within(presetDrawer).findByLabelText(/transform key name/i);
+    const keySelect = await within(presetDrawer).findByLabelText(/^key name$/i);
     expect(keySelect.tagName).toBe('SELECT');
     await within(keySelect).findByRole('option', { name: /patient-token-key \(v1\)/i });
     await within(keySelect).findByRole('option', { name: /member-token-key \(v2\)/i });
@@ -870,7 +870,7 @@ describe('PolicyEditorScreen', () => {
     await user.selectOptions(screen.getByLabelText('Action for mrn'), 'tokenize');
     await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
     const paramDrawer = screen.getByRole('dialog', { name: /transform & preset/i });
-    const keyInput = within(paramDrawer).getByLabelText(/transform key name/i);
+    const keyInput = within(paramDrawer).getByLabelText(/^key name$/i);
     await user.clear(keyInput);
     await user.type(keyInput, 'alternate-mrn-key');
     await waitFor(() => {
@@ -2050,7 +2050,9 @@ describe('PolicyEditorScreen', () => {
     await user.selectOptions(presetSelect, '00000000-0000-0000-0000-000000000301');
 
     expect(within(drawer).getByLabelText(/max shift days/i)).toHaveValue(90);
-    expect(within(drawer).getByLabelText(/generalize age over 89/i)).toBeChecked();
+    expect(
+      within(drawer).getByLabelText(/generalize age > 89 \(hipaa safe harbor\)/i),
+    ).toBeChecked();
     expect(
       screen.getByRole('button', { name: /configure parameters for date_of_birth/i }),
     ).toHaveTextContent('±90d · Age > 89');
@@ -2067,7 +2069,7 @@ describe('PolicyEditorScreen', () => {
     const saveForm = within(drawer).getByTestId('preset-save-form');
     await user.type(within(saveForm).getByLabelText(/preset name/i), 'Clinical DOB 45d');
     await user.type(
-      within(saveForm).getByLabelText(/preset description/i),
+      within(saveForm).getByLabelText(/description \(optional\)/i),
       'Tighter 45-day clinical shift',
     );
     await user.click(within(saveForm).getByRole('button', { name: /create preset/i }));
