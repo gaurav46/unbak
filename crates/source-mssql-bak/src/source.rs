@@ -2203,6 +2203,50 @@ struct SelectiveV2Plan {
     combined_peak: usize,
 }
 
+#[derive(Clone, Copy)]
+struct V2PlanLobBudget {
+    cache_bytes: usize,
+    persistent_bytes: usize,
+    scratch_bytes: usize,
+    scratch_overflow_ctx: &'static str,
+    batch_reserve_overflow_ctx: &'static str,
+}
+
+fn finalize_selective_v2_plan(
+    plan: SelectedChunksPlan,
+    lob: V2PlanLobBudget,
+    ctx: &DecodeContext,
+) -> BakResult<SelectiveV2Plan> {
+    let base_held = plan
+        .total_uncomp
+        .checked_add(lob.persistent_bytes)
+        .and_then(|v| v.checked_add(lob.scratch_bytes))
+        .ok_or(BakError::Overflow {
+            context: lob.scratch_overflow_ctx,
+        })?;
+    let batch_reserve_bytes = compute_batch_reserve_bytes(
+        plan.total_uncomp,
+        ctx.target_batch_bytes,
+        &ctx.budget,
+        base_held,
+    );
+    let keep_after_decomp =
+        base_held
+            .checked_add(batch_reserve_bytes)
+            .ok_or(BakError::Overflow {
+                context: lob.batch_reserve_overflow_ctx,
+            })?;
+    let combined_peak = plan.peak_bytes()?.max(keep_after_decomp);
+    Ok(SelectiveV2Plan {
+        plan,
+        lob_cache_bytes: lob.cache_bytes,
+        lob_persistent_bytes: lob.persistent_bytes,
+        lob_scratch_bytes: lob.scratch_bytes,
+        batch_reserve_bytes,
+        combined_peak,
+    })
+}
+
 fn build_selective_v2_plan(
     meta: &CachedBackupMetadata,
     data_chunks: &[usize],
@@ -2229,34 +2273,17 @@ fn build_selective_v2_plan(
         .capacity()
         .saturating_sub(plan.total_uncomp.saturating_add(lob_persistent_bytes));
     let lob_scratch_bytes = desired_lob_scratch.min(post_decomp_headroom / 2);
-    let base_held = plan
-        .total_uncomp
-        .checked_add(lob_persistent_bytes)
-        .and_then(|v| v.checked_add(lob_scratch_bytes))
-        .ok_or(BakError::Overflow {
-            context: "selective_v2_lob_scratch",
-        })?;
-    let batch_reserve_bytes = compute_batch_reserve_bytes(
-        plan.total_uncomp,
-        ctx.target_batch_bytes,
-        &ctx.budget,
-        base_held,
-    );
-    let keep_after_decomp =
-        base_held
-            .checked_add(batch_reserve_bytes)
-            .ok_or(BakError::Overflow {
-                context: "selective_v2_batch_reserve",
-            })?;
-    let combined_peak = plan.peak_bytes()?.max(keep_after_decomp);
-    Ok(SelectiveV2Plan {
+    finalize_selective_v2_plan(
         plan,
-        lob_cache_bytes,
-        lob_persistent_bytes,
-        lob_scratch_bytes,
-        batch_reserve_bytes,
-        combined_peak,
-    })
+        V2PlanLobBudget {
+            cache_bytes: lob_cache_bytes,
+            persistent_bytes: lob_persistent_bytes,
+            scratch_bytes: lob_scratch_bytes,
+            scratch_overflow_ctx: "selective_v2_lob_scratch",
+            batch_reserve_overflow_ctx: "selective_v2_batch_reserve",
+        },
+        ctx,
+    )
 }
 
 fn build_sample_v2_plan(
@@ -2272,33 +2299,63 @@ fn build_sample_v2_plan(
         .min(ctx.max_lob_bytes);
     let lob_scratch_bytes =
         desired_lob_scratch.min(ctx.budget.capacity().saturating_sub(plan.total_uncomp));
-    let base_held = plan
-        .total_uncomp
-        .checked_add(lob_scratch_bytes)
-        .ok_or(BakError::Overflow {
-            context: "sample_v2_lob_scratch",
-        })?;
-    let batch_reserve_bytes = compute_batch_reserve_bytes(
-        plan.total_uncomp,
-        ctx.target_batch_bytes,
-        &ctx.budget,
-        base_held,
-    );
-    let keep_after_decomp =
-        base_held
-            .checked_add(batch_reserve_bytes)
-            .ok_or(BakError::Overflow {
-                context: "sample_v2_batch_reserve",
-            })?;
-    let combined_peak = plan.peak_bytes()?.max(keep_after_decomp);
-    Ok(SelectiveV2Plan {
+    finalize_selective_v2_plan(
         plan,
-        lob_cache_bytes: 0,
-        lob_persistent_bytes: 0,
-        lob_scratch_bytes,
-        batch_reserve_bytes,
-        combined_peak,
-    })
+        V2PlanLobBudget {
+            cache_bytes: 0,
+            persistent_bytes: 0,
+            scratch_bytes: lob_scratch_bytes,
+            scratch_overflow_ctx: "sample_v2_lob_scratch",
+            batch_reserve_overflow_ctx: "sample_v2_batch_reserve",
+        },
+        ctx,
+    )
+}
+
+fn acquire_and_decompress_v2_plan(
+    reader: &BakReader,
+    container: &BakContainer,
+    plan: &SelectiveV2Plan,
+    ctx: &DecodeContext,
+    keep_permit_overflow_ctx: &'static str,
+) -> BakResult<(SelectiveV2Window, SelectiveReadStats)> {
+    let mut combined_permit = ctx
+        .rt_handle
+        .block_on(
+            ctx.budget
+                .acquire_cancellable(plan.combined_peak, &ctx.cancel),
+        )
+        .map_err(BakError::Core)?;
+    let (runs, stats) = decompress_selected_chunks_with_permit(
+        reader,
+        container,
+        &plan.plan,
+        Some(&mut combined_permit),
+        Some(&ctx.cancel),
+    )?;
+    let keep_permit = plan
+        .lob_persistent_bytes
+        .checked_add(plan.lob_scratch_bytes)
+        .and_then(|v| v.checked_add(plan.batch_reserve_bytes))
+        .ok_or(BakError::Overflow {
+            context: keep_permit_overflow_ctx,
+        })?;
+    if combined_permit.bytes() > keep_permit {
+        combined_permit.release(combined_permit.bytes() - keep_permit)?;
+    }
+    let lob_persistent_permit = combined_permit.split(plan.lob_persistent_bytes)?;
+    let batch_reserve = combined_permit.split(plan.batch_reserve_bytes)?;
+    let lob_scratch_permit = combined_permit;
+    Ok((
+        SelectiveV2Window {
+            runs,
+            lob_cache_bytes: plan.lob_cache_bytes,
+            lob_persistent_permit,
+            lob_scratch_permit,
+            batch_reserve,
+        },
+        stats,
+    ))
 }
 
 struct SelectiveV2Source<'a> {
@@ -2389,42 +2446,15 @@ impl<'a> SelectiveV2Source<'a> {
         let Some(plan) = self.plan.as_ref() else {
             return Ok(None);
         };
-        let mut combined_permit = ctx
-            .rt_handle
-            .block_on(
-                ctx.budget
-                    .acquire_cancellable(plan.combined_peak, &ctx.cancel),
-            )
-            .map_err(BakError::Core)?;
-        let (runs, stats) = decompress_selected_chunks_with_permit(
+        let (window, stats) = acquire_and_decompress_v2_plan(
             self.reader,
             &self.meta.container,
-            &plan.plan,
-            Some(&mut combined_permit),
-            Some(&ctx.cancel),
+            plan,
+            ctx,
+            "selective_v2_keep_permit",
         )?;
-        let keep_permit = plan
-            .lob_persistent_bytes
-            .checked_add(plan.lob_scratch_bytes)
-            .and_then(|v| v.checked_add(plan.batch_reserve_bytes))
-            .ok_or(BakError::Overflow {
-                context: "selective_v2_keep_permit",
-            })?;
-        if combined_permit.bytes() > keep_permit {
-            combined_permit.release(combined_permit.bytes() - keep_permit)?;
-        }
-        let lob_persistent_permit = combined_permit.split(plan.lob_persistent_bytes)?;
-        let batch_reserve = combined_permit.split(plan.batch_reserve_bytes)?;
-        let lob_scratch_permit = combined_permit;
-        let lob_cache_bytes = plan.lob_cache_bytes;
         self.last_stats = stats;
-        Ok(Some(SelectiveV2Window {
-            runs,
-            lob_cache_bytes,
-            lob_persistent_permit,
-            lob_scratch_permit,
-            batch_reserve,
-        }))
+        Ok(Some(window))
     }
 }
 
@@ -2865,35 +2895,17 @@ impl<'a> SampleIndexedV2Source<'a> {
     ) -> BakResult<(Vec<DecompressedChunkRun>, BudgetPermit, BudgetPermit)> {
         let plan = self.build_window_plan(data_chunks, ctx)?;
         // Acquire working + LOB scratch + batch_reserve permits atomically at 0 held bytes.
-        let mut combined_permit = ctx
-            .rt_handle
-            .block_on(
-                ctx.budget
-                    .acquire_cancellable(plan.combined_peak, &ctx.cancel),
-            )
-            .map_err(BakError::Core)?;
-        let (runs, stats) = decompress_selected_chunks_with_permit(
+        let (window, stats) = acquire_and_decompress_v2_plan(
             self.reader,
             &self.meta.container,
-            &plan.plan,
-            Some(&mut combined_permit),
-            Some(&ctx.cancel),
+            &plan,
+            ctx,
+            "sample_v2_keep_permit",
         )?;
-        let keep_permit = plan
-            .lob_scratch_bytes
-            .checked_add(plan.batch_reserve_bytes)
-            .ok_or(BakError::Overflow {
-                context: "sample_v2_keep_permit",
-            })?;
-        if combined_permit.bytes() > keep_permit {
-            let excess = combined_permit.bytes() - keep_permit;
-            combined_permit.release(excess)?;
-        }
-        let batch_reserve = combined_permit.split(plan.batch_reserve_bytes)?;
         self.chunks_decompressed = self
             .chunks_decompressed
             .saturating_add(stats.chunks_decompressed);
-        Ok((runs, combined_permit, batch_reserve))
+        Ok((window.runs, window.lob_scratch_permit, window.batch_reserve))
     }
 
     fn reset_window_lob_state(&mut self) {
@@ -3317,6 +3329,65 @@ fn narrow_active_v2_window(
     Ok(true)
 }
 
+struct StreamingLobPermitConfig<'a, 'b> {
+    reader: &'a BakReader,
+    meta: &'a CachedBackupMetadata,
+    allowed_lob_aus: &'b Arc<HashSet<u64>>,
+    lob_cache_bytes: usize,
+    max_lob_uncomp: usize,
+    overflow_ctx: &'static str,
+}
+
+fn acquire_streaming_window_permit<'a>(
+    lob_resolver: &mut Option<LazyLobResolver<'a>>,
+    lob_stats: &mut LazyLobStats,
+    cfg: &StreamingLobPermitConfig<'a, '_>,
+    window_bytes: usize,
+    ctx: &DecodeContext,
+) -> BakResult<BudgetPermit> {
+    if cfg.lob_cache_bytes == 0 {
+        return ctx
+            .rt_handle
+            .block_on(ctx.budget.acquire_cancellable(window_bytes, &ctx.cancel))
+            .map_err(BakError::Core);
+    }
+    let fast_permit = if lob_resolver.is_some() {
+        ctx.budget
+            .try_acquire(window_bytes)
+            .map_err(BakError::Core)?
+    } else {
+        None
+    };
+    if let Some(p) = fast_permit {
+        return Ok(p);
+    }
+    // Release held LOB permits before waiting so we never hold-and-wait.
+    if let Some(resolver) = lob_resolver.take() {
+        lob_stats.accumulate(resolver.stats());
+    }
+    let combined_bytes =
+        cfg.lob_cache_bytes
+            .checked_add(window_bytes)
+            .ok_or(BakError::Overflow {
+                context: cfg.overflow_ctx,
+            })?;
+    let mut combined = ctx
+        .rt_handle
+        .block_on(ctx.budget.acquire_cancellable(combined_bytes, &ctx.cancel))
+        .map_err(BakError::Core)?;
+    let lob_permit = combined.split(cfg.lob_cache_bytes)?;
+    *lob_resolver = Some(LazyLobResolver::new(
+        cfg.reader,
+        cfg.meta,
+        Arc::clone(cfg.allowed_lob_aus),
+        ctx.cancel.clone(),
+        cfg.lob_cache_bytes,
+        cfg.max_lob_uncomp,
+        lob_permit,
+    ));
+    Ok(combined)
+}
+
 /// Streaming range-read decoder for `MSSQLBAK` v2 backups: reads and decompresses ONLY chunks in
 /// `[start_block..end_block)` (plus any boundary-straddling trailing chunk) in bounded chunk
 /// windows that fit inside `budget`, resolving off-row LOB pages lazily via a bounded LRU cache.
@@ -3474,43 +3545,21 @@ impl<'a> StreamingV2Source<'a> {
         if let Some(resolver) = self.lob_resolver.as_mut() {
             resolver.clear_decomp_scratch();
         }
-        if self.lob_cache_bytes == 0 {
-            return ctx
-                .rt_handle
-                .block_on(ctx.budget.acquire_cancellable(win_peak, &ctx.cancel))
-                .map_err(BakError::Core);
-        }
-        let fast_permit = if self.lob_resolver.is_some() {
-            ctx.budget.try_acquire(win_peak).map_err(BakError::Core)?
-        } else {
-            None
+        let cfg = StreamingLobPermitConfig {
+            reader: self.reader,
+            meta: self.meta,
+            allowed_lob_aus: &self.allowed_lob_aus,
+            lob_cache_bytes: self.lob_cache_bytes,
+            max_lob_uncomp: self.max_uncomp,
+            overflow_ctx: "streaming_lob_plus_window",
         };
-        if let Some(p) = fast_permit {
-            return Ok(p);
-        }
-        // Release held LOB permits before waiting so we never hold-and-wait.
-        self.release_persistent_permits();
-        let combined_bytes =
-            self.lob_cache_bytes
-                .checked_add(win_peak)
-                .ok_or(BakError::Overflow {
-                    context: "streaming_lob_plus_window",
-                })?;
-        let mut combined = ctx
-            .rt_handle
-            .block_on(ctx.budget.acquire_cancellable(combined_bytes, &ctx.cancel))
-            .map_err(BakError::Core)?;
-        let lob_permit = combined.split(self.lob_cache_bytes)?;
-        self.lob_resolver = Some(LazyLobResolver::new(
-            self.reader,
-            self.meta,
-            Arc::clone(&self.allowed_lob_aus),
-            ctx.cancel.clone(),
-            self.lob_cache_bytes,
-            self.max_uncomp,
-            lob_permit,
-        ));
-        Ok(combined)
+        acquire_streaming_window_permit(
+            &mut self.lob_resolver,
+            &mut self.lob_stats,
+            &cfg,
+            win_peak,
+            ctx,
+        )
     }
 
     fn decompress_active_window(
@@ -3826,44 +3875,21 @@ impl<'a> StreamingUncompressedSource<'a> {
         win_and_scratch: usize,
         ctx: &DecodeContext,
     ) -> BakResult<BudgetPermit> {
-        if self.lob_cache_bytes == 0 {
-            return ctx
-                .rt_handle
-                .block_on(ctx.budget.acquire_cancellable(win_and_scratch, &ctx.cancel))
-                .map_err(BakError::Core);
-        }
-        let fast_permit = if self.lob_resolver.is_some() {
-            ctx.budget
-                .try_acquire(win_and_scratch)
-                .map_err(BakError::Core)?
-        } else {
-            None
+        let cfg = StreamingLobPermitConfig {
+            reader: self.reader,
+            meta: self.meta,
+            allowed_lob_aus: &self.allowed_lob_aus,
+            lob_cache_bytes: self.lob_cache_bytes,
+            max_lob_uncomp: MAX_TOTAL_UNCOMPRESSED_BYTES,
+            overflow_ctx: "streaming_uncompressed_lob_plus_win",
         };
-        if let Some(p) = fast_permit {
-            return Ok(p);
-        }
-        self.release_persistent_permits();
-        let combined_bytes =
-            self.lob_cache_bytes
-                .checked_add(win_and_scratch)
-                .ok_or(BakError::Overflow {
-                    context: "streaming_uncompressed_lob_plus_win",
-                })?;
-        let mut combined = ctx
-            .rt_handle
-            .block_on(ctx.budget.acquire_cancellable(combined_bytes, &ctx.cancel))
-            .map_err(BakError::Core)?;
-        let lp = combined.split(self.lob_cache_bytes)?;
-        self.lob_resolver = Some(LazyLobResolver::new(
-            self.reader,
-            self.meta,
-            Arc::clone(&self.allowed_lob_aus),
-            ctx.cancel.clone(),
-            self.lob_cache_bytes,
-            MAX_TOTAL_UNCOMPRESSED_BYTES,
-            lp,
-        ));
-        Ok(combined)
+        acquire_streaming_window_permit(
+            &mut self.lob_resolver,
+            &mut self.lob_stats,
+            &cfg,
+            win_and_scratch,
+            ctx,
+        )
     }
 
     fn advance_span_by_bytes(

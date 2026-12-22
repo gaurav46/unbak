@@ -3,7 +3,7 @@ import { MinusCircle, PlusCircle, RefreshCw } from 'lucide-react';
 import type { ChangeType, PolicyDiffEntry } from '../lib/policyDiff';
 import { ScrollableRegion } from './ScrollableRegion';
 
-export function DiffBadge({ changeType }: { changeType: ChangeType }) {
+function DiffBadge({ changeType }: { changeType: ChangeType }) {
   if (changeType === 'added') {
     return (
       <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">

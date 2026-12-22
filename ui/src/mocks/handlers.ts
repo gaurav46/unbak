@@ -1661,18 +1661,6 @@ function ensureMockRunLogs(run: Run): {
   return buf;
 }
 
-/** Test helper to override retained logs and truncation flags for a mock run. */
-export function seedMockRunLogs(
-  runId: string,
-  buf: { entries: RunLogEntry[]; truncated?: boolean; droppedCount?: number },
-): void {
-  state.runLogs.set(runId, {
-    entries: buf.entries.map((e) => ({ ...e })),
-    truncated: buf.truncated ?? false,
-    droppedCount: buf.droppedCount ?? 0,
-  });
-}
-
 function resolveMockActor(userId: string): {
   displayName: string | null;
   username: string | null;

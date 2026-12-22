@@ -554,4 +554,65 @@ describe('Schema drift ledger UI', () => {
     });
     expect(submittedIds).toHaveLength(4);
   });
+
+  it('sets scope="col" on all table headers and restores focus across bulk and inline row triage', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText('preferred_pronouns')).toBeInTheDocument();
+
+    // Requirement 1: all 7 <th> headers render scope="col".
+    const tableRegion = screen.getByRole('region', { name: /schema changes table/i });
+    const headers = within(tableRegion).getAllByRole('columnheader');
+    expect(headers).toHaveLength(7);
+    for (const header of headers) {
+      expect(header).toHaveAttribute('scope', 'col');
+    }
+
+    // Requirement 2: clearing bulk selection restores focus to select-all checkbox (not document.body).
+    const selectAll = screen.getByLabelText(/select all schema changes/i);
+    await user.click(selectAll);
+    const bulkBar = screen.getByTestId('bulk-triage-bar');
+    await user.click(within(bulkBar).getByRole('button', { name: /^clear$/i }));
+    expect(screen.queryByTestId('bulk-triage-bar')).not.toBeInTheDocument();
+    expect(selectAll).toHaveFocus();
+
+    // Requirement 3: opening inline row triage moves focus to note input; Cancel restores focus to trigger.
+    const pronounsRow = screen.getByText('preferred_pronouns').closest('tr')!;
+    await user.click(within(pronounsRow).getByRole('button', { name: /^acknowledge$/i }));
+    const noteInput = within(pronounsRow).getByLabelText(
+      /acknowledgement note for preferred_pronouns/i,
+    );
+    expect(noteInput).toHaveFocus();
+
+    await user.click(within(pronounsRow).getByRole('button', { name: /^cancel$/i }));
+    expect(within(pronounsRow).getByRole('button', { name: /^acknowledge$/i })).toHaveFocus();
+
+    // Confirming inline row triage restores focus to a connected control and never drops to document.body.
+    await user.click(within(pronounsRow).getByRole('button', { name: /^acknowledge$/i }));
+    expect(
+      within(pronounsRow).getByLabelText(/acknowledgement note for preferred_pronouns/i),
+    ).toHaveFocus();
+    await user.click(within(pronounsRow).getByRole('button', { name: /^confirm$/i }));
+    await waitFor(() => {
+      expect(
+        within(pronounsRow).queryByLabelText(/acknowledgement note for preferred_pronouns/i),
+      ).not.toBeInTheDocument();
+    });
+    expect(document.activeElement).not.toBe(document.body);
+    expect(within(pronounsRow).getByRole('button', { name: /^mark resolved$/i })).toHaveFocus();
+
+    // Completing bulk resolve for all remaining triageable rows falls back to #main-content when select-all disables.
+    await user.click(selectAll);
+    const bulkBarAfter = screen.getByTestId('bulk-triage-bar');
+    await user.click(within(bulkBarAfter).getByRole('button', { name: /^mark resolved \(4\)$/i }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('bulk-triage-bar')).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(document.activeElement).not.toBe(document.body);
+    });
+    expect([selectAll, document.getElementById('main-content')]).toContain(document.activeElement);
+  });
 });

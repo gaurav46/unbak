@@ -1,4 +1,5 @@
-import { render, screen } from '@testing-library/react';
+import { useState } from 'react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { CatalogTable, PolicySubsettingConfig, PolicyTableRule } from '../api/types';
@@ -112,5 +113,106 @@ describe('SubsettingPanel', () => {
     expect(preview).toHaveTextContent('Downstream FK');
     expect(preview).toHaveTextContent('dbo.AuditLogs');
     expect(preview).toHaveTextContent('Truncate (0 rows)');
+  });
+
+  it('exposes fk-cascade-preview as a named region, keeps Break edge buttons outside role="alert", and restores focus when breaking a cycle', async () => {
+    const user = userEvent.setup();
+    const cyclicCatalog: CatalogTable[] = [
+      {
+        id: 'c1',
+        schema_name: 'dbo',
+        table_name: 'Orders',
+        description: null,
+        estimated_rows: 1000,
+        estimated_bytes: 10000,
+        primary_key: ['order_id'],
+        foreign_keys: [
+          {
+            constraint_name: 'FK_Orders_Invoices',
+            columns: ['invoice_id'],
+            referenced_schema: 'dbo',
+            referenced_table: 'Invoices',
+            referenced_columns: ['invoice_id'],
+          },
+        ],
+        columns: [],
+      },
+      {
+        id: 'c2',
+        schema_name: 'dbo',
+        table_name: 'Invoices',
+        description: null,
+        estimated_rows: 1000,
+        estimated_bytes: 10000,
+        primary_key: ['invoice_id'],
+        foreign_keys: [
+          {
+            constraint_name: 'FK_Invoices_Orders',
+            columns: ['order_id'],
+            referenced_schema: 'dbo',
+            referenced_table: 'Orders',
+            referenced_columns: ['order_id'],
+          },
+        ],
+        columns: [],
+      },
+    ];
+    const cyclicTables: PolicyTableRule[] = [
+      {
+        schema_name: 'dbo',
+        table_name: 'Orders',
+        mode: 'de_identify',
+        columns: [{ column: 'order_id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+      {
+        schema_name: 'dbo',
+        table_name: 'Invoices',
+        mode: 'de_identify',
+        columns: [{ column: 'invoice_id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+    ];
+
+    function StatefulSubsettingHarness() {
+      const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
+        target_schema: 'dbo',
+        target_table: 'Orders',
+        sample_percent: 10,
+        root_predicate: null,
+        seed_ref: 'lower-env-seed-v1',
+        lookup_mode: 'full',
+        cycle_break_edges: [],
+      });
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <SubsettingPanel
+            tables={cyclicTables}
+            catalogTables={cyclicCatalog}
+            subsetting={subsetting}
+            editable={true}
+            onChange={setSubsetting}
+          />
+        </main>
+      );
+    }
+
+    render(<StatefulSubsettingHarness />);
+
+    const previewRegion = screen.getByRole('region', { name: 'Foreign-key cascade preview' });
+    expect(previewRegion).toHaveAttribute('data-testid', 'fk-cascade-preview');
+
+    const alert = within(previewRegion).getByRole('alert');
+    expect(alert).toHaveTextContent(/cycle/i);
+    expect(within(alert).queryByRole('button')).not.toBeInTheDocument();
+
+    const breakBtn = within(previewRegion).getByRole('button', {
+      name: /break edge: dbo\.orders \(FK_Orders_Invoices\)/i,
+    });
+    await user.click(breakBtn);
+
+    expect(within(previewRegion).queryByRole('alert')).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(screen.getByLabelText('Target root table')).toHaveFocus();
   });
 });

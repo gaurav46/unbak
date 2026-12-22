@@ -903,3 +903,54 @@ test.describe('Schema drift UI contrast in Light and Dark themes', () => {
     });
   }
 });
+
+async function scrollOverflowingTablesHorizontally(page: Page): Promise<number> {
+  return page.evaluate(() => {
+    let scrolledCount = 0;
+    const seen = new Set<Element>();
+    for (const table of document.querySelectorAll('table')) {
+      let cur: HTMLElement | null = table.parentElement;
+      while (cur && cur !== document.body) {
+        if (!seen.has(cur) && cur.scrollWidth > cur.clientWidth + 1) {
+          const overflowX = getComputedStyle(cur).overflowX;
+          if (overflowX === 'auto' || overflowX === 'scroll') {
+            cur.scrollLeft = cur.scrollWidth - cur.clientWidth;
+            seen.add(cur);
+            scrolledCount += 1;
+            break;
+          }
+        }
+        cur = cur.parentElement;
+      }
+    }
+    return scrolledCount;
+  });
+}
+
+test.describe('Keys & Secrets scrolled-table contrast in Light and Dark themes', () => {
+  for (const theme of ['Light', 'Dark'] as const) {
+    test(`/keys passes color-contrast before and after scrolling wide tables horizontally in ${theme} theme`, async ({
+      page,
+    }) => {
+      await signInAsAdmin(page);
+      await setTheme(page, theme);
+
+      await page.getByRole('link', { name: /keys & secrets/i }).click();
+      await expect(page.getByRole('heading', { name: 'Keys & Secrets', level: 1 })).toBeVisible();
+
+      const unusedCell = page.getByText('Unused', { exact: true }).first();
+      await expect(unusedCell).toBeAttached();
+
+      await expectZeroContrastViolations(page, `Keys & Secrets — initial (${theme})`);
+
+      const scrolledTables = await scrollOverflowingTablesHorizontally(page);
+      expect(scrolledTables).toBeGreaterThanOrEqual(1);
+      await expect(unusedCell).toBeInViewport();
+
+      const expectedColor = theme === 'Light' ? 'rgb(87, 98, 95)' : 'rgb(166, 177, 174)';
+      await expect(unusedCell).toHaveCSS('color', expectedColor);
+
+      await expectZeroContrastViolations(page, `Keys & Secrets — scrolled right (${theme})`);
+    });
+  }
+});

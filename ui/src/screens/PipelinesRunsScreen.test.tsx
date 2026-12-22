@@ -2532,6 +2532,26 @@ describe('PipelinesRunsScreen', () => {
 
     const resumeSummary = await within(main).findByRole('status');
     expect(resumeSummary).toHaveTextContent(/bulk resume complete: 1 updated/i);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(within(main).getByLabelText(/search pipelines/i)).toHaveFocus();
+  });
+
+  it('restores focus to a connected toolbar anchor when Clear Selection unmounts the bulk schedule bar', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    const main = screen.getByRole('main');
+
+    await user.click(within(main).getByLabelText(/select pipeline claims-to-iceberg-lake/i));
+    const toolbar = await within(main).findByRole('region', { name: /bulk schedule actions/i });
+
+    await user.click(within(toolbar).getByRole('button', { name: /clear selection/i }));
+    expect(
+      within(main).queryByRole('region', { name: /bulk schedule actions/i }),
+    ).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(within(main).getByLabelText(/search pipelines/i)).toHaveFocus();
   });
 
   it('disables clone buttons and multi-select checkboxes for read-only viewers', async () => {
@@ -3320,5 +3340,98 @@ describe('PipelinesRunsScreen', () => {
     await waitFor(() => expect(paginationNav).toHaveTextContent(/Page 2 of 3/i));
     await user.click(prevBtn);
     await waitFor(() => expect(paginationNav).toHaveTextContent(/Page 1 of 3/i));
+  });
+
+  it('supports keyboard navigation, roving tabIndex, and ARIA tabpanel wiring in ScheduleEditorFields', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+
+    const createForm = screen.getByRole('form', { name: /create pipeline/i });
+    const tablist = within(createForm).getByRole('tablist', { name: 'Schedule type' });
+    expect(tablist).toBeInTheDocument();
+
+    const manualTab = within(createForm).getByRole('tab', { name: /^manual$/i });
+    const scheduledTab = within(createForm).getByRole('tab', { name: /^scheduled$/i });
+    const cronTab = within(createForm).getByRole('tab', { name: /^cron$/i });
+
+    expect(manualTab).toHaveAttribute('aria-selected', 'true');
+    expect(manualTab).toHaveAttribute('tabindex', '0');
+    expect(scheduledTab).toHaveAttribute('aria-selected', 'false');
+    expect(scheduledTab).toHaveAttribute('tabindex', '-1');
+    expect(cronTab).toHaveAttribute('aria-selected', 'false');
+    expect(cronTab).toHaveAttribute('tabindex', '-1');
+
+    // Every schedule mode tab points to a matching tabpanel labeled by that tab.
+    for (const tab of [manualTab, scheduledTab, cronTab]) {
+      const panelId = tab.getAttribute('aria-controls');
+      expect(panelId).toBeTruthy();
+      const panel = document.getElementById(panelId!);
+      expect(panel).not.toBeNull();
+      expect(panel).toHaveAttribute('role', 'tabpanel');
+      expect(panel).toHaveAttribute('aria-labelledby', tab.id);
+    }
+
+    const manualPanel = within(createForm).getByRole('tabpanel', { name: /^manual$/i });
+    expect(manualPanel).toHaveAttribute('tabindex', '0');
+    expect(manualPanel).toHaveTextContent(/manual-only execution/i);
+
+    // ArrowRight moves focus and selection to Scheduled and applies the default preset cron.
+    manualTab.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(scheduledTab).toHaveFocus();
+    expect(scheduledTab).toHaveAttribute('aria-selected', 'true');
+    expect(scheduledTab).toHaveAttribute('tabindex', '0');
+    expect(manualTab).toHaveAttribute('tabindex', '-1');
+
+    const scheduledPanel = within(createForm).getByRole('tabpanel', { name: /^scheduled$/i });
+    expect(within(scheduledPanel).getByLabelText(/^interval preset$/i)).toHaveValue('0 2 * * *');
+    expect(
+      within(createForm).getByText(/valid schedule · daily at 02:00 utc/i),
+    ).toBeInTheDocument();
+
+    // ArrowRight moves to Cron; ArrowRight again wraps around to Manual.
+    await user.keyboard('{ArrowRight}');
+    expect(cronTab).toHaveFocus();
+    expect(cronTab).toHaveAttribute('aria-selected', 'true');
+    const cronPanel = within(createForm).getByRole('tabpanel', { name: /^cron$/i });
+    expect(within(cronPanel).getByLabelText(/cron expression/i)).toBeInTheDocument();
+
+    await user.keyboard('{ArrowRight}');
+    expect(manualTab).toHaveFocus();
+    expect(manualTab).toHaveAttribute('aria-selected', 'true');
+
+    // ArrowLeft wraps to Cron; Home jumps to Manual; End jumps to Cron.
+    await user.keyboard('{ArrowLeft}');
+    expect(cronTab).toHaveFocus();
+    expect(cronTab).toHaveAttribute('aria-selected', 'true');
+
+    await user.keyboard('{Home}');
+    expect(manualTab).toHaveFocus();
+    expect(manualTab).toHaveAttribute('aria-selected', 'true');
+
+    await user.keyboard('{End}');
+    expect(cronTab).toHaveFocus();
+    expect(cronTab).toHaveAttribute('aria-selected', 'true');
+
+    // Opening a second ScheduleEditorFields simultaneously produces unique IDs with no collisions.
+    await user.click(
+      screen.getByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
+    );
+    const inlineForm = screen.getByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    const inlineTabs = within(inlineForm).getAllByRole('tab');
+    const createTabIds = [manualTab, scheduledTab, cronTab].map((tab) => tab.id);
+    const inlineTabIds = inlineTabs.map((tab) => tab.id);
+    expect(new Set([...createTabIds, ...inlineTabIds]).size).toBe(6);
+
+    const createPanelIds = [manualTab, scheduledTab, cronTab].map((tab) =>
+      tab.getAttribute('aria-controls'),
+    );
+    const inlinePanelIds = inlineTabs.map((tab) => tab.getAttribute('aria-controls'));
+    expect(new Set([...createPanelIds, ...inlinePanelIds]).size).toBe(6);
   });
 });

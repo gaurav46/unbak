@@ -251,4 +251,108 @@ describe('Tabs', () => {
     expect(betaPanel).not.toHaveAttribute('hidden');
     expect(betaPanel).toHaveTextContent('Toolbar panel beta');
   });
+
+  it('supports variant="segmented" with compact segmented styling, focus outlines, keyboard navigation, and unique IDs across instances', async () => {
+    const user = userEvent.setup();
+
+    function SegmentedPair() {
+      const [first, setFirst] = useState<DemoTab>('alpha');
+      const [second, setSecond] = useState<DemoTab>('beta');
+      return (
+        <div>
+          <Tabs
+            variant="segmented"
+            tabs={THREE_TABS}
+            activeTab={first}
+            onTabChange={setFirst}
+            ariaLabel="Primary segmented"
+            renderHeader={(tabList) => (
+              <div>
+                <span>Primary label</span>
+                {tabList}
+              </div>
+            )}
+            renderPanel={(tabId) => <p>{`Primary ${tabId}`}</p>}
+          />
+          <Tabs
+            variant="segmented"
+            tabs={THREE_TABS}
+            activeTab={second}
+            onTabChange={setSecond}
+            ariaLabel="Secondary segmented"
+            renderPanel={(tabId) => <p>{`Secondary ${tabId}`}</p>}
+          />
+        </div>
+      );
+    }
+
+    render(<SegmentedPair />);
+
+    const primaryList = screen.getByRole('tablist', { name: 'Primary segmented' });
+    const secondaryList = screen.getByRole('tablist', { name: 'Secondary segmented' });
+    expect(primaryList).toHaveClass('inline-flex', 'rounded-lg', 'bg-slate-100/90');
+
+    const primaryTabs = Array.from(primaryList.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    const secondaryTabs = Array.from(
+      secondaryList.querySelectorAll<HTMLButtonElement>('[role="tab"]'),
+    );
+    expect(primaryTabs).toHaveLength(3);
+    expect(secondaryTabs).toHaveLength(3);
+
+    const [alphaTab, betaTab, gammaTab] = primaryTabs;
+    expect(alphaTab).toHaveClass(
+      'rounded-md',
+      'bg-white',
+      'text-indigo-700',
+      'focus-visible:outline-solid',
+      'focus-visible:outline-2',
+    );
+    expect(betaTab).toHaveClass(
+      'rounded-md',
+      'text-slate-600',
+      'focus-visible:outline-solid',
+      'focus-visible:outline-2',
+    );
+    expect(alphaTab).toHaveAttribute('tabindex', '0');
+    expect(betaTab).toHaveAttribute('tabindex', '-1');
+    expect(gammaTab).toHaveAttribute('tabindex', '-1');
+
+    // Multiple open Tabs instances produce distinct tab and tabpanel IDs.
+    const allTabIds = [...primaryTabs, ...secondaryTabs].map((tab) => tab.id);
+    const allPanelIds = [...primaryTabs, ...secondaryTabs].map((tab) =>
+      tab.getAttribute('aria-controls'),
+    );
+    expect(new Set(allTabIds).size).toBe(6);
+    expect(new Set(allPanelIds).size).toBe(6);
+
+    const primaryAlphaPanel = document.getElementById(alphaTab!.getAttribute('aria-controls')!);
+    expect(primaryAlphaPanel).toHaveAttribute('role', 'tabpanel');
+    expect(primaryAlphaPanel).toHaveAttribute('aria-labelledby', alphaTab!.id);
+    expect(primaryAlphaPanel).toHaveAttribute('tabindex', '0');
+    expect(primaryAlphaPanel).toHaveClass('focus-visible:outline-solid', 'focus-visible:outline-2');
+    expect(primaryAlphaPanel).toHaveTextContent('Primary alpha');
+
+    alphaTab!.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(betaTab).toHaveFocus();
+    expect(betaTab).toHaveAttribute('aria-selected', 'true');
+    expect(betaTab).toHaveAttribute('tabindex', '0');
+    expect(alphaTab).toHaveAttribute('tabindex', '-1');
+
+    await user.keyboard('{End}');
+    expect(gammaTab).toHaveFocus();
+    expect(gammaTab).toHaveAttribute('aria-selected', 'true');
+
+    await user.keyboard('{ArrowRight}');
+    expect(alphaTab).toHaveFocus();
+    expect(alphaTab).toHaveAttribute('aria-selected', 'true');
+
+    await user.keyboard('{ArrowLeft}');
+    expect(gammaTab).toHaveFocus();
+    expect(gammaTab).toHaveAttribute('aria-selected', 'true');
+
+    await user.keyboard('{Home}');
+    expect(alphaTab).toHaveFocus();
+    expect(alphaTab).toHaveAttribute('aria-selected', 'true');
+  });
 });

@@ -22,7 +22,7 @@ export interface NavScreenMeta extends ScreenMeta {
   shortLabel: string;
 }
 
-export const ACCOUNT_SCREEN_META: ScreenMeta = {
+const ACCOUNT_SCREEN_META: ScreenMeta = {
   id: 'account',
   label: 'Account Settings',
   description: 'Personal profile and ML-DSA-65 API tokens for workers and REST API clients',

@@ -2,9 +2,9 @@ import { formatRbacRequirement } from './rbacGuidance';
 
 export const ONBOARDING_DISMISSED_STORAGE_PREFIX = 'unbak.onboardingDismissed.v1:';
 
-export type OnboardingStepId = 'source' | 'sink' | 'snapshots' | 'policy';
+type OnboardingStepId = 'source' | 'sink' | 'snapshots' | 'policy';
 
-export type OnboardingActionKind =
+type OnboardingActionKind =
   | 'add-source'
   | 'add-sink'
   | 'jump-to-snapshots'
@@ -17,7 +17,7 @@ export interface OnboardingStepAction {
   label: string;
 }
 
-export interface OnboardingStep {
+interface OnboardingStep {
   id: OnboardingStepId;
   title: string;
   description: string;
