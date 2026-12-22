@@ -103,6 +103,16 @@ import { useCurrentUser, useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
 import { pipelineHandoff } from '../lib/pipelineHandoff';
 import { formatNumber, formatTimestamp } from '../lib/format';
+import {
+  asLabel,
+  buildColumnRows,
+  DENIED_ACTION_FILTER,
+  filterColumnRows,
+  UNCLASSIFIED_FILTER,
+  type ActionFilterValue,
+  type AllowStateFilter,
+  type ClassificationFilterValue,
+} from '../lib/policyColumnRows';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
 import {
   clearPolicyDraft,
@@ -129,6 +139,7 @@ const ROW_OVERRIDE_ACTIONS = POLICY_ROW_OVERRIDE_ACTIONS;
 const LABELS = POLICY_CLASSIFICATION_LABELS;
 const UNDO_WINDOW_MS = 10_000;
 const WHOLE_POLICY_UNDO_WINDOW_MS = 15_000;
+export const POLICY_DRAFT_SAVE_DEBOUNCE_MS = 300;
 
 type PendingUndoKind = 'discard' | 'row-rule' | 'restore' | 'import' | 'reload';
 
@@ -138,24 +149,13 @@ interface PendingUndoState {
   snapshot: PolicyDraftState | null;
 }
 
-type AllowStateFilter = 'all' | 'allowed' | 'denied';
-type ClassificationFilterValue = '' | '__unclassified__' | ClassificationLabel;
-type ActionFilterValue = '' | '__denied__' | ColumnAction;
 type BulkClassificationValue = '__unchanged__' | '' | ClassificationLabel;
 type BulkActionValue = '__unchanged__' | ColumnAction;
 
 const UNCHANGED = '__unchanged__' as const;
-const UNCLASSIFIED_FILTER = '__unclassified__' as const;
-const DENIED_ACTION_FILTER = '__denied__' as const;
 
 function tableKey(t: { schema_name: string; table_name: string }): string {
   return `${t.schema_name}.${t.table_name}`;
-}
-
-function asLabel(value: string | null | undefined): ClassificationLabel | null {
-  return value && (LABELS as readonly string[]).includes(value)
-    ? (value as ClassificationLabel)
-    : null;
 }
 
 function defaultColumnAction(
@@ -815,6 +815,30 @@ function PolicyVersionEditor({
   const [editState, setEditState] = useState<PolicyDraftState | null>(() =>
     loadPolicyDraft(user.id, policy.id),
   );
+  const lastPersistedDraftRef = useRef<PolicyDraftState | null>(editState);
+  const pendingDraftSaveRef = useRef<{ userId: string; state: PolicyDraftState } | null>(null);
+  const draftSaveTimerRef = useRef<number | null>(null);
+
+  const cancelPendingDraftSave = useCallback(() => {
+    if (draftSaveTimerRef.current !== null) {
+      window.clearTimeout(draftSaveTimerRef.current);
+      draftSaveTimerRef.current = null;
+    }
+    pendingDraftSaveRef.current = null;
+  }, []);
+
+  const flushPendingDraftSave = useCallback(() => {
+    if (draftSaveTimerRef.current !== null) {
+      window.clearTimeout(draftSaveTimerRef.current);
+      draftSaveTimerRef.current = null;
+    }
+    const pending = pendingDraftSaveRef.current;
+    if (pending) {
+      pendingDraftSaveRef.current = null;
+      lastPersistedDraftRef.current = pending.state;
+      savePolicyDraft(pending.userId, pending.state);
+    }
+  }, []);
   const [pendingUndo, setPendingUndo] = useState<PendingUndoState | null>(null);
   const wasPendingUndoVisibleRef = useRef(false);
   const pendingUndoDismissFocusRef = useRef(false);
@@ -881,18 +905,54 @@ function PolicyVersionEditor({
   }, [versions]);
 
   const baselineDiff = useMemo(
-    () => diffPolicyDefinitions(latestApprovedVersion?.definition, displayedDefinition),
-    [latestApprovedVersion, displayedDefinition],
+    () =>
+      showBaselineDiff
+        ? diffPolicyDefinitions(latestApprovedVersion?.definition, displayedDefinition)
+        : [],
+    [showBaselineDiff, latestApprovedVersion, displayedDefinition],
   );
 
   const baselineDiffPanelId = `policy-baseline-diff-${policy.id}`;
 
-  // Persist active unsaved draft in sessionStorage scoped to (user.id, policy.id).
+  // Persist active unsaved draft in sessionStorage scoped to (user.id, policy.id),
+  // debounced so rapid edits batch instead of serializing synchronously on every keystroke.
   useEffect(() => {
-    if (dirty && editState) {
-      savePolicyDraft(user.id, editState);
+    if (!dirty || !editState) {
+      cancelPendingDraftSave();
+      return;
     }
-  }, [dirty, editState, user.id]);
+    if (lastPersistedDraftRef.current === editState) {
+      cancelPendingDraftSave();
+      return;
+    }
+    if (draftSaveTimerRef.current !== null) {
+      window.clearTimeout(draftSaveTimerRef.current);
+    }
+    pendingDraftSaveRef.current = { userId: user.id, state: editState };
+    draftSaveTimerRef.current = window.setTimeout(() => {
+      draftSaveTimerRef.current = null;
+      const pending = pendingDraftSaveRef.current;
+      if (pending) {
+        pendingDraftSaveRef.current = null;
+        lastPersistedDraftRef.current = pending.state;
+        savePolicyDraft(pending.userId, pending.state);
+      }
+    }, POLICY_DRAFT_SAVE_DEBOUNCE_MS);
+  }, [dirty, editState, user.id, cancelPendingDraftSave]);
+
+  // Flush any pending debounced draft write synchronously before tab unload, pagehide, or unmount.
+  useEffect(() => {
+    const handleFlush = () => {
+      flushPendingDraftSave();
+    };
+    window.addEventListener('beforeunload', handleFlush);
+    window.addEventListener('pagehide', handleFlush);
+    return () => {
+      window.removeEventListener('beforeunload', handleFlush);
+      window.removeEventListener('pagehide', handleFlush);
+      flushPendingDraftSave();
+    };
+  }, [flushPendingDraftSave]);
 
   // Automatically expire pending undo snapshot (15s for whole-policy replacements, 10s otherwise).
   useEffect(() => {
@@ -1003,6 +1063,8 @@ function PolicyVersionEditor({
 
   const discardDraft = useCallback(() => {
     const snapshot = dirty && editState ? structuredClone(editState) : null;
+    cancelPendingDraftSave();
+    lastPersistedDraftRef.current = null;
     clearPolicyDraft(user.id, policy.id);
     setEditState(null);
     setShowConflictDiff(false);
@@ -1017,17 +1079,20 @@ function PolicyVersionEditor({
       setPendingUndo(null);
       setMessage({ tone: 'ok', text: 'Unsaved draft discarded.' });
     }
-  }, [dirty, editState, user.id, policy.id, setMessage]);
+  }, [dirty, editState, user.id, policy.id, setMessage, cancelPendingDraftSave]);
 
   const handleUndo = useCallback(() => {
     if (!pendingUndo) return;
     const { kind, snapshot } = pendingUndo;
     setPendingUndo(null);
+    cancelPendingDraftSave();
     if (snapshot) {
       const restored = structuredClone(snapshot);
+      lastPersistedDraftRef.current = restored;
       savePolicyDraft(user.id, restored);
       setEditState(restored);
     } else {
+      lastPersistedDraftRef.current = null;
       clearPolicyDraft(user.id, policy.id);
       setEditState(null);
     }
@@ -1041,11 +1106,13 @@ function PolicyVersionEditor({
       tone: 'ok',
       text: statusText,
     });
-  }, [pendingUndo, user.id, policy.id, setMessage]);
+  }, [pendingUndo, user.id, policy.id, setMessage, cancelPendingDraftSave]);
 
   const reloadLatestVersion = useCallback(() => {
     const snapshot = dirty && editState ? structuredClone(editState) : null;
     const versionNumber = latest?.version ?? policy.latest_version;
+    cancelPendingDraftSave();
+    lastPersistedDraftRef.current = null;
     clearPolicyDraft(user.id, policy.id);
     setEditState(null);
     setShowConflictDiff(false);
@@ -1063,16 +1130,27 @@ function PolicyVersionEditor({
         text: `Reloaded v${versionNumber}.`,
       });
     }
-  }, [dirty, editState, user.id, policy.id, latest?.version, policy.latest_version, setMessage]);
+  }, [
+    dirty,
+    editState,
+    user.id,
+    policy.id,
+    latest?.version,
+    policy.latest_version,
+    setMessage,
+    cancelPendingDraftSave,
+  ]);
 
   const saveVersionAsync = useCallback(async (): Promise<void> => {
     const created = await createVersion.mutateAsync(draft);
+    cancelPendingDraftSave();
+    lastPersistedDraftRef.current = null;
     clearPolicyDraft(user.id, policy.id);
     setEditState(null);
     setPendingUndo(null);
     setShowConflictDiff(false);
     setMessage({ tone: 'ok', text: `Saved as draft v${created.version}.` });
-  }, [createVersion, draft, user.id, policy.id, setMessage]);
+  }, [createVersion, draft, user.id, policy.id, setMessage, cancelPendingDraftSave]);
 
   const saveVersion = () => {
     void saveVersionAsync().catch((err: unknown) => {
@@ -2425,65 +2503,6 @@ interface TableRuleEditorProps {
   onChange: (next: PolicyTableRule) => void;
 }
 
-interface ColumnRowView {
-  name: string;
-  catalogLabel: string | null;
-  rule: PolicyColumnRule | undefined;
-}
-
-function buildColumnRows(
-  catalogColumns: CatalogTable['columns'] | undefined,
-  ruleColumns: readonly PolicyColumnRule[],
-): ColumnRowView[] {
-  const ruleByName = new Map<string, PolicyColumnRule>();
-  for (const c of ruleColumns) ruleByName.set(c.column, c);
-
-  const names = new Map<string, string | null>();
-  for (const c of catalogColumns ?? []) names.set(c.name, c.classification_label ?? null);
-  for (const c of ruleColumns) if (!names.has(c.column)) names.set(c.column, null);
-
-  return [...names.entries()].map(([name, catalogLabel]) => ({
-    name,
-    catalogLabel,
-    rule: ruleByName.get(name),
-  }));
-}
-
-function filterColumnRows(
-  candidateRows: readonly ColumnRowView[],
-  nameQuery: string,
-  clsFilter: ClassificationFilterValue,
-  allowFilter: AllowStateFilter,
-  actFilter: ActionFilterValue,
-): ColumnRowView[] {
-  const term = nameQuery.trim().toLowerCase();
-  return candidateRows.filter((r) => {
-    if (term && !r.name.toLowerCase().includes(term)) return false;
-
-    if (allowFilter === 'allowed' && !r.rule) return false;
-    if (allowFilter === 'denied' && r.rule) return false;
-
-    if (clsFilter) {
-      const effectiveLabel = r.rule ? (r.rule.classification ?? null) : asLabel(r.catalogLabel);
-      if (clsFilter === UNCLASSIFIED_FILTER) {
-        if (effectiveLabel !== null) return false;
-      } else if (effectiveLabel !== clsFilter) {
-        return false;
-      }
-    }
-
-    if (actFilter) {
-      if (actFilter === DENIED_ACTION_FILTER) {
-        if (r.rule) return false;
-      } else if (r.rule?.action !== actFilter) {
-        return false;
-      }
-    }
-
-    return true;
-  });
-}
-
 function TableRuleEditor({
   rule,
   catalog,
@@ -2565,6 +2584,7 @@ function TableRuleEditor({
     nextAllow: AllowStateFilter,
     nextAct: ActionFilterValue,
   ) => {
+    if (selectedColumns.size === 0) return;
     const nextVisible = new Set(
       filterColumnRows(rows, nextFilter, nextCls, nextAllow, nextAct).map((r) => r.name),
     );
@@ -2572,6 +2592,7 @@ function TableRuleEditor({
   };
 
   const pruneSelectionForColumns = (nextColumns: readonly PolicyColumnRule[]) => {
+    if (selectedColumns.size === 0) return;
     const nextRows = buildColumnRows(catalog?.columns, nextColumns);
     const nextVisible = new Set(
       filterColumnRows(nextRows, filter, classificationFilter, allowStateFilter, actionFilter).map(
