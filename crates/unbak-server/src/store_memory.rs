@@ -65,24 +65,24 @@ use crate::models::{
     EntityType, FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest,
     FailProbeJobRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob, LeasedProbeJob, LineageEdge,
-    LogoutResponse, NotificationChannel, NotificationDelivery, PartitionStatus, Permission,
-    PermissionEffect, PermissionOverride, Pipeline, PipelineFailureAlert, PipelineScheduleStatus,
-    PlannedReadMode, Policy, PolicyDecisionResponse, PolicyEnvironment, PolicyExport,
-    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose,
-    PqcKeySummary, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
-    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogsRequest,
-    PushPartitionLogsResponse, ReportProbeProgressRequest, ReportedLineageEdge,
-    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
-    ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
-    RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SecretUsageRef, SinkRecord,
-    SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, TransformPresetRecord,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest,
-    UserProfile,
+    LogoutResponse, NotificationChannel, NotificationChannelKind, NotificationDelivery,
+    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline,
+    PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode, Policy, PolicyDecisionResponse,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob,
+    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    PushPartitionLogsRequest, PushPartitionLogsResponse, ReportProbeProgressRequest,
+    ReportedLineageEdge, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse,
+    Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse,
+    RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange,
+    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SecretUsageRef,
+    SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode,
+    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpsertDocRequest, UserProfile,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::store::{
@@ -100,15 +100,16 @@ use crate::store::{
     builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
     extract_secret_target_binding, format_schema_drift_warning, has_full_admin_permissions,
     hash_policy_definition, is_allowed_credential_secret_purpose_for_target,
-    is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_server_generated_secret_purpose,
-    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
-    sanitize_error_detail, sanitize_text_bounded_bytes, target_endpoint_changed,
-    validate_api_token_request, validate_connection_config, validate_custom_rule_pack,
-    validate_custom_transform_preset, validate_notification_channel_name,
-    validate_notification_environments, validate_notification_events,
-    validate_notification_pipeline_ids, validate_notification_webhook_url,
-    validate_object_store_url, validate_password_strength, validate_policy_definition,
-    validate_policy_definition_with_lookup, validate_role_slug, validate_username,
+    is_allowed_webhook_secret_purpose, is_builtin_rule_pack_id, is_builtin_transform_preset_id,
+    is_server_generated_secret_purpose, policy_definition_references_change,
+    reject_credential_keys_in_config, render_duckdb_views_sql, sanitize_error_detail,
+    sanitize_text_bounded_bytes, target_endpoint_changed, validate_api_token_request,
+    validate_connection_config, validate_custom_rule_pack, validate_custom_transform_preset,
+    validate_notification_channel_name, validate_notification_environments,
+    validate_notification_events, validate_notification_pipeline_ids,
+    validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
+    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
+    validate_username,
 };
 
 struct CredentialSecretRefCheck<'a> {
@@ -227,6 +228,54 @@ fn record_secret_target_binding(
     if let (Some(stored), Some(binding)) = (guard.secrets.get_mut(&secret_id), target_binding) {
         stored.bound_target = Some(binding);
     }
+}
+
+fn validate_notification_secret_reference(
+    guard: &StoreInner,
+    actor: &AuthUser,
+    channel_kind: NotificationChannelKind,
+    next_secret_id: Option<Uuid>,
+    existing_secret_id: Option<Uuid>,
+    url_changed: bool,
+) -> Result<()> {
+    let Some(secret_id) = next_secret_id else {
+        return Ok(());
+    };
+    if channel_kind != NotificationChannelKind::GenericWebhook {
+        return Err(ServerError::Validation(
+            "secret_id is only supported for `generic_webhook` notification channels; Slack incoming webhooks do not use HMAC signing"
+                .to_owned(),
+        ));
+    }
+    let secret_changed = existing_secret_id != Some(secret_id);
+    if !actor.has_permission(Permission::KeysManage) {
+        if secret_changed {
+            return Err(ServerError::Forbidden(
+                "attaching or changing a notification channel signing secret requires `keys:manage` permission"
+                    .to_owned(),
+            ));
+        }
+        if url_changed {
+            return Err(ServerError::Forbidden(
+                "changing the URL of a signed notification channel requires `keys:manage` permission"
+                    .to_owned(),
+            ));
+        }
+    }
+    let stored = guard
+        .secrets
+        .get(&secret_id)
+        .ok_or_else(|| ServerError::NotFound {
+            resource: "secret",
+            id: secret_id.to_string(),
+        })?;
+    if !is_allowed_webhook_secret_purpose(&stored.meta.purpose) {
+        return Err(ServerError::Validation(
+            "secret_id references a secret whose purpose is not permitted for webhook signing; use a `webhook_signing` secret"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn policy_versions_referencing_key_name(guard: &StoreInner, key_name: &str) -> Vec<SecretUsageRef> {
@@ -576,34 +625,6 @@ enum StoredSecretMaterial {
         _ciphertext: Sensitive<Zeroizing<Vec<u8>>>,
         _wrapped_dek: Sensitive<Zeroizing<Vec<u8>>>,
     },
-}
-
-/// Secret purpose tag required for generic HTTPS webhook HMAC-SHA256 signing secrets.
-const WEBHOOK_SIGNING_SECRET_PURPOSE: &str = "webhook_signing";
-
-fn validate_webhook_signing_secret(
-    secrets: &BTreeMap<Uuid, StoredSecret>,
-    actor: &AuthUser,
-    secret_id: Uuid,
-) -> Result<()> {
-    let stored = secrets
-        .get(&secret_id)
-        .ok_or_else(|| ServerError::NotFound {
-            resource: "secret",
-            id: secret_id.to_string(),
-        })?;
-    if stored.meta.purpose != WEBHOOK_SIGNING_SECRET_PURPOSE {
-        let message = if actor.has_permission(Permission::KeysRead) {
-            format!(
-                "webhook signing requires a `{WEBHOOK_SIGNING_SECRET_PURPOSE}` secret (secret `{secret_id}` has purpose `{}`)",
-                stored.meta.purpose
-            )
-        } else {
-            format!("webhook signing requires a `{WEBHOOK_SIGNING_SECRET_PURPOSE}` secret")
-        };
-        return Err(ServerError::Validation(message));
-    }
-    Ok(())
 }
 
 struct StoredSecret {
@@ -12366,9 +12387,14 @@ Ok((summary, audit_event))
                     "maximum of {MAX_NOTIFICATION_CHANNELS} notification channels reached"
                 )));
             }
-            if let Some(secret_id) = req.secret_id {
-                validate_webhook_signing_secret(&guard.secrets, actor, secret_id)?;
-            }
+            validate_notification_secret_reference(
+                guard,
+                actor,
+                req.kind,
+                req.secret_id,
+                None,
+                false,
+            )?;
             for &pipeline_id in &pipeline_ids {
                 if !guard.pipelines.contains_key(&pipeline_id) {
                     return Err(ServerError::NotFound {
@@ -12452,15 +12478,28 @@ Ok((summary, audit_event))
             .map(validate_notification_environments);
 
         self.audited_write(|guard| {
-            if !guard.notification_channels.contains_key(&channel_id) {
-                return Err(ServerError::NotFound {
+            let (existing_kind, existing_url, existing_secret_id) = guard
+                .notification_channels
+                .get(&channel_id)
+                .map(|existing| (existing.kind, existing.url.clone(), existing.secret_id))
+                .ok_or_else(|| ServerError::NotFound {
                     resource: "notification_channel",
                     id: channel_id.to_string(),
-                });
-            }
-            if let Some(Some(secret_id)) = req.secret_id {
-                validate_webhook_signing_secret(&guard.secrets, actor, secret_id)?;
-            }
+                })?;
+            let next_kind = req.kind.unwrap_or(existing_kind);
+            let next_secret_id = match req.secret_id {
+                Some(opt) => opt,
+                None => existing_secret_id,
+            };
+            let url_changed = next_url.as_ref().is_some_and(|u| u != &existing_url);
+            validate_notification_secret_reference(
+                guard,
+                actor,
+                next_kind,
+                next_secret_id,
+                existing_secret_id,
+                url_changed,
+            )?;
             if let Some(ref pipeline_ids) = next_pipeline_ids {
                 for &pipeline_id in pipeline_ids {
                     if !guard.pipelines.contains_key(&pipeline_id) {
@@ -12634,7 +12673,11 @@ Ok((summary, audit_event))
         Ok(items)
     }
 
-    async fn unwrap_secret_bytes(&self, secret_id: Uuid) -> Result<SecretBytes> {
+    async fn unwrap_secret_bytes(
+        &self,
+        secret_id: Uuid,
+        is_allowed_purpose: for<'a> fn(&'a str) -> bool,
+    ) -> Result<SecretBytes> {
         let wrapped = {
             let guard = self.read()?;
             let stored = guard
@@ -12644,6 +12687,11 @@ Ok((summary, audit_event))
                     resource: "secret",
                     id: secret_id.to_string(),
                 })?;
+            if !is_allowed_purpose(&stored.meta.purpose) {
+                return Err(ServerError::Validation(
+                    "secret purpose is not permitted for this operation".to_owned(),
+                ));
+            }
             match &stored.material {
                 StoredSecretMaterial::Envelope(w) => w.expose_secret().clone(),
                 StoredSecretMaterial::PreWrapped { .. } => {

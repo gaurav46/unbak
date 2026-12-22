@@ -10,7 +10,7 @@
 //!   redirect response as blocked without following it.
 //! - **HMAC-SHA256 signing:** signs generic webhook requests with `X-Unbak-Timestamp` and
 //!   `X-Unbak-Signature-256: sha256=<hex>` using envelope-encrypted secrets unwrapped on demand
-//!   into zeroizing [`unbak_core::SecretBytes`] via [`MetadataStore::unwrap_secret_bytes`].
+//!   into zeroizing [`unbak_core::SecretBytes`] via [`MetadataStore::unwrap_webhook_signing_secret`].
 //! - **Zero PHI / zero secrets on the wire:** payloads include only event metadata, safe summaries,
 //!   and Governance Console deep-link paths — never raw sample values, passwords, or key material.
 //! - **Bounded attempts & timeouts:** each HTTP attempt is capped at [`NOTIFICATION_HTTP_TIMEOUT`]
@@ -511,7 +511,7 @@ async fn send_single_attempt(
     let signature_header = if channel.kind == NotificationChannelKind::GenericWebhook
         && let Some(secret_id) = channel.secret_id
     {
-        match store.unwrap_secret_bytes(secret_id).await {
+        match store.unwrap_webhook_signing_secret(secret_id).await {
             Ok(secret_bytes) => {
                 match compute_webhook_signature(
                     secret_bytes.expose_secret(),
@@ -1110,7 +1110,7 @@ mod tests {
             .await
             .expect("create secret");
         let raw_bytes = store
-            .unwrap_secret_bytes(secret_ref.id)
+            .unwrap_webhook_signing_secret(secret_ref.id)
             .await
             .expect("unwrap secret");
         (admin, secret_ref.id, raw_bytes.expose_secret().to_vec())
@@ -2586,6 +2586,151 @@ mod tests {
             speedup >= 20.0,
             "run event scope resolution regressed toward full-store cloning: \
              indexed={indexed_elapsed:?}, legacy={legacy_elapsed:?}, speedup={speedup:.1}x"
+        );
+    }
+
+    #[tokio::test]
+    async fn unwrap_secret_bytes_rejects_non_webhook_secret_purposes() {
+        use crate::error::ServerError;
+        use crate::store::is_allowed_webhook_secret_purpose;
+
+        let store = InMemoryStore::new();
+        let (admin, webhook_secret_id, webhook_bytes) = create_admin_and_secret(&store).await;
+        assert!(!webhook_bytes.is_empty());
+
+        let conn_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "pg-conn-secret".to_owned(),
+                    purpose: "connection_credential".to_owned(),
+                    kek_id: Some("default-kek".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create connection_credential secret");
+        let tok_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "tokenization-hmac-secret".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: Some("default-kek".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create tokenization secret");
+
+        assert!(
+            store
+                .unwrap_secret_bytes(webhook_secret_id, is_allowed_webhook_secret_purpose)
+                .await
+                .is_ok()
+        );
+        assert!(
+            store
+                .unwrap_webhook_signing_secret(webhook_secret_id)
+                .await
+                .is_ok()
+        );
+
+        for forbidden_id in [conn_secret.id, tok_secret.id] {
+            let err = store
+                .unwrap_secret_bytes(forbidden_id, is_allowed_webhook_secret_purpose)
+                .await
+                .expect_err("non-webhook secret must fail unwrap_secret_bytes");
+            assert!(
+                matches!(err, ServerError::Validation(_)),
+                "expected Validation error, got {err:?}"
+            );
+            let err2 = store
+                .unwrap_webhook_signing_secret(forbidden_id)
+                .await
+                .expect_err("non-webhook secret must fail unwrap_webhook_signing_secret");
+            assert!(
+                matches!(err2, ServerError::Validation(_)),
+                "expected Validation error, got {err2:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn send_test_notification_fails_closed_when_channel_has_non_webhook_secret() {
+        let store = Arc::new(InMemoryStore::new());
+        let (admin, _webhook_secret_id, _webhook_bytes) = create_admin_and_secret(&store).await;
+        let conn_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "legacy-misconfigured-conn-secret".to_owned(),
+                    purpose: "connection_credential".to_owned(),
+                    kek_id: Some("default-kek".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create connection_credential secret");
+
+        let hit_count = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/hook",
+            post({
+                let hit_count = Arc::clone(&hit_count);
+                move || {
+                    let hit_count = Arc::clone(&hit_count);
+                    async move {
+                        hit_count.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let legacy_channel = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            format!("http://{addr}/hook"),
+            vec![RealtimeEventKind::RunFailed],
+            Some(conn_secret.id),
+        );
+
+        let delivery = send_test_notification(
+            store.as_ref(),
+            &legacy_channel,
+            Some(admin.id()),
+            admin.profile.username.clone(),
+            admin.primary_role_label(),
+            fast_loopback_config(),
+        )
+        .await;
+        server_handle.abort();
+
+        assert_eq!(delivery.status, NotificationDeliveryStatus::Failed);
+        assert_eq!(
+            hit_count.load(Ordering::SeqCst),
+            0,
+            "webhook must not be sent when signing secret purpose check fails"
+        );
+        assert!(
+            delivery
+                .error_detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("signing secret unavailable"),
+            "unexpected error_detail: {:?}",
+            delivery.error_detail
         );
     }
 }
