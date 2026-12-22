@@ -145,7 +145,7 @@ mkdir -p .dev-secrets && openssl rand -base64 18 > .dev-secrets/admin-password &
 `.dev-secrets/` is git-ignored. Start the server with both `Bootstrap Administrator` and `Bootstrap Approver` provisioned for four-eyes policy approval:
 
 ```bash
-RUST_LOG=unbak_server=info cargo run -p unbak-server -- --bind 127.0.0.1:8080 --bootstrap-admin-user admin --bootstrap-admin-password-file .dev-secrets/admin-password --bootstrap-approver-user approver --bootstrap-approver-password-file .dev-secrets/approver-password --cors-origin http://localhost:5173
+RUST_LOG=unbak_server=info cargo run -p unbak-server -- --bind 127.0.0.1:8080 --bootstrap-admin-user admin --bootstrap-admin-password-file .dev-secrets/admin-password --bootstrap-approver-user approver --bootstrap-approver-password-file .dev-secrets/approver-password --cors-origin http://localhost:5173 --cors-origin http://127.0.0.1:5173
 ```
 
 Check it from another terminal:
@@ -248,7 +248,11 @@ on the browser Web Crypto API (`crypto.subtle`); if Vite is running on a remote 
 port with `ssh -L 5173:localhost:5173 <host>` and open <http://localhost:5173>, or terminate TLS in
 front of the console. To use a running `unbak-server` instead,
 turn the mocks off. Vite proxies `/api` (including WebSocket upgrades to `/api/events/ws`) to
-`VITE_API_PROXY_TARGET` (default `http://localhost:8080`):
+`VITE_API_PROXY_TARGET` (default `http://localhost:8080`) while preserving the browser `Host` header
+by default (`changeOrigin: false`) so `unbak-server`'s same-origin WebSocket check passes for
+`http://localhost:5173`, `http://127.0.0.1:5173`, and custom local ports. Set
+`VITE_API_PROXY_CHANGE_ORIGIN=true` only when proxying to a remote HTTPS target that requires `Host`
+rewriting:
 
 ```bash
 VITE_USE_MOCKS=false VITE_API_PROXY_TARGET=http://127.0.0.1:8080 npm run dev
