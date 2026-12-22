@@ -503,10 +503,12 @@ export function SecurityAuditScreen({
         return;
       }
       if (verifyAbortRef.current === controller) {
+        verifyAbortRef.current = null;
         setClientVerifyResult(null);
         setClientVerifyError(
           errorMessage(err, 'Client-side ML-DSA-65 signature verification failed.'),
         );
+        setIsVerifying(false);
       }
     } finally {
       if (verifyAbortRef.current === controller) {
