@@ -1,4 +1,4 @@
-import type { ComponentPropsWithRef } from 'react';
+import type { ComponentPropsWithRef, CSSProperties } from 'react';
 
 type ScrollableRegionAxis = 'x' | 'y' | 'both';
 
@@ -18,6 +18,16 @@ type ScrollableRegionBaseProps = Omit<
 > & {
   /** Scroll overflow direction. Defaults to `'x'` (`overflow-x-auto`). */
   axis?: ScrollableRegionAxis;
+  /**
+   * Optional vertical scroll-padding offset (`scroll-padding-top`) to keep focused descendants
+   * clear of sticky headers inside the scroll container (WCAG 2.2 SC 2.4.11 / Technique C43).
+   */
+  scrollPaddingTop?: number | string;
+  /**
+   * Optional horizontal scroll-padding offset (`scroll-padding-left`) to keep focused descendants
+   * clear of sticky left columns inside the scroll container (WCAG 2.2 SC 2.4.11 / Technique C43).
+   */
+  scrollPaddingLeft?: number | string;
 };
 
 export type ScrollableRegionProps = ScrollableRegionBaseProps &
@@ -36,10 +46,11 @@ export type ScrollableRegionProps = ScrollableRegionBaseProps &
 
 /**
  * Shared keyboard-focusable scrollable region following WCAG 2.2 SC 2.1.1 (Keyboard / G202),
- * SC 2.4.7 (Focus Visible / C45, G195), and SC 1.4.10 (Reflow) for two-dimensional data tables
- * and vertical feeds.
+ * SC 2.4.7 (Focus Visible / C45, G195), SC 2.4.11 (Focus Not Obscured (Minimum) / C43), and
+ * SC 1.4.10 (Reflow) for two-dimensional data tables and vertical feeds.
  *
- * Centralizes `tabIndex={0}`, `role="region"`, required accessible naming, and the inset
+ * Centralizes `tabIndex={0}`, `role="region"`, required accessible naming, optional CSS
+ * `scroll-padding` offsets for sticky headers and columns, and the inset
  * `focus-visible:outline-offset-[-2px]` ring so keyboard users can Tab into any overflowing
  * container and scroll with native browser arrow keys.
  */
@@ -47,11 +58,23 @@ export function ScrollableRegion({
   axis = 'x',
   ariaLabel,
   ariaLabelledBy,
+  scrollPaddingTop,
+  scrollPaddingLeft,
   className,
+  style,
   ref,
   children,
   ...props
 }: ScrollableRegionProps) {
+  const mergedStyle: CSSProperties | undefined =
+    scrollPaddingTop !== undefined || scrollPaddingLeft !== undefined
+      ? {
+          ...(scrollPaddingTop !== undefined ? { scrollPaddingTop } : undefined),
+          ...(scrollPaddingLeft !== undefined ? { scrollPaddingLeft } : undefined),
+          ...style,
+        }
+      : style;
+
   return (
     <div
       {...props}
@@ -62,6 +85,7 @@ export function ScrollableRegion({
       // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- Scrollable region must be keyboard-focusable (WCAG 2.2 SC 2.1.1 / axe scrollable-region-focusable).
       tabIndex={0}
       className={cx(AXIS_CLASSES[axis], 'focus-visible:outline-offset-[-2px]', className)}
+      style={mergedStyle}
     >
       {children}
     </div>

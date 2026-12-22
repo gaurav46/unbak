@@ -36,6 +36,16 @@ import type { ScreenId } from '../lib/screenMeta';
 
 export const FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
 
+/** Track width of the sticky `name` column (`210px` in `grid-cols-[56px_210px_...]`). */
+const STICKY_NAME_COLUMN_WIDTH_PX = 210;
+/** Left bleed applied to sticky `name` cells via `-ml-3` (`0.75rem` = `12px`). */
+const STICKY_NAME_COLUMN_LEFT_BLEED_PX = 12;
+/** Extra horizontal clearance for the 1px divider and `:focus-visible` outline + offset (up to 6px at >=1920px). */
+const STICKY_COLUMN_FOCUS_BUFFER_PX = 10;
+/** Total `scroll-padding-left` offset (`232px`) keeping focused controls clear of the sticky `name` column. */
+const STICKY_NAME_COLUMN_SCROLL_PADDING_LEFT_PX =
+  STICKY_NAME_COLUMN_WIDTH_PX + STICKY_NAME_COLUMN_LEFT_BLEED_PX + STICKY_COLUMN_FOCUS_BUFFER_PX;
+
 const CATALOG_TABLE_FEATURES = tableFeatures({
   columnSizingFeature,
 });
@@ -646,6 +656,7 @@ export function CatalogExplorerScreen({
                   axis="both"
                   data-testid="virtualized-column-grid"
                   ariaLabel="Virtualized column catalog grid"
+                  scrollPaddingLeft={STICKY_NAME_COLUMN_SCROLL_PADDING_LEFT_PX}
                   className="h-[460px] sm:h-[520px] min-[1800px]:h-[640px] scroll-pt-14"
                 >
                   <div
