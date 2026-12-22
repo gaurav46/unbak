@@ -76,8 +76,8 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     (including `discovery_job_updated`, `probe_job_updated`, `schema_drift_detected`,
     `policy_updated`, `policy_archived`, `policy_restored`, `pipeline_updated`,
     `pipeline_deleted`, and `classification_rule_pack_{created,updated,deleted}`, carrying typed
-    `route_context` deep-link metadata and routing `key_created` / `key_rotated` to `"keys"` and
-    `pqc_keys_rotated` to `"security"`), never emits sample values or secrets, performs full `ML-DSA-65` verification on
+    `route_context` deep-link metadata and routing `key_created` / `key_updated` / `key_deleted` /
+    `key_rotated` to `"keys"` and `pqc_keys_rotated` to `"security"`), never emits sample values or secrets, performs full `ML-DSA-65` verification on
     initial auth and in-band `Auth` rotations, and re-validates steady-state sessions in O(1) via
     the stored SHA-256 `token_hash` on targeted auth mutations (with `RoleUpdated`/`RoleDeleted`
     scoped to assigned users), `RecvError::Lagged` (before `Resync`), `Ping`, and periodic
@@ -121,11 +121,13 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     MAC key, clears consumed nonces, and resets the eviction watermark so all pre-rotation
     challenges are immediately invalidated.
   - `POST /api/auth/login`, `POST /api/auth/change-password`, `POST /api/users`,
-    `POST /api/users/{id}/reset-password`, and `POST /api/keys` (`pqc_encrypted_secret`) require
-    `PqcEncryptedEnvelope.challenge` and bind it into AAD as `<op>:<principal>:<challenge>`
-    (`auth.login:<username>:<challenge>`, `auth.change-password.current:<user_id>:<challenge>`,
+    `POST /api/users/{id}/reset-password`, `POST /api/keys` (`pqc_encrypted_secret`), and
+    `PATCH /api/keys/{id}` (`pqc_encrypted_secret`) require `PqcEncryptedEnvelope.challenge` and
+    bind it into AAD as `<op>:<principal>:<challenge>` (`auth.login:<username>:<challenge>`,
+    `auth.change-password.current:<user_id>:<challenge>`,
     `auth.change-password.new:<user_id>:<challenge>`, `users.create:<username>:<challenge>`,
-    `users.reset-password:<user_id>:<challenge>`, `keys.create:<name>:<purpose>:<challenge>`). Each
+    `users.reset-password:<user_id>:<challenge>`, `keys.create:<name>:<purpose>:<challenge>`,
+    `keys.update:<secret_id>:<purpose>:<challenge>`). Each
     challenge is atomically consumed on first use and validated against a bounded envelope replay
     cache (`SHA-256` length-prefixed digest of `(key_id, kem_ciphertext, nonce)`, 600-second TTL,
     max 8,192 entries) managed behind a dedicated mutex decoupled from the global store `RwLock`,
@@ -243,6 +245,15 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     exposing raw key bytes.
   - `POST /api/keys` (`keys:manage`) treats `CreateSecretRequest.kek_id` as optional: when omitted,
     `null`, or blank, the server defaults to its active KEK ID.
+  - `PATCH /api/keys/{id}` (`keys:manage`) updates logical secret metadata, re-wraps under a target
+    KEK, or replaces user-supplied secret material sealed with `ML-KEM-768` (`pqc_encrypted_secret`,
+    AAD `keys.update:<secret_id>:<purpose>:<challenge>`) and broadcasts `key_updated`;
+    `DELETE /api/keys/{id}` (`keys:manage`) deletes unreferenced secrets and broadcasts
+    `key_deleted`.
+  - `GET /api/connections/credential-keys` (`connections:manage` or `keys:read`) lists only
+    credential-purpose secrets (`ALLOWED_CREDENTIAL_SECRET_PURPOSES`) so operators can bind
+    connector credentials without full `keys:read` visibility into de-identification or signing
+    keys.
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres
   `FOR UPDATE SKIP LOCKED`), heartbeat renewal, expired-lease reclaim, and idempotent completion.
   - `GET /api/runs` (`catalog:read`) lists persisted runs ordered by `started_at DESC, id DESC` with
@@ -349,5 +360,10 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `POST /api/notifications/deliveries/{id}/retry`) are bounded by `probe_semaphore` (returning
     HTTP `429 Too Many Requests` when saturated), SSRF-checked against `ProbePolicy`, and recorded
     in the signed audit log (including `notification.delivery.retry`).
+  - **Webhook signing secret hardening (ADR 0008 / ADR 0012):** attaching `secret_id` is permitted
+    only on `generic_webhook` notification channels and only for secrets whose `purpose` is in
+    `ALLOWED_WEBHOOK_SECRET_PURPOSES` (`webhook_signing`). Attaching or changing a signing secret,
+    or changing the destination URL of a signed notification channel, additionally requires
+    `keys:manage` (returning HTTP `403 Forbidden` otherwise).
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so
   `ui/` generates TypeScript types directly from the server contract.
