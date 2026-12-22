@@ -93,7 +93,6 @@ import { InlineDisclosure } from '../components/InlineDisclosure';
 import {
   LiveStatusRegion,
   LoadingStatus,
-  restoreFocusOrFallback,
   type LiveStatusAction,
 } from '../components/LiveStatusRegion';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
@@ -113,6 +112,7 @@ import { StageHandoffBar } from '../components/StageHandoffBar';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
 import { SubsettingPanel } from '../components/SubsettingPanel';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
 import { pipelineHandoff } from '../lib/pipelineHandoff';
@@ -868,23 +868,9 @@ function PolicyVersionEditor({
     }
   }, []);
   const [pendingUndo, setPendingUndo] = useState<PendingUndoState | null>(null);
-  const wasPendingUndoVisibleRef = useRef(false);
-  const pendingUndoDismissFocusRef = useRef(false);
-
-  useEffect(() => {
-    const wasVisible = wasPendingUndoVisibleRef.current;
-    const isVisible = pendingUndo !== null;
-    wasPendingUndoVisibleRef.current = isVisible;
-
-    if (wasVisible && !isVisible) {
-      const shouldRestore = pendingUndoDismissFocusRef.current;
-      pendingUndoDismissFocusRef.current = false;
-      const active = document.activeElement;
-      if (shouldRestore && (active === null || active === document.body)) {
-        restoreFocusOrFallback();
-      }
-    }
-  }, [pendingUndo]);
+  const armUndoFocusRestore = useDismissFocusRestore({
+    isVisible: pendingUndo !== null,
+  });
   const setMessage = useCallback(
     (next: { tone: 'ok' | 'error'; text: string; action?: LiveStatusAction } | null) => {
       onScreenMessage?.(next);
@@ -2094,7 +2080,7 @@ function PolicyVersionEditor({
                 <button
                   type="button"
                   onClick={() => {
-                    pendingUndoDismissFocusRef.current = true;
+                    armUndoFocusRestore();
                     setPendingUndo(null);
                   }}
                   className="min-h-8 rounded-full border border-amber-600 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100 transition-colors"

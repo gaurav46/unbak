@@ -1,5 +1,8 @@
-import { useEffect, useRef, type ReactNode, type Ref, type RefObject } from 'react';
+import { type ReactNode, type Ref, type RefObject } from 'react';
 import { AlertCircle, CheckCircle2, Info } from 'lucide-react';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+
+export { restoreFocusOrFallback } from '../lib/useDismissFocusRestore';
 
 export type LiveStatusTone = 'success' | 'info' | 'error';
 
@@ -29,24 +32,6 @@ export interface LiveStatusRegionProps {
   alertTestId?: string;
   /** Optional ref forwarded to the persistent `role="status"` element for focus handoff. */
   statusRef?: Ref<HTMLDivElement>;
-}
-
-/**
- * Moves focus to `returnFocusRef.current` when connected and enabled, otherwise falls back to
- * `#main-content` (`tabIndex={-1}` in `AppShell`) so dismissing an element never drops focus to
- * `document.body` (WCAG 2.2 SC 2.4.3).
- */
-export function restoreFocusOrFallback(returnFocusRef?: RefObject<HTMLElement | null>): void {
-  const candidates: (HTMLElement | null | undefined)[] = [
-    returnFocusRef?.current,
-    document.getElementById('main-content'),
-  ];
-  for (const element of candidates) {
-    if (!element || !element.isConnected) continue;
-    if ('disabled' in element && (element as HTMLButtonElement).disabled) continue;
-    element.focus();
-    if (document.activeElement === element) return;
-  }
 }
 
 const BANNER_STYLES: Record<
@@ -113,43 +98,14 @@ export function LiveStatusRegion({
   const alertMessage = isError ? text : null;
   const styles = BANNER_STYLES[tone];
 
-  const wasVisibleRef = useRef(isVisible);
-  const pendingFocusRestoreRef = useRef(false);
-  const returnFocusRefRef = useRef(returnFocusRef);
-
-  useEffect(() => {
-    returnFocusRefRef.current = returnFocusRef;
-  }, [returnFocusRef]);
-
-  useEffect(() => {
-    const wasVisible = wasVisibleRef.current;
-    wasVisibleRef.current = isVisible;
-
-    if (wasVisible && !isVisible) {
-      const shouldRestore = pendingFocusRestoreRef.current;
-      pendingFocusRestoreRef.current = false;
-      const active = document.activeElement;
-      const focusLostToBody = active === null || active === document.body;
-      if (shouldRestore && focusLostToBody) {
-        restoreFocusOrFallback(returnFocusRefRef.current);
-      }
-    }
-  }, [isVisible]);
-
-  useEffect(() => {
-    return () => {
-      if (pendingFocusRestoreRef.current) {
-        pendingFocusRestoreRef.current = false;
-        const active = document.activeElement;
-        if (active === null || active === document.body) {
-          restoreFocusOrFallback(returnFocusRefRef.current);
-        }
-      }
-    };
-  }, []);
+  const armFocusRestore = useDismissFocusRestore({
+    isVisible,
+    returnFocusRef,
+    restoreOnUnmount: true,
+  });
 
   const handleDismiss = () => {
-    pendingFocusRestoreRef.current = true;
+    armFocusRestore();
     onDismiss?.();
   };
 

@@ -29,7 +29,6 @@ import {
 } from 'react';
 import { useSchemaChanges } from '../api/hooks';
 import { CountBadge } from './CountBadge';
-import { restoreFocusOrFallback } from './LiveStatusRegion';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { UserAvatar } from './UserAvatar';
@@ -38,6 +37,7 @@ import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 import { canAccessScreen } from '../lib/screenAccess';
 import { getScreenMeta, NAV_SCREEN_META, type ScreenId } from '../lib/screenMeta';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 
 const ChangePasswordDialog = lazyWithRetry(
@@ -145,23 +145,10 @@ export function AppShell({
     null,
   );
   const [passwordNotice, setPasswordNotice] = useState<string | null>(null);
-  const wasPasswordNoticeVisibleRef = useRef(false);
-  const pendingPasswordNoticeFocusRef = useRef(false);
-
-  useEffect(() => {
-    const wasVisible = wasPasswordNoticeVisibleRef.current;
-    const isVisible = passwordNotice !== null;
-    wasPasswordNoticeVisibleRef.current = isVisible;
-
-    if (wasVisible && !isVisible) {
-      const shouldRestore = pendingPasswordNoticeFocusRef.current;
-      pendingPasswordNoticeFocusRef.current = false;
-      const active = document.activeElement;
-      if (shouldRestore && (active === null || active === document.body)) {
-        restoreFocusOrFallback(mainRef);
-      }
-    }
-  }, [passwordNotice]);
+  const armPasswordNoticeFocusRestore = useDismissFocusRestore({
+    isVisible: passwordNotice !== null,
+    returnFocusRef: mainRef,
+  });
 
   useEffect(() => {
     if (!changePasswordOpen) {
@@ -758,7 +745,7 @@ export function AppShell({
                 type="button"
                 aria-label="Dismiss notification"
                 onClick={() => {
-                  pendingPasswordNoticeFocusRef.current = true;
+                  armPasswordNoticeFocusRestore();
                   setPasswordNotice(null);
                 }}
                 className="p-1 rounded-md text-emerald-700 hover:bg-emerald-100"

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type SubmitEvent } from 'react';
+import { useRef, useState, type SubmitEvent } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -79,7 +79,7 @@ import {
 } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
-import { LoadingStatus, restoreFocusOrFallback } from '../components/LiveStatusRegion';
+import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PermissionNotice } from '../components/PermissionNotice';
@@ -91,6 +91,7 @@ import { RunStatusBadge } from '../components/StatusBadge';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import {
   DEFAULT_PRESET_CRON,
   SCHEDULE_INTERVAL_PRESETS,
@@ -540,25 +541,13 @@ export function PipelinesRunsScreen({
 
   const pipelineSearchRef = useRef<HTMLInputElement | null>(null);
   const isBulkScheduleBarVisible = canCreate && selectedPipelineIds.size > 0;
-  const wasBulkScheduleBarVisibleRef = useRef(isBulkScheduleBarVisible);
-  const pendingBulkFocusRestoreRef = useRef(false);
-
-  useEffect(() => {
-    const wasVisible = wasBulkScheduleBarVisibleRef.current;
-    wasBulkScheduleBarVisibleRef.current = isBulkScheduleBarVisible;
-
-    if (wasVisible && !isBulkScheduleBarVisible) {
-      const shouldRestore = pendingBulkFocusRestoreRef.current;
-      pendingBulkFocusRestoreRef.current = false;
-      const active = document.activeElement;
-      if (shouldRestore && (active === null || active === document.body)) {
-        restoreFocusOrFallback(pipelineSearchRef);
-      }
-    }
-  }, [isBulkScheduleBarVisible]);
+  const armBulkFocusRestore = useDismissFocusRestore({
+    isVisible: isBulkScheduleBarVisible,
+    returnFocusRef: pipelineSearchRef,
+  });
 
   const handleClearSelection = () => {
-    pendingBulkFocusRestoreRef.current = true;
+    armBulkFocusRestore();
     setSelectedPipelineIds(new Set());
   };
 
@@ -576,7 +565,7 @@ export function PipelinesRunsScreen({
       {
         onSuccess: (response) => {
           setBulkScheduleResult({ action, response });
-          pendingBulkFocusRestoreRef.current = true;
+          armBulkFocusRestore();
           setSelectedPipelineIds(new Set());
           const verb = scheduleEnabled ? 'Resumed' : 'Paused';
           const parts = [
