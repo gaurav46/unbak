@@ -922,6 +922,21 @@ function assertNoInlineCredentials(config: unknown): void {
   }
 }
 
+function assertCredentialSecretRef(secretId: string): void {
+  if (!UUID_RE.test(secretId)) {
+    throw validation('secret_id must be a valid UUID');
+  }
+  const found = state.secrets.find((s) => s.id === secretId);
+  if (!found) {
+    throw validation(`secret_id \`${secretId}\` does not reference an existing key`);
+  }
+  if (found.purpose !== 'connection_credential') {
+    throw validation(
+      `secret_id references a secret with purpose \`${found.purpose}\` which is not permitted for connection or sink credentials; use a \`connection_credential\` secret`,
+    );
+  }
+}
+
 function probeSecretStep(secretId: string | null, kind?: string): ProbeStepResult {
   if (!secretId) {
     return {
@@ -948,6 +963,15 @@ function probeSecretStep(secretId: string | null, kind?: string): ProbeStepResul
       status: 'fatal',
       message: `Secret key ${secretId} was not found in the key store`,
       hint: 'Create the secret key first or select an existing key.',
+      latency_ms: 2,
+    };
+  }
+  if (found.purpose !== 'connection_credential') {
+    return {
+      name: 'Secret reference',
+      status: 'fatal',
+      message: `Secret \`${found.name}\` (v${found.version}) has purpose \`${found.purpose}\` which is not permitted for connection or sink credentials; expected \`connection_credential\``,
+      hint: 'Attach a `connection_credential` secret rather than a de-identification, certificate, or signing key.',
       latency_ms: 2,
     };
   }
@@ -2629,6 +2653,10 @@ export const handlers: HttpHandler[] = [
         .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id)),
     }));
   }),
+  route('get', '/connections/credential-keys', ({ caller }) => {
+    requireAnyPermission(caller, ['connections:manage', 'keys:read']);
+    return state.secrets.filter((secret) => secret.purpose === 'connection_credential');
+  }),
   route(
     'post',
     '/connections',
@@ -2643,12 +2671,7 @@ export const handlers: HttpHandler[] = [
         throw conflict(`connection \`${body.name.trim()}\` already exists`);
       }
       if (body.secret_id) {
-        if (!UUID_RE.test(body.secret_id)) {
-          throw validation('secret_id must be a valid UUID');
-        }
-        if (!state.secrets.some((s) => s.id === body.secret_id)) {
-          throw validation(`secret_id \`${body.secret_id}\` does not reference an existing key`);
-        }
+        assertCredentialSecretRef(body.secret_id);
       }
       const created = {
         id: nextMockId(MOCK_ID_KIND.connection),
@@ -2696,12 +2719,7 @@ export const handlers: HttpHandler[] = [
     }
     if ('secret_id' in body) {
       if (body.secret_id) {
-        if (!UUID_RE.test(body.secret_id)) {
-          throw validation('secret_id must be a valid UUID');
-        }
-        if (!state.secrets.some((s) => s.id === body.secret_id)) {
-          throw validation(`secret_id \`${body.secret_id}\` does not reference an existing key`);
-        }
+        assertCredentialSecretRef(body.secret_id);
         existing.secret_id = body.secret_id;
       } else {
         existing.secret_id = null;
@@ -2808,12 +2826,7 @@ export const handlers: HttpHandler[] = [
         throw validation('object store URL must use s3://, gs://, az://, abfss:// or file://');
       }
       if (body.secret_id) {
-        if (!UUID_RE.test(body.secret_id)) {
-          throw validation('secret_id must be a valid UUID');
-        }
-        if (!state.secrets.some((s) => s.id === body.secret_id)) {
-          throw validation(`secret_id \`${body.secret_id}\` does not reference an existing key`);
-        }
+        assertCredentialSecretRef(body.secret_id);
       }
       const created = {
         id: nextMockId(MOCK_ID_KIND.sink),
@@ -2872,12 +2885,7 @@ export const handlers: HttpHandler[] = [
     }
     if ('secret_id' in body) {
       if (body.secret_id) {
-        if (!UUID_RE.test(body.secret_id)) {
-          throw validation('secret_id must be a valid UUID');
-        }
-        if (!state.secrets.some((s) => s.id === body.secret_id)) {
-          throw validation(`secret_id \`${body.secret_id}\` does not reference an existing key`);
-        }
+        assertCredentialSecretRef(body.secret_id);
         existing.secret_id = body.secret_id;
       } else {
         existing.secret_id = null;

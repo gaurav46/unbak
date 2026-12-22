@@ -472,6 +472,10 @@ pub fn build_router(mut state: AppState) -> Router {
             get(list_connections).post(create_connection),
         )
         .route("/api/connections/overview", get(list_connections_overview))
+        .route(
+            "/api/connections/credential-keys",
+            get(list_connection_credential_keys),
+        )
         .route("/api/connections/test", post(test_connection_draft))
         .route(
             "/api/connections/{id}",
@@ -3140,6 +3144,27 @@ async fn fail_probe_job(
 async fn list_keys(user: AuthUser, State(state): State<AppState>) -> Result<Json<Vec<SecretRef>>> {
     user.require_permission(Permission::KeysRead)?;
     Ok(Json(state.store.list_secrets().await?))
+}
+
+async fn list_connection_credential_keys(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<SecretRef>>> {
+    if !user.has_permission(Permission::ConnectionsManage)
+        && !user.has_permission(Permission::KeysRead)
+    {
+        return Err(ServerError::Forbidden(
+            "endpoint requires permission `connections:manage` or `keys:read`".to_owned(),
+        ));
+    }
+    let keys = state
+        .store
+        .list_secrets()
+        .await?
+        .into_iter()
+        .filter(|secret| secret.purpose == "connection_credential")
+        .collect();
+    Ok(Json(keys))
 }
 
 async fn create_key(

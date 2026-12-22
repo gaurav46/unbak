@@ -293,7 +293,7 @@ async fn connections_and_sinks_crud_rbac_adr0008_audit_and_events() {
         Some(&h.admin_token),
         Some(json!({
             "name": "ch-dev-sink-key",
-            "purpose": "sink_credential",
+            "purpose": "connection_credential",
             "kek_id": "kek-synthetic-01",
             "algorithm": "AES-256-GCM",
             "ciphertext": "c3ludGhldGljLWNpcGhlcnRleHQ=",
@@ -1529,7 +1529,13 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
     .await;
 
     let mut disallowed_ids = Vec::new();
-    for purpose in ["tokenization", "date_shift", "fake_seed", "webhook_signing"] {
+    for purpose in [
+        "tokenization",
+        "date_shift",
+        "fake_seed",
+        "backup_cert",
+        "webhook_signing",
+    ] {
         let (st, val) = send_json(
             &h.app,
             Method::POST,
@@ -1598,6 +1604,11 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
             StatusCode::UNPROCESSABLE_ENTITY,
             "purpose={purpose}: {err}"
         );
+        let msg = err["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains(purpose) && msg.contains("connection_credential"),
+            "POST /api/connections error should name rejected purpose `{purpose}` and require `connection_credential`: {msg}"
+        );
 
         // 2. PATCH /api/connections/{id} rejects non-credential purposes.
         let (st, err) = send_json(
@@ -1612,6 +1623,11 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
             st,
             StatusCode::UNPROCESSABLE_ENTITY,
             "purpose={purpose}: {err}"
+        );
+        let msg = err["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains(purpose) && msg.contains("connection_credential"),
+            "PATCH /api/connections error should name rejected purpose `{purpose}` and require `connection_credential`: {msg}"
         );
 
         // 3. POST /api/sinks rejects non-credential purposes.
@@ -1633,6 +1649,11 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
             StatusCode::UNPROCESSABLE_ENTITY,
             "purpose={purpose}: {err}"
         );
+        let msg = err["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains(purpose) && msg.contains("connection_credential"),
+            "POST /api/sinks error should name rejected purpose `{purpose}` and require `connection_credential`: {msg}"
+        );
 
         // 4. PATCH /api/sinks/{id} rejects non-credential purposes.
         let (st, err) = send_json(
@@ -1647,6 +1668,11 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
             st,
             StatusCode::UNPROCESSABLE_ENTITY,
             "purpose={purpose}: {err}"
+        );
+        let msg = err["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains(purpose) && msg.contains("connection_credential"),
+            "PATCH /api/sinks error should name rejected purpose `{purpose}` and require `connection_credential`: {msg}"
         );
 
         // 5. Draft connection and sink probes fail preflight with Fatal and never enqueue a worker job.
@@ -1669,6 +1695,18 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
         assert!(
             probe.job_id.is_none(),
             "must not enqueue worker probe job for {purpose}"
+        );
+        let secret_step = probe
+            .steps
+            .iter()
+            .find(|s| s.name == "Secret reference")
+            .expect("Secret reference step");
+        assert_eq!(secret_step.status, ProbeStepStatus::Fatal);
+        assert!(
+            secret_step.message.contains(purpose)
+                && secret_step.message.contains("connection_credential"),
+            "probe step should name `{purpose}` and require `connection_credential`: {}",
+            secret_step.message
         );
 
         let (st, sink_probe_val) = send_json(
@@ -1737,8 +1775,8 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
         "lease_next_probe_job must never attach a non-credential wrapped_secret"
     );
 
-    // 7. Allowed credential purposes (`connection_credential`, `sink_credential`, `backup_cert`) succeed.
-    for purpose in ["connection_credential", "sink_credential", "backup_cert"] {
+    // 7. Only `connection_credential` succeeds.
+    for purpose in ["connection_credential"] {
         let (st, val) = send_json(
             &h.app,
             Method::POST,
@@ -1800,8 +1838,8 @@ async fn operator_cannot_attach_unbound_or_foreign_secret_to_draft_or_modified_h
     };
 
     let pg_secret = create_cred("pg-prod-cred", "connection_credential").await;
-    let ch_secret = create_cred("ch-prod-cred", "sink_credential").await;
-    let ice_secret = create_cred("ice-prod-cred", "sink_credential").await;
+    let ch_secret = create_cred("ch-prod-cred", "connection_credential").await;
+    let ice_secret = create_cred("ice-prod-cred", "connection_credential").await;
     let fresh_secret = create_cred("fresh-unbound-cred", "connection_credential").await;
 
     // Admin registers saved resources bound to their respective secrets.
@@ -2157,8 +2195,8 @@ async fn target_binding_blocks_alias_smuggling_and_detach_rebind_bypasses() {
         }
     };
 
-    let ch_key = create_cred("ch-alias-cred", "sink_credential").await;
-    let ice_key = create_cred("ice-alias-cred", "sink_credential").await;
+    let ch_key = create_cred("ch-alias-cred", "connection_credential").await;
+    let ice_key = create_cred("ice-alias-cred", "connection_credential").await;
     let bak_key = create_cred("bak-alias-cred", "connection_credential").await;
     let az_key = create_cred("az-alias-cred", "connection_credential").await;
 

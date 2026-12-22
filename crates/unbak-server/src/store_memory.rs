@@ -111,10 +111,10 @@ fn validate_credential_secret_reference(
         ServerError::Validation("secret_id does not reference an existing key in Keys".to_owned())
     })?;
     if !is_allowed_credential_secret_purpose(&stored.meta.purpose) {
-        return Err(ServerError::Validation(
-            "secret_id references a secret whose purpose is not permitted for connection or sink credentials; use a credential-purpose secret (`connection_credential`, `sink_credential`, or `backup_cert`)"
-                .to_owned(),
-        ));
+        return Err(ServerError::Validation(format!(
+            "secret_id references a secret with purpose `{}` which is not permitted for connection or sink credentials; use a `connection_credential` secret",
+            stored.meta.purpose
+        )));
     }
     if actor.has_permission(Permission::KeysManage) {
         return Ok(());

@@ -476,7 +476,7 @@ async fn unwrap_lease_credentials(
                         "Attached secret envelope purpose is not permitted for connection or sink probes"
                             .to_owned(),
                     hint: Some(
-                        "Attach a credential-purpose secret (`connection_credential`, `sink_credential`, or `backup_cert`) rather than a de-identification or signing key."
+                        "Attach a `connection_credential` secret rather than a de-identification, certificate, or signing key."
                             .to_owned(),
                     ),
                     latency_ms: Some(elapsed_ms(started)),

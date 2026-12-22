@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState, type FormEvent } from 'react';
-import { AlertTriangle, KeyRound, Plus, RefreshCw, ShieldAlert } from 'lucide-react';
+import { AlertTriangle, Check, Copy, KeyRound, Plus, RefreshCw, ShieldAlert } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useKeys, useRotateKey } from '../api/hooks';
 import type { SecretRef } from '../api/types';
@@ -13,6 +13,11 @@ import { PermissionNotice } from '../components/PermissionNotice';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
+import { useCopyFeedback } from '../lib/useCopyFeedback';
+
+function truncateSecretId(id: string): string {
+  return id.length > 13 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id;
+}
 
 function purposeBadgeClass(purpose: string): string {
   switch (purpose) {
@@ -45,7 +50,21 @@ export function KeysSecretsScreen() {
   const [rotateReason, setRotateReason] = useState('');
   const [rotateError, setRotateError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [createdSecretBanner, setCreatedSecretBanner] = useState<Pick<
+    SecretRef,
+    'id' | 'name'
+  > | null>(null);
   const rotateKekInputRef = useRef<HTMLInputElement | null>(null);
+  const { copiedValue: copiedSecretId, copy: copySecretValue } = useCopyFeedback();
+
+  const handleCopySecretId = useCallback(
+    (secret: Pick<SecretRef, 'id' | 'name'>) => {
+      copySecretValue(secret.id);
+      setCreatedSecretBanner(null);
+      setStatusMessage(`Copied secret ID for "${secret.name}" (${secret.id}).`);
+    },
+    [copySecretValue],
+  );
 
   const closeRotateModal = useCallback(() => {
     setRotatingSecret(null);
@@ -76,6 +95,7 @@ export function KeysSecretsScreen() {
       },
       {
         onSuccess: (updated) => {
+          setCreatedSecretBanner(null);
           setStatusMessage(
             `Rotated "${updated.name}" to v${updated.version} under KEK ${updated.kek_id}.`,
           );
@@ -122,7 +142,18 @@ export function KeysSecretsScreen() {
             tone="success"
             testId="keys-status-region"
             className="mb-6"
-            onDismiss={() => setStatusMessage(null)}
+            action={
+              createdSecretBanner
+                ? {
+                    label: 'Copy ID',
+                    onClick: () => handleCopySecretId(createdSecretBanner),
+                  }
+                : undefined
+            }
+            onDismiss={() => {
+              setStatusMessage(null);
+              setCreatedSecretBanner(null);
+            }}
           />
 
           <section
@@ -190,28 +221,31 @@ export function KeysSecretsScreen() {
                 <table className="min-w-full text-left text-xs">
                   <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-200">
                     <tr>
-                      <th scope="col" className="px-4 py-2.5">
+                      <th scope="col" className="px-3 py-2.5">
                         Name
                       </th>
-                      <th scope="col" className="px-4 py-2.5">
+                      <th scope="col" className="px-3 py-2.5">
+                        Secret ID
+                      </th>
+                      <th scope="col" className="px-3 py-2.5">
                         Purpose
                       </th>
-                      <th scope="col" className="px-4 py-2.5">
+                      <th scope="col" className="px-3 py-2.5">
                         KEK ID
                       </th>
-                      <th scope="col" className="px-4 py-2.5">
+                      <th scope="col" className="px-3 py-2.5">
                         Algorithm
                       </th>
-                      <th scope="col" className="px-4 py-2.5">
+                      <th scope="col" className="px-3 py-2.5">
                         Version
                       </th>
-                      <th scope="col" className="px-4 py-2.5">
+                      <th scope="col" className="px-3 py-2.5">
                         Created
                       </th>
-                      <th scope="col" className="px-4 py-2.5">
+                      <th scope="col" className="px-3 py-2.5">
                         Last Rotated
                       </th>
-                      <th scope="col" className="px-4 py-2.5 text-right">
+                      <th scope="col" className="px-3 py-2.5 text-right">
                         Actions
                       </th>
                     </tr>
@@ -219,38 +253,61 @@ export function KeysSecretsScreen() {
                   <tbody className="divide-y divide-slate-100">
                     {secrets.map((secret) => (
                       <tr key={secret.id} className="hover:bg-slate-50/70">
-                        <td className="px-4 py-3 font-mono font-semibold text-slate-900">
+                        <td className="px-3 py-3 font-mono font-semibold text-slate-900">
                           {secret.name}
                         </td>
-                        <td className="px-4 py-3">
+                        <td className="px-3 py-3 whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <code
+                              className="font-mono text-[11px] text-slate-700"
+                              title={secret.id}
+                            >
+                              {truncateSecretId(secret.id)}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() => handleCopySecretId(secret)}
+                              aria-label={`Copy secret ID for ${secret.name}`}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-teal-700"
+                            >
+                              {copiedSecretId === secret.id ? (
+                                <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
+                              ) : (
+                                <Copy className="h-3 w-3 text-slate-500" aria-hidden="true" />
+                              )}
+                              <span>{copiedSecretId === secret.id ? 'Copied' : 'Copy ID'}</span>
+                            </button>
+                          </div>
+                        </td>
+                        <td className="px-3 py-3 whitespace-nowrap">
                           <span
                             className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium ${purposeBadgeClass(secret.purpose)}`}
                           >
                             {secret.purpose}
                           </span>
                         </td>
-                        <td className="px-4 py-3 font-mono text-slate-700 whitespace-nowrap">
+                        <td className="px-3 py-3 font-mono text-slate-700 whitespace-nowrap">
                           {secret.kek_id}
                         </td>
-                        <td className="px-4 py-3 font-mono text-slate-600 whitespace-nowrap">
+                        <td className="px-3 py-3 font-mono text-slate-600 whitespace-nowrap">
                           {secret.algorithm}
                         </td>
-                        <td className="px-4 py-3 font-mono font-semibold text-slate-800">
+                        <td className="px-3 py-3 font-mono font-semibold text-slate-800 whitespace-nowrap">
                           v{secret.version}
                         </td>
-                        <td className="px-4 py-3 text-slate-600 whitespace-nowrap">
+                        <td className="px-3 py-3 text-slate-600 whitespace-nowrap">
                           {formatTimestamp(secret.created_at)}
                         </td>
-                        <td className="px-4 py-3 text-slate-600 whitespace-nowrap">
+                        <td className="px-3 py-3 text-slate-600 whitespace-nowrap">
                           {secret.rotated_at ? formatTimestamp(secret.rotated_at) : '—'}
                         </td>
-                        <td className="px-4 py-3 text-right">
+                        <td className="px-3 py-3 text-right whitespace-nowrap">
                           <OutlinedButton
                             disabled={!canManageKeys}
                             disabledReason="Rotating keys requires the Admin role."
                             onClick={() => openRotateModal(secret)}
                             aria-label={`Rotate key ${secret.name}`}
-                            className="inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-semibold whitespace-nowrap"
+                            className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
                           >
                             <RefreshCw className="h-3 w-3" aria-hidden="true" />
                             Rotate
@@ -271,8 +328,9 @@ export function KeysSecretsScreen() {
             onClose={() => setCreateOpen(false)}
             onCreated={(created) => {
               setCreateOpen(false);
+              setCreatedSecretBanner({ id: created.id, name: created.name });
               setStatusMessage(
-                `Created "${created.name}" (${created.purpose}, v${created.version}).`,
+                `Created "${created.name}" (${created.purpose}, v${created.version}) · Secret ID: ${created.id}`,
               );
             }}
           />

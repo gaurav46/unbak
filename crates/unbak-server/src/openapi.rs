@@ -450,6 +450,21 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/connections/credential-keys",
+        json!({
+            "get": op(
+                "listConnectionCredentialKeys",
+                "connections",
+                "List connection_credential secret metadata references usable for source connections and target sinks (connections:manage or keys:read; metadata only per ADR 0008)",
+                true,
+                json!([]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("SecretRef") })
+            )
+        }),
+    );
+    add(
         "/api/connections/test",
         json!({
             "post": with_429_response(
@@ -3751,6 +3766,7 @@ mod tests {
         assert!(paths["/api/pipelines/{id}"]["delete"].is_object());
         assert!(paths.contains_key("/api/policies/{id}/versions/{v}/approve"));
         assert!(paths.contains_key("/api/samples/{id}/unmask"));
+        assert!(paths.contains_key("/api/connections/credential-keys"));
         assert!(paths.contains_key("/api/connections/{id}/discover"));
         assert!(paths.contains_key("/api/connections/{id}/discovery-jobs"));
         assert!(paths.contains_key("/api/worker/discovery/lease"));

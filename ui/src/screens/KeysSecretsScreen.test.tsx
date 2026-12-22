@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -271,5 +271,73 @@ describe('KeysSecretsScreen', () => {
     expect(createButtons).toHaveLength(2);
     await user.click(createButtons[1]!);
     expect(await screen.findByRole('dialog')).toBeInTheDocument();
+  });
+
+  it('displays truncated monospace Secret ID with Copy ID button per row and in the post-creation banner', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const createdId = '00000000-0000-4000-8014-000000000099';
+    server.use(
+      http.post(`${API_BASE}/keys`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            id: createdId,
+            name: String(body.name),
+            purpose: String(body.purpose),
+            kek_id: String(body.kek_id),
+            algorithm: 'AES-256-GCM',
+            version: 1,
+            created_by: 'u-admin',
+            created_at: new Date().toISOString(),
+            rotated_at: null,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('casey.admin', 'keys');
+    expect(await screen.findByText('pg-claims-readonly-cred')).toBeInTheDocument();
+
+    // Table renders Secret ID column with truncated UUID and accessible per-row Copy ID button.
+    expect(screen.getByRole('columnheader', { name: /^secret id$/i })).toBeInTheDocument();
+    const copyRowBtn = screen.getByRole('button', {
+      name: /^copy secret id for pg-claims-readonly-cred$/i,
+    });
+    expect(copyRowBtn).toBeInTheDocument();
+    const row = copyRowBtn.closest('tr')!;
+    const truncatedCode = within(row).getByTitle(/^[0-9a-f-]{36}$/i);
+    const fullRowId = truncatedCode.getAttribute('title')!;
+    expect(truncatedCode).toHaveTextContent(`${fullRowId.slice(0, 8)}…${fullRowId.slice(-4)}`);
+
+    await user.click(copyRowBtn);
+    expect(writeText).toHaveBeenCalledWith(fullRowId);
+    const statusRegion = screen.getByTestId('keys-status-region');
+    expect(statusRegion).toHaveTextContent(
+      new RegExp(`copied secret id for "pg-claims-readonly-cred" \\(${fullRowId}\\)`, 'i'),
+    );
+
+    // Creating a new key shows its full UUID in the post-creation banner with a Copy ID action.
+    await user.click(screen.getByRole('button', { name: /new key \/ secret/i }));
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText(/secret name/i), 'api-automation-key');
+    await user.click(within(dialog).getByRole('button', { name: /generate key/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    expect(statusRegion).toHaveTextContent(createdId);
+    const bannerCopyBtn = screen.getByRole('button', { name: /^copy id$/i });
+    await user.click(bannerCopyBtn);
+    expect(writeText).toHaveBeenLastCalledWith(createdId);
+    expect(statusRegion).toHaveTextContent(
+      new RegExp(`copied secret id for "api-automation-key" \\(${createdId}\\)`, 'i'),
+    );
   });
 });

@@ -458,9 +458,14 @@ function SecretKeyField({
   if (canReadKeys) {
     return (
       <div>
-        <label htmlFor={id} className="block text-xs font-medium text-slate-700">
-          Secret Key
-        </label>
+        <div className="flex items-center gap-2">
+          <label htmlFor={id} className="block text-xs font-medium text-slate-700">
+            Secret Key
+          </label>
+          <span className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-800">
+            connection_credential
+          </span>
+        </div>
         <div className="mt-1 flex items-center gap-2">
           <Select
             id={id}
@@ -471,7 +476,7 @@ function SecretKeyField({
             <option value="">None (ambient credentials)</option>
             {keys.map((k) => (
               <option key={k.id} value={k.id}>
-                {k.name} (v{k.version})
+                {k.name} (v{k.version} · {k.purpose})
               </option>
             ))}
             {!hasSelectedInList && <option value={value}>{value}</option>}
@@ -492,8 +497,10 @@ function SecretKeyField({
           )}
         </div>
         <p className="mt-1 text-[11px] text-slate-500">
-          Credentials are envelope-encrypted via <code className="font-mono">/api/keys</code> or the
-          CLI and never stored in config JSON.
+          Credentials are envelope-encrypted via Keys &amp; Secrets or{' '}
+          <code className="font-mono">/api/keys</code>. Only{' '}
+          <code className="font-mono">connection_credential</code> secrets can be attached, and an
+          Admin can create new credentials.
         </p>
       </div>
     );
@@ -513,8 +520,10 @@ function SecretKeyField({
         className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
       />
       <p className="mt-1 text-[11px] text-slate-500">
-        Credentials are envelope-encrypted via <code className="font-mono">/api/keys</code> or the
-        CLI and never stored in config JSON.
+        Credentials are envelope-encrypted via Keys &amp; Secrets or{' '}
+        <code className="font-mono">/api/keys</code>. Only{' '}
+        <code className="font-mono">connection_credential</code> secrets can be attached, and an
+        Admin can create new credentials.
       </p>
     </div>
   );

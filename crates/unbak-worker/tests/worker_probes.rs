@@ -64,7 +64,7 @@ async fn wrap_secret_json(kek: &Arc<dyn KekProvider>, payload: serde_json::Value
     cipher
         .wrap_secret(
             format!("sec-{}", Uuid::new_v4()),
-            "connection_auth",
+            "connection_credential",
             payload.to_string().as_bytes(),
         )
         .await

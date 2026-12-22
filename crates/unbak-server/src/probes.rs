@@ -982,19 +982,21 @@ async fn check_secret_reference(
                     if !is_allowed_credential_secret_purpose(&found.purpose) {
                         let message = if can_read_keys {
                             format!(
-                                "Secret `{}` (v{}) has purpose `{}` which is not permitted for connection or sink credentials",
+                                "Secret `{}` (v{}) has purpose `{}` which is not permitted for connection or sink credentials; expected `connection_credential`",
                                 found.name, found.version, found.purpose
                             )
                         } else {
-                            "Referenced secret is not permitted for connection or sink credentials"
-                                .to_owned()
+                            format!(
+                                "Referenced secret has purpose `{}` which is not permitted for connection or sink credentials; expected `connection_credential`",
+                                found.purpose
+                            )
                         };
                         return ProbeStepResult {
                             name: "Secret reference".to_owned(),
                             status: ProbeStepStatus::Fatal,
                             message,
                             hint: Some(
-                                "Attach a credential-purpose secret (`connection_credential`, `sink_credential`, or `backup_cert`) rather than a de-identification or signing key."
+                                "Attach a `connection_credential` secret rather than a de-identification, certificate, or signing key."
                                     .to_owned(),
                             ),
                             latency_ms: Some(elapsed_ms(step_start)),

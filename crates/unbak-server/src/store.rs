@@ -71,15 +71,11 @@ const FORBIDDEN_CONFIG_CREDENTIAL_TOKENS: &[&str] = &[
 /// Explicit allow-list of secret `purpose` tags permitted for source connections, target sinks,
 /// and worker probe credential unwrapping (ADR 0008).
 ///
-/// Non-credential purposes (such as `"tokenization"`, `"date_shift"`, `"fake_seed"`,
-/// `"webhook_signing"`, `"audit_signing"`, `"token_signing"`, and `"credential_kem"`) are strictly
-/// rejected so callers cannot attach de-identification or signing keys to outbound probes.
-pub const ALLOWED_CREDENTIAL_SECRET_PURPOSES: &[&str] = &[
-    "connection_credential",
-    "sink_credential",
-    "backup_cert",
-    "connection_auth",
-];
+/// Only `"connection_credential"` is permitted; non-credential purposes (such as `"tokenization"`,
+/// `"date_shift"`, `"fake_seed"`, `"backup_cert"`, `"webhook_signing"`, `"audit_signing"`,
+/// `"token_signing"`, and `"credential_kem"`) are strictly rejected so callers cannot attach
+/// de-identification, certificate, or signing keys to connections, sinks, or outbound probes.
+pub const ALLOWED_CREDENTIAL_SECRET_PURPOSES: &[&str] = &["connection_credential"];
 
 /// Returns `true` if `purpose` is in [`ALLOWED_CREDENTIAL_SECRET_PURPOSES`].
 #[must_use]
