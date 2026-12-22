@@ -133,9 +133,11 @@ export function AppShell({
     readEphemeralBannerDismissed,
   );
   const showEphemeralBanner = isEphemeralStorage && !ephemeralBannerDismissed;
-  const wasEphemeralBannerVisibleRef = useRef(false);
-  const pendingEphemeralBannerFocusRef = useRef(false);
   const mainRef = useRef<HTMLElement | null>(null);
+  const armEphemeralBannerFocusRestore = useDismissFocusRestore({
+    isVisible: showEphemeralBanner,
+    returnFocusRef: mainRef,
+  });
   const activeNav = getScreenMeta(activeScreen);
   const accountHref = hrefForScreen
     ? hrefForScreen('account')
@@ -172,20 +174,6 @@ export function AppShell({
     isVisible: passwordNotice !== null,
     returnFocusRef: mainRef,
   });
-
-  useEffect(() => {
-    const wasVisible = wasEphemeralBannerVisibleRef.current;
-    wasEphemeralBannerVisibleRef.current = showEphemeralBanner;
-
-    if (wasVisible && !showEphemeralBanner) {
-      const shouldRestore = pendingEphemeralBannerFocusRef.current;
-      pendingEphemeralBannerFocusRef.current = false;
-      const active = document.activeElement;
-      if (shouldRestore && (active === null || active === document.body)) {
-        restoreFocusOrFallback(mainRef);
-      }
-    }
-  }, [showEphemeralBanner]);
 
   useEffect(() => {
     if (!changePasswordOpen) {
@@ -728,7 +716,7 @@ export function AppShell({
               <button
                 type="button"
                 onClick={() => {
-                  pendingEphemeralBannerFocusRef.current = true;
+                  armEphemeralBannerFocusRestore();
                   writeEphemeralBannerDismissed();
                   setEphemeralBannerDismissed(true);
                 }}

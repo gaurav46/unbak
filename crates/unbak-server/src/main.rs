@@ -1381,7 +1381,8 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("unbak-storage-warn-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).expect("mkdir");
         let pw_path = tmp.join("admin.pw");
-        std::fs::write(&pw_path, "synthetic-bootstrap-pass-1\n").expect("write pw");
+        let bootstrap_pw = format!("syn-{}", uuid::Uuid::new_v4());
+        std::fs::write(&pw_path, format!("{bootstrap_pw}\n")).expect("write pw");
 
         let args = ServerArgs::try_parse_from([
             "unbak-server",
@@ -1476,7 +1477,7 @@ mod tests {
                     .body(axum::body::Body::from(
                         serde_json::json!({
                             "username": "bootadmin",
-                            "password": "synthetic-bootstrap-pass-1"
+                            "password": bootstrap_pw
                         })
                         .to_string(),
                     ))
