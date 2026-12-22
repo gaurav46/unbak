@@ -102,6 +102,12 @@ def _create_valid_fixture(root: Path) -> None:
         "3. **Security & Audit**: PQC keys and audit verification.\n\n"
         "## Real-Time Updates\n\n"
         "All three screens stay synchronized across all 3 screens.\n\n"
+        "## Sign-in & Post-Quantum Transport\n\n"
+        "Uses AADs `auth.login:${username}:${challenge}`, "
+        "`auth.change-password.current:${userId}:${challenge}`, "
+        "`auth.change-password.new:${userId}:${challenge}`, "
+        "`keys.create:${name}:${purpose}:${challenge}`, and "
+        "`keys.update:${secretId}:${purpose}:${challenge}`.\n\n"
         "## Scripts\n\n"
         "Against a running server, pass `--cors-origin http://localhost:5173`:\n\n"
         "```bash\n"
@@ -136,11 +142,19 @@ def _create_valid_fixture(root: Path) -> None:
         "Supports `--allowed-backup-dir` and `--cors-origin`.\n\n"
         "Allowed credential secret purposes: `connection_credential`, `sink_credential`, "
         "`backup_cert`, `connection_auth`.\n\n"
+        "Allowed webhook secret purposes: `webhook_signing`.\n\n"
+        "Key events: `key_created`, `key_updated`.\n\n"
+        "PQC AADs: `auth.login:<username>:<challenge>`, "
+        "`auth.change-password.current:<user_id>:<challenge>`, "
+        "`auth.change-password.new:<user_id>:<challenge>`, "
+        "`keys.create:<name>:<purpose>:<challenge>`, "
+        "`keys.update:<secret_id>:<purpose>:<challenge>`.\n\n"
         "Routes: `POST /api/pipelines/bulk-schedule`, `POST /api/pipelines/{id}/clone`, "
         "`GET /api/runs` (`include_partitions=false`), `POST /api/runs/{id}/retry-failed`, "
         "`/api/notifications/channels`, `/api/notifications/channels/{id}`, "
         "`POST /api/notifications/channels/{id}/test`, `GET /api/notifications/deliveries`, "
-        "`POST /api/notifications/deliveries/{id}/retry`.\n",
+        "`POST /api/notifications/deliveries/{id}/retry`, `PATCH /api/keys/{id}`, "
+        "`GET /api/connections/credential-keys`.\n",
     )
     _write(
         root,
@@ -150,7 +164,22 @@ def _create_valid_fixture(root: Path) -> None:
         '    "sink_credential",\n'
         '    "backup_cert",\n'
         '    "connection_auth",\n'
-        "];\n",
+        "];\n"
+        'pub const ALLOWED_WEBHOOK_SECRET_PURPOSES: &[&str] = &["webhook_signing"];\n',
+    )
+    _write(
+        root,
+        "crates/unbak-server/src/store_memory.rs",
+        "fn secret_aads() {\n"
+        '    let aad = format!("keys.create:{name}:{purpose}:{challenge}");\n'
+        '    let aad = format!("keys.update:{secret_id_str}:{existing_purpose}:{challenge}");\n'
+        "}\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    fn ignored() {\n"
+        '        let aad = format!("test.ignored:{challenge}");\n'
+        "    }\n"
+        "}\n",
     )
     _write(
         root,
@@ -165,7 +194,14 @@ def _create_valid_fixture(root: Path) -> None:
         '        .route("/api/notifications/channels/{id}", patch(update_notification_channel))\n'
         '        .route("/api/notifications/channels/{id}/test", post(test_notification_channel))\n'
         '        .route("/api/notifications/deliveries", get(list_notification_deliveries))\n'
-        '        .route("/api/notifications/deliveries/{id}/retry", post(retry_notification_delivery));\n'
+        '        .route("/api/notifications/deliveries/{id}/retry", post(retry_notification_delivery))\n'
+        '        .route("/api/keys/{id}", patch(update_key).delete(delete_key))\n'
+        '        .route("/api/connections/credential-keys", get(list_connection_credential_keys));\n'
+        "}\n"
+        "fn auth_aads() {\n"
+        '    let aad = format!("auth.login:{}", req.username);\n'
+        '    let current_aad = format!("auth.change-password.current:{}", user.id());\n'
+        '    let new_aad = format!("auth.change-password.new:{}", user.id());\n'
         "}\n",
     )
     _write(
@@ -256,10 +292,10 @@ def _create_valid_fixture(root: Path) -> None:
         "    ConnectionCreated,\n"
         "    /// Probe job updated.\n"
         "    ProbeJobUpdated,\n"
-        "    /// Policy archived.\n"
-        "    PolicyArchived,\n"
-        "    /// Run failed.\n"
-        "    RunFailed,\n"
+        "    /// Key created.\n"
+        "    KeyCreated,\n"
+        "    /// Key updated.\n"
+        "    KeyUpdated,\n"
         "}\n",
     )
     _write(
@@ -268,9 +304,15 @@ def _create_valid_fixture(root: Path) -> None:
         "# ADR 0012\n\n"
         "## Decision\n\n"
         "- Authorization is governed by **3 colon-namespaced permissions**:\n"
-        "  - `catalog:read`, `audit:read`, `notifications:manage`\n\n"
+        "  - `catalog:read`, `audit:read`, `notifications:manage`\n"
+        "- AAD binds across all four endpoints:\n"
+        "  - `auth.login:<username>:<challenge>`\n"
+        "  - `auth.change-password.current:<user_id>:<challenge>` & `auth.change-password.new:<user_id>:<challenge>`\n"
+        "  - `keys.create:<name>:<purpose>:<challenge>`\n"
+        "  - `keys.update:<secret_id>:<purpose>:<challenge>`\n\n"
         "## Implementation Updates (2026-12-14)\n\n"
-        "- Historical note: `Permission::ALL` expanded to **2** permissions earlier.\n",
+        "- Historical note: `Permission::ALL` expanded to **2** permissions earlier.\n"
+        "- Webhook signing requires `webhook_signing`.\n",
     )
     _write(
         root,
@@ -278,6 +320,7 @@ def _create_valid_fixture(root: Path) -> None:
         "# ADR 0013\n\n"
         "## Decision\n\n"
         "- `EventHub` fans out 4 strongly typed `RealtimeEventKind` variants.\n"
+        "- `key_created` / `key_updated`: only holders of `keys:read`, `keys:manage`, or `audit:read`.\n"
         "- `RealtimeProvider` handles all 4 event kinds.\n\n"
         "## Implementation Updates (2026-12-13)\n\n"
         "- Historical note: expanded from 2 to 3 event kinds earlier.\n",
@@ -300,7 +343,7 @@ def _create_valid_fixture(root: Path) -> None:
         "## Final Verified Workspace Snapshot (`main`, 2026-12-21)\n\n"
         "| Gate | Result | Details |\n"
         "|---|---|---|\n"
-        "| RBAC & events | **VERIFIED** | **3** granular RBAC permissions, **4** `RealtimeEventKind` variants |\n",
+        "| RBAC & events | **VERIFIED** | **3** granular RBAC permissions, **4** `RealtimeEventKind` variants, **4** PQC-challenged endpoints |\n",
     )
     _write(
         root,
@@ -385,8 +428,11 @@ class CheckDocSyncTest(unittest.TestCase):
             self.assertIn("3 UI screen(s)", proc.stdout)
             self.assertIn("3 RBAC permission(s)", proc.stdout)
             self.assertIn("4 realtime event kind(s)", proc.stdout)
+            self.assertIn("2 key realtime event(s)", proc.stdout)
+            self.assertIn("4 PQC-challenged endpoint(s)", proc.stdout)
             self.assertIn("4 probe secret purpose(s)", proc.stdout)
-            self.assertIn("8 tracked server route(s)", proc.stdout)
+            self.assertIn("1 webhook secret purpose(s)", proc.stdout)
+            self.assertIn("10 tracked server route(s)", proc.stdout)
             self.assertIn("1 deploy toolchain pin(s)", proc.stdout)
             self.assertIn("3 server flag(s)", proc.stdout)
             self.assertIn("3 worker flag(s)", proc.stdout)
@@ -1213,6 +1259,169 @@ struct SampleArgs {
             )
             _, errors = check_doc_sync.check_ui_proxy_cors_docs(root)
             self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
+
+    def test_missing_key_and_credential_key_routes_in_server_readme_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "crates/unbak-server/README.md",
+                "# unbak-server\n\n"
+                "Routes: `POST /api/pipelines/bulk-schedule`, `POST /api/pipelines/{id}/clone`, "
+                "`GET /api/runs` (`include_partitions=false`), `POST /api/runs/{id}/retry-failed`, "
+                "`/api/notifications/channels`, `/api/notifications/channels/{id}`, "
+                "`POST /api/notifications/channels/{id}/test`, `GET /api/notifications/deliveries`, "
+                "`POST /api/notifications/deliveries/{id}/retry`.\n",
+            )
+            count, errors = check_doc_sync.check_server_readme_routes(root)
+            self.assertEqual(count, len(check_doc_sync.TRACKED_SERVER_README_ROUTES))
+            self.assertTrue(
+                any(
+                    "crates/unbak-server/README.md" in err and "'/api/keys/{id}'" in err
+                    for err in errors
+                ),
+                msg=f"expected missing /api/keys/{{id}} error, got {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "crates/unbak-server/README.md" in err
+                    and "'/api/connections/credential-keys'" in err
+                    for err in errors
+                ),
+                msg=f"expected missing /api/connections/credential-keys error, got {errors}",
+            )
+
+    def test_pqc_endpoint_count_and_aad_prefix_drift_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            count, ok_errors = check_doc_sync.check_pqc_endpoints(root)
+            self.assertEqual(count, 4)
+            self.assertEqual(ok_errors, [], msg=f"unexpected errors on valid fixture: {ok_errors}")
+
+            _write(
+                root,
+                "docs/adr/0012-rbac-permissions-and-pqc.md",
+                "# ADR 0012\n\n"
+                "## Decision\n\n"
+                "- AAD binds across all three endpoints:\n"
+                "  - `auth.login:<username>:<challenge>`\n"
+                "  - `auth.change-password.current:<user_id>:<challenge>` & `auth.change-password.new:<user_id>:<challenge>`\n"
+                "  - `keys.create:<name>:<purpose>:<challenge>`\n",
+            )
+            _write(
+                root,
+                "crates/unbak-server/README.md",
+                "# unbak-server\n\n"
+                "PQC AADs: `auth.login:<username>:<challenge>`, "
+                "`auth.change-password.current:<user_id>:<challenge>`, "
+                "`auth.change-password.new:<user_id>:<challenge>`, "
+                "`keys.create:<name>:<purpose>:<challenge>`.\n",
+            )
+            _write(
+                root,
+                "ui/README.md",
+                "# UI\n\n"
+                "Uses AADs `auth.login:${username}:${challenge}`, "
+                "`auth.change-password.current:${userId}:${challenge}`, "
+                "`auth.change-password.new:${userId}:${challenge}`, "
+                "`keys.create:${name}:${purpose}:${challenge}`.\n",
+            )
+            _write(
+                root,
+                "docs/plan/status.md",
+                "# Status\n\n"
+                "## Final Verified Workspace Snapshot (`main`, 2026-12-21)\n\n"
+                "| Gate | Result | Details |\n"
+                "|---|---|---|\n"
+                "| PQC | **VERIFIED** | **3** PQC-challenged endpoints |\n",
+            )
+            _, errors = check_doc_sync.check_pqc_endpoints(root)
+            self.assertTrue(
+                any(
+                    "docs/adr/0012-rbac-permissions-and-pqc.md:5" in err
+                    and "three endpoints" in err
+                    for err in errors
+                ),
+                msg=f"expected ADR 0012 stale PQC endpoint count error, got {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "docs/plan/status.md:7" in err and "PQC-challenged endpoints" in err
+                    for err in errors
+                ),
+                msg=f"expected status.md stale PQC endpoint count error, got {errors}",
+            )
+            for rel_path in (
+                "docs/adr/0012-rbac-permissions-and-pqc.md",
+                "crates/unbak-server/README.md",
+                "ui/README.md",
+            ):
+                self.assertTrue(
+                    any(rel_path in err and "keys.update:" in err for err in errors),
+                    msg=f"expected missing keys.update: AAD prefix error for {rel_path}, got {errors}",
+                )
+
+    def test_missing_webhook_secret_purpose_in_adr_0012_and_server_readme_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            count, ok_errors = check_doc_sync.check_webhook_secret_purposes(root)
+            self.assertEqual(count, 1)
+            self.assertEqual(ok_errors, [], msg=f"unexpected errors on valid fixture: {ok_errors}")
+
+            _write(
+                root,
+                "docs/adr/0012-rbac-permissions-and-pqc.md",
+                "# ADR 0012\n\n## Decision\n\nNo webhook purpose listed.\n",
+            )
+            _write(
+                root,
+                "crates/unbak-server/README.md",
+                "# unbak-server\n\nNo webhook purpose listed.\n",
+            )
+            _, errors = check_doc_sync.check_webhook_secret_purposes(root)
+            for rel_path in (
+                "docs/adr/0012-rbac-permissions-and-pqc.md",
+                "crates/unbak-server/README.md",
+            ):
+                self.assertTrue(
+                    any(rel_path in err and "webhook_signing" in err for err in errors),
+                    msg=f"expected missing webhook_signing error for {rel_path}, got {errors}",
+                )
+
+    def test_missing_key_realtime_event_in_adr_0013_and_server_readme_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            count, ok_errors = check_doc_sync.check_key_realtime_events(root)
+            self.assertEqual(count, 2)
+            self.assertEqual(ok_errors, [], msg=f"unexpected errors on valid fixture: {ok_errors}")
+
+            _write(
+                root,
+                "docs/adr/0013-realtime-websockets-sharedworker.md",
+                "# ADR 0013\n\n"
+                "## Decision\n\n"
+                "- `key_created`: only holders of `keys:read`.\n\n"
+                "## Implementation Updates (2026-12-22)\n\n"
+                "- Historical mention of `key_updated` in addendum only.\n",
+            )
+            _write(
+                root,
+                "crates/unbak-server/README.md",
+                "# unbak-server\n\nKey events: `key_created`.\n",
+            )
+            _, errors = check_doc_sync.check_key_realtime_events(root)
+            for rel_path in (
+                "docs/adr/0013-realtime-websockets-sharedworker.md",
+                "crates/unbak-server/README.md",
+            ):
+                self.assertTrue(
+                    any(rel_path in err and "key_updated" in err for err in errors),
+                    msg=f"expected missing key_updated error for {rel_path}, got {errors}",
+                )
 
 
 class PreCommitHookParityTest(unittest.TestCase):

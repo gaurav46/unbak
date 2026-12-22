@@ -25,7 +25,7 @@ Without real-time server push:
 - **Deny-by-default server-side RBAC filtering:** Every subscriber evaluates `can_receive_event(&effective_permissions, &event)` before sending any frame:
   - `pqc_keys_rotated`: all authenticated users (so every client refreshes its `ML-KEM-768` / `ML-DSA-65` public key cache).
   - `sample_unmasked`: only holders of `audit:read` or `samples:unmask`.
-  - `key_created` / `key_rotated`: only holders of `keys:read`, `keys:manage`, or `audit:read`.
+  - `key_created` / `key_updated` / `key_deleted` / `key_rotated`: only holders of `keys:read`, `keys:manage`, or `audit:read`.
   - `user_*` / `role_*`: only holders of `users:manage`, `roles:manage`, or `audit:read`.
   - Governance & catalog events: holders of `catalog:read`.
 - **Live profile expansion, expiry enforcement & instant session revocation:** Subscribers re-validate their bearer token and effective permissions against `MetadataStore` whenever (a) an auth-affecting event targets the subscriber (`affected_user_ids` matches or is a role-wide broadcast), (b) the subscriber lags (`RecvError::Lagged`, before emitting `Resync`), (c) a client sends `Ping` (before emitting `Pong`), or (d) the periodic `DEFAULT_WS_AUTH_RECHECK_INTERVAL` (`60 s`) timer ticks:

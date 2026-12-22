@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify factual sync contracts across CODEOWNERS, UI screen docs, classification labels, RBAC permissions, realtime events, legacy engine/crate terms, probe secret purposes, tracked server routes, deploy toolchain pins, and Rust CLI flags."""
+"""Verify factual sync contracts across CODEOWNERS, UI screen docs, classification labels, RBAC permissions, realtime events, PQC endpoints and AAD prefixes, legacy engine/crate terms, probe/webhook secret purposes, tracked server routes, deploy toolchain pins, and Rust CLI flags."""
 
 from __future__ import annotations
 
@@ -79,6 +79,19 @@ PROBE_SECRET_PURPOSE_DOC_PATHS: tuple[str, ...] = (
     "crates/unbak-server/README.md",
     "crates/unbak-worker/README.md",
 )
+WEBHOOK_SECRET_PURPOSE_DOC_PATHS: tuple[str, ...] = (
+    "docs/adr/0012-rbac-permissions-and-pqc.md",
+    "crates/unbak-server/README.md",
+)
+PQC_AAD_DOC_PATHS: tuple[str, ...] = (
+    "docs/adr/0012-rbac-permissions-and-pqc.md",
+    "crates/unbak-server/README.md",
+    "ui/README.md",
+)
+KEY_EVENT_DOC_PATHS: tuple[str, ...] = (
+    "docs/adr/0013-realtime-websockets-sharedworker.md",
+    "crates/unbak-server/README.md",
+)
 TRACKED_SERVER_README_ROUTES: tuple[str, ...] = (
     "/api/pipelines/bulk-schedule",
     "/api/pipelines/{id}/clone",
@@ -88,6 +101,8 @@ TRACKED_SERVER_README_ROUTES: tuple[str, ...] = (
     "/api/notifications/channels/{id}/test",
     "/api/notifications/deliveries",
     "/api/notifications/deliveries/{id}/retry",
+    "/api/keys/{id}",
+    "/api/connections/credential-keys",
 )
 BACKTICK_FLAG_RE = re.compile(r"`(--[a-z][a-z0-9-]*)`")
 RAW_FLAG_RE = re.compile(r"(?:^|\s)(--[a-z][a-z0-9-]*)(?:=|\s|$)")
@@ -104,6 +119,11 @@ PERMISSION_COUNT_RE = re.compile(
 )
 EVENT_COUNT_RE = re.compile(
     r"(?:\*{0,2})(?P<count>\d+)(?:\*{0,2})\s+(?:strongly\s+typed\s+)?(?:`?RealtimeEventKind`?\s+variants?|event\s+kinds?)\b",
+    re.IGNORECASE,
+)
+PQC_ENDPOINT_COUNT_RE = re.compile(
+    r"(?:\*{0,2})(?P<count>\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\*{0,2})"
+    r"\s+(?:PQC-challenged\s+)?endpoints?\b",
     re.IGNORECASE,
 )
 ADR_ADDENDUM_HEADING_RE = re.compile(r"^##\s+Implementation\s+Updates\b", re.IGNORECASE)
@@ -679,7 +699,8 @@ def _check_count_claims(
     for lineno, line in numbered_lines:
         for match in pattern.finditer(line):
             matched_any = True
-            claimed = int(match.group("count"))
+            raw_count = match.group("count").lower()
+            claimed = int(raw_count) if raw_count.isdigit() else NUMBER_WORDS[raw_count]
             if claimed != expected:
                 errors.append(
                     f"{rel_path}:{lineno}: mentions '{match.group(0)}' "
@@ -821,6 +842,163 @@ def check_realtime_events(repo_root: Path) -> tuple[int, list[str]]:
             )
 
     return expected, errors
+
+
+def check_key_realtime_events(repo_root: Path) -> tuple[int, list[str]]:
+    """Verify every key_* variant in RealtimeEventKind is documented in ADR 0013 and server README."""
+    events_rs = repo_root / "crates" / "unbak-server" / "src" / "events.rs"
+    if not events_rs.is_file():
+        return 0, [f"{events_rs}: file does not exist"]
+
+    try:
+        event_kinds = extract_realtime_event_kinds_from_source(
+            events_rs.read_text(encoding="utf-8"), str(events_rs)
+        )
+    except (OSError, ValueError) as exc:
+        return 0, [str(exc)]
+
+    key_events = [kind for kind in event_kinds if kind.startswith("key_")]
+    if not key_events:
+        return 0, [
+            "crates/unbak-server/src/events.rs: no key_* variants found in RealtimeEventKind"
+        ]
+
+    errors: list[str] = []
+    source_desc = "RealtimeEventKind in crates/unbak-server/src/events.rs"
+    for rel_path in KEY_EVENT_DOC_PATHS:
+        doc_path = repo_root / rel_path
+        if not doc_path.is_file():
+            errors.append(f"{rel_path}: file does not exist")
+            continue
+        raw_text = doc_path.read_text(encoding="utf-8")
+        if rel_path.startswith("docs/adr/"):
+            doc_text = "\n".join(line for _, line in _lines_before_adr_addenda(raw_text))
+        else:
+            doc_text = raw_text
+        for event_name in key_events:
+            if f"`{event_name}`" not in doc_text:
+                errors.append(
+                    f"{rel_path}: missing key realtime event '{event_name}' "
+                    f"(from {source_desc})"
+                )
+
+    return len(key_events), errors
+
+
+def extract_pqc_aad_prefixes_from_source(
+    source: str, source_label: str = "<source>"
+) -> list[str]:
+    """Extract production PQC AAD prefixes (`<op>:` in `*aad* = format!(...)`) from a Rust file."""
+    prod_source = re.split(r"\n\s*#\[cfg\(test\)\]\s*\n\s*mod\s+\w+", source, maxsplit=1)[0]
+    cleaned = re.sub(r"//[^\n]*", "", prod_source)
+    cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.DOTALL)
+    prefixes: list[str] = []
+    seen: set[str] = set()
+    for prefix in re.findall(
+        r'\b\w*aad\w*\s*=\s*format!\(\s*"([a-z][a-z0-9_-]*\.[a-z][a-z0-9_.-]*):',
+        cleaned,
+    ):
+        if prefix not in seen:
+            seen.add(prefix)
+            prefixes.append(prefix)
+    return prefixes
+
+
+def check_pqc_endpoints(repo_root: Path) -> tuple[int, list[str]]:
+    """Verify PQC-challenged endpoint counts and AAD prefixes across ADR 0012, READMEs, and status."""
+    api_rs = repo_root / "crates" / "unbak-server" / "src" / "api.rs"
+    store_memory_rs = repo_root / "crates" / "unbak-server" / "src" / "store_memory.rs"
+
+    missing_sources: list[str] = []
+    if not api_rs.is_file():
+        missing_sources.append(f"{api_rs}: file does not exist")
+    if not store_memory_rs.is_file():
+        missing_sources.append(f"{store_memory_rs}: file does not exist")
+    if missing_sources:
+        return 0, missing_sources
+
+    try:
+        api_prefixes = extract_pqc_aad_prefixes_from_source(
+            api_rs.read_text(encoding="utf-8"), str(api_rs)
+        )
+        store_prefixes = extract_pqc_aad_prefixes_from_source(
+            store_memory_rs.read_text(encoding="utf-8"), str(store_memory_rs)
+        )
+    except OSError as exc:
+        return 0, [str(exc)]
+
+    if not store_prefixes:
+        return 0, [
+            "crates/unbak-server/src/store_memory.rs: no PQC AAD prefixes found in production code"
+        ]
+
+    aad_prefixes: list[str] = []
+    seen: set[str] = set()
+    for prefix in (*api_prefixes, *store_prefixes):
+        if prefix not in seen:
+            seen.add(prefix)
+            aad_prefixes.append(prefix)
+
+    # Collapse multi-AAD operations (e.g. auth.change-password.current + .new) to one endpoint.
+    endpoint_ops = {".".join(prefix.split(".")[:2]) for prefix in aad_prefixes}
+    expected_endpoints = len(endpoint_ops)
+    source_desc = (
+        "PQC AAD prefixes in crates/unbak-server/src/api.rs and "
+        "crates/unbak-server/src/store_memory.rs"
+    )
+    errors: list[str] = []
+
+    for rel_path in PQC_AAD_DOC_PATHS:
+        doc_path = repo_root / rel_path
+        if not doc_path.is_file():
+            errors.append(f"{rel_path}: file does not exist")
+            continue
+        raw_text = doc_path.read_text(encoding="utf-8")
+        if rel_path == "docs/adr/0012-rbac-permissions-and-pqc.md":
+            adr_lines = _lines_before_adr_addenda(raw_text)
+            errors.extend(
+                _check_count_claims(
+                    rel_path,
+                    adr_lines,
+                    PQC_ENDPOINT_COUNT_RE,
+                    expected_endpoints,
+                    "PQC-challenged endpoints",
+                    source_desc,
+                )
+            )
+            doc_text = "\n".join(line for _, line in adr_lines)
+        else:
+            doc_text = raw_text
+
+        for prefix in aad_prefixes:
+            if f"`{prefix}:" not in doc_text:
+                errors.append(
+                    f"{rel_path}: missing PQC AAD prefix '{prefix}:' (from {source_desc})"
+                )
+
+    status_rel = "docs/plan/status.md"
+    status_path = repo_root / status_rel
+    if not status_path.is_file():
+        errors.append(f"{status_rel}: file does not exist")
+    else:
+        snapshot_lines = _lines_in_status_snapshot(status_path.read_text(encoding="utf-8"))
+        if snapshot_lines is None:
+            errors.append(
+                f"{status_rel}: missing '## Final Verified Workspace Snapshot' section"
+            )
+        else:
+            errors.extend(
+                _check_count_claims(
+                    status_rel,
+                    snapshot_lines,
+                    PQC_ENDPOINT_COUNT_RE,
+                    expected_endpoints,
+                    "PQC-challenged endpoints",
+                    source_desc,
+                )
+            )
+
+    return expected_endpoints, errors
 
 
 def check_banned_terms(repo_root: Path) -> tuple[int, list[str]]:
@@ -1196,6 +1374,60 @@ def check_probe_secret_purposes(repo_root: Path) -> tuple[int, list[str]]:
     return len(purposes), errors
 
 
+def extract_allowed_webhook_secret_purposes_from_source(
+    source: str, source_label: str = "<source>"
+) -> list[str]:
+    """Parse string literals from ALLOWED_WEBHOOK_SECRET_PURPOSES in store.rs."""
+    match = re.search(
+        r"pub\s+const\s+ALLOWED_WEBHOOK_SECRET_PURPOSES\s*:\s*&\[&str\]\s*=\s*&\[(?P<body>.*?)\];",
+        source,
+        re.DOTALL,
+    )
+    if not match:
+        raise ValueError(
+            f"could not locate ALLOWED_WEBHOOK_SECRET_PURPOSES in {source_label}"
+        )
+    cleaned = re.sub(r"//[^\n]*", "", match.group("body"))
+    cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.DOTALL)
+    purposes = re.findall(r'"([^"]+)"', cleaned)
+    if not purposes:
+        raise ValueError(
+            f"no purposes found in ALLOWED_WEBHOOK_SECRET_PURPOSES in {source_label}"
+        )
+    return purposes
+
+
+def check_webhook_secret_purposes(repo_root: Path) -> tuple[int, list[str]]:
+    """Verify ADR 0012 and server README list every purpose in ALLOWED_WEBHOOK_SECRET_PURPOSES."""
+    store_rs = repo_root / "crates" / "unbak-server" / "src" / "store.rs"
+    if not store_rs.is_file():
+        return 0, [f"{store_rs}: file does not exist"]
+
+    try:
+        purposes = extract_allowed_webhook_secret_purposes_from_source(
+            store_rs.read_text(encoding="utf-8"), str(store_rs)
+        )
+    except (OSError, ValueError) as exc:
+        return 0, [str(exc)]
+
+    errors: list[str] = []
+    source_desc = "ALLOWED_WEBHOOK_SECRET_PURPOSES in crates/unbak-server/src/store.rs"
+    for rel_path in WEBHOOK_SECRET_PURPOSE_DOC_PATHS:
+        doc_path = repo_root / rel_path
+        if not doc_path.is_file():
+            errors.append(f"{rel_path}: file does not exist")
+            continue
+        doc_text = doc_path.read_text(encoding="utf-8")
+        for purpose in purposes:
+            if f"`{purpose}`" not in doc_text:
+                errors.append(
+                    f"{rel_path}: missing allowed webhook secret purpose '{purpose}' "
+                    f"(from {source_desc})"
+                )
+
+    return len(purposes), errors
+
+
 def extract_registered_routes_from_source(
     source: str, source_label: str = "<source>"
 ) -> set[str]:
@@ -1534,6 +1766,12 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
     realtime_events, realtime_errors = check_realtime_events(repo_root)
     errors.extend(realtime_errors)
 
+    key_realtime_events, key_event_errors = check_key_realtime_events(repo_root)
+    errors.extend(key_event_errors)
+
+    pqc_endpoints, pqc_endpoint_errors = check_pqc_endpoints(repo_root)
+    errors.extend(pqc_endpoint_errors)
+
     banned_term_docs, banned_term_errors = check_banned_terms(repo_root)
     errors.extend(banned_term_errors)
 
@@ -1542,6 +1780,9 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
 
     probe_secret_purposes, probe_purpose_errors = check_probe_secret_purposes(repo_root)
     errors.extend(probe_purpose_errors)
+
+    webhook_secret_purposes, webhook_purpose_errors = check_webhook_secret_purposes(repo_root)
+    errors.extend(webhook_purpose_errors)
 
     tracked_server_routes, server_route_errors = check_server_readme_routes(repo_root)
     errors.extend(server_route_errors)
@@ -1561,9 +1802,12 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
         "classification_labels": classification_labels,
         "rbac_permissions": rbac_permissions,
         "realtime_events": realtime_events,
+        "key_realtime_events": key_realtime_events,
+        "pqc_endpoints": pqc_endpoints,
         "banned_term_docs": banned_term_docs,
         "stale_probe_docs": stale_probe_docs,
         "probe_secret_purposes": probe_secret_purposes,
+        "webhook_secret_purposes": webhook_secret_purposes,
         "tracked_server_routes": tracked_server_routes,
         "deploy_toolchain_pins": deploy_toolchain_pins,
         "server_flags": server_flags,
@@ -1599,9 +1843,12 @@ def main(argv: list[str] | None = None) -> int:
         f"{stats['classification_labels']} classification label(s), "
         f"{stats['rbac_permissions']} RBAC permission(s), "
         f"{stats['realtime_events']} realtime event kind(s), "
+        f"{stats['key_realtime_events']} key realtime event(s), "
+        f"{stats['pqc_endpoints']} PQC-challenged endpoint(s), "
         f"{stats['banned_term_docs']} doc file(s) scanned for legacy engine/crate terms, "
         f"{stats['stale_probe_docs']} file(s) scanned for stale synchronous probe wording, "
         f"{stats['probe_secret_purposes']} probe secret purpose(s), "
+        f"{stats['webhook_secret_purposes']} webhook secret purpose(s), "
         f"{stats['tracked_server_routes']} tracked server route(s), "
         f"{stats['deploy_toolchain_pins']} deploy toolchain pin(s), "
         f"{stats['server_flags']} server flag(s), "
