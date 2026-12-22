@@ -1,8 +1,9 @@
 import { useRef, useState, type FormEvent } from 'react';
 import { KeyRound, Lock, X } from 'lucide-react';
-import { apiCall, errorMessage } from '../api/client';
+import { errorMessage } from '../api/client';
 import { useCreateKey, useKeyMetadata } from '../api/hooks';
 import type { PqcEncryptedEnvelope, SecretRef } from '../api/types';
+import { acquirePqcChallengeContext } from '../lib/pqcChallenge';
 import { sealSecretForUpload } from '../lib/secretEnvelope';
 import { OutlinedButton, Select, TextInput } from './FormControls';
 import { ModalDialog } from './ModalDialog';
@@ -112,16 +113,12 @@ export function CreateSecretDialog({
     if (!isServerGenerated) {
       try {
         setSealing(true);
-        let challengeRes = await apiCall('post', '/crypto/pqc-challenge');
-        const pqcKeys = await apiCall('get', '/crypto/pqc-keys');
-        if (pqcKeys.credential_kem.key_id !== challengeRes.key_id) {
-          challengeRes = await apiCall('post', '/crypto/pqc-challenge');
-        }
+        const { kemKey, challenges } = await acquirePqcChallengeContext();
         pqcEncryptedSecret = await sealSecretForUpload(
-          pqcKeys.credential_kem,
+          kemKey,
           trimmedName,
           purpose,
-          challengeRes.challenge,
+          challenges[0]!.challenge,
           secretValue,
         );
       } catch (err) {
