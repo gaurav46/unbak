@@ -23,7 +23,8 @@ Shared agent guidelines and full pre-PR command list: `AGENTS.md`.
   names, hostnames, real backups or real schemas, in code, docs, tests, commit messages or PRs.
 - **Keys and secrets** (ADR 0008): never store, log or return plaintext. Use envelope encryption in the
   metadata DB, with the KEK only from `UNBAK_KEK_FILE`, unwrapped into zeroizing `SecretBytes` buffers
-  (`unbak-keys` enforces `#![forbid(unsafe_code)]`; hardened worker deployments handle process-level memory locking).
+  (`unbak-keys` and `unbak-worker` enforce `#![forbid(unsafe_code)]` and run no `mlockall` or
+  `setrlimit` startup hook; operators enforce swap-off and core-dump limits at the container or OS level).
 - **Deny by default** (ADR 0006): never decode or emit a column or row that the approved policy doesn't allow.
 - **No `unsafe`** anywhere (workspace `forbid`). Use checked arithmetic and validate every length read from a file.
 - **No `std::env::var` in library code** (`clippy.toml`). Binaries take flags; secrets come from files, never flag values.
@@ -52,7 +53,8 @@ checks in [AGENTS.md](AGENTS.md#checks-before-every-pr) and
 [docs/ci.md#pre-pr-verification-commands](docs/ci.md#pre-pr-verification-commands)
 (Rust fmt/clippy/test/doc, fuzz fmt/clippy, `cargo deny`, UI checks including `npm run gen:api:check`,
 `npm run format:check`, lint, typecheck, tests, build, and Playwright E2E, Helm render verification,
-workflow/container pin and manifest version checks (`check_container_pins.py`, `check_release_version.py`),
+workflow/container pin, manifest version, and `#[ignore]` policy checks (`check_workflow_timeouts.py`,
+`check_workflow_pins.py`, `check_container_pins.py`, `check_release_version.py`, `check_ignored_tests.py`),
 `deploy/dev` Python unit tests, deck build, `check_doc_sync.py`, and offline `lychee` link checks).
 
 Docker-backed tests are `#[ignore]` and named `smoke_*` when quick: `cargo test --workspace --all-features --locked -- --ignored smoke_`.
