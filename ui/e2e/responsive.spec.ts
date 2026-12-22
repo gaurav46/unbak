@@ -293,4 +293,72 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
       }
     });
   }
+
+  test('320x640 reflow: AppShell header h1 wraps without truncation or horizontal overflow', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 320, height: 640 });
+    await page.goto('/');
+
+    await page.getByLabel('Username').fill('casey.admin');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: /^sign in$/i }).click();
+    await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(
+      'casey.admin',
+    );
+
+    const primaryNav = page.getByRole('navigation', { name: 'Primary navigation' });
+    const header = page.locator('header');
+
+    const assertHeaderHeadingReflow = async (expectedHeading: string) => {
+      const h1 = header.getByRole('heading', { name: expectedHeading, level: 1 });
+      await expect(h1).toBeVisible();
+      await page.waitForLoadState('networkidle');
+
+      const metrics = await page.evaluate(() => {
+        const headerEl = document.querySelector('header');
+        const h1El = headerEl?.querySelector('h1');
+        if (!headerEl || !h1El) {
+          throw new Error('Expected header and h1 to be present');
+        }
+        const style = getComputedStyle(h1El);
+        return {
+          h1ScrollWidth: h1El.scrollWidth,
+          h1ClientWidth: h1El.clientWidth,
+          headerScrollWidth: headerEl.scrollWidth,
+          whiteSpace: style.whiteSpace,
+          textOverflow: style.textOverflow,
+        };
+      });
+
+      expect(
+        metrics.h1ScrollWidth,
+        `Header h1 "${expectedHeading}" clipped: scrollWidth=${metrics.h1ScrollWidth} > clientWidth=${metrics.h1ClientWidth}`,
+      ).toBeLessThanOrEqual(metrics.h1ClientWidth);
+      expect(
+        metrics.headerScrollWidth,
+        `Header overflowed 320px on "${expectedHeading}": scrollWidth=${metrics.headerScrollWidth}`,
+      ).toBeLessThanOrEqual(320);
+      expect(metrics.whiteSpace).not.toBe('nowrap');
+      expect(metrics.textOverflow).not.toBe('ellipsis');
+    };
+
+    const navTargets: readonly { navLabel: RegExp; heading: string }[] = [
+      { navLabel: /connections & snapshots/i, heading: 'Connections & Snapshots' },
+      { navLabel: /approvals/i, heading: 'Approvals (Four-Eyes)' },
+      { navLabel: /classification queue/i, heading: 'Classification Queue' },
+    ];
+
+    for (const target of navTargets) {
+      await primaryNav.getByRole('link', { name: target.navLabel }).click();
+      await assertHeaderHeadingReflow(target.heading);
+    }
+
+    await page.getByRole('button', { name: /account and theme menu for casey\.admin/i }).click();
+    await page
+      .locator('#mobile-user-menu')
+      .getByRole('link', { name: /account & api tokens/i })
+      .click();
+    await assertHeaderHeadingReflow('Account Settings');
+  });
 });

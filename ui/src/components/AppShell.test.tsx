@@ -423,4 +423,17 @@ describe('AppShell sticky header offset', () => {
     expect(securityLink).toHaveAttribute('data-restricted', 'true');
     expect(within(securityLink).getByTestId('nav-restricted-lock-security')).toBeInTheDocument();
   });
+
+  it('renders header h1 without truncate so long page titles can wrap on narrow viewports', async () => {
+    renderAppAs('casey.admin', 'connections');
+    const banner = await screen.findByRole('banner');
+    const heading = within(banner).getByRole('heading', {
+      level: 1,
+      name: 'Connections & Snapshots',
+    });
+
+    expect(heading).not.toHaveClass('truncate');
+    expect(heading).toHaveClass('whitespace-normal', 'break-words', 'leading-snug', 'sm:leading-7');
+    expect(heading.parentElement?.parentElement).toHaveClass('flex-wrap');
+  });
 });
