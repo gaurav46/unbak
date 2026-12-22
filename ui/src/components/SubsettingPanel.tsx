@@ -149,7 +149,6 @@ export function SubsettingPanel({
         </div>
         <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
           <Checkbox
-            aria-label="Enable FK-graph percentage subsetting"
             checked={enabled}
             disabled={!editable || (eligibleTargets.length === 0 && !enabled)}
             onChange={(e) => handleToggle(e.target.checked)}
@@ -164,7 +163,6 @@ export function SubsettingPanel({
             <label className="block space-y-1">
               <span className="font-medium text-slate-700">Target root table</span>
               <Select
-                aria-label="Target root table"
                 disabled={!editable}
                 value={selectedTargetKey}
                 onChange={(e) => handleTargetChange(e.target.value)}
@@ -189,7 +187,6 @@ export function SubsettingPanel({
               <div className="flex items-center gap-1.5">
                 <TextInput
                   type="number"
-                  aria-label="Sample percentage"
                   disabled={!editable}
                   min={1}
                   max={100}
@@ -202,14 +199,15 @@ export function SubsettingPanel({
                   }}
                   className="w-full rounded-md px-2 py-1.5 font-mono text-xs"
                 />
-                <span className="text-slate-500 font-semibold">%</span>
+                <span aria-hidden="true" className="text-slate-500 font-semibold">
+                  %
+                </span>
               </div>
             </label>
 
             <label className="block space-y-1">
               <span className="font-medium text-slate-700">Deterministic seed ref</span>
               <TextInput
-                aria-label="Seed reference"
                 disabled={!editable}
                 value={subsetting.seed_ref}
                 onChange={(e) => patch({ seed_ref: e.target.value })}
@@ -221,7 +219,6 @@ export function SubsettingPanel({
             <label className="block space-y-1">
               <span className="font-medium text-slate-700">Upstream lookup tables</span>
               <Select
-                aria-label="Lookup table mode"
                 disabled={!editable}
                 value={subsetting.lookup_mode ?? 'full'}
                 onChange={(e) => patch({ lookup_mode: e.target.value as LookupTableMode })}
@@ -238,7 +235,6 @@ export function SubsettingPanel({
               Optional root filter predicate (applied before sampling)
             </span>
             <TextInput
-              aria-label="Root filter predicate"
               disabled={!editable}
               value={subsetting.root_predicate ?? ''}
               onChange={(e) => patch({ root_predicate: e.target.value.trim() || null })}

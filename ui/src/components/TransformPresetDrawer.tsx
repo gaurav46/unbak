@@ -30,7 +30,14 @@ import {
   sanitizeTransformParamsForAction,
   SIMPLE_CAST_TYPES,
 } from '../lib/transformParams';
-import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
+import {
+  ActionButton,
+  Checkbox,
+  FormField,
+  OutlinedButton,
+  Select,
+  TextInput,
+} from './FormControls';
 import { ClassificationBadge } from './StatusBadge';
 
 const PREVIEW_DEBOUNCE_MS = 250;
@@ -386,7 +393,6 @@ export function TransformPresetDrawer({
           <div className="flex items-center gap-2">
             <Select
               id={presetSelectId}
-              aria-label="Workspace preset"
               disabled={!editable}
               value={columnRule.preset_id ?? ''}
               onChange={(e) => handlePresetChange(e.target.value)}
@@ -476,7 +482,6 @@ export function TransformPresetDrawer({
                 <label className="block text-[11px] font-medium text-slate-700">
                   Preset name
                   <TextInput
-                    aria-label="Preset name"
                     value={presetName}
                     onChange={(e) => setPresetName(e.target.value)}
                     placeholder="e.g., Clinical DOB ±60d"
@@ -488,7 +493,6 @@ export function TransformPresetDrawer({
                 <label className="block text-[11px] font-medium text-slate-700">
                   Description (optional)
                   <TextInput
-                    aria-label="Preset description"
                     value={presetDescription}
                     onChange={(e) => setPresetDescription(e.target.value)}
                     placeholder="Short governance note"
@@ -531,7 +535,6 @@ export function TransformPresetDrawer({
           </label>
           <Select
             id={actionSelectId}
-            aria-label="Transform action"
             disabled={!editable}
             value={columnRule.action}
             onChange={(e) => handleActionChange(e.target.value as ColumnAction)}
@@ -554,7 +557,6 @@ export function TransformPresetDrawer({
             {canReadKeys ? (
               <Select
                 id={keyInputId}
-                aria-label="Transform key name"
                 disabled={!editable}
                 value={columnRule.key_name ?? ''}
                 onChange={(e) =>
@@ -578,7 +580,6 @@ export function TransformPresetDrawer({
             ) : (
               <TextInput
                 id={keyInputId}
-                aria-label="Transform key name"
                 disabled={!editable}
                 value={columnRule.key_name ?? ''}
                 onChange={(e) =>
@@ -594,11 +595,14 @@ export function TransformPresetDrawer({
         {/* Action-specific parameters */}
         {columnRule.action === 'redact' && (
           <div className="space-y-3">
-            <div className="space-y-1">
-              <label className="block text-xs font-medium text-slate-700">
-                Mask character
+            <FormField
+              label="Mask character"
+              hint="Single non-whitespace character"
+              className="space-y-1"
+            >
+              {(controlProps) => (
                 <TextInput
-                  aria-label="Mask character"
+                  {...controlProps}
                   disabled={!editable}
                   maxLength={1}
                   value={params?.mask_char ?? ''}
@@ -611,14 +615,20 @@ export function TransformPresetDrawer({
                   placeholder="*"
                   className="mt-1 w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
                 />
-              </label>
-              <p className="text-[11px] text-slate-500">Single non-whitespace character</p>
-            </div>
-            <div className="space-y-1">
-              <label className="block text-xs font-medium text-slate-700">
-                Keep last characters
+              )}
+            </FormField>
+            <FormField
+              label="Keep last characters"
+              hint={
+                isLowerEnvPhiDirect
+                  ? '0–4 characters allowed for PHI in lower-env'
+                  : '0–8 trailing characters preserved'
+              }
+              className="space-y-1"
+            >
+              {(controlProps) => (
                 <TextInput
-                  aria-label="Keep last characters"
+                  {...controlProps}
                   disabled={!editable}
                   type="number"
                   min={0}
@@ -634,20 +644,14 @@ export function TransformPresetDrawer({
                   }}
                   className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
                 />
-              </label>
-              <p className="text-[11px] text-slate-500">
-                {isLowerEnvPhiDirect
-                  ? '0–4 characters allowed for PHI in lower-env'
-                  : '0–8 trailing characters preserved'}
-              </p>
-            </div>
+              )}
+            </FormField>
           </div>
         )}
 
         {columnRule.action === 'tokenize' && (
           <label className="flex items-start gap-2 pt-1 cursor-pointer">
             <Checkbox
-              aria-label="Format-preserving tokenization"
               disabled={!editable}
               checked={Boolean(params?.format_preserving)}
               onChange={(e) =>
@@ -668,7 +672,6 @@ export function TransformPresetDrawer({
             <label className="block text-xs font-medium text-slate-700">
               Synthetic kind
               <Select
-                aria-label="Synthetic kind"
                 disabled={!editable}
                 value={params?.kind ?? ''}
                 onChange={(e) =>
@@ -689,11 +692,10 @@ export function TransformPresetDrawer({
 
         {columnRule.action === 'date_shift' && (
           <div className="space-y-3">
-            <div className="space-y-1">
-              <label className="block text-xs font-medium text-slate-700">
-                Max shift days
+            <FormField label="Max shift days" hint="Must be at least 1 day" className="space-y-1">
+              {(controlProps) => (
                 <TextInput
-                  aria-label="Max shift days"
+                  {...controlProps}
                   disabled={!editable}
                   type="number"
                   min={1}
@@ -708,12 +710,10 @@ export function TransformPresetDrawer({
                   }}
                   className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
                 />
-              </label>
-              <p className="text-[11px] text-slate-500">Must be at least 1 day</p>
-            </div>
+              )}
+            </FormField>
             <label className="flex items-start gap-2 pt-0.5 cursor-pointer">
               <Checkbox
-                aria-label="Generalize age over 89"
                 disabled={!editable}
                 checked={Boolean(params?.generalize_over_89)}
                 onChange={(e) =>
@@ -737,7 +737,6 @@ export function TransformPresetDrawer({
               <label className="block text-xs font-medium text-slate-700">
                 Generalization mode
                 <Select
-                  aria-label="Generalization mode"
                   disabled={!editable}
                   value={gModeKey}
                   onChange={(e) => {
@@ -760,11 +759,10 @@ export function TransformPresetDrawer({
               </label>
             </div>
             {gModeKey === 'bucket' && (
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-slate-700">
-                  Bucket width
+              <FormField label="Bucket width" hint="Must be at least 2" className="space-y-1">
+                {(controlProps) => (
                   <TextInput
-                    aria-label="Bucket width"
+                    {...controlProps}
                     disabled={!editable}
                     type="number"
                     min={2}
@@ -777,9 +775,8 @@ export function TransformPresetDrawer({
                     }}
                     className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
                   />
-                </label>
-                <p className="text-[11px] text-slate-500">Must be at least 2</p>
-              </div>
+                )}
+              </FormField>
             )}
           </div>
         )}
@@ -790,7 +787,6 @@ export function TransformPresetDrawer({
               <label className="block text-xs font-medium text-slate-700">
                 Target logical type
                 <Select
-                  aria-label="Target logical type"
                   disabled={!editable}
                   value={cTypeKey}
                   onChange={(e) => {
@@ -823,7 +819,6 @@ export function TransformPresetDrawer({
                 <label className="block text-xs font-medium text-slate-700">
                   Precision
                   <TextInput
-                    aria-label="Decimal precision"
                     disabled={!editable}
                     type="number"
                     min={1}
@@ -846,7 +841,6 @@ export function TransformPresetDrawer({
                 <label className="block text-xs font-medium text-slate-700">
                   Scale
                   <TextInput
-                    aria-label="Decimal scale"
                     disabled={!editable}
                     type="number"
                     min={0}
@@ -872,7 +866,6 @@ export function TransformPresetDrawer({
               <label className="block text-xs font-medium text-slate-700">
                 Byte length
                 <TextInput
-                  aria-label="Fixed-size binary byte length"
                   disabled={!editable}
                   type="number"
                   min={1}
