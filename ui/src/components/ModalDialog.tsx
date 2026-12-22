@@ -130,13 +130,14 @@ export function ModalDialog({
         const first = focusable[0]!;
         const last = focusable[focusable.length - 1]!;
         const active = document.activeElement;
+        const activeIndex = active instanceof HTMLElement ? focusable.indexOf(active) : -1;
 
         if (event.shiftKey) {
-          if (active === first || active === currentDialog || !currentDialog.contains(active)) {
+          if (activeIndex <= 0) {
             event.preventDefault();
             last.focus();
           }
-        } else if (active === last || !currentDialog.contains(active)) {
+        } else if (activeIndex === -1 || activeIndex === focusable.length - 1) {
           event.preventDefault();
           first.focus();
         }

@@ -350,7 +350,10 @@ export function AccountScreen() {
           setConfirmingDismiss(false);
           announce(`Personal API token ${created.token.name} created. Copy it now.`);
           window.requestAnimationFrame(() => {
-            if (mountedRef.current) {
+            if (
+              mountedRef.current &&
+              (!document.activeElement || document.activeElement === document.body)
+            ) {
               copyButtonRef.current?.focus();
             }
           });
