@@ -5,12 +5,14 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use arrow_array::builder::{
-    FixedSizeBinaryBuilder, GenericBinaryBuilder, GenericStringBuilder, Int8Builder, Int16Builder,
-    Int32Builder, Int64Builder, UInt8Builder,
+    FixedSizeBinaryBuilder, GenericBinaryBuilder, GenericStringBuilder, PrimitiveBuilder,
+};
+use arrow_array::types::{
+    ArrowPrimitiveType, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type,
 };
 use arrow_array::{
-    Array, ArrayRef, FixedSizeBinaryArray, GenericBinaryArray, GenericStringArray, Int8Array,
-    Int16Array, Int32Array, Int64Array, OffsetSizeTrait, UInt8Array,
+    Array, ArrayRef, FixedSizeBinaryArray, GenericBinaryArray, GenericStringArray, OffsetSizeTrait,
+    PrimitiveArray,
 };
 use arrow_schema::DataType;
 use unbak_core::{SecretBytes, Sensitive};
@@ -52,7 +54,6 @@ struct FpeScratch {
 ///
 /// # Errors
 /// Returns [`DeidError::UnsupportedType`] or [`DeidError::Arrow`].
-#[allow(clippy::too_many_lines)]
 pub fn tokenize_array(
     column: &str,
     array: &dyn Array,
@@ -83,87 +84,19 @@ pub fn tokenize_array(
             format_preserving,
         ),
         DataType::Int32 => {
-            let typed = downcast::<Int32Array>(array, column, "tokenize")?;
-            let mut builder = Int32Builder::with_capacity(n);
-            let mut norm_buf = Zeroizing::new(String::with_capacity(24));
-            for i in 0..n {
-                if typed.is_null(i) {
-                    builder.append_null();
-                } else {
-                    norm_buf.clear();
-                    let _ = write!(&mut *norm_buf, "{}", typed.value(i));
-                    let digest = tok_prefix.finalize_with(&[norm_buf.as_bytes()]);
-                    builder.append_value(digest_to_positive_i32(&digest));
-                }
-            }
-            Ok(Arc::new(builder.finish()))
+            tokenize_int_array::<Int32Type>(column, array, &tok_prefix, digest_to_positive_i32)
         }
         DataType::Int64 => {
-            let typed = downcast::<Int64Array>(array, column, "tokenize")?;
-            let mut builder = Int64Builder::with_capacity(n);
-            let mut norm_buf = Zeroizing::new(String::with_capacity(24));
-            for i in 0..n {
-                if typed.is_null(i) {
-                    builder.append_null();
-                } else {
-                    norm_buf.clear();
-                    let _ = write!(&mut *norm_buf, "{}", typed.value(i));
-                    let digest = tok_prefix.finalize_with(&[norm_buf.as_bytes()]);
-                    builder.append_value(digest_to_positive_i64(&digest));
-                }
-            }
-            Ok(Arc::new(builder.finish()))
+            tokenize_int_array::<Int64Type>(column, array, &tok_prefix, digest_to_positive_i64)
         }
         DataType::Int16 => {
-            let typed = downcast::<Int16Array>(array, column, "tokenize")?;
-            let mut builder = Int16Builder::with_capacity(n);
-            let mut norm_buf = Zeroizing::new(String::with_capacity(24));
-            for i in 0..n {
-                if typed.is_null(i) {
-                    builder.append_null();
-                } else {
-                    norm_buf.clear();
-                    let _ = write!(&mut *norm_buf, "{}", typed.value(i));
-                    let digest = tok_prefix.finalize_with(&[norm_buf.as_bytes()]);
-                    let raw = u16::from_be_bytes([digest[0], digest[1]]) & 0x7FFF;
-                    let tok = i16::try_from(raw).unwrap_or(1).max(1);
-                    builder.append_value(tok);
-                }
-            }
-            Ok(Arc::new(builder.finish()))
+            tokenize_int_array::<Int16Type>(column, array, &tok_prefix, digest_to_positive_i16)
         }
         DataType::Int8 => {
-            let typed = downcast::<Int8Array>(array, column, "tokenize")?;
-            let mut builder = Int8Builder::with_capacity(n);
-            let mut norm_buf = Zeroizing::new(String::with_capacity(24));
-            for i in 0..n {
-                if typed.is_null(i) {
-                    builder.append_null();
-                } else {
-                    norm_buf.clear();
-                    let _ = write!(&mut *norm_buf, "{}", typed.value(i));
-                    let digest = tok_prefix.finalize_with(&[norm_buf.as_bytes()]);
-                    let tok = i8::try_from(digest[0] & 0x7F).unwrap_or(1).max(1);
-                    builder.append_value(tok);
-                }
-            }
-            Ok(Arc::new(builder.finish()))
+            tokenize_int_array::<Int8Type>(column, array, &tok_prefix, digest_to_positive_i8)
         }
         DataType::UInt8 => {
-            let typed = downcast::<UInt8Array>(array, column, "tokenize")?;
-            let mut builder = UInt8Builder::with_capacity(n);
-            let mut norm_buf = Zeroizing::new(String::with_capacity(24));
-            for i in 0..n {
-                if typed.is_null(i) {
-                    builder.append_null();
-                } else {
-                    norm_buf.clear();
-                    let _ = write!(&mut *norm_buf, "{}", typed.value(i));
-                    let digest = tok_prefix.finalize_with(&[norm_buf.as_bytes()]);
-                    builder.append_value(digest[0]);
-                }
-            }
-            Ok(Arc::new(builder.finish()))
+            tokenize_int_array::<UInt8Type>(column, array, &tok_prefix, |digest| digest[0])
         }
         DataType::Binary => tokenize_binary_array::<i32>(column, array, &tok_prefix),
         DataType::LargeBinary => tokenize_binary_array::<i64>(column, array, &tok_prefix),
@@ -235,6 +168,32 @@ fn tokenize_utf8_array<O: OffsetSizeTrait>(
                 tokenize_str_into(val.expose_secret(), tok_prefix, &mut out_buf);
                 builder.append_value(&out_buf);
             }
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+fn tokenize_int_array<T: ArrowPrimitiveType>(
+    column: &str,
+    array: &dyn Array,
+    tok_prefix: &FramedHmacPrefix,
+    map_digest: fn(&[u8; 32]) -> T::Native,
+) -> Result<ArrayRef>
+where
+    T::Native: std::fmt::Display,
+{
+    let n = array.len();
+    let typed = downcast::<PrimitiveArray<T>>(array, column, "tokenize")?;
+    let mut builder = PrimitiveBuilder::<T>::with_capacity(n);
+    let mut norm_buf = Zeroizing::new(String::with_capacity(24));
+    for i in 0..n {
+        if typed.is_null(i) {
+            builder.append_null();
+        } else {
+            norm_buf.clear();
+            let _ = write!(&mut *norm_buf, "{}", typed.value(i));
+            let digest = tok_prefix.finalize_with(&[norm_buf.as_bytes()]);
+            builder.append_value(map_digest(&digest));
         }
     }
     Ok(Arc::new(builder.finish()))
@@ -503,4 +462,106 @@ fn digest_to_positive_i64(digest: &[u8; 32]) -> i64 {
     ]) & 0x7FFF_FFFF_FFFF_FFFF;
     let val = i64::try_from(raw).unwrap_or(1);
     if val == 0 { 1 } else { val }
+}
+
+fn digest_to_positive_i16(digest: &[u8; 32]) -> i16 {
+    let raw = u16::from_be_bytes([digest[0], digest[1]]) & 0x7FFF;
+    i16::try_from(raw).unwrap_or(1).max(1)
+}
+
+fn digest_to_positive_i8(digest: &[u8; 32]) -> i8 {
+    i8::try_from(digest[0] & 0x7F).unwrap_or(1).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::{Int8Array, Int16Array, Int32Array, Int64Array, UInt8Array};
+
+    use super::*;
+
+    #[test]
+    fn digest_mappers_preserve_bitmasks_and_minimum_one() {
+        let zero = [0x00_u8; 32];
+        assert_eq!(digest_to_positive_i8(&zero), 1);
+        assert_eq!(digest_to_positive_i16(&zero), 1);
+        assert_eq!(digest_to_positive_i32(&zero), 1);
+        assert_eq!(digest_to_positive_i64(&zero), 1);
+
+        let sign_bit_only = [
+            0x80_u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0,
+        ];
+        assert_eq!(digest_to_positive_i8(&sign_bit_only), 1);
+        assert_eq!(digest_to_positive_i16(&sign_bit_only), 1);
+        assert_eq!(digest_to_positive_i32(&sign_bit_only), 1);
+        assert_eq!(digest_to_positive_i64(&sign_bit_only), 1);
+
+        let all_ones = [0xFF_u8; 32];
+        assert_eq!(digest_to_positive_i8(&all_ones), i8::MAX);
+        assert_eq!(digest_to_positive_i16(&all_ones), i16::MAX);
+        assert_eq!(digest_to_positive_i32(&all_ones), i32::MAX);
+        assert_eq!(digest_to_positive_i64(&all_ones), i64::MAX);
+    }
+
+    #[test]
+    fn tokenize_int_arrays_are_deterministic_positive_and_preserve_nulls() {
+        let key = SecretBytes::new(vec![0x5A_u8; 32]);
+        let ent = EntityType::Patient;
+        let tok_prefix =
+            FramedHmacPrefix::new(&key, DOMAIN_TOKENIZE).with_part(ent.domain_tag().as_bytes());
+
+        let i32_in = Int32Array::from(vec![Some(-42), None, Some(0), Some(12345)]);
+        let i32_out1 =
+            tokenize_array("c", &i32_in, &LogicalType::Int32, &ent, &key, false).unwrap();
+        let i32_out2 =
+            tokenize_array("c", &i32_in, &LogicalType::Int32, &ent, &key, false).unwrap();
+        assert_eq!(i32_out1.as_ref(), i32_out2.as_ref());
+        let i32_typed = i32_out1.as_any().downcast_ref::<Int32Array>().unwrap();
+        assert!(i32_typed.is_null(1));
+        for idx in [0, 2, 3] {
+            assert!(i32_typed.value(idx) >= 1);
+        }
+
+        let i64_in = Int64Array::from(vec![Some(-999_999), None, Some(0), Some(42)]);
+        let i64_out1 =
+            tokenize_array("c", &i64_in, &LogicalType::Int64, &ent, &key, false).unwrap();
+        let i64_out2 =
+            tokenize_array("c", &i64_in, &LogicalType::Int64, &ent, &key, false).unwrap();
+        assert_eq!(i64_out1.as_ref(), i64_out2.as_ref());
+        let i64_typed = i64_out1.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert!(i64_typed.is_null(1));
+        for idx in [0, 2, 3] {
+            assert!(i64_typed.value(idx) >= 1);
+        }
+
+        let i16_in = Int16Array::from(vec![Some(-7), None, Some(0), Some(300)]);
+        let i16_out1 =
+            tokenize_array("c", &i16_in, &LogicalType::Int16, &ent, &key, false).unwrap();
+        let i16_out2 =
+            tokenize_array("c", &i16_in, &LogicalType::Int16, &ent, &key, false).unwrap();
+        assert_eq!(i16_out1.as_ref(), i16_out2.as_ref());
+        let i16_typed = i16_out1.as_any().downcast_ref::<Int16Array>().unwrap();
+        assert!(i16_typed.is_null(1));
+        for idx in [0, 2, 3] {
+            assert!(i16_typed.value(idx) >= 1);
+        }
+
+        let i8_in = Int8Array::from(vec![Some(-3), None, Some(0), Some(12)]);
+        let i8_out1 = tokenize_array("c", &i8_in, &LogicalType::Int8, &ent, &key, false).unwrap();
+        let i8_out2 = tokenize_array("c", &i8_in, &LogicalType::Int8, &ent, &key, false).unwrap();
+        assert_eq!(i8_out1.as_ref(), i8_out2.as_ref());
+        let i8_typed = i8_out1.as_any().downcast_ref::<Int8Array>().unwrap();
+        assert!(i8_typed.is_null(1));
+        for idx in [0, 2, 3] {
+            assert!(i8_typed.value(idx) >= 1);
+        }
+
+        let u8_in = UInt8Array::from(vec![Some(0), None, Some(5), Some(255)]);
+        let u8_out1 = tokenize_array("c", &u8_in, &LogicalType::UInt8, &ent, &key, false).unwrap();
+        let u8_out2 = tokenize_array("c", &u8_in, &LogicalType::UInt8, &ent, &key, false).unwrap();
+        assert_eq!(u8_out1.as_ref(), u8_out2.as_ref());
+        let u8_typed = u8_out1.as_any().downcast_ref::<UInt8Array>().unwrap();
+        assert!(u8_typed.is_null(1));
+        assert_eq!(u8_typed.value(2), tok_prefix.finalize_with(&[b"5"])[0]);
+    }
 }
