@@ -436,4 +436,35 @@ describe('AppShell sticky header offset', () => {
     expect(heading).toHaveClass('whitespace-normal', 'break-words', 'leading-snug', 'sm:leading-7');
     expect(heading.parentElement?.parentElement).toHaveClass('flex-wrap');
   });
+
+  it('restores focus to the desktop and mobile account menu buttons when ChangePasswordDialog closes', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('banner');
+
+    // Desktop account menu -> Change password -> Escape restores focus to desktop menu button.
+    const desktopMenuButton = screen.getByRole('button', {
+      name: /casey\.admin account menu/i,
+    });
+    await user.click(desktopMenuButton);
+    await user.click(screen.getByRole('menuitem', { name: /change password/i }));
+
+    expect(await screen.findByRole('dialog', { name: /change password/i })).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: /change password/i })).not.toBeInTheDocument();
+    expect(desktopMenuButton).toHaveFocus();
+
+    // Mobile account menu -> Change password -> Cancel restores focus to mobile menu button.
+    const mobileMenuButton = screen.getByRole('button', {
+      name: /account and theme menu for casey\.admin/i,
+    });
+    await user.click(mobileMenuButton);
+    const mobileMenu = screen.getByRole('dialog', { name: /account and theme menu/i });
+    await user.click(within(mobileMenu).getByRole('button', { name: /change password/i }));
+
+    const passwordDialog = await screen.findByRole('dialog', { name: /change password/i });
+    await user.click(within(passwordDialog).getByRole('button', { name: /^cancel$/i }));
+    expect(screen.queryByRole('dialog', { name: /change password/i })).not.toBeInTheDocument();
+    expect(mobileMenuButton).toHaveFocus();
+  });
 });

@@ -37,6 +37,10 @@ export interface RealtimeClientOptions {
   createWebSocket?: (url: string) => WebSocketLike;
   /** Override WebSocket URL builder (used in tests). */
   wsUrl?: string;
+  /** Override pre-open failure threshold before probing REST reachability (used in tests). */
+  maxPreOpenFailures?: number;
+  /** Override REST reachability probe for direct-ws transport (used in tests). */
+  checkRestReachable?: (wsUrl: string, token: string) => Promise<boolean>;
 }
 
 /**
@@ -55,6 +59,7 @@ interface ActiveTransport {
   readonly kind: RealtimeTransportKind;
   connect: (token: string, user: UserProfile) => void;
   updateUser: (user: UserProfile) => void;
+  retry: () => void;
   disconnect: () => void;
   dispose: () => void;
 }
@@ -63,6 +68,10 @@ function createDirectWsTransport(
   wsUrl: string,
   createWebSocket: (url: string) => WebSocketLike,
   onMessage: RealtimeListener,
+  hubOptions?: {
+    maxPreOpenFailures?: number;
+    checkRestReachable?: (wsUrl: string, token: string) => Promise<boolean>;
+  },
 ): ActiveTransport {
   let workerSidePort: PortLike | null = null;
   let pendingConnect: { token: string; user: UserProfile } | null = null;
@@ -84,6 +93,8 @@ function createDirectWsTransport(
         const hub = new SharedWorkerHub({
           transport: 'direct-ws',
           createWebSocket,
+          maxPreOpenFailures: hubOptions?.maxPreOpenFailures,
+          checkRestReachable: hubOptions?.checkRestReachable,
         });
         // In-memory bidirectional port pair reusing SharedWorkerHub identically.
         const port: PortLike = {
@@ -136,6 +147,14 @@ function createDirectWsTransport(
     updateUser: (user) => {
       if (pendingConnect) {
         pendingConnect = { token: pendingConnect.token, user };
+      }
+    },
+    retry: () => {
+      if (disposed) return;
+      if (workerSidePort) {
+        sendToHub({ type: 'retry' });
+      } else if (pendingConnect) {
+        ensureHubLoaded();
       }
     },
     disconnect: () => {
@@ -235,6 +254,10 @@ function createSharedWorkerTransport(
         lastSession = { token: lastSession.token, user };
       }
     },
+    retry: () => {
+      if (disposed || !lastSession) return;
+      port.postMessage({ type: 'retry' });
+    },
     disconnect: () => {
       lastSession = null;
       port.postMessage({ type: 'disconnect' });
@@ -295,6 +318,9 @@ function createMockTransport(onMessage: RealtimeListener): ActiveTransport {
     updateUser: (user) => {
       activeUser = user;
     },
+    retry: () => {
+      // Mock bus is local in-process; nothing to reconnect.
+    },
     disconnect: () => {
       connectSeq += 1;
       activeUser = null;
@@ -346,7 +372,10 @@ export class RealtimeClient {
       const session = this.activeSession;
       workerTransport?.dispose();
       workerTransport = null;
-      directFallback = createDirectWsTransport(wsUrl, createWs, emit);
+      directFallback = createDirectWsTransport(wsUrl, createWs, emit, {
+        maxPreOpenFailures: options.maxPreOpenFailures,
+        checkRestReachable: options.checkRestReachable,
+      });
       this.transport = directFallback;
       if (session) {
         emit({ type: 'status', state: 'connecting', transport: 'direct-ws' });
@@ -387,7 +416,10 @@ export class RealtimeClient {
       }
     }
 
-    this.transport = createDirectWsTransport(wsUrl, createWs, emit);
+    this.transport = createDirectWsTransport(wsUrl, createWs, emit, {
+      maxPreOpenFailures: options.maxPreOpenFailures,
+      checkRestReachable: options.checkRestReachable,
+    });
   }
 
   get transportKind(): RealtimeTransportKind {
@@ -412,6 +444,11 @@ export class RealtimeClient {
       this.activeSession = { token: this.activeSession.token, user };
     }
     this.transport.updateUser(user);
+  }
+
+  retry(): void {
+    if (this.disposed || !this.activeSession) return;
+    this.transport.retry();
   }
 
   disconnect(): void {

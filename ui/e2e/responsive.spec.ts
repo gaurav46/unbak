@@ -13,6 +13,13 @@ interface DeviceProfile {
 
 const DEVICES: readonly DeviceProfile[] = [
   {
+    name: 'WCAG Reflow (320x800)',
+    width: 320,
+    height: 800,
+    expectVerticalRail: false,
+    expectStickyHeader: false,
+  },
+  {
     name: 'iPhone SE (375x667)',
     width: 375,
     height: 667,

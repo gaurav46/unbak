@@ -15,6 +15,7 @@ pub mod error;
 pub mod lineage;
 pub mod probes;
 pub mod runner;
+pub mod subset;
 
 pub use client::{
     DiscoveryLeaseClient, HttpLeaseClient, LoginRetryPolicy, PartitionLeaseClient, ProbeLeaseClient,
@@ -30,3 +31,7 @@ pub use probes::{
     poll_probe_once,
 };
 pub use runner::{DEFAULT_BYTE_BUDGET, DEFAULT_CHANNEL_CAPACITY, WorkerConfig, WorkerRunner};
+pub use subset::{
+    DEFAULT_KEPT_KEY_MEMORY_BUDGET, FilterCombineMode, ForeignKeyFilterTransform, KeptKeyStore,
+    MultiTableExecutionReport, RootSampleTransform, TableExecutionReport,
+};

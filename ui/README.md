@@ -6,13 +6,13 @@ React + TypeScript + Vite single-page console for `unbak` governance, de-identif
 
 Before sign-in, `App.tsx` renders **`LoginScreen`** (`src/screens/LoginScreen.tsx`). Once authenticated, `AppShell` (`src/components/AppShell.tsx`) provides **10 authenticated screens**:
 
-1. **Connections & Snapshots**: register source connections (`mssql-bak`, `postgres`) and ClickHouse/Iceberg sinks; list the snapshots discovered for each source.
+1. **Connections & Snapshots**: register, test, inline-edit, and delete source connections (`mssql-bak`, `postgres`) and ClickHouse/Iceberg sinks, and list the snapshots discovered for each source; inline connection and sink edit saves are decoupled from test probe results and succeed independently of probe outcomes (including saving without live verification).
 2. **Catalog Explorer**: connection → snapshot picker, schema/table tree and a virtualized column grid (`@tanstack/react-table` + `@tanstack/react-virtual`) for tables with 1,000+ columns.
 3. **Classification Queue**: detector evidence and score, accept / reject / override (one at a time or for a selection), server-masked samples, `samples:unmask`-gated audited unmask, and custom classification rule packs (`classifications:rules_manage`).
 4. **Policy Editor**: deny-by-default table/column allow-list built from the source's latest catalog, per-column action and classification, entity binding, row rules, JSON import/export, stateless transform previews, version history drawer with approved-baseline diff and restore, inline metadata edit, policy cloning, and soft-archive/restore. Saving creates a new draft version (versions are immutable); the server validates it.
 5. **Approvals (Four-Eyes)**: server-aggregated queue (`GET /api/approvals/queue`) of in-review versions with a diff against the latest approved (or prior) version, schema drift resolution, and peer approve / reject.
 6. **Pipelines & Runs**: create, edit, schedule (UTC cron), and delete pipelines, dry-run plan, start runs, follow a run's partitions to commit, retry failed partitions in place (`POST /api/runs/{id}/retry-failed`), abort, compliance report and column lineage (with automatic live discovery of runs started concurrently by other operators).
-7. **Keys & Secrets** (`src/screens/KeysSecretsScreen.tsx`, `keys:read` / `keys:manage`): inspect envelope-encrypted tokenization, date-shift, fake-seed, and connector-credential DEKs, provision secrets sealed client-side with `ML-KEM-768`, and rotate keys.
+7. **Keys & Secrets** (`src/screens/KeysSecretsScreen.tsx`, `keys:read` / `keys:manage`): inspect envelope-encrypted tokenization, date-shift, fake-seed, and connector-credential DEKs, provision secrets sealed client-side with `ML-KEM-768` via `CreateSecretDialog` (which queries `GET /api/keys/metadata` through `useKeyMetadata` to prefill `active_kek_id`, sends `kek_id` optionally so the server defaults to its active KEK when left blank, preserves user inputs on submission errors, and clears secret plaintext on close or successful creation), and rotate keys.
 8. **Users & Access** (`src/screens/UserManagementScreen.tsx`): two-tab identity & RBAC administration console:
    - **Users** (`users:manage`): search/filter users, provision accounts with **ML-KEM-768** encrypted credentials, assign built-in or custom roles, configure per-user `grant` / `deny` permission overrides with live effective-permissions preview, inspect/revoke user personal API tokens, reset passwords via ML-KEM-768, revoke sessions, deactivate/reactivate, and delete accounts (with self-lockout, last-admin, and high-risk confirmation guardrails).
    - **Roles & Permissions** (`roles:manage`): create, customize, and delete custom roles across the grouped 18-permission matrix with high-risk and session-revocation warnings.
@@ -55,7 +55,7 @@ The UI talks to `unbak-server`'s control-plane API, served unversioned under `/a
 
 ## Sign-in & Post-Quantum Transport
 
-Before transmitting any password or browser-uploaded secret (`POST /api/auth/login`, `POST /api/auth/change-password`, `POST /api/users`, `POST /api/users/{id}/reset-password`, or `POST /api/keys`), the UI (`src/lib/pqcKem.ts`, `src/lib/pqcCommon.ts`, `src/lib/secretEnvelope.ts`) fetches the server's active `ML-KEM-768` public key from `GET /api/crypto/pqc-keys`, requests a single-use challenge from `POST /api/crypto/pqc-challenge`, and seals the credential or secret via `encapsulateChallengedPassword` (`ML-KEM-768 + HKDF-SHA256 + AES-256-GCM`), binding operation, principal, and challenge into AAD as `${aadPrefix}:${challenge}` (e.g., `auth.login:${username}:${challenge}`, `auth.change-password.current:${userId}:${challenge}`, `auth.change-password.new:${userId}:${challenge}`, `users.create:${username}:${challenge}`, `users.reset-password:${userId}:${challenge}`, `keys.create:${name}:${purpose}:${challenge}`). Zero plaintext passwords or secrets leave the browser.
+Before transmitting any password or browser-uploaded secret (`POST /api/auth/login`, `POST /api/auth/change-password`, `POST /api/users`, `POST /api/users/{id}/reset-password`, or `POST /api/keys`), the UI (`src/lib/pqcKem.ts`, `src/lib/pqcCommon.ts`, `src/lib/secretEnvelope.ts`) fetches the server's active `ML-KEM-768` public key from `GET /api/crypto/pqc-keys`, requests a single-use challenge from `POST /api/crypto/pqc-challenge`, and seals the credential or secret via `encapsulateChallengedPassword` (`ML-KEM-768 + HKDF-SHA256 + AES-256-GCM`), binding operation, principal, and challenge into AAD as `${aadPrefix}:${challenge}` (e.g., `auth.login:${username}:${challenge}`, `auth.change-password.current:${userId}:${challenge}`, `auth.change-password.new:${userId}:${challenge}`, `users.create:${username}:${challenge}`, `users.reset-password:${userId}:${challenge}`, `keys.create:${name}:${purpose}:${challenge}`). Zero plaintext passwords or secrets leave the browser. When creating a secret, `CreateSecretDialog` (`src/components/CreateSecretDialog.tsx`) also queries `GET /api/keys/metadata` via `useKeyMetadata` to prefill `active_kek_id`, submits `kek_id` optionally so the server defaults when blank, preserves user inputs on submission errors, and clears secret plaintext on dialog close or successful creation.
 
 The server responds with an `ML-DSA-65`-signed bearer token (`unbak_pqt_...`) plus the user's effective `permissions` list. The token is kept in memory only, so a reload signs the user out, and a 401 or `session_revoked` WebSocket event returns immediately to the login screen.
 
@@ -70,20 +70,20 @@ npm run gen:api:check # Verify src/api/generated/schema.ts matches src/api/opena
 npm run dev           # Vite dev server with MSW mocks + cross-tab BroadcastChannel sync
 npm run format        # Prettier auto-format (src/ and e2e/)
 npm run format:check  # Prettier formatting check
-npm run lint          # ESLint (typescript-eslint, react-hooks, jsx-a11y)
+npm run lint          # ESLint (typescript-eslint, react-hooks, jsx-a11y; --max-warnings 0)
 npm run typecheck     # TypeScript strict + noUncheckedIndexedAccess check
-npm test              # Vitest + Testing Library + MSW single run (74 test files, 601 tests)
+npm test              # Vitest + Testing Library + MSW single run
 npm run build         # Production bundle in ui/dist/ (including bundled SharedWorker chunk)
-npm run test:e2e      # 15 Playwright E2E suites (66 tests) in e2e/ (a11y-navigation.spec.ts, catalog-a11y.spec.ts, contrast.spec.ts, focus-scroll-padding.spec.ts, governance-flows.spec.ts, modal-focus-trap.spec.ts, realtime-sync.spec.ts, responsive.spec.ts, review-focus-status.spec.ts, router-and-drafts.spec.ts, scrollable-region-a11y.spec.ts, self-service-password-logout.spec.ts, smoke.spec.ts, text-spacing.spec.ts, user-management-pqc.spec.ts)
+npm run test:e2e      # 16 Playwright E2E suites in e2e/ (a11y-navigation.spec.ts, catalog-a11y.spec.ts, contrast.spec.ts, focus-scroll-padding.spec.ts, form-validation-a11y.spec.ts, governance-flows.spec.ts, modal-focus-trap.spec.ts, realtime-sync.spec.ts, responsive.spec.ts, review-focus-status.spec.ts, router-and-drafts.spec.ts, scrollable-region-a11y.spec.ts, self-service-password-logout.spec.ts, smoke.spec.ts, text-spacing.spec.ts, user-management-pqc.spec.ts)
 ```
 
-Against a running server instead of the mocks (Vite proxies `/api` including WebSocket upgrades via `ws: true`):
+Against a running server instead of the mocks (Vite proxies `/api` including WebSocket upgrades via `ws: true` while preserving the browser `Host` header by default with `changeOrigin: false`, so same-origin `/api/events/ws` upgrades succeed on `localhost`, `127.0.0.1`, and custom local ports; set `VITE_API_PROXY_CHANGE_ORIGIN=true` only for remote HTTPS targets that require `Host` rewriting, and pass `--cors-origin http://localhost:5173 --cors-origin http://127.0.0.1:5173` on `unbak-server` when running cross-origin):
 
 ```bash
 VITE_USE_MOCKS=false VITE_API_PROXY_TARGET=http://localhost:8080 npm run dev
 ```
 
-The compose `ui` profile (`docker compose -f deploy/docker-compose.yml --profile app --profile ui up`) sets both variables.
+The compose `ui` profile (`docker compose -f deploy/docker-compose.yml --profile app --profile ui up`) sets both variables and configures `unbak-server` with `--cors-origin http://localhost:5173` and `--cors-origin http://127.0.0.1:5173`.
 
 ## Security & Governance Invariants
 

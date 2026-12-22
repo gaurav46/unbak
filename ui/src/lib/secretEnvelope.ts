@@ -24,6 +24,14 @@ export function secretUploadAad(name: string, purpose: string): string {
 }
 
 /**
+ * Construct the canonical AAD prefix binding an in-place secret update to its UUID and purpose.
+ * The single-use challenge from `POST /api/crypto/pqc-challenge` is appended as `:<challenge>`.
+ */
+export function secretUpdateAad(secretId: string, purpose: string): string {
+  return `keys.update:${secretId.trim()}:${purpose.trim()}`;
+}
+
+/**
  * Seal a user-supplied secret to the server's `ML-KEM-768` public key and single-use challenge
  * before upload.
  *
@@ -41,6 +49,29 @@ export async function sealSecretForUpload(
   return encapsulateChallengedPassword(
     kemKey,
     secretUploadAad(name, purpose),
+    challenge,
+    plaintext,
+  );
+}
+
+/**
+ * Seal a replacement credential secret for `PATCH /api/keys/{id}` to the server's `ML-KEM-768`
+ * public key and single-use challenge using AAD `keys.update:<secret_id>:<purpose>:<challenge>`.
+ *
+ * Throws if Web Crypto (`crypto.subtle`) or CSPRNG (`crypto.getRandomValues`) is unavailable.
+ */
+export async function sealSecretForUpdate(
+  kemKey: PqcKemPublicKey,
+  secretId: string,
+  purpose: string,
+  challenge: string,
+  plaintext: string,
+): Promise<PqcChallengedEnvelope> {
+  requireWebCryptoSubtle('to seal secrets before upload');
+  const { encapsulateChallengedPassword } = await import('./pqcKem');
+  return encapsulateChallengedPassword(
+    kemKey,
+    secretUpdateAad(secretId, purpose),
     challenge,
     plaintext,
   );

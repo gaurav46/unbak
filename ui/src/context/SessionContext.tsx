@@ -24,6 +24,7 @@ import type {
   UserProfile,
 } from '../api/types';
 import { clearAllPolicyDrafts, clearOtherUserPolicyDrafts } from '../lib/policyDraftStorage';
+import { sealChallengedPassword, sealChallengedPasswords } from '../lib/pqcChallenge';
 
 const ROLE_LABELS: Record<Role, string> = {
   viewer: 'Viewer',
@@ -126,24 +127,10 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
 
   const login = useCallback(
     async (username: string, password: string) => {
-      const [initialPqcKeys, { encapsulateChallengedPassword }] = await Promise.all([
-        apiCall('get', '/crypto/pqc-keys'),
-        import('../lib/pqcKem'),
-      ]);
-      let pqcKeys = initialPqcKeys;
-      let challengeRes = await apiCall('post', '/crypto/pqc-challenge');
-      if (pqcKeys.credential_kem.key_id !== challengeRes.key_id) {
-        pqcKeys = await apiCall('get', '/crypto/pqc-keys');
-        if (pqcKeys.credential_kem.key_id !== challengeRes.key_id) {
-          challengeRes = await apiCall('post', '/crypto/pqc-challenge');
-        }
-      }
-      const pqcEncryptedPassword = await encapsulateChallengedPassword(
-        pqcKeys.credential_kem,
-        `auth.login:${username}`,
-        challengeRes.challenge,
-        password,
-      );
+      const pqcEncryptedPassword = await sealChallengedPassword({
+        aadPrefix: `auth.login:${username}`,
+        plaintext: password,
+      });
       const response: LoginResponse = await apiCall('post', '/auth/login', {
         body: {
           username,
@@ -170,41 +157,9 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       if (!user) {
         throw new Error('You must be signed in to change your password.');
       }
-      const [initialPqcKeys, { encapsulateChallengedPassword }] = await Promise.all([
-        apiCall('get', '/crypto/pqc-keys'),
-        import('../lib/pqcKem'),
-      ]);
-      let pqcKeys = initialPqcKeys;
-      let [currentChallenge, newChallenge] = await Promise.all([
-        apiCall('post', '/crypto/pqc-challenge'),
-        apiCall('post', '/crypto/pqc-challenge'),
-      ]);
-      if (
-        pqcKeys.credential_kem.key_id !== currentChallenge.key_id ||
-        pqcKeys.credential_kem.key_id !== newChallenge.key_id
-      ) {
-        pqcKeys = await apiCall('get', '/crypto/pqc-keys');
-        if (pqcKeys.credential_kem.key_id !== currentChallenge.key_id) {
-          currentChallenge = await apiCall('post', '/crypto/pqc-challenge');
-        }
-        if (pqcKeys.credential_kem.key_id !== newChallenge.key_id) {
-          newChallenge = await apiCall('post', '/crypto/pqc-challenge');
-        }
-      }
-
-      const [pqcEncryptedCurrentPassword, pqcEncryptedNewPassword] = await Promise.all([
-        encapsulateChallengedPassword(
-          pqcKeys.credential_kem,
-          `auth.change-password.current:${user.id}`,
-          currentChallenge.challenge,
-          currentPassword,
-        ),
-        encapsulateChallengedPassword(
-          pqcKeys.credential_kem,
-          `auth.change-password.new:${user.id}`,
-          newChallenge.challenge,
-          newPassword,
-        ),
+      const [pqcEncryptedCurrentPassword, pqcEncryptedNewPassword] = await sealChallengedPasswords([
+        { aadPrefix: `auth.change-password.current:${user.id}`, plaintext: currentPassword },
+        { aadPrefix: `auth.change-password.new:${user.id}`, plaintext: newPassword },
       ]);
 
       clearSuppressTimer();

@@ -531,6 +531,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
           resumeToast: vi.fn(),
           setPersistToasts: vi.fn(),
           clearFeed: vi.fn(),
+          retryConnection: vi.fn(),
         }}
       >
         <RealtimeConnectionContext.Provider
@@ -1339,7 +1340,15 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     };
 
     server.use(
-      http.get(`${API_BASE}/runs`, () => HttpResponse.json([activeRun])),
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json({
+          runs: [activeRun],
+          total: 1,
+          limit: 50,
+          offset: 0,
+          has_more: false,
+        }),
+      ),
       http.get(`${API_BASE}/runs/${activeRunId}`, () => HttpResponse.json(activeRun)),
     );
 

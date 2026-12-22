@@ -2523,6 +2523,59 @@ async fn audit_filtering_and_export_endpoints_enforce_rbac_and_escape_csv() {
         .expect("invalid format export");
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
+    // Invalid sort order on /api/audit returns 400 Bad Request (including empty value).
+    for invalid_uri in ["/api/audit?order=sideways", "/api/audit?order="] {
+        let (st, err_val) = send_json(
+            &app,
+            Method::GET,
+            invalid_uri,
+            Some(&admin_login.access_token),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {invalid_uri}"
+        );
+        assert!(
+            err_val["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("asc") && m.contains("desc")),
+            "unexpected error body for {invalid_uri}: {err_val}"
+        );
+    }
+
+    // Valid sort orders: default/asc returns oldest-first, desc returns newest-first.
+    let (st_default, default_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?limit=2&offset=0",
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_default, StatusCode::OK);
+    let default_list: AuditListResponse =
+        serde_json::from_value(default_val).expect("parse default audit list");
+    assert!(default_list.entries.len() >= 2);
+    assert!(default_list.entries[0].seq < default_list.entries[1].seq);
+
+    let (st_desc, desc_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?order=desc&limit=2&offset=0",
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_desc, StatusCode::OK);
+    let desc_list: AuditListResponse =
+        serde_json::from_value(desc_val).expect("parse desc audit list");
+    assert!(desc_list.entries.len() >= 2);
+    assert!(desc_list.entries[0].seq > desc_list.entries[1].seq);
+    assert_eq!(desc_list.entries[0].seq, desc_list.total);
+
     // 3. Filtered GET /api/audit returns exact matching entries and preserves global chain status.
     let (st, filtered_val) = send_json(
         &app,

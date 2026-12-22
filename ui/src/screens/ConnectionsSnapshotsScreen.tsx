@@ -21,6 +21,7 @@ import {
   useConnectionsOverview,
   useCreateConnection,
   useCreateSink,
+  useCredentialKeys,
   useDeleteConnection,
   useDeleteSink,
   useDiscoveryJobs,
@@ -40,7 +41,9 @@ import {
 import type { Connection, DiscoveryJob, SecretRef } from '../api/types';
 import type { ScreenId } from '../components/AppShell';
 import {
+  CONNECTION_FIELD_ID_SUFFIX,
   ConnectionStructuredFields,
+  SINK_FIELD_ID_SUFFIX,
   SinkStructuredFields,
   connectionToForm,
   emptyConnectionForm,
@@ -54,6 +57,7 @@ import { CreateSecretDialog } from '../components/CreateSecretDialog';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import { EmptyState } from '../components/EmptyState';
+import { restoreFocusOrFallback } from '../components/LiveStatusRegion';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { ActionButton, OutlinedButton } from '../components/FormControls';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
@@ -61,6 +65,7 @@ import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { StageHandoffBar } from '../components/StageHandoffBar';
 import { useConnectorResourceCrud } from '../components/useConnectorResourceCrud';
 import { useSession } from '../context/SessionContext';
+import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { formatShortHash } from '../lib/format';
 import {
   computeOnboardingState,
@@ -77,6 +82,8 @@ interface ConnectionsSnapshotsScreenProps {
   onInspectSnapshot: (selection: SnapshotSelection) => void;
   onSelectScreen?: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute) => boolean;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
 }
 
 export function ConnectionsSnapshotsScreen({
@@ -84,11 +91,14 @@ export function ConnectionsSnapshotsScreen({
   onInspectSnapshot,
   onSelectScreen,
   onNavigate,
+  onRegisterDirtyGuard,
+  onRequestNavigation,
 }: ConnectionsSnapshotsScreenProps) {
   const { user, hasPermission } = useSession();
-  // Mirrors the server's granular RBAC for /connections, /sinks, and /keys.
+  // Mirrors the server's granular RBAC for /connections, /sinks, /keys, and /connections/credential-keys.
   const canRegister = hasPermission('connections:manage');
   const canReadKeys = hasPermission('keys:read');
+  const canReadCredentialKeys = canRegister || canReadKeys;
   const canManageKeys = hasPermission('keys:manage');
   const canReadCatalog = hasPermission('catalog:read');
   const canAuthorPolicies = hasPermission('policies:author');
@@ -102,6 +112,11 @@ export function ConnectionsSnapshotsScreen({
   const policiesQuery = usePolicies(canReadCatalog);
   const pipelinesQuery = usePipelines(canReadCatalog);
   const keysQuery = useKeys(canReadCatalog && canReadKeys);
+  const credentialKeysQuery = useCredentialKeys(canReadCatalog && canRegister && !canReadKeys);
+  const connectorKeys = useMemo(
+    () => (canReadKeys ? (keysQuery.data ?? []) : (credentialKeysQuery.data ?? [])),
+    [canReadKeys, keysQuery.data, credentialKeysQuery.data],
+  );
 
   const createConnection = useCreateConnection();
   const updateConnection = useUpdateConnection();
@@ -241,18 +256,27 @@ export function ConnectionsSnapshotsScreen({
 
   const keysById = useMemo(() => {
     const map = new Map<string, SecretRef>();
-    for (const key of keysQuery.data ?? []) {
+    for (const key of connectorKeys) {
       map.set(key.id, key);
     }
     return map;
-  }, [keysQuery.data]);
+  }, [connectorKeys]);
 
   const connCrud = useConnectorResourceCrud({
+    idPrefix: 'conn',
     emptyForm: emptyConnectionForm,
     itemToForm: connectionToForm,
     validatePayload: (form, opts) => {
       const built = validateAndBuildConnectionPayload(form, opts);
-      if (built.error) return { error: built.error };
+      if (built.error) {
+        return {
+          error: built.error,
+          fieldErrors: built.fieldErrors,
+          firstInvalidFieldIdSuffix: built.firstInvalidField
+            ? CONNECTION_FIELD_ID_SUFFIX[built.firstInvalidField]
+            : undefined,
+        };
+      }
       const payload = {
         name: built.name,
         kind: built.kind,
@@ -269,19 +293,29 @@ export function ConnectionsSnapshotsScreen({
         },
       };
     },
-    canReadKeys,
+    canReadKeys: canReadCredentialKeys,
     createMutation: createConnection,
     updateMutation: updateConnection,
     testMutation: testConnection,
     testByIdMutation: testConnectionById,
+    onRequestNavigation,
   });
 
   const sinkCrud = useConnectorResourceCrud({
+    idPrefix: 'sink',
     emptyForm: emptySinkForm,
     itemToForm: sinkToForm,
     validatePayload: (form, opts) => {
       const built = validateAndBuildSinkPayload(form, opts);
-      if (built.error) return { error: built.error };
+      if (built.error) {
+        return {
+          error: built.error,
+          fieldErrors: built.fieldErrors,
+          firstInvalidFieldIdSuffix: built.firstInvalidField
+            ? SINK_FIELD_ID_SUFFIX[built.firstInvalidField]
+            : undefined,
+        };
+      }
       const payload = {
         name: built.name,
         kind: built.kind,
@@ -300,12 +334,80 @@ export function ConnectionsSnapshotsScreen({
         },
       };
     },
-    canReadKeys,
+    canReadKeys: canReadCredentialKeys,
     createMutation: createSink,
     updateMutation: updateSink,
     testMutation: testSink,
     testByIdMutation: testSinkById,
+    onRequestNavigation,
   });
+
+  const connSaveRef = useRef(connCrud.saveEditAsync);
+  const connDiscardRef = useRef(connCrud.discardEdit);
+  const sinkSaveRef = useRef(sinkCrud.saveEditAsync);
+  const sinkDiscardRef = useRef(sinkCrud.discardEdit);
+
+  useEffect(() => {
+    connSaveRef.current = connCrud.saveEditAsync;
+    connDiscardRef.current = connCrud.discardEdit;
+    sinkSaveRef.current = sinkCrud.saveEditAsync;
+    sinkDiscardRef.current = sinkCrud.discardEdit;
+  }, [connCrud.saveEditAsync, connCrud.discardEdit, sinkCrud.saveEditAsync, sinkCrud.discardEdit]);
+
+  const editingConnName =
+    connections.find((c) => c.id === connCrud.editingId)?.name ??
+    (connCrud.editForm.name.trim() || 'this connection');
+  const editingSinkName =
+    sinks.find((s) => s.id === sinkCrud.editingId)?.name ??
+    (sinkCrud.editForm.name.trim() || 'this sink');
+
+  useEffect(() => {
+    if (!onRegisterDirtyGuard) return;
+    if (connCrud.isEditDirty) {
+      onRegisterDirtyGuard({
+        title: 'Unsaved connection changes',
+        description: (
+          <>
+            You have unsaved edits on <strong>{editingConnName}</strong>. Save them, discard them,
+            or stay on this connection?
+          </>
+        ),
+        saveLabel: 'Save & continue',
+        canSave: connCrud.editValidationError === null,
+        saveDisabledReason: connCrud.editValidationError ?? undefined,
+        discard: () => connDiscardRef.current(),
+        save: () => connSaveRef.current(),
+      });
+      return () => onRegisterDirtyGuard(null);
+    }
+    if (sinkCrud.isEditDirty) {
+      onRegisterDirtyGuard({
+        title: 'Unsaved sink changes',
+        description: (
+          <>
+            You have unsaved edits on <strong>{editingSinkName}</strong>. Save them, discard them,
+            or stay on this sink?
+          </>
+        ),
+        saveLabel: 'Save & continue',
+        canSave: sinkCrud.editValidationError === null,
+        saveDisabledReason: sinkCrud.editValidationError ?? undefined,
+        discard: () => sinkDiscardRef.current(),
+        save: () => sinkSaveRef.current(),
+      });
+      return () => onRegisterDirtyGuard(null);
+    }
+    onRegisterDirtyGuard(null);
+    return undefined;
+  }, [
+    onRegisterDirtyGuard,
+    connCrud.isEditDirty,
+    connCrud.editValidationError,
+    editingConnName,
+    sinkCrud.isEditDirty,
+    sinkCrud.editValidationError,
+    editingSinkName,
+  ]);
 
   // Delete confirmation dialog state
   const [deleteTarget, setDeleteTarget] = useState<
@@ -337,7 +439,26 @@ export function ConnectionsSnapshotsScreen({
 
   const isDeleting = deleteConnection.isPending || deleteSink.isPending;
 
+  const sourcesHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const wasShowingOnboardingRef = useRef(showOnboarding);
+  const pendingOnboardingFocusRef = useRef(false);
+
+  useEffect(() => {
+    const wasShowing = wasShowingOnboardingRef.current;
+    wasShowingOnboardingRef.current = showOnboarding;
+
+    if (wasShowing && !showOnboarding) {
+      const shouldRestore = pendingOnboardingFocusRef.current;
+      pendingOnboardingFocusRef.current = false;
+      const active = document.activeElement;
+      if (shouldRestore && (active === null || active === document.body)) {
+        restoreFocusOrFallback(sourcesHeadingRef);
+      }
+    }
+  }, [showOnboarding]);
+
   const handleDismissOnboarding = () => {
+    pendingOnboardingFocusRef.current = true;
     if (userId) {
       dismissOnboarding(userId);
       setDismissedUserIds((prev) => new Set(prev).add(userId));
@@ -542,6 +663,7 @@ export function ConnectionsSnapshotsScreen({
         {/* Source Connections Card */}
         <ConnectorResourceSection
           headingId="connections-heading"
+          headingRef={sourcesHeadingRef}
           title="Source Connections"
           subtitle="Backups and databases unbak reads from"
           headerIcon={Cloud}
@@ -574,14 +696,15 @@ export function ConnectionsSnapshotsScreen({
           keysById={keysById}
           crud={connCrud}
           selectedItemId={selectedConnectionId}
-          renderFields={({ idPrefix, value, onChange, onCreateSecret }) => (
+          renderFields={({ idPrefix, value, onChange, fieldErrors, onCreateSecret }) => (
             <ConnectionStructuredFields
               idPrefix={idPrefix}
               value={value}
               onChange={onChange}
-              canReadKeys={canReadKeys}
+              fieldErrors={fieldErrors}
+              canReadKeys={canReadCredentialKeys}
               canManageKeys={canManageKeys}
-              keys={keysQuery.data ?? []}
+              keys={connectorKeys}
               onCreateSecret={onCreateSecret}
             />
           )}
@@ -627,14 +750,15 @@ export function ConnectionsSnapshotsScreen({
           canRegister={canRegister}
           keysById={keysById}
           crud={sinkCrud}
-          renderFields={({ idPrefix, value, onChange, onCreateSecret }) => (
+          renderFields={({ idPrefix, value, onChange, fieldErrors, onCreateSecret }) => (
             <SinkStructuredFields
               idPrefix={idPrefix}
               value={value}
               onChange={onChange}
-              canReadKeys={canReadKeys}
+              fieldErrors={fieldErrors}
+              canReadKeys={canReadCredentialKeys}
               canManageKeys={canManageKeys}
-              keys={keysQuery.data ?? []}
+              keys={connectorKeys}
               onCreateSecret={onCreateSecret}
             />
           )}
@@ -739,6 +863,7 @@ export function ConnectionsSnapshotsScreen({
       <CreateSecretDialog
         open={secretDialogTarget !== null}
         defaultPurpose="connection_credential"
+        allowedPurposes={['connection_credential', 'backup_cert']}
         title="New Credential Secret"
         onClose={() => setSecretDialogTarget(null)}
         onCreated={(created) => {
@@ -1063,11 +1188,11 @@ function ConnectionSnapshots({
                   <span>Discovered {new Date(snap.discovered_at).toLocaleString()}</span>
                 </div>
               </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                 <OutlinedButton
                   onClick={() => onInspect({ connectionId: connection.id, snapshotId: snap.id })}
                   aria-label={`Inspect catalog of ${snap.snapshot_key}`}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap max-w-full"
                 >
                   Inspect Catalog
                   <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1079,7 +1204,7 @@ function ConnectionSnapshots({
                       onReviewClassifications({ connectionId: connection.id, snapshotId: snap.id })
                     }
                     aria-label={`Review classifications of ${snap.snapshot_key}`}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap max-w-full"
                   >
                     Review Classifications
                     <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
