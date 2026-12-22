@@ -251,7 +251,7 @@ function ChangePasswordDialogContent({
               setCurrentPassword(e.target.value);
               if (serverError) setServerError(null);
             }}
-            className="w-full rounded-lg px-3 py-2 text-sm placeholder:text-slate-400"
+            className="w-full rounded-lg px-3 py-2 text-sm"
           />
           {currentError && (
             <p
@@ -289,7 +289,7 @@ function ChangePasswordDialogContent({
               setNewPassword(e.target.value);
               if (serverError) setServerError(null);
             }}
-            className="w-full rounded-lg px-3 py-2 text-sm placeholder:text-slate-400"
+            className="w-full rounded-lg px-3 py-2 text-sm"
           />
           <p id="change-password-new-help" className="mt-1.5 text-[11px] text-slate-500">
             8 to 256 characters. Other active browser sessions will be signed out.
@@ -322,7 +322,7 @@ function ChangePasswordDialogContent({
               setConfirmPassword(e.target.value);
               if (serverError) setServerError(null);
             }}
-            className="w-full rounded-lg px-3 py-2 text-sm placeholder:text-slate-400"
+            className="w-full rounded-lg px-3 py-2 text-sm"
           />
           {confirmError && (
             <p
