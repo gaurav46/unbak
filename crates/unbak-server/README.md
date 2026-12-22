@@ -216,6 +216,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   secrets arrive sealed to the server's `ML-KEM-768` public key (`pqc_encrypted_secret`), are
   unwrapped into zeroizing buffers, and are re-encrypted under a fresh 256-bit DEK wrapped by the
   KEK. Plaintext is never returned, logged, or persisted in the metadata store.
+  - `GET /api/keys/metadata` (`keys:read` or `keys:manage`) returns `KeyMetadataResponse`
+    (`{ active_kek_id }`) so clients can discover the server's active KEK identifier without ever
+    exposing raw key bytes.
+  - `POST /api/keys` (`keys:manage`) treats `CreateSecretRequest.kek_id` as optional: when omitted,
+    `null`, or blank, the server defaults to its active KEK ID.
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres
   `FOR UPDATE SKIP LOCKED`), heartbeat renewal, expired-lease reclaim, and idempotent completion.
   - `GET /api/runs` (`catalog:read`) lists persisted runs ordered by `started_at DESC, id DESC` with
@@ -274,5 +279,14 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     unless `--probe-allow-private-networks` is set. On `unbak-server`,
     `--probe-allow-private-networks` governs control-plane pre-flight hostname checks and outbound
     notification webhooks; live data-plane probe egress is enforced independently on `unbak-worker`.
+    Pre-flight rejections classify the blocked target via `probes::SsrfBlockKind` to emit targeted
+    operator remediation hints:
+    - `PrivateNetwork`: advises starting `unbak-server` with `--probe-allow-private-networks` to
+      probe private RFC 1918, CGNAT, or IPv6 ULA addresses.
+    - `Loopback`: explains that probing control-plane loopback addresses is blocked by security
+      policy and advises using Docker Compose container service hostnames (for example, `postgres`,
+      `clickhouse`, or `minio`) instead of `localhost` or `127.0.0.1`.
+    - `AlwaysBlocked`: explains that probing link-local, cloud metadata, and reserved addresses is
+      unconditionally blocked by control-plane security policy.
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so
   `ui/` generates TypeScript types directly from the server contract.
