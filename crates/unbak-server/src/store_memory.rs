@@ -8672,10 +8672,15 @@ impl MetadataStore for InMemoryStore {
                         }
                     }
                 }
-                let requeued_pending_count = pending_to_index.len();
+                let pending_before = guard.pending_by_run.get(&run_id).map_or(0, BTreeSet::len);
                 for (partition_id, row_id) in pending_to_index {
                     guard.index_pending_partition(run_id, partition_id, row_id);
                 }
+                let requeued_pending_count = guard
+                    .pending_by_run
+                    .get(&run_id)
+                    .map_or(0, BTreeSet::len)
+                    .saturating_sub(pending_before);
                 for key in active_leases_to_index {
                     guard.lease_expiries.insert(key);
                 }
@@ -18382,6 +18387,105 @@ mod tests {
         assert_eq!(committed.rows_in, 100);
         assert_eq!(committed.rows_out, 100);
         assert_eq!(committed.bytes_written, 1024);
+    }
+
+    #[tokio::test]
+    async fn retry_failed_partitions_counts_only_newly_indexed_pending_while_running() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-delta", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-delta", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "delta").await;
+        let t0 = Timestamp::now();
+
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect("start run");
+
+        let p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w1".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p0")
+            .expect("p0");
+        let p1 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w2".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p1")
+            .expect("p1");
+
+        for (part, worker) in [(&p0, "w1"), (&p1, "w2")] {
+            store
+                .fail_partition(
+                    part.id,
+                    FailPartitionRequest {
+                        worker_id: worker.to_owned(),
+                        error_kind: "transient".to_owned(),
+                        error_detail: "io timeout".to_owned(),
+                        retryable: false,
+                    },
+                )
+                .await
+                .expect("fail partition");
+        }
+
+        // First retry on Failed run requeues p0 (pending_by_run: 0 -> 1).
+        store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![p0.partition_id.clone()]),
+                    additional_attempts: None,
+                },
+            )
+            .await
+            .expect("retry p0");
+
+        // Second retry on Running run while p0 is still Pending requeues only p1 (pending_by_run: 1 -> 2).
+        store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![p1.partition_id.clone()]),
+                    additional_attempts: None,
+                },
+            )
+            .await
+            .expect("retry p1 while p0 still pending");
+
+        let audit = store
+            .list_audit(AuditListParams {
+                action: Some("run.retry_failed".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("list audit");
+        assert_eq!(audit.entries.len(), 2);
+        for entry in &audit.entries {
+            assert_eq!(entry.metadata["requeued_pending_count"], json!(1));
+        }
     }
 
     #[tokio::test]
