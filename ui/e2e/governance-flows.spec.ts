@@ -214,7 +214,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     // Restore valid action `tokenize`, add a row rule, save draft v4, and submit for approval.
     await page.getByLabel('Action for mrn').selectOption('tokenize');
     await page.getByRole('button', { name: /configure parameters for mrn/i }).click();
-    const mrnDrawer = page.getByRole('complementary', { name: /transform and preset/i });
+    const mrnDrawer = page.getByRole('dialog', { name: /transform & preset/i });
     await mrnDrawer.getByLabel(/transform key name/i).fill('patient-token-key');
     await mrnDrawer.getByRole('button', { name: /close transform/i }).click();
     await page.getByLabel('Row rule expression').fill("facility_code = 'BH99'");
@@ -344,7 +344,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     });
     await expect(measureParamsBtn).toContainText(/wide-measure-key/i);
     await measureParamsBtn.click();
-    const measureDrawer = page.getByRole('complementary', { name: /transform and preset/i });
+    const measureDrawer = page.getByRole('dialog', { name: /transform & preset/i });
     await expect(measureDrawer.getByLabel(/transform key name/i)).toHaveValue('wide-measure-key');
   });
 

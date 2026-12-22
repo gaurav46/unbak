@@ -1613,11 +1613,6 @@ function PolicyVersionEditor({
 
   const handleCloseParams = useCallback(() => {
     setParamTarget(null);
-    const trigger = paramTriggerRef.current;
-    paramTriggerRef.current = null;
-    if (trigger && trigger.isConnected) {
-      trigger.focus();
-    }
   }, []);
   const handleClosePreview = useCallback(() => {
     setPreviewTarget(null);
@@ -2872,6 +2867,7 @@ function PolicyVersionEditor({
             )
           }
           onClose={handleCloseParams}
+          returnFocusRef={paramTriggerRef}
         />
       )}
 
