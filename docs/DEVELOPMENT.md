@@ -212,9 +212,12 @@ permission (`Operator` or `Admin` role); accounts without `runs:execute` (such a
 but worker lease routes return HTTP 403.
 
 You can mint a long-lived named personal API token from **Account Settings** (`/account`) in the
-console UI (which provides a copyable `--server-url` and `--token-file` command for eligible users;
-the server URL must use `https://` unless it is a loopback address such as `127.0.0.1` or `localhost`),
-or locally log in as the bootstrap admin (short-lived session token; log in again when it expires):
+console UI, which provides a live `unbak-worker` command preview and copyable snippet for eligible
+users (`runs:execute`) with configurable `--server-url` (defaulting to `http://127.0.0.1:8080` in
+Vite dev mode, or `VITE_WORKER_SERVER_URL` when set; non-loopback hosts must use `https://`),
+`--token-file`, optional `--kek-file` (for secret-backed probes when `UNBAK_KEK_FILE` is not set),
+and optional `--allowed-backup-dir` (for local `.bak` discovery and local Iceberg probes), or
+locally log in as the bootstrap admin (short-lived session token; log in again when it expires):
 
 ```bash
 jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login | jq -r .access_token > .dev-secrets/worker-token && chmod 0600 .dev-secrets/worker-token
@@ -275,6 +278,10 @@ rewriting:
 ```bash
 VITE_USE_MOCKS=false VITE_API_PROXY_TARGET=http://127.0.0.1:8080 npm run dev
 ```
+
+When running the UI in Vite dev mode on loopback port `5173`, Account Settings defaults the
+copyable worker `--server-url` to `http://127.0.0.1:8080` instead of the Vite proxy origin; set
+`VITE_WORKER_SERVER_URL` to override that default.
 
 If you change the server's API, regenerate both OpenAPI copies and the UI types (never edit
 `ui/src/api/generated/schema.ts` by hand):
