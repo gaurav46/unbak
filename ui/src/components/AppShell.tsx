@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   CheckCircle2,
   CheckSquare,
   ChevronDown,
@@ -24,12 +25,10 @@ import {
   useLayoutEffect,
   useRef,
   useState,
-  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from 'react';
-import { useSchemaChanges } from '../api/hooks';
+import { useSchemaChanges, useSystemStatus } from '../api/hooks';
 import { CountBadge } from './CountBadge';
-import { restoreFocusOrFallback } from './LiveStatusRegion';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { UserAvatar } from './UserAvatar';
@@ -38,7 +37,9 @@ import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 import { canAccessScreen } from '../lib/screenAccess';
 import { getScreenMeta, NAV_SCREEN_META, type ScreenId } from '../lib/screenMeta';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
+import { useMenuButton } from '../lib/useMenuButton';
 
 const ChangePasswordDialog = lazyWithRetry(
   () => import('./ChangePasswordDialog').then((m) => ({ default: m.ChangePasswordDialog })),
@@ -46,6 +47,24 @@ const ChangePasswordDialog = lazyWithRetry(
 );
 
 export { type ScreenId };
+
+const EPHEMERAL_BANNER_DISMISSED_KEY = 'unbak.ui.ephemeralStorageBannerDismissed';
+
+function readEphemeralBannerDismissed(): boolean {
+  try {
+    return window.sessionStorage.getItem(EPHEMERAL_BANNER_DISMISSED_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function writeEphemeralBannerDismissed(): void {
+  try {
+    window.sessionStorage.setItem(EPHEMERAL_BANNER_DISMISSED_KEY, 'true');
+  } catch {
+    // Ignore storage errors in restricted browser contexts; local state still hides the banner.
+  }
+}
 
 interface NavItem {
   id: ScreenId;
@@ -107,7 +126,18 @@ export function AppShell({
     enabled: canReadCatalog,
   });
   const unresolvedDriftCount = unresolvedDriftQuery.data?.length ?? 0;
+  const systemStatusQuery = useSystemStatus();
+  const isEphemeralStorage = systemStatusQuery.data?.ephemeral === true;
+  const ignoredDatabaseUrl = systemStatusQuery.data?.ignored_database_url === true;
+  const [ephemeralBannerDismissed, setEphemeralBannerDismissed] = useState<boolean>(
+    readEphemeralBannerDismissed,
+  );
+  const showEphemeralBanner = isEphemeralStorage && !ephemeralBannerDismissed;
   const mainRef = useRef<HTMLElement | null>(null);
+  const armEphemeralBannerFocusRestore = useDismissFocusRestore({
+    isVisible: showEphemeralBanner,
+    returnFocusRef: mainRef,
+  });
   const activeNav = getScreenMeta(activeScreen);
   const accountHref = hrefForScreen
     ? hrefForScreen('account')
@@ -119,21 +149,16 @@ export function AppShell({
     canScrollRight: false,
   });
 
-  const [desktopMenuOpen, setDesktopMenuOpen] = useState(false);
-  const desktopMenuContainerRef = useRef<HTMLDivElement | null>(null);
-  const desktopMenuButtonRef = useRef<HTMLButtonElement | null>(null);
-  const desktopMenuPanelRef = useRef<HTMLDivElement | null>(null);
-  const desktopFocusTargetRef = useRef<'first' | 'last'>('first');
-
-  const getDesktopMenuItems = useCallback((): HTMLElement[] => {
-    const menu = desktopMenuPanelRef.current;
-    if (!menu) return [];
-    return Array.from(
-      menu.querySelectorAll<HTMLElement>(
-        '[role="menuitem"]:not([disabled]):not([aria-disabled="true"])',
-      ),
-    );
-  }, []);
+  const {
+    open: desktopMenuOpen,
+    close: closeDesktopMenu,
+    containerRef: desktopMenuContainerRef,
+    triggerRef: desktopMenuButtonRef,
+    menuRef: desktopMenuPanelRef,
+    handleTriggerClick: handleDesktopTriggerClick,
+    handleTriggerKeyDown: handleDesktopTriggerKeyDown,
+    handleMenuKeyDown: handleDesktopMenuKeyDown,
+  } = useMenuButton();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const mobileMenuContainerRef = useRef<HTMLDivElement | null>(null);
@@ -145,23 +170,10 @@ export function AppShell({
     null,
   );
   const [passwordNotice, setPasswordNotice] = useState<string | null>(null);
-  const wasPasswordNoticeVisibleRef = useRef(false);
-  const pendingPasswordNoticeFocusRef = useRef(false);
-
-  useEffect(() => {
-    const wasVisible = wasPasswordNoticeVisibleRef.current;
-    const isVisible = passwordNotice !== null;
-    wasPasswordNoticeVisibleRef.current = isVisible;
-
-    if (wasVisible && !isVisible) {
-      const shouldRestore = pendingPasswordNoticeFocusRef.current;
-      pendingPasswordNoticeFocusRef.current = false;
-      const active = document.activeElement;
-      if (shouldRestore && (active === null || active === document.body)) {
-        restoreFocusOrFallback(mainRef);
-      }
-    }
-  }, [passwordNotice]);
+  const armPasswordNoticeFocusRestore = useDismissFocusRestore({
+    isVisible: passwordNotice !== null,
+    returnFocusRef: mainRef,
+  });
 
   useEffect(() => {
     if (!changePasswordOpen) {
@@ -174,81 +186,6 @@ export function AppShell({
     const timer = setTimeout(() => setPasswordNotice(null), 6000);
     return () => clearTimeout(timer);
   }, [passwordNotice]);
-
-  useDismissiblePopover({
-    open: desktopMenuOpen,
-    onDismiss: () => setDesktopMenuOpen(false),
-    containerRef: desktopMenuContainerRef,
-    triggerRef: desktopMenuButtonRef,
-    onOpenFocus: () => {
-      const items = getDesktopMenuItems();
-      if (items.length > 0) {
-        const target =
-          desktopFocusTargetRef.current === 'last' ? items[items.length - 1] : items[0];
-        target?.focus();
-      } else {
-        desktopMenuPanelRef.current?.focus();
-      }
-    },
-  });
-
-  const handleDesktopTriggerKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
-    if (event.key === 'ArrowDown') {
-      event.preventDefault();
-      desktopFocusTargetRef.current = 'first';
-      if (desktopMenuOpen) {
-        getDesktopMenuItems()[0]?.focus();
-      } else {
-        setDesktopMenuOpen(true);
-      }
-    } else if (event.key === 'ArrowUp') {
-      event.preventDefault();
-      desktopFocusTargetRef.current = 'last';
-      if (desktopMenuOpen) {
-        const items = getDesktopMenuItems();
-        items[items.length - 1]?.focus();
-      } else {
-        setDesktopMenuOpen(true);
-      }
-    } else if (event.key === 'Escape' && desktopMenuOpen) {
-      event.preventDefault();
-      setDesktopMenuOpen(false);
-    }
-  };
-
-  const handleDesktopMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      setDesktopMenuOpen(false);
-      desktopMenuButtonRef.current?.focus();
-      return;
-    }
-    if (event.key === 'Tab') {
-      setDesktopMenuOpen(false);
-      return;
-    }
-
-    const items = getDesktopMenuItems();
-    if (items.length === 0) return;
-    const currentIndex = items.findIndex((item) => item === document.activeElement);
-
-    if (event.key === 'ArrowDown') {
-      event.preventDefault();
-      const next = items[(currentIndex + 1 + items.length) % items.length];
-      next?.focus();
-    } else if (event.key === 'ArrowUp') {
-      event.preventDefault();
-      const prev = currentIndex <= 0 ? items[items.length - 1] : items[currentIndex - 1];
-      prev?.focus();
-    } else if (event.key === 'Home') {
-      event.preventDefault();
-      items[0]?.focus();
-    } else if (event.key === 'End') {
-      event.preventDefault();
-      items[items.length - 1]?.focus();
-    }
-  };
 
   const updateNavScrollCue = useCallback(() => {
     const nav = navRef.current;
@@ -491,12 +428,28 @@ export function AppShell({
             )}
           </div>
 
-          <div
-            className="mt-auto hidden lg:flex flex-col items-center gap-1 px-2 text-center text-[10px] leading-tight text-on-surface-variant"
-            title="Deny-by-default is active: server-enforced RBAC and four-eyes approval"
-          >
-            <Lock className="h-4 w-4" aria-hidden="true" />
-            Deny-by-default
+          <div className="mt-auto hidden lg:flex flex-col items-center gap-3 px-2 pt-2">
+            <div
+              className="flex flex-col items-center gap-1 text-center text-[10px] leading-tight text-on-surface-variant"
+              title="Deny-by-default is active: server-enforced RBAC and four-eyes approval"
+            >
+              <Lock className="h-4 w-4" aria-hidden="true" />
+              Deny-by-default
+            </div>
+            {isEphemeralStorage && (
+              <div
+                data-testid="rail-storage-mode-indicator"
+                className="flex flex-col items-center gap-1 text-center text-[10px] font-medium leading-tight text-amber-700"
+                title={
+                  ignoredDatabaseUrl
+                    ? 'Ephemeral in-memory storage active: state resets on restart and DATABASE_URL is ignored'
+                    : 'Ephemeral in-memory storage active: state resets when unbak-server restarts'
+                }
+              >
+                <Database className="h-3.5 w-3.5 text-amber-600" aria-hidden="true" />
+                In-memory
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -538,10 +491,7 @@ export function AppShell({
                       aria-expanded={desktopMenuOpen}
                       aria-haspopup="menu"
                       aria-controls="desktop-user-menu"
-                      onClick={() => {
-                        desktopFocusTargetRef.current = 'first';
-                        setDesktopMenuOpen((open) => !open);
-                      }}
+                      onClick={handleDesktopTriggerClick}
                       onKeyDown={handleDesktopTriggerKeyDown}
                       className={`relative inline-flex items-center gap-2 rounded-full border pl-1 pr-2 py-1 text-sm text-on-surface transition-colors ${
                         activeScreen === 'account'
@@ -575,7 +525,7 @@ export function AppShell({
                           onClick={(event) => {
                             if (isModifiedClick(event)) return;
                             event.preventDefault();
-                            setDesktopMenuOpen(false);
+                            closeDesktopMenu();
                             onSelectScreen('account');
                           }}
                           className={`w-full inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
@@ -594,7 +544,7 @@ export function AppShell({
                           type="button"
                           role="menuitem"
                           onClick={() => {
-                            setDesktopMenuOpen(false);
+                            closeDesktopMenu();
                             setChangePasswordOrigin('desktop');
                             setChangePasswordOpen(true);
                           }}
@@ -610,7 +560,7 @@ export function AppShell({
                           type="button"
                           role="menuitem"
                           onClick={() => {
-                            setDesktopMenuOpen(false);
+                            closeDesktopMenu();
                             logout();
                           }}
                           className="w-full inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-semibold text-primary hover:bg-indigo-50 whitespace-nowrap"
@@ -745,6 +695,37 @@ export function AppShell({
           tabIndex={-1}
           className="flex-1 p-4 sm:p-6 2xl:px-8 max-w-7xl 2xl:max-w-[1600px] min-[2400px]:max-w-[2000px] w-full mx-auto focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
         >
+          {showEphemeralBanner && (
+            <section
+              aria-label="Storage mode notice"
+              data-testid="ephemeral-storage-banner"
+              className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900 print:hidden"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
+                <p className="leading-snug">
+                  <strong className="font-semibold text-amber-950 mr-1.5">
+                    Ephemeral in-memory storage active
+                  </strong>
+                  Connections, sinks, keys, roles, and policies reset when unbak-server restarts.
+                  {ignoredDatabaseUrl
+                    ? ' DATABASE_URL is configured and ignored in this build.'
+                    : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  armEphemeralBannerFocusRestore();
+                  writeEphemeralBannerDismissed();
+                  setEphemeralBannerDismissed(true);
+                }}
+                className="shrink-0 rounded-md px-2 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100 transition-colors"
+              >
+                Hide
+              </button>
+            </section>
+          )}
           {passwordNotice && (
             <div
               role="status"
@@ -758,7 +739,7 @@ export function AppShell({
                 type="button"
                 aria-label="Dismiss notification"
                 onClick={() => {
-                  pendingPasswordNoticeFocusRef.current = true;
+                  armPasswordNoticeFocusRestore();
                   setPasswordNotice(null);
                 }}
                 className="p-1 rounded-md text-emerald-700 hover:bg-emerald-100"

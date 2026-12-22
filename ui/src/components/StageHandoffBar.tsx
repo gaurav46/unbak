@@ -1,8 +1,10 @@
 import { ArrowRight, Check, ChevronRight } from 'lucide-react';
+import {
+  GOVERNANCE_STAGES,
+  type GovernanceStageCompletion,
+  type GovernanceStageId,
+} from '../lib/governanceStages';
 import { ScrollableRegion } from './ScrollableRegion';
-
-type GovernanceStageId =
-  'connections' | 'catalog' | 'classifications' | 'policies' | 'approvals' | 'pipelines';
 
 interface StageHandoffAction {
   label: string;
@@ -14,25 +16,29 @@ interface StageHandoffAction {
 
 export interface StageHandoffBarProps {
   activeStage: GovernanceStageId;
+  /** Workspace-driven completion booleans per stage; defaults to all incomplete when omitted. */
+  completedStages?: Partial<GovernanceStageCompletion>;
+  /** Navigates to a non-active governance stage when clicked. */
+  onSelectStage?: (stage: GovernanceStageId) => void;
   action?: StageHandoffAction;
   className?: string;
 }
 
-const GOVERNANCE_STAGES: readonly { id: GovernanceStageId; label: string }[] = [
-  { id: 'connections', label: 'Connections' },
-  { id: 'catalog', label: 'Catalog' },
-  { id: 'classifications', label: 'Classification' },
-  { id: 'policies', label: 'Policy' },
-  { id: 'approvals', label: 'Approvals' },
-  { id: 'pipelines', label: 'Pipelines' },
-];
-
 /**
  * Shared compact 6-stage governance workflow bar rendered above main content on all six
- * governance screens. Marks the active stage and provides one contextual next-step button.
+ * governance screens. Shows workspace-driven completion state, clickable stage navigation, a
+ * progress summary, and one contextual next-step button.
  */
-export function StageHandoffBar({ activeStage, action, className }: StageHandoffBarProps) {
-  const activeIndex = GOVERNANCE_STAGES.findIndex((stage) => stage.id === activeStage);
+export function StageHandoffBar({
+  activeStage,
+  completedStages,
+  onSelectStage,
+  action,
+  className,
+}: StageHandoffBarProps) {
+  const completedCount = GOVERNANCE_STAGES.filter((stage) =>
+    Boolean(completedStages?.[stage.id]),
+  ).length;
 
   return (
     <section
@@ -46,8 +52,10 @@ export function StageHandoffBar({ activeStage, action, className }: StageHandoff
           className="flex items-center gap-1.5 sm:gap-2 text-xs whitespace-nowrap"
         >
           {GOVERNANCE_STAGES.map((stage, index) => {
-            const isCompleted = index < activeIndex;
-            const isActive = index === activeIndex;
+            const isActive = stage.id === activeStage;
+            const isCompleted = Boolean(completedStages?.[stage.id]);
+            const stageStatus = isCompleted ? 'complete' : 'incomplete';
+
             return (
               <li key={stage.id} className="inline-flex items-center gap-1.5 sm:gap-2 shrink-0">
                 {index > 0 && (
@@ -59,18 +67,61 @@ export function StageHandoffBar({ activeStage, action, className }: StageHandoff
                 {isActive ? (
                   <span
                     aria-current="step"
-                    className="inline-flex items-center rounded-full bg-indigo-100 px-2.5 py-0.5 font-semibold text-indigo-800"
+                    data-stage-id={stage.id}
+                    data-stage-status={stageStatus}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-indigo-100 px-2.5 py-0.5 font-semibold text-indigo-800"
                   >
+                    {isCompleted ? (
+                      <Check className="h-3.5 w-3.5 text-indigo-600 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <span
+                        className="h-1.5 w-1.5 rounded-full bg-indigo-600 shrink-0"
+                        aria-hidden="true"
+                      />
+                    )}
                     {stage.label}
                   </span>
-                ) : isCompleted ? (
-                  <span className="inline-flex items-center gap-1 font-medium text-slate-600">
-                    <Check className="h-3.5 w-3.5 text-indigo-600 shrink-0" aria-hidden="true" />
+                ) : onSelectStage ? (
+                  <button
+                    type="button"
+                    onClick={() => onSelectStage(stage.id)}
+                    data-stage-id={stage.id}
+                    data-stage-status={stageStatus}
+                    className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-medium transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
+                      isCompleted ? 'text-slate-700' : 'text-slate-500'
+                    }`}
+                  >
+                    {isCompleted ? (
+                      <Check className="h-3.5 w-3.5 text-indigo-600 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <span
+                        aria-hidden="true"
+                        className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-slate-300 text-[10px] font-medium text-slate-500 shrink-0"
+                      >
+                        {index + 1}
+                      </span>
+                    )}
                     <span>{stage.label}</span>
-                  </span>
+                  </button>
                 ) : (
-                  <span className="inline-flex items-center font-medium text-slate-500">
-                    {stage.label}
+                  <span
+                    data-stage-id={stage.id}
+                    data-stage-status={stageStatus}
+                    className={`inline-flex items-center gap-1.5 font-medium ${
+                      isCompleted ? 'text-slate-600' : 'text-slate-500'
+                    }`}
+                  >
+                    {isCompleted ? (
+                      <Check className="h-3.5 w-3.5 text-indigo-600 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <span
+                        aria-hidden="true"
+                        className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-slate-300 text-[10px] font-medium text-slate-500 shrink-0"
+                      >
+                        {index + 1}
+                      </span>
+                    )}
+                    <span>{stage.label}</span>
                   </span>
                 )}
               </li>
@@ -79,20 +130,28 @@ export function StageHandoffBar({ activeStage, action, className }: StageHandoff
         </ol>
       </ScrollableRegion>
 
-      {action && (
-        <button
-          type="button"
-          onClick={action.onClick}
-          disabled={action.disabled}
-          title={action.title}
-          aria-label={action.ariaLabel}
-          data-testid="stage-handoff-action"
-          className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+      <div className="flex items-center gap-3 shrink-0">
+        <span
+          data-testid="stage-handoff-summary"
+          className="text-xs font-medium text-slate-500 whitespace-nowrap"
         >
-          <span>{action.label}</span>
-          <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-        </button>
-      )}
+          {completedCount} of {GOVERNANCE_STAGES.length} complete
+        </span>
+        {action && (
+          <button
+            type="button"
+            onClick={action.onClick}
+            disabled={action.disabled}
+            title={action.title}
+            aria-label={action.ariaLabel}
+            data-testid="stage-handoff-action"
+            className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+          >
+            <span>{action.label}</span>
+            <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          </button>
+        )}
+      </div>
     </section>
   );
 }

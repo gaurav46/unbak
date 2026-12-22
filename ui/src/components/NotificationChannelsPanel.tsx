@@ -61,11 +61,12 @@ import {
 } from './FormControls';
 import { InlineConfirmAction } from './InlineConfirmAction';
 import { InlineDisclosure } from './InlineDisclosure';
-import { LiveStatusRegion, LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { ScrollableRegion } from './ScrollableRegion';
 import { useSession } from '../context/SessionContext';
 import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '../lib/dirtyGuard';
 import { formatTimestamp } from '../lib/format';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 interface EventOption {
   kind: RealtimeEventKind;
@@ -290,25 +291,13 @@ export function NotificationChannelsPanel({
   const [url, setUrl] = useState('');
   const [secretId, setSecretId] = useState('');
   const hasSecretId = Boolean(secretId);
-  const wasHavingSecretIdRef = useRef(hasSecretId);
-  const pendingSecretFocusRestoreRef = useRef(false);
-
-  useEffect(() => {
-    const hadSecretId = wasHavingSecretIdRef.current;
-    wasHavingSecretIdRef.current = hasSecretId;
-
-    if (hadSecretId && !hasSecretId) {
-      const shouldRestore = pendingSecretFocusRestoreRef.current;
-      pendingSecretFocusRestoreRef.current = false;
-      const active = document.activeElement;
-      if (shouldRestore && (active === null || active === document.body)) {
-        restoreFocusOrFallback(secretInputRef);
-      }
-    }
-  }, [hasSecretId]);
+  const armSecretFocusRestore = useDismissFocusRestore({
+    isVisible: hasSecretId,
+    returnFocusRef: secretInputRef,
+  });
 
   const handleClearSecretId = () => {
-    pendingSecretFocusRestoreRef.current = true;
+    armSecretFocusRestore();
     setSecretId('');
   };
   const [enabled, setEnabled] = useState(true);

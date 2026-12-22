@@ -198,6 +198,10 @@ fn build_paths() -> Value {
         json!({ "get": op("getOpenApi", "system", "Serve OpenAPI 3.1.0 specification", false, json!([]), None, "200", json!({ "type": "object" })) }),
     );
     add(
+        "/api/system/status",
+        json!({ "get": op("getSystemStatus", "system", "Return active runtime storage mode and ephemeral-state flags", true, json!([]), None, "200", ref_schema("SystemStatusResponse")) }),
+    );
+    add(
         "/api/events/ws",
         json!({
             "get": {
@@ -1648,7 +1652,27 @@ fn build_schemas() -> Value {
     );
     add(
         "HealthResponse",
-        json!({ "type": "object", "required": ["status", "version"], "properties": { "status": { "type": "string" }, "version": { "type": "string" } } }),
+        json!({
+            "type": "object",
+            "required": ["status", "version", "storage_mode"],
+            "properties": {
+                "status": { "type": "string" },
+                "version": { "type": "string" },
+                "storage_mode": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "SystemStatusResponse",
+        json!({
+            "type": "object",
+            "required": ["storage_mode", "ephemeral", "ignored_database_url"],
+            "properties": {
+                "storage_mode": { "type": "string" },
+                "ephemeral": { "type": "boolean" },
+                "ignored_database_url": { "type": "boolean" }
+            }
+        }),
     );
     add(
         "Role",

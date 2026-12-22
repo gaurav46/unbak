@@ -24,6 +24,7 @@ import type {
 } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { AsyncSection } from './AsyncSection';
 import { DetailPopover } from './DetailPopover';
 import { EmptyState } from './EmptyState';
@@ -180,7 +181,6 @@ export function SchemaChangesPanel({
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
   const triageNoteInputRef = useRef<HTMLInputElement | null>(null);
   const rowActionRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
-  const pendingBulkFocusRestoreRef = useRef(false);
   const prevTriagingRowRef = useRef<{
     id: string;
     targetStatus: TriageTargetStatus;
@@ -360,21 +360,10 @@ export function SchemaChangesPanel({
 
   const isBulkPending = bulkPendingStatus !== null;
   const isBulkBarVisible = canAuthorPolicies && activeSelectedIds.length > 0;
-  const wasBulkBarVisibleRef = useRef(isBulkBarVisible);
-
-  useEffect(() => {
-    const wasVisible = wasBulkBarVisibleRef.current;
-    wasBulkBarVisibleRef.current = isBulkBarVisible;
-
-    if (wasVisible && !isBulkBarVisible) {
-      const shouldRestore = pendingBulkFocusRestoreRef.current;
-      pendingBulkFocusRestoreRef.current = false;
-      const active = document.activeElement;
-      if (shouldRestore && (active === null || active === document.body)) {
-        restoreFocusOrFallback(selectAllRef);
-      }
-    }
-  }, [isBulkBarVisible]);
+  const armBulkFocusRestore = useDismissFocusRestore({
+    isVisible: isBulkBarVisible,
+    returnFocusRef: selectAllRef,
+  });
 
   useEffect(() => {
     const prevRow = prevTriagingRowRef.current;
@@ -455,7 +444,7 @@ export function SchemaChangesPanel({
   };
 
   const handleClearSelection = () => {
-    pendingBulkFocusRestoreRef.current = true;
+    armBulkFocusRestore();
     setSelectedIds(new Set());
     setBulkNote('');
     setConfirmBreakingBulk(false);
@@ -562,7 +551,7 @@ export function SchemaChangesPanel({
       const actionPast = targetStatus === 'acknowledged' ? 'Acknowledged' : 'Marked as resolved';
 
       if (failedIds.length === 0) {
-        pendingBulkFocusRestoreRef.current = true;
+        armBulkFocusRestore();
         setSelectedIds(new Set());
         setBulkNote('');
         setConfirmBreakingBulk(false);

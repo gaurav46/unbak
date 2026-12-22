@@ -31,6 +31,7 @@ import {
   usePolicies,
   useSinks,
   useSnapshots,
+  useSystemStatus,
   useTestConnection,
   useTestConnectionById,
   useTestSink,
@@ -58,7 +59,6 @@ import { CreateSecretDialog } from '../components/CreateSecretDialog';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import { EmptyState } from '../components/EmptyState';
-import { restoreFocusOrFallback } from '../components/LiveStatusRegion';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { ActionButton, OutlinedButton } from '../components/FormControls';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
@@ -68,6 +68,8 @@ import { useConnectorResourceCrud } from '../components/useConnectorResourceCrud
 import { useSession } from '../context/SessionContext';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { formatShortHash } from '../lib/format';
+import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import {
   computeOnboardingState,
   dismissOnboarding,
@@ -112,6 +114,9 @@ export function ConnectionsSnapshotsScreen({
   const sinksQuery = useSinks({ enabled: canReadCatalog });
   const policiesQuery = usePolicies(canReadCatalog);
   const pipelinesQuery = usePipelines(canReadCatalog);
+  const systemStatusQuery = useSystemStatus();
+  const isEphemeralStorage = systemStatusQuery.data?.ephemeral === true;
+  const ignoredDatabaseUrl = systemStatusQuery.data?.ignored_database_url === true;
   const keysQuery = useKeys(canReadCatalog && canReadKeys);
   const credentialKeysQuery = useCredentialKeys(canReadCatalog && canRegister && !canReadKeys);
   const connectorKeys = useMemo(
@@ -174,6 +179,12 @@ export function ConnectionsSnapshotsScreen({
   const hasPolicies = policies.length > 0;
   const hasPipelines = pipelines.length > 0;
   const snapshotsSettled = snapshotQueries.every((q) => !q.isLoading);
+  const governanceReadiness = useGovernanceStageReadiness({
+    enabled: canReadCatalog,
+    hasConnectionsOverride: hasConnections,
+    hasSnapshotsOverride: hasSnapshots,
+  });
+  const handleSelectStage = resolveStageSelectHandler(onSelectScreen, onNavigate);
 
   const onboarding = useMemo(
     () =>
@@ -441,25 +452,13 @@ export function ConnectionsSnapshotsScreen({
   const isDeleting = deleteConnection.isPending || deleteSink.isPending;
 
   const sourcesHeadingRef = useRef<HTMLHeadingElement | null>(null);
-  const wasShowingOnboardingRef = useRef(showOnboarding);
-  const pendingOnboardingFocusRef = useRef(false);
-
-  useEffect(() => {
-    const wasShowing = wasShowingOnboardingRef.current;
-    wasShowingOnboardingRef.current = showOnboarding;
-
-    if (wasShowing && !showOnboarding) {
-      const shouldRestore = pendingOnboardingFocusRef.current;
-      pendingOnboardingFocusRef.current = false;
-      const active = document.activeElement;
-      if (shouldRestore && (active === null || active === document.body)) {
-        restoreFocusOrFallback(sourcesHeadingRef);
-      }
-    }
-  }, [showOnboarding]);
+  const armOnboardingFocusRestore = useDismissFocusRestore({
+    isVisible: showOnboarding,
+    returnFocusRef: sourcesHeadingRef,
+  });
 
   const handleDismissOnboarding = () => {
-    pendingOnboardingFocusRef.current = true;
+    armOnboardingFocusRestore();
     if (userId) {
       dismissOnboarding(userId);
       setDismissedUserIds((prev) => new Set(prev).add(userId));
@@ -542,8 +541,21 @@ export function ConnectionsSnapshotsScreen({
     <div className="space-y-6">
       <StageHandoffBar
         activeStage="connections"
+        completedStages={governanceReadiness.completedStages}
+        onSelectStage={handleSelectStage}
         action={
-          onNavigate || onSelectScreen ? { label: 'Open Catalog', onClick: openCatalog } : undefined
+          onNavigate || onSelectScreen
+            ? {
+                label: 'Open Catalog',
+                onClick: openCatalog,
+                disabled: !hasSnapshots,
+                title: hasSnapshots
+                  ? undefined
+                  : hasConnections
+                    ? 'Discover a snapshot on a registered source before opening the catalog'
+                    : 'Register a source connection and discover a snapshot before opening the catalog',
+              }
+            : undefined
         }
       />
       {!canRegister && (
@@ -575,6 +587,21 @@ export function ConnectionsSnapshotsScreen({
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
+          {isEphemeralStorage && (
+            <div
+              data-testid="getting-started-ephemeral-note"
+              className="mt-3 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+            >
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
+              <p className="leading-snug">
+                <strong className="font-semibold text-amber-950">
+                  Setup resets on server restart.
+                </strong>{' '}
+                unbak-server is running with ephemeral in-memory storage.
+                {ignoredDatabaseUrl ? ' DATABASE_URL is configured and ignored in this build.' : ''}
+              </p>
+            </div>
+          )}
           <ol className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
             {onboarding.steps.map((step, index) => {
               const isActive = index === onboarding.activeIndex;

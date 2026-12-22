@@ -60,12 +60,12 @@ use crate::models::{
     RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
     RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
     SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
-    StartRunRequest, TestConnectionRequest, TestSinkRequest, TransformPresetRecord,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest, UpsertDocRequest,
-    UserProfile,
+    StartRunRequest, SystemStatusResponse, TestConnectionRequest, TestSinkRequest,
+    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpsertDocRequest, UserProfile,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, publish_delivery_recorded_event, replay_notification_delivery,
@@ -166,6 +166,8 @@ pub struct AppState {
     /// Bounded long-poll duration waiting for a worker to finish a dispatched probe job.
     pub probe_long_poll_timeout: Duration,
     probe_notify: Arc<broadcast::Sender<Uuid>>,
+    /// Runtime storage status exposed by `GET /healthz` and `GET /api/system/status`.
+    pub storage_status: SystemStatusResponse,
     #[cfg(test)]
     audit_export_blocking_gate: TestBarrierGate,
     #[cfg(test)]
@@ -200,6 +202,7 @@ impl AppState {
             probe_semaphore: Arc::new(Semaphore::new(probe_concurrency_limit)),
             probe_long_poll_timeout: DEFAULT_PROBE_LONG_POLL_TIMEOUT,
             probe_notify: Arc::new(broadcast::channel(256).0),
+            storage_status: SystemStatusResponse::in_memory(false),
             #[cfg(test)]
             audit_export_blocking_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -220,6 +223,14 @@ impl AppState {
     #[must_use]
     pub fn with_probe_policy(mut self, policy: ProbePolicy) -> Self {
         self.probe_policy = policy;
+        self
+    }
+
+    /// Override the runtime storage status reported by `GET /healthz` and
+    /// `GET /api/system/status`.
+    #[must_use]
+    pub fn with_storage_status(mut self, storage_status: SystemStatusResponse) -> Self {
+        self.storage_status = storage_status;
         self
     }
 
@@ -475,6 +486,7 @@ pub fn build_router(mut state: AppState) -> Router {
     let http_routes = Router::new()
         .route("/healthz", get(healthz))
         .route("/api/openapi.json", get(get_openapi))
+        .route("/api/system/status", get(get_system_status))
         .route("/api/crypto/pqc-keys", get(get_pqc_keys))
         .route("/api/crypto/pqc-keys/rotate", post(rotate_pqc_keys))
         .route("/api/auth/me", get(get_me))
@@ -720,11 +732,19 @@ async fn resolve_credential_password(
     ))
 }
 
-async fn healthz() -> Json<HealthResponse> {
+async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok".to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
+        storage_mode: state.storage_status.storage_mode.clone(),
     })
+}
+
+async fn get_system_status(
+    _user: AuthUser,
+    State(state): State<AppState>,
+) -> Json<SystemStatusResponse> {
+    Json(state.storage_status.clone())
 }
 
 async fn get_openapi() -> Json<serde_json::Value> {

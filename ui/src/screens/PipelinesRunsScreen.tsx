@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type SubmitEvent } from 'react';
+import { useRef, useState, type SubmitEvent } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -79,7 +79,7 @@ import {
 } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
-import { LoadingStatus, restoreFocusOrFallback } from '../components/LiveStatusRegion';
+import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PermissionNotice } from '../components/PermissionNotice';
@@ -91,6 +91,8 @@ import { RunStatusBadge } from '../components/StatusBadge';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
+import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import {
   DEFAULT_PRESET_CRON,
   SCHEDULE_INTERVAL_PRESETS,
@@ -224,6 +226,8 @@ export function PipelinesRunsScreen({
   const { user, hasPermission } = useSession();
   // UI hints mirroring the server's granular RBAC.
   const canReadCatalog = hasPermission('catalog:read');
+  const governanceReadiness = useGovernanceStageReadiness({ enabled: canReadCatalog });
+  const handleSelectStage = resolveStageSelectHandler(onSelectScreen, onNavigate);
   const canCreate = hasPermission('pipelines:manage');
   const canAuthorPolicies = hasPermission('policies:author');
   const canDryRun = hasPermission('pipelines:dry_run');
@@ -540,25 +544,13 @@ export function PipelinesRunsScreen({
 
   const pipelineSearchRef = useRef<HTMLInputElement | null>(null);
   const isBulkScheduleBarVisible = canCreate && selectedPipelineIds.size > 0;
-  const wasBulkScheduleBarVisibleRef = useRef(isBulkScheduleBarVisible);
-  const pendingBulkFocusRestoreRef = useRef(false);
-
-  useEffect(() => {
-    const wasVisible = wasBulkScheduleBarVisibleRef.current;
-    wasBulkScheduleBarVisibleRef.current = isBulkScheduleBarVisible;
-
-    if (wasVisible && !isBulkScheduleBarVisible) {
-      const shouldRestore = pendingBulkFocusRestoreRef.current;
-      pendingBulkFocusRestoreRef.current = false;
-      const active = document.activeElement;
-      if (shouldRestore && (active === null || active === document.body)) {
-        restoreFocusOrFallback(pipelineSearchRef);
-      }
-    }
-  }, [isBulkScheduleBarVisible]);
+  const armBulkFocusRestore = useDismissFocusRestore({
+    isVisible: isBulkScheduleBarVisible,
+    returnFocusRef: pipelineSearchRef,
+  });
 
   const handleClearSelection = () => {
-    pendingBulkFocusRestoreRef.current = true;
+    armBulkFocusRestore();
     setSelectedPipelineIds(new Set());
   };
 
@@ -576,7 +568,7 @@ export function PipelinesRunsScreen({
       {
         onSuccess: (response) => {
           setBulkScheduleResult({ action, response });
-          pendingBulkFocusRestoreRef.current = true;
+          armBulkFocusRestore();
           setSelectedPipelineIds(new Set());
           const verb = scheduleEnabled ? 'Resumed' : 'Paused';
           const parts = [
@@ -598,13 +590,21 @@ export function PipelinesRunsScreen({
 
   const stageAction =
     onNavigate || onSelectScreen
-      ? {
-          label: 'Review Approvals',
-          onClick: () =>
-            onNavigate
-              ? onNavigate({ screen: 'approvals', params: {} })
-              : onSelectScreen?.('approvals'),
-        }
+      ? governanceReadiness.isReady && !governanceReadiness.hasConnections
+        ? {
+            label: 'Start with Connections',
+            onClick: () =>
+              onNavigate
+                ? onNavigate({ screen: 'connections', params: {} })
+                : onSelectScreen?.('connections'),
+          }
+        : {
+            label: 'Review Approvals',
+            onClick: () =>
+              onNavigate
+                ? onNavigate({ screen: 'approvals', params: {} })
+                : onSelectScreen?.('approvals'),
+          }
       : undefined;
 
   if (!canReadCatalog) {
@@ -633,7 +633,12 @@ export function PipelinesRunsScreen({
 
   return (
     <div className="space-y-6">
-      <StageHandoffBar activeStage="pipelines" action={stageAction} />
+      <StageHandoffBar
+        activeStage="pipelines"
+        completedStages={governanceReadiness.completedStages}
+        onSelectStage={handleSelectStage}
+        action={stageAction}
+      />
       {accessNotice && (
         <PermissionNotice
           title={accessNotice.title}

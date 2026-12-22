@@ -49,4 +49,77 @@ describe('StageHandoffBar', () => {
     );
     expect(screen.getByRole('button', { name: /review classifications/i })).toBeDisabled();
   });
+
+  it('renders zero checkmarks on an empty workspace even on downstream stages', () => {
+    render(<StageHandoffBar activeStage="pipelines" />);
+
+    const bar = screen.getByTestId('stage-handoff-bar');
+    expect(bar.querySelectorAll('svg.lucide-check')).toHaveLength(0);
+    expect(bar.querySelectorAll('[data-stage-status="complete"]')).toHaveLength(0);
+    expect(screen.getByTestId('stage-handoff-summary')).toHaveTextContent('0 of 6 complete');
+    expect(screen.getByText('Pipelines')).toHaveAttribute('aria-current', 'step');
+  });
+
+  it('renders checkmarks only for stages marked complete in workspace state', () => {
+    render(
+      <StageHandoffBar
+        activeStage="policies"
+        completedStages={{
+          connections: true,
+          catalog: true,
+          classifications: false,
+          policies: false,
+          approvals: false,
+          pipelines: false,
+        }}
+      />,
+    );
+
+    const bar = screen.getByTestId('stage-handoff-bar');
+    expect(bar.querySelectorAll('svg.lucide-check')).toHaveLength(2);
+    expect(bar.querySelector('[data-stage-id="connections"]')).toHaveAttribute(
+      'data-stage-status',
+      'complete',
+    );
+    expect(bar.querySelector('[data-stage-id="catalog"]')).toHaveAttribute(
+      'data-stage-status',
+      'complete',
+    );
+    expect(bar.querySelector('[data-stage-id="classifications"]')).toHaveAttribute(
+      'data-stage-status',
+      'incomplete',
+    );
+    expect(screen.getByTestId('stage-handoff-summary')).toHaveTextContent('2 of 6 complete');
+  });
+
+  it('renders non-active stages as clickable keyboard-accessible buttons when onSelectStage is provided', async () => {
+    const user = userEvent.setup();
+    const onSelectStage = vi.fn();
+
+    render(
+      <StageHandoffBar
+        activeStage="pipelines"
+        completedStages={{ connections: true, catalog: true }}
+        onSelectStage={onSelectStage}
+      />,
+    );
+
+    const connectionsBtn = screen.getByRole('button', { name: 'Connections' });
+    const catalogBtn = screen.getByRole('button', { name: 'Catalog' });
+    const policyBtn = screen.getByRole('button', { name: 'Policy' });
+
+    await user.click(connectionsBtn);
+    expect(onSelectStage).toHaveBeenCalledWith('connections');
+
+    await user.click(catalogBtn);
+    expect(onSelectStage).toHaveBeenCalledWith('catalog');
+
+    policyBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(onSelectStage).toHaveBeenCalledWith('policies');
+
+    // Active stage remains a non-interactive step indicator.
+    expect(screen.queryByRole('button', { name: 'Pipelines' })).not.toBeInTheDocument();
+    expect(screen.getByText('Pipelines')).toHaveAttribute('aria-current', 'step');
+  });
 });

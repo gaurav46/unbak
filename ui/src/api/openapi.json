@@ -2339,13 +2339,17 @@
           "status": {
             "type": "string"
           },
+          "storage_mode": {
+            "type": "string"
+          },
           "version": {
             "type": "string"
           }
         },
         "required": [
           "status",
-          "version"
+          "version",
+          "storage_mode"
         ],
         "type": "object"
       },
@@ -5587,6 +5591,25 @@
           "overridden"
         ],
         "type": "string"
+      },
+      "SystemStatusResponse": {
+        "properties": {
+          "ephemeral": {
+            "type": "boolean"
+          },
+          "ignored_database_url": {
+            "type": "boolean"
+          },
+          "storage_mode": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "storage_mode",
+          "ephemeral",
+          "ignored_database_url"
+        ],
+        "type": "object"
       },
       "TableMode": {
         "enum": [
@@ -15865,6 +15888,85 @@
         "summary": "List classification suggestions (catalog:read; masked samples require samples:view_masked)",
         "tags": [
           "classification"
+        ]
+      }
+    },
+    "/api/system/status": {
+      "get": {
+        "operationId": "getSystemStatus",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SystemStatusResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Return active runtime storage mode and ephemeral-state flags",
+        "tags": [
+          "system"
         ]
       }
     },

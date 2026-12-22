@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
@@ -1093,5 +1093,31 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     await user.click(within(editForm).getByRole('button', { name: /apply & save/i }));
     expect(await screen.findByText(/updated access for jordan\.analyst/i)).toBeInTheDocument();
     expect(within(jordanCard).getByText('−samples:unmask')).toBeInTheDocument();
+  });
+
+  it('wraps ArrowUp to the last enabled item when focus is on the UserRowActionMenu container and dismisses on outside focusin', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
+    const moreBtn = within(alexCard).getByRole('button', { name: /more actions/i });
+    const alexMenu = await openMoreMenu(user, alexCard);
+
+    // Focus the menu container itself (currentIndex === -1), then press ArrowUp.
+    act(() => {
+      alexMenu.focus();
+    });
+    expect(alexMenu).toHaveFocus();
+
+    await user.keyboard('{ArrowUp}');
+    expect(within(alexMenu).getByRole('menuitem', { name: /^delete$/i })).toHaveFocus();
+
+    // Moving focus outside the action menu container dismisses it via focusin.
+    const editBtn = within(alexCard).getByRole('button', { name: /edit access/i });
+    act(() => {
+      editBtn.focus();
+    });
+    expect(within(alexCard).queryByRole('menu')).not.toBeInTheDocument();
+    expect(moreBtn).toHaveAttribute('aria-expanded', 'false');
   });
 });

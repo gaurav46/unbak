@@ -29,6 +29,7 @@ import { Tabs, type TabItem } from '../components/Tabs';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { formatBytes, formatNumber } from '../lib/format';
+import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
 import { formatClassificationLabel } from '../lib/presentation';
 import { isModifiedClick, serializeRoute, type AppRoute, type CatalogView } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
@@ -88,6 +89,8 @@ export function CatalogExplorerScreen({
 }: CatalogExplorerScreenProps) {
   const { user, hasPermission } = useSession();
   const canReadCatalog = hasPermission('catalog:read');
+  const governanceReadiness = useGovernanceStageReadiness({ enabled: canReadCatalog });
+  const handleSelectStage = resolveStageSelectHandler(onSelectScreen, onNavigate);
   const catalogQuery = useCatalog(canReadCatalog ? selection.snapshotId : null);
   const snapshotsQuery = useSnapshots(canReadCatalog ? selection.connectionId : null);
   const snapshotChangesQuery = useSchemaChanges({
@@ -469,6 +472,8 @@ export function CatalogExplorerScreen({
     <div className="space-y-4">
       <StageHandoffBar
         activeStage="catalog"
+        completedStages={governanceReadiness.completedStages}
+        onSelectStage={handleSelectStage}
         action={
           onNavigate
             ? {

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type RefObject } from 'react';
+import { useId, useState, type RefObject } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -19,7 +19,7 @@ import type {
 } from '../api/types';
 import { useProbeJob } from '../api/hooks';
 import { FieldError, FormField, OutlinedButton, Select, TextArea, TextInput } from './FormControls';
-import { restoreFocusOrFallback } from './LiveStatusRegion';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 const SOURCE_KINDS = [
   { value: 'mssql-bak', label: 'SQL Server backup (.bak)' },
@@ -1183,27 +1183,13 @@ export function TestResultBox({
   savingWithoutLiveVerification?: boolean;
 }) {
   const headingId = useId();
-  const pendingFocusRestoreRef = useRef(false);
-  const returnFocusRefRef = useRef(returnFocusRef);
-
-  useEffect(() => {
-    returnFocusRefRef.current = returnFocusRef;
-  }, [returnFocusRef]);
-
-  useEffect(() => {
-    return () => {
-      if (pendingFocusRestoreRef.current) {
-        pendingFocusRestoreRef.current = false;
-        const active = document.activeElement;
-        if (active === null || active === document.body) {
-          restoreFocusOrFallback(returnFocusRefRef.current);
-        }
-      }
-    };
-  }, []);
+  const armFocusRestore = useDismissFocusRestore({
+    returnFocusRef,
+    restoreOnUnmount: true,
+  });
 
   const handleDismiss = () => {
-    pendingFocusRestoreRef.current = true;
+    armFocusRestore();
     onDismiss?.();
   };
 

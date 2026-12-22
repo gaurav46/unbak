@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 use tracing_subscriber::EnvFilter;
 use unbak_core::Zeroizing;
-use unbak_server::models::Role;
+use unbak_server::models::{Role, SystemStatusResponse};
 use unbak_server::notifications::{NotificationDispatcherConfig, spawn_notification_dispatcher};
 use unbak_server::{
     AppState, DEFAULT_SCHEDULER_TICK_INTERVAL, EventHub, InMemoryStore, MetadataStore, NewUser,
@@ -135,6 +135,47 @@ struct BuiltApp {
     probe_policy: ProbePolicy,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct StorageEnvPresence {
+    database_url_set: bool,
+    db_max_connections_set: bool,
+}
+
+impl StorageEnvPresence {
+    fn from_env() -> Self {
+        Self {
+            database_url_set: env_var_is_non_empty("DATABASE_URL"),
+            db_max_connections_set: env_var_is_non_empty("UNBAK_DB_MAX_CONNECTIONS"),
+        }
+    }
+}
+
+fn env_var_is_non_empty(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|val| !val.to_string_lossy().trim().is_empty())
+}
+
+fn log_in_memory_storage_warnings(env_presence: StorageEnvPresence) {
+    tracing::warn!(
+        storage_mode = unbak_server::models::STORAGE_MODE_IN_MEMORY,
+        "unbak-server is running with ephemeral InMemoryStore; connections, sinks, keys, roles, policies, and audit state reset when unbak-server restarts"
+    );
+
+    let mut ignored_vars = Vec::with_capacity(2);
+    if env_presence.database_url_set {
+        ignored_vars.push("DATABASE_URL");
+    }
+    if env_presence.db_max_connections_set {
+        ignored_vars.push("UNBAK_DB_MAX_CONNECTIONS");
+    }
+    if !ignored_vars.is_empty() {
+        tracing::warn!(
+            storage_mode = unbak_server::models::STORAGE_MODE_IN_MEMORY,
+            ignored_env_vars = %ignored_vars.join(", "),
+            "PostgreSQL environment settings are configured but ignored by unbak-server in this build (InMemoryStore is active)"
+        );
+    }
+}
+
 async fn build_app_components(
     args: &ServerArgs,
     shutdown: CancellationToken,
@@ -150,11 +191,30 @@ async fn build_app_components_with_store_init<F>(
 where
     F: FnOnce() -> unbak_keys::Result<InMemoryStore>,
 {
+    build_app_components_with_store_init_and_env(
+        args,
+        shutdown,
+        init_store,
+        StorageEnvPresence::from_env(),
+    )
+    .await
+}
+
+async fn build_app_components_with_store_init_and_env<F>(
+    args: &ServerArgs,
+    shutdown: CancellationToken,
+    init_store: F,
+    env_presence: StorageEnvPresence,
+) -> anyhow::Result<BuiltApp>
+where
+    F: FnOnce() -> unbak_keys::Result<InMemoryStore>,
+{
     let mut store = init_store()
         .context("failed to initialize metadata store KEK provider from UNBAK_KEK_FILE")?;
     if let Some(ref dir) = args.allowed_backup_dir {
         store = store.with_allowed_backup_dir(dir.clone());
     }
+    log_in_memory_storage_warnings(env_presence);
     let store = Arc::new(store);
     let argon2_limiter = store.argon2_limiter();
     // Pre-initialize the dummy Argon2id hash once at startup so concurrent first login requests
@@ -257,7 +317,10 @@ where
             .with_argon2_limiter(argon2_limiter)
             .with_events(events.clone())
             .with_allowed_origins(args.cors_origins.clone())
-            .with_probe_policy(probe_policy),
+            .with_probe_policy(probe_policy)
+            .with_storage_status(SystemStatusResponse::in_memory(
+                env_presence.database_url_set,
+            )),
     );
 
     Ok(BuiltApp {
@@ -1273,5 +1336,184 @@ mod tests {
             .expect("build loopback app");
         assert!(!loopback_built.probe_policy.allow_private_networks);
         assert!(loopback_built.probe_policy.allow_loopback);
+    }
+
+    #[tokio::test]
+    async fn startup_warns_on_in_memory_store_even_with_bootstrap_users_and_ignored_pg_env() {
+        use std::io::Write;
+        use std::sync::Mutex;
+        use tracing::instrument::WithSubscriber as _;
+
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .expect("lock log buffer")
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+            type Writer = BufWriter;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                BufWriter(Arc::clone(&self.0))
+            }
+        }
+
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+
+        let tmp = std::env::temp_dir().join(format!("unbak-storage-warn-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let pw_path = tmp.join("admin.pw");
+        let bootstrap_pw = format!("syn-{}", uuid::Uuid::new_v4());
+        std::fs::write(&pw_path, format!("{bootstrap_pw}\n")).expect("write pw");
+
+        let args = ServerArgs::try_parse_from([
+            "unbak-server",
+            "--bind",
+            "127.0.0.1:0",
+            "--bootstrap-admin-user",
+            "bootadmin",
+            "--bootstrap-admin-password-file",
+            pw_path.to_str().expect("str"),
+        ])
+        .expect("parse bootstrap args");
+
+        let logs = SharedBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish();
+
+        let built = build_app_components_with_store_init_and_env(
+            &args,
+            CancellationToken::new(),
+            || Ok(InMemoryStore::new()),
+            StorageEnvPresence {
+                database_url_set: true,
+                db_max_connections_set: true,
+            },
+        )
+        .with_subscriber(subscriber)
+        .await
+        .expect("build app with bootstrap user");
+
+        let logged = String::from_utf8(logs.0.lock().expect("lock log buffer").clone())
+            .expect("valid utf-8 logs");
+        assert!(
+            logged.contains("InMemoryStore") && logged.contains("restarts"),
+            "expected unconditional InMemoryStore startup warning even with bootstrap users, got:\n{logged}"
+        );
+        assert!(
+            logged.contains("DATABASE_URL") && logged.contains("UNBAK_DB_MAX_CONNECTIONS"),
+            "expected ignored PostgreSQL env var warning, got:\n{logged}"
+        );
+        assert!(
+            !logged.contains("postgres://") && !logged.contains("postgresql://"),
+            "startup warning must never print raw DATABASE_URL values, got:\n{logged}"
+        );
+
+        // Verify /healthz exposes storage_mode without env var details.
+        let health_resp = built
+            .router
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri("/healthz")
+                    .body(axum::body::Body::empty())
+                    .expect("build healthz request"),
+            )
+            .await
+            .expect("healthz response");
+        assert_eq!(health_resp.status(), http::StatusCode::OK);
+        let health_bytes = axum::body::to_bytes(health_resp.into_body(), 1024 * 16)
+            .await
+            .expect("read healthz body");
+        let health_json: serde_json::Value =
+            serde_json::from_slice(&health_bytes).expect("parse healthz json");
+        assert_eq!(health_json["status"], "ok");
+        assert_eq!(health_json["storage_mode"], "in_memory");
+        assert!(health_json.get("ignored_database_url").is_none());
+
+        // Verify /api/system/status requires authentication and reflects ignored_database_url.
+        let unauth_resp = built
+            .router
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri("/api/system/status")
+                    .body(axum::body::Body::empty())
+                    .expect("build unauth status request"),
+            )
+            .await
+            .expect("unauth status response");
+        assert_eq!(unauth_resp.status(), http::StatusCode::UNAUTHORIZED);
+
+        let login_resp = built
+            .router
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/api/auth/login")
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "username": "bootadmin",
+                            "password": bootstrap_pw
+                        })
+                        .to_string(),
+                    ))
+                    .expect("build login request"),
+            )
+            .await
+            .expect("login response");
+        assert_eq!(login_resp.status(), http::StatusCode::OK);
+        let login_bytes = axum::body::to_bytes(login_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read login body");
+        let login_json: serde_json::Value =
+            serde_json::from_slice(&login_bytes).expect("parse login json");
+        let token = login_json["access_token"].as_str().expect("access token");
+
+        let status_resp = built
+            .router
+            .oneshot(
+                http::Request::builder()
+                    .uri("/api/system/status")
+                    .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .expect("build auth status request"),
+            )
+            .await
+            .expect("auth status response");
+        assert_eq!(status_resp.status(), http::StatusCode::OK);
+        let status_bytes = axum::body::to_bytes(status_resp.into_body(), 1024 * 16)
+            .await
+            .expect("read status body");
+        let status_json: serde_json::Value =
+            serde_json::from_slice(&status_bytes).expect("parse status json");
+        assert_eq!(status_json["storage_mode"], "in_memory");
+        assert_eq!(status_json["ephemeral"], true);
+        assert_eq!(status_json["ignored_database_url"], true);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
