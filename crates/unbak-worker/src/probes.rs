@@ -8,7 +8,7 @@
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,7 @@ use zeroize::Zeroizing;
 
 use crate::client::ProbeLeaseClient;
 use crate::error::{Result, WorkerError};
+use crate::local_path::{LocalPathError, LocalPathTarget, confine_local_path};
 
 /// Hard wall-clock timeout for a single worker-side authenticated probe (15 seconds).
 pub const WORKER_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -721,146 +722,33 @@ fn is_local_uri(uri: &str) -> bool {
         || !trimmed.contains("://")
 }
 
-fn percent_decode_local_uri(input: &str) -> std::result::Result<String, String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err(UNIFORM_LOCAL_PROBE_ERROR.to_owned());
-            }
-            let hex_pair = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| UNIFORM_LOCAL_PROBE_ERROR.to_owned())?;
-            let val = u8::from_str_radix(hex_pair, 16)
-                .map_err(|_| UNIFORM_LOCAL_PROBE_ERROR.to_owned())?;
-            if val == 0 || val < 0x20 || val == 0x7f {
-                return Err(UNIFORM_LOCAL_PROBE_ERROR.to_owned());
-            }
-            out.push(val);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| UNIFORM_LOCAL_PROBE_ERROR.to_owned())
-}
-
-fn parse_normalized_local_path(raw: &str) -> std::result::Result<PathBuf, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
-        return Err(UNIFORM_LOCAL_PROBE_ERROR.to_owned());
-    }
-    if trimmed
-        .as_bytes()
-        .get(..5)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"))
-        && !trimmed
-            .as_bytes()
-            .get(5..)
-            .is_some_and(|rest| rest.starts_with(b"//"))
-    {
-        return Err(UNIFORM_LOCAL_PROBE_ERROR.to_owned());
-    }
-
-    let decoded = if let Some(idx) = trimmed.find("://") {
-        let scheme = trimmed[..idx].to_ascii_lowercase();
-        if scheme != "file" {
-            return Err(UNIFORM_LOCAL_PROBE_ERROR.to_owned());
-        }
-        let rest = trimmed[idx + 3..].trim();
-        if rest.is_empty() || rest.contains('?') || rest.contains('#') {
-            return Err(UNIFORM_LOCAL_PROBE_ERROR.to_owned());
-        }
-        let stripped = if rest
-            .as_bytes()
-            .get(..10)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"localhost/"))
-        {
-            &rest[9..]
-        } else if rest.starts_with('/') {
-            rest
-        } else {
-            return Err(UNIFORM_LOCAL_PROBE_ERROR.to_owned());
-        };
-        percent_decode_local_uri(stripped)?
-    } else {
-        trimmed.to_owned()
-    };
-
-    if decoded.contains('\\') {
-        return Err(UNIFORM_LOCAL_PROBE_ERROR.to_owned());
-    }
-
-    let is_abs = decoded.starts_with('/');
-    let mut normalized = PathBuf::new();
-    if is_abs {
-        normalized.push("/");
-    }
-    let mut has_normal = false;
-    for comp in Path::new(&decoded).components() {
-        match comp {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(seg) => {
-                has_normal = true;
-                normalized.push(seg);
-            }
-            Component::ParentDir | Component::Prefix(_) => {
-                return Err(UNIFORM_LOCAL_PROBE_ERROR.to_owned());
-            }
-        }
-    }
-    if !has_normal {
-        return Err(UNIFORM_LOCAL_PROBE_ERROR.to_owned());
-    }
-    Ok(normalized)
-}
-
-async fn confine_local_path(
-    raw: &str,
-    allowed_dir: Option<&Path>,
-    expect_dir: bool,
-) -> std::result::Result<PathBuf, String> {
-    let Some(root) = allowed_dir else {
-        return Err(
+fn map_local_probe_error(err: LocalPathError) -> String {
+    match err {
+        LocalPathError::AllowedDirNotConfigured => {
             "Local file access is disabled because unbak-worker has no --allowed-backup-dir configured"
-                .to_owned(),
-        );
-    };
-    let normalized = parse_normalized_local_path(raw)?;
-    let root_owned = root.to_path_buf();
-    tokio::task::spawn_blocking(move || -> std::result::Result<PathBuf, String> {
-        let canonical_root = std::fs::canonicalize(&root_owned)
-            .map_err(|_| "Configured --allowed-backup-dir is not accessible".to_owned())?;
-        let root_meta = std::fs::metadata(&canonical_root)
-            .map_err(|_| "Configured --allowed-backup-dir is not accessible".to_owned())?;
-        if !root_meta.is_dir() {
-            return Err("Configured --allowed-backup-dir is not accessible".to_owned());
+                .to_owned()
         }
-        let resolved = if normalized.is_absolute() {
-            normalized
-        } else {
-            canonical_root.join(&normalized)
-        };
-        let canon =
-            std::fs::canonicalize(&resolved).map_err(|_| UNIFORM_LOCAL_PROBE_ERROR.to_owned())?;
-        if !canon.starts_with(&canonical_root) {
-            return Err(UNIFORM_LOCAL_PROBE_ERROR.to_owned());
+        LocalPathError::AllowedDirUnavailable => {
+            "Configured --allowed-backup-dir is not accessible".to_owned()
         }
-        if expect_dir {
-            let meta =
-                std::fs::metadata(&canon).map_err(|_| UNIFORM_LOCAL_PROBE_ERROR.to_owned())?;
-            if !meta.is_dir() {
-                return Err(UNIFORM_LOCAL_PROBE_ERROR.to_owned());
-            }
-        } else if canon == canonical_root {
-            return Err(UNIFORM_LOCAL_PROBE_ERROR.to_owned());
-        }
-        Ok(canon)
-    })
-    .await
-    .map_err(|_| UNIFORM_LOCAL_PROBE_ERROR.to_owned())?
+        LocalPathError::EmptyPath
+        | LocalPathError::ControlCharacters
+        | LocalPathError::MalformedFileUri
+        | LocalPathError::UnsupportedScheme(_)
+        | LocalPathError::InvalidFileUri
+        | LocalPathError::NonLocalhostAuthority
+        | LocalPathError::MalformedPercentEncoding
+        | LocalPathError::InvalidUtf8
+        | LocalPathError::BackslashNotAllowed
+        | LocalPathError::TraversalNotAllowed
+        | LocalPathError::PrefixNotAllowed
+        | LocalPathError::NoPathComponent
+        | LocalPathError::CanonicalizeFailed
+        | LocalPathError::EscapesAllowedDir
+        | LocalPathError::TargetIsRootDir
+        | LocalPathError::NotADirectory
+        | LocalPathError::TaskJoin(_) => UNIFORM_LOCAL_PROBE_ERROR.to_owned(),
+    }
 }
 
 async fn read_bounded_text(mut resp: reqwest::Response, max_bytes: usize) -> String {
@@ -1851,7 +1739,14 @@ async fn probe_mssql_bak_stage1(
     }
 
     if is_local_uri(uri) {
-        match confine_local_path(uri, runtime.allowed_backup_dir.as_deref(), false).await {
+        match confine_local_path(
+            uri,
+            runtime.allowed_backup_dir.as_deref(),
+            LocalPathTarget::File,
+        )
+        .await
+        .map_err(map_local_probe_error)
+        {
             Ok(_) => ProbeStepResult {
                 name: "TLS & Credentials".to_owned(),
                 status: ProbeStepStatus::Pass,
@@ -1898,7 +1793,13 @@ async fn probe_mssql_bak_stage2(
     let started = Instant::now();
     let uri = mssql_backup_uri(config);
     if is_local_uri(uri) {
-        let path = match confine_local_path(uri, runtime.allowed_backup_dir.as_deref(), false).await
+        let path = match confine_local_path(
+            uri,
+            runtime.allowed_backup_dir.as_deref(),
+            LocalPathTarget::File,
+        )
+        .await
+        .map_err(map_local_probe_error)
         {
             Ok(p) => p,
             Err(err) => {
@@ -2637,8 +2538,13 @@ async fn probe_iceberg_warehouse_write(
     let marker_name = format!(".unbak-probe-{}", Uuid::new_v4());
 
     if is_local_uri(warehouse) {
-        let dir = match confine_local_path(warehouse, runtime.allowed_backup_dir.as_deref(), true)
-            .await
+        let dir = match confine_local_path(
+            warehouse,
+            runtime.allowed_backup_dir.as_deref(),
+            LocalPathTarget::Directory,
+        )
+        .await
+        .map_err(map_local_probe_error)
         {
             Ok(p) => p,
             Err(err) => {
