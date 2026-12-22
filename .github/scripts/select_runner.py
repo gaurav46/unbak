@@ -128,7 +128,7 @@ def select_runner(
         return (
             fallback_runner,
             False,
-            f"::warning::RUNNER_NAME is empty; using '{fallback_runner}'.",
+            f"::warning::TARGET_RUNNER_NAME is empty; using '{fallback_runner}'.",
         )
     if not api_url.startswith(("https://", "http://")):
         return (
@@ -213,7 +213,7 @@ def main(
     environ = os.environ if env is None else env
     repo = environ.get("GITHUB_REPOSITORY", "")
     token = environ.get("RUNNER_CHECK_TOKEN", "")
-    runner_name = environ.get("RUNNER_NAME", DEFAULT_RUNNER_NAME)
+    runner_name = environ.get("TARGET_RUNNER_NAME", DEFAULT_RUNNER_NAME)
     fallback_runner = environ.get("FALLBACK_RUNNER", DEFAULT_FALLBACK_RUNNER) or DEFAULT_FALLBACK_RUNNER
     is_trusted_event = environ.get("IS_TRUSTED_EVENT", "").strip().lower() == "true"
     api_url = environ.get("GITHUB_API_URL", DEFAULT_API_URL) or DEFAULT_API_URL

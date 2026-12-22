@@ -60,7 +60,7 @@ jobs:
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_API_URL: ${{ github.api_url }}
-          RUNNER_NAME: GPXMacbookProMax
+          TARGET_RUNNER_NAME: GPXMacbookProMax
           FALLBACK_RUNNER: ubuntu-latest
           IS_TRUSTED_EVENT: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
           RUNNER_CHECK_TOKEN: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.RUNNER_CHECK_TOKEN || '' }}

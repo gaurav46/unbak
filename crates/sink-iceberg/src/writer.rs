@@ -808,6 +808,12 @@ pub async fn write_parquet_batch(
         partition_id,
         batch_seq,
     )?;
+    if target_path.to_str().is_none() {
+        return Err(Error::data(
+            "write_parquet_batch",
+            "parquet file path is not valid UTF-8",
+        ));
+    }
 
     let reserve_bytes = estimate_batch_budget_bytes(batch)?;
     if reserve_bytes > options.batch_budget_bytes {
@@ -856,6 +862,15 @@ pub async fn write_parquet_batch(
 /// Returns [`Error::Io`] on read failure or [`Error::InvalidInput`] if the Parquet footer is
 /// malformed or incompatible with `iceberg_schema`.
 pub fn inspect_parquet_file(path: &Path, iceberg_schema: &IcebergSchema) -> Result<DataFileEntry> {
+    let file_path = path
+        .to_str()
+        .ok_or_else(|| {
+            Error::data(
+                "inspect_parquet_file",
+                "parquet file path is not valid UTF-8",
+            )
+        })?
+        .to_owned();
     let file_size = fs::metadata(path)?.len();
     let file = File::open(path)?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|_| {
@@ -872,15 +887,6 @@ pub fn inspect_parquet_file(path: &Path, iceberg_schema: &IcebergSchema) -> Resu
         )
     })?;
     let column_metrics = extract_column_metrics_from_parquet(parquet_meta, iceberg_schema, None)?;
-    let file_path = path
-        .to_str()
-        .ok_or_else(|| {
-            Error::data(
-                "inspect_parquet_file",
-                "parquet file path is not valid UTF-8",
-            )
-        })?
-        .to_owned();
 
     Ok(DataFileEntry {
         file_path,
@@ -1363,13 +1369,14 @@ mod tests {
             Err(Error::Io(_))
         ));
 
-        // 9. Non-UTF-8 paths rejected cleanly on Unix.
+        // 9. Non-UTF-8 paths rejected cleanly on Unix before touching the filesystem
+        // (macOS APFS rejects non-UTF-8 filenames at mkdir/copy time with EILSEQ).
         #[cfg(unix)]
         {
             use std::ffi::OsString;
             use std::os::unix::ffi::OsStringExt;
+            let _ = &entry;
             let bad_dir = dir.join(OsString::from_vec(vec![0xff, 0xfe]));
-            fs::create_dir_all(bad_dir.join("data")).expect("mkdir non-utf8");
             assert!(matches!(
                 write_parquet_batch(&ctx, &bad_dir, &pid, 1, &batch, &iceberg_schema, opts).await,
                 Err(Error::InvalidInput { .. })
@@ -1377,7 +1384,6 @@ mod tests {
             let non_utf8_parquet = dir
                 .join("data")
                 .join(OsString::from_vec(vec![0xff, b'.', b'p']));
-            fs::copy(&entry.file_path, &non_utf8_parquet).expect("copy parquet");
             assert!(matches!(
                 inspect_parquet_file(&non_utf8_parquet, &iceberg_schema),
                 Err(Error::InvalidInput { .. })
