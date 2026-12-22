@@ -169,7 +169,7 @@ describe('PolicyEditorScreen', () => {
 
     // Edit tokenization key name via Transform & Preset drawer and verify summary pill updates.
     await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
-    const presetDrawer = screen.getByRole('complementary', { name: /transform and preset/i });
+    const presetDrawer = screen.getByRole('dialog', { name: /transform & preset/i });
     const keyInput = within(presetDrawer).getByLabelText(/transform key name/i);
     await user.clear(keyInput);
     await user.type(keyInput, 'custom-mrn-key');
@@ -302,7 +302,7 @@ describe('PolicyEditorScreen', () => {
 
     await screen.findByText('v3');
     await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
-    const presetDrawer = screen.getByRole('complementary', { name: /transform and preset/i });
+    const presetDrawer = screen.getByRole('dialog', { name: /transform & preset/i });
     const keySelect = await within(presetDrawer).findByLabelText(/transform key name/i);
     expect(keySelect.tagName).toBe('SELECT');
     await within(keySelect).findByRole('option', { name: /patient-token-key \(v1\)/i });
@@ -868,7 +868,7 @@ describe('PolicyEditorScreen', () => {
     await user.click(within(warningsDrawer).getByRole('button', { name: /close column preview/i }));
     await user.selectOptions(screen.getByLabelText('Action for mrn'), 'tokenize');
     await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
-    const paramDrawer = screen.getByRole('complementary', { name: /transform and preset/i });
+    const paramDrawer = screen.getByRole('dialog', { name: /transform & preset/i });
     const keyInput = within(paramDrawer).getByLabelText(/transform key name/i);
     await user.clear(keyInput);
     await user.type(keyInput, 'alternate-mrn-key');
@@ -2039,7 +2039,7 @@ describe('PolicyEditorScreen', () => {
     await user.click(
       screen.getByRole('button', { name: /configure parameters for date_of_birth/i }),
     );
-    const drawer = screen.getByRole('complementary', { name: /transform and preset/i });
+    const drawer = screen.getByRole('dialog', { name: /transform & preset/i });
     expect(within(drawer).getByTestId('transform-preset-column-name')).toHaveTextContent(
       'date_of_birth',
     );
