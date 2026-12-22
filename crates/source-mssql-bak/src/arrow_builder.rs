@@ -93,6 +93,24 @@ enum ColumnBuilderKind {
     TimestampNanosecond(TimestampNanosecondBuilder),
 }
 
+struct CdErrorDetails {
+    non_bit_builder: &'static str,
+    complex_on_bit: &'static str,
+    missing_lob_store: &'static str,
+}
+
+const ROW_CD_ERRORS: CdErrorDetails = CdErrorDetails {
+    non_bit_builder: "CD bit value encountered for non-bit Arrow builder",
+    complex_on_bit: "CD long column is invalid for bit column",
+    missing_lob_store: "complex CD row-overflow/LOB column encountered without LobPageStore",
+};
+
+const PAGE_CD_ERRORS: CdErrorDetails = CdErrorDetails {
+    non_bit_builder: "PAGE CD bit value encountered for non-bit Arrow builder",
+    complex_on_bit: "PAGE CD complex column is invalid for bit column",
+    missing_lob_store: "complex PAGE CD row-overflow/LOB column encountered without LobPageStore",
+};
+
 struct ProjectedColumnSlot {
     meta: PhysicalColumn,
     encoding: ColumnEncoding,
@@ -410,104 +428,14 @@ impl ProjectedBatchBuilder {
         budget: Option<&ByteBudget>,
         lob_reserved_bytes: usize,
     ) -> BakResult<()> {
-        let mut row_bytes = 0usize;
-
-        for slot in &mut self.slots {
-            match record.column_value(slot.meta.cd_ordinal)? {
-                CdColumnValue::Null => {
-                    append_null(&mut slot.builder);
-                }
-                CdColumnValue::Bit(flag) => match &mut slot.builder {
-                    ColumnBuilderKind::Boolean(b) => {
-                        b.append_value(flag);
-                        row_bytes = row_bytes.saturating_add(1);
-                    }
-                    _ => {
-                        return Err(BakError::InvalidValue {
-                            column: slot.meta.name.clone(),
-                            sql_type: slot.meta.sql_type.clone(),
-                            detail: "CD bit value encountered for non-bit Arrow builder",
-                        });
-                    }
-                },
-                CdColumnValue::ZeroOrEmpty => {
-                    row_bytes = row_bytes.saturating_add(1);
-                    append_cd_value(
-                        &mut slot.builder,
-                        slot.encoding,
-                        &[],
-                        &slot.meta.name,
-                        &slot.meta.sql_type,
-                        &mut self.string_scratch,
-                        &mut self.binary_scratch,
-                    )?;
-                }
-                CdColumnValue::Short(raw) => {
-                    row_bytes = row_bytes.saturating_add(raw.len().saturating_add(8));
-                    append_cd_value(
-                        &mut slot.builder,
-                        slot.encoding,
-                        raw,
-                        &slot.meta.name,
-                        &slot.meta.sql_type,
-                        &mut self.string_scratch,
-                        &mut self.binary_scratch,
-                    )?;
-                }
-                CdColumnValue::Long(var_slice) => {
-                    if matches!(slot.encoding, ColumnEncoding::Bit { .. }) {
-                        return Err(BakError::InvalidValue {
-                            column: slot.meta.name.clone(),
-                            sql_type: slot.meta.sql_type.clone(),
-                            detail: "CD long column is invalid for bit column",
-                        });
-                    }
-                    if var_slice.is_complex {
-                        let store = lob_store.ok_or(BakError::UnsupportedFeature {
-                            detail: "complex CD row-overflow/LOB column encountered without LobPageStore",
-                        })?;
-                        let reassembled = store.resolve_complex_column_with_reserve(
-                            var_slice.bytes,
-                            max_lob_bytes,
-                            budget,
-                            lob_reserved_bytes,
-                        )?;
-                        let raw = reassembled.as_bytes();
-                        row_bytes = row_bytes.saturating_add(raw.len().saturating_add(8));
-                        append_cd_value(
-                            &mut slot.builder,
-                            slot.encoding,
-                            raw,
-                            &slot.meta.name,
-                            &slot.meta.sql_type,
-                            &mut self.string_scratch,
-                            &mut self.binary_scratch,
-                        )?;
-                    } else {
-                        let raw = var_slice.bytes;
-                        row_bytes = row_bytes.saturating_add(raw.len().saturating_add(8));
-                        append_cd_value(
-                            &mut slot.builder,
-                            slot.encoding,
-                            raw,
-                            &slot.meta.name,
-                            &slot.meta.sql_type,
-                            &mut self.string_scratch,
-                            &mut self.binary_scratch,
-                        )?;
-                    }
-                }
-                CdColumnValue::PageSymbol(_) => {
-                    return Err(BakError::UnsupportedFeature {
-                        detail: "PAGE compression dictionary symbols (CD 0xB) require PAGE CI context",
-                    });
-                }
-            }
-        }
-
-        self.row_count += 1;
-        self.estimated_bytes = self.estimated_bytes.saturating_add(row_bytes);
-        Ok(())
+        self.append_cd_record_inner(
+            record,
+            None,
+            lob_store,
+            max_lob_bytes,
+            budget,
+            lob_reserved_bytes,
+        )
     }
 
     /// Decode ONLY the projected columns of a SQL Server `PAGE`-compressed `CD` record, resolving
@@ -547,15 +475,44 @@ impl ProjectedBatchBuilder {
         budget: Option<&ByteBudget>,
         lob_reserved_bytes: usize,
     ) -> BakResult<()> {
+        self.append_cd_record_inner(
+            record,
+            Some(ci),
+            lob_store,
+            max_lob_bytes,
+            budget,
+            lob_reserved_bytes,
+        )
+    }
+
+    fn append_cd_record_inner(
+        &mut self,
+        record: &ParsedCdRecord<'_>,
+        page_ci: Option<&PageCompressionInfo<'_>>,
+        lob_store: Option<LobStoreRef<'_>>,
+        max_lob_bytes: usize,
+        budget: Option<&ByteBudget>,
+        lob_reserved_bytes: usize,
+    ) -> BakResult<()> {
+        let errors = if page_ci.is_some() {
+            &PAGE_CD_ERRORS
+        } else {
+            &ROW_CD_ERRORS
+        };
         let mut row_bytes = 0usize;
 
         for slot in &mut self.slots {
-            match resolve_page_cd_column(
-                record,
-                ci,
-                slot.meta.cd_ordinal,
-                &mut self.page_symbol_scratch,
-            )? {
+            let resolved = match page_ci {
+                Some(ci) => resolve_page_cd_column(
+                    record,
+                    ci,
+                    slot.meta.cd_ordinal,
+                    &mut self.page_symbol_scratch,
+                )?,
+                None => resolve_row_cd_column(record, slot)?,
+            };
+
+            match resolved {
                 ResolvedPageColumn::Null => {
                     append_null(&mut slot.builder);
                 }
@@ -568,7 +525,7 @@ impl ProjectedBatchBuilder {
                         return Err(BakError::InvalidValue {
                             column: slot.meta.name.clone(),
                             sql_type: slot.meta.sql_type.clone(),
-                            detail: "PAGE CD bit value encountered for non-bit Arrow builder",
+                            detail: errors.non_bit_builder,
                         });
                     }
                 },
@@ -601,11 +558,11 @@ impl ProjectedBatchBuilder {
                         return Err(BakError::InvalidValue {
                             column: slot.meta.name.clone(),
                             sql_type: slot.meta.sql_type.clone(),
-                            detail: "PAGE CD complex column is invalid for bit column",
+                            detail: errors.complex_on_bit,
                         });
                     }
                     let store = lob_store.ok_or(BakError::UnsupportedFeature {
-                        detail: "complex PAGE CD row-overflow/LOB column encountered without LobPageStore",
+                        detail: errors.missing_lob_store,
                     })?;
                     let reassembled = store.resolve_complex_column_with_reserve(
                         var_slice.bytes,
@@ -649,6 +606,35 @@ impl ProjectedBatchBuilder {
 
         RecordBatch::try_new(Arc::clone(&self.schema), arrays)
             .map_err(|e| BakError::Core(CoreError::arrow("source_mssql_bak_batch", &e)))
+    }
+}
+
+fn resolve_row_cd_column<'a>(
+    record: &ParsedCdRecord<'a>,
+    slot: &ProjectedColumnSlot,
+) -> BakResult<ResolvedPageColumn<'a>> {
+    match record.column_value(slot.meta.cd_ordinal)? {
+        CdColumnValue::Null => Ok(ResolvedPageColumn::Null),
+        CdColumnValue::ZeroOrEmpty => Ok(ResolvedPageColumn::ZeroOrEmpty),
+        CdColumnValue::Bit(flag) => Ok(ResolvedPageColumn::Bit(flag)),
+        CdColumnValue::Short(raw) => Ok(ResolvedPageColumn::Bytes(raw)),
+        CdColumnValue::Long(var_slice) => {
+            if matches!(slot.encoding, ColumnEncoding::Bit { .. }) {
+                return Err(BakError::InvalidValue {
+                    column: slot.meta.name.clone(),
+                    sql_type: slot.meta.sql_type.clone(),
+                    detail: ROW_CD_ERRORS.complex_on_bit,
+                });
+            }
+            if var_slice.is_complex {
+                Ok(ResolvedPageColumn::Complex(var_slice))
+            } else {
+                Ok(ResolvedPageColumn::Bytes(var_slice.bytes))
+            }
+        }
+        CdColumnValue::PageSymbol(_) => Err(BakError::UnsupportedFeature {
+            detail: "PAGE compression dictionary symbols (CD 0xB) require PAGE CI context",
+        }),
     }
 }
 
@@ -1132,5 +1118,355 @@ mod tests {
             batch_both.column(1).as_string::<i32>().value(0),
             "off-row-secret-notes"
         );
+    }
+
+    fn build_text_mix_lob_page(page_id: i32, payload: &[u8]) -> [u8; PAGE_SIZE] {
+        let mut lob_page = [0u8; PAGE_SIZE];
+        lob_page[0] = 1;
+        lob_page[1] = 3; // TextMix
+        lob_page[22..24].copy_from_slice(&1u16.to_le_bytes());
+        lob_page[32..36].copy_from_slice(&page_id.to_le_bytes());
+        lob_page[36..38].copy_from_slice(&1i16.to_le_bytes());
+        lob_page[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
+        let frag_len = u16::try_from(BLOB_FRAGMENT_HEADER_SIZE + payload.len()).expect("len");
+        lob_page[96] = 0x08; // BlobFragment
+        lob_page[98..100].copy_from_slice(&frag_len.to_le_bytes());
+        lob_page[108..110].copy_from_slice(&3u16.to_le_bytes()); // BlobFragmentType::Data
+        lob_page[110..110 + payload.len()].copy_from_slice(payload);
+        lob_page
+    }
+
+    fn build_row_overflow_ptr(page_id: i32, payload_len: usize) -> [u8; ROW_OVERFLOW_POINTER_SIZE] {
+        let mut ptr = [0u8; ROW_OVERFLOW_POINTER_SIZE];
+        ptr[0] = COMPLEX_PTR_ROW_OVERFLOW;
+        ptr[12..16].copy_from_slice(&(u32::try_from(payload_len).expect("u32")).to_le_bytes());
+        ptr[16..20].copy_from_slice(&page_id.to_le_bytes());
+        ptr[20..22].copy_from_slice(&1i16.to_le_bytes());
+        ptr[22..24].copy_from_slice(&0u16.to_le_bytes());
+        ptr
+    }
+
+    fn craft_cd_record_with_flags(
+        nibbles: &[u8],
+        short_data: &[u8],
+        long_entries: &[(&[u8], bool)],
+    ) -> Vec<u8> {
+        let mut rec = Vec::new();
+        let has_long = !long_entries.is_empty();
+        rec.push(if has_long {
+            crate::record_cd::CD_TAG_PRIMARY | crate::record_cd::CD_FLAG_HAS_LONG_DATA
+        } else {
+            crate::record_cd::CD_TAG_PRIMARY
+        });
+        rec.push(u8::try_from(nibbles.len()).expect("col count fits u8"));
+
+        let mut packed = vec![0u8; nibbles.len().div_ceil(2)];
+        for (i, &n) in nibbles.iter().enumerate() {
+            if i % 2 == 0 {
+                packed[i / 2] |= n & 0x0f;
+            } else {
+                packed[i / 2] |= (n & 0x0f) << 4;
+            }
+        }
+        rec.extend_from_slice(&packed);
+        rec.extend_from_slice(short_data);
+
+        if has_long {
+            let lcnt = u16::try_from(long_entries.len()).expect("u16");
+            rec.extend_from_slice(&lcnt.to_le_bytes());
+            let mut cursor = rec.len() + long_entries.len() * 2;
+            for &(entry, is_complex) in long_entries {
+                cursor += entry.len();
+                let mut end = u16::try_from(cursor).expect("u16");
+                if is_complex {
+                    end |= 0x8000;
+                }
+                rec.extend_from_slice(&end.to_le_bytes());
+            }
+            for &(entry, _) in long_entries {
+                rec.extend_from_slice(entry);
+            }
+        }
+        rec
+    }
+
+    fn cd_test_columns_and_schema() -> (Vec<PhysicalColumn>, SchemaRef, [bool; 6]) {
+        let cols = vec![
+            make_col("null_col", 1, 56, "int", LogicalType::Int32, 4, 4, 1),
+            make_col("flag", 2, 104, "bit", LogicalType::Boolean, 1, 8, 2),
+            make_col("zero_int", 3, 56, "int", LogicalType::Int32, 4, 9, 3),
+            make_col("short_txt", 4, 167, "varchar", LogicalType::Utf8, 32, -1, 4),
+            make_col("long_txt", 5, 167, "varchar", LogicalType::Utf8, 64, -2, 5),
+            make_col("lob_txt", 6, 167, "varchar", LogicalType::Utf8, 8000, -3, 6),
+        ];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("null_col", DataType::Int32, true),
+            Field::new("flag", DataType::Boolean, true),
+            Field::new("zero_int", DataType::Int32, true),
+            Field::new("short_txt", DataType::Utf8, true),
+            Field::new("long_txt", DataType::Utf8, true),
+            Field::new("lob_txt", DataType::Utf8, true),
+        ]));
+        let bit_mask = [false, true, false, false, false, false];
+        (cols, schema, bit_mask)
+    }
+
+    #[test]
+    fn row_cd_decodes_all_slot_kinds_and_tracks_row_bytes() {
+        let lob_payload = b"synthetic-off-row-payload";
+        let lob_page = build_text_mix_lob_page(710, lob_payload);
+        let lob_store = LobPageStore::from_pages(&[&lob_page]).expect("lob store");
+        let lob_ptr = build_row_overflow_ptr(710, lob_payload.len());
+
+        let (cols, schema, bit_mask) = cd_test_columns_and_schema();
+        let short_txt = b"hi";
+        let long_txt = b"inline-long-text";
+
+        let row_cd_bytes = craft_cd_record_with_flags(
+            &[0x0, 0x2, 0x1, 0x3, 0xa, 0xa],
+            short_txt,
+            &[(long_txt, false), (&lob_ptr, true)],
+        );
+        let row_cd = parse_cd_record(&row_cd_bytes, &bit_mask, 1, 101, 0).expect("parse row cd");
+        let budget = ByteBudget::new(4096).expect("budget");
+
+        let mut row_builder = ProjectedBatchBuilder::new(schema, &cols).expect("b");
+        row_builder
+            .append_cd_record_with_lob_reserve(
+                &row_cd,
+                Some(LobStoreRef::Borrowed(&lob_store)),
+                DEFAULT_MAX_LOB_BYTES,
+                Some(&budget),
+                0,
+            )
+            .expect("append row cd");
+
+        let expected_row_bytes =
+            1 + 1 + (short_txt.len() + 8) + (long_txt.len() + 8) + (lob_payload.len() + 8);
+        assert_eq!(row_builder.row_count(), 1);
+        assert_eq!(row_builder.estimated_bytes(), expected_row_bytes);
+        assert_eq!(budget.stats().in_use, 0);
+
+        let row_batch = row_builder.finish_batch().expect("finish row batch");
+        assert!(row_batch.column(0).is_null(0));
+        assert!(row_batch.column(1).as_boolean().value(0));
+        assert_eq!(row_batch.column(2).as_primitive::<Int32Type>().value(0), 0);
+        assert_eq!(row_batch.column(3).as_string::<i32>().value(0), "hi");
+        assert_eq!(
+            row_batch.column(4).as_string::<i32>().value(0),
+            "inline-long-text"
+        );
+        assert_eq!(
+            row_batch.column(5).as_string::<i32>().value(0),
+            "synthetic-off-row-payload"
+        );
+    }
+
+    #[test]
+    fn page_cd_decodes_all_slot_kinds_and_tracks_row_bytes() {
+        let lob_payload = b"synthetic-off-row-payload";
+        let lob_page = build_text_mix_lob_page(711, lob_payload);
+        let lob_store = LobPageStore::from_pages(&[&lob_page]).expect("lob store");
+        let lob_ptr = build_row_overflow_ptr(711, lob_payload.len());
+
+        let (cols, schema, bit_mask) = cd_test_columns_and_schema();
+        let dict_entry = b"dict-expanded";
+        let long_txt = b"inline-long-text";
+
+        let ci_bytes =
+            crate::page_compression::build_ci_bytes(None, &[dict_entry], 1).expect("ci bytes");
+        let ci =
+            PageCompressionInfo::parse_ci_bytes(&ci_bytes, &bit_mask, 1, 102).expect("parse ci");
+        let dict_sym = [0x80u8]; // PAGE_SYM_COMPACT_DICT_BIT | index 0
+
+        let page_cd_bytes = craft_cd_record_with_flags(
+            &[0x0, 0x2, 0x1, 0xb, 0xa, 0xa],
+            &[],
+            &[(&dict_sym, false), (long_txt, false), (&lob_ptr, true)],
+        );
+        let page_cd =
+            parse_cd_record_page(&page_cd_bytes, &bit_mask, 1, 102, 1).expect("parse page cd");
+        let budget = ByteBudget::new(4096).expect("budget");
+
+        let mut page_builder = ProjectedBatchBuilder::new(schema, &cols).expect("pb");
+        page_builder
+            .append_page_cd_record_with_lob_reserve(
+                &page_cd,
+                &ci,
+                Some(LobStoreRef::Borrowed(&lob_store)),
+                DEFAULT_MAX_LOB_BYTES,
+                Some(&budget),
+                0,
+            )
+            .expect("append page cd");
+
+        let expected_page_bytes =
+            1 + 1 + (dict_entry.len() + 8) + (long_txt.len() + 8) + (lob_payload.len() + 8);
+        assert_eq!(page_builder.row_count(), 1);
+        assert_eq!(page_builder.estimated_bytes(), expected_page_bytes);
+        assert_eq!(budget.stats().in_use, 0);
+
+        let page_batch = page_builder.finish_batch().expect("finish page batch");
+        assert!(page_batch.column(0).is_null(0));
+        assert!(page_batch.column(1).as_boolean().value(0));
+        assert_eq!(page_batch.column(2).as_primitive::<Int32Type>().value(0), 0);
+        assert_eq!(
+            page_batch.column(3).as_string::<i32>().value(0),
+            "dict-expanded"
+        );
+        assert_eq!(
+            page_batch.column(4).as_string::<i32>().value(0),
+            "inline-long-text"
+        );
+        assert_eq!(
+            page_batch.column(5).as_string::<i32>().value(0),
+            "synthetic-off-row-payload"
+        );
+    }
+
+    #[test]
+    fn row_cd_preserves_exact_error_details() {
+        let int_col = make_col("id", 1, 56, "int", LogicalType::Int32, 4, 4, 1);
+        let bit_col = make_col("flag", 1, 104, "bit", LogicalType::Boolean, 1, 4, 1);
+        let txt_col = make_col("notes", 1, 167, "varchar", LogicalType::Utf8, 8000, -1, 1);
+
+        let int_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+        let bit_schema = Arc::new(Schema::new(vec![Field::new(
+            "flag",
+            DataType::Boolean,
+            true,
+        )]));
+        let txt_schema = Arc::new(Schema::new(vec![Field::new("notes", DataType::Utf8, true)]));
+
+        // 1) Bit value encountered for non-bit Arrow builder.
+        let bit_rec_bytes = craft_cd_record_with_flags(&[0x2], &[], &[]);
+        let bit_rec = parse_cd_record(&bit_rec_bytes, &[true], 1, 200, 0).expect("parse");
+        let mut b = ProjectedBatchBuilder::new(int_schema, &[int_col]).expect("b");
+        assert!(matches!(
+            b.append_cd_record(&bit_rec),
+            Err(BakError::InvalidValue {
+                detail: "CD bit value encountered for non-bit Arrow builder",
+                ..
+            })
+        ));
+
+        // 2) Long column on Bit column must fail even when is_complex == false.
+        let long_inline_bytes = craft_cd_record_with_flags(&[0xa], &[], &[(b"\x01", false)]);
+        let long_inline_rec =
+            parse_cd_record(&long_inline_bytes, &[true], 1, 201, 0).expect("parse");
+        let mut b_bit =
+            ProjectedBatchBuilder::new(Arc::clone(&bit_schema), std::slice::from_ref(&bit_col))
+                .expect("b_bit");
+        assert!(matches!(
+            b_bit.append_cd_record(&long_inline_rec),
+            Err(BakError::InvalidValue {
+                detail: "CD long column is invalid for bit column",
+                ..
+            })
+        ));
+
+        // 3) Complex long column on Bit column.
+        let lob_ptr = build_row_overflow_ptr(720, 12);
+        let complex_bytes = craft_cd_record_with_flags(&[0xa], &[], &[(&lob_ptr, true)]);
+        let complex_rec_bit = parse_cd_record(&complex_bytes, &[true], 1, 202, 0).expect("parse");
+        let mut b_bit_complex = ProjectedBatchBuilder::new(bit_schema, &[bit_col]).expect("b");
+        assert!(matches!(
+            b_bit_complex.append_cd_record(&complex_rec_bit),
+            Err(BakError::InvalidValue {
+                detail: "CD long column is invalid for bit column",
+                ..
+            })
+        ));
+
+        // 4) Complex column without LobPageStore.
+        let complex_rec_txt = parse_cd_record(&complex_bytes, &[false], 1, 203, 0).expect("parse");
+        let mut b_txt =
+            ProjectedBatchBuilder::new(Arc::clone(&txt_schema), std::slice::from_ref(&txt_col))
+                .expect("b_txt");
+        assert!(matches!(
+            b_txt.append_cd_record(&complex_rec_txt),
+            Err(BakError::UnsupportedFeature {
+                detail: "complex CD row-overflow/LOB column encountered without LobPageStore",
+            })
+        ));
+
+        // 5) PageSymbol (0xB) without PAGE CI context.
+        let sym_bytes = craft_cd_record_with_flags(&[0xb], &[], &[(&[0x80u8], false)]);
+        let sym_rec = parse_cd_record_page(&sym_bytes, &[false], 1, 204, 0).expect("parse");
+        let mut b_sym = ProjectedBatchBuilder::new(txt_schema, &[txt_col]).expect("b_sym");
+        assert!(matches!(
+            b_sym.append_cd_record(&sym_rec),
+            Err(BakError::UnsupportedFeature {
+                detail: "PAGE compression dictionary symbols (CD 0xB) require PAGE CI context",
+            })
+        ));
+    }
+
+    #[test]
+    fn page_cd_preserves_exact_error_details() {
+        let int_col = make_col("id", 1, 56, "int", LogicalType::Int32, 4, 4, 1);
+        let bit_col = make_col("flag", 1, 104, "bit", LogicalType::Boolean, 1, 4, 1);
+        let txt_col = make_col("notes", 1, 167, "varchar", LogicalType::Utf8, 8000, -1, 1);
+
+        let int_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+        let bit_schema = Arc::new(Schema::new(vec![Field::new(
+            "flag",
+            DataType::Boolean,
+            true,
+        )]));
+        let txt_schema = Arc::new(Schema::new(vec![Field::new("notes", DataType::Utf8, true)]));
+
+        let ci_bytes =
+            crate::page_compression::build_ci_bytes(None, &[b"D0"], 1).expect("ci bytes");
+        let ci_non_bit =
+            PageCompressionInfo::parse_ci_bytes(&ci_bytes, &[false], 1, 200).expect("ci");
+        let ci_bit = PageCompressionInfo::parse_ci_bytes(&ci_bytes, &[true], 1, 200).expect("ci");
+
+        // 1) Bit value encountered for non-bit Arrow builder.
+        let bit_rec_bytes = craft_cd_record_with_flags(&[0x2], &[], &[]);
+        let bit_rec = parse_cd_record(&bit_rec_bytes, &[true], 1, 200, 0).expect("parse");
+        let mut pb = ProjectedBatchBuilder::new(int_schema, &[int_col]).expect("pb");
+        assert!(matches!(
+            pb.append_page_cd_record_with_lob(&bit_rec, &ci_bit, None, DEFAULT_MAX_LOB_BYTES, None),
+            Err(BakError::InvalidValue {
+                detail: "PAGE CD bit value encountered for non-bit Arrow builder",
+                ..
+            })
+        ));
+
+        // 2) Complex column on Bit column.
+        let lob_ptr = build_row_overflow_ptr(720, 12);
+        let complex_bytes = craft_cd_record_with_flags(&[0xa], &[], &[(&lob_ptr, true)]);
+        let complex_rec_bit = parse_cd_record(&complex_bytes, &[true], 1, 202, 0).expect("parse");
+        let mut pb_bit_complex = ProjectedBatchBuilder::new(bit_schema, &[bit_col]).expect("pb");
+        assert!(matches!(
+            pb_bit_complex.append_page_cd_record_with_lob(
+                &complex_rec_bit,
+                &ci_bit,
+                None,
+                DEFAULT_MAX_LOB_BYTES,
+                None,
+            ),
+            Err(BakError::InvalidValue {
+                detail: "PAGE CD complex column is invalid for bit column",
+                ..
+            })
+        ));
+
+        // 3) Complex column without LobPageStore.
+        let complex_rec_txt = parse_cd_record(&complex_bytes, &[false], 1, 203, 0).expect("parse");
+        let mut pb_txt = ProjectedBatchBuilder::new(txt_schema, &[txt_col]).expect("pb_txt");
+        assert!(matches!(
+            pb_txt.append_page_cd_record_with_lob(
+                &complex_rec_txt,
+                &ci_non_bit,
+                None,
+                DEFAULT_MAX_LOB_BYTES,
+                None,
+            ),
+            Err(BakError::UnsupportedFeature {
+                detail: "complex PAGE CD row-overflow/LOB column encountered without LobPageStore",
+            })
+        ));
     }
 }
