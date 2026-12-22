@@ -1052,7 +1052,7 @@ export function NotificationChannelsPanel() {
         ) : (
           <ScrollableRegion
             axis="x"
-            ariaLabel="Delivery log table"
+            ariaLabel="Recent notification deliveries table"
             className="rounded-xl border border-slate-200"
           >
             <table className="min-w-full divide-y divide-slate-200 text-left text-xs">

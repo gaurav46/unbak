@@ -48,6 +48,7 @@ import { ModalDialog } from '../components/ModalDialog';
 import { NotificationChannelsPanel } from '../components/NotificationChannelsPanel';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { ScrollableRegion } from '../components/ScrollableRegion';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
@@ -1908,12 +1909,18 @@ function AuditEventDetailDrawer({
             Event Metadata
           </h4>
           {formattedMetadata ? (
-            <pre
-              data-testid="audit-event-metadata-json"
-              className="bg-slate-50 border border-slate-200 rounded-lg p-3 font-mono text-[11px] text-slate-800 overflow-x-auto leading-relaxed"
+            <ScrollableRegion
+              axis="x"
+              ariaLabel="Audit event metadata JSON"
+              className="bg-slate-50 border border-slate-200 rounded-lg p-3"
             >
-              {formattedMetadata}
-            </pre>
+              <pre
+                data-testid="audit-event-metadata-json"
+                className="font-mono text-[11px] text-slate-800 leading-relaxed"
+              >
+                {formattedMetadata}
+              </pre>
+            </ScrollableRegion>
           ) : (
             <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
               No event metadata recorded.
