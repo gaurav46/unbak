@@ -291,7 +291,11 @@ where
                 {
                     tracing::warn!(
                         job_id = %job_id,
+                        operation = hb_err.operation_context().unwrap_or("heartbeat_discovery"),
+                        status = hb_err.http_status(),
+                        detail = hb_err.detail_label(),
                         error_kind = hb_err.kind_label(),
+                        error = %hb_err,
                         "discovery lease heartbeat failed"
                     );
                 }
@@ -325,7 +329,11 @@ where
                 error_kind = err.kind_label(),
                 "snapshot discovery job failed: {safe_msg}"
             );
-            let _ = client.fail_discovery(job_id, worker_id, &safe_msg).await;
+            if let Err(fail_err) = client.fail_discovery(job_id, worker_id, &safe_msg).await
+                && fail_err.is_fatal_auth()
+            {
+                return Err(fail_err);
+            }
         }
     }
 
@@ -344,6 +352,13 @@ pub fn sanitize_discovery_error(err: &WorkerError) -> String {
         WorkerError::LocalSourceUnavailable(_) => UNIFORM_LOCAL_SOURCE_ERROR.to_owned(),
         WorkerError::ControlPlaneHttp { context, detail } => {
             format!("control-plane {context} failed: {detail}")
+        }
+        WorkerError::ControlPlaneAuth {
+            context,
+            status,
+            detail,
+        } => {
+            format!("control-plane {context} auth failed (HTTP {status}): {detail}")
         }
         WorkerError::TaskJoin(_) => "discovery worker task failed unexpectedly".to_owned(),
         WorkerError::Core(core_err) => match core_err {
