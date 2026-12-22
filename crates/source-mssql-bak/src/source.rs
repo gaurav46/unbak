@@ -1742,7 +1742,8 @@ impl LazyLobStats {
 ///
 /// Returns `(0, 0)` when the table has no projected variable-length columns or no LOB allocation
 /// units (zero overhead). Otherwise clamps the LRU cache to both `MssqlBakConfig::lob_cache_bytes`
-/// and half of the remaining `ByteBudget` headroom (aligned to `PAGE_SIZE`, minimum 1 page).
+/// and a quarter of the remaining `ByteBudget` headroom (`headroom / 4`, aligned to `PAGE_SIZE`,
+/// minimum 1 page).
 fn compute_lazy_lob_budget(
     has_lob_capability: bool,
     is_v2: bool,
@@ -1863,6 +1864,7 @@ impl<'a> LazyLobResolver<'a> {
                 return Err(BakError::Core(CoreError::Cancelled));
             }
             if self.last_chunk_idx != Some(c_idx) {
+                self.last_chunk_idx = None;
                 let payload_len = self.meta.container.decompress_single_chunk_from_reader(
                     self.reader,
                     c_idx,
@@ -2076,6 +2078,7 @@ impl LazyLobResolver<'_> {
         let hdr = page.header();
         if !matches!(hdr.page_type, PageType::TextMix | PageType::TextTree)
             || (hdr.file_id, hdr.page_id) != key
+            || !self.allowed_lob_aus.contains(&hdr.allocation_unit_id())
         {
             return Err(BakError::InvalidLob {
                 file_id: addr.file_id,
@@ -3420,7 +3423,13 @@ impl<'a> StreamingV2Source<'a> {
             self.start_off,
             self.end_off,
         )?;
-        while w_end > w_start + 1 && win_plan.total_window_and_scratch > self.avail_for_windows {
+        while w_end > w_start + 1
+            && (win_plan.total_window_and_scratch > self.avail_for_windows
+                || win_plan
+                    .decomp_uncomp
+                    .saturating_add(self.lob_decomp_scratch)
+                    > self.avail_for_windows)
+        {
             w_end -= 1;
             win_plan = build_streaming_v2_window_plan(
                 self.meta,
@@ -3634,7 +3643,7 @@ impl PageWindowSource for StreamingV2Source<'_> {
         let lob_ref = backed
             .as_mut()
             .map(|r| LobStoreRef::Lazy(r as &mut dyn LazyLobPageFetcher));
-        let outcome = decode_page_window(
+        let result = decode_page_window(
             ctx,
             WindowDecodeParams {
                 lob_ref,
@@ -3656,7 +3665,11 @@ impl PageWindowSource for StreamingV2Source<'_> {
                     },
                 )
             },
-        )?;
+        );
+        if let Some(resolver) = self.lob_resolver.as_mut() {
+            resolver.clear_decomp_scratch();
+        }
+        let outcome = result?;
         match outcome {
             WindowLoopOutcome::Finished | WindowLoopOutcome::MaxRowsReached => {
                 self.active_window = None;
