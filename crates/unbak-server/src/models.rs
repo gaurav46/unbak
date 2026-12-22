@@ -3550,6 +3550,8 @@ pub enum DiscoveryJobStatus {
     Completed,
     /// Failed with a sanitized, value-free error diagnostic.
     Failed,
+    /// Explicitly cancelled by an operator or during connection cleanup before completion.
+    Cancelled,
 }
 
 /// Asynchronous snapshot discovery job queued for a registered source connection.

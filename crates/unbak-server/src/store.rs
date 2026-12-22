@@ -1037,6 +1037,22 @@ pub trait MetadataStore: Send + Sync {
     /// List snapshot discovery jobs for `connection_id` ordered newest-first.
     async fn list_discovery_jobs(&self, connection_id: Uuid) -> Result<Vec<DiscoveryJob>>;
 
+    /// Cancel an active (`pending` or `leased`) snapshot discovery job for `connection_id` and
+    /// append an audit entry.
+    async fn cancel_discovery_job(
+        &self,
+        actor: &AuthUser,
+        connection_id: Uuid,
+        job_id: Uuid,
+    ) -> Result<DiscoveryJob>;
+
+    /// Reap unleased `pending` discovery jobs older than the pending TTL at `now`, transitioning
+    /// them to `failed` with a timeout diagnostic and returning all reaped jobs.
+    async fn reap_expired_pending_discovery_jobs(
+        &self,
+        now: Timestamp,
+    ) -> Result<Vec<DiscoveryJob>>;
+
     /// Atomically lease the next pending or expired-lease discovery job for a worker.
     async fn lease_next_discovery_job(
         &self,

@@ -45,7 +45,7 @@ Enable the repository's native Git hooks once per clone (done automatically by `
 git config core.hooksPath .githooks
 ```
 
-The hooks run fast staged checks on `pre-commit` (`cargo fmt` for workspace and `fuzz/`, `ui/` `npm run format:check` and `npm run lint`, `docs/deck/unbak-plan.html` freshness, `deploy/dev` Python unit tests, `check_doc_sync.py`, and required offline `lychee` link checks for Markdown commits), enforce `Signed-off-by` on `commit-msg`, and run path-scoped checks on `pre-push` (`python3 .github/scripts/check_ignored_tests.py` on Rust or workflow/script changes; `cargo clippy`, `cargo deny check`, and `RUSTDOCFLAGS="-D warnings" cargo doc`; `fuzz/` `clippy` and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes; non-mutating UI OpenAPI schema verification against `ui/src/api/generated/schema.ts` — fix with `(cd ui && npm run gen:api)` — and `ui/` `npm run typecheck`; `.github/scripts/` workflow, container-pin, and release-version policy checks and unit tests; `python3 .github/scripts/check_toolchain_sync.py` on `rust-toolchain.toml`, `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, or workflow/script changes; `docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` on `deploy/docker-compose.yml` changes; and `python3 deploy/helm/verify_render.py`).
+The hooks run fast staged checks on `pre-commit` (`cargo fmt` for workspace and `fuzz/`, `ui/` `npm run format:check` and `npm run lint`, `docs/deck/unbak-plan.html` freshness, `deploy/dev` Python unit tests, `check_doc_sync.py`, and required offline `lychee` link checks for Markdown commits), enforce `Signed-off-by` on `commit-msg`, and run path-scoped checks on `pre-push` (`python3 .github/scripts/check_ignored_tests.py` on Rust or workflow/script changes; `cargo clippy`, `cargo deny check`, and `RUSTDOCFLAGS="-D warnings" cargo doc`; `fuzz/` `clippy` and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes; non-mutating UI OpenAPI schema verification against `ui/src/api/generated/schema.ts` — fix with `(cd ui && npm run gen:api)` — and `ui/` `npm run check:unused` and `npm run typecheck`; `.github/scripts/` workflow, container-pin, and release-version policy checks and unit tests; `python3 .github/scripts/check_toolchain_sync.py` on `rust-toolchain.toml`, `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, or workflow/script changes; `docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` on `deploy/docker-compose.yml` changes; and `python3 deploy/helm/verify_render.py`).
 
 ## Making a change
 
@@ -56,7 +56,7 @@ The hooks run fast staged checks on `pre-commit` (`cargo fmt` for workspace and 
    [AGENTS.md](AGENTS.md#checks-before-every-pr) and
    [docs/ci.md#pre-pr-verification-commands](docs/ci.md#pre-pr-verification-commands) (Rust
    fmt/clippy/test/doc, fuzz fmt/clippy, `cargo deny`, UI checks including `npm run format:check`,
-   lint, typecheck, unit tests, build, and Playwright E2E, Helm render verification, workflow policy
+   lint, `npm run check:unused`, typecheck, unit tests, build, and Playwright E2E, Helm render verification, workflow policy
    checks, deck build, and offline `lychee` link checks).
 
 5. **Sign off every commit** (Developer Certificate of Origin, below): `git commit -s`.

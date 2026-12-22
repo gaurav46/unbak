@@ -882,3 +882,225 @@ async fn discovery_job_transitions_emit_realtime_events() {
         Some(conn_id.to_string().as_str())
     );
 }
+
+#[tokio::test]
+async fn cancel_discovery_job_enforces_rbac_emits_event_audits_and_unlocks_rescan() {
+    let store = Arc::new(InMemoryStore::new());
+    let state = AppState::new(store.clone());
+    let mut rx = state.events.subscribe();
+    let app = build_router(state);
+
+    let viewer_pw = format!("Syn-{}!", Uuid::new_v4());
+    let operator_pw = format!("Syn-{}!", Uuid::new_v4());
+    let admin_pw = format!("Syn-{}!", Uuid::new_v4());
+    let viewer_tok = create_and_login(
+        &app,
+        &store,
+        "viewer.cancel",
+        &viewer_pw,
+        vec![Role::Viewer],
+    )
+    .await;
+    let operator_tok = create_and_login(
+        &app,
+        &store,
+        "operator.cancel",
+        &operator_pw,
+        vec![Role::Operator],
+    )
+    .await;
+    let admin_tok =
+        create_and_login(&app, &store, "admin.cancel", &admin_pw, vec![Role::Admin]).await;
+
+    let (status, conn_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "cancel-source",
+            "kind": "mssql-bak",
+            "config": { "uri": "synthetic/cancel.bak" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn_val["id"].clone()).expect("conn id");
+    let _ = rx.recv().await; // ConnectionCreated
+
+    // Enqueue pending scan.
+    let (status, job_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/connections/{conn_id}/discover"),
+        Some(&operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let job: DiscoveryJob = serde_json::from_value(job_body).expect("job");
+    let _ = rx.recv().await; // DiscoveryJobUpdated (enqueue)
+
+    // Viewer lacks connections:manage -> 403 Forbidden.
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/connections/{conn_id}/discovery-jobs/{}/cancel",
+            job.id
+        ),
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Operator cancels pending scan -> 200 OK with status=cancelled + realtime event + audit log.
+    let (status, cancelled_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/connections/{conn_id}/discovery-jobs/{}/cancel",
+            job.id
+        ),
+        Some(&operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled_body}");
+    let cancelled: DiscoveryJob = serde_json::from_value(cancelled_body).expect("cancelled");
+    assert_eq!(cancelled.status, DiscoveryJobStatus::Cancelled);
+    assert!(cancelled.finished_at.is_some());
+
+    let cancel_ev = rx.recv().await.expect("cancel event");
+    assert_eq!(cancel_ev.event.kind, RealtimeEventKind::DiscoveryJobUpdated);
+    assert_eq!(cancel_ev.event.resource_id, job.id.to_string());
+    assert_eq!(
+        cancel_ev.event.parent_id.as_deref(),
+        Some(conn_id.to_string().as_str())
+    );
+
+    // Audit log contains `discovery.cancel` and verifies cleanly.
+    let (status, audit_body) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?action=discovery.cancel",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = audit_body["entries"]
+        .as_array()
+        .expect("audit entries array");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["resource_id"] == json!(job.id.to_string()))
+    );
+
+    let (status, verify_body) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit/verify",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let verify: AuditVerifyResponse = serde_json::from_value(verify_body).expect("verify");
+    assert!(verify.chain_valid);
+    assert!(verify.pqc_signatures_valid);
+
+    // Immediate re-enqueue succeeds (202 Accepted) after cancellation.
+    let (status, rescan_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/connections/{conn_id}/discover"),
+        Some(&operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{rescan_body}");
+}
+
+#[tokio::test]
+async fn scheduler_tick_reaps_expired_pending_discovery_job_and_broadcasts_event() {
+    let store = Arc::new(InMemoryStore::new());
+    let state = AppState::new(store.clone());
+    let events = state.events.clone();
+    let mut rx = events.subscribe();
+    let app = build_router(state);
+
+    let operator_pw = format!("Syn-{}!", Uuid::new_v4());
+    let operator_tok = create_and_login(
+        &app,
+        &store,
+        "operator.ttl",
+        &operator_pw,
+        vec![Role::Operator],
+    )
+    .await;
+
+    let (status, conn_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "ttl-source",
+            "kind": "mssql-bak",
+            "config": { "uri": "synthetic/ttl.bak" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn_val["id"].clone()).expect("conn id");
+    let _ = rx.recv().await; // ConnectionCreated
+
+    let (status, job_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/connections/{conn_id}/discover"),
+        Some(&operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let job: DiscoveryJob = serde_json::from_value(job_body).expect("job");
+    let _ = rx.recv().await; // DiscoveryJobUpdated (enqueue)
+
+    let future = job.created_at + jiff::SignedDuration::from_secs(301);
+    unbak_server::run_scheduler_tick(store.as_ref(), &events, future)
+        .await
+        .expect("scheduler tick");
+
+    let timeout_ev = rx.recv().await.expect("timeout event");
+    assert_eq!(
+        timeout_ev.event.kind,
+        RealtimeEventKind::DiscoveryJobUpdated
+    );
+    assert_eq!(timeout_ev.event.resource_id, job.id.to_string());
+    assert_eq!(
+        timeout_ev.event.parent_id.as_deref(),
+        Some(conn_id.to_string().as_str())
+    );
+
+    let (status, jobs_body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/connections/{conn_id}/discovery-jobs"),
+        Some(&operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let jobs: Vec<DiscoveryJob> = serde_json::from_value(jobs_body).expect("jobs");
+    assert_eq!(jobs[0].status, DiscoveryJobStatus::Failed);
+    assert!(
+        jobs[0]
+            .error_detail
+            .as_deref()
+            .is_some_and(|d| d.contains("300s"))
+    );
+}

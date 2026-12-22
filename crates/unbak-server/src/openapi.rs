@@ -558,6 +558,10 @@ fn build_paths() -> Value {
         json!({ "get": op("listDiscoveryJobs", "catalog", "List asynchronous snapshot discovery jobs for a connection", true, json!([id_param.clone()]), None, "200", json!({ "type": "array", "items": ref_schema("DiscoveryJob") })) }),
     );
     add(
+        "/api/connections/{id}/discovery-jobs/{job_id}/cancel",
+        json!({ "post": op("cancelDiscoveryJob", "catalog", "Cancel an active (pending or leased) snapshot discovery job (connections:manage)", true, json!([id_param.clone(), job_id_param.clone()]), None, "200", ref_schema("DiscoveryJob")) }),
+    );
+    add(
         "/api/snapshots/{id}/catalog",
         json!({ "get": op("getCatalog", "catalog", "Get tables, columns, FKs, docs, and approved classifications for a snapshot", true, json!([id_param.clone()]), None, "200", ref_schema("CatalogResponse")) }),
     );
@@ -4343,7 +4347,7 @@ fn build_schemas() -> Value {
         "DiscoveryJobStatus",
         json!({
             "type": "string",
-            "enum": ["pending", "leased", "completed", "failed"]
+            "enum": ["pending", "leased", "completed", "failed", "cancelled"]
         }),
     );
     add(
@@ -4516,6 +4520,7 @@ mod tests {
         assert!(paths.contains_key("/api/connections/credential-keys"));
         assert!(paths.contains_key("/api/connections/{id}/discover"));
         assert!(paths.contains_key("/api/connections/{id}/discovery-jobs"));
+        assert!(paths.contains_key("/api/connections/{id}/discovery-jobs/{job_id}/cancel"));
         assert!(paths.contains_key("/api/worker/discovery/lease"));
         assert!(paths.contains_key("/api/worker/discovery/{job_id}/heartbeat"));
         assert!(paths.contains_key("/api/worker/discovery/{job_id}/complete"));

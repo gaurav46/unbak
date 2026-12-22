@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Verify factual sync contracts across CODEOWNERS, UI screen docs, classification labels, RBAC permissions, realtime events, PQC endpoints and AAD prefixes, legacy engine/crate terms, probe/webhook secret purposes, tracked server routes, deploy toolchain pins, and Rust CLI flags."""
+"""Verify factual sync contracts across CODEOWNERS, UI screen docs, classification labels, RBAC permissions, realtime events, PQC endpoints and AAD prefixes, legacy engine/crate terms, probe/webhook secret purposes, tracked server routes, deploy toolchain pins, Rust CLI flags, and UI CI commands."""
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -1753,6 +1754,245 @@ def check_ui_proxy_cors_docs(repo_root: Path) -> tuple[int, list[str]]:
     return checked_docs, errors
 
 
+_NPM_CI_CMD_RE = re.compile(
+    r"(?:^|&&|\|\||;)\s*(npm\s+(?:ci|test|run\s+[A-Za-z0-9:._-]+))(?=\s|$|\\|&&|\|\||;)"
+)
+_YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\d*$")
+_YAML_RUN_KEY_RE = re.compile(r"^(?:-\s+)?run:\s*(.*)$")
+
+
+def _extract_workflow_job_block(workflow_text: str, job_name: str) -> str | None:
+    """Extract the raw YAML block for jobs.<job_name> using stdlib only."""
+    in_jobs = False
+    job_indent: int | None = None
+    body_lines: list[str] = []
+
+    for raw_line in workflow_text.splitlines():
+        clean = _strip_yaml_comment(raw_line).rstrip()
+        if not clean.strip():
+            if job_indent is not None:
+                body_lines.append("")
+            continue
+        indent = len(clean) - len(clean.lstrip(" "))
+        stripped = clean.strip()
+
+        if not in_jobs:
+            if indent == 0 and stripped == "jobs:":
+                in_jobs = True
+            continue
+
+        if indent == 0:
+            break
+
+        if job_indent is None:
+            if stripped == f"{job_name}:":
+                job_indent = indent
+            continue
+
+        if indent <= job_indent:
+            break
+        body_lines.append(raw_line)
+
+    return "\n".join(body_lines) if job_indent is not None else None
+
+
+def _extract_job_steps_lines(job_block: str) -> list[str]:
+    """Extract the raw lines belonging to the job's steps: sequence."""
+    steps_indent: int | None = None
+    steps_lines: list[str] = []
+
+    for raw_line in job_block.splitlines():
+        clean = _strip_yaml_comment(raw_line).rstrip()
+        if not clean.strip():
+            if steps_indent is not None:
+                steps_lines.append("")
+            continue
+        indent = len(clean) - len(clean.lstrip(" "))
+        stripped = clean.strip()
+
+        if steps_indent is None:
+            if stripped == "steps:":
+                steps_indent = indent
+            continue
+
+        if indent < steps_indent or (
+            indent == steps_indent and not stripped.startswith("-")
+        ):
+            break
+        steps_lines.append(raw_line)
+
+    return steps_lines
+
+
+def _strip_shell_quotes_and_comments(line: str) -> str:
+    """Strip single/double-quoted string contents and unquoted # comments from a shell line."""
+    out: list[str] = []
+    i = 0
+    in_single = False
+    in_double = False
+    while i < len(line):
+        ch = line[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+        elif in_double:
+            if ch == "\\" and i + 1 < len(line):
+                i += 1
+            elif ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+                out.append(" ")
+            elif ch == '"':
+                in_double = True
+                out.append(" ")
+            elif ch == "#":
+                break
+            else:
+                out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_job_npm_commands(job_block: str) -> list[str]:
+    """Extract npm check commands (npm ci, npm test, npm run <script>) from a job's steps."""
+    steps_lines = _extract_job_steps_lines(job_block)
+    run_lines: list[str] = []
+    in_block_scalar = False
+    run_indent: int | None = None
+
+    for raw_line in steps_lines:
+        if in_block_scalar and run_indent is not None:
+            if not raw_line.strip():
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+            if indent > run_indent:
+                run_lines.append(raw_line)
+                continue
+            in_block_scalar = False
+            run_indent = None
+
+        clean = _strip_yaml_comment(raw_line).rstrip()
+        if not clean.strip():
+            continue
+        indent = len(clean) - len(clean.lstrip(" "))
+        stripped = clean.strip()
+
+        match = _YAML_RUN_KEY_RE.match(stripped)
+        if not match:
+            continue
+        val = match.group(1).strip()
+        if _YAML_BLOCK_SCALAR_RE.match(val):
+            in_block_scalar = True
+            run_indent = indent
+        elif val:
+            if (len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"')):
+                val = val[1:-1]
+            run_lines.append(val)
+
+    commands: list[str] = []
+    seen: set[str] = set()
+    for shell_line in run_lines:
+        unquoted = _strip_shell_quotes_and_comments(shell_line)
+        for cmd_match in _NPM_CI_CMD_RE.finditer(unquoted):
+            cmd = " ".join(cmd_match.group(1).split())
+            if cmd not in seen:
+                seen.add(cmd)
+                commands.append(cmd)
+    return commands
+
+
+def check_ui_ci_commands(repo_root: Path) -> tuple[int, list[str]]:
+    """Verify UI CI npm commands in ci.yml exist in ui/package.json and are documented in docs/ci.md and ui/README.md."""
+    ci_path = repo_root / ".github" / "workflows" / "ci.yml"
+    pkg_path = repo_root / "ui" / "package.json"
+    ci_doc_path = repo_root / "docs" / "ci.md"
+    ui_readme_path = repo_root / "ui" / "README.md"
+
+    errors: list[str] = []
+    for rel_path, path in (
+        (".github/workflows/ci.yml", ci_path),
+        ("ui/package.json", pkg_path),
+        ("docs/ci.md", ci_doc_path),
+        ("ui/README.md", ui_readme_path),
+    ):
+        if not path.is_file():
+            errors.append(f"{rel_path}: file does not exist")
+    if errors:
+        return 0, errors
+
+    try:
+        pkg_data = json.loads(pkg_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return 0, [f"ui/package.json: invalid JSON ({exc})"]
+
+    scripts = pkg_data.get("scripts") if isinstance(pkg_data, dict) else None
+    if not isinstance(scripts, dict):
+        return 0, ["ui/package.json: missing or invalid 'scripts' object"]
+
+    ci_text = ci_path.read_text(encoding="utf-8")
+    ui_job_block = _extract_workflow_job_block(ci_text, "ui")
+    if ui_job_block is None:
+        return 0, [".github/workflows/ci.yml: missing 'jobs.ui' block"]
+
+    commands = _extract_job_npm_commands(ui_job_block)
+    if not commands:
+        return 0, [
+            ".github/workflows/ci.yml: extracted zero npm commands from 'jobs.ui'"
+        ]
+
+    for cmd in commands:
+        if cmd.startswith("npm run "):
+            script_name = cmd[len("npm run ") :]
+            if script_name not in scripts:
+                errors.append(
+                    f"ui/package.json: missing script '{script_name}' required by "
+                    f".github/workflows/ci.yml ui job ('{cmd}')"
+                )
+        elif cmd == "npm test" and "test" not in scripts:
+            errors.append(
+                "ui/package.json: missing script 'test' required by "
+                ".github/workflows/ci.yml ui job ('npm test')"
+            )
+
+    ci_doc_text = ci_doc_path.read_text(encoding="utf-8")
+    ci_ui_section = _extract_markdown_subsection(
+        ci_doc_text, re.compile(r"^###\s+UI\b", re.IGNORECASE)
+    )
+    if ci_ui_section is None:
+        errors.append("docs/ci.md: missing '### UI (ui job)' section")
+    else:
+        _, ci_ui_body = ci_ui_section
+        for cmd in commands:
+            cmd_re = re.compile(
+                rf"(?:^|[\s`]){re.escape(cmd)}(?:$|[\s`,;])", re.MULTILINE
+            )
+            if not cmd_re.search(ci_ui_body):
+                errors.append(
+                    f"docs/ci.md: '### UI (ui job)' is missing UI CI command '{cmd}' "
+                    "from .github/workflows/ci.yml"
+                )
+
+    ui_readme_text = ui_readme_path.read_text(encoding="utf-8")
+    ui_scripts_section = _extract_markdown_section(ui_readme_text, "Scripts")
+    if ui_scripts_section is None:
+        errors.append("ui/README.md: missing '## Scripts' section")
+    else:
+        _, ui_scripts_body = ui_scripts_section
+        for cmd in commands:
+            cmd_re = re.compile(
+                rf"(?:^|[\s`]){re.escape(cmd)}(?:$|[\s`,;])", re.MULTILINE
+            )
+            if not cmd_re.search(ui_scripts_body):
+                errors.append(
+                    f"ui/README.md: '## Scripts' is missing UI CI command '{cmd}' "
+                    "from .github/workflows/ci.yml"
+                )
+
+    return len(commands), errors
+
+
 def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
     """Run all doc-sync contract checks against repo_root. Returns (stats, errors)."""
     errors: list[str] = []
@@ -1802,6 +2042,9 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
     ui_proxy_cors_docs, ui_proxy_cors_errors = check_ui_proxy_cors_docs(repo_root)
     errors.extend(ui_proxy_cors_errors)
 
+    ui_ci_commands, ui_ci_errors = check_ui_ci_commands(repo_root)
+    errors.extend(ui_ci_errors)
+
     stats = {
         "codeowners_rules": codeowners_rules,
         "ui_screens": ui_screens,
@@ -1819,6 +2062,7 @@ def check_repo(repo_root: Path) -> tuple[dict[str, int], list[str]]:
         "server_flags": server_flags,
         "worker_flags": worker_flags,
         "ui_proxy_cors_docs": ui_proxy_cors_docs,
+        "ui_ci_commands": ui_ci_commands,
     }
     return stats, errors
 
@@ -1859,7 +2103,8 @@ def main(argv: list[str] | None = None) -> int:
         f"{stats['deploy_toolchain_pins']} deploy toolchain pin(s), "
         f"{stats['server_flags']} server flag(s), "
         f"{stats['worker_flags']} worker flag(s), "
-        f"{stats['ui_proxy_cors_docs']} UI proxy CORS doc(s) verified."
+        f"{stats['ui_proxy_cors_docs']} UI proxy CORS doc(s), "
+        f"{stats['ui_ci_commands']} UI CI command(s) verified."
     )
     return 0
 

@@ -284,6 +284,21 @@ export function useTriggerDiscovery(connectionId: string) {
   });
 }
 
+/** Cancel an active (`pending` or `leased`) snapshot discovery job (`POST /connections/{id}/discovery-jobs/{job_id}/cancel`). */
+export function useCancelDiscovery(connectionId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (jobId: string) =>
+      apiCall('post', '/connections/{id}/discovery-jobs/{job_id}/cancel', {
+        path: { id: connectionId, job_id: jobId },
+      }),
+    onSuccess: () =>
+      queryClient.invalidateQueries({
+        queryKey: ['connections', connectionId, 'discovery-jobs'],
+      }),
+  });
+}
+
 /** The most recently discovered snapshot, used where the UI needs "the current" catalog. */
 export function latestSnapshot(snapshots: readonly SourceSnapshot[] | undefined) {
   if (!snapshots || snapshots.length === 0) return undefined;

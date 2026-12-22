@@ -109,6 +109,16 @@ def _create_valid_fixture(root: Path) -> None:
         "`keys.create:${name}:${purpose}:${challenge}`, and "
         "`keys.update:${secretId}:${purpose}:${challenge}`.\n\n"
         "## Scripts\n\n"
+        "```bash\n"
+        "npm ci\n"
+        "npm run gen:api:check\n"
+        "npm run lint\n"
+        "npm run check:unused\n"
+        "npm run typecheck\n"
+        "npm test\n"
+        "npm run build\n"
+        "npm run test:e2e\n"
+        "```\n\n"
         "Against a running server, pass `--cors-origin http://localhost:5173`:\n\n"
         "```bash\n"
         "VITE_USE_MOCKS=false VITE_API_PROXY_TARGET=http://localhost:8080 npm run dev\n"
@@ -409,6 +419,76 @@ def _create_valid_fixture(root: Path) -> None:
         "  # Run embedded raw SQL migrations (crates/unbak-server/src/sql.rs) automatically on server startup.\n"
         "  runMigrationsOnStartup: false\n",
     )
+    _write(
+        root,
+        "ui/package.json",
+        "{\n"
+        '  "name": "unbak-ui",\n'
+        '  "scripts": {\n'
+        '    "gen:api:check": "echo ok",\n'
+        '    "lint": "eslint .",\n'
+        '    "check:unused": "knip",\n'
+        '    "typecheck": "tsc --noEmit",\n'
+        '    "test": "vitest run",\n'
+        '    "build": "vite build",\n'
+        '    "test:e2e": "playwright test"\n'
+        "  }\n"
+        "}\n",
+    )
+    _write(
+        root,
+        ".github/workflows/ci.yml",
+        "name: CI\n"
+        "jobs:\n"
+        "  ui:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    defaults:\n"
+        "      run:\n"
+        "        working-directory: ui\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@0000000000000000000000000000000000000000\n"
+        "      - uses: actions/setup-node@0000000000000000000000000000000000000000\n"
+        "      - run: npm ci\n"
+        "      - name: Generated API schema matches OpenAPI spec\n"
+        "        run: |\n"
+        "          npm run gen:api:check \\\n"
+        '            || { echo "::error::stale. Run: (cd ui && npm run gen:api)"; exit 1; }\n'
+        "      - run: npm run lint\n"
+        "      - run: npm run check:unused\n"
+        "      - run: npm run typecheck\n"
+        "      - run: npm test\n"
+        "      - run: npm run build\n"
+        "      - name: Read Playwright version\n"
+        "        run: |\n"
+        '          version=$(node -e "console.log(1)")\n'
+        "      - name: Install Playwright Chromium\n"
+        "        run: npx playwright install --with-deps chromium\n"
+        "      - name: Run Playwright E2E suite\n"
+        "        run: npm run test:e2e\n"
+        "  docs:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: python3 .github/scripts/check_doc_sync.py\n",
+    )
+    _write(
+        root,
+        "docs/ci.md",
+        "# CI\n\n"
+        "## Pre-PR verification commands\n\n"
+        "### UI (`ui` job)\n\n"
+        "```bash\n"
+        "cd ui\n"
+        "npm ci\n"
+        "npm run gen:api:check\n"
+        "npm run lint\n"
+        "npm run check:unused\n"
+        "npm run typecheck\n"
+        "npm test\n"
+        "npm run build\n"
+        "npx playwright install --with-deps chromium\n"
+        "npm run test:e2e\n"
+        "```\n",
+    )
 
 
 class CheckDocSyncTest(unittest.TestCase):
@@ -446,6 +526,7 @@ class CheckDocSyncTest(unittest.TestCase):
             self.assertIn("3 server flag(s)", proc.stdout)
             self.assertIn("3 worker flag(s)", proc.stdout)
             self.assertIn("3 UI proxy CORS doc(s)", proc.stdout)
+            self.assertIn("8 UI CI command(s)", proc.stdout)
 
     def test_codeowners_missing_directory_pattern_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1434,6 +1515,95 @@ struct SampleArgs {
                     msg=f"expected missing key_updated error for {rel_path}, got {errors}",
                 )
 
+    def test_ui_ci_commands_valid_fixture_ignores_non_npm_and_echo_strings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            count, errors = check_doc_sync.check_ui_ci_commands(root)
+            self.assertEqual(count, 8)
+            self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
+
+    def test_ui_ci_commands_missing_in_docs_ci_md_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            ci_doc = root / "docs" / "ci.md"
+            ci_doc.write_text(
+                ci_doc.read_text(encoding="utf-8").replace("npm run check:unused\n", ""),
+                encoding="utf-8",
+            )
+            _, errors = check_doc_sync.check_ui_ci_commands(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("docs/ci.md", errors[0])
+            self.assertIn("npm run check:unused", errors[0])
+
+    def test_ui_ci_commands_missing_in_ui_readme_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            ui_readme = root / "ui" / "README.md"
+            ui_readme.write_text(
+                ui_readme.read_text(encoding="utf-8").replace("npm run check:unused\n", ""),
+                encoding="utf-8",
+            )
+            _, errors = check_doc_sync.check_ui_ci_commands(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("ui/README.md", errors[0])
+            self.assertIn("npm run check:unused", errors[0])
+
+    def test_ui_ci_commands_missing_script_in_package_json_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            pkg = root / "ui" / "package.json"
+            pkg.write_text(
+                pkg.read_text(encoding="utf-8").replace('    "check:unused": "knip",\n', ""),
+                encoding="utf-8",
+            )
+            _, errors = check_doc_sync.check_ui_ci_commands(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("ui/package.json", errors[0])
+            self.assertIn("check:unused", errors[0])
+
+    def test_ui_ci_commands_zero_commands_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                ".github/workflows/ci.yml",
+                "name: CI\n"
+                "jobs:\n"
+                "  ui:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@0000000000000000000000000000000000000000\n"
+                "      - run: npx playwright install --with-deps chromium\n",
+            )
+            count, errors = check_doc_sync.check_ui_ci_commands(root)
+            self.assertEqual(count, 0)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("zero npm commands", errors[0])
+
+    def test_ui_ci_commands_missing_ui_job_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                ".github/workflows/ci.yml",
+                "name: CI\n"
+                "jobs:\n"
+                "  docs:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: python3 .github/scripts/check_doc_sync.py\n",
+            )
+            count, errors = check_doc_sync.check_ui_ci_commands(root)
+            self.assertEqual(count, 0)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("jobs.ui", errors[0])
+
 
 class PreCommitHookParityTest(unittest.TestCase):
     """Verify .githooks/pre-commit runs check_doc_sync.py for every input check_doc_sync.py inspects."""
@@ -1519,6 +1689,8 @@ class PreCommitHookParityTest(unittest.TestCase):
             "ui/vite.config.ts",
             ".github/CODEOWNERS",
             ".github/scripts/check_doc_sync.py",
+            ".github/workflows/ci.yml",
+            "ui/package.json",
             "deploy/docker-compose.yml",
             "deploy/helm/unbak/values.yaml",
             "rust-toolchain.toml",

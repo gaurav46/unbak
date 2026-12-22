@@ -85,6 +85,7 @@ npm run dev           # Vite dev server with MSW mocks + cross-tab BroadcastChan
 npm run format        # Prettier auto-format (src/ and e2e/)
 npm run format:check  # Prettier formatting check
 npm run lint          # ESLint (typescript-eslint, react-hooks, jsx-a11y; --max-warnings 0)
+npm run check:unused  # Knip unused files/exports/dependencies check (ui/knip.json; ignores src/api/generated/schema.ts)
 npm run typecheck     # TypeScript strict + noUncheckedIndexedAccess check
 npm test              # Vitest + Testing Library + MSW single run
 npm run build         # Production bundle in ui/dist/ (including bundled SharedWorker chunk)

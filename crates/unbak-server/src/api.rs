@@ -530,6 +530,10 @@ pub fn build_router(mut state: AppState) -> Router {
             "/api/connections/{id}/discovery-jobs",
             get(list_discovery_jobs),
         )
+        .route(
+            "/api/connections/{id}/discovery-jobs/{job_id}/cancel",
+            post(cancel_discovery_job),
+        )
         .route("/api/snapshots/{id}/catalog", get(get_catalog))
         .route("/api/schema-changes", get(list_schema_changes))
         .route(
@@ -1884,6 +1888,33 @@ async fn list_discovery_jobs(
 ) -> Result<Json<Vec<DiscoveryJob>>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.list_discovery_jobs(connection_id).await?))
+}
+
+async fn cancel_discovery_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath((connection_id, job_id)): ApiPath<(Uuid, Uuid)>,
+) -> Result<Json<DiscoveryJob>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let job = state
+        .store
+        .cancel_discovery_job(&user, connection_id, job_id)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::DiscoveryJobUpdated,
+        "discovery_job",
+        job.id.to_string(),
+        Some(job.connection_id.to_string()),
+        format!(
+            "{} cancelled a snapshot discovery scan",
+            user.profile.username
+        ),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(job))
 }
 
 async fn get_catalog(

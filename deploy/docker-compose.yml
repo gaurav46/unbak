@@ -7,7 +7,7 @@
 #                     S3 API on 127.0.0.1:9002, web console on 127.0.0.1:9001
 #   - unbak-build   : One-shot cargo build of the server and worker binaries (profile: app)
 #   - unbak-server  : Control-plane Axum REST API (profile: app)
-#   - worker-secrets: One-shot that stages the worker's KEK copy and bearer token (profile: app)
+#   - worker-secrets: One-shot that stages the worker's KEK and password copies (profile: app)
 #   - unbak-worker  : Sandboxed stateless partition worker (profile: app, non-root, read-only rootfs, no inbound ports)
 #   - ui            : React + Vite dev server against the real API (profile: ui, needs the app profile)
 #
@@ -49,6 +49,7 @@ services:
       - ../migrations/0014_pipeline_schedule_timezone.up.sql:/docker-entrypoint-initdb.d/0014_pipeline_schedule_timezone.up.sql:ro
       - ../migrations/0015_run_logs.up.sql:/docker-entrypoint-initdb.d/0015_run_logs.up.sql:ro
       - ../migrations/0016_transform_presets.up.sql:/docker-entrypoint-initdb.d/0016_transform_presets.up.sql:ro
+      - ../migrations/0017_discovery_jobs_cancelled_status.up.sql:/docker-entrypoint-initdb.d/0017_discovery_jobs_cancelled_status.up.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${UNBAK_PG_USER:-unbak_dev} -d ${UNBAK_PG_DB:-unbak}"]
       interval: 5s
@@ -174,11 +175,10 @@ services:
       timeout: 3s
       retries: 12
 
-  # One-shot (profile: app), run as root before the worker: copies the KEK and mints the
-  # bootstrap admin's bearer token (POST /api/auth/login) into the `worker_secrets` volume, both
-  # owned by the worker's uid and mode 0400. Compose bind-mounts secret files with your host
-  # owner, which the capability-less worker could not read. Sessions live in the server's memory
-  # and expire, so the token is minted on every `up` rather than kept in .dev-secrets/.
+  # One-shot (profile: app), run as root before the worker: copies the KEK and bootstrap admin
+  # password into the `worker_secrets` volume, both owned by the worker's uid and mode 0400, and
+  # removes any stale `token` file from older volumes. Compose bind-mounts secret files with your
+  # host owner, which the capability-less worker could not read.
   worker-secrets:
     profiles: ["app"]
     image: rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
@@ -186,10 +186,6 @@ services:
       - python3
       - -I
       - /opt/unbak-dev/stage_worker_secrets.py
-      - --server-url
-      - http://unbak-server:8080
-      - --username
-      - ${UNBAK_DEV_ADMIN_USER:-admin}
       - --password-file
       - /run/secrets/admin_password
       - --kek-file
@@ -204,9 +200,6 @@ services:
     volumes:
       - ./dev:/opt/unbak-dev:ro
       - worker_secrets:/run/unbak-worker
-    depends_on:
-      unbak-server:
-        condition: service_healthy
 
   # Sandboxed partition worker (profile: app): non-root, read-only root filesystem, no
   # capabilities, no inbound ports, and no source tree or toolchain. It only runs the binary
@@ -214,6 +207,7 @@ services:
   unbak-worker:
     profiles: ["app"]
     image: rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+    restart: unless-stopped
     user: "65532:65532"
     read_only: true
     cap_drop:
@@ -228,8 +222,10 @@ services:
       - http://unbak-server:8080
       - --worker-id
       - worker-dev-1
-      - --token-file
-      - /run/unbak-worker/token
+      - --username
+      - ${UNBAK_DEV_ADMIN_USER:-admin}
+      - --password-file
+      - /run/unbak-worker/password
       - --memory-limit-bytes
       - "67108864"
       - --allowed-backup-dir
@@ -247,6 +243,8 @@ services:
       # DEV-ONLY: read-only local synthetic .bak directory (override via UNBAK_BACKUPS_DIR; never mount real backups).
       - ${UNBAK_BACKUPS_DIR:-../.dev-backups}:/var/lib/unbak/backups:ro
     depends_on:
+      unbak-server:
+        condition: service_healthy
       worker-secrets:
         condition: service_completed_successfully
 

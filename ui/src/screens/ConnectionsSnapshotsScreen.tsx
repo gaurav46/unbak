@@ -17,6 +17,7 @@ import {
 import { apiCall, errorMessage } from '../api/client';
 import {
   CONNECTIONS_HYDRATION_STALE_TIME_MS,
+  useCancelDiscovery,
   useConnections,
   useConnectionsOverview,
   useCreateConnection,
@@ -904,8 +905,8 @@ export function ConnectionsSnapshotsScreen({
 
 const WORKER_PENDING_TIMEOUT_MS = 15_000;
 
-function formatRelativeTime(iso: string): string {
-  const diffMs = Date.now() - Date.parse(iso);
+function formatRelativeTime(iso: string, nowMs: number): string {
+  const diffMs = nowMs - Date.parse(iso);
   if (Number.isNaN(diffMs) || diffMs < 1_000) return 'just now';
   const secs = Math.floor(diffMs / 1_000);
   if (secs < 60) return `${secs}s ago`;
@@ -919,16 +920,22 @@ function formatRelativeTime(iso: string): string {
 
 function DiscoveryStatusStrip({
   job,
+  nowMs,
   pendingTimedOut,
   canScan,
   isTriggering,
+  isCancelling,
   onRetry,
+  onCancel,
 }: {
   job: DiscoveryJob;
+  nowMs: number;
   pendingTimedOut: boolean;
   canScan: boolean;
   isTriggering: boolean;
+  isCancelling: boolean;
   onRetry: () => void;
+  onCancel: () => void;
 }) {
   const isFailed = job.status === 'failed';
 
@@ -949,8 +956,22 @@ function DiscoveryStatusStrip({
               against this server to run discovery.
             </span>
           </span>
-          <span className="text-amber-700 whitespace-nowrap">
-            Queued {formatRelativeTime(job.created_at)}
+          <span className="inline-flex items-center gap-2.5 shrink-0">
+            <span className="font-mono tabular-nums text-amber-800 whitespace-nowrap">
+              Queued {formatRelativeTime(job.created_at, nowMs)}
+            </span>
+            {canScan && (
+              <ActionButton
+                tone="outlined"
+                pending={isCancelling}
+                pendingLabel="Cancelling…"
+                onClick={onCancel}
+                icon={<X className="h-3 w-3" aria-hidden="true" />}
+                className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+              >
+                Cancel Scan
+              </ActionButton>
+            )}
           </span>
         </>
       );
@@ -966,8 +987,22 @@ function DiscoveryStatusStrip({
             />
             <span>Discovery scan queued — waiting for an active unbak-worker…</span>
           </span>
-          <span className="text-slate-500 whitespace-nowrap">
-            {formatRelativeTime(job.created_at)}
+          <span className="inline-flex items-center gap-2.5 shrink-0">
+            <span className="font-mono tabular-nums text-slate-500 whitespace-nowrap">
+              {formatRelativeTime(job.created_at, nowMs)}
+            </span>
+            {canScan && (
+              <ActionButton
+                tone="outlined"
+                pending={isCancelling}
+                pendingLabel="Cancelling…"
+                onClick={onCancel}
+                icon={<X className="h-3 w-3" aria-hidden="true" />}
+                className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+              >
+                Cancel Scan
+              </ActionButton>
+            )}
           </span>
         </>
       );
@@ -987,8 +1022,47 @@ function DiscoveryStatusStrip({
             <span className="font-mono font-semibold">{job.lease_owner ?? 'worker'}</span>…
           </span>
         </span>
-        <span className="text-indigo-700 whitespace-nowrap">
-          {formatRelativeTime(job.started_at ?? job.created_at)}
+        <span className="inline-flex items-center gap-2.5 shrink-0">
+          <span className="font-mono tabular-nums text-indigo-700 whitespace-nowrap">
+            {formatRelativeTime(job.started_at ?? job.created_at, nowMs)}
+          </span>
+          {canScan && (
+            <ActionButton
+              tone="outlined"
+              pending={isCancelling}
+              pendingLabel="Cancelling…"
+              onClick={onCancel}
+              icon={<X className="h-3 w-3" aria-hidden="true" />}
+              className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+            >
+              Cancel Scan
+            </ActionButton>
+          )}
+        </span>
+      </>
+    );
+  } else if (job.status === 'cancelled') {
+    statusClassName =
+      'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700';
+    statusContent = (
+      <>
+        <span>Discovery scan cancelled.</span>
+        <span className="inline-flex items-center gap-2.5 shrink-0">
+          <span className="text-slate-500 whitespace-nowrap">
+            {formatRelativeTime(job.finished_at ?? job.created_at, nowMs)}
+          </span>
+          {canScan && (
+            <ActionButton
+              tone="outlined"
+              pending={isTriggering}
+              pendingLabel="Starting…"
+              onClick={onRetry}
+              icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
+              className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+            >
+              Scan Again
+            </ActionButton>
+          )}
         </span>
       </>
     );
@@ -1005,7 +1079,7 @@ function DiscoveryStatusStrip({
           {job.suggestions_registered === 1 ? 'suggestion' : 'suggestions'} ready
         </span>
         <span className="text-emerald-700 whitespace-nowrap">
-          {formatRelativeTime(job.finished_at ?? job.created_at)}
+          {formatRelativeTime(job.finished_at ?? job.created_at, nowMs)}
         </span>
       </>
     );
@@ -1055,6 +1129,7 @@ function ConnectionSnapshots({
   const snapshotsQuery = useSnapshots(connection.id);
   const discoveryJobsQuery = useDiscoveryJobs(connection.id);
   const triggerDiscovery = useTriggerDiscovery(connection.id);
+  const cancelDiscovery = useCancelDiscovery(connection.id);
 
   const snapshots = useMemo(
     () =>
@@ -1096,15 +1171,12 @@ function ConnectionSnapshots({
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
-    if (latestJob?.status !== 'pending') return;
-    const createdMs = Date.parse(latestJob.created_at);
-    const elapsed = Number.isNaN(createdMs) ? 0 : Date.now() - createdMs;
-    const remaining = Math.max(0, WORKER_PENDING_TIMEOUT_MS - elapsed);
-    const timer = window.setTimeout(() => {
+    if (latestJob?.status !== 'pending' && latestJob?.status !== 'leased') return;
+    const timer = window.setInterval(() => {
       setNowMs(Date.now());
-    }, remaining);
-    return () => window.clearTimeout(timer);
-  }, [latestJob?.created_at, latestJob?.id, latestJob?.status]);
+    }, 1_000);
+    return () => window.clearInterval(timer);
+  }, [latestJob?.id, latestJob?.status]);
 
   const pendingTimedOut =
     latestJob?.status === 'pending' &&
@@ -1121,31 +1193,52 @@ function ConnectionSnapshots({
             ({snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'})
           </span>
         </div>
-        <ActionButton
-          data-scan-trigger="true"
-          disabled={!canScan}
-          disabledReason="Scanning sources requires the Operator or Admin role."
-          pending={isActiveJob || triggerDiscovery.isPending}
-          pendingLabel="Scanning…"
-          onClick={() => triggerDiscovery.mutate()}
-          aria-label={`Scan for snapshots on ${connection.name}`}
-          className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
-        >
-          Scan for Snapshots
-        </ActionButton>
+        {pendingTimedOut && !triggerDiscovery.isPending ? (
+          <ActionButton
+            data-scan-trigger="true"
+            tone="outlined"
+            disabled
+            disabledReason="Scan is queued waiting for an active unbak-worker. Cancel the scan to start a new one."
+            aria-label={`Scan queued (no worker) on ${connection.name}`}
+            className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+          >
+            Queued (no worker)
+          </ActionButton>
+        ) : (
+          <ActionButton
+            data-scan-trigger="true"
+            disabled={!canScan}
+            disabledReason="Scanning sources requires the Operator or Admin role."
+            pending={isActiveJob || triggerDiscovery.isPending}
+            pendingLabel="Scanning…"
+            onClick={() => triggerDiscovery.mutate()}
+            aria-label={`Scan for snapshots on ${connection.name}`}
+            className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+          >
+            Scan for Snapshots
+          </ActionButton>
+        )}
       </div>
       {triggerDiscovery.error && (
         <div role="alert" className="mb-3 text-xs text-rose-700">
           {errorMessage(triggerDiscovery.error)}
         </div>
       )}
+      {cancelDiscovery.error && (
+        <div role="alert" className="mb-3 text-xs text-rose-700">
+          {errorMessage(cancelDiscovery.error)}
+        </div>
+      )}
       {latestJob && (
         <DiscoveryStatusStrip
           job={latestJob}
+          nowMs={nowMs}
           pendingTimedOut={pendingTimedOut}
           canScan={canScan}
           isTriggering={triggerDiscovery.isPending}
+          isCancelling={cancelDiscovery.isPending}
           onRetry={() => triggerDiscovery.mutate()}
+          onCancel={() => cancelDiscovery.mutate(latestJob.id)}
         />
       )}
       <AsyncSection

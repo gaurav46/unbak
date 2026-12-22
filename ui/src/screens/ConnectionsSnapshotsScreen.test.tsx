@@ -712,6 +712,149 @@ describe('ConnectionsSnapshotsScreen', () => {
     );
   });
 
+  it('ticks pending elapsed time every second, shows Queued (no worker) after 15s, cancels scan, and allows Scan Again', async () => {
+    const user = userEvent.setup();
+    const connId = '00000000-0000-4000-8002-000000000303';
+    const jobId = '00000000-0000-4000-8013-000000000303';
+    const createdAt = new Date(Date.now() - 42_000).toISOString();
+    let currentStatus: 'pending' | 'cancelled' = 'pending';
+    let finishedAt: string | null = null;
+    let cancelCalls = 0;
+    let rescanCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'prod-postgres',
+              kind: 'postgres',
+              config: { host: 'db.example.com', port: 5432, database: 'prod' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: createdAt,
+            },
+            snapshots: [],
+            discovery_jobs: [
+              {
+                id: jobId,
+                connection_id: connId,
+                status: currentStatus,
+                requested_by: '00000000-0000-4000-8001-000000000001',
+                lease_owner: null,
+                lease_expires_at: null,
+                snapshot_id: null,
+                tables_discovered: 0,
+                suggestions_registered: 0,
+                error_detail: null,
+                created_at: createdAt,
+                started_at: null,
+                finished_at: finishedAt,
+              },
+            ],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, () =>
+        HttpResponse.json([
+          {
+            id: jobId,
+            connection_id: connId,
+            status: currentStatus,
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: null,
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: null,
+            created_at: createdAt,
+            started_at: null,
+            finished_at: finishedAt,
+          },
+        ]),
+      ),
+      http.post(`${API_BASE}/connections/:id/discovery-jobs/:jobId/cancel`, () => {
+        cancelCalls += 1;
+        currentStatus = 'cancelled';
+        finishedAt = new Date().toISOString();
+        return HttpResponse.json({
+          id: jobId,
+          connection_id: connId,
+          status: 'cancelled',
+          requested_by: '00000000-0000-4000-8001-000000000001',
+          lease_owner: null,
+          lease_expires_at: null,
+          snapshot_id: null,
+          tables_discovered: 0,
+          suggestions_registered: 0,
+          error_detail: null,
+          created_at: createdAt,
+          started_at: null,
+          finished_at: finishedAt,
+        });
+      }),
+      http.post(`${API_BASE}/connections/:id/discover`, () => {
+        rescanCalls += 1;
+        const now = new Date().toISOString();
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8013-000000000304',
+            connection_id: connId,
+            status: 'pending',
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: null,
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: null,
+            created_at: now,
+            started_at: null,
+            finished_at: null,
+          },
+          { status: 202 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+
+    // Header button stops spinning and shows calm Queued (no worker) pill.
+    const queuedPill = await screen.findByRole('button', {
+      name: /scan queued \(no worker\) on prod-postgres/i,
+    });
+    expect(queuedPill).toBeDisabled();
+    expect(queuedPill).toHaveTextContent('Queued (no worker)');
+
+    // Elapsed timestamp ticks live past its initial value while pending.
+    const initialElapsed = await screen.findByText(/queued 4\ds ago/i);
+    const initialText = initialElapsed.textContent ?? '';
+    await waitFor(
+      () => {
+        expect(initialElapsed.textContent).not.toBe(initialText);
+      },
+      { timeout: 3000 },
+    );
+
+    // Click Cancel Scan -> calls cancel endpoint, shows neutral cancelled banner & unlocks Scan for Snapshots.
+    const cancelBtn = screen.getByRole('button', { name: /cancel scan/i });
+    await user.click(cancelBtn);
+    expect(cancelCalls).toBe(1);
+
+    await screen.findByText(/discovery scan cancelled\./i);
+    const unlockedScanBtn = await screen.findByRole('button', {
+      name: /scan for snapshots on prod-postgres/i,
+    });
+    expect(unlockedScanBtn).not.toBeDisabled();
+
+    // Clicking Scan Again triggers a new discovery scan.
+    const scanAgainBtn = screen.getByRole('button', { name: /scan again/i });
+    await user.click(scanAgainBtn);
+    expect(rescanCalls).toBe(1);
+  });
+
   it('exposes LoadingStatus with role="status" while connections, sinks, and snapshots load', async () => {
     server.use(
       http.get(`${API_BASE}/connections/overview`, async () => {
