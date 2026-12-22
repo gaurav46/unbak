@@ -59,15 +59,16 @@ pub use openapi::{build_openapi_spec, openapi_json_pretty};
 pub use probes::ProbePolicy;
 pub use scheduler::{DEFAULT_SCHEDULER_TICK_INTERVAL, run_scheduler_tick, spawn_scheduler};
 pub use store::{
-    ALLOWED_CREDENTIAL_SECRET_PURPOSES, AuditExportResult, AuditListParams,
-    DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT,
-    MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_ERROR_DETAIL_CHARS,
-    MAX_RUNS_PAGE_LIMIT, MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion,
-    NewUser, RunListParams, SecretTargetBinding, extract_secret_target_binding,
-    has_full_admin_permissions, hash_policy_definition, is_allowed_credential_secret_purpose,
-    reject_credential_keys_in_config, render_duckdb_views_sql, sanitize_error_detail,
-    target_endpoint_changed, validate_connection_config, validate_object_store_url,
-    validate_password_strength, validate_policy_definition,
+    ALLOWED_CREDENTIAL_SECRET_PURPOSES, ALLOWED_WEBHOOK_SECRET_PURPOSES, AuditExportResult,
+    AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
+    DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
+    MAX_AUDIT_PAGE_LIMIT, MAX_ERROR_DETAIL_CHARS, MAX_RUNS_PAGE_LIMIT,
+    MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser,
+    RunListParams, SecretTargetBinding, extract_secret_target_binding, has_full_admin_permissions,
+    hash_policy_definition, is_allowed_credential_secret_purpose,
+    is_allowed_webhook_secret_purpose, reject_credential_keys_in_config, render_duckdb_views_sql,
+    sanitize_error_detail, target_endpoint_changed, validate_connection_config,
+    validate_object_store_url, validate_password_strength, validate_policy_definition,
     validate_policy_definition_with_catalog, validate_role_slug, validate_sql_ident,
     validate_username,
 };

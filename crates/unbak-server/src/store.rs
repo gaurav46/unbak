@@ -90,6 +90,22 @@ pub fn is_allowed_credential_secret_purpose(purpose: &str) -> bool {
     ALLOWED_CREDENTIAL_SECRET_PURPOSES.contains(&trimmed)
 }
 
+/// Explicit allow-list of secret `purpose` tags permitted for outbound notification webhook
+/// HMAC-SHA256 signing (ADR 0008).
+///
+/// Non-webhook purposes (such as `"connection_credential"`, `"sink_credential"`, `"backup_cert"`,
+/// `"tokenization"`, `"date_shift"`, `"fake_seed"`, `"audit_signing"`, `"token_signing"`, and
+/// `"credential_kem"`) are strictly rejected so callers cannot bind credential or de-identification
+/// keys to outbound webhook channels.
+pub const ALLOWED_WEBHOOK_SECRET_PURPOSES: &[&str] = &["webhook_signing"];
+
+/// Returns `true` if `purpose` is in [`ALLOWED_WEBHOOK_SECRET_PURPOSES`].
+#[must_use]
+pub fn is_allowed_webhook_secret_purpose(purpose: &str) -> bool {
+    let trimmed = purpose.trim();
+    ALLOWED_WEBHOOK_SECRET_PURPOSES.contains(&trimmed)
+}
+
 /// Canonical endpoint identity binding a credential secret to an authorized connector target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretTargetBinding {
@@ -1571,10 +1587,23 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<Vec<NotificationDelivery>>;
 
     /// Server-internal helper to unwrap a stored ADR 0008 envelope-encrypted secret into a
-    /// zeroizing [`SecretBytes`] buffer (for example, to compute HMAC-SHA256 webhook signatures).
+    /// zeroizing [`SecretBytes`] buffer, enforcing that the secret's `purpose` satisfies
+    /// `is_allowed_purpose` before unwrapping.
     ///
     /// Callers must never log, serialize, or return the unwrapped bytes over HTTP.
-    async fn unwrap_secret_bytes(&self, secret_id: Uuid) -> Result<SecretBytes>;
+    async fn unwrap_secret_bytes(
+        &self,
+        secret_id: Uuid,
+        is_allowed_purpose: for<'a> fn(&'a str) -> bool,
+    ) -> Result<SecretBytes>;
+
+    /// Server-internal helper to unwrap a stored webhook signing secret into a zeroizing
+    /// [`SecretBytes`] buffer, rejecting any secret whose `purpose` is not permitted by
+    /// [`is_allowed_webhook_secret_purpose`].
+    async fn unwrap_webhook_signing_secret(&self, secret_id: Uuid) -> Result<SecretBytes> {
+        self.unwrap_secret_bytes(secret_id, is_allowed_webhook_secret_purpose)
+            .await
+    }
 }
 
 /// Validate a local login username (`^[A-Za-z0-9._-]{2,64}$`).
