@@ -757,12 +757,27 @@ async fn synchronous_test_probes_validate_config_secrets_and_reachability_within
     assert_eq!(status, StatusCode::OK, "{resp_val}");
     assert!(started.elapsed().as_secs() < 5);
     let resp: ConnectionTestResponse = serde_json::from_value(resp_val).expect("parse probe");
-    assert!(resp.ok, "expected worker-verified probe to pass: {resp:?}");
-    assert_eq!(resp.status, ProbeStepStatus::Pass);
+    // PostgreSQL live probes preserve the advisory `Worker discovery` warning step (local .bak only),
+    // so overall status is `Warning` (`ok == false`) while all four verification steps pass.
+    assert!(
+        !resp.ok,
+        "expected postgres probe with Worker discovery warning to report ok=false: {resp:?}"
+    );
+    assert_eq!(resp.status, ProbeStepStatus::Warning);
     assert_eq!(resp.worker_id.as_deref(), Some("worker-test-1"));
     let job_id = resp.job_id.expect("job_id present");
-    assert_eq!(resp.steps.len(), 4);
-    assert!(resp.steps.iter().all(|s| s.status == ProbeStepStatus::Pass));
+    assert_eq!(resp.steps.len(), 5);
+    assert!(
+        resp.steps
+            .iter()
+            .any(|s| s.name == "Worker discovery" && s.status == ProbeStepStatus::Warning)
+    );
+    assert!(
+        resp.steps
+            .iter()
+            .filter(|s| s.name != "Worker discovery")
+            .all(|s| s.status == ProbeStepStatus::Pass)
+    );
 
     // Polling GET /api/probe-jobs/{job_id} returns the completed job.
     let (get_st, job_val) = send_json(
@@ -1050,8 +1065,11 @@ async fn probes_reject_ssrf_targets_and_do_not_leak_local_filesystem_existence()
             .and_then(|s| s.hint.as_deref())
             .expect("private network rejection must include a hint");
         assert!(
-            hint.contains("--probe-allow-private-networks"),
-            "expected --probe-allow-private-networks in hint for `{private_host}`, got: {hint}"
+            hint.contains("--probe-allow-private-networks")
+                && hint.contains("--allow-private-probe-networks")
+                && hint.contains("probes.allowPrivateNetworks=true")
+                && hint.to_ascii_lowercase().contains("compose"),
+            "expected server/worker private-network flags + Helm/Compose guidance in hint for `{private_host}`, got: {hint}"
         );
     }
 
@@ -1078,12 +1096,41 @@ async fn probes_reject_ssrf_targets_and_do_not_leak_local_filesystem_existence()
             .expect("loopback rejection must include a hint");
         assert!(
             hint.to_ascii_lowercase().contains("loopback")
-                && hint.to_ascii_lowercase().contains("compose"),
-            "expected loopback + Compose service hostname hint for `{loopback_host}`, got: {hint}"
+                && hint.to_ascii_lowercase().contains("compose")
+                && hint.to_ascii_lowercase().contains("helm")
+                && hint.contains("--probe-allow-loopback")
+                && hint.contains("--allow-loopback-probes"),
+            "expected deployment-neutral loopback remediation hint for `{loopback_host}`, got: {hint}"
         );
         assert!(
             !hint.contains("--probe-allow-private-networks"),
             "loopback hint must not suggest --probe-allow-private-networks for `{loopback_host}`, got: {hint}"
+        );
+    }
+
+    // Verify allow_loopback opt-in allows loopback targets while still blocking private networks
+    // and unconditionally blocking link-local / cloud metadata addresses.
+    let loopback_ok = ProbePolicy {
+        allow_private_networks: false,
+        allow_loopback: true,
+    };
+    for allowed_loopback in ["127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"] {
+        assert!(
+            unbak_server::probes::validate_probe_hostname(allowed_loopback, loopback_ok).is_ok(),
+            "expected `{allowed_loopback}` allowed when allow_loopback=true"
+        );
+    }
+    for still_blocked in [
+        "169.254.169.254",
+        "fd00:ec2::254",
+        "metadata.google.internal",
+        "fe80::1",
+        "10.0.0.1",
+        "192.168.1.1",
+    ] {
+        assert!(
+            unbak_server::probes::validate_probe_hostname(still_blocked, loopback_ok).is_err(),
+            "expected `{still_blocked}` blocked when only allow_loopback=true"
         );
     }
 
@@ -1737,8 +1784,57 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
         "lease_next_probe_job must never attach a non-credential wrapped_secret"
     );
 
-    // 7. Allowed credential purposes (`connection_credential`, `sink_credential`, `backup_cert`) succeed.
-    for purpose in ["connection_credential", "sink_credential", "backup_cert"] {
+    // 7. Operator without `keys:read` must NOT learn a rejected secret's purpose (no purpose oracle).
+    let (st, op_err) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "op-oracle-check",
+            "kind": "postgres",
+            "config": {"host": "pg.example.com", "port": 5432, "database": "claims"},
+            "secret_id": tok_secret_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "op_err: {op_err}");
+    assert!(
+        !op_err.to_string().contains("tokenization"),
+        "operator without keys:read must not learn secret purpose: {op_err}"
+    );
+    // Draft connection probe with an unbound secret requires `keys:manage`, so operator gets 403
+    // with no secret purpose leaked either.
+    let (st, op_probe_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "postgres",
+            "config": {"host": "pg.example.com", "port": 5432, "database": "claims"},
+            "secret_id": tok_secret_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "op_probe_val: {op_probe_val}");
+    assert!(
+        !op_probe_val.to_string().contains("tokenization"),
+        "operator probe error without keys:read must not leak secret purpose: {op_probe_val}"
+    );
+
+    // 8. Per-connector credential purpose scoping:
+    //    - `connection_credential` & `connection_auth` succeed on postgres & sinks
+    //    - `backup_cert` succeeds on `mssql-bak` and is rejected on `postgres` and sinks
+    //    - `sink_credential` succeeds on sinks and is rejected on source connections
+    let mut created_secrets: std::collections::BTreeMap<&str, Uuid> =
+        std::collections::BTreeMap::new();
+    for purpose in [
+        "connection_credential",
+        "connection_auth",
+        "backup_cert",
+        "sink_credential",
+    ] {
         let (st, val) = send_json(
             &h.app,
             Method::POST,
@@ -1753,21 +1849,100 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
         .await;
         assert_eq!(st, StatusCode::CREATED, "purpose={purpose}: {val}");
         let sec: SecretRef = serde_json::from_value(val).expect("secret");
+        created_secrets.insert(purpose, sec.id);
+    }
+
+    for purpose in ["connection_credential", "connection_auth"] {
         let (st, created) = send_json(
             &h.app,
             Method::POST,
             "/api/connections",
             Some(&h.admin_token),
             Some(json!({
-                "name": format!("ok-conn-{purpose}"),
+                "name": format!("ok-pg-{purpose}"),
                 "kind": "postgres",
                 "config": {"host": "pg.example.com", "port": 5432, "database": "claims"},
-                "secret_id": sec.id
+                "secret_id": created_secrets[purpose]
             })),
         )
         .await;
-        assert_eq!(st, StatusCode::CREATED, "purpose={purpose}: {created}");
+        assert_eq!(st, StatusCode::CREATED, "pg purpose={purpose}: {created}");
     }
+
+    let (st, created) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "ok-bak-cert",
+            "kind": "mssql-bak",
+            "config": {"uri": "s3://synthetic-backups/clinical/"},
+            "secret_id": created_secrets["backup_cert"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "mssql-bak backup_cert: {created}");
+
+    let (st, created) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "ok-ch-sink-cred",
+            "kind": "clickhouse",
+            "config": {"endpoint": "https://ch.example.com:8443", "database": "analytics"},
+            "secret_id": created_secrets["sink_credential"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "clickhouse sink_credential: {created}"
+    );
+
+    // Mismatched cross-connector purposes are rejected with 422.
+    let (st, bad_pg) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "bad-pg-sink-cred",
+            "kind": "postgres",
+            "config": {"host": "pg.example.com", "port": 5432, "database": "claims"},
+            "secret_id": created_secrets["sink_credential"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "postgres must reject sink_credential: {bad_pg}"
+    );
+    assert!(bad_pg.to_string().contains("sink_credential"));
+
+    let (st, bad_ch) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "bad-ch-backup-cert",
+            "kind": "clickhouse",
+            "config": {"endpoint": "https://ch.example.com:8443", "database": "analytics"},
+            "secret_id": created_secrets["backup_cert"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "clickhouse must reject backup_cert: {bad_ch}"
+    );
+    assert!(bad_ch.to_string().contains("backup_cert"));
 }
 
 #[tokio::test]
@@ -2411,4 +2586,290 @@ async fn target_binding_blocks_alias_smuggling_and_detach_rebind_bypasses() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn live_connection_probes_preserve_worker_discovery_step_for_postgres_and_mssql_bak() {
+    use unbak_server::models::{LeaseProbeJobResponse, ProbeJob, ProbeStepResult};
+
+    let h = setup_with(|state| {
+        state.with_probe_long_poll_timeout(std::time::Duration::from_millis(60))
+    })
+    .await;
+
+    let cases = [
+        (
+            "postgres",
+            json!({
+                "host": "pg.synthetic.example",
+                "port": 5432,
+                "database": "claims"
+            }),
+            ProbeStepStatus::Warning,
+            "live PostgreSQL snapshot discovery is not yet enabled",
+        ),
+        (
+            "mssql-bak",
+            json!({ "uri": "s3://synthetic-backups/sample.bak" }),
+            ProbeStepStatus::Warning,
+            "cloud object-store URI discovery is not yet enabled",
+        ),
+        (
+            "mssql-bak",
+            json!({ "uri": "sample.bak" }),
+            ProbeStepStatus::Pass,
+            "Ready for local .bak snapshot discovery.",
+        ),
+    ];
+
+    for (kind, config, expected_status, expected_msg) in cases {
+        // 1) Partial timeout response (no worker leased) must preserve Worker discovery.
+        let (status, partial_val) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/connections/test",
+            Some(&h.operator_token),
+            Some(json!({ "kind": kind, "config": config })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "kind={kind}: {partial_val}");
+        let partial: ConnectionTestResponse =
+            serde_json::from_value(partial_val).expect("parse partial probe");
+        let partial_disc = partial
+            .steps
+            .iter()
+            .find(|s| s.name == "Worker discovery")
+            .unwrap_or_else(|| {
+                panic!(
+                    "partial probe for kind={kind} missing Worker discovery step: {:?}",
+                    partial.steps
+                )
+            });
+        assert_eq!(partial_disc.status, expected_status);
+        assert!(
+            partial_disc.message.contains(expected_msg),
+            "unexpected Worker discovery message for kind={kind}: {}",
+            partial_disc.message
+        );
+
+        // 2) Simulate a worker leasing the job, cloning lease.job.steps, appending stage 1 & 2,
+        //    and completing the probe -> completed response must also preserve Worker discovery.
+        let (lease_status, lease_val) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/worker/probes/lease",
+            Some(&h.operator_token),
+            Some(json!({ "worker_id": "worker-local-1", "lease_ttl_secs": 30 })),
+        )
+        .await;
+        assert_eq!(lease_status, StatusCode::OK, "{lease_val}");
+        let leased: LeaseProbeJobResponse =
+            serde_json::from_value(lease_val).expect("parse lease response");
+        let lease = leased.lease.expect("expected leased probe job");
+        assert!(
+            lease.job.steps.iter().any(|s| s.name == "Worker discovery"),
+            "enqueued job steps for kind={kind} must include Worker discovery"
+        );
+
+        let mut completed_steps = lease.job.steps.clone();
+        completed_steps.push(ProbeStepResult {
+            name: "TLS & Credentials".to_owned(),
+            status: ProbeStepStatus::Pass,
+            message: "Verified on worker".to_owned(),
+            hint: None,
+            latency_ms: Some(15),
+        });
+        completed_steps.push(ProbeStepResult {
+            name: "Read Access".to_owned(),
+            status: ProbeStepStatus::Pass,
+            message: "Read access verified".to_owned(),
+            hint: None,
+            latency_ms: Some(10),
+        });
+        let (comp_status, comp_val) = send_json(
+            &h.app,
+            Method::POST,
+            &format!("/api/worker/probes/{}/complete", lease.job.id),
+            Some(&h.operator_token),
+            Some(json!({
+                "worker_id": "worker-local-1",
+                "steps": completed_steps,
+                "total_latency_ms": 25
+            })),
+        )
+        .await;
+        assert_eq!(comp_status, StatusCode::OK, "{comp_val}");
+        let completed_job: ProbeJob =
+            serde_json::from_value(comp_val).expect("parse completed probe job");
+        let completed_res = completed_job
+            .result
+            .expect("completed job must carry ConnectionTestResponse");
+        let comp_disc = completed_res
+            .steps
+            .iter()
+            .find(|s| s.name == "Worker discovery")
+            .expect("completed probe must include Worker discovery step");
+        assert_eq!(comp_disc.status, expected_status);
+        assert!(comp_disc.message.contains(expected_msg));
+    }
+}
+
+#[tokio::test]
+async fn leased_probe_timeout_returns_lease_owner_and_intermediate_progress() {
+    use unbak_server::models::{LeaseProbeJobResponse, ProbeJob, ProbeJobStatus, ProbeStepResult};
+
+    let h = setup_with(|state| {
+        state.with_probe_long_poll_timeout(std::time::Duration::from_millis(200))
+    })
+    .await;
+
+    // Background worker task: leases the probe job immediately, reports intermediate stage 1
+    // progress, and holds the lease past the 200ms long-poll timeout.
+    let worker_app = h.app.clone();
+    let worker_token = h.operator_token.clone();
+    let worker_handle = tokio::spawn(async move {
+        // Poll briefly until the test endpoint enqueues the job.
+        let lease = loop {
+            let (st, val) = send_json(
+                &worker_app,
+                Method::POST,
+                "/api/worker/probes/lease",
+                Some(&worker_token),
+                Some(json!({ "worker_id": "worker-local-1", "lease_ttl_secs": 30 })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{val}");
+            let parsed: LeaseProbeJobResponse =
+                serde_json::from_value(val).expect("parse lease response");
+            if let Some(l) = parsed.lease {
+                break l;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        };
+
+        let mut progress_steps = lease.job.steps.clone();
+        progress_steps.push(ProbeStepResult {
+            name: "TLS & Credentials".to_owned(),
+            status: ProbeStepStatus::Pass,
+            message: "TLS 1.3 handshake and SCRAM-SHA-256 verified".to_owned(),
+            hint: None,
+            latency_ms: Some(45),
+        });
+        let (prog_st, prog_val) = send_json(
+            &worker_app,
+            Method::POST,
+            &format!("/api/worker/probes/{}/progress", lease.job.id),
+            Some(&worker_token),
+            Some(json!({
+                "worker_id": "worker-local-1",
+                "steps": progress_steps
+            })),
+        )
+        .await;
+        assert_eq!(prog_st, StatusCode::OK, "{prog_val}");
+        (lease.job.id, progress_steps)
+    });
+
+    // Run POST /api/connections/test; it will wait 200ms while worker holds the lease.
+    let (status, resp_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "postgres",
+            "config": {
+                "host": "pg.synthetic.example",
+                "port": 5432,
+                "database": "claims"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp_val}");
+    let (leased_job_id, mut final_steps) = worker_handle.await.expect("worker task");
+
+    let resp: ConnectionTestResponse =
+        serde_json::from_value(resp_val).expect("parse leased timeout response");
+    assert!(!resp.ok);
+    assert_eq!(resp.status, ProbeStepStatus::Warning);
+    assert_eq!(resp.job_id, Some(leased_job_id));
+    assert_eq!(
+        resp.worker_id.as_deref(),
+        Some("worker-local-1"),
+        "leased timeout must identify active worker_id"
+    );
+
+    let verification = resp
+        .steps
+        .iter()
+        .find(|s| s.name == "Worker verification")
+        .expect("Worker verification step");
+    assert!(
+        verification.message.contains("worker-local-1"),
+        "expected lease owner in message, got: {}",
+        verification.message
+    );
+    assert!(
+        !verification.message.contains("no active worker"),
+        "leased timeout must not claim no active worker leased the job: {}",
+        verification.message
+    );
+    // Intermediate TLS & Credentials step and Worker discovery step must both be preserved.
+    assert!(
+        resp.steps
+            .iter()
+            .any(|s| s.name == "TLS & Credentials" && s.status == ProbeStepStatus::Pass),
+        "expected intermediate TLS & Credentials step in {:?}",
+        resp.steps
+    );
+    assert!(
+        resp.steps
+            .iter()
+            .any(|s| s.name == "Worker discovery" && s.status == ProbeStepStatus::Warning),
+        "expected Worker discovery step in {:?}",
+        resp.steps
+    );
+
+    // Worker completes the job after timeout -> GET /api/probe-jobs/{job_id} reflects completion.
+    final_steps.push(ProbeStepResult {
+        name: "Read Access".to_owned(),
+        status: ProbeStepStatus::Pass,
+        message: "Verified SELECT 1 on PostgreSQL".to_owned(),
+        hint: None,
+        latency_ms: Some(12),
+    });
+    let (comp_st, comp_val) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/worker/probes/{leased_job_id}/complete"),
+        Some(&h.operator_token),
+        Some(json!({
+            "worker_id": "worker-local-1",
+            "steps": final_steps,
+            "total_latency_ms": 260
+        })),
+    )
+    .await;
+    assert_eq!(comp_st, StatusCode::OK, "{comp_val}");
+
+    let (get_st, get_val) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/probe-jobs/{leased_job_id}"),
+        Some(&h.operator_token),
+        None,
+    )
+    .await;
+    assert_eq!(get_st, StatusCode::OK, "{get_val}");
+    let job: ProbeJob = serde_json::from_value(get_val).expect("parse probe job");
+    assert_eq!(job.status, ProbeJobStatus::Completed);
+    let final_res = job.result.expect("final result");
+    assert_eq!(final_res.worker_id.as_deref(), Some("worker-local-1"));
+    assert!(
+        final_res
+            .steps
+            .iter()
+            .any(|s| s.name == "Read Access" && s.status == ProbeStepStatus::Pass)
+    );
 }

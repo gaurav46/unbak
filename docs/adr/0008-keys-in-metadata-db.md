@@ -36,3 +36,8 @@ remains 100% safe Rust and does **not** issue per-buffer `mlock` syscalls. Unwra
 is held in non-reallocating, zeroizing `unbak_core::SecretBytes` (`Zeroizing<Box<[u8]>>`) buffers;
 `unbak-worker` also enforces `#![forbid(unsafe_code)]` and runs no `mlockall` or `setrlimit`
 startup hook, so operators handle swap-off and core-dump limits at the container or OS level.
+
+`unbak-server` exposes `GET /api/keys/metadata` (gated on `keys:read` or `keys:manage`) to return
+`{ active_kek_id }` without exposing key bytes for active KEK discovery, and treats
+`CreateSecretRequest.kek_id` on `POST /api/keys` as optional so omitted, `null`, or blank values
+default to the server's active KEK ID.

@@ -35,6 +35,35 @@ const MAX_NOTE_BYTES = 1024;
 const LONG_RESOLUTION_NOTE_THRESHOLD = 140;
 type TriageTargetStatus = 'acknowledged' | 'resolved';
 
+interface SchemaChangeFilters {
+  searchTerm: string;
+  statusFilter: 'all' | SchemaChangeStatus;
+  severityFilter: 'all' | SchemaChangeSeverity;
+}
+
+function matchesSchemaChangeFilters(
+  change: SchemaChange,
+  filters: SchemaChangeFilters,
+  normalizedTerm: string,
+): boolean {
+  if (filters.statusFilter !== 'all' && change.status !== filters.statusFilter) return false;
+  if (filters.severityFilter !== 'all' && change.severity !== filters.severityFilter) return false;
+  if (!normalizedTerm) return true;
+  const haystack = [
+    `${change.schema_name}.${change.table_name}`,
+    change.column_name ?? '',
+    formatChangeKindLabel(change.change_kind),
+    change.previous_native_type ?? '',
+    change.new_native_type ?? '',
+    change.details,
+    change.resolution_note ?? '',
+    ...change.affected_policies.map((p) => `${p.policy_name} v${p.policy_version}`),
+  ]
+    .join(' ')
+    .toLowerCase();
+  return haystack.includes(normalizedTerm);
+}
+
 function utf8ByteLength(text: string): number {
   return new TextEncoder().encode(text).length;
 }
@@ -143,6 +172,8 @@ export function SchemaChangesPanel({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [bulkNote, setBulkNote] = useState('');
   const [bulkPendingStatus, setBulkPendingStatus] = useState<TriageTargetStatus | null>(null);
+  const [prunedSelectionNotice, setPrunedSelectionNotice] = useState<string | null>(null);
+  const [confirmBreakingBulk, setConfirmBreakingBulk] = useState(false);
 
   const selectAllRef = useRef<HTMLInputElement | null>(null);
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
@@ -194,48 +225,116 @@ export function SchemaChangesPanel({
   const hasActiveFilters =
     searchTerm.trim().length > 0 || statusFilter !== 'all' || severityFilter !== 'all';
 
-  const handleClearFilters = () => {
-    setSearchTerm('');
-    setStatusFilter('all');
-    setSeverityFilter('all');
-  };
-
   const filteredChanges = useMemo(() => {
     const term = searchTerm.trim().toLowerCase();
-    return allChanges.filter((c) => {
-      if (statusFilter !== 'all' && c.status !== statusFilter) return false;
-      if (severityFilter !== 'all' && c.severity !== severityFilter) return false;
-      if (!term) return true;
-      const haystack = [
-        `${c.schema_name}.${c.table_name}`,
-        c.column_name ?? '',
-        formatChangeKindLabel(c.change_kind),
-        c.previous_native_type ?? '',
-        c.new_native_type ?? '',
-        c.details,
-        c.resolution_note ?? '',
-        ...c.affected_policies.map((p) => `${p.policy_name} v${p.policy_version}`),
-      ]
-        .join(' ')
-        .toLowerCase();
-      return haystack.includes(term);
-    });
+    const filters: SchemaChangeFilters = { searchTerm, statusFilter, severityFilter };
+    return allChanges.filter((c) => matchesSchemaChangeFilters(c, filters, term));
   }, [allChanges, searchTerm, statusFilter, severityFilter]);
-
-  const triageableIds = useMemo(
-    () => new Set(allChanges.filter((c) => c.status !== 'resolved').map((c) => c.id)),
-    [allChanges],
-  );
-
-  const activeSelectedIds = useMemo(
-    () => Array.from(selectedIds).filter((id) => triageableIds.has(id)),
-    [selectedIds, triageableIds],
-  );
 
   const triageableFilteredChanges = useMemo(
     () => filteredChanges.filter((c) => c.status !== 'resolved'),
     [filteredChanges],
   );
+
+  const visibleTriageableIdSet = useMemo(
+    () => new Set(triageableFilteredChanges.map((c) => c.id)),
+    [triageableFilteredChanges],
+  );
+
+  const activeSelectedChanges = useMemo(
+    () => triageableFilteredChanges.filter((c) => selectedIds.has(c.id)),
+    [triageableFilteredChanges, selectedIds],
+  );
+
+  const activeSelectedIds = useMemo(
+    () => activeSelectedChanges.map((c) => c.id),
+    [activeSelectedChanges],
+  );
+
+  const eligibleAcknowledgeIds = useMemo(
+    () => activeSelectedChanges.filter((c) => c.status === 'unresolved').map((c) => c.id),
+    [activeSelectedChanges],
+  );
+
+  const selectedBreakingCount = useMemo(
+    () => activeSelectedChanges.filter((c) => c.severity === 'breaking').length,
+    [activeSelectedChanges],
+  );
+
+  const selectedAcknowledgedCount = useMemo(
+    () => activeSelectedChanges.filter((c) => c.status === 'acknowledged').length,
+    [activeSelectedChanges],
+  );
+
+  const selectedBlockingBreakingCount = useMemo(
+    () =>
+      activeSelectedChanges.filter((c) => c.severity === 'breaking' && c.status === 'unresolved')
+        .length,
+    [activeSelectedChanges],
+  );
+
+  const requiresBreakingConfirmation =
+    blockingPipelines.length > 0 && selectedBlockingBreakingCount > 0;
+
+  const selectionBreakdownParts = useMemo(() => {
+    const parts: string[] = [];
+    if (selectedBreakingCount > 0) {
+      parts.push(`${selectedBreakingCount} breaking`);
+    }
+    if (selectedAcknowledgedCount > 0) {
+      parts.push(`${selectedAcknowledgedCount} already acknowledged`);
+    }
+    return parts;
+  }, [selectedBreakingCount, selectedAcknowledgedCount]);
+
+  const applyFilterChange = (nextPatch: Partial<SchemaChangeFilters>) => {
+    const nextFilters: SchemaChangeFilters = {
+      searchTerm,
+      statusFilter,
+      severityFilter,
+      ...nextPatch,
+    };
+    const normalizedTerm = nextFilters.searchTerm.trim().toLowerCase();
+    const nextVisibleTriageableIds = new Set(
+      allChanges
+        .filter(
+          (c) =>
+            c.status !== 'resolved' && matchesSchemaChangeFilters(c, nextFilters, normalizedTerm),
+        )
+        .map((c) => c.id),
+    );
+    const retainedIds = activeSelectedIds.filter((id) => nextVisibleTriageableIds.has(id));
+    const removedCount = activeSelectedIds.length - retainedIds.length;
+
+    if (removedCount > 0) {
+      setSelectedIds(new Set(retainedIds));
+      setConfirmBreakingBulk(false);
+      if (retainedIds.length === 0) {
+        setBulkNote('');
+      }
+      const notice = `Cleared ${removedCount} hidden ${removedCount === 1 ? 'selection' : 'selections'} after updating filters.`;
+      setPrunedSelectionNotice(notice);
+      announce(notice);
+    } else if (selectedIds.size !== retainedIds.length) {
+      setSelectedIds(new Set(retainedIds));
+      if (retainedIds.length === 0) {
+        setBulkNote('');
+        setConfirmBreakingBulk(false);
+      }
+    }
+
+    if (nextPatch.searchTerm !== undefined) setSearchTerm(nextPatch.searchTerm);
+    if (nextPatch.statusFilter !== undefined) setStatusFilter(nextPatch.statusFilter);
+    if (nextPatch.severityFilter !== undefined) setSeverityFilter(nextPatch.severityFilter);
+  };
+
+  const handleClearFilters = () => {
+    applyFilterChange({
+      searchTerm: '',
+      statusFilter: 'all',
+      severityFilter: 'all',
+    });
+  };
 
   const allVisibleSelected =
     triageableFilteredChanges.length > 0 &&
@@ -251,36 +350,34 @@ export function SchemaChangesPanel({
   const isBulkPending = bulkPendingStatus !== null;
 
   const handleToggleSelectAll = () => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (allVisibleSelected) {
-        for (const change of triageableFilteredChanges) {
-          next.delete(change.id);
-        }
-      } else {
-        for (const change of triageableFilteredChanges) {
-          next.add(change.id);
-        }
-      }
-      return next;
-    });
+    setConfirmBreakingBulk(false);
+    if (allVisibleSelected) {
+      setSelectedIds(new Set());
+      setBulkNote('');
+    } else {
+      setSelectedIds(new Set(triageableFilteredChanges.map((c) => c.id)));
+    }
   };
 
   const handleToggleRowSelection = (changeId: string) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(changeId)) {
-        next.delete(changeId);
-      } else {
-        next.add(changeId);
-      }
-      return next;
-    });
+    setConfirmBreakingBulk(false);
+    const next = new Set(activeSelectedIds);
+    if (next.has(changeId)) {
+      next.delete(changeId);
+    } else if (visibleTriageableIdSet.has(changeId)) {
+      next.add(changeId);
+    }
+    setSelectedIds(next);
+    if (next.size === 0) {
+      setBulkNote('');
+    }
   };
 
   const handleClearSelection = () => {
     setSelectedIds(new Set());
     setBulkNote('');
+    setConfirmBreakingBulk(false);
+    setPrunedSelectionNotice(null);
   };
 
   const handleConfirmRowTriage = (change: SchemaChange, targetStatus: TriageTargetStatus) => {
@@ -328,8 +425,12 @@ export function SchemaChangesPanel({
   };
 
   const handleBulkTriage = async (targetStatus: TriageTargetStatus) => {
-    if (activeSelectedIds.length === 0 || isBulkPending) return;
+    const ids =
+      targetStatus === 'acknowledged' ? [...eligibleAcknowledgeIds] : [...activeSelectedIds];
+    if (ids.length === 0 || isBulkPending) return;
+    if (requiresBreakingConfirmation && !confirmBreakingBulk) return;
     setActionError(null);
+    setPrunedSelectionNotice(null);
 
     const trimmed = bulkNote.trim();
     if (trimmed && utf8ByteLength(trimmed) > MAX_NOTE_BYTES) {
@@ -337,7 +438,6 @@ export function SchemaChangesPanel({
       return;
     }
 
-    const ids = [...activeSelectedIds];
     const note = trimmed ? trimmed : null;
     setBulkPendingStatus(targetStatus);
 
@@ -380,6 +480,7 @@ export function SchemaChangesPanel({
       if (failedIds.length === 0) {
         setSelectedIds(new Set());
         setBulkNote('');
+        setConfirmBreakingBulk(false);
         announce(
           targetStatus === 'acknowledged'
             ? `Acknowledged ${succeededIds.length} schema ${succeededIds.length === 1 ? 'change' : 'changes'}`
@@ -387,6 +488,7 @@ export function SchemaChangesPanel({
         );
       } else {
         setSelectedIds(new Set(failedIds));
+        setConfirmBreakingBulk(false);
         const message =
           succeededIds.length > 0
             ? `${actionPast} ${succeededIds.length} of ${ids.length} schema changes; ${failedIds.length} failed (${firstError ?? 'request failed'}). Failed rows remain selected.`
@@ -501,7 +603,7 @@ export function SchemaChangesPanel({
               type="search"
               aria-label="Filter schema changes"
               value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
+              onChange={(e) => applyFilterChange({ searchTerm: e.target.value })}
               placeholder="Filter by table, column, policy, or detail…"
               className="w-full rounded-md pl-8 pr-3 py-1.5 text-sm"
             />
@@ -510,7 +612,9 @@ export function SchemaChangesPanel({
           <Select
             aria-label="Filter by status"
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value as 'all' | SchemaChangeStatus)}
+            onChange={(e) =>
+              applyFilterChange({ statusFilter: e.target.value as 'all' | SchemaChangeStatus })
+            }
             className="rounded-md px-2.5 py-1.5 text-xs font-medium"
           >
             <option value="all">All statuses</option>
@@ -522,7 +626,9 @@ export function SchemaChangesPanel({
           <Select
             aria-label="Filter by severity"
             value={severityFilter}
-            onChange={(e) => setSeverityFilter(e.target.value as 'all' | SchemaChangeSeverity)}
+            onChange={(e) =>
+              applyFilterChange({ severityFilter: e.target.value as 'all' | SchemaChangeSeverity })
+            }
             className="rounded-md px-2.5 py-1.5 text-xs font-medium"
           >
             <option value="all">All severities</option>
@@ -541,6 +647,24 @@ export function SchemaChangesPanel({
           )}
         </div>
 
+        {prunedSelectionNotice && (
+          <div
+            data-testid="pruned-selection-notice"
+            className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-xs text-slate-700 flex items-center justify-between gap-3"
+          >
+            <span>{prunedSelectionNotice}</span>
+            <button
+              type="button"
+              aria-label="Dismiss selection notice"
+              onClick={() => setPrunedSelectionNotice(null)}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900 transition-colors cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {actionError && (
           <div
             role="alert"
@@ -553,60 +677,108 @@ export function SchemaChangesPanel({
 
       {/* Inline Bulk Action Bar */}
       {canAuthorPolicies && activeSelectedIds.length > 0 && (
-        <div
-          data-testid="bulk-triage-bar"
-          className="border-b border-indigo-200 bg-indigo-50 px-5 py-2.5 flex flex-wrap items-center justify-between gap-3"
-        >
-          <div className="flex flex-wrap items-center gap-3 min-w-0 flex-1">
-            <span className="text-xs font-semibold text-indigo-900 whitespace-nowrap">
-              {activeSelectedIds.length} selected
-            </span>
-            <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
-              <TextInput
-                type="text"
-                aria-label="Bulk triage note"
-                value={bulkNote}
+        <div data-testid="bulk-triage-bar" className="border-b border-indigo-200 bg-indigo-50">
+          {/* Top Band: Selection Summary, Note Input, and Bulk Actions */}
+          <div className="px-5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3 min-w-0 flex-1">
+              <div className="text-xs whitespace-nowrap">
+                <span className="font-semibold text-indigo-900">
+                  {activeSelectedIds.length} visible selected
+                </span>
+                {selectionBreakdownParts.length > 0 && (
+                  <span className="ml-1.5 text-slate-600">
+                    ({selectionBreakdownParts.join(' · ')})
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+                <TextInput
+                  type="text"
+                  aria-label="Bulk triage note"
+                  value={bulkNote}
+                  disabled={isBulkPending}
+                  onChange={(e) => setBulkNote(e.target.value)}
+                  placeholder="Optional triage note for selected changes…"
+                  className="w-full sm:w-64 rounded-md px-3 py-1.5 text-xs"
+                />
+                <span className="text-[11px] text-slate-600 whitespace-nowrap">
+                  Blank keeps existing notes · No PHI · max 1,024 bytes
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <ActionButton
+                tone="outlined-primary"
+                pending={bulkPendingStatus === 'acknowledged'}
+                pendingLabel="Acknowledging…"
+                disabled={
+                  isBulkPending ||
+                  eligibleAcknowledgeIds.length === 0 ||
+                  (requiresBreakingConfirmation && !confirmBreakingBulk)
+                }
+                disabledReason={
+                  eligibleAcknowledgeIds.length === 0
+                    ? 'All selected changes are already acknowledged.'
+                    : requiresBreakingConfirmation && !confirmBreakingBulk
+                      ? 'Confirm breaking triage before submitting updates that affect blocked pipeline drift gates.'
+                      : undefined
+                }
+                onClick={() => void handleBulkTriage('acknowledged')}
+                className="rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
+              >
+                {`Acknowledge (${eligibleAcknowledgeIds.length})`}
+              </ActionButton>
+              <ActionButton
+                tone="primary"
+                pending={bulkPendingStatus === 'resolved'}
+                pendingLabel="Resolving…"
+                disabled={isBulkPending || (requiresBreakingConfirmation && !confirmBreakingBulk)}
+                disabledReason={
+                  requiresBreakingConfirmation && !confirmBreakingBulk
+                    ? 'Confirm breaking triage before submitting updates that affect blocked pipeline drift gates.'
+                    : undefined
+                }
+                onClick={() => void handleBulkTriage('resolved')}
+                className="rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
+              >
+                {`Mark Resolved (${activeSelectedIds.length})`}
+              </ActionButton>
+              <OutlinedButton
+                tone="neutral"
                 disabled={isBulkPending}
-                onChange={(e) => setBulkNote(e.target.value)}
-                placeholder="Optional triage note for selected changes…"
-                className="w-full sm:w-72 rounded-md px-3 py-1.5 text-xs"
-              />
-              <span className="text-[11px] text-slate-600 whitespace-nowrap">
-                No PHI · max 1,024 bytes
-              </span>
+                onClick={handleClearSelection}
+                className="rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap"
+              >
+                Clear
+              </OutlinedButton>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <ActionButton
-              tone="outlined-primary"
-              pending={bulkPendingStatus === 'acknowledged'}
-              pendingLabel="Acknowledging…"
-              disabled={isBulkPending}
-              onClick={() => void handleBulkTriage('acknowledged')}
-              className="rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
+          {/* Bottom Band: Integrated Rose-Tinted Drift-Gate Guard Strip */}
+          {requiresBreakingConfirmation && (
+            <div
+              data-testid="bulk-breaking-gate-guard"
+              className="border-t border-rose-200 bg-rose-50 px-5 py-2 flex flex-wrap items-center justify-between gap-3 text-xs"
             >
-              Acknowledge Selected
-            </ActionButton>
-            <ActionButton
-              tone="primary"
-              pending={bulkPendingStatus === 'resolved'}
-              pendingLabel="Resolving…"
-              disabled={isBulkPending}
-              onClick={() => void handleBulkTriage('resolved')}
-              className="rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
-            >
-              Mark Resolved
-            </ActionButton>
-            <OutlinedButton
-              tone="neutral"
-              disabled={isBulkPending}
-              onClick={handleClearSelection}
-              className="rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap"
-            >
-              Clear
-            </OutlinedButton>
-          </div>
+              <div className="flex items-center gap-2 font-medium text-rose-900">
+                <ShieldAlert className="h-3.5 w-3.5 text-rose-700 shrink-0" aria-hidden="true" />
+                <span>
+                  {selectedBlockingBreakingCount} selected breaking{' '}
+                  {selectedBlockingBreakingCount === 1 ? 'change affects' : 'changes affect'}{' '}
+                  blocked pipeline drift gates
+                </span>
+              </div>
+              <label className="inline-flex items-center gap-2 font-semibold text-rose-900 cursor-pointer select-none">
+                <Checkbox
+                  checked={confirmBreakingBulk}
+                  disabled={isBulkPending}
+                  onChange={(e) => setConfirmBreakingBulk(e.target.checked)}
+                />
+                <span>Confirm breaking triage</span>
+              </label>
+            </div>
+          )}
         </div>
       )}
 

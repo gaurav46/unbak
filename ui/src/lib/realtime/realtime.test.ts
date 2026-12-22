@@ -1016,4 +1016,30 @@ describe('canUserReceiveEvent RBAC parity', () => {
     );
     expect(targets.map((t) => t.filter.queryKey)).toContainEqual(['auth', 'tokens']);
   });
+
+  it('gates notification realtime events on notifications:manage and resolves channel/delivery invalidations', () => {
+    const notifKinds = [
+      'notification_channel_created',
+      'notification_channel_updated',
+      'notification_channel_deleted',
+      'notification_delivery_recorded',
+    ] as const;
+
+    const notifManagerPerms: Permission[] = ['notifications:manage'];
+
+    for (const kind of notifKinds) {
+      const ev = makeEvent({ kind, screen: 'security', resource_kind: 'notification_channel' });
+      expect(canUserReceiveEvent(viewerPerms, ev)).toBe(false);
+      expect(canUserReceiveEvent(approverPerms, ev)).toBe(false);
+      expect(canUserReceiveEvent(adminPerms, ev)).toBe(false);
+      expect(canUserReceiveEvent(notifManagerPerms, ev)).toBe(true);
+
+      const keys = resolveRealtimeInvalidations(ev).map((t) => t.filter.queryKey);
+      expect(keys).toContainEqual(['notifications', 'deliveries']);
+      expect(keys).toContainEqual(['audit']);
+      if (kind !== 'notification_delivery_recorded') {
+        expect(keys).toContainEqual(['notifications', 'channels']);
+      }
+    }
+  });
 });

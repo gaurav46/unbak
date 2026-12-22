@@ -875,3 +875,116 @@ async fn worker_refuses_to_unwrap_non_credential_wrapped_secret_purposes() {
         "worker must never make outbound requests when secret purpose is disallowed"
     );
 }
+
+#[tokio::test]
+async fn worker_probes_enforce_default_deny_private_and_loopback_policies_with_classified_hints() {
+    let kek: Arc<dyn KekProvider> = Arc::new(MemoryKekProvider::new());
+    let strict_runtime =
+        WorkerProbeRuntime::new(Some(Arc::clone(&kek)), ProbePolicy::strict(), None, 4);
+
+    // 1. Default-deny blocks RFC 1918 private networks with deployment-neutral private-network hint.
+    let pg_private_lease = make_lease(
+        ProbeJobTargetKind::Connection,
+        "postgres",
+        json!({"host": "10.20.4.15", "port": 5432, "database": "claims"}),
+        None,
+        None,
+        None,
+    );
+    let pg_private_resp =
+        execute_probe_job("worker-ssrf-test", &pg_private_lease, &strict_runtime).await;
+    assert!(!pg_private_resp.ok);
+    assert_eq!(pg_private_resp.status, ProbeStepStatus::Fatal);
+    let pg_private_hint = pg_private_resp.steps[2]
+        .hint
+        .as_deref()
+        .expect("private-network block must include hint");
+    assert!(
+        pg_private_hint.contains("--probe-allow-private-networks")
+            && pg_private_hint.contains("--allow-private-probe-networks")
+            && pg_private_hint.contains("probes.allowPrivateNetworks=true")
+            && pg_private_hint.to_ascii_lowercase().contains("compose"),
+        "unexpected worker private-network hint: {pg_private_hint}"
+    );
+
+    // 2. Default-deny blocks loopback on ClickHouse with deployment-neutral loopback hint.
+    let ch_loopback_lease = make_lease(
+        ProbeJobTargetKind::Sink,
+        "clickhouse",
+        json!({"endpoint": "http://127.0.0.1:8123", "database": "clinical"}),
+        None,
+        None,
+        None,
+    );
+    let ch_loopback_resp =
+        execute_probe_job("worker-ssrf-test", &ch_loopback_lease, &strict_runtime).await;
+    assert!(!ch_loopback_resp.ok);
+    assert_eq!(ch_loopback_resp.status, ProbeStepStatus::Fatal);
+    let ch_loopback_hint = ch_loopback_resp.steps[2]
+        .hint
+        .as_deref()
+        .expect("loopback block must include hint");
+    assert!(
+        ch_loopback_hint.contains("--probe-allow-loopback")
+            && ch_loopback_hint.contains("--allow-loopback-probes")
+            && ch_loopback_hint.to_ascii_lowercase().contains("compose")
+            && ch_loopback_hint.to_ascii_lowercase().contains("helm")
+            && !ch_loopback_hint.contains("--probe-allow-private-networks"),
+        "unexpected worker loopback hint: {ch_loopback_hint}"
+    );
+
+    // 3. Private-network opt-in still blocks loopback and cloud metadata.
+    let private_runtime = WorkerProbeRuntime::new(
+        Some(Arc::clone(&kek)),
+        ProbePolicy {
+            allow_private_networks: true,
+            allow_loopback: false,
+        },
+        None,
+        4,
+    );
+    let ch_loopback_under_private =
+        execute_probe_job("worker-ssrf-test", &ch_loopback_lease, &private_runtime).await;
+    assert!(!ch_loopback_under_private.ok);
+    assert!(
+        ch_loopback_under_private.steps[2]
+            .message
+            .contains("blocked by SSRF policy")
+    );
+
+    // 4. Loopback opt-in allows 127.0.0.1 while still unconditionally blocking 169.254.169.254.
+    let loopback_runtime = WorkerProbeRuntime::new(
+        Some(Arc::clone(&kek)),
+        ProbePolicy {
+            allow_private_networks: false,
+            allow_loopback: true,
+        },
+        None,
+        4,
+    );
+    let ch_metadata_lease = make_lease(
+        ProbeJobTargetKind::Sink,
+        "clickhouse",
+        json!({"endpoint": "http://169.254.169.254:80", "database": "clinical"}),
+        None,
+        None,
+        None,
+    );
+    let ch_metadata_resp =
+        execute_probe_job("worker-ssrf-test", &ch_metadata_lease, &loopback_runtime).await;
+    assert!(!ch_metadata_resp.ok);
+    assert_eq!(ch_metadata_resp.status, ProbeStepStatus::Fatal);
+    assert!(
+        ch_metadata_resp.steps[2]
+            .message
+            .contains("blocked by SSRF policy")
+    );
+    let metadata_hint = ch_metadata_resp.steps[2]
+        .hint
+        .as_deref()
+        .expect("always-blocked rejection must include hint");
+    assert!(
+        !metadata_hint.contains("--"),
+        "always-blocked hint must not suggest CLI flags: {metadata_hint}"
+    );
+}

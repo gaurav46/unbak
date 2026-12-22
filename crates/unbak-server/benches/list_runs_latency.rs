@@ -90,6 +90,7 @@ async fn setup_bench_pipeline(store: &InMemoryStore) -> (AuthUser, Pipeline) {
     let tables = vec![PolicyTableRule {
         schema_name: "dbo".to_owned(),
         table_name: "events".to_owned(),
+        mode: unbak_server::models::TableMode::DeIdentify,
         entity_type: None,
         entity_key_column: None,
         columns: vec![PolicyColumnRule {
@@ -106,7 +107,10 @@ async fn setup_bench_pipeline(store: &InMemoryStore) -> (AuthUser, Pipeline) {
             &steward,
             policy.id,
             CreatePolicyVersionRequest {
-                definition: PolicyDefinition { tables },
+                definition: PolicyDefinition {
+                    tables,
+                    subsetting: None,
+                },
             },
         )
         .await
@@ -228,7 +232,7 @@ async fn run_benchmark() {
         })
         .await
         .expect("warmup");
-    assert_eq!(warm.len(), 50);
+    assert_eq!(warm.runs.len(), 50);
 
     let iterations = 50u32;
     let t_unfiltered = Instant::now();
@@ -245,10 +249,10 @@ async fn run_benchmark() {
                 .await
                 .expect("list_runs unfiltered"),
         );
-        assert_eq!(page.len(), 50);
-        assert_eq!(page[0].partitions.len(), 256);
-        assert_eq!(page[0].partitions_total, 256);
-        assert_eq!(page[0].partitions_completed, 256);
+        assert_eq!(page.runs.len(), 50);
+        assert_eq!(page.runs[0].partitions.len(), 256);
+        assert_eq!(page.runs[0].partitions_total, 256);
+        assert_eq!(page.runs[0].partitions_completed, 256);
         if with_parts_bytes == 0 {
             with_parts_bytes = serde_json::to_vec(&page).expect("serialize full").len();
         }
@@ -269,10 +273,10 @@ async fn run_benchmark() {
                 .await
                 .expect("list_runs include_partitions=false"),
         );
-        assert_eq!(page.len(), 50);
-        assert!(page.iter().all(|r| r.partitions.is_empty()));
-        assert_eq!(page[0].partitions_total, 256);
-        assert_eq!(page[0].partitions_completed, 256);
+        assert_eq!(page.runs.len(), 50);
+        assert!(page.runs.iter().all(|r| r.partitions.is_empty()));
+        assert_eq!(page.runs[0].partitions_total, 256);
+        assert_eq!(page.runs[0].partitions_completed, 256);
         if without_parts_bytes == 0 {
             without_parts_bytes = serde_json::to_vec(&page).expect("serialize slim").len();
         }
@@ -292,8 +296,8 @@ async fn run_benchmark() {
                 .await
                 .expect("list_runs pipeline"),
         );
-        assert_eq!(page.len(), 50);
-        assert_eq!(page[0].partitions.len(), 256);
+        assert_eq!(page.runs.len(), 50);
+        assert_eq!(page.runs[0].partitions.len(), 256);
     }
     let pipeline_elapsed = t_pipeline.elapsed();
 

@@ -644,6 +644,7 @@ const SECRET_MEMBER_TOKEN = mockId(ID.secret, 2);
 const SECRET_S3_CLINICAL = mockId(ID.secret, 3);
 export const SECRET_PG_CLAIMS = mockId(ID.secret, 4);
 export const SECRET_CLICKHOUSE_INGEST = mockId(ID.secret, 5);
+export const SECRET_PAGERDUTY_WEBHOOK = mockId(ID.secret, 6);
 
 function initialSecrets(): SecretRef[] {
   const adminId = mockUserByUsername('casey.admin').id;
@@ -658,6 +659,7 @@ function initialSecrets(): SecretRef[] {
       created_by: adminId,
       created_at: '2026-11-01T09:15:00Z',
       rotated_at: null,
+      used_by: [],
     },
     {
       id: SECRET_MEMBER_TOKEN,
@@ -669,6 +671,7 @@ function initialSecrets(): SecretRef[] {
       created_by: adminId,
       created_at: '2026-11-01T09:20:00Z',
       rotated_at: '2026-11-28T14:00:00Z',
+      used_by: [],
     },
     {
       id: SECRET_S3_CLINICAL,
@@ -680,6 +683,7 @@ function initialSecrets(): SecretRef[] {
       created_by: adminId,
       created_at: '2026-11-02T09:45:00Z',
       rotated_at: null,
+      used_by: [],
     },
     {
       id: SECRET_PG_CLAIMS,
@@ -691,6 +695,7 @@ function initialSecrets(): SecretRef[] {
       created_by: adminId,
       created_at: '2026-11-02T09:50:00Z',
       rotated_at: null,
+      used_by: [],
     },
     {
       id: SECRET_CLICKHOUSE_INGEST,
@@ -702,6 +707,19 @@ function initialSecrets(): SecretRef[] {
       created_by: adminId,
       created_at: '2026-11-03T09:00:00Z',
       rotated_at: null,
+      used_by: [],
+    },
+    {
+      id: SECRET_PAGERDUTY_WEBHOOK,
+      name: 'pagerduty-hmac-secret',
+      purpose: 'webhook_signing',
+      kek_id: 'kek-primary-2026',
+      algorithm: 'AES-256-GCM',
+      version: 1,
+      created_by: adminId,
+      created_at: '2026-11-04T10:15:00Z',
+      rotated_at: null,
+      used_by: [],
     },
   ];
 }
@@ -713,7 +731,7 @@ function initialConnections(): Connection[] {
       name: 'clinical-backups-s3',
       kind: 'mssql-bak',
       config: { uri: 's3://synthetic-backups/mssql/clinical/' },
-      secret_id: null,
+      secret_id: SECRET_S3_CLINICAL,
       created_by: OPERATOR,
       created_at: '2026-11-02T10:00:00Z',
     },
@@ -1076,6 +1094,23 @@ export interface MockState {
   auditCount: number;
 }
 
+export function recommendedV1Action(label: ClassificationLabel): string {
+  switch (label) {
+    case 'secret':
+    case 'free_text_possible_phi':
+      return 'drop';
+    case 'phi.direct':
+    case 'pii':
+      return 'tokenize_or_fake';
+    case 'phi.quasi':
+      return 'generalize_or_date_shift';
+    case 'confidential':
+      return 'review';
+    case 'public':
+      return 'keep';
+  }
+}
+
 function buildSuggestions(
   snapshotId: string,
   catalog: MockCatalog,
@@ -1096,6 +1131,7 @@ function buildSuggestions(
       table_ref: seed.table,
       column_name: seed.column,
       suggested_label: seed.label,
+      recommended_action: recommendedV1Action(seed.label),
       detector: seed.detector,
       score: seed.score,
       match_rate: seed.matchRate,
@@ -1355,6 +1391,30 @@ export function validatePolicyDefinition(
           }
         }
       }
+    }
+  }
+
+  if (definition.subsetting) {
+    const sub = definition.subsetting;
+    if (
+      !Number.isInteger(sub.sample_percent) ||
+      sub.sample_percent < 1 ||
+      sub.sample_percent > 100
+    ) {
+      return `subsetting sample_percent must be between 1 and 100 (got ${sub.sample_percent})`;
+    }
+    if (!sub.seed_ref.trim()) {
+      return 'subsetting seed_ref must be non-empty';
+    }
+    const targetKey = `${sub.target_schema}.${sub.target_table}`;
+    const targetRule = definition.tables.find(
+      (t) => t.schema_name === sub.target_schema && t.table_name === sub.target_table,
+    );
+    if (!targetRule) {
+      return `subsetting target table \`${targetKey}\` must be selected in the policy`;
+    }
+    if ((targetRule.mode ?? 'de_identify') === 'truncate') {
+      return `subsetting target table \`${targetKey}\` cannot use \`truncate\` mode`;
     }
   }
   return null;
@@ -1874,7 +1934,7 @@ export function createInitialMockState(): MockState {
       pipeline_ids: [],
       environments: ['prod-analytics'],
       enabled: true,
-      secret_id: seededSecrets[0]?.id ?? null,
+      secret_id: SECRET_PAGERDUTY_WEBHOOK,
       created_at: '2026-12-02T11:30:00Z',
       updated_at: '2026-12-02T11:30:00Z',
     },

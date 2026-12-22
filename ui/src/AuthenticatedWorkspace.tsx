@@ -657,8 +657,22 @@ function AuthenticatedWorkspaceContent({
             <PolicyEditorScreen
               selectedPolicyId={route.params.policyId ?? null}
               selectedTable={route.params.table ?? null}
+              initialPanel={route.params.panel ?? null}
               onSelectPolicy={handleSelectPolicy}
               onSelectTable={handleSelectPolicyTable}
+              onConsumePanel={() => {
+                if (!route.params.panel) return;
+                commitRoute(
+                  {
+                    screen: 'policies',
+                    params: {
+                      ...(route.params.policyId ? { policyId: route.params.policyId } : {}),
+                      ...(route.params.table ? { table: route.params.table } : {}),
+                    },
+                  },
+                  { replace: true },
+                );
+              }}
               onRegisterDirtyGuard={registerDirtyGuard}
               onRequestNavigation={requestNavigation}
               onOpenKeys={() => handleSelectScreen('keys')}

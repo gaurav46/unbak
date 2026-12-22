@@ -4,6 +4,7 @@ import type { ScreenId } from './screenMeta';
 export type AccessTab = 'users' | 'roles';
 export type CatalogView = 'tree' | 'changes';
 export type ClassificationTab = 'queue' | 'rules';
+export type PolicyPanel = 'recommendations';
 export type SecurityTab = 'audit' | 'pqc' | 'notifications';
 
 const MAX_ROUTE_PARAM_LENGTH = 256;
@@ -21,6 +22,7 @@ interface RouteParams {
   roleId?: string;
   tab?: AccessTab | ClassificationTab | SecurityTab;
   view?: CatalogView;
+  panel?: PolicyPanel;
 }
 
 export interface AppRoute {
@@ -58,7 +60,7 @@ const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]>
   connections: ['connectionId'],
   catalog: ['connectionId', 'snapshotId', 'table', 'view'],
   classifications: ['tab', 'connectionId', 'snapshotId', 'table', 'column'],
-  policies: ['policyId', 'table'],
+  policies: ['policyId', 'table', 'panel'],
   approvals: ['policyId', 'versionId'],
   pipelines: ['runId', 'pipelineId', 'policyId'],
   keys: [],
@@ -84,6 +86,7 @@ const VALID_ACCESS_TABS = new Set<AccessTab>(['users', 'roles']);
 const VALID_CLASSIFICATION_TABS = new Set<ClassificationTab>(['queue', 'rules']);
 const VALID_SECURITY_TABS = new Set<SecurityTab>(['audit', 'pqc', 'notifications']);
 const VALID_CATALOG_VIEWS = new Set<CatalogView>(['tree', 'changes']);
+const VALID_POLICY_PANELS = new Set<PolicyPanel>(['recommendations']);
 
 export function isScreenId(value: string): value is ScreenId {
   return VALID_SCREENS.has(value as ScreenId);
@@ -148,6 +151,10 @@ export function parseRoute(
     } else if (key === 'view') {
       if (VALID_CATALOG_VIEWS.has(raw as CatalogView)) {
         params.view = raw as CatalogView;
+      }
+    } else if (key === 'panel') {
+      if (VALID_POLICY_PANELS.has(raw as PolicyPanel)) {
+        params.panel = raw as PolicyPanel;
       }
     } else {
       params[key] = raw;
@@ -376,6 +383,16 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
     case 'security':
       if (event.kind === 'pqc_keys_rotated' || event.resource_kind === 'pqc_key') {
         return { screen: 'security', params: { tab: 'pqc' } };
+      }
+      if (
+        event.kind === 'notification_channel_created' ||
+        event.kind === 'notification_channel_updated' ||
+        event.kind === 'notification_channel_deleted' ||
+        event.kind === 'notification_delivery_recorded' ||
+        event.resource_kind === 'notification_channel' ||
+        event.resource_kind === 'notification_delivery'
+      ) {
+        return { screen: 'security', params: { tab: 'notifications' } };
       }
       return { screen: 'security', params: {} };
 

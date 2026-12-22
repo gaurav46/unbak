@@ -364,11 +364,13 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
 
     // 6. Verify lower-env governance guards fail identically on source-postgres catalog!
     let draft_policy = PolicySpec {
+        subsetting: None,
         id: "pg-lower-env".to_owned(),
         version: 1,
         state: PolicyState::Draft,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: patients_meta.id.clone(),
             columns: vec![ColumnPolicy::new("zip_code", ColumnRule::Keep)],
             row_rules: vec![],
@@ -382,11 +384,13 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
     ));
 
     let unsafe_keep_policy = PolicySpec {
+        subsetting: None,
         id: "pg-lower-env".to_owned(),
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: patients_meta.id.clone(),
             columns: vec![ColumnPolicy::new("ssn", ColumnRule::Keep)],
             row_rules: vec![],
@@ -406,12 +410,14 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
     // 7. Compile approved LowerEnv de-id policy covering both `public.patients` and
     //    `public.encounters` (all 4 de-id techniques + entity bindings for patient & member!).
     let approved_policy = PolicySpec {
+        subsetting: None,
         id: "pg-lower-env-safe-harbor".to_owned(),
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![
             TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
                 table: patients_meta.id.clone(),
                 columns: vec![
                     ColumnPolicy::new(
@@ -501,6 +507,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                 extra_entity_keys: BTreeMap::from([(EntityType::Member, "member_id".to_owned())]),
             },
             TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
                 table: encounters_meta.id.clone(),
                 columns: vec![
                     ColumnPolicy::new("encounter_id", ColumnRule::Keep),
@@ -945,11 +952,13 @@ async fn predicate_pushdown_enforces_exclude_when_and_direct_filters_at_sql_laye
         ("first_name".to_owned(), ClassificationLabel::Public),
     ]);
     let policy = PolicySpec {
+        subsetting: None,
         id: "exclude-canaries".to_owned(),
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::ProdAnalytics,
         tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
             table: patients_meta.id.clone(),
             columns: vec![
                 ColumnPolicy::new("patient_id", ColumnRule::Keep),

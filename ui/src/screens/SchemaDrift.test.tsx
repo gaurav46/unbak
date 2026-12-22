@@ -197,7 +197,7 @@ describe('Schema drift ledger UI', () => {
     await user.click(zipCheckbox);
 
     const bulkBar = screen.getByTestId('bulk-triage-bar');
-    expect(bulkBar).toHaveTextContent('2 selected');
+    expect(bulkBar).toHaveTextContent('2 visible selected');
 
     // Simulate a partial failure where the second resolve call fails.
     let callCount = 0;
@@ -215,7 +215,7 @@ describe('Schema drift ledger UI', () => {
     );
 
     await user.type(within(bulkBar).getByLabelText(/bulk triage note/i), 'Bulk verified v2');
-    await user.click(within(bulkBar).getByRole('button', { name: /^mark resolved$/i }));
+    await user.click(within(bulkBar).getByRole('button', { name: /^mark resolved \(2\)$/i }));
 
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent(/1 of 2 schema changes; 1 failed/i);
@@ -223,7 +223,7 @@ describe('Schema drift ledger UI', () => {
 
     // Succeeded row (legacy_mrn) is now resolved & unchecked; failed row (zip_code) stays selected.
     await waitFor(() => {
-      expect(screen.getByTestId('bulk-triage-bar')).toHaveTextContent('1 selected');
+      expect(screen.getByTestId('bulk-triage-bar')).toHaveTextContent('1 visible selected');
     });
     expect(screen.getByLabelText(/select dbo\.patients legacy_mrn/i)).toBeDisabled();
     expect(screen.getByLabelText(/select dbo\.patients zip_code/i)).toBeChecked();
@@ -232,7 +232,7 @@ describe('Schema drift ledger UI', () => {
     server.resetHandlers();
     await user.click(
       within(screen.getByTestId('bulk-triage-bar')).getByRole('button', {
-        name: /acknowledge selected/i,
+        name: /^acknowledge \(1\)$/i,
       }),
     );
 
@@ -277,7 +277,7 @@ describe('Schema drift ledger UI', () => {
     expect(screen.getByTestId('blocked-pipelines-disclosure')).toBeInTheDocument();
 
     await user.click(screen.getByLabelText(/select dbo\.patients legacy_mrn/i));
-    expect(screen.getByTestId('bulk-triage-bar')).toHaveTextContent('1 selected');
+    expect(screen.getByTestId('bulk-triage-bar')).toHaveTextContent('1 visible selected');
 
     const pronounsRow = screen.getByText('preferred_pronouns').closest('tr')!;
     await user.click(within(pronounsRow).getByRole('button', { name: /^acknowledge$/i }));
@@ -347,5 +347,211 @@ describe('Schema drift ledger UI', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(
       /blocked by drift_policy=block_breaking/i,
     );
+  });
+
+  it('prunes hidden breaking selections on filter change, preserves drafted note on partial prune, and resolves only visible rows', async () => {
+    const resolvedIds: string[] = [];
+    server.use(
+      http.post(`${API_BASE}/schema-changes/:id/resolve`, ({ params }) => {
+        resolvedIds.push(String(params.id));
+        return undefined;
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText('legacy_mrn')).toBeInTheDocument();
+
+    // Select all 4 triageable rows (2 breaking unresolved, 1 non-breaking unresolved, 1 non-breaking acknowledged).
+    const selectAll = screen.getByLabelText(/select all schema changes/i);
+    await user.click(selectAll);
+    const bulkBar = screen.getByTestId('bulk-triage-bar');
+    expect(bulkBar).toHaveTextContent('4 visible selected');
+    expect(bulkBar).toHaveTextContent('(2 breaking · 1 already acknowledged)');
+    expect(within(bulkBar).getByRole('button', { name: /^acknowledge \(3\)$/i })).toBeEnabled();
+    expect(within(bulkBar).getByRole('button', { name: /^mark resolved \(4\)$/i })).toBeEnabled();
+
+    // Draft a bulk note before filtering.
+    const bulkNoteInput = within(bulkBar).getByLabelText(/bulk triage note/i);
+    await user.type(bulkNoteInput, 'Reviewed non-breaking additions');
+
+    // Filter to Non-breaking: hidden breaking rows are immediately pruned and announced, while drafted note persists.
+    await user.selectOptions(screen.getByLabelText(/filter by severity/i), 'non_breaking');
+    const notice = screen.getByTestId('pruned-selection-notice');
+    expect(notice).toHaveTextContent(/cleared 2 hidden selections after updating filters/i);
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /cleared 2 hidden selections after updating filters/i,
+    );
+    expect(screen.getByTestId('bulk-triage-bar')).toHaveTextContent('2 visible selected');
+    expect(
+      within(screen.getByTestId('bulk-triage-bar')).getByLabelText(/bulk triage note/i),
+    ).toHaveValue('Reviewed non-breaking additions');
+
+    // Dismiss the inline notice.
+    await user.click(within(notice).getByRole('button', { name: /dismiss selection notice/i }));
+    expect(screen.queryByTestId('pruned-selection-notice')).not.toBeInTheDocument();
+
+    // Submit Mark Resolved (2): only the 2 visible non-breaking rows are submitted; hidden breaking rows stay unresolved.
+    await user.click(
+      within(screen.getByTestId('bulk-triage-bar')).getByRole('button', {
+        name: /^mark resolved \(2\)$/i,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('bulk-triage-bar')).not.toBeInTheDocument();
+    });
+    expect(resolvedIds).toHaveLength(2);
+
+    // Clear filters and verify the 2 breaking rows remain unresolved.
+    await user.click(screen.getByRole('button', { name: /clear filters/i }));
+    const legacyRow = (await screen.findByText('legacy_mrn')).closest('tr')!;
+    const zipRow = screen.getByText('zip_code').closest('tr')!;
+    expect(within(legacyRow).getByText('Unresolved')).toBeInTheDocument();
+    expect(within(zipRow).getByText('Unresolved')).toBeInTheDocument();
+  });
+
+  it('hides bulk-triage-bar and clears note when filtering to an empty result set, and unchecking Select All leaves zero rows selected', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText('legacy_mrn')).toBeInTheDocument();
+
+    // Select all rows and draft a note.
+    await user.click(screen.getByLabelText(/select all schema changes/i));
+    await user.type(
+      within(screen.getByTestId('bulk-triage-bar')).getByLabelText(/bulk triage note/i),
+      'Temporary draft',
+    );
+
+    // Filter to a non-matching search term: bulk-triage-bar hides and draft note clears.
+    await user.type(screen.getByLabelText(/filter schema changes/i), 'no-match-xyz');
+    expect(screen.getByText(/no schema changes match the current filters/i)).toBeInTheDocument();
+    expect(screen.queryByTestId('bulk-triage-bar')).not.toBeInTheDocument();
+
+    // Clear filters, re-select a row, verify drafted note was cleared.
+    await user.click(screen.getAllByRole('button', { name: /clear filters/i })[0]!);
+    await user.click(screen.getByLabelText(/select all schema changes/i));
+    expect(
+      within(screen.getByTestId('bulk-triage-bar')).getByLabelText(/bulk triage note/i),
+    ).toHaveValue('');
+
+    // Filter to Non-breaking, then uncheck Select All: zero rows remain selected and bulk bar hides.
+    await user.selectOptions(screen.getByLabelText(/filter by severity/i), 'non_breaking');
+    expect(screen.getByTestId('bulk-triage-bar')).toHaveTextContent('2 visible selected');
+    await user.click(screen.getByLabelText(/select all schema changes/i));
+    expect(screen.queryByTestId('bulk-triage-bar')).not.toBeInTheDocument();
+
+    // Clear filters and verify zero checkboxes are checked.
+    await user.click(screen.getByRole('button', { name: /clear filters/i }));
+    expect(screen.queryByTestId('bulk-triage-bar')).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/select dbo\.patients legacy_mrn/i)).not.toBeChecked();
+    expect(screen.getByLabelText(/select dbo\.patients zip_code/i)).not.toBeChecked();
+  });
+
+  it('skips already acknowledged rows during bulk Acknowledge, disables when zero unresolved rows are selected, and preserves existing notes', async () => {
+    const submittedIds: string[] = [];
+    server.use(
+      http.post(`${API_BASE}/schema-changes/:id/resolve`, ({ params }) => {
+        submittedIds.push(String(params.id));
+        return undefined;
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText('telehealth_url')).toBeInTheDocument();
+
+    // Selecting only the already-acknowledged row disables Acknowledge (0).
+    await user.click(screen.getByLabelText(/select dbo\.encounters telehealth_url/i));
+    const bulkBar = screen.getByTestId('bulk-triage-bar');
+    expect(bulkBar).toHaveTextContent('Blank keeps existing notes');
+    expect(within(bulkBar).getByRole('button', { name: /^acknowledge \(0\)$/i })).toBeDisabled();
+    expect(within(bulkBar).getByRole('button', { name: /^mark resolved \(1\)$/i })).toBeEnabled();
+
+    // Also select an unresolved row (preferred_pronouns) and bulk acknowledge with blank note.
+    await user.click(screen.getByLabelText(/select dbo\.patients preferred_pronouns/i));
+    const ackButton = within(screen.getByTestId('bulk-triage-bar')).getByRole('button', {
+      name: /^acknowledge \(1\)$/i,
+    });
+    expect(ackButton).toBeEnabled();
+    await user.click(ackButton);
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('bulk-triage-bar')).not.toBeInTheDocument();
+    });
+    // Only the 1 unresolved row was submitted; already-acknowledged telehealth_url was skipped and kept its note.
+    expect(submittedIds).toHaveLength(1);
+    const ackRow = screen.getByText('telehealth_url').closest('tr')!;
+    expect(
+      within(ackRow).getByText('Non-PHI routing URL excluded by deny-by-default policy.'),
+    ).toBeInTheDocument();
+  });
+
+  it('requires inline confirmation before bulk triaging visible breaking rows that block a pipeline drift gate', async () => {
+    const submittedIds: string[] = [];
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-800c-000000000301',
+            name: 'clinical-lowerenv-to-clickhouse',
+            connection_id: CONN_CLINICAL,
+            policy_id: POLICY_CLINICAL,
+            policy_version: 2,
+            sink_id: SINK_CLICKHOUSE,
+            target_mode: 'raw',
+            drift_policy: 'block_breaking',
+            schedule_cron: null,
+            schedule_enabled: false,
+            next_run_at: null,
+            last_scheduled_at: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-11-19T09:00:00Z',
+          },
+        ]),
+      ),
+      http.post(`${API_BASE}/schema-changes/:id/resolve`, ({ params }) => {
+        submittedIds.push(String(params.id));
+        return undefined;
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByTestId('blocking-pipelines-pill')).toBeInTheDocument();
+
+    // Select all rows (includes 2 unresolved breaking rows).
+    await user.click(screen.getByLabelText(/select all schema changes/i));
+
+    const guard = screen.getByTestId('bulk-breaking-gate-guard');
+    expect(guard).toHaveTextContent(
+      /2 selected breaking changes affect blocked pipeline drift gates/i,
+    );
+
+    const bulkBar = screen.getByTestId('bulk-triage-bar');
+    const ackBtn = within(bulkBar).getByRole('button', { name: /^acknowledge \(3\)$/i });
+    const resolveBtn = within(bulkBar).getByRole('button', { name: /^mark resolved \(4\)$/i });
+    expect(ackBtn).toBeDisabled();
+    expect(resolveBtn).toBeDisabled();
+    expect(submittedIds).toHaveLength(0);
+
+    // Check inline confirmation checkbox: bulk actions become enabled and submit when clicked.
+    await user.click(within(guard).getByLabelText(/confirm breaking triage/i));
+    expect(ackBtn).toBeEnabled();
+    expect(resolveBtn).toBeEnabled();
+
+    await user.click(resolveBtn);
+    await waitFor(() => {
+      expect(screen.queryByTestId('bulk-triage-bar')).not.toBeInTheDocument();
+    });
+    expect(submittedIds).toHaveLength(4);
   });
 });
