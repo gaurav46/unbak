@@ -1105,6 +1105,13 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/keys/{id}",
+        json!({
+            "patch": op("updateKey", "keys", "Update an envelope-encrypted secret's name, KEK, or credential material in place (keys:manage)", true, json!([id_param.clone()]), Some(req_body("UpdateSecretRequest")), "200", ref_schema("SecretRef")),
+            "delete": op("deleteKey", "keys", "Delete an unreferenced secret (keys:manage; returns 409 Conflict if referenced)", true, json!([id_param.clone()]), None, "200", ref_schema("DeleteSecretResponse"))
+        }),
+    );
+    add(
         "/api/keys/{id}/rotate",
         json!({ "post": op("rotateKey", "keys", "Rotate an envelope-encrypted secret version/KEK (keys:manage)", true, json!([id_param]), Some(req_body("RotateSecretRequest")), "200", ref_schema("SecretRef")) }),
     );
@@ -1832,10 +1839,22 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "SecretUsageRef",
+        json!({
+            "type": "object",
+            "required": ["resource_kind", "resource_id", "resource_name"],
+            "properties": {
+                "resource_kind": { "type": "string" },
+                "resource_id": { "type": "string", "format": "uuid" },
+                "resource_name": { "type": "string" }
+            }
+        }),
+    );
+    add(
         "SecretRef",
         json!({
             "type": "object",
-            "required": ["id", "name", "purpose", "kek_id", "algorithm", "version", "created_at"],
+            "required": ["id", "name", "purpose", "kek_id", "algorithm", "version", "created_at", "used_by"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "name": { "type": "string" },
@@ -1845,7 +1864,8 @@ fn build_schemas() -> Value {
                 "version": { "type": "integer", "minimum": 1 },
                 "created_by": { "type": ["string", "null"], "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
-                "rotated_at": { "type": ["string", "null"], "format": "date-time" }
+                "rotated_at": { "type": ["string", "null"], "format": "date-time" },
+                "used_by": { "type": "array", "items": ref_schema("SecretUsageRef") }
             }
         }),
     );
@@ -1871,6 +1891,30 @@ fn build_schemas() -> Value {
                 "ciphertext_hex": { "type": ["string", "null"] },
                 "wrapped_dek_hex": { "type": ["string", "null"] },
                 "pqc_encrypted_secret": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "UpdateSecretRequest",
+        json!({
+            "type": "object",
+            "required": ["reason"],
+            "properties": {
+                "name": { "type": ["string", "null"] },
+                "kek_id": { "type": ["string", "null"] },
+                "pqc_encrypted_secret": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] },
+                "reason": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "DeleteSecretResponse",
+        json!({
+            "type": "object",
+            "required": ["secret_id", "deleted"],
+            "properties": {
+                "secret_id": { "type": "string", "format": "uuid" },
+                "deleted": { "type": "boolean" }
             }
         }),
     );
@@ -3397,6 +3441,8 @@ fn build_schemas() -> Value {
                 "role_updated",
                 "role_deleted",
                 "key_created",
+                "key_updated",
+                "key_deleted",
                 "key_rotated",
                 "pqc_keys_rotated"
             ]

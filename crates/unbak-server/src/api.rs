@@ -43,8 +43,8 @@ use crate::models::{
     CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
     CreateSinkRequest, CreateUserRequest, DeleteClassificationRulePackResponse,
     DeleteConnectionResponse, DeleteNotificationChannelResponse, DeletePipelineResponse,
-    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
-    DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest,
+    DeleteRoleResponse, DeleteSecretResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob,
+    DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest,
     HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest, KeyMetadataResponse,
     LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
     LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LineageEdge, LoginRequest,
@@ -59,8 +59,8 @@ use crate::models::{
     SinkRecord, SourceSnapshot, StartRunRequest, TestConnectionRequest, TestSinkRequest,
     UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
     UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSinkRequest,
-    UpdateUserRequest, UpsertDocRequest, UserProfile,
+    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, replay_notification_delivery, send_test_notification,
@@ -600,6 +600,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/worker/probes/{job_id}/fail", post(fail_probe_job))
         .route("/api/keys", get(list_keys).post(create_key))
         .route("/api/keys/metadata", get(get_key_metadata))
+        .route("/api/keys/{id}", patch(update_key).delete(delete_key))
         .route("/api/keys/{id}/rotate", post(rotate_key))
         .route("/api/lake/{sink}/duckdb.sql", get(get_lake_duckdb_views))
         .route("/api/audit", get(list_audit))
@@ -3164,6 +3165,55 @@ async fn create_key(
         EventSeverity::Success,
     );
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_key(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(secret_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateSecretRequest>,
+) -> Result<Json<SecretRef>> {
+    user.require_permission(Permission::KeysManage)?;
+    let updated = state.store.update_secret(&user, secret_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::KeyUpdated,
+        "secret",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated envelope key \"{}\" (v{})",
+            user.profile.username, updated.name, updated.version
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
+async fn delete_key(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(secret_id): ApiPath<Uuid>,
+) -> Result<Json<DeleteSecretResponse>> {
+    user.require_permission(Permission::KeysManage)?;
+    let deleted = state.store.delete_secret(&user, secret_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::KeyDeleted,
+        "secret",
+        secret_id.to_string(),
+        None,
+        format!(
+            "{} deleted envelope key {}",
+            user.profile.username, secret_id
+        ),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(deleted))
 }
 
 async fn rotate_key(

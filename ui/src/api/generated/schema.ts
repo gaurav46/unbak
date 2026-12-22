@@ -486,6 +486,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/keys/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete an unreferenced secret (keys:manage; returns 409 Conflict if referenced) */
+        delete: operations["deleteKey"];
+        options?: never;
+        head?: never;
+        /** Update an envelope-encrypted secret's name, KEK, or credential material in place (keys:manage) */
+        patch: operations["updateKey"];
+        trace?: never;
+    };
     "/api/keys/{id}/rotate": {
         parameters: {
             query?: never;
@@ -2044,6 +2062,11 @@ export interface components {
             /** Format: uuid */
             role_id: string;
         };
+        DeleteSecretResponse: {
+            deleted: boolean;
+            /** Format: uuid */
+            secret_id: string;
+        };
         DeleteSinkResponse: {
             deleted: boolean;
             /** Format: uuid */
@@ -2523,7 +2546,7 @@ export interface components {
             summary: string;
         };
         /** @enum {string} */
-        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "discovery_job_updated" | "probe_job_updated" | "schema_drift_detected" | "catalog_doc_updated" | "classification_reviewed" | "classification_rule_pack_created" | "classification_rule_pack_updated" | "classification_rule_pack_deleted" | "sample_unmasked" | "policy_created" | "policy_updated" | "policy_archived" | "policy_restored" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "pipeline_updated" | "pipeline_deleted" | "run_started" | "run_updated" | "run_committed" | "run_failed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_rotated" | "pqc_keys_rotated";
+        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "discovery_job_updated" | "probe_job_updated" | "schema_drift_detected" | "catalog_doc_updated" | "classification_reviewed" | "classification_rule_pack_created" | "classification_rule_pack_updated" | "classification_rule_pack_deleted" | "sample_unmasked" | "policy_created" | "policy_updated" | "policy_archived" | "policy_restored" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "pipeline_updated" | "pipeline_deleted" | "run_started" | "run_updated" | "run_committed" | "run_failed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_updated" | "key_deleted" | "key_rotated" | "pqc_keys_rotated";
         RealtimeEventRouteContext: {
             column?: string | null;
             /** Format: uuid */
@@ -2724,7 +2747,14 @@ export interface components {
             purpose: string;
             /** Format: date-time */
             rotated_at?: string | null;
+            used_by: components["schemas"]["SecretUsageRef"][];
             version: number;
+        };
+        SecretUsageRef: {
+            /** Format: uuid */
+            resource_id: string;
+            resource_kind: string;
+            resource_name: string;
         };
         SinkRecord: {
             config: unknown;
@@ -2844,6 +2874,12 @@ export interface components {
             description?: string | null;
             display_name?: string | null;
             permissions?: components["schemas"]["Permission"][] | null;
+        };
+        UpdateSecretRequest: {
+            kek_id?: string | null;
+            name?: string | null;
+            pqc_encrypted_secret?: components["schemas"]["PqcEncryptedEnvelope"] | null;
+            reason: string;
         };
         UpdateSinkRequest: {
             config?: unknown;
@@ -5500,6 +5536,160 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["KeyMetadataResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    deleteKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteSecretResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    updateKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateSecretRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretRef"];
                 };
             };
             /** @description Unauthorized */

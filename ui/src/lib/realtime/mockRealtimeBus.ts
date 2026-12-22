@@ -55,6 +55,8 @@ export function canUserReceiveEvent(
     case 'sample_unmasked':
       return hasAny('audit:read', 'samples:unmask');
     case 'key_created':
+    case 'key_updated':
+    case 'key_deleted':
     case 'key_rotated':
       return hasAny('keys:read', 'keys:manage', 'audit:read');
     case 'user_created':

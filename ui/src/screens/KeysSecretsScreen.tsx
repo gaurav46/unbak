@@ -1,10 +1,19 @@
 import { useCallback, useRef, useState, type FormEvent } from 'react';
-import { AlertTriangle, KeyRound, Plus, RefreshCw, ShieldAlert } from 'lucide-react';
+import {
+  AlertTriangle,
+  KeyRound,
+  Pencil,
+  Plus,
+  RefreshCw,
+  ShieldAlert,
+  Trash2,
+} from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { useKeys, useRotateKey } from '../api/hooks';
+import { useDeleteKey, useKeys, useRotateKey } from '../api/hooks';
 import type { SecretRef } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
 import { CreateSecretDialog, type SecretPurposeValue } from '../components/CreateSecretDialog';
+import { EditSecretDialog, formatUsageChipLabel } from '../components/EditSecretDialog';
 import { EmptyState } from '../components/EmptyState';
 import { ActionButton, OutlinedButton, TextInput } from '../components/FormControls';
 import { LiveStatusRegion } from '../components/LiveStatusRegion';
@@ -35,20 +44,37 @@ export function KeysSecretsScreen() {
 
   const keysQuery = useKeys(canReadKeys);
   const rotateKey = useRotateKey();
+  const deleteKey = useDeleteKey();
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createDefaultPurpose, setCreateDefaultPurpose] =
     useState<SecretPurposeValue>('tokenization');
 
+  const [editingSecret, setEditingSecret] = useState<SecretRef | null>(null);
+
   const [rotatingSecret, setRotatingSecret] = useState<SecretRef | null>(null);
   const [rotateKekId, setRotateKekId] = useState('');
   const [rotateReason, setRotateReason] = useState('');
   const [rotateError, setRotateError] = useState<string | null>(null);
+
+  const [deletingSecret, setDeletingSecret] = useState<SecretRef | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const rotateKekInputRef = useRef<HTMLInputElement | null>(null);
+  const deleteCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const closeEditModal = useCallback(() => {
+    setEditingSecret(null);
+  }, []);
 
   const closeRotateModal = useCallback(() => {
     setRotatingSecret(null);
+  }, []);
+
+  const closeDeleteModal = useCallback(() => {
+    setDeletingSecret(null);
+    setDeleteError(null);
   }, []);
 
   const openRotateModal = (secret: SecretRef) => {
@@ -56,6 +82,11 @@ export function KeysSecretsScreen() {
     setRotateKekId(secret.kek_id);
     setRotateReason('');
     setRotateError(null);
+  };
+
+  const openDeleteModal = (secret: SecretRef) => {
+    setDeletingSecret(secret);
+    setDeleteError(null);
   };
 
   const handleRotateSubmit = (event: FormEvent<HTMLFormElement>) => {
@@ -86,6 +117,20 @@ export function KeysSecretsScreen() {
     );
   };
 
+  const handleDeleteConfirm = () => {
+    if (!deletingSecret) return;
+    if ((deletingSecret.used_by ?? []).length > 0) return;
+    setDeleteError(null);
+    const targetName = deletingSecret.name;
+    deleteKey.mutate(deletingSecret.id, {
+      onSuccess: () => {
+        setStatusMessage(`Deleted "${targetName}" and recorded a signed audit event.`);
+        setDeletingSecret(null);
+      },
+      onError: (err) => setDeleteError(errorMessage(err)),
+    });
+  };
+
   const secrets = [...(keysQuery.data ?? [])].sort((a, b) => a.name.localeCompare(b.name));
 
   return (
@@ -113,7 +158,8 @@ export function KeysSecretsScreen() {
         <div>
           {!canManageKeys && (
             <PermissionNotice title="Read-only key view" badge="View only" className="mb-6">
-              Creating and rotating envelope-encrypted keys requires the Admin role.
+              Creating, editing, rotating, and deleting envelope-encrypted keys requires the Admin
+              role.
             </PermissionNotice>
           )}
 
@@ -190,74 +236,118 @@ export function KeysSecretsScreen() {
                 <table className="min-w-full text-left text-xs">
                   <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-200">
                     <tr>
-                      <th scope="col" className="px-4 py-2.5">
+                      <th scope="col" className="pl-4 pr-2 py-2.5 whitespace-nowrap">
                         Name
                       </th>
-                      <th scope="col" className="px-4 py-2.5">
+                      <th scope="col" className="px-2 py-2.5 whitespace-nowrap">
                         Purpose
                       </th>
-                      <th scope="col" className="px-4 py-2.5">
+                      <th scope="col" className="px-2 py-2.5 whitespace-nowrap">
                         KEK ID
                       </th>
-                      <th scope="col" className="px-4 py-2.5">
+                      <th scope="col" className="px-2 py-2.5 whitespace-nowrap">
                         Algorithm
                       </th>
-                      <th scope="col" className="px-4 py-2.5">
-                        Version
+                      <th scope="col" className="px-2 py-2.5 whitespace-nowrap">
+                        Ver
                       </th>
-                      <th scope="col" className="px-4 py-2.5">
+                      <th scope="col" className="px-2 py-2.5 whitespace-nowrap">
                         Created
                       </th>
-                      <th scope="col" className="px-4 py-2.5">
+                      <th scope="col" className="px-2 py-2.5 whitespace-nowrap">
                         Last Rotated
                       </th>
-                      <th scope="col" className="px-4 py-2.5 text-right">
+                      <th scope="col" className="px-2 py-2.5 whitespace-nowrap">
+                        Used By
+                      </th>
+                      <th scope="col" className="pl-2 pr-4 py-2.5 text-right whitespace-nowrap">
                         Actions
                       </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {secrets.map((secret) => (
-                      <tr key={secret.id} className="hover:bg-slate-50/70">
-                        <td className="px-4 py-3 font-mono font-semibold text-slate-900">
-                          {secret.name}
-                        </td>
-                        <td className="px-4 py-3">
-                          <span
-                            className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium ${purposeBadgeClass(secret.purpose)}`}
-                          >
-                            {secret.purpose}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3 font-mono text-slate-700 whitespace-nowrap">
-                          {secret.kek_id}
-                        </td>
-                        <td className="px-4 py-3 font-mono text-slate-600 whitespace-nowrap">
-                          {secret.algorithm}
-                        </td>
-                        <td className="px-4 py-3 font-mono font-semibold text-slate-800">
-                          v{secret.version}
-                        </td>
-                        <td className="px-4 py-3 text-slate-600 whitespace-nowrap">
-                          {formatTimestamp(secret.created_at)}
-                        </td>
-                        <td className="px-4 py-3 text-slate-600 whitespace-nowrap">
-                          {secret.rotated_at ? formatTimestamp(secret.rotated_at) : '—'}
-                        </td>
-                        <td className="px-4 py-3 text-right">
-                          <OutlinedButton
-                            disabled={!canManageKeys}
-                            disabledReason="Rotating keys requires the Admin role."
-                            onClick={() => openRotateModal(secret)}
-                            aria-label={`Rotate key ${secret.name}`}
-                            className="inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-semibold whitespace-nowrap"
-                          >
-                            <RefreshCw className="h-3 w-3" aria-hidden="true" />
-                            Rotate
-                          </OutlinedButton>
-                        </td>
-                      </tr>
-                    ))}
+                    {secrets.map((secret) => {
+                      const usedBy = secret.used_by ?? [];
+                      return (
+                        <tr key={secret.id} className="hover:bg-slate-50/70">
+                          <td className="pl-4 pr-2 py-3 font-mono font-semibold text-slate-900 whitespace-nowrap">
+                            {secret.name}
+                          </td>
+                          <td className="px-2 py-3 whitespace-nowrap">
+                            <span
+                              className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium ${purposeBadgeClass(secret.purpose)}`}
+                            >
+                              {secret.purpose}
+                            </span>
+                          </td>
+                          <td className="px-2 py-3 font-mono text-[11px] text-slate-700 whitespace-nowrap">
+                            {secret.kek_id}
+                          </td>
+                          <td className="px-2 py-3 font-mono text-[11px] text-slate-600 whitespace-nowrap">
+                            {secret.algorithm}
+                          </td>
+                          <td className="px-2 py-3 font-mono font-semibold text-slate-800 whitespace-nowrap">
+                            v{secret.version}
+                          </td>
+                          <td className="px-2 py-3 text-[11px] leading-tight text-slate-600">
+                            {formatTimestamp(secret.created_at)}
+                          </td>
+                          <td className="px-2 py-3 text-[11px] leading-tight text-slate-600">
+                            {secret.rotated_at ? formatTimestamp(secret.rotated_at) : '—'}
+                          </td>
+                          <td className="px-2 py-3">
+                            {usedBy.length === 0 ? (
+                              <span className="text-slate-400">Unused</span>
+                            ) : (
+                              <div className="flex flex-wrap gap-1">
+                                {usedBy.map((usage) => (
+                                  <span
+                                    key={`${usage.resource_kind}:${usage.resource_id}`}
+                                    className="inline-flex rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 whitespace-nowrap"
+                                  >
+                                    {formatUsageChipLabel(usage)}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+                          <td className="pl-2 pr-4 py-3 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center justify-end gap-1">
+                              <OutlinedButton
+                                disabled={!canManageKeys}
+                                disabledReason="Editing keys and secrets requires the Admin role."
+                                onClick={() => setEditingSecret(secret)}
+                                aria-label={`Edit secret ${secret.name}`}
+                                className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-semibold whitespace-nowrap"
+                              >
+                                <Pencil className="h-3 w-3" aria-hidden="true" />
+                                Edit
+                              </OutlinedButton>
+                              <OutlinedButton
+                                disabled={!canManageKeys}
+                                disabledReason="Rotating keys requires the Admin role."
+                                onClick={() => openRotateModal(secret)}
+                                aria-label={`Rotate key ${secret.name}`}
+                                className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-semibold whitespace-nowrap"
+                              >
+                                <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                                Rotate
+                              </OutlinedButton>
+                              <OutlinedButton
+                                disabled={!canManageKeys}
+                                disabledReason="Deleting keys and secrets requires the Admin role."
+                                onClick={() => openDeleteModal(secret)}
+                                aria-label={`Delete secret ${secret.name}`}
+                                className="inline-flex items-center gap-1 rounded-full border-rose-200! px-2 py-1 text-[11px] font-semibold text-rose-700! hover:bg-rose-50! whitespace-nowrap"
+                              >
+                                <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                Delete
+                              </OutlinedButton>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </ScrollableRegion>
@@ -273,6 +363,19 @@ export function KeysSecretsScreen() {
               setCreateOpen(false);
               setStatusMessage(
                 `Created "${created.name}" (${created.purpose}, v${created.version}).`,
+              );
+            }}
+          />
+
+          <EditSecretDialog
+            secret={editingSecret}
+            onClose={closeEditModal}
+            onUpdated={(updated, valueUpdated) => {
+              setEditingSecret(null);
+              setStatusMessage(
+                valueUpdated
+                  ? `Updated "${updated.name}" to v${updated.version} with a newly encrypted secret value.`
+                  : `Updated "${updated.name}" metadata.`,
               );
             }}
           />
@@ -317,6 +420,30 @@ export function KeysSecretsScreen() {
                           : 'Rotating increments the key version and re-wraps the DEK under the specified KEK ID. This action is recorded in the signed audit log.'}
                       </p>
                     </div>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700">
+                    {(rotatingSecret.used_by ?? []).length === 0 ? (
+                      <p className="text-slate-600">
+                        No connections or sinks currently reference this secret.
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <p className="font-medium text-slate-800">
+                          Dependent resources ({(rotatingSecret.used_by ?? []).length})
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {(rotatingSecret.used_by ?? []).map((usage) => (
+                            <span
+                              key={`${usage.resource_kind}:${usage.resource_id}`}
+                              className="inline-flex rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-[11px] font-medium text-slate-700"
+                            >
+                              {formatUsageChipLabel(usage)}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <div>
@@ -381,6 +508,95 @@ export function KeysSecretsScreen() {
                     </ActionButton>
                   </div>
                 </form>
+              </>
+            )}
+          </ModalDialog>
+
+          <ModalDialog
+            open={deletingSecret !== null}
+            onClose={closeDeleteModal}
+            labelledBy="delete-secret-dialog-title"
+            initialFocusRef={deleteCancelBtnRef}
+            preventClose={deleteKey.isPending}
+          >
+            {deletingSecret && (
+              <>
+                <div className="border-b border-slate-200 px-5 py-3.5">
+                  <h3
+                    id="delete-secret-dialog-title"
+                    className="text-sm font-semibold text-slate-900"
+                  >
+                    Delete Secret: <span className="font-mono">{deletingSecret.name}</span>
+                  </h3>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    Current version v{deletingSecret.version} · Purpose: {deletingSecret.purpose}
+                  </p>
+                </div>
+
+                <div className="space-y-4 px-5 py-4">
+                  {(deletingSecret.used_by ?? []).length > 0 ? (
+                    <div className="flex items-start gap-2.5 rounded-lg border border-rose-300 bg-rose-50 p-3 text-xs text-rose-900">
+                      <AlertTriangle
+                        className="h-4 w-4 text-rose-700 shrink-0 mt-0.5"
+                        aria-hidden="true"
+                      />
+                      <div className="space-y-2">
+                        <p className="font-semibold">
+                          Cannot delete secret while referenced by active resources
+                        </p>
+                        <p>
+                          Detach or reassign this secret on the following connections and sinks
+                          before deleting it:
+                        </p>
+                        <ul className="list-disc pl-4 space-y-1 font-medium">
+                          {(deletingSecret.used_by ?? []).map((usage) => (
+                            <li key={`${usage.resource_kind}:${usage.resource_id}`}>
+                              {formatUsageChipLabel(usage)}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
+                      <p className="font-semibold">Confirm permanent deletion</p>
+                      <p className="mt-1">
+                        This secret is not referenced by any connection or sink. Deleting it removes
+                        its envelope-encrypted material and records a signed{' '}
+                        <code className="font-mono">key.delete</code> audit entry.
+                      </p>
+                    </div>
+                  )}
+
+                  {deleteError && (
+                    <div role="alert" className="text-xs text-rose-700">
+                      {deleteError}
+                    </div>
+                  )}
+
+                  <div className="flex justify-end gap-2 pt-1">
+                    <OutlinedButton
+                      ref={deleteCancelBtnRef}
+                      disabled={deleteKey.isPending}
+                      onClick={closeDeleteModal}
+                      className="rounded-full px-3.5 py-1.5 text-xs font-medium hover:bg-slate-100"
+                    >
+                      {(deletingSecret.used_by ?? []).length > 0 ? 'Close' : 'Cancel'}
+                    </OutlinedButton>
+                    {(deletingSecret.used_by ?? []).length === 0 && (
+                      <ActionButton
+                        type="button"
+                        tone="danger"
+                        pending={deleteKey.isPending}
+                        pendingLabel="Deleting…"
+                        onClick={handleDeleteConfirm}
+                        className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                      >
+                        Delete Secret
+                      </ActionButton>
+                    )}
+                  </div>
+                </div>
               </>
             )}
           </ModalDialog>

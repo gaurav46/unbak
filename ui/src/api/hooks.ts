@@ -54,6 +54,7 @@ import type {
   UpdatePipelineScheduleRequest,
   UpdatePolicyRequest,
   UpdateRoleRequest,
+  UpdateSecretRequest,
   UpdateSinkRequest,
   UpdateUserRequest,
 } from './types';
@@ -1029,6 +1030,29 @@ export function useCreateKey() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreateSecretRequest) => apiCall('post', '/keys', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['keys'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useUpdateKey() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ secretId, body }: { secretId: string; body: UpdateSecretRequest }) =>
+      apiCall('patch', '/keys/{id}', { path: { id: secretId }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['keys'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useDeleteKey() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (secretId: string) => apiCall('delete', '/keys/{id}', { path: { id: secretId } }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['keys'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
