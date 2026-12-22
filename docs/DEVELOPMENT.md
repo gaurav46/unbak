@@ -309,9 +309,12 @@ is on <http://localhost:5173> (for remote hosts, use HTTPS or forward the port w
 `ssh -L 5173:localhost:5173 <host>` and open <http://localhost:5173>, since browsers disable
 `crypto.subtle` on non-localhost HTTP).
 
-The server keeps its state in memory, so a restart logs the worker out and the worker exits. After
-changing Rust code, or when the worker has stopped, rebuild and restart the app services, which
-also mints a fresh token:
+The server keeps its sessions in memory, so restarting `unbak-server` (or letting the 12-hour
+session expire) invalidates the static `--token-file` staged for `unbak-worker`. Because
+`unbak-worker` catches control-plane transport and HTTP errors in its poll loop and retries with
+bounded backoff capped at 5 seconds, it stays running and logs repeated transient warnings instead
+of exiting. After changing Rust code, restarting `unbak-server`, or seeing repeated auth warnings,
+rebuild and recreate the app services so `worker-secrets` mints a fresh token:
 
 ```bash
 docker compose -f deploy/docker-compose.yml --profile app --profile ui up -d --force-recreate unbak-build unbak-server worker-secrets unbak-worker
