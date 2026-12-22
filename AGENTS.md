@@ -81,6 +81,7 @@ npm ci
 npm run gen:api:check
 npm run format:check   # auto-format locally with: npm run format
 npm run lint
+npm run check:unused
 npm run typecheck
 npm test
 npm run build

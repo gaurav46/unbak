@@ -56,7 +56,7 @@ The hooks run fast staged checks on `pre-commit` (`cargo fmt` for workspace and 
    [AGENTS.md](AGENTS.md#checks-before-every-pr) and
    [docs/ci.md#pre-pr-verification-commands](docs/ci.md#pre-pr-verification-commands) (Rust
    fmt/clippy/test/doc, fuzz fmt/clippy, `cargo deny`, UI checks including `npm run format:check`,
-   lint, typecheck, unit tests, build, and Playwright E2E, Helm render verification, workflow policy
+   lint, `npm run check:unused`, typecheck, unit tests, build, and Playwright E2E, Helm render verification, workflow policy
    checks, deck build, and offline `lychee` link checks).
 
 5. **Sign off every commit** (Developer Certificate of Origin, below): `git commit -s`.
