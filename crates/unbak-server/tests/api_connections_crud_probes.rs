@@ -2966,7 +2966,7 @@ async fn credential_keys_endpoint_and_probe_secret_lookup_match_list_keys() {
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED, "{cred_val}");
+    assert_eq!(st, StatusCode::CREATED, "create credential secret failed");
     let cred_secret: SecretRef = serde_json::from_value(cred_val).expect("cred secret");
 
     let (st, tok_val) = send_json(
@@ -2980,7 +2980,7 @@ async fn credential_keys_endpoint_and_probe_secret_lookup_match_list_keys() {
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED, "{tok_val}");
+    assert_eq!(st, StatusCode::CREATED, "create tokenization secret failed");
     let tok_secret: SecretRef = serde_json::from_value(tok_val).expect("tok secret");
 
     // Attach cred_secret to a connection so used_by is populated.
@@ -3004,7 +3004,7 @@ async fn credential_keys_endpoint_and_probe_secret_lookup_match_list_keys() {
     // including populated used_by entries.
     let (st, all_val) =
         send_json(&h.app, Method::GET, "/api/keys", Some(&h.admin_token), None).await;
-    assert_eq!(st, StatusCode::OK, "{all_val}");
+    assert_eq!(st, StatusCode::OK, "list keys failed");
     let all_keys: Vec<SecretRef> = serde_json::from_value(all_val).expect("all keys");
 
     let (st, cred_list_val) = send_json(
@@ -3015,7 +3015,7 @@ async fn credential_keys_endpoint_and_probe_secret_lookup_match_list_keys() {
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "{cred_list_val}");
+    assert_eq!(st, StatusCode::OK, "list credential keys failed");
     let cred_keys: Vec<SecretRef> = serde_json::from_value(cred_list_val).expect("cred keys");
 
     let expected_cred: Vec<SecretRef> = all_keys
