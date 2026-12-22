@@ -10,7 +10,7 @@ import {
   type RefObject,
 } from 'react';
 import { ChevronUp, KeyRound, MoreVertical, Search, UserPlus, Users } from 'lucide-react';
-import { apiCall, errorMessage } from '../../api/client';
+import { errorMessage } from '../../api/client';
 import {
   useCreateUser,
   useDeleteUser,
@@ -44,6 +44,7 @@ import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegi
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { SecureContextBanner } from '../../components/SecureContextBanner';
 import { formatRoleLabel } from '../../context/SessionContext';
+import { sealChallengedPassword } from '../../lib/pqcChallenge';
 import { isWebCryptoAvailable } from '../../lib/pqcCommon';
 import { formatTimestamp } from '../../lib/format';
 import {
@@ -577,24 +578,12 @@ export function UsersTab({
                                   : 'PQC keys are still loading.',
                               );
                             }
-                            const [initialChallengeRes, { encapsulateChallengedPassword }] =
-                              await Promise.all([
-                                apiCall('post', '/crypto/pqc-challenge'),
-                                import('../../lib/pqcKem'),
-                              ]);
-                            let challengeRes = initialChallengeRes;
-                            const activeKeys =
-                              pqcKeys.credential_kem.key_id === challengeRes.key_id
-                                ? pqcKeys
-                                : await apiCall('get', '/crypto/pqc-keys');
-                            if (activeKeys.credential_kem.key_id !== challengeRes.key_id) {
-                              challengeRes = await apiCall('post', '/crypto/pqc-challenge');
-                            }
-                            const env = await encapsulateChallengedPassword(
-                              activeKeys.credential_kem,
-                              `users.reset-password:${u.id}`,
-                              challengeRes.challenge,
-                              newPassword,
+                            const env = await sealChallengedPassword(
+                              {
+                                aadPrefix: `users.reset-password:${u.id}`,
+                                plaintext: newPassword,
+                              },
+                              { cachedKeys: pqcKeys },
                             );
                             const res = await resetPassword.mutateAsync({
                               userId: u.id,
@@ -1020,23 +1009,12 @@ function CreateUserForm({
     }
     try {
       const trimmedUser = username.trim();
-      const [initialChallengeRes, { encapsulateChallengedPassword }] = await Promise.all([
-        apiCall('post', '/crypto/pqc-challenge'),
-        import('../../lib/pqcKem'),
-      ]);
-      let challengeRes = initialChallengeRes;
-      const activeKeys =
-        pqcKeys.credential_kem.key_id === challengeRes.key_id
-          ? pqcKeys
-          : await apiCall('get', '/crypto/pqc-keys');
-      if (activeKeys.credential_kem.key_id !== challengeRes.key_id) {
-        challengeRes = await apiCall('post', '/crypto/pqc-challenge');
-      }
-      const envelope = await encapsulateChallengedPassword(
-        activeKeys.credential_kem,
-        `users.create:${trimmedUser}`,
-        challengeRes.challenge,
-        password,
+      const envelope = await sealChallengedPassword(
+        {
+          aadPrefix: `users.create:${trimmedUser}`,
+          plaintext: password,
+        },
+        { cachedKeys: pqcKeys },
       );
       await onSubmit({
         username: trimmedUser,

@@ -289,4 +289,114 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
     await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
     expect(within(screen.getByRole('dialog')).getByLabelText(/secret value/i)).toHaveValue('');
   });
+
+  it('refreshes GET /crypto/pqc-keys on key_id mismatch before retrying POST /crypto/pqc-challenge', async () => {
+    const user = userEvent.setup();
+    const { generateMlKem768Keypair } = await import('../lib/pqcMock');
+    const oldKp = await generateMlKem768Keypair();
+    const newKp = await generateMlKem768Keypair();
+    let keysRequests = 0;
+    let challengeRequests = 0;
+    const uploadedKeyIds: string[] = [];
+    const uploadedChallenges: string[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/keys/metadata`, () =>
+        HttpResponse.json({ active_kek_id: 'dev-kek-01' }),
+      ),
+      http.get(`${API_BASE}/crypto/pqc-keys`, () => {
+        keysRequests += 1;
+        const kp = keysRequests === 1 ? oldKp : newKp;
+        const keyId = keysRequests === 1 ? 'kem-old' : 'kem-rotated';
+        return HttpResponse.json({
+          credential_kem: {
+            active: true,
+            algorithm: 'ML-KEM-768',
+            created_at: '2026-12-21T00:00:00Z',
+            fingerprint_sha256: kp.fingerprintSha256,
+            key_id: keyId,
+            public_key_b64: kp.publicKeyB64,
+            purpose: 'credential_kem',
+            rotated_at: null,
+            standard: 'NIST FIPS 203',
+          },
+          audit_signing: {
+            active: true,
+            algorithm: 'ML-DSA-65',
+            created_at: '2026-12-21T00:00:00Z',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210',
+            key_id: 'dsa-audit-v1',
+            public_key_b64: 'BBBB',
+            purpose: 'audit_signing',
+            rotated_at: null,
+            standard: 'NIST FIPS 204',
+          },
+          token_signing: {
+            active: true,
+            algorithm: 'ML-DSA-65',
+            created_at: '2026-12-21T00:00:00Z',
+            fingerprint_sha256: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
+            key_id: 'dsa-token-v1',
+            public_key_b64: 'CCCC',
+            purpose: 'token_signing',
+            rotated_at: null,
+            standard: 'NIST FIPS 204',
+          },
+          retired_signing_keys: [],
+        });
+      }),
+      http.post(`${API_BASE}/crypto/pqc-challenge`, () => {
+        challengeRequests += 1;
+        return HttpResponse.json({
+          challenge: challengeRequests === 1 ? 'chal-mid-rotation' : 'chal-rotated-final',
+          key_id: challengeRequests === 1 ? 'kem-intermediate' : 'kem-rotated',
+          expires_at: '2026-12-21T00:05:00Z',
+        });
+      }),
+      http.post(`${API_BASE}/keys`, async ({ request }) => {
+        const body = (await request.json()) as {
+          name: string;
+          purpose: string;
+          kek_id: string | null;
+          pqc_encrypted_secret?: { key_id?: string; challenge?: string } | null;
+        };
+        if (body.pqc_encrypted_secret?.key_id) {
+          uploadedKeyIds.push(body.pqc_encrypted_secret.key_id);
+        }
+        if (body.pqc_encrypted_secret?.challenge) {
+          uploadedChallenges.push(body.pqc_encrypted_secret.challenge);
+        }
+        return HttpResponse.json(
+          {
+            id: 'sec-rotated-1',
+            name: body.name,
+            purpose: body.purpose,
+            kek_id: body.kek_id ?? 'dev-kek-01',
+            algorithm: 'AES-256-GCM',
+            version: 1,
+            created_by: 'u-admin',
+            created_at: new Date().toISOString(),
+            rotated_at: null,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    render(<CreateSecretHarness defaultPurpose="connection_credential" />);
+    await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+
+    const dialog = screen.getByRole('dialog');
+    await user.type(within(dialog).getByLabelText(/secret name/i), 'rotated-secret');
+    await user.type(within(dialog).getByLabelText(/secret value/i), 'synthetic-secret-val');
+    await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(keysRequests).toBe(2);
+    expect(challengeRequests).toBe(2);
+    expect(uploadedKeyIds).toEqual(['kem-rotated']);
+    expect(uploadedChallenges).toEqual(['chal-rotated-final']);
+  });
 });
