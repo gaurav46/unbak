@@ -78,6 +78,22 @@ def _create_valid_fixture(root: Path) -> None:
     _write(root, "ui/src/screens/SecurityAuditScreen.test.tsx", "export {};\n")
     _write(
         root,
+        "ui/vite.config.ts",
+        "export default defineConfig({\n"
+        "  server: {\n"
+        "    port: 5173,\n"
+        "    proxy: {\n"
+        "      '/api': {\n"
+        "        target: process.env.VITE_API_PROXY_TARGET ?? 'http://localhost:8080',\n"
+        "        changeOrigin: true,\n"
+        "        ws: true,\n"
+        "      },\n"
+        "    },\n"
+        "  },\n"
+        "});\n",
+    )
+    _write(
+        root,
         "ui/README.md",
         "# UI\n\n"
         "## Screens\n\n"
@@ -85,7 +101,14 @@ def _create_valid_fixture(root: Path) -> None:
         "2. **Users & Access**: users and roles.\n"
         "3. **Security & Audit**: PQC keys and audit verification.\n\n"
         "## Real-Time Updates\n\n"
-        "All three screens stay synchronized across all 3 screens.\n",
+        "All three screens stay synchronized across all 3 screens.\n\n"
+        "## Scripts\n\n"
+        "Against a running server, pass `--cors-origin http://localhost:5173`:\n\n"
+        "```bash\n"
+        "VITE_USE_MOCKS=false VITE_API_PROXY_TARGET=http://localhost:8080 npm run dev\n"
+        "```\n\n"
+        "The compose `ui` profile (`deploy/docker-compose.yml`) omits `--cors-origin`, "
+        "so `/api/events/ws` upgrades return HTTP 403 today.\n",
     )
     _write(
         root,
@@ -99,7 +122,12 @@ def _create_valid_fixture(root: Path) -> None:
         "```bash\n"
         "cargo run -p unbak-worker -- --server-url http://127.0.0.1:8080 --memory-limit-bytes 67108864\n"
         "```\n\n"
-        "Use `--poll-interval-ms` to tune idle polling.\n",
+        "Use `--poll-interval-ms` to tune idle polling.\n\n"
+        "### 5.4 The UI\n\n"
+        "Start `unbak-server` with `--cors-origin http://localhost:5173` when using the Vite proxy.\n\n"
+        "### 5.5 Local infrastructure (Docker Compose)\n\n"
+        "#### The whole stack in containers\n\n"
+        "`deploy/docker-compose.yml` omits `--cors-origin`, so `/api/events/ws` upgrades return HTTP 403.\n",
     )
     _write(
         root,
@@ -278,6 +306,9 @@ def _create_valid_fixture(root: Path) -> None:
         root,
         "deploy/README.md",
         "# Deploy\n\n"
+        "## 1. Local Development Stack (Docker Compose)\n\n"
+        "`deploy/docker-compose.yml` omits `--cors-origin` on `unbak-server`, "
+        "so proxied `/api/events/ws` upgrades return HTTP 403 today.\n\n"
         "Uses HMAC-SHA256 / 8-round mixed-radix Feistel FPE tokenization.\n",
     )
     _write(
@@ -306,7 +337,16 @@ def _create_valid_fixture(root: Path) -> None:
         "  unbak-build:\n"
         "    image: rust:1.100.1-bookworm\n"
         "    environment:\n"
-        '      RUSTUP_TOOLCHAIN: "1.100.0"\n',
+        '      RUSTUP_TOOLCHAIN: "1.100.0"\n'
+        "  unbak-server:\n"
+        "    command:\n"
+        "      - /cargo-target/debug/unbak-server\n"
+        "      - --bind\n"
+        "      - 0.0.0.0:8080\n"
+        "  ui:\n"
+        "    environment:\n"
+        '      VITE_USE_MOCKS: "false"\n'
+        "      VITE_API_PROXY_TARGET: http://unbak-server:8080\n",
     )
     _write(
         root,
@@ -350,6 +390,7 @@ class CheckDocSyncTest(unittest.TestCase):
             self.assertIn("1 deploy toolchain pin(s)", proc.stdout)
             self.assertIn("3 server flag(s)", proc.stdout)
             self.assertIn("3 worker flag(s)", proc.stdout)
+            self.assertIn("3 UI proxy CORS doc(s)", proc.stdout)
 
     def test_codeowners_missing_directory_pattern_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -999,6 +1040,180 @@ struct SampleArgs {
             self.assertEqual(checked, 1)
             self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
 
+    def test_ui_proxy_cors_docs_pass_on_valid_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            checked, errors = check_doc_sync.check_ui_proxy_cors_docs(root)
+            self.assertEqual(checked, 3)
+            self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
+
+    def test_ui_proxy_cors_docs_missing_native_cors_origin_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "ui/README.md",
+                "# UI\n\n"
+                "## Scripts\n\n"
+                "Against a running server:\n\n"
+                "```bash\n"
+                "VITE_USE_MOCKS=false VITE_API_PROXY_TARGET=http://localhost:8080 npm run dev\n"
+                "```\n\n"
+                "The compose `ui` profile (`deploy/docker-compose.yml`) omits `--cors-origin` (HTTP 403).\n",
+            )
+            _write(
+                root,
+                "docs/DEVELOPMENT.md",
+                "### 5.4 The UI\n\n"
+                "Vite proxies `/api` to `VITE_API_PROXY_TARGET`.\n\n"
+                "### 5.5 Local infrastructure (Docker Compose)\n\n"
+                "#### The whole stack in containers\n\n"
+                "`deploy/docker-compose.yml` omits `--cors-origin` (HTTP 403).\n",
+            )
+            _, errors = check_doc_sync.check_ui_proxy_cors_docs(root)
+            self.assertTrue(
+                any("ui/README.md" in err and "--cors-origin" in err for err in errors),
+                msg=f"expected ui/README.md missing --cors-origin error, got {errors}",
+            )
+            self.assertTrue(
+                any("docs/DEVELOPMENT.md" in err and "--cors-origin" in err for err in errors),
+                msg=f"expected docs/DEVELOPMENT.md missing --cors-origin error, got {errors}",
+            )
+
+    def test_ui_proxy_cors_docs_missing_compose_caveat_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "deploy/README.md",
+                "# Deploy\n\n"
+                "## 1. Local Development Stack (Docker Compose)\n\n"
+                "5. `ui` proxies `/api` to `http://unbak-server:8080`.\n",
+            )
+            _write(
+                root,
+                "docs/DEVELOPMENT.md",
+                "### 5.4 The UI\n\n"
+                "Pass `--cors-origin http://localhost:5173`.\n\n"
+                "### 5.5 Local infrastructure (Docker Compose)\n\n"
+                "#### The whole stack in containers\n\n"
+                "The UI is on http://localhost:5173.\n",
+            )
+            _write(
+                root,
+                "ui/README.md",
+                "# UI\n\n"
+                "## Scripts\n\n"
+                "Pass `--cors-origin http://localhost:5173` for native runs.\n\n"
+                "The compose `ui` profile (`deploy/docker-compose.yml`) sets both variables.\n",
+            )
+            _, errors = check_doc_sync.check_ui_proxy_cors_docs(root)
+            for doc in ("deploy/README.md", "docs/DEVELOPMENT.md", "ui/README.md"):
+                self.assertTrue(
+                    any(doc in err and "--cors-origin" in err for err in errors),
+                    msg=f"expected {doc} missing --cors-origin Compose error, got {errors}",
+                )
+                self.assertTrue(
+                    any(doc in err and "403" in err for err in errors),
+                    msg=f"expected {doc} missing 403 Compose caveat error, got {errors}",
+                )
+
+    def test_ui_proxy_cors_docs_stale_403_fails_when_compose_adds_cors_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "deploy/docker-compose.yml",
+                "services:\n"
+                "  unbak-server:\n"
+                "    command:\n"
+                "      - /cargo-target/debug/unbak-server\n"
+                "      - --bind\n"
+                "      - 0.0.0.0:8080\n"
+                "      - --cors-origin\n"
+                "      - http://localhost:5173\n"
+                "  ui:\n"
+                "    environment:\n"
+                '      VITE_USE_MOCKS: "false"\n'
+                "      VITE_API_PROXY_TARGET: http://unbak-server:8080\n",
+            )
+            _, errors = check_doc_sync.check_ui_proxy_cors_docs(root)
+            for doc in ("deploy/README.md", "docs/DEVELOPMENT.md", "ui/README.md"):
+                self.assertTrue(
+                    any(doc in err and "403" in err for err in errors),
+                    msg=f"expected stale 403 error for {doc}, got {errors}",
+                )
+
+    def test_ui_proxy_cors_docs_passes_when_compose_adds_cors_origin_and_docs_updated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "deploy/docker-compose.yml",
+                "services:\n"
+                "  unbak-server:\n"
+                "    command:\n"
+                "      - /cargo-target/debug/unbak-server\n"
+                "      - --cors-origin\n"
+                "      - http://localhost:5173\n"
+                "  ui:\n"
+                "    environment:\n"
+                '      VITE_USE_MOCKS: "false"\n'
+                "      VITE_API_PROXY_TARGET: http://unbak-server:8080\n",
+            )
+            _write(
+                root,
+                "deploy/README.md",
+                "# Deploy\n\n"
+                "## 1. Local Development Stack (Docker Compose)\n\n"
+                "`deploy/docker-compose.yml` passes `--cors-origin http://localhost:5173`.\n",
+            )
+            _write(
+                root,
+                "docs/DEVELOPMENT.md",
+                "### 5.4 The UI\n\n"
+                "Pass `--cors-origin http://localhost:5173`.\n\n"
+                "### 5.5 Local infrastructure (Docker Compose)\n\n"
+                "#### The whole stack in containers\n\n"
+                "`deploy/docker-compose.yml` passes `--cors-origin http://localhost:5173`.\n",
+            )
+            _write(
+                root,
+                "ui/README.md",
+                "# UI\n\n"
+                "## Scripts\n\n"
+                "Pass `--cors-origin http://localhost:5173` for native runs (else HTTP 403).\n\n"
+                "The compose `ui` profile (`deploy/docker-compose.yml`) passes `--cors-origin`.\n",
+            )
+            _, errors = check_doc_sync.check_ui_proxy_cors_docs(root)
+            self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
+
+    def test_ui_proxy_cors_docs_ignores_commented_out_compose_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "deploy/docker-compose.yml",
+                "services:\n"
+                "  unbak-server:\n"
+                "    command:\n"
+                "      - /cargo-target/debug/unbak-server\n"
+                "      # - --cors-origin\n"
+                "      # - http://localhost:5173\n"
+                "  ui:\n"
+                "    environment:\n"
+                '      VITE_USE_MOCKS: "false"\n'
+                "      VITE_API_PROXY_TARGET: http://unbak-server:8080\n",
+            )
+            _, errors = check_doc_sync.check_ui_proxy_cors_docs(root)
+            self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
+
 
 class PreCommitHookParityTest(unittest.TestCase):
     """Verify .githooks/pre-commit runs check_doc_sync.py for every input check_doc_sync.py inspects."""
@@ -1081,6 +1296,7 @@ class PreCommitHookParityTest(unittest.TestCase):
             "docs/deck/source/slides/screens.html",
             "docs/deck/source/slides/deid.html",
             "ui/src/screens/SecurityAuditScreen.tsx",
+            "ui/vite.config.ts",
             ".github/CODEOWNERS",
             ".github/scripts/check_doc_sync.py",
             "deploy/docker-compose.yml",

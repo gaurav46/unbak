@@ -226,4 +226,118 @@ test.describe('sticky header scroll-padding-top & WCAG 2.4.11/2.4.12 focus visib
       gridMetrics.stickyHeaderHeight + 16,
     );
   });
+
+  for (const viewport of [
+    { name: '1024x768', width: 1024, height: 768 },
+    { name: '1280x800', width: 1280, height: 800 },
+    { name: '768x800', width: 768, height: 800 },
+  ]) {
+    test(`reverse-tab (Shift+Tab) keeps focused Catalog grid controls clear of sticky name column at ${viewport.name}`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      await signInAsAdmin(page);
+
+      await page.getByRole('link', { name: /catalog explorer/i }).click();
+      await expect(page.getByRole('heading', { name: 'dbo.Patients' })).toBeVisible();
+
+      const grid = page.getByTestId('virtualized-column-grid');
+      await expect(grid).toBeVisible();
+
+      // Verify scroll-padding-left clears the 222px sticky column.
+      const paddingMetrics = await grid.evaluate((el) => {
+        const stickyHeader = el.querySelector<HTMLElement>(
+          '[role="columnheader"][aria-colindex="2"]',
+        );
+        return {
+          scrollPaddingLeft: Number.parseFloat(getComputedStyle(el).scrollPaddingLeft) || 0,
+          stickyWidth: stickyHeader ? stickyHeader.getBoundingClientRect().width : 0,
+          maxScrollLeft: el.scrollWidth - el.clientWidth,
+        };
+      });
+      expect(paddingMetrics.stickyWidth).toBeGreaterThanOrEqual(220);
+      expect(paddingMetrics.scrollPaddingLeft).toBeGreaterThanOrEqual(paddingMetrics.stickyWidth);
+      expect(paddingMetrics.maxScrollLeft).toBeGreaterThan(0);
+
+      // Scroll horizontally to the right edge so Classification links start behind the sticky column,
+      // then focus the last focusable control in the grid and walk backward with Shift+Tab.
+      const focusedStart = await grid.evaluate((el, selector) => {
+        el.scrollLeft = el.scrollWidth - el.clientWidth;
+        const focusables = Array.from(el.querySelectorAll<HTMLElement>(selector)).filter((node) => {
+          const rect = node.getBoundingClientRect();
+          return (
+            rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility !== 'hidden'
+          );
+        });
+        const last = focusables[focusables.length - 1];
+        if (!last) return false;
+        last.focus();
+        return true;
+      }, FOCUSABLE_SELECTOR);
+      expect(focusedStart).toBe(true);
+
+      let checkedControls = 0;
+      let checkedClassificationLinks = 0;
+
+      for (let step = 0; step < 30; step += 1) {
+        await page.keyboard.press('Shift+Tab');
+
+        const check = await grid.evaluate((el) => {
+          const active = document.activeElement as HTMLElement | null;
+          if (!active || !el.contains(active) || active === el) {
+            return {
+              inGrid: false,
+              isStickyCell: false,
+              overlapPx: 0,
+              isClassificationLink: false,
+              label: '',
+              activeLeft: 0,
+              stickyRight: 0,
+            };
+          }
+          const row = active.closest('[role="row"]');
+          const cell = active.closest('[role="cell"]');
+          const isStickyCell = cell?.getAttribute('aria-colindex') === '2';
+          const stickyCell = row?.querySelector<HTMLElement>('[role="cell"][aria-colindex="2"]');
+          const activeRect = active.getBoundingClientRect();
+          const stickyRect = stickyCell?.getBoundingClientRect();
+          const stickyRight = stickyRect ? stickyRect.right : 0;
+          const overlapPx = stickyRect ? Math.max(0, stickyRight - activeRect.left) : 0;
+          const isClassificationLink =
+            active.tagName === 'A' &&
+            (active.getAttribute('href')?.includes('/classifications') ?? false);
+          return {
+            inGrid: true,
+            isStickyCell,
+            overlapPx,
+            isClassificationLink,
+            label:
+              active.getAttribute('aria-label') || active.textContent?.trim() || active.tagName,
+            activeLeft: activeRect.left,
+            stickyRight,
+          };
+        });
+
+        if (!check.inGrid) {
+          break;
+        }
+        if (check.isStickyCell) {
+          continue;
+        }
+
+        checkedControls += 1;
+        if (check.isClassificationLink) {
+          checkedClassificationLinks += 1;
+        }
+
+        expect(
+          check.overlapPx,
+          `${viewport.name}: focused control "${check.label}" at step ${step} overlapped sticky column (active.left=${check.activeLeft.toFixed(1)}, sticky.right=${check.stickyRight.toFixed(1)})`,
+        ).toBeLessThanOrEqual(0.5);
+      }
+
+      expect(checkedControls).toBeGreaterThan(0);
+      expect(checkedClassificationLinks).toBeGreaterThan(0);
+    });
+  }
 });

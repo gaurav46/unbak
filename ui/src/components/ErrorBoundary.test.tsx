@@ -45,14 +45,16 @@ describe('ErrorBoundary', () => {
     expect(
       screen.getByRole('heading', { level: 2, name: 'Unable to display Pipelines.' }),
     ).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Reload console' })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Reload & sign in again' }),
+    ).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(onReset).toHaveBeenCalledTimes(1);
     expect(screen.getByText('Recovered content')).toBeInTheDocument();
   });
 
-  it('shows chunk-load recovery messaging and Reload console button when a dynamic import fails', () => {
+  it('shows chunk-load recovery messaging and honest Reload & sign in again footer when a dynamic import fails', () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
     render(
@@ -68,12 +70,19 @@ describe('ErrorBoundary', () => {
 
     const alert = screen.getByRole('alert');
     expect(alert).toHaveTextContent('Unable to display Policy.');
-    expect(alert).toHaveTextContent('A console view could not be loaded.');
-    expect(alert).toHaveTextContent('Your session is still active.');
-    expect(screen.getByRole('button', { name: 'Reload console' })).toBeInTheDocument();
+    expect(alert).toHaveTextContent(
+      'This view could not be loaded after a brief network interruption. Your session is still active. Click Try again to reload this screen in place, or choose another screen from the navigation rail.',
+    );
+    expect(alert).toHaveTextContent(
+      'Still not loading after a recent deployment? Reloading the console clears your active session and requires signing in again.',
+    );
+    expect(alert).not.toHaveTextContent('PolicyEditorScreen.js');
+    expect(alert).not.toHaveTextContent('Failed to fetch');
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Reload & sign in again' })).toBeInTheDocument();
   });
 
-  it('renders an h1 heading and Reload console action in fullScreen mode', () => {
+  it('renders an h1 heading and Reload & sign in again action in fullScreen mode', () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
     render(
@@ -82,13 +91,17 @@ describe('ErrorBoundary', () => {
       </ErrorBoundary>,
     );
 
+    const alert = screen.getByRole('alert');
     expect(
       screen.getByRole('heading', {
         level: 1,
         name: 'The unbak console ran into an unexpected error.',
       }),
     ).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Reload console' })).toBeInTheDocument();
+    expect(alert).toHaveTextContent(
+      'Reloading the console clears your active session and requires signing in again.',
+    );
+    expect(screen.getByRole('button', { name: 'Reload & sign in again' })).toBeInTheDocument();
   });
 
   it('resets automatically when its key changes (e.g. switching screens in AppShell)', () => {
