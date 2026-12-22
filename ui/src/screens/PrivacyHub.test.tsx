@@ -1,6 +1,10 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { describe, expect, it } from 'vitest';
+import { API_BASE } from '../api/client';
+import type { PolicyPreviewResponse } from '../api/types';
+import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
 describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
@@ -162,5 +166,201 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
     await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
     const drawer = await screen.findByRole('dialog', { name: /recommended rules/i });
     expect(drawer).toBeInTheDocument();
+  });
+
+  it('preserves preview button focus, announces preview states, avoids sample truncation, and wires group aria-controls', async () => {
+    const user = userEvent.setup();
+    let previewRequests = 0;
+    const previewGate: { release: (() => void) | null } = { release: null };
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, async () => {
+        previewRequests += 1;
+        await new Promise<void>((resolve) => {
+          previewGate.release = resolve;
+        });
+        const response: PolicyPreviewResponse = {
+          audit_entry_id: null,
+          policy_id: 'pol-1',
+          snapshot_id: 'snap-1',
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          columns: [
+            {
+              column: 'first_name',
+              logical_type: 'string',
+              action: 'tokenize',
+              classification: 'phi.direct',
+              key_name: null,
+              sample_source: 'catalog_masked',
+              dropped: false,
+              warnings: [],
+              samples: [
+                {
+                  input: 'very-long-synthetic-patient-first-name-sample-value-0001',
+                  output: 'tok_very_long_deterministic_token_output_value_999988887777',
+                },
+              ],
+            },
+          ],
+        };
+        return HttpResponse.json(response);
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await user.click(await screen.findByTestId('privacy-hub-review-apply-btn'));
+
+    const drawer = await screen.findByRole('dialog', { name: /recommended rules/i });
+    const phiDirectGroup = within(drawer).getByTestId('recommendation-group-phi.direct');
+
+    // Group toggle button references a mounted panel via aria-controls both expanded and collapsed.
+    const toggleBtn = within(phiDirectGroup).getByRole('button', {
+      name: /collapse phi\.direct group/i,
+    });
+    const panelId = toggleBtn.getAttribute('aria-controls');
+    expect(panelId).toBeTruthy();
+    const panel = document.getElementById(panelId ?? '');
+    expect(panel).not.toBeNull();
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(panel).not.toHaveAttribute('hidden');
+
+    await user.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(document.getElementById(panelId ?? '')).toBe(panel);
+    expect(panel).toHaveAttribute('hidden');
+
+    await user.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(panel).not.toHaveAttribute('hidden');
+
+    // Activate preview button and verify focus, aria-busy/aria-disabled, LoadingStatus, and live announcer.
+    const firstNameRow = within(phiDirectGroup).getByTestId(
+      'recommendation-row-dbo.Patients.first_name',
+    );
+    const previewBtn = within(firstNameRow).getByRole('button', {
+      name: /preview masked output/i,
+    });
+    await user.click(previewBtn);
+
+    expect(previewBtn).toHaveFocus();
+    expect(previewBtn).toHaveAttribute('aria-busy', 'true');
+    expect(previewBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(within(firstNameRow).getByRole('status')).toHaveTextContent(/loading masked preview/i);
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /loading masked preview for dbo\.Patients\.first_name/i,
+    );
+
+    // Clicking again while loading does not fire a duplicate request.
+    await user.click(previewBtn);
+    expect(previewRequests).toBe(1);
+    expect(previewBtn).toHaveFocus();
+
+    // Release preview response and verify focus remains on the same button with updated label and non-truncated spans.
+    previewGate.release?.();
+    await waitFor(() => {
+      expect(
+        within(firstNameRow).getByTestId('recommendation-preview-dbo.Patients.first_name'),
+      ).toBeInTheDocument();
+    });
+
+    expect(previewBtn).toHaveFocus();
+    expect(previewBtn).toHaveAttribute('aria-busy', 'false');
+    expect(previewBtn).toHaveAttribute('aria-disabled', 'false');
+    expect(previewBtn).toHaveTextContent(/refresh masked preview/i);
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /masked preview loaded for dbo\.Patients\.first_name/i,
+    );
+
+    const previewRegion = within(firstNameRow).getByTestId(
+      'recommendation-preview-dbo.Patients.first_name',
+    );
+    const sampleSpans = previewRegion.querySelectorAll('span');
+    expect(sampleSpans).toHaveLength(2);
+    for (const span of sampleSpans) {
+      expect(span).not.toHaveClass('truncate');
+      expect(span).toHaveClass('whitespace-nowrap', 'shrink-0');
+    }
+
+    // Changing action invalidates preview and resets trigger label back to "Preview masked output".
+    const actionSelect = within(firstNameRow).getByLabelText(
+      /recommended action for dbo\.Patients\.first_name/i,
+    );
+    await user.selectOptions(actionSelect, 'redact');
+    expect(
+      within(firstNameRow).queryByTestId('recommendation-preview-dbo.Patients.first_name'),
+    ).not.toBeInTheDocument();
+    expect(previewBtn).toHaveTextContent(/preview masked output/i);
+  });
+
+  it('renders role="alert" on preview failure without duplicating live-announcer and shows polite status when no sample rows exist', async () => {
+    const user = userEvent.setup();
+    let mode: 'error' | 'empty' = 'error';
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, () => {
+        if (mode === 'error') {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'preview failed' } },
+            { status: 500 },
+          );
+        }
+        const emptyResponse: PolicyPreviewResponse = {
+          audit_entry_id: null,
+          policy_id: 'pol-1',
+          snapshot_id: 'snap-1',
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          columns: [
+            {
+              column: 'first_name',
+              logical_type: 'string',
+              action: 'redact',
+              classification: 'phi.direct',
+              key_name: null,
+              sample_source: 'catalog_masked',
+              dropped: false,
+              warnings: [],
+              samples: [],
+            },
+          ],
+        };
+        return HttpResponse.json(emptyResponse);
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await user.click(await screen.findByTestId('privacy-hub-review-apply-btn'));
+
+    const drawer = await screen.findByRole('dialog', { name: /recommended rules/i });
+    const firstNameRow = within(drawer).getByTestId('recommendation-row-dbo.Patients.first_name');
+    const previewBtn = within(firstNameRow).getByRole('button', {
+      name: /preview masked output/i,
+    });
+
+    await user.click(previewBtn);
+    const alert = await within(firstNameRow).findByRole('alert');
+    expect(alert).toHaveTextContent('Preview unavailable for this column.');
+    expect(previewBtn).toHaveFocus();
+    expect(previewBtn).toHaveTextContent(/retry masked preview/i);
+    // Error is announced once by role="alert", not duplicated in live-announcer.
+    expect(screen.getByTestId('live-announcer')).not.toHaveTextContent(
+      /preview unavailable for this column/i,
+    );
+
+    // Retry with empty sample response — polite status message rendered and announced.
+    mode = 'empty';
+    await user.click(previewBtn);
+    const status = await within(firstNameRow).findByRole('status');
+    expect(status).toHaveTextContent('No sample rows available for preview.');
+    expect(previewBtn).toHaveFocus();
+    expect(previewBtn).toHaveTextContent(/refresh masked preview/i);
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /no sample rows available for preview for dbo\.Patients\.first_name/i,
+    );
   });
 });
