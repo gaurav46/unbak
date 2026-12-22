@@ -1464,6 +1464,290 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(reviewButton).toHaveClass('max-w-full');
   });
 
+  it('polls queued probe jobs via useProbeJob from pending to leased to completed and stops polling', async () => {
+    const user = userEvent.setup();
+    const jobId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    let pollCount = 0;
+
+    server.use(
+      http.post(`${API_BASE}/connections/test`, () =>
+        HttpResponse.json({
+          ok: false,
+          status: 'warning',
+          total_latency_ms: 5010,
+          job_id: jobId,
+          steps: [
+            {
+              name: 'Configuration',
+              status: 'pass',
+              message: 'Local backup path verified',
+              latency_ms: 0,
+            },
+            {
+              name: 'Secret reference',
+              status: 'pass',
+              message: 'No secret required',
+              latency_ms: 0,
+            },
+            {
+              name: 'Worker discovery',
+              status: 'pass',
+              message: 'Ready for local .bak snapshot discovery.',
+              latency_ms: 0,
+            },
+            {
+              name: 'Worker verification',
+              status: 'warning',
+              message: 'Live worker verification timed out; no active worker leased this probe job',
+              latency_ms: 5010,
+            },
+            {
+              name: 'TLS & Credentials',
+              status: 'skipped',
+              message: 'Skipped until an active worker leases this probe',
+            },
+            {
+              name: 'Read Access',
+              status: 'skipped',
+              message: 'Skipped until an active worker leases this probe',
+            },
+          ],
+        }),
+      ),
+      http.get(`${API_BASE}/probe-jobs/${jobId}`, () => {
+        pollCount += 1;
+        if (pollCount === 1) {
+          return HttpResponse.json({
+            id: jobId,
+            target_kind: 'connection',
+            connector_kind: 'mssql-bak',
+            status: 'leased',
+            lease_owner: 'worker-local-1',
+            steps: [
+              {
+                name: 'Configuration',
+                status: 'pass',
+                message: 'Local backup path verified',
+                latency_ms: 0,
+              },
+              {
+                name: 'Secret reference',
+                status: 'pass',
+                message: 'No secret required',
+                latency_ms: 0,
+              },
+              {
+                name: 'Worker discovery',
+                status: 'pass',
+                message: 'Ready for local .bak snapshot discovery.',
+                latency_ms: 0,
+              },
+            ],
+            created_at: '2026-12-21T00:00:00Z',
+            started_at: '2026-12-21T00:00:05Z',
+          });
+        }
+        return HttpResponse.json({
+          id: jobId,
+          target_kind: 'connection',
+          connector_kind: 'mssql-bak',
+          status: 'completed',
+          lease_owner: 'worker-local-1',
+          steps: [],
+          result: {
+            ok: true,
+            status: 'pass',
+            total_latency_ms: 6120,
+            job_id: jobId,
+            worker_id: 'worker-local-1',
+            steps: [
+              {
+                name: 'Configuration',
+                status: 'pass',
+                message: 'Local backup path verified',
+                latency_ms: 0,
+              },
+              {
+                name: 'Secret reference',
+                status: 'pass',
+                message: 'No secret required',
+                latency_ms: 0,
+              },
+              {
+                name: 'Worker discovery',
+                status: 'pass',
+                message: 'Ready for local .bak snapshot discovery.',
+                latency_ms: 0,
+              },
+              {
+                name: 'TLS & Credentials',
+                status: 'pass',
+                message: 'Verified local backup storage access',
+                latency_ms: 14,
+              },
+              {
+                name: 'Read Access',
+                status: 'pass',
+                message: 'Verified readable .bak header on worker',
+                latency_ms: 19,
+              },
+            ],
+          },
+          created_at: '2026-12-21T00:00:00Z',
+          started_at: '2026-12-21T00:00:05Z',
+          finished_at: '2026-12-21T00:00:06Z',
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    await screen.findByText('clickhouse-lower-env');
+
+    await user.click(screen.getByRole('button', { name: /add source/i }));
+    const connForm = screen.getByRole('form', { name: /register source connection/i });
+    await user.type(within(connForm).getByLabelText(/backup uri/i), 'sample.bak');
+    await user.click(within(connForm).getByRole('button', { name: /test connection/i }));
+
+    // Transitions into Running on worker once first poll returns leased status.
+    expect(
+      await within(connForm).findByText(/partial check · running on worker/i),
+    ).toBeInTheDocument();
+    expect(within(connForm).getByText('worker-local-1')).toBeInTheDocument();
+    expect(
+      within(connForm).getByText(
+        /worker worker-local-1 is verifying tls handshake and credentials/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Realtime probe_job_updated event triggers immediate invalidation -> Verification passed.
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000901',
+          seq: 9010,
+          occurred_at: new Date().toISOString(),
+          kind: 'probe_job_updated',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000001',
+          actor_username: 'riley.operator',
+          actor_role: 'operator',
+          resource_kind: 'probe_job',
+          resource_id: jobId,
+          parent_id: null,
+          summary: 'Worker completed verification probe',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
+
+    expect(await within(connForm).findByText(/verification passed/i)).toBeInTheDocument();
+    expect(
+      within(connForm).getByText(/verified readable \.bak header on worker/i),
+    ).toBeInTheDocument();
+    const countAfterComplete = pollCount;
+    await new Promise((r) => setTimeout(r, 1200));
+    expect(pollCount).toBe(countAfterComplete);
+  });
+
+  it('shows Save without live verification on Add Source and Add Sink forms for partial checks and saves directly', async () => {
+    const user = userEvent.setup();
+    const connJobId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const sinkJobId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+
+    server.use(
+      http.post(`${API_BASE}/connections/test`, () =>
+        HttpResponse.json({
+          ok: false,
+          status: 'warning',
+          total_latency_ms: 5005,
+          job_id: connJobId,
+          steps: [
+            {
+              name: 'Configuration',
+              status: 'pass',
+              message: 'Local backup path verified',
+              latency_ms: 0,
+            },
+            {
+              name: 'Worker verification',
+              status: 'warning',
+              message: 'Live worker verification timed out; no active worker leased this probe job',
+              latency_ms: 5005,
+            },
+          ],
+        }),
+      ),
+      http.post(`${API_BASE}/sinks/test`, () =>
+        HttpResponse.json({
+          ok: false,
+          status: 'warning',
+          total_latency_ms: 5008,
+          job_id: sinkJobId,
+          steps: [
+            {
+              name: 'Configuration',
+              status: 'pass',
+              message: 'ClickHouse endpoint verified',
+              latency_ms: 0,
+            },
+            {
+              name: 'Worker verification',
+              status: 'warning',
+              message: 'Live worker verification timed out; no active worker leased this probe job',
+              latency_ms: 5008,
+            },
+          ],
+        }),
+      ),
+      http.get(`${API_BASE}/probe-jobs/:job_id`, ({ params }) =>
+        HttpResponse.json({
+          id: String(params.job_id),
+          target_kind: params.job_id === sinkJobId ? 'sink' : 'connection',
+          connector_kind: params.job_id === sinkJobId ? 'clickhouse' : 'mssql-bak',
+          status: 'pending',
+          steps: [],
+          created_at: '2026-12-21T00:00:00Z',
+        }),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    await screen.findByText('clickhouse-lower-env');
+
+    // Add Source: Test Connection -> Partial check -> Save without live verification
+    await user.click(screen.getByRole('button', { name: /add source/i }));
+    const connForm = screen.getByRole('form', { name: /register source connection/i });
+    await user.type(within(connForm).getByLabelText(/connection name/i), 'partial-add-source');
+    await user.type(within(connForm).getByLabelText(/backup uri/i), 'sample.bak');
+    await user.click(within(connForm).getByRole('button', { name: /test connection/i }));
+
+    const saveConnShortcut = await within(connForm).findByRole('button', {
+      name: /save without live verification/i,
+    });
+    await user.click(saveConnShortcut);
+    const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+    expect(await within(sourcesSection).findByText('partial-add-source')).toBeInTheDocument();
+
+    // Add Sink: Test Sink -> Partial check -> Save without live verification
+    await user.click(screen.getByRole('button', { name: /add sink/i }));
+    const sinkForm = screen.getByRole('form', { name: /register target sink/i });
+    await user.type(within(sinkForm).getByLabelText(/sink name/i), 'partial-add-sink');
+    await user.type(
+      within(sinkForm).getByLabelText(/endpoint url/i),
+      'https://ch.synthetic.example:8443',
+    );
+    await user.type(within(sinkForm).getByLabelText(/^database$/i), 'analytics');
+    await user.click(within(sinkForm).getByRole('button', { name: /test sink/i }));
+
+    const saveSinkShortcut = await within(sinkForm).findByRole('button', {
+      name: /save without live verification/i,
+    });
+    await user.click(saveSinkShortcut);
+    const sinksSection = screen.getByRole('region', { name: /target sinks/i });
+    expect(await within(sinksSection).findByText('partial-add-sink')).toBeInTheDocument();
+  });
+
   it('fires 1 GET /connections and 0 per-connection refetches on edit, delete, and realtime events with N = 5 connections', async () => {
     const user = userEvent.setup();
     let connections: Connection[] = Array.from({ length: 5 }, (_, idx) => ({

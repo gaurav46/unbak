@@ -56,7 +56,7 @@ export interface UseConnectorResourceCrudOptions<
     opts: { requireName: boolean; validateUuid: boolean },
   ) => ConnectorValidationResult<TCreate, TTest, TUpdate>;
   canReadKeys: boolean;
-  createMutation: ConnectorMutationLike<unknown, TCreate>;
+  createMutation: ConnectorAsyncMutationLike<unknown, TCreate>;
   updateMutation: ConnectorAsyncMutationLike<unknown, { id: string; body: TUpdate }>;
   testMutation: ConnectorMutationLike<ConnectionTestResponse, TTest>;
   testByIdMutation: ConnectorMutationLike<ConnectionTestResponse, string>;
@@ -90,6 +90,7 @@ export interface ConnectorResourceCrudState<
   handleAddFormChange: (next: TForm) => void;
   handleEditFormChange: (next: TForm) => void;
   handleCreate: (event: SubmitEvent<HTMLFormElement>) => void;
+  handleCreateWithoutLiveVerification: () => Promise<void>;
   handleTestAdd: () => void;
   handleOpenEdit: (item: TItem) => void;
   handleCancelEdit: () => void;
@@ -265,6 +266,28 @@ export function useConnectorResourceCrud<
       },
       onError: (err) => setAddError(errorMessage(err)),
     });
+  };
+
+  const handleCreateWithoutLiveVerification = async () => {
+    const built = validatePayload(addForm, {
+      requireName: true,
+      validateUuid: !canReadKeys,
+    });
+    if (built.create === undefined) {
+      applyAddValidationFailure(built);
+      return;
+    }
+    setAddError(null);
+    setAddFieldErrors({});
+    try {
+      await createMutation.mutateAsync(built.create);
+      setAddForm(emptyForm());
+      setAddProbe(null);
+      setAddFieldErrors({});
+      setShowForm(false);
+    } catch (err) {
+      setAddError(errorMessage(err));
+    }
   };
 
   const handleTestAdd = () => {
@@ -514,6 +537,7 @@ export function useConnectorResourceCrud<
     handleAddFormChange,
     handleEditFormChange,
     handleCreate,
+    handleCreateWithoutLiveVerification,
     handleTestAdd,
     handleOpenEdit,
     handleCancelEdit,
