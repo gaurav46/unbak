@@ -97,6 +97,140 @@ pub const MIGRATION_0012_UP: &str = include_str!("../../../migrations/0012_polic
 pub const MIGRATION_0012_DOWN: &str =
     include_str!("../../../migrations/0012_policy_archive.down.sql");
 
+/// Embedded SQL for `migrations/0013_pipeline_failure_thresholds.up.sql`.
+pub const MIGRATION_0013_UP: &str =
+    include_str!("../../../migrations/0013_pipeline_failure_thresholds.up.sql");
+
+/// Embedded SQL for `migrations/0013_pipeline_failure_thresholds.down.sql`.
+pub const MIGRATION_0013_DOWN: &str =
+    include_str!("../../../migrations/0013_pipeline_failure_thresholds.down.sql");
+
+/// Embedded SQL for `migrations/0014_pipeline_schedule_timezone.up.sql`.
+pub const MIGRATION_0014_UP: &str =
+    include_str!("../../../migrations/0014_pipeline_schedule_timezone.up.sql");
+
+/// Embedded SQL for `migrations/0014_pipeline_schedule_timezone.down.sql`.
+pub const MIGRATION_0014_DOWN: &str =
+    include_str!("../../../migrations/0014_pipeline_schedule_timezone.down.sql");
+
+/// Embedded SQL for `migrations/0015_run_logs.up.sql`.
+pub const MIGRATION_0015_UP: &str = include_str!("../../../migrations/0015_run_logs.up.sql");
+
+/// Embedded SQL for `migrations/0015_run_logs.down.sql`.
+pub const MIGRATION_0015_DOWN: &str = include_str!("../../../migrations/0015_run_logs.down.sql");
+
+/// Ensure a `run_log_meta` row exists and lock it for monotonic `seq` allocation.
+pub const UPSERT_AND_LOCK_RUN_LOG_META_SQL: &str = r#"
+INSERT INTO run_log_meta (run_id, next_seq, truncated, dropped_count, updated_at)
+VALUES ($1, 1, FALSE, 0, now())
+ON CONFLICT (run_id) DO UPDATE SET updated_at = now()
+RETURNING next_seq, truncated, dropped_count;
+"#;
+
+/// Insert a sanitized structured log entry into `run_logs`.
+pub const INSERT_RUN_LOG_SQL: &str = r#"
+INSERT INTO run_logs (
+    run_id, seq, timestamp, partition_id, attempt, worker_id, level, stage, message
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);
+"#;
+
+/// Evict oldest `run_logs` entries exceeding the per-run retention cap (`$2` max entries).
+pub const PRUNE_RUN_LOGS_BY_COUNT_SQL: &str = r#"
+WITH evicted AS (
+    DELETE FROM run_logs
+    WHERE run_id = $1
+      AND seq IN (
+          SELECT seq
+          FROM run_logs
+          WHERE run_id = $1
+          ORDER BY seq DESC
+          OFFSET $2
+      )
+    RETURNING seq
+)
+UPDATE run_log_meta
+SET next_seq = $3,
+    truncated = truncated OR (SELECT count(*) > 0 FROM evicted),
+    dropped_count = dropped_count + (SELECT count(*) FROM evicted),
+    updated_at = now()
+WHERE run_id = $1
+RETURNING truncated, dropped_count;
+"#;
+
+/// Query filtered, cursor-paginated structured log entries for a run in ascending `seq` order.
+pub const LIST_RUN_LOGS_SQL: &str = r#"
+SELECT seq, timestamp, run_id, partition_id, attempt, worker_id, level, stage, message
+FROM run_logs
+WHERE run_id = $1
+  AND ($2::TEXT IS NULL OR partition_id = $2)
+  AND ($3::INTEGER IS NULL OR attempt = $3)
+  AND ($4::TEXT IS NULL OR level = $4)
+  AND ($5::TEXT IS NULL OR position(lower($5) in lower(message)) > 0
+       OR position(lower($5) in lower(stage)) > 0
+       OR position(lower($5) in lower(partition_id)) > 0
+       OR position(lower($5) in lower(worker_id)) > 0)
+  AND ($6::BIGINT IS NULL OR seq > $6)
+ORDER BY seq ASC
+LIMIT $7;
+"#;
+
+/// Stream all retained structured log entries across all partition attempts for download.
+pub const LIST_RUN_LOGS_FOR_DOWNLOAD_SQL: &str = r#"
+SELECT seq, timestamp, run_id, partition_id, attempt, worker_id, level, stage, message
+FROM run_logs
+WHERE run_id = $1
+ORDER BY seq ASC;
+"#;
+
+/// Embedded SQL for `migrations/0016_transform_presets.up.sql`.
+pub const MIGRATION_0016_UP: &str =
+    include_str!("../../../migrations/0016_transform_presets.up.sql");
+
+/// Embedded SQL for `migrations/0016_transform_presets.down.sql`.
+pub const MIGRATION_0016_DOWN: &str =
+    include_str!("../../../migrations/0016_transform_presets.down.sql");
+
+/// List all persisted custom workspace transform presets in deterministic creation order.
+pub const LIST_TRANSFORM_PRESETS_SQL: &str = r#"
+SELECT id, name, description, action, key_name, transform_params,
+       created_by, updated_by, created_at, updated_at
+FROM transform_presets
+ORDER BY created_at ASC, id ASC;
+"#;
+
+/// Insert a validated custom workspace transform preset.
+pub const INSERT_TRANSFORM_PRESET_SQL: &str = r#"
+INSERT INTO transform_presets (
+    id, name, description, action, key_name, transform_params,
+    created_by, updated_by, created_at, updated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+RETURNING id, name, description, action, key_name, transform_params,
+          created_by, updated_by, created_at, updated_at;
+"#;
+
+/// Update an existing custom workspace transform preset.
+pub const UPDATE_TRANSFORM_PRESET_SQL: &str = r#"
+UPDATE transform_presets
+SET name = $2,
+    description = $3,
+    action = $4,
+    key_name = $5,
+    transform_params = $6,
+    updated_by = $7,
+    updated_at = $8
+WHERE id = $1
+RETURNING id, name, description, action, key_name, transform_params,
+          created_by, updated_by, created_at, updated_at;
+"#;
+
+/// Delete a custom workspace transform preset by ID.
+pub const DELETE_TRANSFORM_PRESET_SQL: &str = r#"
+DELETE FROM transform_presets
+WHERE id = $1
+RETURNING id;
+"#;
+
 /// List all persisted custom sensitivity rule packs in deterministic creation order.
 pub const LIST_CUSTOM_RULE_PACKS_SQL: &str = r#"
 SELECT id, name, version, description, rules, enabled,
@@ -831,6 +965,46 @@ mod tests {
         assert!(MIGRATION_0012_UP.contains("WHERE archived_at IS NULL"));
         assert!(MIGRATION_0012_DOWN.contains("DROP INDEX IF EXISTS uq_policies_active_name;"));
         assert!(MIGRATION_0012_DOWN.contains("DROP COLUMN IF EXISTS archived_at;"));
+
+        // Migration 0013: pipeline failure streak tracking and auto-pause thresholds.
+        assert!(MIGRATION_0013_UP.contains("ADD COLUMN consecutive_failures"));
+        assert!(MIGRATION_0013_UP.contains("ADD COLUMN first_failure_at"));
+        assert!(MIGRATION_0013_UP.contains("ADD COLUMN failure_warning_sent_at"));
+        assert!(MIGRATION_0013_UP.contains("ADD COLUMN auto_disabled_at"));
+        assert!(MIGRATION_0013_UP.contains("ADD COLUMN auto_disable_reason"));
+        assert!(MIGRATION_0013_UP.contains("ADD COLUMN failure_warning_count"));
+        assert!(MIGRATION_0013_UP.contains("ADD COLUMN failure_warning_window_hours"));
+        assert!(MIGRATION_0013_UP.contains("ADD COLUMN failure_auto_disable_count"));
+        assert!(MIGRATION_0013_UP.contains("ADD COLUMN failure_auto_disable_window_hours"));
+        assert!(MIGRATION_0013_UP.contains("chk_pipelines_failure_thresholds"));
+        assert!(
+            MIGRATION_0013_DOWN
+                .contains("DROP CONSTRAINT IF EXISTS chk_pipelines_failure_thresholds")
+        );
+        assert!(MIGRATION_0013_DOWN.contains("DROP COLUMN IF EXISTS consecutive_failures;"));
+
+        // Migration 0014: optional IANA schedule timezone on pipelines.
+        assert!(MIGRATION_0014_UP.contains("ADD COLUMN schedule_timezone TEXT"));
+        assert!(MIGRATION_0014_DOWN.contains("DROP COLUMN IF EXISTS schedule_timezone;"));
+
+        // Migration 0015: bounded per-run structured execution logs.
+        assert!(MIGRATION_0015_UP.contains("CREATE TABLE IF NOT EXISTS run_log_meta"));
+        assert!(MIGRATION_0015_UP.contains("CREATE TABLE IF NOT EXISTS run_logs"));
+        assert!(MIGRATION_0015_UP.contains("idx_run_logs_run_partition_attempt"));
+        assert!(MIGRATION_0015_UP.contains("idx_run_logs_run_level"));
+        assert!(MIGRATION_0015_DOWN.contains("DROP TABLE IF EXISTS run_logs;"));
+        assert!(MIGRATION_0015_DOWN.contains("DROP TABLE IF EXISTS run_log_meta;"));
+
+        // Migration 0016: workspace-scoped custom transform presets.
+        assert!(MIGRATION_0016_UP.contains("CREATE TABLE transform_presets "));
+        assert!(MIGRATION_0016_UP.contains("ux_transform_presets_name_lower"));
+        assert!(MIGRATION_0016_UP.contains("idx_transform_presets_created_at"));
+        assert!(MIGRATION_0016_UP.contains("ON DELETE SET NULL"));
+        assert!(MIGRATION_0016_DOWN.contains("DROP TABLE IF EXISTS transform_presets;"));
+        assert!(LIST_TRANSFORM_PRESETS_SQL.contains("FROM transform_presets"));
+        assert!(INSERT_TRANSFORM_PRESET_SQL.contains("INSERT INTO transform_presets"));
+        assert!(UPDATE_TRANSFORM_PRESET_SQL.contains("UPDATE transform_presets"));
+        assert!(DELETE_TRANSFORM_PRESET_SQL.contains("DELETE FROM transform_presets"));
     }
 
     #[test]

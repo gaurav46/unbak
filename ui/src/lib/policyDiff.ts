@@ -6,6 +6,7 @@ import type {
   PolicyTableRule,
 } from '../api/types';
 import { formatClassificationLabel, formatColumnAction } from './presentation';
+import { formatTransformParamsForDiff } from './transformParams';
 
 export type ChangeType = 'added' | 'removed' | 'changed';
 
@@ -38,6 +39,7 @@ function describeColumn(c: PolicyColumnRule): string {
   const parts = [formatColumnAction(c.action), formatClassificationLabel(c.classification)];
   if (c.entity_type) parts.push(`entity=${c.entity_type}`);
   if (c.key_name) parts.push(`key=${c.key_name}`);
+  parts.push(...formatTransformParamsForDiff(c.transform_params));
   return parts.join(' · ');
 }
 

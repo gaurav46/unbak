@@ -1,0 +1,234 @@
+import { describe, expect, it } from 'vitest';
+import type {
+  PolicyColumnRule,
+  PolicyDefinition,
+  PolicyExport,
+  TransformPresetRecord,
+} from '../api/types';
+import { diffPolicyDefinitions } from './policyDiff';
+import { formatPolicyExportJson, parsePolicyImportJson } from './policyJson';
+import {
+  formatTransformParamsForDiff,
+  sanitizeTransformParamsForAction,
+  summarizeColumnParams,
+} from './transformParams';
+
+const SAMPLE_PRESET: TransformPresetRecord = {
+  id: '00000000-0000-0000-0000-000000000301',
+  name: 'HIPAA Safe Harbor DOB Shift',
+  description: 'Entity-consistent ±90 day date shift.',
+  action: 'date_shift',
+  key_name: null,
+  transform_params: { max_days: 90, generalize_over_89: true },
+  built_in: true,
+  created_by: null,
+  updated_by: null,
+  created_at: '1970-01-01T00:00:00Z',
+  updated_at: '1970-01-01T00:00:00Z',
+};
+
+describe('transformParams helpers', () => {
+  it('summarizes column rules across all parameterized actions and presets', () => {
+    const presetsById = new Map([[SAMPLE_PRESET.id, SAMPLE_PRESET]]);
+
+    expect(
+      summarizeColumnParams(
+        {
+          column: 'date_of_birth',
+          action: 'date_shift',
+          preset_id: SAMPLE_PRESET.id,
+          transform_params: { max_days: 90, generalize_over_89: true },
+        },
+        presetsById,
+      ),
+    ).toBe('±90d · Age > 89');
+
+    expect(
+      summarizeColumnParams(
+        {
+          column: 'date_of_birth',
+          action: 'date_shift',
+          transform_params: { max_days: 60, generalize_over_89: true },
+        },
+        presetsById,
+      ),
+    ).toBe('±60d · Age > 89');
+
+    expect(
+      summarizeColumnParams({
+        column: 'ssn',
+        action: 'redact',
+        transform_params: { mask_char: '#', keep_last: 4 },
+      }),
+    ).toBe("Mask '#' · Last 4");
+
+    expect(
+      summarizeColumnParams({
+        column: 'mrn',
+        action: 'tokenize',
+        key_name: 'patient-token-key',
+        transform_params: { format_preserving: true },
+      }),
+    ).toBe('patient-token-key · FPE');
+
+    expect(
+      summarizeColumnParams({
+        column: 'zip_code',
+        action: 'generalize',
+        transform_params: { mode: { bucket: 5 } },
+      }),
+    ).toBe('Bucket(5)');
+
+    expect(
+      summarizeColumnParams({
+        column: 'amount',
+        action: 'cast',
+        transform_params: { target_type: { decimal: { precision: 18, scale: 2 } } },
+      }),
+    ).toBe('Cast · decimal(18,2)');
+  });
+
+  it('sanitizes transform params when switching actions', () => {
+    expect(
+      sanitizeTransformParamsForAction('redact', {
+        mask_char: '*',
+        keep_last: 4,
+        max_days: 90,
+      }),
+    ).toEqual({ mask_char: '*', keep_last: 4 });
+
+    expect(sanitizeTransformParamsForAction('keep', { max_days: 90 })).toBeNull();
+  });
+
+  it('formats transform params deterministically for policy diffs', () => {
+    expect(formatTransformParamsForDiff({ max_days: 90, generalize_over_89: true })).toEqual([
+      'max_days=90',
+      'over_89=true',
+    ]);
+    expect(formatTransformParamsForDiff({ mode: { bucket: 10 } })).toEqual(['mode=Bucket(10)']);
+    expect(formatTransformParamsForDiff(null)).toEqual([]);
+  });
+});
+
+describe('policyJson and policyDiff with transform_params', () => {
+  it('round-trips transform_params and preset_id through export/import JSON', () => {
+    const def: PolicyDefinition = {
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          entity_type: 'patient',
+          entity_key_column: 'patient_id',
+          columns: [
+            {
+              column: 'date_of_birth',
+              action: 'date_shift',
+              classification: 'phi.quasi',
+              key_name: 'patient-date-key',
+              preset_id: SAMPLE_PRESET.id,
+              transform_params: { max_days: 90, generalize_over_89: true },
+            },
+            {
+              column: 'zip_code',
+              action: 'generalize',
+              classification: 'phi.quasi',
+              transform_params: { mode: { bucket: 10 } },
+            },
+          ],
+          rows: [],
+        },
+      ],
+    };
+
+    const bundle: PolicyExport = {
+      export_version: '1',
+      policy: {
+        id: '00000000-0000-0000-0000-000000000001',
+        name: 'Clinical De-ID',
+        environment: 'lower-env',
+        target_mode: 'lake',
+        connection_id: '00000000-0000-0000-0000-000000000002',
+        sink_id: '00000000-0000-0000-0000-000000000003',
+        description: '',
+        latest_version: 1,
+        latest_version_state: 'draft',
+        archived_at: null,
+        archived_by: null,
+        created_by: '00000000-0000-0000-0000-000000000099',
+        created_at: '2026-01-01T00:00:00Z',
+      },
+      version: {
+        id: '00000000-0000-0000-0000-000000000010',
+        policy_id: '00000000-0000-0000-0000-000000000001',
+        version: 1,
+        definition: def,
+        definition_hash: 'sha256:test',
+        state: 'draft',
+        author_id: '00000000-0000-0000-0000-000000000099',
+        created_at: '2026-01-01T00:00:00Z',
+        submitted_at: null,
+        finalized_at: null,
+      },
+      approvals: [],
+    };
+
+    const json = formatPolicyExportJson(bundle);
+
+    const parsed = parsePolicyImportJson(json);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      const dob = parsed.definition.tables[0]?.columns[0];
+      expect(dob?.preset_id).toBe(SAMPLE_PRESET.id);
+      expect(dob?.transform_params).toEqual({ max_days: 90, generalize_over_89: true });
+      const zip = parsed.definition.tables[0]?.columns[1];
+      expect(zip?.transform_params).toEqual({ mode: { bucket: 10 } });
+    }
+  });
+
+  it('rejects unknown keys inside transform_params on import', () => {
+    const raw = JSON.stringify({
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          columns: [
+            {
+              column: 'ssn',
+              action: 'redact',
+              classification: 'phi.direct',
+              transform_params: { bogus_param: 123 },
+            },
+          ],
+          rows: [],
+        },
+      ],
+    });
+    const parsed = parsePolicyImportJson(raw);
+    expect(parsed.ok).toBe(false);
+  });
+
+  it('diffs parameter-level changes on the same column', () => {
+    const baseCol: PolicyColumnRule = {
+      column: 'date_of_birth',
+      action: 'date_shift',
+      classification: 'phi.quasi',
+      transform_params: { max_days: 90, generalize_over_89: true },
+    };
+    const nextCol: PolicyColumnRule = {
+      ...baseCol,
+      transform_params: { max_days: 30, generalize_over_89: false },
+    };
+    const baseDef: PolicyDefinition = {
+      tables: [{ schema_name: 'dbo', table_name: 'Patients', columns: [baseCol], rows: [] }],
+    };
+    const nextDef: PolicyDefinition = {
+      tables: [{ schema_name: 'dbo', table_name: 'Patients', columns: [nextCol], rows: [] }],
+    };
+
+    const entries = diffPolicyDefinitions(baseDef, nextDef);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.changeType).toBe('changed');
+    expect(entries[0]?.before).toContain('max_days=90');
+    expect(entries[0]?.after).toContain('max_days=30');
+  });
+});

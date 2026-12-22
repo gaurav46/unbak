@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
 pub use unbak_keys::PqcEncryptedEnvelope;
+pub use unbak_policy::{FakeKind, GeneralizeMode};
+use unbak_types::LogicalType;
 
 /// Granular control-plane permissions evaluated deny-by-default (ADR 0006 & ADR 0012).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1902,6 +1904,222 @@ impl ColumnAction {
     }
 }
 
+/// Canonical logical type parameter for [`ColumnAction::Cast`] rules.
+///
+/// Mirrors `unbak_policy::model::logical_type_serde` so policy definitions and presets serialize
+/// identically to the policy compiler's `LogicalType` representation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogicalTypeParam {
+    /// Boolean (`true` / `false`).
+    Boolean,
+    /// Signed 8-bit integer.
+    Int8,
+    /// Signed 16-bit integer.
+    Int16,
+    /// Signed 32-bit integer.
+    Int32,
+    /// Signed 64-bit integer.
+    Int64,
+    /// Unsigned 8-bit integer.
+    UInt8,
+    /// 32-bit IEEE 754 floating-point number.
+    Float32,
+    /// 64-bit IEEE 754 floating-point number.
+    Float64,
+    /// Exact fixed-point decimal with precision (`1..=38`) and scale (`0..=precision`).
+    Decimal {
+        /// Total decimal digits (`1..=38`).
+        precision: u8,
+        /// Fractional decimal digits (`0..=precision`).
+        scale: i8,
+    },
+    /// UTF-8 string.
+    Utf8,
+    /// Large UTF-8 string (64-bit offsets).
+    LargeUtf8,
+    /// Variable-length binary.
+    Binary,
+    /// Large variable-length binary (64-bit offsets).
+    LargeBinary,
+    /// Fixed-length binary array (`> 0` bytes).
+    FixedSizeBinary(i32),
+    /// Calendar date (days since Unix epoch).
+    Date32,
+    /// Time of day with nanosecond precision.
+    Time64Nanosecond,
+    /// UTC timestamp with microsecond precision.
+    TimestampMicrosecond,
+    /// UTC timestamp with nanosecond precision.
+    TimestampNanosecond,
+    /// 128-bit UUID.
+    Uuid,
+}
+
+impl LogicalTypeParam {
+    /// Convert and validate this parameter into a canonical [`LogicalType`].
+    ///
+    /// # Errors
+    /// Returns an error message when `decimal` precision/scale or `fixed_size_binary` byte width
+    /// is out of bounds.
+    pub fn to_logical_type(&self) -> std::result::Result<LogicalType, String> {
+        match *self {
+            Self::Boolean => Ok(LogicalType::Boolean),
+            Self::Int8 => Ok(LogicalType::Int8),
+            Self::Int16 => Ok(LogicalType::Int16),
+            Self::Int32 => Ok(LogicalType::Int32),
+            Self::Int64 => Ok(LogicalType::Int64),
+            Self::UInt8 => Ok(LogicalType::UInt8),
+            Self::Float32 => Ok(LogicalType::Float32),
+            Self::Float64 => Ok(LogicalType::Float64),
+            Self::Decimal { precision, scale } => {
+                LogicalType::decimal(precision, scale).map_err(|e| e.to_string())
+            }
+            Self::Utf8 => Ok(LogicalType::Utf8),
+            Self::LargeUtf8 => Ok(LogicalType::LargeUtf8),
+            Self::Binary => Ok(LogicalType::Binary),
+            Self::LargeBinary => Ok(LogicalType::LargeBinary),
+            Self::FixedSizeBinary(len) => {
+                LogicalType::fixed_size_binary(len).map_err(|e| e.to_string())
+            }
+            Self::Date32 => Ok(LogicalType::Date32),
+            Self::Time64Nanosecond => Ok(LogicalType::Time64Nanosecond),
+            Self::TimestampMicrosecond => Ok(LogicalType::TimestampMicrosecond),
+            Self::TimestampNanosecond => Ok(LogicalType::TimestampNanosecond),
+            Self::Uuid => Ok(LogicalType::Uuid),
+        }
+    }
+}
+
+/// Typed transform parameters for a [`PolicyColumnRule`] or [`TransformPresetRecord`].
+///
+/// Only the fields matching the column's [`ColumnAction`] may be populated:
+/// - `redact`: `mask_char`, `keep_last`
+/// - `tokenize`: `format_preserving`
+/// - `fake`: `kind`
+/// - `date_shift`: `max_days`, `generalize_over_89`
+/// - `generalize`: `mode`
+/// - `cast`: `target_type`
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TransformParams {
+    /// Masking character for `redact` (single non-control character, default `'*'`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_char: Option<String>,
+    /// Number of trailing characters left unmasked for `redact` (`0..=8`; `<= 4` on `phi.direct`
+    /// and `free_text_possible_phi` in `lower-env`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_last: Option<usize>,
+    /// Preserve punctuation/length using Feistel FPE for `tokenize`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_preserving: Option<bool>,
+    /// Synthetic value generator category for `fake`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<FakeKind>,
+    /// Maximum absolute shift in days for `date_shift` (`>= 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_days: Option<u16>,
+    /// Apply HIPAA Safe Harbor age > 89 top-coding for `date_shift`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generalize_over_89: Option<bool>,
+    /// Generalization strategy for `generalize`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<GeneralizeMode>,
+    /// Destination canonical logical type for `cast`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_type: Option<LogicalTypeParam>,
+}
+
+impl TransformParams {
+    /// Returns `true` when no transform parameter fields are set.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.mask_char.is_none()
+            && self.keep_last.is_none()
+            && self.format_preserving.is_none()
+            && self.kind.is_none()
+            && self.max_days.is_none()
+            && self.generalize_over_89.is_none()
+            && self.mode.is_none()
+            && self.target_type.is_none()
+    }
+}
+
+/// Workspace-scoped reusable transform preset (built-in read-only or custom).
+///
+/// Presets are authoring templates: applying a preset snapshots its `action`, optional `key_name`,
+/// and `transform_params` into each [`PolicyColumnRule`] so immutable policy versions are never
+/// retroactively mutated if a preset is later edited or deleted.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransformPresetRecord {
+    /// Unique preset identifier (deterministic UUID for built-in presets).
+    pub id: Uuid,
+    /// Unique preset name (case-insensitive within the workspace).
+    pub name: String,
+    /// Human-readable description of when to use this preset.
+    pub description: String,
+    /// Column transformation action configured by this preset.
+    pub action: ColumnAction,
+    /// Optional logical key reference name (only for `tokenize`, `fake`, `date_shift`; never raw key bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+    /// Typed transform parameters for `action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<TransformParams>,
+    /// `true` for read-only built-in presets; `false` for custom workspace presets.
+    pub built_in: bool,
+    /// User ID that originally created this custom preset (`None` for built-in presets).
+    pub created_by: Option<Uuid>,
+    /// User ID that last updated this custom preset (`None` for built-in presets).
+    pub updated_by: Option<Uuid>,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Last modification timestamp.
+    pub updated_at: Timestamp,
+}
+
+/// Request body for `POST /api/transform-presets`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateTransformPresetRequest {
+    /// Unique preset name (cannot collide with built-in presets).
+    pub name: String,
+    /// Human-readable preset description.
+    #[serde(default)]
+    pub description: String,
+    /// Column transformation action configured by this preset.
+    pub action: ColumnAction,
+    /// Optional logical key reference name (never raw key material).
+    #[serde(default)]
+    pub key_name: Option<String>,
+    /// Optional typed transform parameters matching `action`.
+    #[serde(default)]
+    pub transform_params: Option<TransformParams>,
+}
+
+/// Request body for `PATCH /api/transform-presets/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateTransformPresetRequest {
+    /// Updated preset name.
+    pub name: Option<String>,
+    /// Updated preset description.
+    pub description: Option<String>,
+    /// Updated column transformation action.
+    pub action: Option<ColumnAction>,
+    /// Updated logical key reference name (empty string clears `key_name`).
+    pub key_name: Option<String>,
+    /// Updated typed transform parameters (must match the resulting `action`).
+    pub transform_params: Option<TransformParams>,
+}
+
+/// Response returned by `DELETE /api/transform-presets/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteTransformPresetResponse {
+    /// Deleted custom preset identifier.
+    pub id: Uuid,
+    /// Always `true` when deletion succeeds.
+    pub deleted: bool,
+}
+
 /// Per-column policy rule entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyColumnRule {
@@ -1915,6 +2133,12 @@ pub struct PolicyColumnRule {
     pub entity_type: Option<String>,
     /// Optional key reference name (never key bytes).
     pub key_name: Option<String>,
+    /// Optional typed transform parameters overriding heuristic defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<TransformParams>,
+    /// Optional informational metadata recording which workspace preset was applied as a template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<Uuid>,
 }
 
 /// Row exclusion or conditional column rule.
@@ -2510,6 +2734,34 @@ impl DriftPolicy {
     }
 }
 
+/// Default consecutive failures required before emitting a `PipelineFailureWarning` alert (Airbyte default).
+pub const DEFAULT_FAILURE_WARNING_COUNT: u32 = 20;
+
+/// Default minimum streak window (in hours) before emitting a `PipelineFailureWarning` alert (4 days).
+pub const DEFAULT_FAILURE_WARNING_WINDOW_HOURS: u32 = 96;
+
+/// Default consecutive failures required before auto-pausing a scheduled pipeline (Airbyte default).
+pub const DEFAULT_FAILURE_AUTO_DISABLE_COUNT: u32 = 30;
+
+/// Default minimum streak window (in hours) before auto-pausing a scheduled pipeline (7 days).
+pub const DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS: u32 = 168;
+
+const fn default_failure_warning_count() -> Option<u32> {
+    Some(DEFAULT_FAILURE_WARNING_COUNT)
+}
+
+const fn default_failure_warning_window_hours() -> u32 {
+    DEFAULT_FAILURE_WARNING_WINDOW_HOURS
+}
+
+const fn default_failure_auto_disable_count() -> Option<u32> {
+    Some(DEFAULT_FAILURE_AUTO_DISABLE_COUNT)
+}
+
+const fn default_failure_auto_disable_window_hours() -> u32 {
+    DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS
+}
+
 /// Pipeline binding a connection, sink, and approved policy version.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Pipeline {
@@ -2529,8 +2781,11 @@ pub struct Pipeline {
     pub target_mode: TargetMode,
     /// Schema-drift gate enforced before starting runs (`warn`, `block_breaking`, or `block_all`).
     pub drift_policy: DriftPolicy,
-    /// Optional 5-field UTC cron schedule.
+    /// Optional 5-field cron schedule (evaluated in `schedule_timezone`, or UTC when `None`).
     pub schedule_cron: Option<String>,
+    /// Optional IANA timezone identifier for evaluating `schedule_cron` (defaults to `UTC` when `None`).
+    #[serde(default)]
+    pub schedule_timezone: Option<String>,
     /// Whether automated recurring runs are currently active for this pipeline.
     #[serde(default)]
     pub schedule_enabled: bool,
@@ -2540,6 +2795,33 @@ pub struct Pipeline {
     /// UTC timestamp of the most recent run triggered by the scheduler.
     #[serde(default)]
     pub last_scheduled_at: Option<Timestamp>,
+    /// Count of consecutive terminal run failures since the last committed run or manual resume.
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    /// UTC timestamp of the first terminal failure in the current consecutive failure streak.
+    #[serde(default)]
+    pub first_failure_at: Option<Timestamp>,
+    /// UTC timestamp when `PipelineFailureWarning` was emitted for the current failure streak.
+    #[serde(default)]
+    pub failure_warning_sent_at: Option<Timestamp>,
+    /// UTC timestamp when the pipeline schedule was automatically paused due to repeated failures.
+    #[serde(default)]
+    pub auto_disabled_at: Option<Timestamp>,
+    /// Safe metadata-only summary explaining why the schedule was automatically paused.
+    #[serde(default)]
+    pub auto_disable_reason: Option<String>,
+    /// Consecutive terminal failures required before emitting a warning (`None` disables warnings).
+    #[serde(default = "default_failure_warning_count")]
+    pub failure_warning_count: Option<u32>,
+    /// Minimum hours spanned by the failure streak before emitting a warning (default: 96 / 4 days).
+    #[serde(default = "default_failure_warning_window_hours")]
+    pub failure_warning_window_hours: u32,
+    /// Consecutive terminal failures required before auto-pausing the schedule (`None` disables auto-pause).
+    #[serde(default = "default_failure_auto_disable_count")]
+    pub failure_auto_disable_count: Option<u32>,
+    /// Minimum hours spanned by the failure streak before auto-pausing (default: 168 / 7 days).
+    #[serde(default = "default_failure_auto_disable_window_hours")]
+    pub failure_auto_disable_window_hours: u32,
     /// Creator user ID.
     pub created_by: Uuid,
     /// Creation timestamp.
@@ -2565,8 +2847,11 @@ pub struct CreatePipelineRequest {
     /// Defaults to `block_breaking` for `lower-env` policies and `warn` otherwise.
     #[serde(default)]
     pub drift_policy: Option<DriftPolicy>,
-    /// Optional 5-field UTC cron schedule.
+    /// Optional 5-field cron schedule.
     pub schedule_cron: Option<String>,
+    /// Optional IANA timezone identifier for evaluating `schedule_cron` (defaults to `UTC` when `None`).
+    #[serde(default)]
+    pub schedule_timezone: Option<String>,
 }
 
 /// Request body for `PATCH /api/pipelines/{id}`.
@@ -2590,13 +2875,20 @@ pub struct UpdatePipelineRequest {
     /// Optional updated target write mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_mode: Option<TargetMode>,
-    /// Optional updated 5-field UTC cron schedule (`null` clears; omitted leaves unchanged).
+    /// Optional updated 5-field cron schedule (`null` clears; omitted leaves unchanged).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_double_option"
     )]
     pub schedule_cron: Option<Option<String>>,
+    /// Optional updated IANA timezone identifier (`null` resets to UTC; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub schedule_timezone: Option<Option<String>>,
 }
 
 /// Response returned by `DELETE /api/pipelines/{id}`.
@@ -2611,20 +2903,79 @@ pub struct DeletePipelineResponse {
 /// Request body for `PATCH /api/pipelines/{id}/schedule`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdatePipelineScheduleRequest {
-    /// Optional 5-field UTC cron expression.
+    /// Optional 5-field cron expression.
     ///
     /// - Omitted: preserve the pipeline's existing `schedule_cron`.
-    /// - `null` or empty string: clear the schedule to manual-only (`schedule_enabled = false`, `next_run_at = null`).
-    /// - Non-empty string: validate 5-field UTC cron syntax and update `schedule_cron`.
+    /// - `null` or empty string: clear the schedule to manual-only (`schedule_enabled = false`, `next_run_at = null`, `schedule_timezone = null`).
+    /// - Non-empty string: validate 5-field cron syntax and update `schedule_cron`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_double_option"
     )]
     pub schedule_cron: Option<Option<String>>,
+    /// Optional IANA timezone identifier (`null` or empty resets to UTC; omitted preserves existing).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub schedule_timezone: Option<Option<String>>,
     /// Whether automated recurring runs are active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_enabled: Option<bool>,
+    /// Optional warning failure count threshold.
+    ///
+    /// - Omitted: preserve the pipeline's existing `failure_warning_count`.
+    /// - `null`: explicitly disable failure warning alerts.
+    /// - Integer (`>= 1`, strictly less than `failure_auto_disable_count` when both enabled): update threshold.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub failure_warning_count: Option<Option<u32>>,
+    /// Optional warning window duration in hours (`>= 1`). Omitted preserves the existing value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_warning_window_hours: Option<u32>,
+    /// Optional auto-disable failure count threshold.
+    ///
+    /// - Omitted: preserve the pipeline's existing `failure_auto_disable_count` (never silently disabled).
+    /// - `null`: explicitly disable automatic schedule pausing.
+    /// - Integer (`>= 1`, strictly greater than `failure_warning_count` when both enabled): update threshold.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub failure_auto_disable_count: Option<Option<u32>>,
+    /// Optional auto-disable window duration in hours (`>= 1`). Omitted preserves the existing value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_auto_disable_window_hours: Option<u32>,
+}
+
+/// Repeated-failure alert triggered on a pipeline when a partition fails terminally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipelineFailureAlert {
+    /// The pipeline reached its consecutive failure warning threshold for the first time in this streak.
+    Warning {
+        /// Snapshot of the updated pipeline after recording the warning.
+        pipeline: Pipeline,
+    },
+    /// The pipeline reached its consecutive failure auto-disable threshold and was paused.
+    AutoDisabled {
+        /// Snapshot of the updated pipeline after pausing its schedule.
+        pipeline: Pipeline,
+    },
+}
+
+/// Result returned by [`crate::store::MetadataStore::fail_partition_at`].
+#[derive(Debug, Clone)]
+pub struct FailPartitionOutcome {
+    /// Updated partition record.
+    pub partition: RunPartition,
+    /// Optional repeated-failure alert triggered on the parent pipeline.
+    pub pipeline_alert: Option<PipelineFailureAlert>,
 }
 
 /// Schedule status filter for `GET /api/pipelines`.
@@ -2662,13 +3013,20 @@ pub struct ClonePipelineRequest {
     /// Optional schema-drift gate override (defaults to source pipeline's drift policy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift_policy: Option<DriftPolicy>,
-    /// Optional 5-field UTC cron schedule override (`null` or empty clears to manual-only; omitted inherits source).
+    /// Optional 5-field cron schedule override (`null` or empty clears to manual-only; omitted inherits source).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_double_option"
     )]
     pub schedule_cron: Option<Option<String>>,
+    /// Optional IANA timezone override (`null` or empty resets to UTC; omitted inherits source).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub schedule_timezone: Option<Option<String>>,
     /// Whether automated recurring runs are active on the clone (defaults to `false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_enabled: Option<bool>,
@@ -3024,6 +3382,132 @@ pub struct FailPartitionRequest {
     pub error_detail: String,
     /// Whether the failure is retryable (transient I/O/network error).
     pub retryable: bool,
+}
+
+/// Severity level for structured partition execution logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunLogLevel {
+    /// Informational lifecycle or progress milestone.
+    Info,
+    /// Recoverable warning, retry notice, or synthetic truncation marker.
+    Warn,
+    /// Error encountered during partition execution.
+    Error,
+}
+
+impl RunLogLevel {
+    /// Canonical lowercase label for storage and API responses.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+
+    /// Uppercase display label for plain-text log downloads.
+    #[must_use]
+    pub const fn as_upper_str(self) -> &'static str {
+        match self {
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+        }
+    }
+
+    /// Parse a case-insensitive log level label (`info`, `warn`, `error`).
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "info" => Some(Self::Info),
+            "warn" | "warning" => Some(Self::Warn),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+/// Single value-free, redacted structured log entry persisted for a pipeline run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunLogEntry {
+    /// Monotonically increasing per-run sequence number (1-based).
+    pub seq: u64,
+    /// UTC timestamp when the log event was emitted.
+    pub timestamp: Timestamp,
+    /// Parent pipeline run UUID.
+    pub run_id: Uuid,
+    /// Deterministic partition identifier (e.g. `dbo.Patients#0` or SHA-256 hex ID).
+    pub partition_id: String,
+    /// 1-based partition execution attempt number.
+    pub attempt: u32,
+    /// Worker instance identifier that emitted the log entry.
+    pub worker_id: String,
+    /// Severity level (`info`, `warn`, or `error`).
+    pub level: RunLogLevel,
+    /// Execution stage name (e.g. `lease`, `execute`, `complete`, `fail`).
+    pub stage: String,
+    /// Value-free, credential-scrubbed log message (capped at 1,024 characters).
+    pub message: String,
+}
+
+/// Single structured log item submitted by a worker in `POST /api/worker/partitions/{id}/logs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PushPartitionLogItem {
+    /// Optional UTC emission timestamp (defaults to control-plane receipt time when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<Timestamp>,
+    /// Severity level (`info`, `warn`, or `error`).
+    pub level: RunLogLevel,
+    /// Execution stage name (e.g. `lease`, `execute`, `complete`, `fail`).
+    pub stage: String,
+    /// Value-free log message (scrubbed and bounded by both worker and server).
+    pub message: String,
+}
+
+/// Request body for `POST /api/worker/partitions/{id}/logs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PushPartitionLogsRequest {
+    /// Worker ID that currently owns the active partition lease.
+    pub worker_id: String,
+    /// Bounded batch of structured log items (at most 200 entries and 64 KiB).
+    pub entries: Vec<PushPartitionLogItem>,
+}
+
+/// Response returned by `POST /api/worker/partitions/{id}/logs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PushPartitionLogsResponse {
+    /// Number of log entries accepted into the run's bounded ring buffer.
+    pub accepted: u32,
+    /// Whether the per-run ring buffer cap (5,000 entries or 1 MiB) has been exceeded.
+    pub truncated: bool,
+    /// Total number of log entries currently retained for this run.
+    pub total_retained: u32,
+}
+
+/// Paginated, filtered response returned by `GET /api/runs/{id}/logs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunLogsResponse {
+    /// Parent pipeline run UUID.
+    pub run_id: Uuid,
+    /// Filtered log entries in ascending `seq` order.
+    pub entries: Vec<RunLogEntry>,
+    /// Total number of log entries currently retained in the run's ring buffer.
+    pub total_retained: u32,
+    /// Total number of retained log entries matching the active filters.
+    pub total_matching: u32,
+    /// Whether older entries were evicted because the per-run cap (5,000 entries or 1 MiB) was exceeded.
+    pub truncated: bool,
+    /// Number of oldest entries evicted by the per-run ring buffer cap.
+    pub dropped_count: u64,
+    /// Cursor (`seq` of the last returned entry) to fetch the next page, if more matching entries exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<u64>,
+    /// Distinct partition IDs present in retained logs for filter dropdowns.
+    pub available_partitions: Vec<String>,
+    /// Distinct attempt numbers present in retained logs for filter dropdowns.
+    pub available_attempts: Vec<u32>,
 }
 
 /// Lifecycle state of an asynchronous worker-driven snapshot discovery job.

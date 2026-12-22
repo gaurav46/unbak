@@ -11,6 +11,7 @@ import type {
   ClassificationLabel,
   ClassificationRulePackRecord,
   ClassificationSuggestion,
+  ColumnAction,
   ComplianceReport,
   Connection,
   DiscoveryJob,
@@ -29,10 +30,13 @@ import type {
   PqcPublicKeysResponse,
   RoleRecord,
   Run,
+  RunLogEntry,
   SchemaChange,
   SecretRef,
   SinkRecord,
   SourceSnapshot,
+  TransformParams,
+  TransformPresetRecord,
   UserProfile,
 } from '../api/types';
 import { PQC_KEM_ALGORITHM, PQC_SIG_ALGORITHM, sha256Hex } from '../lib/pqcCommon';
@@ -79,6 +83,7 @@ const ID = {
   rulePack: 23,
   notificationChannel: 24,
   notificationDelivery: 25,
+  transformPreset: 26,
 } as const;
 export { ID as MOCK_ID_KIND };
 
@@ -1080,6 +1085,7 @@ export interface MockState {
   schemaChanges: SchemaChange[];
   suggestions: ClassificationSuggestion[];
   rulePacks: ClassificationRulePackRecord[];
+  transformPresets: TransformPresetRecord[];
   /** Server-side only; returned solely through the audited unmask endpoint. */
   unmaskedSamples: Map<string, string[]>;
   policies: Policy[];
@@ -1087,6 +1093,14 @@ export interface MockState {
   approvals: ApprovalRecord[];
   pipelines: Pipeline[];
   runs: Run[];
+  runLogs: Map<
+    string,
+    {
+      entries: RunLogEntry[];
+      truncated: boolean;
+      droppedCount: number;
+    }
+  >;
   reports: ComplianceReport[];
   lineage: LineageEdge[];
   notificationChannels: NotificationChannel[];
@@ -1346,6 +1360,95 @@ const LOWER_ENV_KEEP_FORBIDDEN: readonly ClassificationLabel[] = [
   'free_text_possible_phi',
 ];
 
+export function validateTransformParams(
+  action: ColumnAction,
+  environment: PolicyEnvironment | null,
+  classification: ClassificationLabel | null | undefined,
+  params: TransformParams | null | undefined,
+  context: string,
+): string | null {
+  if (!params) return null;
+
+  const hasRedact = params.mask_char !== undefined || params.keep_last !== undefined;
+  const hasTokenize = params.format_preserving !== undefined;
+  const hasFake = params.kind !== undefined;
+  const hasDateShift = params.max_days !== undefined || params.generalize_over_89 !== undefined;
+  const hasGeneralize = params.mode !== undefined;
+  const hasCast = params.target_type !== undefined;
+
+  if (hasRedact && action !== 'redact') {
+    return `${context}: redact parameters (\`mask_char\`, \`keep_last\`) are only valid for action \`redact\`, not \`${action}\``;
+  }
+  if (hasTokenize && action !== 'tokenize') {
+    return `${context}: tokenize parameter (\`format_preserving\`) is only valid for action \`tokenize\`, not \`${action}\``;
+  }
+  if (hasFake && action !== 'fake') {
+    return `${context}: fake parameter (\`kind\`) is only valid for action \`fake\`, not \`${action}\``;
+  }
+  if (hasDateShift && action !== 'date_shift') {
+    return `${context}: date_shift parameters (\`max_days\`, \`generalize_over_89\`) are only valid for action \`date_shift\`, not \`${action}\``;
+  }
+  if (hasGeneralize && action !== 'generalize') {
+    return `${context}: generalize parameter (\`mode\`) is only valid for action \`generalize\`, not \`${action}\``;
+  }
+  if (hasCast && action !== 'cast') {
+    return `${context}: cast parameter (\`target_type\`) is only valid for action \`cast\`, not \`${action}\``;
+  }
+
+  if (params.mask_char !== undefined && params.mask_char !== null) {
+    const chars = Array.from(params.mask_char);
+    const code = chars[0]?.codePointAt(0) ?? 0;
+    if (chars.length !== 1 || /\s/.test(params.mask_char) || code < 0x20 || code === 0x7f) {
+      return `${context}: \`mask_char\` must be a single non-whitespace printable character`;
+    }
+  }
+  if (params.keep_last !== undefined && params.keep_last !== null) {
+    if (!Number.isInteger(params.keep_last) || params.keep_last < 0 || params.keep_last > 8) {
+      return `${context}: \`keep_last\` must be between 0 and 8`;
+    }
+    if (
+      environment === 'lower-env' &&
+      (classification === 'phi.direct' || classification === 'free_text_possible_phi') &&
+      params.keep_last > 4
+    ) {
+      return `${context}: lower-env policy caps \`keep_last\` at 4 for ${classification} columns`;
+    }
+  }
+  if (params.max_days !== undefined && params.max_days !== null) {
+    if (!Number.isInteger(params.max_days) || params.max_days < 1) {
+      return `${context}: \`max_days\` must be at least 1`;
+    }
+  }
+  if (
+    params.mode &&
+    typeof params.mode === 'object' &&
+    'bucket' in params.mode &&
+    (!Number.isInteger(params.mode.bucket) || params.mode.bucket < 2)
+  ) {
+    return `${context}: generalize \`bucket\` width must be at least 2`;
+  }
+  if (params.target_type && typeof params.target_type === 'object') {
+    if ('decimal' in params.target_type) {
+      const { precision, scale } = params.target_type.decimal;
+      if (!Number.isInteger(precision) || precision < 1 || precision > 38) {
+        return `${context}: decimal precision must be between 1 and 38`;
+      }
+      if (!Number.isInteger(scale) || scale < 0 || scale > precision) {
+        return `${context}: decimal scale must be between 0 and precision`;
+      }
+    }
+    if ('fixed_size_binary' in params.target_type) {
+      if (
+        !Number.isInteger(params.target_type.fixed_size_binary) ||
+        params.target_type.fixed_size_binary < 1
+      ) {
+        return `${context}: fixed_size_binary length must be at least 1`;
+      }
+    }
+  }
+  return null;
+}
+
 export function validatePolicyDefinition(
   environment: PolicyEnvironment,
   definition: PolicyDefinition,
@@ -1381,6 +1484,14 @@ export function validatePolicyDefinition(
           return `lower-env policy forbids \`keep\` on ${col.classification} column \`${key}.${col.column}\``;
         }
       }
+      const paramProblem = validateTransformParams(
+        col.action,
+        environment,
+        col.classification,
+        col.transform_params,
+        `column \`${key}.${col.column}\``,
+      );
+      if (paramProblem) return paramProblem;
     }
     if (environment === 'lower-env') {
       for (const rule of table.rows ?? []) {
@@ -1426,6 +1537,105 @@ export function validatePolicyDefinition(
 
 export const PIPELINE_CLINICAL = mockId(ID.pipeline, 1);
 export const PIPELINE_CLAIMS = mockId(ID.pipeline, 2);
+
+function initialTransformPresets(): TransformPresetRecord[] {
+  const builtinTimestamp = '1970-01-01T00:00:00Z';
+  return [
+    {
+      id: '00000000-0000-0000-0000-000000000301',
+      name: 'HIPAA Safe Harbor DOB Shift',
+      description: 'Entity-consistent ±90 day date shift with HIPAA age > 89 top-coding.',
+      action: 'date_shift',
+      key_name: null,
+      transform_params: { max_days: 90, generalize_over_89: true },
+      built_in: true,
+      created_by: null,
+      updated_by: null,
+      created_at: builtinTimestamp,
+      updated_at: builtinTimestamp,
+    },
+    {
+      id: '00000000-0000-0000-0000-000000000302',
+      name: 'ZIP3 Safe Harbor',
+      description:
+        'Truncate US postal codes to 3 digits with low-population prefixes mapped to 000.',
+      action: 'generalize',
+      key_name: null,
+      transform_params: { mode: 'zip3_safe_harbor' },
+      built_in: true,
+      created_by: null,
+      updated_by: null,
+      created_at: builtinTimestamp,
+      updated_at: builtinTimestamp,
+    },
+    {
+      id: '00000000-0000-0000-0000-000000000303',
+      name: 'Last-4 SSN Redact',
+      description: "Mask characters with '*' while preserving the trailing 4 characters.",
+      action: 'redact',
+      key_name: null,
+      transform_params: { mask_char: '*', keep_last: 4 },
+      built_in: true,
+      created_by: null,
+      updated_by: null,
+      created_at: builtinTimestamp,
+      updated_at: builtinTimestamp,
+    },
+    {
+      id: '00000000-0000-0000-0000-000000000304',
+      name: 'Format-Preserving Token',
+      description:
+        'Deterministic Feistel FPE tokenization preserving string length and punctuation.',
+      action: 'tokenize',
+      key_name: null,
+      transform_params: { format_preserving: true },
+      built_in: true,
+      created_by: null,
+      updated_by: null,
+      created_at: builtinTimestamp,
+      updated_at: builtinTimestamp,
+    },
+    {
+      id: '00000000-0000-0000-0000-000000000305',
+      name: 'Standard Token',
+      description: 'Deterministic HMAC-SHA256 tokenization.',
+      action: 'tokenize',
+      key_name: null,
+      transform_params: { format_preserving: false },
+      built_in: true,
+      created_by: null,
+      updated_by: null,
+      created_at: builtinTimestamp,
+      updated_at: builtinTimestamp,
+    },
+    {
+      id: '00000000-0000-0000-0000-000000000306',
+      name: 'Synthetic Full Name',
+      description: 'Entity-consistent synthetic full name generator.',
+      action: 'fake',
+      key_name: null,
+      transform_params: { kind: 'full_name' },
+      built_in: true,
+      created_by: null,
+      updated_by: null,
+      created_at: builtinTimestamp,
+      updated_at: builtinTimestamp,
+    },
+    {
+      id: '00000000-0000-0000-0000-000000000307',
+      name: 'Synthetic Email',
+      description: 'Entity-consistent synthetic @synthetic.invalid email generator.',
+      action: 'fake',
+      key_name: null,
+      transform_params: { kind: 'email' },
+      built_in: true,
+      created_by: null,
+      updated_by: null,
+      created_at: builtinTimestamp,
+      updated_at: builtinTimestamp,
+    },
+  ];
+}
 
 function initialRulePacks(): ClassificationRulePackRecord[] {
   const builtinTimestamp = '2026-11-01T09:00:00Z';
@@ -1713,9 +1923,19 @@ export function createInitialMockState(): MockState {
       target_mode: 'raw',
       drift_policy: 'warn',
       schedule_cron: null,
+      schedule_timezone: null,
       schedule_enabled: false,
       next_run_at: null,
       last_scheduled_at: null,
+      consecutive_failures: 0,
+      first_failure_at: null,
+      failure_warning_sent_at: null,
+      auto_disabled_at: null,
+      auto_disable_reason: null,
+      failure_warning_count: 20,
+      failure_warning_window_hours: 96,
+      failure_auto_disable_count: 30,
+      failure_auto_disable_window_hours: 168,
       created_by: OPERATOR,
       created_at: '2026-11-19T09:00:00Z',
     },
@@ -1729,9 +1949,19 @@ export function createInitialMockState(): MockState {
       target_mode: 'lake',
       drift_policy: 'block_breaking',
       schedule_cron: '0 2 * * *',
+      schedule_timezone: null,
       schedule_enabled: true,
       next_run_at: '2026-12-15T02:00:00Z',
       last_scheduled_at: null,
+      consecutive_failures: 0,
+      first_failure_at: null,
+      failure_warning_sent_at: null,
+      auto_disabled_at: null,
+      auto_disable_reason: null,
+      failure_warning_count: 20,
+      failure_warning_window_hours: 96,
+      failure_auto_disable_count: 30,
+      failure_auto_disable_window_hours: 168,
       created_by: OPERATOR,
       created_at: '2026-11-14T09:00:00Z',
     },
@@ -2043,12 +2273,14 @@ export function createInitialMockState(): MockState {
     schemaChanges,
     suggestions,
     rulePacks: initialRulePacks(),
+    transformPresets: initialTransformPresets(),
     unmaskedSamples,
     policies,
     policyVersions,
     approvals,
     pipelines,
     runs: [],
+    runLogs: new Map(),
     reports: [],
     lineage: [],
     notificationChannels,

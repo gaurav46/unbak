@@ -41,6 +41,7 @@ import type {
   CreateRoleRequest,
   CreateSecretRequest,
   CreateSinkRequest,
+  CreateTransformPresetRequest,
   CreateUserRequest,
   DiscoveryJob,
   EventSeverity,
@@ -75,6 +76,9 @@ import type {
   RotatePqcKeysRequest,
   RotateSecretRequest,
   Run,
+  RunLogEntry,
+  RunLogLevel,
+  RunLogsResponse,
   RunPartition,
   SecretRef,
   SecretUsageRef,
@@ -83,6 +87,8 @@ import type {
   TablePrivacySummary,
   TestConnectionRequest,
   TestSinkRequest,
+  TransformParams,
+  TransformPresetRecord,
   UnmaskSampleRequest,
   UpdateClassificationRulePackRequest,
   UpdateConnectionRequest,
@@ -93,10 +99,11 @@ import type {
   UpdateRoleRequest,
   UpdateSecretRequest,
   UpdateSinkRequest,
+  UpdateTransformPresetRequest,
   UpdateUserRequest,
   UserProfile,
 } from '../api/types';
-import { validateCronExpression } from '../lib/cron';
+import { isValidTimeZone, validateCronExpression } from '../lib/cron';
 import { toCsv } from '../lib/export';
 import {
   base64ToBytes,
@@ -129,6 +136,7 @@ import {
   resolveEffectivePermissions,
   toProfile,
   validatePolicyDefinition,
+  validateTransformParams,
   type MockPqcKeyRuntime,
   type MockState,
 } from './data';
@@ -151,11 +159,13 @@ interface MockStateSyncSnapshot {
   schemaChanges: MockState['schemaChanges'];
   suggestions: MockState['suggestions'];
   rulePacks: MockState['rulePacks'];
+  transformPresets: MockState['transformPresets'];
   policies: MockState['policies'];
   policyVersions: MockState['policyVersions'];
   approvals: MockState['approvals'];
   pipelines: MockState['pipelines'];
   runs: MockState['runs'];
+  runLogs: [string, NonNullable<ReturnType<MockState['runLogs']['get']>>][];
   reports: MockState['reports'];
   lineage: MockState['lineage'];
   notificationChannels: MockState['notificationChannels'];
@@ -212,11 +222,23 @@ function serializeStateSync(): MockStateSyncSnapshot {
         required_types: [...(r.required_types ?? [])],
       })),
     })),
+    transformPresets: state.transformPresets.map((p) => ({
+      ...p,
+      transform_params: p.transform_params ? { ...p.transform_params } : null,
+    })),
     policies: state.policies.map((p) => ({ ...p })),
     policyVersions: state.policyVersions.map((pv) => ({ ...pv })),
     approvals: state.approvals.map((a) => ({ ...a })),
     pipelines: state.pipelines.map((p) => ({ ...p })),
     runs: state.runs.map((r) => ({ ...r, partitions: r.partitions.map((p) => ({ ...p })) })),
+    runLogs: [...state.runLogs.entries()].map(([id, buf]) => [
+      id,
+      {
+        entries: buf.entries.map((e) => ({ ...e })),
+        truncated: buf.truncated,
+        droppedCount: buf.droppedCount,
+      },
+    ]),
     reports: state.reports.map((r) => ({ ...r })),
     lineage: state.lineage.map((l) => ({ ...l })),
     notificationChannels: state.notificationChannels.map((c) => ({
@@ -257,11 +279,17 @@ function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
   if (Array.isArray(snap.rulePacks)) {
     state.rulePacks = snap.rulePacks;
   }
+  if (Array.isArray(snap.transformPresets)) {
+    state.transformPresets = snap.transformPresets;
+  }
   state.policies = snap.policies;
   state.policyVersions = snap.policyVersions;
   state.approvals = snap.approvals;
   state.pipelines = snap.pipelines;
   state.runs = snap.runs;
+  if (Array.isArray(snap.runLogs)) {
+    state.runLogs = new Map(snap.runLogs);
+  }
   state.reports = snap.reports;
   state.lineage = snap.lineage;
   if (Array.isArray(snap.notificationChannels)) {
@@ -302,9 +330,14 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   policy_version_submitted: 'approvals',
   policy_version_approved: 'approvals',
   policy_version_rejected: 'approvals',
+  transform_preset_created: 'policies',
+  transform_preset_updated: 'policies',
+  transform_preset_deleted: 'policies',
   pipeline_created: 'pipelines',
   pipeline_updated: 'pipelines',
   pipeline_deleted: 'pipelines',
+  pipeline_failure_warning: 'pipelines',
+  pipeline_auto_disabled: 'pipelines',
   run_started: 'pipelines',
   run_updated: 'pipelines',
   run_committed: 'pipelines',
@@ -1498,6 +1531,146 @@ function findRun(id: string): Run {
   const run = state.runs.find((r) => r.id === id);
   if (!run) throw notFound('run', id);
   return run;
+}
+
+function ensureMockRunLogs(run: Run): {
+  entries: RunLogEntry[];
+  truncated: boolean;
+  droppedCount: number;
+} {
+  const existing = state.runLogs.get(run.id);
+  if (existing) {
+    return existing;
+  }
+
+  const baseMs = Date.parse(run.started_at);
+  const startMs = Number.isFinite(baseMs) ? baseMs : Date.now();
+  const entries: RunLogEntry[] = [];
+  let seq = 1;
+  let offsetMs = 1_100;
+
+  const pushEntry = (
+    partitionId: string,
+    attempt: number,
+    workerId: string,
+    level: RunLogLevel,
+    stage: string,
+    message: string,
+  ) => {
+    entries.push({
+      seq: seq++,
+      run_id: run.id,
+      partition_id: partitionId,
+      attempt,
+      worker_id: workerId,
+      level,
+      stage,
+      timestamp: new Date(startMs + offsetMs).toISOString(),
+      message,
+    });
+    offsetMs += 1_250;
+  };
+
+  for (const part of run.partitions) {
+    const workerId = part.lease_owner ?? 'worker-01';
+    const attempts = Math.max(1, part.attempts);
+    if (part.status === 'pending' && part.attempts === 0) {
+      pushEntry(
+        part.partition_id,
+        1,
+        'scheduler',
+        'info',
+        'plan',
+        `Queued partition ${part.partition_id} awaiting worker lease`,
+      );
+      continue;
+    }
+
+    pushEntry(
+      part.partition_id,
+      1,
+      workerId,
+      'info',
+      'lease',
+      `${workerId} leased partition ${part.partition_id} (attempt 1/${part.max_attempts})`,
+    );
+    pushEntry(
+      part.partition_id,
+      1,
+      workerId,
+      'info',
+      'execute',
+      `Streaming snapshot pages for ${part.partition_id} using ${run.read_mode} read mode`,
+    );
+
+    if (attempts > 1) {
+      pushEntry(
+        part.partition_id,
+        1,
+        workerId,
+        'warn',
+        'execute',
+        `Transient sink timeout on ${part.partition_id}; retrying attempt 2/${part.max_attempts}`,
+      );
+      pushEntry(
+        part.partition_id,
+        attempts,
+        workerId,
+        'info',
+        'lease',
+        `${workerId} re-acquired partition lease for ${part.partition_id} (attempt ${attempts}/${part.max_attempts})`,
+      );
+    }
+
+    if (part.status === 'completed') {
+      const rowsOut = part.write_manifest?.rows_out ?? 0;
+      const bytesWritten = part.write_manifest?.bytes_written ?? 0;
+      pushEntry(
+        part.partition_id,
+        attempts,
+        workerId,
+        'info',
+        'complete',
+        `Completed partition ${part.partition_id} (${rowsOut} rows out, ${bytesWritten} bytes written)`,
+      );
+    } else if (part.status === 'failed') {
+      pushEntry(
+        part.partition_id,
+        attempts,
+        workerId,
+        'error',
+        'fail',
+        part.error_detail
+          ? `Partition ${part.partition_id} failed: ${part.error_detail}`
+          : `Partition ${part.partition_id} failed (${part.error_kind ?? 'execution_error'})`,
+      );
+    } else if (run.status === 'aborted') {
+      pushEntry(
+        part.partition_id,
+        attempts,
+        workerId,
+        'warn',
+        'cancelled',
+        `Partition ${part.partition_id} execution cancelled after run abort`,
+      );
+    }
+  }
+
+  const buf = { entries, truncated: false, droppedCount: 0 };
+  state.runLogs.set(run.id, buf);
+  return buf;
+}
+
+/** Test helper to override retained logs and truncation flags for a mock run. */
+export function seedMockRunLogs(
+  runId: string,
+  buf: { entries: RunLogEntry[]; truncated?: boolean; droppedCount?: number },
+): void {
+  state.runLogs.set(runId, {
+    entries: buf.entries.map((e) => ({ ...e })),
+    truncated: buf.truncated ?? false,
+    droppedCount: buf.droppedCount ?? 0,
+  });
 }
 
 function resolveMockActor(userId: string): {
@@ -4401,6 +4574,16 @@ export const handlers: HttpHandler[] = [
         throw validation(`duplicate column \`${col.column}\` in table_rule.columns`);
       }
       seenColumns.add(col.column);
+      const paramProblem = validateTransformParams(
+        col.action,
+        null,
+        col.classification,
+        col.transform_params,
+        `column \`${col.column}\``,
+      );
+      if (paramProblem) {
+        throw validation(paramProblem);
+      }
     }
 
     const targetColumns: PolicyColumnRule[] = body.column
@@ -4530,6 +4713,7 @@ export const handlers: HttpHandler[] = [
         entityType,
         effectiveKeyName ?? 'ephemeral-preview-key',
         inputs,
+        colRule.transform_params ?? null,
       );
 
       return {
@@ -4822,6 +5006,177 @@ export const handlers: HttpHandler[] = [
     return summary;
   }),
 
+  // ---- Transform presets ----
+  route('get', '/transform-presets', ({ caller }) => {
+    requirePermission(caller, 'catalog:read');
+    return state.transformPresets.map((p) => ({
+      ...p,
+      transform_params: p.transform_params ? { ...p.transform_params } : null,
+    }));
+  }),
+  route(
+    'post',
+    '/transform-presets',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'policies:author');
+      const body = await jsonBody<CreateTransformPresetRequest>(request);
+      const name = body.name?.trim() ?? '';
+      if (!name) throw validation('transform preset name must be non-empty');
+      if (name.length > 128) throw validation('transform preset name exceeds 128 characters');
+      const description = body.description?.trim() ?? '';
+      if (description.length > 512) {
+        throw validation('transform preset description exceeds 512 characters');
+      }
+      const keyName = body.key_name?.trim() || null;
+      const paramProblem = validateTransformParams(
+        body.action,
+        null,
+        null,
+        body.transform_params,
+        `transform preset \`${name}\``,
+      );
+      if (paramProblem) throw validation(paramProblem);
+      if (state.transformPresets.some((p) => p.name.toLowerCase() === name.toLowerCase())) {
+        throw conflict(`transform preset \`${name}\` already exists`);
+      }
+      const now = new Date().toISOString();
+      const created: TransformPresetRecord = {
+        id: nextMockId(MOCK_ID_KIND.transformPreset),
+        name,
+        description,
+        action: body.action,
+        key_name: keyName,
+        transform_params: body.transform_params ? { ...body.transform_params } : null,
+        built_in: false,
+        created_by: caller.id,
+        updated_by: caller.id,
+        created_at: now,
+        updated_at: now,
+      };
+      state.transformPresets.push(created);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'transform_preset.create',
+        resource_kind: 'transform_preset',
+        resource_id: created.id,
+        metadata: { name: created.name, action: created.action },
+      });
+      emitMockEvent(caller, {
+        kind: 'transform_preset_created',
+        resourceKind: 'transform_preset',
+        resourceId: created.id,
+        summary: `${caller.username} created transform preset "${created.name}"`,
+        severity: 'info',
+      });
+      return {
+        ...created,
+        transform_params: created.transform_params ? { ...created.transform_params } : null,
+      };
+    },
+    { status: 201 },
+  ),
+  route('patch', '/transform-presets/{id}', async ({ params, request, caller }) => {
+    requirePermission(caller, 'policies:author');
+    const id = params.id ?? '';
+    const existing = state.transformPresets.find((p) => p.id === id);
+    if (!existing) throw notFound('transform_preset', id);
+    if (existing.built_in) {
+      throw forbidden(`built-in transform preset \`${existing.name}\` is read-only`);
+    }
+    const body = await jsonBody<UpdateTransformPresetRequest>(request);
+    const nextName =
+      body.name !== undefined && body.name !== null ? body.name.trim() : existing.name;
+    if (!nextName) throw validation('transform preset name must be non-empty');
+    if (nextName.length > 128) throw validation('transform preset name exceeds 128 characters');
+    const nextDesc =
+      body.description !== undefined && body.description !== null
+        ? body.description.trim()
+        : existing.description;
+    if (nextDesc.length > 512) {
+      throw validation('transform preset description exceeds 512 characters');
+    }
+    const nextAction = body.action ?? existing.action;
+    const nextKeyName =
+      body.key_name !== undefined ? body.key_name?.trim() || null : (existing.key_name ?? null);
+    const nextParams =
+      body.transform_params !== undefined
+        ? body.transform_params
+          ? { ...body.transform_params }
+          : null
+        : (existing.transform_params ?? null);
+
+    const paramProblem = validateTransformParams(
+      nextAction,
+      null,
+      null,
+      nextParams,
+      `transform preset \`${nextName}\``,
+    );
+    if (paramProblem) throw validation(paramProblem);
+    if (
+      state.transformPresets.some(
+        (p) => p.id !== existing.id && p.name.toLowerCase() === nextName.toLowerCase(),
+      )
+    ) {
+      throw conflict(`transform preset \`${nextName}\` already exists`);
+    }
+    existing.name = nextName;
+    existing.description = nextDesc;
+    existing.action = nextAction;
+    existing.key_name = nextKeyName;
+    existing.transform_params = nextParams;
+    existing.updated_by = caller.id;
+    existing.updated_at = new Date().toISOString();
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'transform_preset.update',
+      resource_kind: 'transform_preset',
+      resource_id: existing.id,
+      metadata: { name: existing.name, action: existing.action },
+    });
+    emitMockEvent(caller, {
+      kind: 'transform_preset_updated',
+      resourceKind: 'transform_preset',
+      resourceId: existing.id,
+      summary: `${caller.username} updated transform preset "${existing.name}"`,
+      severity: 'info',
+    });
+    return {
+      ...existing,
+      transform_params: existing.transform_params ? { ...existing.transform_params } : null,
+    };
+  }),
+  route('delete', '/transform-presets/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'policies:author');
+    const id = params.id ?? '';
+    const idx = state.transformPresets.findIndex((p) => p.id === id);
+    if (idx === -1) throw notFound('transform_preset', id);
+    const existing = state.transformPresets[idx];
+    if (!existing) throw notFound('transform_preset', id);
+    if (existing.built_in) {
+      throw forbidden(`built-in transform preset \`${existing.name}\` cannot be deleted`);
+    }
+    state.transformPresets.splice(idx, 1);
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'transform_preset.delete',
+      resource_kind: 'transform_preset',
+      resource_id: existing.id,
+      metadata: { name: existing.name },
+    });
+    emitMockEvent(caller, {
+      kind: 'transform_preset_deleted',
+      resourceKind: 'transform_preset',
+      resourceId: existing.id,
+      summary: `${caller.username} deleted transform preset "${existing.name}"`,
+      severity: 'info',
+    });
+    return { id: existing.id, deleted: true };
+  }),
+
   // --- schema drift ledger --------------------------------------------------------------------
   route('get', '/schema-changes', ({ url, caller }) => {
     requirePermission(caller, 'catalog:read');
@@ -4951,7 +5306,11 @@ export const handlers: HttpHandler[] = [
           });
           continue;
         }
-        const validated = validateCronExpression(pipe.schedule_cron);
+        const validated = validateCronExpression(
+          pipe.schedule_cron,
+          new Date(),
+          pipe.schedule_timezone,
+        );
         if (!validated.valid) {
           errors.push({
             pipeline_id: pipelineId,
@@ -4962,6 +5321,11 @@ export const handlers: HttpHandler[] = [
         }
         pipe.schedule_enabled = true;
         pipe.next_run_at = validated.nextRunIso;
+        pipe.consecutive_failures = 0;
+        pipe.first_failure_at = null;
+        pipe.failure_warning_sent_at = null;
+        pipe.auto_disabled_at = null;
+        pipe.auto_disable_reason = null;
       } else {
         pipe.schedule_enabled = false;
         pipe.next_run_at = null;
@@ -5055,12 +5419,26 @@ export const handlers: HttpHandler[] = [
       }
 
       let nextCron = source.schedule_cron;
+      let nextTimezone = source.schedule_timezone ?? null;
+      if (Object.prototype.hasOwnProperty.call(body, 'schedule_timezone')) {
+        const rawTz = body.schedule_timezone;
+        if (rawTz === null || rawTz === undefined || rawTz.trim() === '') {
+          nextTimezone = null;
+        } else {
+          const trimmedTz = rawTz.trim();
+          if (!isValidTimeZone(trimmedTz)) {
+            throw badRequest(`invalid IANA timezone \`${trimmedTz}\``);
+          }
+          nextTimezone = trimmedTz;
+        }
+      }
       if (Object.prototype.hasOwnProperty.call(body, 'schedule_cron')) {
         const raw = body.schedule_cron;
         if (raw === null || raw === undefined || raw.trim() === '') {
           nextCron = null;
+          nextTimezone = null;
         } else {
-          const validated = validateCronExpression(raw);
+          const validated = validateCronExpression(raw, new Date(), nextTimezone);
           if (!validated.valid) throw badRequest(validated.error);
           nextCron = validated.normalized;
         }
@@ -5072,7 +5450,7 @@ export const handlers: HttpHandler[] = [
       }
       let nextRunAt: string | null = null;
       if (desiredEnabled && nextCron) {
-        const validated = validateCronExpression(nextCron);
+        const validated = validateCronExpression(nextCron, new Date(), nextTimezone);
         if (!validated.valid) throw badRequest(validated.error);
         nextRunAt = validated.nextRunIso;
       }
@@ -5087,9 +5465,19 @@ export const handlers: HttpHandler[] = [
         target_mode: targetMode,
         drift_policy: driftPolicy,
         schedule_cron: nextCron,
+        schedule_timezone: nextCron ? nextTimezone : null,
         schedule_enabled: desiredEnabled,
         next_run_at: nextRunAt,
         last_scheduled_at: null,
+        consecutive_failures: 0,
+        first_failure_at: null,
+        failure_warning_sent_at: null,
+        auto_disabled_at: null,
+        auto_disable_reason: null,
+        failure_warning_count: source.failure_warning_count,
+        failure_warning_window_hours: source.failure_warning_window_hours,
+        failure_auto_disable_count: source.failure_auto_disable_count,
+        failure_auto_disable_window_hours: source.failure_auto_disable_window_hours,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -5135,12 +5523,18 @@ export const handlers: HttpHandler[] = [
           `pipeline must reference an approved policy version (v${pv.version} is ${pv.state})`,
         );
       }
+      const rawTz = body.schedule_timezone?.trim() ?? '';
+      if (rawTz && !isValidTimeZone(rawTz)) {
+        throw badRequest(`invalid IANA timezone \`${rawTz}\``);
+      }
       const trimmedCron = body.schedule_cron?.trim() ?? '';
       let normalizedCron: string | null = null;
+      let normalizedTimezone: string | null = null;
       let scheduleEnabled = false;
       let nextRunAt: string | null = null;
       if (trimmedCron) {
-        const validated = validateCronExpression(trimmedCron);
+        normalizedTimezone = rawTz || null;
+        const validated = validateCronExpression(trimmedCron, new Date(), normalizedTimezone);
         if (!validated.valid) {
           throw badRequest(validated.error);
         }
@@ -5160,9 +5554,19 @@ export const handlers: HttpHandler[] = [
         target_mode: body.target_mode,
         drift_policy: driftPolicy,
         schedule_cron: normalizedCron,
+        schedule_timezone: normalizedTimezone,
         schedule_enabled: scheduleEnabled,
         next_run_at: nextRunAt,
         last_scheduled_at: null,
+        consecutive_failures: 0,
+        first_failure_at: null,
+        failure_warning_sent_at: null,
+        auto_disabled_at: null,
+        auto_disable_reason: null,
+        failure_warning_count: 20,
+        failure_warning_window_hours: 96,
+        failure_auto_disable_count: 30,
+        failure_auto_disable_window_hours: 168,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -5212,22 +5616,52 @@ export const handlers: HttpHandler[] = [
     const nextPolicyVersion = body.policy_version ?? existing.policy_version;
     const nextTargetMode = body.target_mode ?? existing.target_mode;
     let nextScheduleCron = existing.schedule_cron;
+    let nextScheduleTimezone = existing.schedule_timezone ?? null;
     let nextScheduleEnabled = existing.schedule_enabled;
     let nextRunAt = existing.next_run_at;
+    let tzProvided = false;
+    if (Object.prototype.hasOwnProperty.call(body, 'schedule_timezone')) {
+      tzProvided = true;
+      const rawTz = body.schedule_timezone;
+      if (rawTz === null || rawTz === undefined || rawTz.trim() === '') {
+        nextScheduleTimezone = null;
+      } else {
+        const trimmedTz = rawTz.trim();
+        if (!isValidTimeZone(trimmedTz)) {
+          throw badRequest(`invalid IANA timezone \`${trimmedTz}\``);
+        }
+        nextScheduleTimezone = trimmedTz;
+      }
+    }
     if (body.schedule_cron !== undefined) {
       const trimmedCron = body.schedule_cron?.trim() ?? '';
       if (!trimmedCron) {
         nextScheduleCron = null;
+        nextScheduleTimezone = null;
         nextScheduleEnabled = false;
         nextRunAt = null;
       } else {
-        const validated = validateCronExpression(trimmedCron);
+        const validated = validateCronExpression(trimmedCron, new Date(), nextScheduleTimezone);
         if (!validated.valid) {
           throw badRequest(validated.error);
         }
         nextScheduleCron = validated.normalized;
         nextScheduleEnabled = existing.schedule_cron === null ? true : existing.schedule_enabled;
         nextRunAt = nextScheduleEnabled ? validated.nextRunIso : null;
+      }
+    } else if (tzProvided) {
+      if (!nextScheduleCron) {
+        nextScheduleTimezone = null;
+      } else if (nextScheduleEnabled) {
+        const validated = validateCronExpression(
+          nextScheduleCron,
+          new Date(),
+          nextScheduleTimezone,
+        );
+        if (!validated.valid) {
+          throw badRequest(validated.error);
+        }
+        nextRunAt = validated.nextRunIso;
       }
     }
 
@@ -5267,6 +5701,7 @@ export const handlers: HttpHandler[] = [
     existing.policy_version = nextPolicyVersion;
     existing.target_mode = nextTargetMode;
     existing.schedule_cron = nextScheduleCron;
+    existing.schedule_timezone = nextScheduleTimezone;
     existing.schedule_enabled = nextScheduleEnabled;
     existing.next_run_at = nextRunAt;
 
@@ -5345,6 +5780,20 @@ export const handlers: HttpHandler[] = [
     if (!pipe) throw notFound('pipeline', id);
     const body = await jsonBody<UpdatePipelineScheduleRequest>(request);
 
+    let nextTimezone = pipe.schedule_timezone ?? null;
+    if (Object.prototype.hasOwnProperty.call(body, 'schedule_timezone')) {
+      const rawTz = body.schedule_timezone;
+      if (rawTz === null || rawTz === undefined || rawTz.trim() === '') {
+        nextTimezone = null;
+      } else {
+        const trimmedTz = rawTz.trim();
+        if (!isValidTimeZone(trimmedTz)) {
+          throw badRequest(`invalid IANA timezone \`${trimmedTz}\``);
+        }
+        nextTimezone = trimmedTz;
+      }
+    }
+
     let nextCron = pipe.schedule_cron;
     let cronProvided = false;
     if (Object.prototype.hasOwnProperty.call(body, 'schedule_cron')) {
@@ -5352,8 +5801,9 @@ export const handlers: HttpHandler[] = [
       const raw = body.schedule_cron;
       if (raw === null || raw === undefined || raw.trim() === '') {
         nextCron = null;
+        nextTimezone = null;
       } else {
-        const validated = validateCronExpression(raw);
+        const validated = validateCronExpression(raw, new Date(), nextTimezone);
         if (!validated.valid) {
           throw badRequest(validated.error);
         }
@@ -5367,6 +5817,7 @@ export const handlers: HttpHandler[] = [
         throw badRequest('cannot enable schedule without a valid cron expression');
       }
       nextEnabled = false;
+      nextTimezone = null;
     } else if (typeof body.schedule_enabled === 'boolean') {
       nextEnabled = body.schedule_enabled;
     } else if (cronProvided) {
@@ -5377,16 +5828,71 @@ export const handlers: HttpHandler[] = [
 
     let nextRunAt: string | null = null;
     if (nextCron && nextEnabled) {
-      const validated = validateCronExpression(nextCron);
+      const validated = validateCronExpression(nextCron, new Date(), nextTimezone);
       if (!validated.valid) {
         throw badRequest(validated.error);
       }
       nextRunAt = validated.nextRunIso;
     }
 
+    const nextWarnCount = Object.prototype.hasOwnProperty.call(body, 'failure_warning_count')
+      ? (body.failure_warning_count ?? null)
+      : (pipe.failure_warning_count ?? null);
+    const nextWarnWindowHours =
+      body.failure_warning_window_hours ?? pipe.failure_warning_window_hours;
+    const nextAutoDisableCount = Object.prototype.hasOwnProperty.call(
+      body,
+      'failure_auto_disable_count',
+    )
+      ? (body.failure_auto_disable_count ?? null)
+      : (pipe.failure_auto_disable_count ?? null);
+    const nextAutoDisableWindowHours =
+      body.failure_auto_disable_window_hours ?? pipe.failure_auto_disable_window_hours;
+
+    if (nextWarnCount !== null && nextWarnCount < 1) {
+      throw validation('failure_warning_count must be at least 1');
+    }
+    if (nextAutoDisableCount !== null && nextAutoDisableCount < 1) {
+      throw validation('failure_auto_disable_count must be at least 1');
+    }
+    if (
+      nextWarnCount !== null &&
+      nextAutoDisableCount !== null &&
+      nextWarnCount >= nextAutoDisableCount
+    ) {
+      throw validation(
+        'failure_warning_count must be strictly less than failure_auto_disable_count',
+      );
+    }
+    if (nextWarnWindowHours < 1) {
+      throw validation('failure_warning_window_hours must be at least 1');
+    }
+    if (nextAutoDisableWindowHours < 1) {
+      throw validation('failure_auto_disable_window_hours must be at least 1');
+    }
+
+    const wasEnabled = pipe.schedule_enabled;
+    const wasAutoDisabled = Boolean(pipe.auto_disabled_at);
+
     pipe.schedule_cron = nextCron;
+    pipe.schedule_timezone = nextTimezone;
     pipe.schedule_enabled = nextEnabled;
     pipe.next_run_at = nextRunAt;
+    pipe.failure_warning_count = nextWarnCount;
+    pipe.failure_warning_window_hours = nextWarnWindowHours;
+    pipe.failure_auto_disable_count = nextAutoDisableCount;
+    pipe.failure_auto_disable_window_hours = nextAutoDisableWindowHours;
+
+    if (nextCron === null) {
+      pipe.auto_disabled_at = null;
+      pipe.auto_disable_reason = null;
+    } else if (nextEnabled && (!wasEnabled || wasAutoDisabled)) {
+      pipe.consecutive_failures = 0;
+      pipe.first_failure_at = null;
+      pipe.failure_warning_sent_at = null;
+      pipe.auto_disabled_at = null;
+      pipe.auto_disable_reason = null;
+    }
 
     emitMockEvent(caller, {
       kind: 'pipeline_updated',
@@ -5687,6 +6193,122 @@ export const handlers: HttpHandler[] = [
     requirePermission(caller, 'catalog:read');
     findRun(params.id ?? '');
     return state.lineage.filter((e) => e.run_id === params.id);
+  }),
+  route('get', '/runs/{id}/logs', ({ request, params, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const run = findRun(params.id ?? '');
+    const buf = ensureMockRunLogs(run);
+    const url = new URL(request.url);
+    const partitionId = url.searchParams.get('partition_id')?.trim() || null;
+    const rawAttempt = url.searchParams.get('attempt');
+    const attempt =
+      rawAttempt !== null && rawAttempt.trim() !== '' ? Number.parseInt(rawAttempt, 10) : null;
+    const rawLevel = url.searchParams.get('level')?.trim().toLowerCase() || null;
+    let level: RunLogLevel | null = null;
+    if (rawLevel !== null) {
+      if (rawLevel === 'info' || rawLevel === 'warn' || rawLevel === 'error') {
+        level = rawLevel;
+      } else {
+        throw badRequest('invalid log level filter; expected `info`, `warn`, or `error`');
+      }
+    }
+    const q = url.searchParams.get('q')?.trim().toLowerCase() || null;
+    const rawCursor = url.searchParams.get('cursor');
+    const cursor =
+      rawCursor !== null && rawCursor.trim() !== '' ? Number.parseInt(rawCursor, 10) : null;
+    const rawLimit = url.searchParams.get('limit');
+    const parsedLimit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : 200;
+    const limit = Number.isFinite(parsedLimit) ? Math.min(500, Math.max(1, parsedLimit)) : 200;
+
+    const availablePartitions = new Set<string>();
+    const availableAttempts = new Set<number>();
+    const matching: RunLogEntry[] = [];
+
+    for (const entry of buf.entries) {
+      availablePartitions.add(entry.partition_id);
+      availableAttempts.add(entry.attempt);
+      if (partitionId && entry.partition_id !== partitionId) continue;
+      if (attempt !== null && Number.isFinite(attempt) && entry.attempt !== attempt) continue;
+      if (level && entry.level !== level) continue;
+      if (q) {
+        const hay =
+          `${entry.message} ${entry.stage} ${entry.partition_id} ${entry.worker_id}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      matching.push(entry);
+    }
+
+    const afterCursor =
+      cursor !== null && Number.isFinite(cursor)
+        ? matching.filter((e) => e.seq > cursor)
+        : matching;
+    const page = afterCursor.slice(0, limit).map((e) => ({ ...e }));
+    const hasMore = afterCursor.length > limit;
+    const nextCursor = hasMore && page.length > 0 ? page[page.length - 1]!.seq : null;
+
+    const resp: RunLogsResponse = {
+      run_id: run.id,
+      entries: page,
+      total_retained: buf.entries.length,
+      total_matching: matching.length,
+      truncated: buf.truncated,
+      dropped_count: buf.droppedCount,
+      next_cursor: nextCursor,
+      available_partitions: [...availablePartitions].sort(),
+      available_attempts: [...availableAttempts].sort((a, b) => a - b),
+    };
+    return resp;
+  }),
+  http.get(`${API_BASE}/runs/:id/logs/download`, ({ request, params }) => {
+    try {
+      const caller = authenticate(request);
+      requirePermission(caller, 'catalog:read');
+      const runId = typeof params.id === 'string' ? params.id : '';
+      const run = findRun(runId);
+      const buf = ensureMockRunLogs(run);
+      const url = new URL(request.url);
+      const rawFormat = (url.searchParams.get('format') ?? 'text').trim().toLowerCase();
+      if (
+        rawFormat !== '' &&
+        rawFormat !== 'text' &&
+        rawFormat !== 'txt' &&
+        rawFormat !== 'log' &&
+        rawFormat !== 'jsonl' &&
+        rawFormat !== 'ndjson'
+      ) {
+        throw badRequest('unsupported run log download format; expected `text` or `jsonl`');
+      }
+      const isJsonl = rawFormat === 'jsonl' || rawFormat === 'ndjson';
+      const shortId = run.id.slice(0, 8);
+      const body = isJsonl
+        ? buf.entries.map((e) => JSON.stringify(e)).join('\n') +
+          (buf.entries.length > 0 ? '\n' : '')
+        : buf.entries
+            .map(
+              (e) =>
+                `${e.timestamp} [${e.level.toUpperCase()}] ${e.partition_id} #${e.attempt} [${e.stage}] ${e.message}\n`,
+            )
+            .join('');
+      return new HttpResponse(body, {
+        status: 200,
+        headers: {
+          'Content-Type': isJsonl
+            ? 'application/x-ndjson; charset=utf-8'
+            : 'text/plain; charset=utf-8',
+          'Content-Disposition': `attachment; filename="unbak-run-${shortId}.${isJsonl ? 'jsonl' : 'log'}"`,
+          'Cache-Control': 'no-store',
+          'X-Run-Logs-Truncated': buf.truncated ? 'true' : 'false',
+        },
+      });
+    } catch (err) {
+      if (err instanceof MockHttpError) {
+        return HttpResponse.json(
+          { error: { code: err.code, message: err.message } },
+          { status: err.status },
+        );
+      }
+      throw err;
+    }
   }),
   route('get', '/notifications/channels', ({ caller }) => {
     requirePermission(caller, 'notifications:manage');
@@ -6131,10 +6753,21 @@ function mockTransformSamples(
   entityType: string,
   keyName: string,
   inputs: readonly string[],
+  params: TransformParams | null = null,
 ): PreviewSamplePair[] {
   const lt = logicalType.toLowerCase();
   const col = column.toLowerCase();
   const fakeNames = ['Avery Chen', 'Jordan Patel', 'Morgan Ellis', 'Casey Brooks', 'Riley Shaw'];
+  const fakeFirst = ['Avery', 'Jordan', 'Morgan', 'Casey', 'Riley'];
+  const fakeLast = ['Chen', 'Patel', 'Ellis', 'Brooks', 'Shaw'];
+  const fakeCities = ['Springfield', 'Riverdale', 'Oakridge', 'Fairview', 'Cedarville'];
+  const fakeCompanies = [
+    'Northwind Health',
+    'Solstice Labs',
+    'Meridian Care',
+    'Harbor Systems',
+    'Summit Analytics',
+  ];
 
   return inputs.map((input, idx) => {
     switch (action) {
@@ -6144,11 +6777,17 @@ function mockTransformSamples(
       case 'null':
         return { input, output: null };
       case 'redact': {
+        const maskChar = params?.mask_char ?? '*';
         const chars = Array.from(input);
-        const keep = chars.length <= 4 ? 0 : 4;
-        const maskEnd = chars.length - keep;
+        const keep =
+          params?.keep_last !== undefined && params.keep_last !== null
+            ? Math.min(params.keep_last, chars.length)
+            : chars.length <= 4
+              ? 0
+              : 4;
+        const maskEnd = Math.max(0, chars.length - keep);
         const masked = chars
-          .map((ch, i) => (i < maskEnd && /[a-zA-Z0-9]/.test(ch) ? '*' : ch))
+          .map((ch, i) => (i < maskEnd && /[a-zA-Z0-9]/.test(ch) ? maskChar : ch))
           .join('');
         return { input, output: masked };
       }
@@ -6157,17 +6796,75 @@ function mockTransformSamples(
           `${policyId}|${keyName}|${tableRef}|${column}|${input}`,
           12,
         );
+        if (params?.format_preserving) {
+          let cursor = 0;
+          const preserved = Array.from(input)
+            .map((ch) => {
+              const byte = Number.parseInt(
+                digest.slice((cursor % 6) * 2, (cursor % 6) * 2 + 2),
+                16,
+              );
+              cursor += 1;
+              if (ch >= '0' && ch <= '9') return String(byte % 10);
+              if (ch >= 'A' && ch <= 'Z') return String.fromCharCode(65 + (byte % 26));
+              if (ch >= 'a' && ch <= 'z') return String.fromCharCode(97 + (byte % 26));
+              return ch;
+            })
+            .join('');
+          return { input, output: preserved };
+        }
         return { input, output: `tok_${digest}` };
       }
       case 'date_shift': {
+        const maxDays = params?.max_days ?? 180;
+        const generalizeOver89 = params?.generalize_over_89 ?? false;
+        const yearMatch = /^(\d{4})-\d{2}-\d{2}/.exec(input);
+        if (generalizeOver89 && yearMatch) {
+          const year = Number.parseInt(yearMatch[1] ?? '2000', 10);
+          if (year <= 1937) {
+            return { input, output: `${year}-01-01` };
+          }
+        }
         const hex = deterministicHex(`${policyId}|${keyName}|${entityType}|${input}`, 8);
-        const raw = Number.parseInt(hex, 16) % 361;
-        const offsetDays = raw - 180 || 17;
+        const span = maxDays * 2 + 1;
+        const raw = Number.parseInt(hex, 16) % span;
+        const offsetDays = raw - maxDays || Math.min(17, maxDays);
         return { input, output: shiftIsoDate(input, offsetDays) };
       }
       case 'fake': {
         const hex = deterministicHex(`${policyId}|${keyName}|${entityType}|${column}|${input}`, 8);
         const num = Number.parseInt(hex, 16);
+        const kind = params?.kind;
+        if (kind === 'first_name') {
+          return { input, output: fakeFirst[(num + idx) % fakeFirst.length] ?? 'Avery' };
+        }
+        if (kind === 'last_name') {
+          return { input, output: fakeLast[(num + idx) % fakeLast.length] ?? 'Chen' };
+        }
+        if (kind === 'full_name') {
+          return { input, output: fakeNames[(num + idx) % fakeNames.length] ?? 'Avery Chen' };
+        }
+        if (kind === 'email') {
+          return { input, output: `user.${hex.slice(0, 6)}@synthetic.invalid` };
+        }
+        if (kind === 'phone') {
+          return { input, output: `555-01${String(num % 100).padStart(2, '0')}` };
+        }
+        if (kind === 'address') {
+          return { input, output: `${100 + (num % 899)} Oak St` };
+        }
+        if (kind === 'city') {
+          return { input, output: fakeCities[(num + idx) % fakeCities.length] ?? 'Springfield' };
+        }
+        if (kind === 'company') {
+          return {
+            input,
+            output: fakeCompanies[(num + idx) % fakeCompanies.length] ?? 'Northwind Health',
+          };
+        }
+        if (kind === 'mrn') {
+          return { input, output: `MRN-${String(100000 + (num % 899999))}` };
+        }
         if (lt.includes('int') || lt.includes('uint')) {
           return { input, output: String(100000 + (num % 899999)) };
         }
@@ -6180,6 +6877,27 @@ function mockTransformSamples(
         return { input, output: `SYN-${hex.slice(0, 8).toUpperCase()}` };
       }
       case 'generalize': {
+        const mode = params?.mode;
+        if (mode === 'zip3_safe_harbor') {
+          const digits = input.replace(/\D/g, '').slice(0, 3);
+          return {
+            input,
+            output: digits.length < 3 || LOW_POPULATION_ZIP3.has(digits) ? '000' : digits,
+          };
+        }
+        if (mode === 'year_only') {
+          const yearMatch = /^(\d{4})/.exec(input);
+          return { input, output: yearMatch ? (yearMatch[1] ?? input) : input };
+        }
+        if (mode && typeof mode === 'object' && 'bucket' in mode) {
+          const width = Math.max(2, mode.bucket);
+          const num = Number.parseFloat(input);
+          if (!Number.isNaN(num)) {
+            const bucket = Math.floor(num / width) * width;
+            return { input, output: `${bucket}..${bucket + width - 1}` };
+          }
+          return { input, output: input };
+        }
         if (/^\d{5}(-\d{4})?$/.test(input) || col.includes('zip') || col.includes('postal')) {
           const digits = input.replace(/\D/g, '').slice(0, 3);
           return {

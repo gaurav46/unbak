@@ -195,6 +195,9 @@ pub fn console_path_for_event(event: &RealtimeEvent) -> String {
         | RealtimeEventKind::RunAborted => {
             format!("/pipelines?runId={}", event.resource_id)
         }
+        RealtimeEventKind::PipelineFailureWarning | RealtimeEventKind::PipelineAutoDisabled => {
+            "/pipelines".to_owned()
+        }
         RealtimeEventKind::SchemaDriftDetected => "/catalog?view=changes".to_owned(),
         RealtimeEventKind::PolicyVersionSubmitted
         | RealtimeEventKind::PolicyVersionApproved
@@ -1467,6 +1470,31 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_failure_alert_events_route_to_pipelines_and_build_metadata_only_payloads() {
+        for (kind, expected_kind_str) in [
+            (
+                RealtimeEventKind::PipelineFailureWarning,
+                "pipeline_failure_warning",
+            ),
+            (
+                RealtimeEventKind::PipelineAutoDisabled,
+                "pipeline_auto_disabled",
+            ),
+        ] {
+            let event = test_event(kind);
+            assert_eq!(console_path_for_event(&event), "/pipelines");
+
+            let generic = build_generic_webhook_payload(&event, Uuid::new_v4(), false);
+            assert_eq!(generic["event_kind"], expected_kind_str);
+            assert_eq!(generic["console_path"], "/pipelines");
+
+            let slack = build_slack_webhook_payload(&event, false);
+            let slack_text = slack["text"].as_str().expect("slack text");
+            assert!(slack_text.contains("/pipelines"));
+        }
+    }
+
+    #[test]
     fn channel_scope_matching_respects_wildcards_pipelines_and_environments() {
         let p1 = Uuid::new_v4();
         let p2 = Uuid::new_v4();
@@ -1819,6 +1847,8 @@ mod tests {
                                 action: ColumnAction::Keep,
                                 entity_type: None,
                                 key_name: None,
+                                transform_params: None,
+                                preset_id: None,
                             }],
                             rows: vec![],
                         }],
@@ -1855,6 +1885,7 @@ mod tests {
                     target_mode: TargetMode::Raw,
                     drift_policy: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
@@ -1871,6 +1902,7 @@ mod tests {
                     target_mode: TargetMode::Raw,
                     drift_policy: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
@@ -1927,6 +1959,8 @@ mod tests {
                     action: ColumnAction::Keep,
                     entity_type: None,
                     key_name: None,
+                    transform_params: None,
+                    preset_id: None,
                 }],
                 rows: vec![],
             }],
@@ -2173,6 +2207,7 @@ mod tests {
                     target_mode: TargetMode::Raw,
                     drift_policy: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
@@ -2230,6 +2265,7 @@ mod tests {
                     target_mode: None,
                     drift_policy: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                     schedule_enabled: None,
                 },
             )
@@ -2263,6 +2299,7 @@ mod tests {
                     policy_version: Some(pv_a2),
                     target_mode: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
@@ -2313,6 +2350,7 @@ mod tests {
                     policy_version: Some(pv_b),
                     target_mode: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await

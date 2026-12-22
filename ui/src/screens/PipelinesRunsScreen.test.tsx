@@ -4,7 +4,7 @@ import { http, HttpResponse } from 'msw';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { setRunPollIntervalMs } from '../api/hooks';
-import type { Run } from '../api/types';
+import type { Pipeline, Run } from '../api/types';
 import { PIPELINE_CLAIMS, PIPELINE_CLINICAL, POLICY_CLINICAL, POLICY_PROD } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -54,7 +54,8 @@ describe('PipelinesRunsScreen', () => {
     await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
     await waitFor(() => expect(versionSelect).toHaveValue('2'));
     await user.selectOptions(within(form).getByLabelText(/target mode/i), 'lake');
-    await user.type(within(form).getByLabelText(/schedule/i), '0 3 * * *');
+    await user.click(within(form).getByRole('tab', { name: /^cron$/i }));
+    await user.type(within(form).getByLabelText(/cron expression/i), '0 3 * * *');
     await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
 
     expect(
@@ -1432,10 +1433,11 @@ describe('PipelinesRunsScreen', () => {
       name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
     });
     const nameInput = within(form).getByLabelText(/pipeline name/i);
-    const cronInput = within(form).getByLabelText(/schedule \(cron, optional\)/i);
 
     await user.clear(nameInput);
     await user.type(nameInput, 'clinical-lowerenv-v2-renamed');
+    await user.click(within(form).getByRole('tab', { name: /^cron$/i }));
+    const cronInput = within(form).getByLabelText(/cron expression/i);
     await user.clear(cronInput);
     await user.type(cronInput, '0 3 * * *');
     await user.click(within(form).getByRole('button', { name: /save changes/i }));
@@ -1665,7 +1667,8 @@ describe('PipelinesRunsScreen', () => {
     await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
     await waitFor(() => expect(within(form).getByLabelText(/policy version/i)).toHaveValue('2'));
 
-    const cronInput = within(form).getByLabelText(/schedule/i);
+    await user.click(within(form).getByRole('tab', { name: /^cron$/i }));
+    const cronInput = within(form).getByLabelText(/cron expression/i);
     await user.type(cronInput, 'not a cron');
     expect(within(form).getByText(/expected 5 fields/i)).toBeInTheDocument();
     expect(within(form).getByRole('button', { name: /^create pipeline$/i })).toBeDisabled();
@@ -1674,6 +1677,63 @@ describe('PipelinesRunsScreen', () => {
     await user.type(cronInput, '0 2 * * *');
     expect(within(form).getByText(/valid cron · daily at 02:00 utc/i)).toBeInTheDocument();
     expect(within(form).getByRole('button', { name: /^create pipeline$/i })).toBeEnabled();
+  });
+
+  it('supports interval presets and IANA timezone selection in CreatePipelineForm and InlineScheduleEditor', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+
+    // Edit schedule on claims-to-iceberg-lake using preset chips and America/New_York timezone.
+    await user.click(
+      screen.getByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
+    );
+    const scheduleForm = screen.getByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    expect(within(scheduleForm).getByRole('tab', { name: /^scheduled$/i })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    expect(within(scheduleForm).getByLabelText(/^interval preset$/i)).toHaveValue('0 2 * * *');
+
+    await user.selectOptions(within(scheduleForm).getByLabelText(/time zone/i), 'America/New_York');
+    expect(
+      within(scheduleForm).getByText(/valid schedule · daily at 02:00 america\/new_york · next:/i),
+    ).toBeInTheDocument();
+
+    await user.click(within(scheduleForm).getByRole('button', { name: /^6h$/i }));
+    expect(within(scheduleForm).getByLabelText(/^interval preset$/i)).toHaveValue('0 */6 * * *');
+    expect(
+      within(scheduleForm).getByText(/every 6 hours \(america\/new_york\)/i),
+    ).toBeInTheDocument();
+
+    await user.click(within(scheduleForm).getByRole('button', { name: /^save schedule$/i }));
+    await waitFor(() =>
+      expect(screen.getByText('0 */6 * * * (America/New_York)')).toBeInTheDocument(),
+    );
+
+    // Create a new pipeline using Scheduled preset + Europe/London timezone.
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm = screen.getByRole('form', { name: /create pipeline/i });
+    await within(createForm).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+    await user.type(within(createForm).getByLabelText(/pipeline name/i), 'london-hourly-sync');
+    await user.selectOptions(within(createForm).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+    await waitFor(() =>
+      expect(within(createForm).getByLabelText(/policy version/i)).toHaveValue('2'),
+    );
+
+    await user.click(within(createForm).getByRole('tab', { name: /^scheduled$/i }));
+    await user.selectOptions(within(createForm).getByLabelText(/^interval preset$/i), '0 * * * *');
+    await user.selectOptions(within(createForm).getByLabelText(/time zone/i), 'Europe/London');
+    expect(
+      within(createForm).getByText(/valid schedule · hourly at :00 europe\/london · next:/i),
+    ).toBeInTheDocument();
+
+    await user.click(within(createForm).getByRole('button', { name: /^create pipeline$/i }));
+    expect(await screen.findByRole('heading', { name: 'london-hourly-sync' })).toBeInTheDocument();
+    expect(screen.getByText('0 * * * * (Europe/London)')).toBeInTheDocument();
   });
 
   it('supports pause/resume, adding, editing, and clearing schedules inline', async () => {
@@ -1697,29 +1757,27 @@ describe('PipelinesRunsScreen', () => {
     );
     await waitFor(() => expect(screen.getByText('Active')).toBeInTheDocument());
 
-    // Add a schedule to the manual-only clinical-lowerenv-to-clickhouse pipeline.
+    // Add a schedule to the manual-only clinical-lowerenv-to-clickhouse pipeline via quick-pick chip.
     await user.click(
       screen.getByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
     );
     const addForm = screen.getByRole('form', {
       name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
     });
-    const addCron = within(addForm).getByLabelText(/cron expression/i);
-    await user.type(addCron, '*/15 * * * *');
+    await user.click(within(addForm).getByRole('button', { name: /^15m$/i }));
     expect(within(addForm).getByText(/every 15 minutes \(utc\)/i)).toBeInTheDocument();
     await user.click(within(addForm).getByRole('button', { name: /^save schedule$/i }));
 
     await waitFor(() => expect(screen.getByText('*/15 * * * * (UTC)')).toBeInTheDocument());
 
-    // Edit and clear back to manual-only.
+    // Edit and clear back to manual-only via the Manual tab.
     await user.click(
       screen.getByRole('button', { name: /edit schedule for clinical-lowerenv-to-clickhouse/i }),
     );
     const editForm = screen.getByRole('form', {
       name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
     });
-    const editCron = within(editForm).getByLabelText(/cron expression/i);
-    await user.clear(editCron);
+    await user.click(within(editForm).getByRole('tab', { name: /^manual$/i }));
     await user.click(within(editForm).getByRole('button', { name: /^save schedule$/i }));
 
     await waitFor(() => expect(screen.queryByText('*/15 * * * * (UTC)')).not.toBeInTheDocument());
@@ -2073,6 +2131,162 @@ describe('PipelinesRunsScreen', () => {
     await waitFor(() => expect(abortCalls).toBe(1));
   });
 
+  it('shows warning streak indicator, auto-paused recovery banner with Reset & Resume, and Failure Guardrails editor', async () => {
+    const user = userEvent.setup();
+    const patchBodies: Array<Record<string, unknown>> = [];
+    let currentPipelines: Pipeline[] = [
+      {
+        id: PIPELINE_CLINICAL,
+        name: 'orders-hourly-sync',
+        connection_id: '00000000-0000-4000-8002-000000000001',
+        policy_id: POLICY_CLINICAL,
+        policy_version: 2,
+        sink_id: '00000000-0000-4000-8003-000000000001',
+        target_mode: 'raw',
+        drift_policy: 'block_breaking',
+        schedule_cron: '0 * * * *',
+        schedule_enabled: false,
+        next_run_at: null,
+        last_scheduled_at: '2026-12-20T12:00:00Z',
+        consecutive_failures: 30,
+        first_failure_at: '2026-12-13T12:00:00Z',
+        failure_warning_sent_at: '2026-12-17T12:00:00Z',
+        auto_disabled_at: '2026-12-20T12:00:00Z',
+        auto_disable_reason:
+          'Schedule auto-paused after 30 consecutive failures over 7 days (last error: source_connection_timeout).',
+        failure_warning_count: 20,
+        failure_warning_window_hours: 96,
+        failure_auto_disable_count: 30,
+        failure_auto_disable_window_hours: 168,
+        created_by: '00000000-0000-4000-8001-000000000002',
+        created_at: '2026-11-19T09:00:00Z',
+      },
+      {
+        id: PIPELINE_CLAIMS,
+        name: 'prod-claims-nightly',
+        connection_id: '00000000-0000-4000-8002-000000000002',
+        policy_id: POLICY_CLINICAL,
+        policy_version: 2,
+        sink_id: '00000000-0000-4000-8003-000000000002',
+        target_mode: 'lake',
+        drift_policy: 'warn',
+        schedule_cron: '0 2 * * *',
+        schedule_enabled: true,
+        next_run_at: '2026-12-22T02:00:00Z',
+        last_scheduled_at: '2026-12-21T02:00:00Z',
+        consecutive_failures: 18,
+        first_failure_at: '2026-12-18T02:00:00Z',
+        failure_warning_sent_at: null,
+        auto_disabled_at: null,
+        auto_disable_reason: null,
+        failure_warning_count: 20,
+        failure_warning_window_hours: 96,
+        failure_auto_disable_count: 30,
+        failure_auto_disable_window_hours: 168,
+        created_by: '00000000-0000-4000-8001-000000000002',
+        created_at: '2026-11-14T09:00:00Z',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(currentPipelines)),
+      http.patch(`${API_BASE}/pipelines/:id/schedule`, async ({ params, request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        patchBodies.push(body);
+        currentPipelines = currentPipelines.map((p) => {
+          if (p.id !== params.id) return p;
+          const nextEnabled =
+            typeof body.schedule_enabled === 'boolean' ? body.schedule_enabled : p.schedule_enabled;
+          const reset = nextEnabled && (!p.schedule_enabled || Boolean(p.auto_disabled_at));
+          return {
+            ...p,
+            schedule_enabled: nextEnabled,
+            next_run_at: nextEnabled ? '2026-12-22T03:00:00Z' : null,
+            consecutive_failures: reset ? 0 : p.consecutive_failures,
+            first_failure_at: reset ? null : p.first_failure_at,
+            failure_warning_sent_at: reset ? null : p.failure_warning_sent_at,
+            auto_disabled_at: reset ? null : p.auto_disabled_at,
+            auto_disable_reason: reset ? null : p.auto_disable_reason,
+            failure_warning_count:
+              'failure_warning_count' in body
+                ? (body.failure_warning_count as number | null)
+                : p.failure_warning_count,
+            failure_warning_window_hours:
+              typeof body.failure_warning_window_hours === 'number'
+                ? body.failure_warning_window_hours
+                : p.failure_warning_window_hours,
+            failure_auto_disable_count:
+              'failure_auto_disable_count' in body
+                ? (body.failure_auto_disable_count as number | null)
+                : p.failure_auto_disable_count,
+            failure_auto_disable_window_hours:
+              typeof body.failure_auto_disable_window_hours === 'number'
+                ? body.failure_auto_disable_window_hours
+                : p.failure_auto_disable_window_hours,
+          };
+        });
+        const updated = currentPipelines.find((p) => p.id === params.id);
+        return HttpResponse.json(updated);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    // Auto-paused banner and warning streak both render.
+    const banner = await screen.findByTestId(`pipeline-auto-paused-banner-${PIPELINE_CLINICAL}`);
+    expect(banner).toHaveTextContent(/30 consecutive failures over 7 days/i);
+    expect(screen.getByText('Auto-paused')).toBeInTheDocument();
+    expect(screen.getByTestId(`pipeline-failure-streak-${PIPELINE_CLAIMS}`)).toHaveTextContent(
+      /18 of 20 failures \(warning threshold approaching\)/i,
+    );
+
+    // Clicking Reset & Resume calls PATCH /schedule and clears the auto-paused banner.
+    await user.click(
+      within(banner).getByRole('button', {
+        name: /reset and resume schedule for orders-hourly-sync/i,
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId(`pipeline-auto-paused-banner-${PIPELINE_CLINICAL}`)).toBeNull(),
+    );
+    expect(patchBodies[0]).toEqual({ schedule_enabled: true });
+
+    // Open Edit Schedule on prod-claims-nightly and verify Failure Guardrails defaults & validation.
+    await user.click(
+      screen.getByRole('button', { name: /edit schedule for prod-claims-nightly/i }),
+    );
+    const form = screen.getByRole('form', { name: /edit schedule for prod-claims-nightly/i });
+    const warnInput = within(form).getByLabelText(/warn after failures/i);
+    const pauseInput = within(form).getByLabelText(/auto-pause after failures/i);
+    expect(warnInput).toHaveValue(20);
+    expect(pauseInput).toHaveValue(30);
+
+    // Invalid threshold (warn >= auto-pause) disables Save Schedule and shows validation alert.
+    await user.clear(warnInput);
+    await user.type(warnInput, '30');
+    expect(within(form).getByRole('alert')).toHaveTextContent(
+      /warning failure count must be strictly less than auto-pause failure count/i,
+    );
+    expect(within(form).getByRole('button', { name: /save schedule/i })).toBeDisabled();
+
+    // Lower limits to 5 warnings and 10 auto-pause and save.
+    await user.clear(warnInput);
+    await user.type(warnInput, '5');
+    await user.clear(pauseInput);
+    await user.type(pauseInput, '10');
+    await user.click(within(form).getByRole('button', { name: /save schedule/i }));
+
+    await waitFor(() => expect(patchBodies).toHaveLength(2));
+    expect(patchBodies[1]).toMatchObject({
+      schedule_cron: '0 2 * * *',
+      schedule_enabled: true,
+      failure_warning_count: 5,
+      failure_warning_window_hours: 96,
+      failure_auto_disable_count: 10,
+      failure_auto_disable_window_hours: 168,
+    });
+  });
+
   it('requests include_partitions=false for run history, renders summary counts, and hydrates RunDetail via GET /runs/{id}', async () => {
     const runId = '9f4a21c8-0000-4000-800c-000000000499';
     const seenIncludePartitionsParams: (string | null)[] = [];
@@ -2253,7 +2467,12 @@ describe('PipelinesRunsScreen', () => {
     expect(within(dialog).getByLabelText(/new pipeline name/i)).toHaveValue(
       'claims-to-iceberg-lake (Copy)',
     );
-    expect(within(dialog).getByLabelText(/schedule \(5-field utc cron/i)).toHaveValue('0 2 * * *');
+    expect(within(dialog).getByRole('tab', { name: /^scheduled$/i })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    expect(within(dialog).getByLabelText(/^interval preset$/i)).toHaveValue('0 2 * * *');
+    expect(within(dialog).getByLabelText(/time zone/i)).toHaveValue('UTC');
     expect(within(dialog).getByLabelText(/enable schedule immediately/i)).not.toBeChecked();
 
     await user.click(within(dialog).getByRole('button', { name: /^clone pipeline$/i }));
@@ -2329,6 +2548,214 @@ describe('PipelinesRunsScreen', () => {
     ).not.toBeInTheDocument();
   });
 
+  it('supports switching to Job Log tab, filtering logs, showing truncation notice, and downloading logs', async () => {
+    const runId = '00000000-0000-4000-800c-000000000901';
+    const sampleRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000001',
+          run_id: runId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: { kind: 'full_table' },
+          status: 'failed',
+          lease_owner: 'worker-02',
+          lease_expires_at: null,
+          attempts: 2,
+          max_attempts: 3,
+          error_kind: 'sink_rejected',
+          error_detail: 'schema type mismatch on column encounter_ts',
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000002',
+          run_id: runId,
+          partition_id: 'dbo.Patients#1',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: { kind: 'full_table' },
+          status: 'completed',
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          attempts: 1,
+          max_attempts: 3,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: {
+            partition_id: 'dbo.Patients#1',
+            rows_in: 1200,
+            rows_out: 1200,
+            bytes_written: 64_000,
+            artifact_ids: [],
+          },
+        },
+      ],
+      rows_in: 1200,
+      rows_out: 1200,
+      bytes_written: 64_000,
+      commit_id: null,
+      stage_id: 'stage-1',
+      key_versions: {},
+      partitions_completed: 1,
+      partitions_total: 2,
+      triggered_by: 'riley.operator',
+      started_at: '2026-12-15T03:36:30Z',
+      finished_at: '2026-12-15T03:36:43Z',
+    };
+
+    const allEntries = [
+      {
+        seq: 1,
+        run_id: runId,
+        partition_id: 'dbo.Patients#0',
+        attempt: 1,
+        worker_id: 'worker-02',
+        level: 'info' as const,
+        stage: 'lease',
+        timestamp: '2026-12-15T03:36:31.104Z',
+        message: 'worker-02 leased partition dbo.Patients#0',
+      },
+      {
+        seq: 2,
+        run_id: runId,
+        partition_id: 'dbo.Patients#0',
+        attempt: 1,
+        worker_id: 'worker-02',
+        level: 'warn' as const,
+        stage: 'execute',
+        timestamp: '2026-12-15T03:36:38.012Z',
+        message: 'Transient sink timeout; retrying attempt 2/3',
+      },
+      {
+        seq: 3,
+        run_id: runId,
+        partition_id: 'dbo.Patients#0',
+        attempt: 2,
+        worker_id: 'worker-02',
+        level: 'error' as const,
+        stage: 'fail',
+        timestamp: '2026-12-15T03:36:42.671Z',
+        message: 'Sink write rejected: schema type mismatch on column encounter_ts [REDACTED]',
+      },
+      {
+        seq: 4,
+        run_id: runId,
+        partition_id: 'dbo.Patients#1',
+        attempt: 1,
+        worker_id: 'worker-01',
+        level: 'info' as const,
+        stage: 'complete',
+        timestamp: '2026-12-15T03:36:43.004Z',
+        message: 'Completed partition dbo.Patients#1 (1200 rows out)',
+      },
+    ];
+
+    let downloadRequested = false;
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([sampleRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(sampleRun)),
+      http.get(`${API_BASE}/runs/${runId}/logs`, ({ request }) => {
+        const url = new URL(request.url);
+        const partitionId = url.searchParams.get('partition_id');
+        const attempt = url.searchParams.get('attempt');
+        const level = url.searchParams.get('level');
+        const q = url.searchParams.get('q')?.toLowerCase() ?? '';
+        const filtered = allEntries.filter((e) => {
+          if (partitionId && e.partition_id !== partitionId) return false;
+          if (attempt && e.attempt !== Number(attempt)) return false;
+          if (level && e.level !== level) return false;
+          if (q && !`${e.message} ${e.stage} ${e.partition_id}`.toLowerCase().includes(q)) {
+            return false;
+          }
+          return true;
+        });
+        return HttpResponse.json({
+          run_id: runId,
+          entries: filtered,
+          total_retained: allEntries.length,
+          total_matching: filtered.length,
+          truncated: true,
+          dropped_count: 14,
+          next_cursor: null,
+          available_partitions: ['dbo.Patients#0', 'dbo.Patients#1'],
+          available_attempts: [1, 2],
+        });
+      }),
+      http.get(`${API_BASE}/runs/${runId}/logs/download`, () => {
+        downloadRequested = true;
+        return new HttpResponse('2026-12-15T03:36:31.104Z [INFO] dbo.Patients#0 #1 [lease] ok\n', {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="unbak-run-00000000.log"',
+            'X-Run-Logs-Truncated': 'true',
+          },
+        });
+      }),
+    );
+
+    const createObjectUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-log');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    try {
+      const user = userEvent.setup();
+      renderAppAs('riley.operator', 'pipelines');
+
+      const runArticle = await screen.findByRole('article', { name: `Run ${runId}` });
+      expect(within(runArticle).getByRole('tab', { name: /partitions \(2\)/i })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+
+      // Switch to Job Log tab.
+      await user.click(within(runArticle).getByRole('tab', { name: /^job log$/i }));
+      expect(
+        await within(runArticle).findByText(/worker-02 leased partition dbo\.Patients#0/i),
+      ).toBeInTheDocument();
+      expect(within(runArticle).getByText(/Redacted · 4 lines/i)).toBeInTheDocument();
+      expect(
+        within(runArticle).getByText(/log retention window reached.*14 older entries evicted/i),
+      ).toBeInTheDocument();
+
+      // Filter by level = error.
+      await user.selectOptions(within(runArticle).getByLabelText(/filter logs by level/i), 'error');
+      await waitFor(() => {
+        expect(within(runArticle).getByText(/Redacted · 1 line$/i)).toBeInTheDocument();
+      });
+      expect(within(runArticle).getByText(/Sink write rejected/i)).toBeInTheDocument();
+      expect(within(runArticle).queryByText(/worker-02 leased partition/i)).not.toBeInTheDocument();
+
+      // Reset level and filter by partition + search query.
+      await user.selectOptions(within(runArticle).getByLabelText(/filter logs by level/i), '');
+      await user.selectOptions(
+        within(runArticle).getByLabelText(/filter logs by partition/i),
+        'dbo.Patients#0',
+      );
+      await user.selectOptions(within(runArticle).getByLabelText(/filter logs by attempt/i), '1');
+      await user.type(within(runArticle).getByLabelText(/search job logs/i), 'timeout');
+
+      await waitFor(() => {
+        expect(within(runArticle).getByText(/Redacted · 1 line$/i)).toBeInTheDocument();
+      });
+      expect(within(runArticle).getByText(/Transient sink timeout/i)).toBeInTheDocument();
+
+      // Click Download Logs in the Run Detail header.
+      await user.click(within(runArticle).getByRole('button', { name: /download logs/i }));
+      await waitFor(() => expect(downloadRequested).toBe(true));
+      expect(createObjectUrlSpy).toHaveBeenCalled();
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+    }
+  });
+
   it('wires aria-controls and restores focus on Cancel, Escape, and schedule save for pipeline and schedule inline editors', async () => {
     const user = userEvent.setup();
     renderAppAs('riley.operator', 'pipelines');
@@ -2393,7 +2820,9 @@ describe('PipelinesRunsScreen', () => {
     });
     expect(document.getElementById(addSchedulePanelId!)).toContainElement(addScheduleForm);
 
+    await user.click(within(addScheduleForm).getByRole('tab', { name: /^cron$/i }));
     const cronInput = within(addScheduleForm).getByLabelText(/cron expression/i);
+    await user.clear(cronInput);
     await user.type(cronInput, '0 3 * * *');
     await user.click(within(addScheduleForm).getByRole('button', { name: /save schedule/i }));
 

@@ -15,6 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -39,7 +40,7 @@ use crate::auth::{
     hash_bearer_token, mint_pqc_bearer_token, resolve_effective_permissions, secret_string,
     token_hashes_equal, verify_pqc_bearer_token_decoded,
 };
-use crate::cron::CronSchedule;
+use crate::cron::{CronSchedule, parse_timezone};
 use crate::error::{Result, ServerError};
 use crate::events::RealtimeEventRouteContext;
 use crate::models::{
@@ -54,48 +55,56 @@ use crate::models::{
     ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
     CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
     CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, DeleteClassificationRulePackResponse,
-    DeleteConnectionResponse, DeleteNotificationChannelResponse, DeletePipelineResponse,
-    DeleteRoleResponse, DeleteSecretResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob,
-    DiscoveryJobStatus, DocEntry, DocObjectKind, DriftPolicy, DryRunResponse, EntityType,
-    FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
+    DEFAULT_FAILURE_AUTO_DISABLE_COUNT, DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS,
+    DEFAULT_FAILURE_WARNING_COUNT, DEFAULT_FAILURE_WARNING_WINDOW_HOURS,
+    DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
+    DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
+    DiscoveryJob, DiscoveryJobStatus, DocEntry, DocObjectKind, DriftPolicy, DryRunResponse,
+    EntityType, FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest,
+    FailProbeJobRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeaseProbeJobRequest, LeasedDiscoveryJob, LeasedProbeJob, LineageEdge,
     LogoutResponse, NotificationChannel, NotificationChannelKind, NotificationDelivery,
     PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline,
-    PipelineScheduleStatus, PlannedReadMode, Policy, PolicyDecisionResponse, PolicyEnvironment,
-    PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus,
-    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
-    ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
-    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, RulePack, Run, RunListResponse, RunPartition, RunStatus,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SecretRef, SecretUsageRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus,
-    TargetMode, UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode, Policy, PolicyDecisionResponse,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob,
+    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    PushPartitionLogsRequest, PushPartitionLogsResponse, ReportProbeProgressRequest,
+    ReportedLineageEdge, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse,
+    Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse,
+    RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange,
+    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SecretUsageRef,
+    SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode,
+    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpsertDocRequest, UserProfile,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::store::{
     ActivePolicyContext, AuditExportResult, AuditListParams, AuditSortOrder,
-    DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
-    DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
-    MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_NOTIFICATION_CHANNELS,
-    MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
-    MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
-    MAX_RUNS_PAGE_LIMIT, MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion,
-    NewUser, PasswordChangeRevocations, PipelineListParams, RunListParams, SchemaChangeListParams,
-    SecretTargetBinding, allowed_credential_secret_purposes_for_target,
-    builtin_classification_rule_packs, compute_schema_drift, extract_secret_target_binding,
-    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
-    is_allowed_credential_secret_purpose_for_target, is_allowed_webhook_secret_purpose,
-    is_builtin_rule_pack_id, is_server_generated_secret_purpose,
-    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
-    sanitize_error_detail, sanitize_text_bounded_bytes, target_endpoint_changed,
-    validate_api_token_request, validate_connection_config, validate_custom_rule_pack,
+    DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_RUN_LOGS_PAGE_LIMIT,
+    DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER,
+    MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS,
+    MAX_CUSTOM_TRANSFORM_PRESETS, MAX_NOTIFICATION_CHANNELS, MAX_NOTIFICATION_DELIVERIES,
+    MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES, MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES,
+    MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES,
+    MAX_RUN_LOG_BYTES_PER_RUN, MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
+    MAX_SCHEMA_CHANGES_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser,
+    PasswordChangeRevocations, PipelineListParams, RunListParams, RunLogListParams,
+    SchemaChangeListParams, SecretTargetBinding, allowed_credential_secret_purposes_for_target,
+    builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
+    extract_secret_target_binding, format_schema_drift_warning, has_full_admin_permissions,
+    hash_policy_definition, is_allowed_credential_secret_purpose_for_target,
+    is_allowed_webhook_secret_purpose, is_builtin_rule_pack_id, is_builtin_transform_preset_id,
+    is_server_generated_secret_purpose, policy_definition_references_change,
+    reject_credential_keys_in_config, render_duckdb_views_sql, sanitize_error_detail,
+    sanitize_text_bounded_bytes, target_endpoint_changed, validate_api_token_request,
+    validate_connection_config, validate_custom_rule_pack, validate_custom_transform_preset,
     validate_notification_channel_name, validate_notification_environments,
     validate_notification_events, validate_notification_pipeline_ids,
     validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
@@ -1290,6 +1299,36 @@ fn schema_change_order_key(change: &SchemaChange) -> SchemaChangeOrderKey {
     )
 }
 
+struct RunLogBuffer {
+    next_seq: u64,
+    entries: VecDeque<RunLogEntry>,
+    approx_bytes: usize,
+    truncated: bool,
+    dropped_count: u64,
+}
+
+impl Default for RunLogBuffer {
+    fn default() -> Self {
+        Self {
+            next_seq: 1,
+            entries: VecDeque::new(),
+            approx_bytes: 0,
+            truncated: false,
+            dropped_count: 0,
+        }
+    }
+}
+
+fn run_log_entry_byte_size(entry: &RunLogEntry) -> usize {
+    entry
+        .partition_id
+        .len()
+        .saturating_add(entry.worker_id.len())
+        .saturating_add(entry.stage.len())
+        .saturating_add(entry.message.len())
+        .saturating_add(64)
+}
+
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     users: BTreeMap<Uuid, StoredUser>,
@@ -1329,6 +1368,7 @@ struct StoreInner {
     unmasked_samples: BTreeMap<Uuid, Sensitive<Zeroizing<Vec<String>>>>,
     classifications: BTreeMap<Uuid, Vec<ClassificationRecord>>,
     custom_rule_packs: BTreeMap<Uuid, ClassificationRulePackRecord>,
+    custom_transform_presets: BTreeMap<Uuid, TransformPresetRecord>,
     sample_accesses: Vec<StoredSampleAccess>,
     entity_types: Vec<EntityType>,
     policies: BTreeMap<Uuid, Policy>,
@@ -1347,6 +1387,7 @@ struct StoreInner {
     lease_expiries: BTreeSet<(Timestamp, Uuid)>,
     lineage: BTreeMap<Uuid, BTreeMap<LineageEdgeKey, LineageEdge>>,
     compliance_reports: BTreeMap<Uuid, ComplianceReport>,
+    run_logs: BTreeMap<Uuid, RunLogBuffer>,
     notification_channels: BTreeMap<Uuid, NotificationChannel>,
 }
 
@@ -1448,6 +1489,7 @@ impl StoreInner {
             unmasked_samples: BTreeMap::new(),
             classifications: BTreeMap::new(),
             custom_rule_packs: BTreeMap::new(),
+            custom_transform_presets: BTreeMap::new(),
             sample_accesses: Vec::new(),
             entity_types,
             policies: BTreeMap::new(),
@@ -1466,6 +1508,7 @@ impl StoreInner {
             lease_expiries: BTreeSet::new(),
             lineage: BTreeMap::new(),
             compliance_reports: BTreeMap::new(),
+            run_logs: BTreeMap::new(),
             notification_channels: BTreeMap::new(),
         }
     }
@@ -3072,6 +3115,8 @@ impl InMemoryStore {
                     action: ColumnAction::Keep,
                     entity_type: None,
                     key_name: None,
+                    transform_params: None,
+                    preset_id: None,
                 }],
                 rows: vec![],
             }],
@@ -3149,9 +3194,19 @@ impl InMemoryStore {
                 target_mode: TargetMode::Raw,
                 drift_policy: DriftPolicy::Warn,
                 schedule_cron: None,
+                schedule_timezone: None,
                 schedule_enabled: false,
                 next_run_at: None,
                 last_scheduled_at: None,
+                consecutive_failures: 0,
+                first_failure_at: None,
+                failure_warning_sent_at: None,
+                auto_disabled_at: None,
+                auto_disable_reason: None,
+                failure_warning_count: Some(DEFAULT_FAILURE_WARNING_COUNT),
+                failure_warning_window_hours: DEFAULT_FAILURE_WARNING_WINDOW_HOURS,
+                failure_auto_disable_count: Some(DEFAULT_FAILURE_AUTO_DISABLE_COUNT),
+                failure_auto_disable_window_hours: DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS,
                 created_by: actor_id,
                 created_at: now,
             };
@@ -6483,6 +6538,233 @@ impl MetadataStore for InMemoryStore {
         })
     }
 
+    async fn list_transform_presets(&self) -> Result<Vec<TransformPresetRecord>> {
+        let mut presets = builtin_transform_presets();
+        let mut custom: Vec<TransformPresetRecord> = {
+            let guard = self.read()?;
+            guard.custom_transform_presets.values().cloned().collect()
+        };
+        custom.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        presets.extend(custom);
+        Ok(presets)
+    }
+
+    async fn create_transform_preset(
+        &self,
+        actor: &AuthUser,
+        req: CreateTransformPresetRequest,
+    ) -> Result<TransformPresetRecord> {
+        let name = req.name.trim().to_owned();
+        let description = req.description.trim().to_owned();
+        let key_name = req
+            .key_name
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty());
+        let transform_params = req.transform_params.filter(|p| !p.is_empty());
+
+        validate_custom_transform_preset(
+            &name,
+            &description,
+            req.action,
+            key_name.as_deref(),
+            transform_params.as_ref(),
+        )?;
+
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (record, audit_rx) = {
+            let mut guard = self.write()?;
+            if guard.custom_transform_presets.len() >= MAX_CUSTOM_TRANSFORM_PRESETS {
+                return Err(ServerError::Conflict(format!(
+                    "maximum of {MAX_CUSTOM_TRANSFORM_PRESETS} custom transform presets reached"
+                )));
+            }
+            if guard
+                .custom_transform_presets
+                .values()
+                .any(|existing| existing.name.eq_ignore_ascii_case(&name))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "custom transform preset `{name}` already exists"
+                )));
+            }
+            let now = Timestamp::now();
+            let id = Uuid::new_v4();
+            let record = TransformPresetRecord {
+                id,
+                name,
+                description,
+                action: req.action,
+                key_name,
+                transform_params,
+                built_in: false,
+                created_by: Some(actor.id()),
+                updated_by: Some(actor.id()),
+                created_at: now,
+                updated_at: now,
+            };
+            guard.custom_transform_presets.insert(id, record.clone());
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "transform_preset.create".to_owned(),
+                resource_kind: "transform_preset".to_owned(),
+                resource_id: id.to_string(),
+                metadata: json!({
+                    "name": record.name,
+                    "action": record.action.as_str(),
+                    "has_key_name": record.key_name.is_some(),
+                }),
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (record, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(record)
+    }
+
+    async fn update_transform_preset(
+        &self,
+        actor: &AuthUser,
+        preset_id: Uuid,
+        req: UpdateTransformPresetRequest,
+    ) -> Result<TransformPresetRecord> {
+        if is_builtin_transform_preset_id(preset_id) {
+            return Err(ServerError::Forbidden(
+                "built-in transform presets are read-only".to_owned(),
+            ));
+        }
+
+        self.audited_write(|guard| {
+            let existing = guard
+                .custom_transform_presets
+                .get(&preset_id)
+                .cloned()
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "transform_preset",
+                    id: preset_id.to_string(),
+                })?;
+
+            let next_name = req
+                .name
+                .map(|v| v.trim().to_owned())
+                .unwrap_or(existing.name);
+            let next_description = req
+                .description
+                .map(|v| v.trim().to_owned())
+                .unwrap_or(existing.description);
+            let next_action = req.action.unwrap_or(existing.action);
+            let next_key_name = match req.key_name {
+                Some(k) => {
+                    let trimmed = k.trim().to_owned();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed)
+                    }
+                }
+                None => existing.key_name,
+            };
+            let next_params = match req.transform_params {
+                Some(p) if p.is_empty() => None,
+                Some(p) => Some(p),
+                None => existing.transform_params,
+            };
+
+            validate_custom_transform_preset(
+                &next_name,
+                &next_description,
+                next_action,
+                next_key_name.as_deref(),
+                next_params.as_ref(),
+            )?;
+
+            if guard
+                .custom_transform_presets
+                .values()
+                .any(|other| other.id != preset_id && other.name.eq_ignore_ascii_case(&next_name))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "custom transform preset `{next_name}` already exists"
+                )));
+            }
+            let entry = guard
+                .custom_transform_presets
+                .get_mut(&preset_id)
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "transform_preset",
+                    id: preset_id.to_string(),
+                })?;
+            entry.name = next_name;
+            entry.description = next_description;
+            entry.action = next_action;
+            entry.key_name = next_key_name;
+            entry.transform_params = next_params;
+            entry.updated_by = Some(actor.id());
+            entry.updated_at = Timestamp::now();
+            let updated = entry.clone();
+
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "transform_preset.update".to_owned(),
+                resource_kind: "transform_preset".to_owned(),
+                resource_id: preset_id.to_string(),
+                metadata: json!({
+                    "name": updated.name,
+                    "action": updated.action.as_str(),
+                    "has_key_name": updated.key_name.is_some(),
+                }),
+            };
+            Ok((updated, audit_event))
+        })
+        .await
+    }
+
+    async fn delete_transform_preset(
+        &self,
+        actor: &AuthUser,
+        preset_id: Uuid,
+    ) -> Result<DeleteTransformPresetResponse> {
+        if is_builtin_transform_preset_id(preset_id) {
+            return Err(ServerError::Forbidden(
+                "built-in transform presets are read-only and cannot be deleted".to_owned(),
+            ));
+        }
+
+        let audit_permit = self.reserve_audit_slot().await?;
+        let audit_rx = {
+            let mut guard = self.write()?;
+            let removed = guard
+                .custom_transform_presets
+                .remove(&preset_id)
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "transform_preset",
+                    id: preset_id.to_string(),
+                })?;
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "transform_preset.delete".to_owned(),
+                resource_kind: "transform_preset".to_owned(),
+                resource_id: preset_id.to_string(),
+                metadata: json!({
+                    "name": removed.name,
+                    "action": removed.action.as_str(),
+                }),
+            };
+            audit_permit.enqueue(audit_event)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(DeleteTransformPresetResponse {
+            id: preset_id,
+            deleted: true,
+        })
+    }
+
     async fn list_policies(&self, include_archived: bool) -> Result<Vec<Policy>> {
         let guard = self.read()?;
         Ok(guard
@@ -7867,7 +8149,8 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         let now = Timestamp::now();
-        let (schedule_cron, schedule_enabled, next_run_at) = match req
+        let incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone.map(Some))?;
+        let (schedule_cron, schedule_timezone, schedule_enabled, next_run_at) = match req
             .schedule_cron
             .as_deref()
             .map(str::trim)
@@ -7876,12 +8159,21 @@ impl MetadataStore for InMemoryStore {
             Some(raw_cron) => {
                 let parsed = CronSchedule::parse(raw_cron)
                     .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+                let (tz_name, tz) = match incoming_tz {
+                    Some(Some((name, tz))) => (Some(name), tz),
+                    _ => (None, TimeZone::UTC),
+                };
                 let next = parsed
-                    .next_run_after(now)
+                    .next_run_after_in_tz(now, &tz)
                     .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-                (Some(parsed.expression().to_owned()), true, Some(next))
+                (
+                    Some(parsed.expression().to_owned()),
+                    tz_name,
+                    true,
+                    Some(next),
+                )
             }
-            None => (None, false, None),
+            None => (None, None, false, None),
         };
         self.audited_write(|guard| {
             if !guard.connections.contains_key(&req.connection_id) {
@@ -7948,9 +8240,19 @@ impl MetadataStore for InMemoryStore {
                 target_mode: req.target_mode,
                 drift_policy,
                 schedule_cron,
+                schedule_timezone,
                 schedule_enabled,
                 next_run_at,
                 last_scheduled_at: None,
+                consecutive_failures: 0,
+                first_failure_at: None,
+                failure_warning_sent_at: None,
+                auto_disabled_at: None,
+                auto_disable_reason: None,
+                failure_warning_count: Some(DEFAULT_FAILURE_WARNING_COUNT),
+                failure_warning_window_hours: DEFAULT_FAILURE_WARNING_WINDOW_HOURS,
+                failure_auto_disable_count: Some(DEFAULT_FAILURE_AUTO_DISABLE_COUNT),
+                failure_auto_disable_window_hours: DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS,
                 created_by: actor.id(),
                 created_at: now,
             };
@@ -7968,6 +8270,7 @@ impl MetadataStore for InMemoryStore {
                     "policy_version": pipeline.policy_version,
                     "drift_policy": pipeline.drift_policy.as_str(),
                     "schedule_cron": pipeline.schedule_cron,
+                    "schedule_timezone": pipeline.schedule_timezone,
                     "schedule_enabled": pipeline.schedule_enabled,
                     "next_run_at": pipeline.next_run_at,
                 }),
@@ -7990,6 +8293,7 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         let parsed_incoming_cron = parse_incoming_schedule_cron(req.schedule_cron)?;
+        let parsed_incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone)?;
         let now = Timestamp::now();
         self.audited_write(|guard| {
             let source =
@@ -8056,52 +8360,71 @@ impl MetadataStore for InMemoryStore {
 
             // Default schedule_enabled to false on clones unless explicitly enabled.
             let desired_enabled = req.schedule_enabled.unwrap_or(false);
-            let (schedule_cron, schedule_enabled, next_run_at) = match parsed_incoming_cron {
-                Some(None) => {
-                    if desired_enabled {
-                        return Err(ServerError::BadRequest(
-                            "cannot enable schedule without a cron expression".to_owned(),
-                        ));
-                    }
-                    (None, false, None)
+            let (effective_tz_name, effective_tz) = match parsed_incoming_tz {
+                Some(None) => (None, TimeZone::UTC),
+                Some(Some((name, tz))) => (Some(name), tz),
+                None => {
+                    let tz = resolve_stored_timezone(source.schedule_timezone.as_deref())?;
+                    (source.schedule_timezone.clone(), tz)
                 }
-                Some(Some(parsed)) => {
-                    let next = if desired_enabled {
-                        Some(
-                            parsed
-                                .next_run_after(now)
-                                .map_err(|err| ServerError::BadRequest(err.to_string()))?,
-                        )
-                    } else {
-                        None
-                    };
-                    (Some(parsed.expression().to_owned()), desired_enabled, next)
-                }
-                None => match source.schedule_cron.as_deref() {
-                    Some(existing_cron) => {
-                        let next = if desired_enabled {
-                            let parsed = CronSchedule::parse(existing_cron)
-                                .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-                            Some(
-                                parsed
-                                    .next_run_after(now)
-                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?,
-                            )
-                        } else {
-                            None
-                        };
-                        (Some(existing_cron.to_owned()), desired_enabled, next)
-                    }
-                    None => {
+            };
+            let (schedule_cron, schedule_timezone, schedule_enabled, next_run_at) =
+                match parsed_incoming_cron {
+                    Some(None) => {
                         if desired_enabled {
                             return Err(ServerError::BadRequest(
                                 "cannot enable schedule without a cron expression".to_owned(),
                             ));
                         }
-                        (None, false, None)
+                        (None, None, false, None)
                     }
-                },
-            };
+                    Some(Some(parsed)) => {
+                        let next = if desired_enabled {
+                            Some(
+                                parsed
+                                    .next_run_after_in_tz(now, &effective_tz)
+                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+                            )
+                        } else {
+                            None
+                        };
+                        (
+                            Some(parsed.expression().to_owned()),
+                            effective_tz_name,
+                            desired_enabled,
+                            next,
+                        )
+                    }
+                    None => match source.schedule_cron.as_deref() {
+                        Some(existing_cron) => {
+                            let next = if desired_enabled {
+                                let parsed = CronSchedule::parse(existing_cron)
+                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+                                Some(
+                                    parsed
+                                        .next_run_after_in_tz(now, &effective_tz)
+                                        .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+                                )
+                            } else {
+                                None
+                            };
+                            (
+                                Some(existing_cron.to_owned()),
+                                effective_tz_name,
+                                desired_enabled,
+                                next,
+                            )
+                        }
+                        None => {
+                            if desired_enabled {
+                                return Err(ServerError::BadRequest(
+                                    "cannot enable schedule without a cron expression".to_owned(),
+                                ));
+                            }
+                            (None, None, false, None)
+                        }
+                    },
+                };
 
             let pipeline = Pipeline {
                 id: Uuid::new_v4(),
@@ -8113,9 +8436,19 @@ impl MetadataStore for InMemoryStore {
                 target_mode,
                 drift_policy,
                 schedule_cron,
+                schedule_timezone,
                 schedule_enabled,
                 next_run_at,
                 last_scheduled_at: None,
+                consecutive_failures: 0,
+                first_failure_at: None,
+                failure_warning_sent_at: None,
+                auto_disabled_at: None,
+                auto_disable_reason: None,
+                failure_warning_count: source.failure_warning_count,
+                failure_warning_window_hours: source.failure_warning_window_hours,
+                failure_auto_disable_count: source.failure_auto_disable_count,
+                failure_auto_disable_window_hours: source.failure_auto_disable_window_hours,
                 created_by: actor.id(),
                 created_at: now,
             };
@@ -8134,6 +8467,7 @@ impl MetadataStore for InMemoryStore {
                     "policy_version": pipeline.policy_version,
                     "drift_policy": pipeline.drift_policy.as_str(),
                     "schedule_cron": pipeline.schedule_cron,
+                    "schedule_timezone": pipeline.schedule_timezone,
                     "schedule_enabled": pipeline.schedule_enabled,
                     "next_run_at": pipeline.next_run_at,
                 }),
@@ -8150,6 +8484,7 @@ impl MetadataStore for InMemoryStore {
         req: UpdatePipelineRequest,
     ) -> Result<Pipeline> {
         let parsed_incoming_cron = parse_incoming_schedule_cron(req.schedule_cron)?;
+        let parsed_incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone)?;
 
         let now = Timestamp::now();
         self.audited_write(|guard| {
@@ -8195,9 +8530,18 @@ impl MetadataStore for InMemoryStore {
             let next_policy_id = req.policy_id.unwrap_or(existing.policy_id);
             let next_policy_version = req.policy_version.unwrap_or(existing.policy_version);
             let next_target_mode = req.target_mode.unwrap_or(existing.target_mode);
-            let (next_schedule_cron, next_schedule_enabled, next_run_at) =
+            let tz_updated = parsed_incoming_tz.is_some();
+            let (effective_tz_name, effective_tz) = match parsed_incoming_tz {
+                Some(None) => (None, TimeZone::UTC),
+                Some(Some((name, tz))) => (Some(name), tz),
+                None => {
+                    let tz = resolve_stored_timezone(existing.schedule_timezone.as_deref())?;
+                    (existing.schedule_timezone.clone(), tz)
+                }
+            };
+            let (next_schedule_cron, next_schedule_timezone, next_schedule_enabled, next_run_at) =
                 match parsed_incoming_cron {
-                    Some(None) => (None, false, None),
+                    Some(None) => (None, None, false, None),
                     Some(Some(parsed)) => {
                         let was_manual = existing.schedule_cron.is_none();
                         let enabled = if was_manual {
@@ -8208,19 +8552,47 @@ impl MetadataStore for InMemoryStore {
                         let next = if enabled {
                             Some(
                                 parsed
-                                    .next_run_after(now)
+                                    .next_run_after_in_tz(now, &effective_tz)
                                     .map_err(|err| ServerError::BadRequest(err.to_string()))?,
                             )
                         } else {
                             None
                         };
-                        (Some(parsed.expression().to_owned()), enabled, next)
+                        (
+                            Some(parsed.expression().to_owned()),
+                            effective_tz_name,
+                            enabled,
+                            next,
+                        )
                     }
-                    None => (
-                        existing.schedule_cron.clone(),
-                        existing.schedule_enabled,
-                        existing.next_run_at,
-                    ),
+                    None => match existing.schedule_cron.as_deref() {
+                        Some(existing_cron) if tz_updated => {
+                            let next = if existing.schedule_enabled {
+                                let parsed = CronSchedule::parse(existing_cron)
+                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+                                Some(
+                                    parsed
+                                        .next_run_after_in_tz(now, &effective_tz)
+                                        .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+                                )
+                            } else {
+                                None
+                            };
+                            (
+                                Some(existing_cron.to_owned()),
+                                effective_tz_name,
+                                existing.schedule_enabled,
+                                next,
+                            )
+                        }
+                        Some(existing_cron) => (
+                            Some(existing_cron.to_owned()),
+                            existing.schedule_timezone.clone(),
+                            existing.schedule_enabled,
+                            existing.next_run_at,
+                        ),
+                        None => (None, None, false, None),
+                    },
                 };
 
             if !guard.connections.contains_key(&next_connection_id) {
@@ -8264,6 +8636,7 @@ impl MetadataStore for InMemoryStore {
             }
             validate_policy_bindings(policy, next_connection_id, next_sink_id, next_target_mode)?;
 
+            let cleared_to_manual = next_schedule_cron.is_none();
             let updated = Pipeline {
                 id: existing.id,
                 name: next_name,
@@ -8274,9 +8647,27 @@ impl MetadataStore for InMemoryStore {
                 target_mode: next_target_mode,
                 drift_policy: existing.drift_policy,
                 schedule_cron: next_schedule_cron,
+                schedule_timezone: next_schedule_timezone,
                 schedule_enabled: next_schedule_enabled,
                 next_run_at,
                 last_scheduled_at: existing.last_scheduled_at,
+                consecutive_failures: existing.consecutive_failures,
+                first_failure_at: existing.first_failure_at,
+                failure_warning_sent_at: existing.failure_warning_sent_at,
+                auto_disabled_at: if cleared_to_manual {
+                    None
+                } else {
+                    existing.auto_disabled_at
+                },
+                auto_disable_reason: if cleared_to_manual {
+                    None
+                } else {
+                    existing.auto_disable_reason.clone()
+                },
+                failure_warning_count: existing.failure_warning_count,
+                failure_warning_window_hours: existing.failure_warning_window_hours,
+                failure_auto_disable_count: existing.failure_auto_disable_count,
+                failure_auto_disable_window_hours: existing.failure_auto_disable_window_hours,
                 created_by: existing.created_by,
                 created_at: existing.created_at,
             };
@@ -8301,6 +8692,7 @@ impl MetadataStore for InMemoryStore {
                     "sink_id": updated.sink_id,
                     "target_mode": target_mode_label(updated.target_mode),
                     "schedule_cron": updated.schedule_cron,
+                    "schedule_timezone": updated.schedule_timezone,
                     "schedule_enabled": updated.schedule_enabled,
                     "next_run_at": updated.next_run_at,
                 }),
@@ -8373,9 +8765,10 @@ impl MetadataStore for InMemoryStore {
         pipeline_id: Uuid,
         req: UpdatePipelineScheduleRequest,
     ) -> Result<Pipeline> {
-        // Parse any newly supplied cron expression before acquiring store locks so invalid
-        // syntax fails fast with HTTP 400.
+        // Parse any newly supplied cron expression and timezone before acquiring store locks so
+        // invalid syntax fails fast with HTTP 400.
         let parsed_incoming = parse_incoming_schedule_cron(req.schedule_cron)?;
+        let parsed_incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone)?;
 
         let now = Timestamp::now();
         self.audited_write(|guard| {
@@ -8387,6 +8780,66 @@ impl MetadataStore for InMemoryStore {
                     id: pipeline_id.to_string(),
                 })?;
 
+            let next_warn_count = match req.failure_warning_count {
+                Some(v) => v,
+                None => pipeline.failure_warning_count,
+            };
+            let next_warn_window_hours = req
+                .failure_warning_window_hours
+                .unwrap_or(pipeline.failure_warning_window_hours);
+            let next_auto_disable_count = match req.failure_auto_disable_count {
+                Some(v) => v,
+                None => pipeline.failure_auto_disable_count,
+            };
+            let next_auto_disable_window_hours = req
+                .failure_auto_disable_window_hours
+                .unwrap_or(pipeline.failure_auto_disable_window_hours);
+
+            if let Some(warn) = next_warn_count
+                && warn < 1
+            {
+                return Err(ServerError::Validation(
+                    "failure_warning_count must be at least 1".to_owned(),
+                ));
+            }
+            if let Some(disable) = next_auto_disable_count
+                && disable < 1
+            {
+                return Err(ServerError::Validation(
+                    "failure_auto_disable_count must be at least 1".to_owned(),
+                ));
+            }
+            if let (Some(warn), Some(disable)) = (next_warn_count, next_auto_disable_count)
+                && warn >= disable
+            {
+                return Err(ServerError::Validation(
+                    "failure_warning_count must be strictly less than failure_auto_disable_count"
+                        .to_owned(),
+                ));
+            }
+            if next_warn_window_hours < 1 {
+                return Err(ServerError::Validation(
+                    "failure_warning_window_hours must be at least 1".to_owned(),
+                ));
+            }
+            if next_auto_disable_window_hours < 1 {
+                return Err(ServerError::Validation(
+                    "failure_auto_disable_window_hours must be at least 1".to_owned(),
+                ));
+            }
+
+            let was_enabled = pipeline.schedule_enabled;
+            let was_auto_disabled = pipeline.auto_disabled_at.is_some();
+
+            let (effective_tz_name, effective_tz) = match parsed_incoming_tz {
+                Some(None) => (None, TimeZone::UTC),
+                Some(Some((name, tz))) => (Some(name), tz),
+                None => {
+                    let tz = resolve_stored_timezone(pipeline.schedule_timezone.as_deref())?;
+                    (pipeline.schedule_timezone.clone(), tz)
+                }
+            };
+
             match parsed_incoming {
                 Some(None) => {
                     if req.schedule_enabled == Some(true) {
@@ -8395,8 +8848,11 @@ impl MetadataStore for InMemoryStore {
                         ));
                     }
                     pipeline.schedule_cron = None;
+                    pipeline.schedule_timezone = None;
                     pipeline.schedule_enabled = false;
                     pipeline.next_run_at = None;
+                    pipeline.auto_disabled_at = None;
+                    pipeline.auto_disable_reason = None;
                 }
                 Some(Some(parsed)) => {
                     let was_manual = pipeline.schedule_cron.is_none();
@@ -8408,13 +8864,14 @@ impl MetadataStore for InMemoryStore {
                     let next_run_at = if enabled {
                         Some(
                             parsed
-                                .next_run_after(now)
+                                .next_run_after_in_tz(now, &effective_tz)
                                 .map_err(|err| ServerError::BadRequest(err.to_string()))?,
                         )
                     } else {
                         None
                     };
                     pipeline.schedule_cron = Some(parsed.expression().to_owned());
+                    pipeline.schedule_timezone = effective_tz_name;
                     pipeline.schedule_enabled = enabled;
                     pipeline.next_run_at = next_run_at;
                 }
@@ -8429,15 +8886,34 @@ impl MetadataStore for InMemoryStore {
                         let parsed = CronSchedule::parse(existing)
                             .map_err(|err| ServerError::BadRequest(err.to_string()))?;
                         let next_run_at = parsed
-                            .next_run_after(now)
+                            .next_run_after_in_tz(now, &effective_tz)
                             .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+                        pipeline.schedule_timezone = effective_tz_name;
                         pipeline.schedule_enabled = true;
                         pipeline.next_run_at = Some(next_run_at);
                     } else {
+                        if pipeline.schedule_cron.is_some() {
+                            pipeline.schedule_timezone = effective_tz_name;
+                        } else {
+                            pipeline.schedule_timezone = None;
+                        }
                         pipeline.schedule_enabled = false;
                         pipeline.next_run_at = None;
                     }
                 }
+            }
+
+            pipeline.failure_warning_count = next_warn_count;
+            pipeline.failure_warning_window_hours = next_warn_window_hours;
+            pipeline.failure_auto_disable_count = next_auto_disable_count;
+            pipeline.failure_auto_disable_window_hours = next_auto_disable_window_hours;
+
+            if pipeline.schedule_enabled && (!was_enabled || was_auto_disabled) {
+                pipeline.consecutive_failures = 0;
+                pipeline.first_failure_at = None;
+                pipeline.failure_warning_sent_at = None;
+                pipeline.auto_disabled_at = None;
+                pipeline.auto_disable_reason = None;
             }
 
             let updated = pipeline.clone();
@@ -8450,8 +8926,13 @@ impl MetadataStore for InMemoryStore {
                 metadata: json!({
                     "name": updated.name,
                     "schedule_cron": updated.schedule_cron,
+                    "schedule_timezone": updated.schedule_timezone,
                     "schedule_enabled": updated.schedule_enabled,
                     "next_run_at": updated.next_run_at,
+                    "failure_warning_count": updated.failure_warning_count,
+                    "failure_warning_window_hours": updated.failure_warning_window_hours,
+                    "failure_auto_disable_count": updated.failure_auto_disable_count,
+                    "failure_auto_disable_window_hours": updated.failure_auto_disable_window_hours,
                 }),
             };
             Ok((updated, audit_event))
@@ -8547,9 +9028,14 @@ impl MetadataStore for InMemoryStore {
                     let Some(existing_cron) = pipeline.schedule_cron.as_deref() else {
                         continue;
                     };
-                    match CronSchedule::parse(existing_cron)
-                        .and_then(|parsed| parsed.next_run_after(now))
-                    {
+                    let tz_res = match pipeline.schedule_timezone.as_deref() {
+                        Some(name) => parse_timezone(name),
+                        None => Ok(TimeZone::UTC),
+                    };
+                    match tz_res.and_then(|tz| {
+                        CronSchedule::parse(existing_cron)
+                            .and_then(|parsed| parsed.next_run_after_in_tz(now, &tz))
+                    }) {
                         Ok(next_run_at) => {
                             pipeline.schedule_enabled = true;
                             pipeline.next_run_at = Some(next_run_at);
@@ -8669,8 +9155,26 @@ impl MetadataStore for InMemoryStore {
                         continue;
                     }
                 };
+                let tz = match pipeline_snapshot.schedule_timezone.as_deref() {
+                    Some(name) => match parse_timezone(name) {
+                        Ok(tz) => tz,
+                        Err(err) => {
+                            tracing::warn!(
+                                pipeline_id = %pipeline_id,
+                                error = %err,
+                                "disabling pipeline with invalid schedule timezone"
+                            );
+                            if let Some(p) = guard.pipelines.get_mut(&pipeline_id) {
+                                p.schedule_enabled = false;
+                                p.next_run_at = None;
+                            }
+                            continue;
+                        }
+                    },
+                    None => TimeZone::UTC,
+                };
                 let next_slot = parsed
-                    .next_run_after(now)
+                    .next_run_after_in_tz(now, &tz)
                     .map_err(|err| ServerError::Internal(err.to_string()))?;
 
                 // Governance check: bound policy must be active (not archived) and version Approved.
@@ -9211,7 +9715,7 @@ impl MetadataStore for InMemoryStore {
                 });
                 Err(audit_rx)
             } else {
-                let (policy_version_id, snapshot_id, key_versions, rows_in, rows_out) = {
+                let (pipeline_id, policy_version_id, snapshot_id, key_versions, rows_in, rows_out) = {
                     let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
                         resource: "run",
                         id: run_id.to_string(),
@@ -9220,6 +9724,7 @@ impl MetadataStore for InMemoryStore {
                     run.commit_id = Some(req.commit_id.clone());
                     run.finished_at = Some(Timestamp::now());
                     (
+                        run.pipeline_id,
                         run.policy_version_id,
                         run.snapshot_id,
                         run.key_versions.clone(),
@@ -9227,6 +9732,14 @@ impl MetadataStore for InMemoryStore {
                         run.rows_out,
                     )
                 };
+
+                if let Some(pid) = pipeline_id
+                    && let Some(pipeline) = guard.pipelines.get_mut(&pid)
+                {
+                    pipeline.consecutive_failures = 0;
+                    pipeline.first_failure_at = None;
+                    pipeline.failure_warning_sent_at = None;
+                }
 
                 let pv = guard
                     .policy_versions
@@ -9933,13 +10446,14 @@ impl MetadataStore for InMemoryStore {
         Ok(completed)
     }
 
-    async fn fail_partition(
+    async fn fail_partition_at(
         &self,
         partition_row_id: Uuid,
         req: FailPartitionRequest,
-    ) -> Result<RunPartition> {
+        now: Timestamp,
+    ) -> Result<FailPartitionOutcome> {
         let mut guard = self.write()?;
-        let (run_id, partition_id, old_exp, terminal_failure, updated) = {
+        let (run_id, partition_id, old_exp, terminal_failure, safe_error_kind, updated) = {
             let part =
                 guard
                     .partitions
@@ -9964,6 +10478,7 @@ impl MetadataStore for InMemoryStore {
             };
             part.lease_owner = None;
             part.lease_expires_at = None;
+            let safe_kind = crate::store::sanitize_error_detail(&req.error_kind);
             part.error_kind = Some(req.error_kind);
             part.error_detail = Some(crate::store::sanitize_error_detail(&req.error_detail));
             (
@@ -9971,6 +10486,7 @@ impl MetadataStore for InMemoryStore {
                 part.partition_id.clone(),
                 old_exp,
                 !can_retry,
+                safe_kind,
                 part.clone(),
             )
         };
@@ -9979,17 +10495,301 @@ impl MetadataStore for InMemoryStore {
             guard.lease_expiries.remove(&(exp, partition_row_id));
         }
 
+        let mut pipeline_alert = None;
+
         if terminal_failure {
-            if let Some(run) = guard.runs.get_mut(&run_id) {
+            let transitioned_pipeline_id = if let Some(run) = guard.runs.get_mut(&run_id) {
+                let already_failed = run.status == RunStatus::Failed;
                 run.status = RunStatus::Failed;
-                run.finished_at = Some(Timestamp::now());
-            }
+                run.finished_at = Some(now);
+                if already_failed {
+                    None
+                } else {
+                    run.pipeline_id
+                }
+            } else {
+                None
+            };
             guard.deactivate_run_indexes(run_id);
+
+            if let Some(pid) = transitioned_pipeline_id
+                && let Some(pipeline) = guard.pipelines.get_mut(&pid)
+            {
+                if pipeline.consecutive_failures == 0 || pipeline.first_failure_at.is_none() {
+                    pipeline.first_failure_at = Some(now);
+                }
+                pipeline.consecutive_failures = pipeline.consecutive_failures.saturating_add(1);
+
+                if pipeline.schedule_cron.is_some()
+                    && pipeline.schedule_enabled
+                    && let Some(first_at) = pipeline.first_failure_at
+                {
+                    let elapsed_secs = now.as_second().saturating_sub(first_at.as_second());
+                    let mut auto_disabled = false;
+
+                    if let Some(disable_count) = pipeline.failure_auto_disable_count {
+                        let required_secs = i64::from(pipeline.failure_auto_disable_window_hours)
+                            .saturating_mul(3600);
+                        if pipeline.consecutive_failures >= disable_count
+                            && elapsed_secs >= required_secs
+                        {
+                            pipeline.schedule_enabled = false;
+                            pipeline.next_run_at = None;
+                            pipeline.auto_disabled_at = Some(now);
+                            pipeline.auto_disable_reason = Some(format_auto_disable_reason(
+                                pipeline.consecutive_failures,
+                                pipeline.failure_auto_disable_window_hours,
+                                &safe_error_kind,
+                            ));
+                            auto_disabled = true;
+                            pipeline_alert = Some(PipelineFailureAlert::AutoDisabled {
+                                pipeline: pipeline.clone(),
+                            });
+                        }
+                    }
+
+                    if !auto_disabled
+                        && pipeline.failure_warning_sent_at.is_none()
+                        && let Some(warn_count) = pipeline.failure_warning_count
+                    {
+                        let required_secs =
+                            i64::from(pipeline.failure_warning_window_hours).saturating_mul(3600);
+                        if pipeline.consecutive_failures >= warn_count
+                            && elapsed_secs >= required_secs
+                        {
+                            pipeline.failure_warning_sent_at = Some(now);
+                            pipeline_alert = Some(PipelineFailureAlert::Warning {
+                                pipeline: pipeline.clone(),
+                            });
+                        }
+                    }
+                }
+            }
         } else if guard.is_run_active(run_id) {
             guard.index_pending_partition(run_id, partition_id, partition_row_id);
         }
 
-        Ok(updated)
+        Ok(FailPartitionOutcome {
+            partition: updated,
+            pipeline_alert,
+        })
+    }
+
+    async fn push_partition_logs(
+        &self,
+        partition_row_id: Uuid,
+        req: PushPartitionLogsRequest,
+        now: Timestamp,
+    ) -> Result<(Uuid, PushPartitionLogsResponse)> {
+        if req.worker_id.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must not be empty".to_owned(),
+            ));
+        }
+        if req.entries.len() > MAX_RUN_LOG_BATCH_ENTRIES {
+            return Err(ServerError::Validation(format!(
+                "log batch exceeds maximum of {MAX_RUN_LOG_BATCH_ENTRIES} entries"
+            )));
+        }
+        let batch_bytes: usize = req.entries.iter().fold(0usize, |acc, item| {
+            acc.saturating_add(item.stage.len())
+                .saturating_add(item.message.len())
+        });
+        if batch_bytes > MAX_RUN_LOG_BATCH_BYTES {
+            return Err(ServerError::Validation(format!(
+                "log batch exceeds maximum of {MAX_RUN_LOG_BATCH_BYTES} bytes"
+            )));
+        }
+
+        let mut guard = self.write()?;
+        let (run_id, partition_id, attempt) = {
+            let part = guard
+                .partitions
+                .get(&partition_row_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "run_partition",
+                    id: partition_row_id.to_string(),
+                })?;
+            if part.status != PartitionStatus::Leased
+                || part.lease_owner.as_deref() != Some(req.worker_id.as_str())
+                || part.lease_expires_at.is_some_and(|exp| exp <= now)
+            {
+                return Err(ServerError::Conflict(
+                    "partition lease is not owned by this worker or has expired".to_owned(),
+                ));
+            }
+            (part.run_id, part.partition_id.clone(), part.attempts.max(1))
+        };
+
+        let worker_id = crate::store::sanitize_run_log_stage(&req.worker_id);
+        let buf = guard.run_logs.entry(run_id).or_default();
+        let accepted = u32::try_from(req.entries.len()).unwrap_or(u32::MAX);
+
+        for item in req.entries {
+            let seq = buf.next_seq;
+            buf.next_seq = buf.next_seq.saturating_add(1);
+            let entry = RunLogEntry {
+                seq,
+                timestamp: item.timestamp.unwrap_or(now),
+                run_id,
+                partition_id: partition_id.clone(),
+                attempt,
+                worker_id: worker_id.clone(),
+                level: item.level,
+                stage: crate::store::sanitize_run_log_stage(&item.stage),
+                message: crate::store::sanitize_run_log_message(&item.message),
+            };
+            let entry_bytes = run_log_entry_byte_size(&entry);
+            buf.approx_bytes = buf.approx_bytes.saturating_add(entry_bytes);
+            buf.entries.push_back(entry);
+
+            while buf.entries.len() > MAX_RUN_LOGS_PER_RUN
+                || (buf.approx_bytes > MAX_RUN_LOG_BYTES_PER_RUN && buf.entries.len() > 1)
+            {
+                if let Some(evicted) = buf.entries.pop_front() {
+                    buf.approx_bytes = buf
+                        .approx_bytes
+                        .saturating_sub(run_log_entry_byte_size(&evicted));
+                    buf.truncated = true;
+                    buf.dropped_count = buf.dropped_count.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let resp = PushPartitionLogsResponse {
+            accepted,
+            truncated: buf.truncated,
+            total_retained: u32::try_from(buf.entries.len()).unwrap_or(u32::MAX),
+        };
+        Ok((run_id, resp))
+    }
+
+    async fn list_run_logs(
+        &self,
+        run_id: Uuid,
+        params: RunLogListParams,
+    ) -> Result<RunLogsResponse> {
+        let guard = self.read()?;
+        if !guard.runs.contains_key(&run_id) {
+            return Err(ServerError::NotFound {
+                resource: "run",
+                id: run_id.to_string(),
+            });
+        }
+
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_RUN_LOGS_PAGE_LIMIT)
+            .clamp(1, MAX_RUN_LOGS_PAGE_LIMIT);
+        let partition_filter = params
+            .partition_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let search_filter = params
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let Some(buf) = guard.run_logs.get(&run_id) else {
+            return Ok(RunLogsResponse {
+                run_id,
+                entries: Vec::new(),
+                total_retained: 0,
+                total_matching: 0,
+                truncated: false,
+                dropped_count: 0,
+                next_cursor: None,
+                available_partitions: Vec::new(),
+                available_attempts: Vec::new(),
+            });
+        };
+
+        let mut available_partitions = BTreeSet::new();
+        let mut available_attempts = BTreeSet::new();
+        let mut total_matching: u32 = 0;
+        let mut page = Vec::with_capacity(limit.min(buf.entries.len()));
+        let mut has_more = false;
+
+        for entry in &buf.entries {
+            available_partitions.insert(entry.partition_id.clone());
+            available_attempts.insert(entry.attempt);
+
+            if let Some(pid) = partition_filter
+                && entry.partition_id != pid
+            {
+                continue;
+            }
+            if let Some(att) = params.attempt
+                && entry.attempt != att
+            {
+                continue;
+            }
+            if let Some(lvl) = params.level
+                && entry.level != lvl
+            {
+                continue;
+            }
+            if let Some(ref q) = search_filter {
+                let matched = entry.message.to_ascii_lowercase().contains(q)
+                    || entry.stage.to_ascii_lowercase().contains(q)
+                    || entry.partition_id.to_ascii_lowercase().contains(q)
+                    || entry.worker_id.to_ascii_lowercase().contains(q);
+                if !matched {
+                    continue;
+                }
+            }
+
+            total_matching = total_matching.saturating_add(1);
+
+            if let Some(cursor) = params.cursor
+                && entry.seq <= cursor
+            {
+                continue;
+            }
+
+            if page.len() < limit {
+                page.push(entry.clone());
+            } else {
+                has_more = true;
+            }
+        }
+
+        let next_cursor = if has_more {
+            page.last().map(|e| e.seq)
+        } else {
+            None
+        };
+
+        Ok(RunLogsResponse {
+            run_id,
+            entries: page,
+            total_retained: u32::try_from(buf.entries.len()).unwrap_or(u32::MAX),
+            total_matching,
+            truncated: buf.truncated,
+            dropped_count: buf.dropped_count,
+            next_cursor,
+            available_partitions: available_partitions.into_iter().collect(),
+            available_attempts: available_attempts.into_iter().collect(),
+        })
+    }
+
+    async fn list_run_logs_for_download(&self, run_id: Uuid) -> Result<(Vec<RunLogEntry>, bool)> {
+        let guard = self.read()?;
+        if !guard.runs.contains_key(&run_id) {
+            return Err(ServerError::NotFound {
+                resource: "run",
+                id: run_id.to_string(),
+            });
+        }
+        let Some(buf) = guard.run_logs.get(&run_id) else {
+            return Ok((Vec::new(), false));
+        };
+        Ok((buf.entries.iter().cloned().collect(), buf.truncated))
     }
 
     async fn append_audit(&self, event: AuditEvent) -> Result<AuditEntry> {
@@ -11993,6 +12793,66 @@ fn parse_incoming_schedule_cron(
     }
 }
 
+fn format_auto_disable_reason(
+    consecutive_failures: u32,
+    window_hours: u32,
+    safe_error_kind: &str,
+) -> String {
+    let window_label = if window_hours.is_multiple_of(24) {
+        let days = window_hours / 24;
+        if days == 1 {
+            "1 day".to_owned()
+        } else {
+            format!("{days} days")
+        }
+    } else if window_hours == 1 {
+        "1 hour".to_owned()
+    } else {
+        format!("{window_hours} hours")
+    };
+    let kind = safe_error_kind.trim();
+    if kind.is_empty() {
+        format!(
+            "Schedule auto-paused after {consecutive_failures} consecutive failures over {window_label}."
+        )
+    } else {
+        format!(
+            "Schedule auto-paused after {consecutive_failures} consecutive failures over {window_label} (last error: {kind})."
+        )
+    }
+}
+
+fn parse_incoming_schedule_timezone(
+    schedule_timezone: Option<Option<String>>,
+) -> Result<Option<Option<(String, TimeZone)>>> {
+    match schedule_timezone {
+        None => Ok(None),
+        Some(None) => Ok(Some(None)),
+        Some(Some(raw)) => {
+            if raw.chars().any(|c| c.is_ascii_control()) {
+                return Err(ServerError::BadRequest(
+                    "schedule_timezone must not contain control characters".to_owned(),
+                ));
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(Some(None))
+            } else {
+                let tz = parse_timezone(trimmed)
+                    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+                Ok(Some(Some((trimmed.to_owned(), tz))))
+            }
+        }
+    }
+}
+
+fn resolve_stored_timezone(schedule_timezone: Option<&str>) -> Result<TimeZone> {
+    match schedule_timezone {
+        Some(name) => parse_timezone(name).map_err(|err| ServerError::BadRequest(err.to_string())),
+        None => Ok(TimeZone::UTC),
+    }
+}
+
 fn validate_policy_bindings(
     policy: &Policy,
     connection_id: Uuid,
@@ -12132,6 +12992,8 @@ mod tests {
                                     action: ColumnAction::Tokenize,
                                     entity_type: Some("patient".to_owned()),
                                     key_name: Some("tok-key".to_owned()),
+                                    transform_params: None,
+                                    preset_id: None,
                                 },
                                 PolicyColumnRule {
                                     column: "status".to_owned(),
@@ -12139,6 +13001,8 @@ mod tests {
                                     action: ColumnAction::Keep,
                                     entity_type: None,
                                     key_name: None,
+                                    transform_params: None,
+                                    preset_id: None,
                                 },
                             ],
                             rows: vec![],
@@ -12177,6 +13041,7 @@ mod tests {
                     target_mode: TargetMode::Lake,
                     drift_policy: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
@@ -13356,6 +14221,8 @@ mod tests {
                                 action: ColumnAction::Keep,
                                 entity_type: None,
                                 key_name: None,
+                                transform_params: None,
+                                preset_id: None,
                             }],
                             rows: vec![],
                         }],
@@ -13392,6 +14259,7 @@ mod tests {
                     target_mode: TargetMode::Raw,
                     drift_policy: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
@@ -13457,6 +14325,7 @@ mod tests {
                     target_mode: TargetMode::Raw,
                     drift_policy: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
@@ -13518,6 +14387,8 @@ mod tests {
                         action: ColumnAction::Keep,
                         entity_type: None,
                         key_name: None,
+                        transform_params: None,
+                        preset_id: None,
                     }],
                     rows: vec![],
                 })
@@ -14582,6 +15453,7 @@ mod tests {
                     target_mode: TargetMode::Lake,
                     drift_policy: None,
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
@@ -14599,6 +15471,8 @@ mod tests {
                 action: ColumnAction::Keep,
                 entity_type: None,
                 key_name: None,
+                transform_params: None,
+                preset_id: None,
             })
             .collect();
         let (op, pipeline) = setup_lineage_test_pipeline(
@@ -14784,6 +15658,8 @@ mod tests {
                             action: ColumnAction::Keep,
                             entity_type: None,
                             key_name: None,
+                            transform_params: None,
+                            preset_id: None,
                         },
                         PolicyColumnRule {
                             column: "raw_notes".to_owned(),
@@ -14791,6 +15667,8 @@ mod tests {
                             action: ColumnAction::Drop,
                             entity_type: None,
                             key_name: None,
+                            transform_params: None,
+                            preset_id: None,
                         },
                         PolicyColumnRule {
                             column: "id".to_owned(),
@@ -14798,6 +15676,8 @@ mod tests {
                             action: ColumnAction::Keep,
                             entity_type: None,
                             key_name: None,
+                            transform_params: None,
+                            preset_id: None,
                         },
                     ],
                     rows: vec![],
@@ -14814,6 +15694,8 @@ mod tests {
                         action: ColumnAction::Keep,
                         entity_type: None,
                         key_name: None,
+                        transform_params: None,
+                        preset_id: None,
                     }],
                     rows: vec![],
                 },
@@ -14993,6 +15875,8 @@ mod tests {
                 action: ColumnAction::Keep,
                 entity_type: None,
                 key_name: None,
+                transform_params: None,
+                preset_id: None,
             }],
             rows: vec![],
         }]
@@ -16077,6 +16961,8 @@ mod tests {
                     action,
                     entity_type: None,
                     key_name: None,
+                    transform_params: None,
+                    preset_id: None,
                 }],
                 rows: Vec::new(),
             }],
@@ -16600,7 +17486,12 @@ mod tests {
                 pipeline.id,
                 UpdatePipelineScheduleRequest {
                     schedule_cron: Some(Some("0 2 * * *".to_owned())),
+                    schedule_timezone: None,
                     schedule_enabled: Some(false),
+                    failure_warning_count: None,
+                    failure_warning_window_hours: None,
+                    failure_auto_disable_count: None,
+                    failure_auto_disable_window_hours: None,
                 },
             )
             .await
@@ -18162,6 +19053,8 @@ mod tests {
                     action: ColumnAction::Tokenize,
                     entity_type: None,
                     key_name: None,
+                    transform_params: None,
+                    preset_id: None,
                 }],
                 rows: Vec::new(),
             },
@@ -18599,6 +19492,8 @@ mod tests {
                     action: ColumnAction::Tokenize,
                     entity_type: None,
                     key_name: None,
+                    transform_params: None,
+                    preset_id: None,
                 }],
                 rows: Vec::new(),
             },
@@ -18776,6 +19671,7 @@ mod tests {
                     target_mode: TargetMode::Raw,
                     drift_policy: Some(DriftPolicy::Warn),
                     schedule_cron: None,
+                    schedule_timezone: None,
                 },
             )
             .await
@@ -19922,6 +20818,8 @@ mod tests {
                         action: ColumnAction::Tokenize,
                         entity_type: Some("patient".to_owned()),
                         key_name: None,
+                        transform_params: None,
+                        preset_id: None,
                     },
                     PolicyColumnRule {
                         column: "email".to_owned(),
@@ -19929,6 +20827,8 @@ mod tests {
                         action: ColumnAction::Keep,
                         entity_type: None,
                         key_name: None,
+                        transform_params: None,
+                        preset_id: None,
                     },
                 ],
                 rows: Vec::new(),
@@ -20755,6 +21655,7 @@ mod tests {
                     policy_version: pv1.version,
                     target_mode: TargetMode::Lake,
                     schedule_cron: None,
+                    schedule_timezone: None,
                     drift_policy: Some(DriftPolicy::BlockBreaking),
                 },
             )
@@ -21146,6 +22047,8 @@ mod tests {
                         action: ColumnAction::Tokenize,
                         entity_type: None,
                         key_name: Some("sample-mask-key".to_owned()),
+                        transform_params: None,
+                        preset_id: None,
                     }],
                     rows: vec![],
                 }],
@@ -21235,6 +22138,8 @@ mod tests {
                     action: ColumnAction::Keep,
                     entity_type: None,
                     key_name: None,
+                    transform_params: None,
+                    preset_id: None,
                 }],
                 rows: vec![],
             }],

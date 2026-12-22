@@ -123,6 +123,12 @@ pub enum RealtimeEventKind {
     ClassificationRulePackUpdated,
     /// A custom sensitivity classification rule pack was deleted.
     ClassificationRulePackDeleted,
+    /// A custom workspace transform preset was created.
+    TransformPresetCreated,
+    /// A custom workspace transform preset was updated.
+    TransformPresetUpdated,
+    /// A custom workspace transform preset was deleted.
+    TransformPresetDeleted,
     /// An audited sample unmask occurred (metadata only; never contains sample values).
     SampleUnmasked,
     /// A new governance policy was created.
@@ -147,6 +153,10 @@ pub enum RealtimeEventKind {
     PipelineUpdated,
     /// An existing extraction pipeline was deleted.
     PipelineDeleted,
+    /// A scheduled pipeline reached its consecutive failure warning threshold.
+    PipelineFailureWarning,
+    /// A scheduled pipeline reached its consecutive failure auto-disable threshold and was paused.
+    PipelineAutoDisabled,
     /// A pipeline run was started.
     RunStarted,
     /// A pipeline run or partition state progressed.
@@ -216,13 +226,18 @@ impl RealtimeEventKind {
             | Self::PolicyUpdated
             | Self::PolicyArchived
             | Self::PolicyRestored
-            | Self::PolicyVersionCreated => "policies",
+            | Self::PolicyVersionCreated
+            | Self::TransformPresetCreated
+            | Self::TransformPresetUpdated
+            | Self::TransformPresetDeleted => "policies",
             Self::PolicyVersionSubmitted
             | Self::PolicyVersionApproved
             | Self::PolicyVersionRejected => "approvals",
             Self::PipelineCreated
             | Self::PipelineUpdated
             | Self::PipelineDeleted
+            | Self::PipelineFailureWarning
+            | Self::PipelineAutoDisabled
             | Self::RunStarted
             | Self::RunUpdated
             | Self::RunCommitted
@@ -868,6 +883,9 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         | RealtimeEventKind::ClassificationRulePackCreated
         | RealtimeEventKind::ClassificationRulePackUpdated
         | RealtimeEventKind::ClassificationRulePackDeleted
+        | RealtimeEventKind::TransformPresetCreated
+        | RealtimeEventKind::TransformPresetUpdated
+        | RealtimeEventKind::TransformPresetDeleted
         | RealtimeEventKind::PolicyCreated
         | RealtimeEventKind::PolicyUpdated
         | RealtimeEventKind::PolicyArchived
@@ -879,6 +897,8 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         | RealtimeEventKind::PipelineCreated
         | RealtimeEventKind::PipelineUpdated
         | RealtimeEventKind::PipelineDeleted
+        | RealtimeEventKind::PipelineFailureWarning
+        | RealtimeEventKind::PipelineAutoDisabled
         | RealtimeEventKind::RunStarted
         | RealtimeEventKind::RunUpdated
         | RealtimeEventKind::RunCommitted
