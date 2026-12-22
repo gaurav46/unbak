@@ -506,9 +506,9 @@ export function AppShell({
           ref={headerRef}
           className="sm:sticky sm:top-0 z-20 bg-surface/95 backdrop-blur border-b border-slate-200 px-3.5 py-2.5 sm:px-6 sm:py-3 print:hidden"
         >
-          <div className="flex items-center justify-between gap-2 sm:flex-wrap sm:gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 sm:gap-4">
             <div className="min-w-0 flex-1 sm:flex-initial">
-              <h1 className="text-base sm:text-[22px] leading-6 sm:leading-7 font-semibold sm:font-medium text-on-surface truncate">
+              <h1 className="text-base sm:text-[22px] leading-snug sm:leading-7 font-semibold sm:font-medium text-on-surface whitespace-normal break-words">
                 {activeNav.label}
               </h1>
               <p className="hidden sm:block text-sm text-on-surface-variant">
