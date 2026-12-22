@@ -2632,12 +2632,16 @@ async fn policy_privacy_summary(
     ApiJson(req): ApiJson<crate::models::PolicyPrivacySummaryRequest>,
 ) -> Result<Json<crate::models::PolicyPrivacySummaryResponse>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(
-        state
-            .store
-            .compute_policy_privacy_summary(policy_id, &req)
-            .await?,
-    ))
+    let ctx = state
+        .store
+        .load_policy_privacy_summary_context(policy_id, &req)
+        .await?;
+    let resp = tokio::task::spawn_blocking(move || {
+        crate::privacy::compute_policy_privacy_summary(&ctx.as_input())
+    })
+    .await
+    .map_err(|err| ServerError::Internal(format!("privacy summary task failed: {err}")))?;
+    Ok(Json(resp))
 }
 
 #[derive(Debug, Deserialize)]

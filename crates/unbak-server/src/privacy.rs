@@ -11,6 +11,7 @@
 //! and policy rules. It never reads, accepts, or emits raw or unmasked sample cell values.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use unbak_classify::recommended_v1_action;
 use uuid::Uuid;
@@ -151,6 +152,47 @@ pub struct PolicyPrivacySummaryInput<'a> {
     pub approved_labels: &'a BTreeMap<Uuid, ClassificationLabel>,
     /// Classification suggestions for the resolved snapshot (metadata only; samples ignored).
     pub suggestions: &'a [ClassificationSuggestion],
+}
+
+/// Owned metadata snapshot loaded from [`crate::store::MetadataStore`] so
+/// [`compute_policy_privacy_summary`] can run on a blocking worker thread after the store
+/// read lock is dropped.
+///
+/// Never holds raw or unmasked sample cell values.
+#[derive(Debug)]
+pub struct PolicyPrivacySummaryContext {
+    /// Policy identifier.
+    pub policy_id: Uuid,
+    /// Resolved snapshot identifier, if any snapshot exists for the policy connection.
+    pub snapshot_id: Option<Uuid>,
+    /// Policy target environment.
+    pub environment: PolicyEnvironment,
+    /// Active policy definition (unsaved draft or saved version).
+    pub definition: PolicyDefinition,
+    /// Catalog tables discovered in the resolved snapshot (shared via `Arc` for O(1) read-lock cloning).
+    pub catalog_tables: Arc<Vec<CatalogTableDto>>,
+    /// Approved classifications keyed by catalog `column_id`.
+    pub approved_labels: BTreeMap<Uuid, ClassificationLabel>,
+    /// Non-rejected classification suggestions for the resolved snapshot (metadata only;
+    /// samples stripped).
+    pub suggestions: Vec<ClassificationSuggestion>,
+}
+
+impl PolicyPrivacySummaryContext {
+    /// Borrow this owned context as a [`PolicyPrivacySummaryInput`] for
+    /// [`compute_policy_privacy_summary`].
+    #[must_use]
+    pub fn as_input(&self) -> PolicyPrivacySummaryInput<'_> {
+        PolicyPrivacySummaryInput {
+            policy_id: self.policy_id,
+            snapshot_id: self.snapshot_id,
+            environment: self.environment,
+            definition: &self.definition,
+            catalog_tables: self.catalog_tables.as_slice(),
+            approved_labels: &self.approved_labels,
+            suggestions: &self.suggestions,
+        }
+    }
 }
 
 /// Compute policy-wide Privacy Hub coverage counts, per-table risk summaries, and grouped

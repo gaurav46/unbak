@@ -8177,11 +8177,11 @@ impl MetadataStore for InMemoryStore {
         })
     }
 
-    async fn compute_policy_privacy_summary(
+    async fn load_policy_privacy_summary_context(
         &self,
         policy_id: Uuid,
         req: &crate::models::PolicyPrivacySummaryRequest,
-    ) -> Result<crate::models::PolicyPrivacySummaryResponse> {
+    ) -> Result<crate::privacy::PolicyPrivacySummaryContext> {
         let guard = self.read()?;
         let policy = guard
             .policies
@@ -8190,6 +8190,7 @@ impl MetadataStore for InMemoryStore {
                 resource: "policy",
                 id: policy_id.to_string(),
             })?;
+        let environment = policy.environment;
 
         let snapshot_id = match req.snapshot_id {
             Some(sid) => {
@@ -8237,12 +8238,13 @@ impl MetadataStore for InMemoryStore {
             }
         };
 
-        let catalog_tables: &[CatalogTableDto] = snapshot_id
+        let catalog_tables: Arc<Vec<CatalogTableDto>> = snapshot_id
             .and_then(|sid| guard.catalog_tables.get(&sid))
-            .map_or(&[], |tables| tables.as_slice());
+            .map(Arc::clone)
+            .unwrap_or_default();
 
         let mut approved_labels: BTreeMap<Uuid, ClassificationLabel> = BTreeMap::new();
-        for table in catalog_tables {
+        for table in catalog_tables.iter() {
             for col in &table.columns {
                 if let Some(approved) = guard.latest_classification_for_column(col.id) {
                     approved_labels.insert(col.id, approved.label);
@@ -8250,13 +8252,14 @@ impl MetadataStore for InMemoryStore {
             }
         }
 
-        // Collect only suggestion metadata (never sample values) for the resolved snapshot.
+        // Collect only non-rejected suggestion metadata (never sample values) for the resolved snapshot.
         let suggestions: Vec<ClassificationSuggestion> = snapshot_id
             .and_then(|sid| guard.suggestions_by_snapshot.get(&sid))
             .map(|entries| {
                 entries
                     .iter()
                     .filter_map(|(_, _, sug_id)| guard.suggestions.get(sug_id))
+                    .filter(|s| s.status != SuggestionStatus::Rejected)
                     .map(|s| ClassificationSuggestion {
                         id: s.id,
                         snapshot_id: s.snapshot_id,
@@ -8277,17 +8280,15 @@ impl MetadataStore for InMemoryStore {
             })
             .unwrap_or_default();
 
-        Ok(crate::privacy::compute_policy_privacy_summary(
-            &crate::privacy::PolicyPrivacySummaryInput {
-                policy_id,
-                snapshot_id,
-                environment: policy.environment,
-                definition: &resolved_definition,
-                catalog_tables,
-                approved_labels: &approved_labels,
-                suggestions: &suggestions,
-            },
-        ))
+        Ok(crate::privacy::PolicyPrivacySummaryContext {
+            policy_id,
+            snapshot_id,
+            environment,
+            definition: resolved_definition,
+            catalog_tables,
+            approved_labels,
+            suggestions,
+        })
     }
 
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>> {
