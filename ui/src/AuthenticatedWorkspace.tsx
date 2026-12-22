@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { errorMessage } from './api/client';
 import type { UserProfile } from './api/types';
 import { AppShell } from './components/AppShell';
@@ -6,6 +6,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { ScreenLoadingFallback } from './components/ScreenLoadingFallback';
 import type { SnapshotChangeOptions, SnapshotSelection } from './components/SnapshotPicker';
 import { RealtimeProvider } from './context/RealtimeContext';
+import { lazyWithRetry, type ResettableLazyHandle } from './lib/lazyWithRetry';
 import {
   parseRoute,
   resolveInitialRoute,
@@ -20,43 +21,73 @@ import {
 import { getScreenMeta, type ScreenId } from './lib/screenMeta';
 import type { PolicyDirtyGuard } from './screens/PolicyEditorScreen';
 
-const AccountScreen = lazy(() =>
-  import('./screens/AccountScreen').then((m) => ({ default: m.AccountScreen })),
+const AccountScreen = lazyWithRetry(
+  () => import('./screens/AccountScreen').then((m) => ({ default: m.AccountScreen })),
+  { id: 'account' },
 );
-const ApprovalsScreen = lazy(() =>
-  import('./screens/ApprovalsScreen').then((m) => ({ default: m.ApprovalsScreen })),
+const ApprovalsScreen = lazyWithRetry(
+  () => import('./screens/ApprovalsScreen').then((m) => ({ default: m.ApprovalsScreen })),
+  { id: 'approvals' },
 );
-const CatalogExplorerScreen = lazy(() =>
-  import('./screens/CatalogExplorerScreen').then((m) => ({ default: m.CatalogExplorerScreen })),
+const CatalogExplorerScreen = lazyWithRetry(
+  () =>
+    import('./screens/CatalogExplorerScreen').then((m) => ({ default: m.CatalogExplorerScreen })),
+  { id: 'catalog' },
 );
-const ClassificationQueueScreen = lazy(() =>
-  import('./screens/ClassificationQueueScreen').then((m) => ({
-    default: m.ClassificationQueueScreen,
-  })),
+const ClassificationQueueScreen = lazyWithRetry(
+  () =>
+    import('./screens/ClassificationQueueScreen').then((m) => ({
+      default: m.ClassificationQueueScreen,
+    })),
+  { id: 'classifications' },
 );
-const ConnectionsSnapshotsScreen = lazy(() =>
-  import('./screens/ConnectionsSnapshotsScreen').then((m) => ({
-    default: m.ConnectionsSnapshotsScreen,
-  })),
+const ConnectionsSnapshotsScreen = lazyWithRetry(
+  () =>
+    import('./screens/ConnectionsSnapshotsScreen').then((m) => ({
+      default: m.ConnectionsSnapshotsScreen,
+    })),
+  { id: 'connections' },
 );
-const KeysSecretsScreen = lazy(() =>
-  import('./screens/KeysSecretsScreen').then((m) => ({ default: m.KeysSecretsScreen })),
+const KeysSecretsScreen = lazyWithRetry(
+  () => import('./screens/KeysSecretsScreen').then((m) => ({ default: m.KeysSecretsScreen })),
+  { id: 'keys' },
 );
-const PipelinesRunsScreen = lazy(() =>
-  import('./screens/PipelinesRunsScreen').then((m) => ({ default: m.PipelinesRunsScreen })),
+const PipelinesRunsScreen = lazyWithRetry(
+  () => import('./screens/PipelinesRunsScreen').then((m) => ({ default: m.PipelinesRunsScreen })),
+  { id: 'pipelines' },
 );
-const PolicyEditorScreen = lazy(() =>
-  import('./screens/PolicyEditorScreen').then((m) => ({ default: m.PolicyEditorScreen })),
+const PolicyEditorScreen = lazyWithRetry(
+  () => import('./screens/PolicyEditorScreen').then((m) => ({ default: m.PolicyEditorScreen })),
+  { id: 'policies' },
 );
-const SecurityAuditScreen = lazy(() =>
-  import('./screens/SecurityAuditScreen').then((m) => ({ default: m.SecurityAuditScreen })),
+const SecurityAuditScreen = lazyWithRetry(
+  () => import('./screens/SecurityAuditScreen').then((m) => ({ default: m.SecurityAuditScreen })),
+  { id: 'security' },
 );
-const UserManagementScreen = lazy(() =>
-  import('./screens/UserManagementScreen').then((m) => ({ default: m.UserManagementScreen })),
+const UserManagementScreen = lazyWithRetry(
+  () => import('./screens/UserManagementScreen').then((m) => ({ default: m.UserManagementScreen })),
+  { id: 'users' },
 );
-const UnsavedChangesDialog = lazy(() =>
-  import('./components/UnsavedChangesDialog').then((m) => ({ default: m.UnsavedChangesDialog })),
+const UnsavedChangesDialog = lazyWithRetry(
+  () =>
+    import('./components/UnsavedChangesDialog').then((m) => ({
+      default: m.UnsavedChangesDialog,
+    })),
+  { id: 'unsaved-changes-dialog' },
 );
+
+const SCREEN_LOADERS: Record<ScreenId, ResettableLazyHandle> = {
+  account: AccountScreen,
+  approvals: ApprovalsScreen,
+  catalog: CatalogExplorerScreen,
+  classifications: ClassificationQueueScreen,
+  connections: ConnectionsSnapshotsScreen,
+  keys: KeysSecretsScreen,
+  pipelines: PipelinesRunsScreen,
+  policies: PolicyEditorScreen,
+  security: SecurityAuditScreen,
+  users: UserManagementScreen,
+};
 
 interface PendingNavigation {
   execute: () => void;
@@ -146,6 +177,19 @@ function AuthenticatedWorkspaceContent({
   useEffect(() => {
     onActiveScreenChange(activeScreen);
   }, [activeScreen, onActiveScreenChange]);
+
+  // Reset a failed screen loader when navigating away so returning later fetches fresh.
+  useEffect(() => {
+    return () => {
+      SCREEN_LOADERS[activeScreen].resetIfFailed();
+    };
+  }, [activeScreen]);
+
+  useEffect(() => {
+    if (pendingNav === null) {
+      UnsavedChangesDialog.resetIfFailed();
+    }
+  }, [pendingNav]);
 
   // Reflect resolved default route in the browser URL when landing on root `/` or after sign-out.
   useEffect(() => {
@@ -554,6 +598,9 @@ function AuthenticatedWorkspaceContent({
         key={activeScreen}
         title={`Unable to display ${activeNav.label}.`}
         description="Your session is still active. Click Try again or choose another screen from the navigation rail."
+        onReset={() => {
+          SCREEN_LOADERS[activeScreen].reset();
+        }}
       >
         <Suspense fallback={<ScreenLoadingFallback />}>
           {activeScreen === 'connections' && (
