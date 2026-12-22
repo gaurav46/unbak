@@ -79,8 +79,7 @@ use crate::probes::{
 use crate::store::{
     AuditListParams, AuditSortOrder, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
     MAX_RUN_LOG_BYTES_PER_RUN, MetadataStore, PipelineListParams, RunListParams, RunLogListParams,
-    SchemaChangeListParams, extract_secret_target_binding, is_allowed_credential_secret_purpose,
-    validate_password_strength,
+    SchemaChangeListParams, extract_secret_target_binding, validate_password_strength,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -3544,14 +3543,7 @@ async fn list_connection_credential_keys(
             "endpoint requires permission `connections:manage` or `keys:read`".to_owned(),
         ));
     }
-    let keys = state
-        .store
-        .list_secrets()
-        .await?
-        .into_iter()
-        .filter(|secret| is_allowed_credential_secret_purpose(&secret.purpose))
-        .collect();
-    Ok(Json(keys))
+    Ok(Json(state.store.list_credential_secrets().await?))
 }
 
 async fn create_key(
