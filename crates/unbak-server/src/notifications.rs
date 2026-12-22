@@ -78,13 +78,13 @@ pub struct ResolvedEventScope {
 }
 
 impl ResolvedEventScope {
-    fn push_pipeline(&mut self, id: Uuid) {
+    pub(crate) fn push_pipeline(&mut self, id: Uuid) {
         if !self.pipeline_ids.contains(&id) {
             self.pipeline_ids.push(id);
         }
     }
 
-    fn push_environment(&mut self, env: PolicyEnvironment) {
+    pub(crate) fn push_environment(&mut self, env: PolicyEnvironment) {
         if !self.environments.contains(&env) {
             self.environments.push(env);
         }
@@ -122,104 +122,15 @@ pub async fn resolve_event_scope(
     store: &dyn MetadataStore,
     event: &RealtimeEvent,
 ) -> ResolvedEventScope {
-    let mut scope = ResolvedEventScope::default();
-    if let Some(ref ctx) = event.route_context {
-        if let Some(pipeline_id) = ctx.pipeline_id {
-            scope.push_pipeline(pipeline_id);
-        }
-        if let Some(env) = ctx.environment {
-            scope.push_environment(env);
-        }
-    }
-
-    let mut policy_ids: Vec<Uuid> = Vec::new();
-    match event.resource_kind.as_str() {
-        "pipeline" => {
-            if let Ok(pipeline_id) = Uuid::parse_str(&event.resource_id) {
-                scope.push_pipeline(pipeline_id);
-            }
-        }
-        "run" => {
-            if let Ok(run_id) = Uuid::parse_str(&event.resource_id)
-                && let Ok(run) = store.get_run(run_id).await
-                && let Some(pipeline_id) = run.pipeline_id
-            {
-                scope.push_pipeline(pipeline_id);
-            }
-        }
-        "policy_version" => {
-            if let Some(ref parent_id) = event.parent_id
-                && let Ok(policy_id) = Uuid::parse_str(parent_id)
-            {
-                policy_ids.push(policy_id);
-            }
-        }
-        "policy" => {
-            if let Ok(policy_id) = Uuid::parse_str(&event.resource_id) {
-                policy_ids.push(policy_id);
-            }
-        }
-        "snapshot" => {
-            let conn_id = event
-                .route_context
-                .as_ref()
-                .and_then(|ctx| ctx.connection_id)
-                .or_else(|| {
-                    event
-                        .parent_id
-                        .as_deref()
-                        .and_then(|raw| Uuid::parse_str(raw).ok())
-                });
-            if let Some(connection_id) = conn_id
-                && let Ok(pipelines) = store.list_pipelines().await
-            {
-                for pipeline in pipelines {
-                    if pipeline.connection_id == connection_id {
-                        scope.push_pipeline(pipeline.id);
-                        if !policy_ids.contains(&pipeline.policy_id) {
-                            policy_ids.push(pipeline.policy_id);
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-
-    let expand_pipelines_from_policies = scope.pipeline_ids.is_empty() && !policy_ids.is_empty();
-
-    if (!scope.pipeline_ids.is_empty() || expand_pipelines_from_policies)
-        && let Ok(pipelines) = store.list_pipelines().await
-    {
-        if !scope.pipeline_ids.is_empty() {
-            for pipeline in &pipelines {
-                if scope.pipeline_ids.contains(&pipeline.id)
-                    && !policy_ids.contains(&pipeline.policy_id)
-                {
-                    policy_ids.push(pipeline.policy_id);
-                }
-            }
-        }
-        if expand_pipelines_from_policies {
-            for pipeline in &pipelines {
-                if policy_ids.contains(&pipeline.policy_id) {
-                    scope.push_pipeline(pipeline.id);
-                }
-            }
-        }
-    }
-
-    if !policy_ids.is_empty()
-        && let Ok(policies) = store.list_policies(true).await
-    {
-        for policy in policies {
-            if policy_ids.contains(&policy.id) {
-                scope.push_environment(policy.environment);
-            }
-        }
-    }
-
-    scope
+    store
+        .resolve_notification_scope(
+            &event.resource_kind,
+            &event.resource_id,
+            event.parent_id.as_deref(),
+            event.route_context.as_ref(),
+        )
+        .await
+        .unwrap_or_default()
 }
 
 /// Configuration governing the background notification dispatcher and synchronous test deliveries.
@@ -1993,6 +1904,646 @@ mod tests {
         assert_eq!(
             policy_scope.environments,
             vec![PolicyEnvironment::ProdAnalytics]
+        );
+    }
+
+    fn minimal_policy_definition() -> crate::models::PolicyDefinition {
+        use crate::models::{ColumnAction, PolicyColumnRule, PolicyDefinition, PolicyTableRule};
+        use unbak_core::ClassificationLabel;
+
+        PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "items".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "id".to_owned(),
+                    classification: Some(ClassificationLabel::Public),
+                    action: ColumnAction::Keep,
+                    entity_type: None,
+                    key_name: None,
+                }],
+                rows: vec![],
+            }],
+        }
+    }
+
+    /// Reference implementation mirroring the pre-index full-scan `resolve_event_scope`
+    /// behavior for equivalence and speedup verification in tests.
+    async fn legacy_resolve_event_scope(
+        store: &dyn MetadataStore,
+        event: &RealtimeEvent,
+    ) -> ResolvedEventScope {
+        let mut scope = ResolvedEventScope::default();
+        if let Some(ref ctx) = event.route_context {
+            if let Some(pipeline_id) = ctx.pipeline_id {
+                scope.push_pipeline(pipeline_id);
+            }
+            if let Some(env) = ctx.environment {
+                scope.push_environment(env);
+            }
+        }
+
+        let mut policy_ids: Vec<Uuid> = Vec::new();
+        match event.resource_kind.as_str() {
+            "pipeline" => {
+                if let Ok(pipeline_id) = Uuid::parse_str(&event.resource_id) {
+                    scope.push_pipeline(pipeline_id);
+                }
+            }
+            "run" => {
+                if let Ok(run_id) = Uuid::parse_str(&event.resource_id)
+                    && let Ok(run) = store.get_run(run_id).await
+                    && let Some(pipeline_id) = run.pipeline_id
+                {
+                    scope.push_pipeline(pipeline_id);
+                }
+            }
+            "policy_version" => {
+                if let Some(ref parent_id) = event.parent_id
+                    && let Ok(policy_id) = Uuid::parse_str(parent_id)
+                {
+                    policy_ids.push(policy_id);
+                }
+            }
+            "policy" => {
+                if let Ok(policy_id) = Uuid::parse_str(&event.resource_id) {
+                    policy_ids.push(policy_id);
+                }
+            }
+            "snapshot" => {
+                let conn_id = event
+                    .route_context
+                    .as_ref()
+                    .and_then(|ctx| ctx.connection_id)
+                    .or_else(|| {
+                        event
+                            .parent_id
+                            .as_deref()
+                            .and_then(|raw| Uuid::parse_str(raw).ok())
+                    });
+                if let Some(connection_id) = conn_id
+                    && let Ok(pipelines) = store.list_pipelines().await
+                {
+                    for pipeline in pipelines {
+                        if pipeline.connection_id == connection_id {
+                            scope.push_pipeline(pipeline.id);
+                            if !policy_ids.contains(&pipeline.policy_id) {
+                                policy_ids.push(pipeline.policy_id);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let expand_pipelines_from_policies =
+            scope.pipeline_ids.is_empty() && !policy_ids.is_empty();
+
+        if (!scope.pipeline_ids.is_empty() || expand_pipelines_from_policies)
+            && let Ok(pipelines) = store.list_pipelines().await
+        {
+            if !scope.pipeline_ids.is_empty() {
+                for pipeline in &pipelines {
+                    if scope.pipeline_ids.contains(&pipeline.id)
+                        && !policy_ids.contains(&pipeline.policy_id)
+                    {
+                        policy_ids.push(pipeline.policy_id);
+                    }
+                }
+            }
+            if expand_pipelines_from_policies {
+                for pipeline in &pipelines {
+                    if policy_ids.contains(&pipeline.policy_id) {
+                        scope.push_pipeline(pipeline.id);
+                    }
+                }
+            }
+        }
+
+        if !policy_ids.is_empty()
+            && let Ok(policies) = store.list_policies(true).await
+        {
+            for policy in policies {
+                if policy_ids.contains(&policy.id) {
+                    scope.push_environment(policy.environment);
+                }
+            }
+        }
+
+        scope
+    }
+
+    #[tokio::test]
+    async fn resolve_event_scope_maintains_secondary_indexes_across_pipeline_lifecycle() {
+        use crate::events::RealtimeEventRouteContext;
+        use crate::models::{
+            ApprovalDecisionRequest, ClonePipelineRequest, CreateConnectionRequest,
+            CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest,
+            CreateSinkRequest, TargetMode, UpdatePipelineRequest,
+        };
+
+        let store = Arc::new(InMemoryStore::new());
+        let steward = store
+            .create_user(NewUser {
+                username: "steward.idx".to_owned(),
+                display_name: "Steward Idx".to_owned(),
+                password_hash: hash_password(&secret_string("test-pass-123")).expect("hash"),
+                roles: vec![Role::DataSteward, Role::Operator],
+            })
+            .await
+            .expect("steward");
+        let approver = store
+            .create_user(NewUser {
+                username: "approver.idx".to_owned(),
+                display_name: "Approver Idx".to_owned(),
+                password_hash: hash_password(&secret_string("test-pass-123")).expect("hash"),
+                roles: vec![Role::Approver],
+            })
+            .await
+            .expect("approver");
+        let auth_steward = AuthUser { profile: steward };
+        let auth_approver = AuthUser { profile: approver };
+
+        let conn_a = store
+            .create_connection(
+                &auth_steward,
+                CreateConnectionRequest {
+                    name: "idx-src-a".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("conn_a");
+        let conn_b = store
+            .create_connection(
+                &auth_steward,
+                CreateConnectionRequest {
+                    name: "idx-src-b".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("conn_b");
+        let sink = store
+            .create_sink(
+                &auth_steward,
+                CreateSinkRequest {
+                    name: "idx-dst".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    object_store_url: None,
+                },
+            )
+            .await
+            .expect("sink");
+
+        let create_approved_policy =
+            async |name: &str, connection_id: Uuid, environment: PolicyEnvironment| {
+                let policy = store
+                    .create_policy(
+                        &auth_steward,
+                        CreatePolicyRequest {
+                            name: name.to_owned(),
+                            description: "index test policy".to_owned(),
+                            connection_id,
+                            sink_id: sink.id,
+                            environment,
+                            target_mode: TargetMode::Raw,
+                        },
+                    )
+                    .await
+                    .expect("policy");
+                let pv = store
+                    .create_policy_version(
+                        &auth_steward,
+                        policy.id,
+                        CreatePolicyVersionRequest {
+                            definition: minimal_policy_definition(),
+                        },
+                    )
+                    .await
+                    .expect("pv");
+                store
+                    .submit_policy_version(&auth_steward, policy.id, pv.version)
+                    .await
+                    .expect("submit");
+                store
+                    .approve_policy_version(
+                        &auth_approver,
+                        policy.id,
+                        pv.version,
+                        ApprovalDecisionRequest {
+                            comment: "ok".to_owned(),
+                        },
+                    )
+                    .await
+                    .expect("approve");
+                (policy, pv.version)
+            };
+
+        let (policy_a1, pv_a1) =
+            create_approved_policy("idx-pol-a1", conn_a.id, PolicyEnvironment::ProdAnalytics).await;
+        let (policy_a2, pv_a2) =
+            create_approved_policy("idx-pol-a2", conn_a.id, PolicyEnvironment::LowerEnv).await;
+        let (policy_b, pv_b) =
+            create_approved_policy("idx-pol-b", conn_b.id, PolicyEnvironment::LowerEnv).await;
+
+        // 1. create_pipeline indexes both policy_id and connection_id.
+        let pipe_1 = store
+            .create_pipeline(
+                &auth_steward,
+                CreatePipelineRequest {
+                    name: "idx-pipe-1".to_owned(),
+                    connection_id: conn_a.id,
+                    sink_id: sink.id,
+                    policy_id: policy_a1.id,
+                    policy_version: pv_a1,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: None,
+                    schedule_cron: None,
+                },
+            )
+            .await
+            .expect("pipe_1");
+
+        let mut pol_a1_event = test_event(RealtimeEventKind::PolicyUpdated);
+        pol_a1_event.resource_kind = "policy".to_owned();
+        pol_a1_event.resource_id = policy_a1.id.to_string();
+        assert_eq!(
+            resolve_event_scope(store.as_ref(), &pol_a1_event).await,
+            ResolvedEventScope {
+                pipeline_ids: vec![pipe_1.id],
+                environments: vec![PolicyEnvironment::ProdAnalytics],
+            }
+        );
+
+        let mut snap_a_ctx_event = test_event(RealtimeEventKind::SnapshotDiscovered);
+        snap_a_ctx_event.resource_kind = "snapshot".to_owned();
+        snap_a_ctx_event.resource_id = Uuid::new_v4().to_string();
+        snap_a_ctx_event.route_context = Some(RealtimeEventRouteContext {
+            connection_id: Some(conn_a.id),
+            ..RealtimeEventRouteContext::default()
+        });
+        assert_eq!(
+            resolve_event_scope(store.as_ref(), &snap_a_ctx_event).await,
+            ResolvedEventScope {
+                pipeline_ids: vec![pipe_1.id],
+                environments: vec![PolicyEnvironment::ProdAnalytics],
+            }
+        );
+
+        let mut snap_a_parent_event = test_event(RealtimeEventKind::SnapshotDiscovered);
+        snap_a_parent_event.resource_kind = "snapshot".to_owned();
+        snap_a_parent_event.resource_id = Uuid::new_v4().to_string();
+        snap_a_parent_event.parent_id = Some(conn_a.id.to_string());
+        assert_eq!(
+            resolve_event_scope(store.as_ref(), &snap_a_parent_event).await,
+            ResolvedEventScope {
+                pipeline_ids: vec![pipe_1.id],
+                environments: vec![PolicyEnvironment::ProdAnalytics],
+            }
+        );
+
+        // 2. clone_pipeline adds the cloned pipeline to both indexes.
+        let pipe_2 = store
+            .clone_pipeline(
+                &auth_steward,
+                pipe_1.id,
+                ClonePipelineRequest {
+                    name: "idx-pipe-2".to_owned(),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
+                    policy_version: None,
+                    target_mode: None,
+                    drift_policy: None,
+                    schedule_cron: None,
+                    schedule_enabled: None,
+                },
+            )
+            .await
+            .expect("pipe_2");
+
+        let pol_scope = resolve_event_scope(store.as_ref(), &pol_a1_event).await;
+        assert_eq!(pol_scope.pipeline_ids.len(), 2);
+        assert!(pol_scope.pipeline_ids.contains(&pipe_1.id));
+        assert!(pol_scope.pipeline_ids.contains(&pipe_2.id));
+
+        let snap_scope = resolve_event_scope(store.as_ref(), &snap_a_ctx_event).await;
+        assert_eq!(snap_scope.pipeline_ids.len(), 2);
+        assert!(snap_scope.pipeline_ids.contains(&pipe_1.id));
+        assert!(snap_scope.pipeline_ids.contains(&pipe_2.id));
+        assert_eq!(
+            snap_scope.environments,
+            vec![PolicyEnvironment::ProdAnalytics]
+        );
+
+        // 3. update_pipeline changing policy_id (same connection) moves pipe_2 in pipelines_by_policy.
+        store
+            .update_pipeline(
+                &auth_steward,
+                pipe_2.id,
+                UpdatePipelineRequest {
+                    name: None,
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: Some(policy_a2.id),
+                    policy_version: Some(pv_a2),
+                    target_mode: None,
+                    schedule_cron: None,
+                },
+            )
+            .await
+            .expect("update policy_id");
+
+        assert_eq!(
+            resolve_event_scope(store.as_ref(), &pol_a1_event).await,
+            ResolvedEventScope {
+                pipeline_ids: vec![pipe_1.id],
+                environments: vec![PolicyEnvironment::ProdAnalytics],
+            }
+        );
+
+        let mut pol_a2_event = test_event(RealtimeEventKind::PolicyUpdated);
+        pol_a2_event.resource_kind = "policy".to_owned();
+        pol_a2_event.resource_id = policy_a2.id.to_string();
+        assert_eq!(
+            resolve_event_scope(store.as_ref(), &pol_a2_event).await,
+            ResolvedEventScope {
+                pipeline_ids: vec![pipe_2.id],
+                environments: vec![PolicyEnvironment::LowerEnv],
+            }
+        );
+
+        let snap_a_mixed = resolve_event_scope(store.as_ref(), &snap_a_ctx_event).await;
+        assert_eq!(snap_a_mixed.pipeline_ids.len(), 2);
+        assert!(
+            snap_a_mixed
+                .environments
+                .contains(&PolicyEnvironment::ProdAnalytics)
+        );
+        assert!(
+            snap_a_mixed
+                .environments
+                .contains(&PolicyEnvironment::LowerEnv)
+        );
+
+        // 4. update_pipeline changing connection_id + policy_id moves pipe_2 across both indexes.
+        store
+            .update_pipeline(
+                &auth_steward,
+                pipe_2.id,
+                UpdatePipelineRequest {
+                    name: None,
+                    connection_id: Some(conn_b.id),
+                    sink_id: None,
+                    policy_id: Some(policy_b.id),
+                    policy_version: Some(pv_b),
+                    target_mode: None,
+                    schedule_cron: None,
+                },
+            )
+            .await
+            .expect("update connection_id + policy_id");
+
+        assert_eq!(
+            resolve_event_scope(store.as_ref(), &snap_a_ctx_event).await,
+            ResolvedEventScope {
+                pipeline_ids: vec![pipe_1.id],
+                environments: vec![PolicyEnvironment::ProdAnalytics],
+            }
+        );
+        assert_eq!(
+            resolve_event_scope(store.as_ref(), &pol_a2_event).await,
+            ResolvedEventScope {
+                pipeline_ids: vec![],
+                environments: vec![PolicyEnvironment::LowerEnv],
+            }
+        );
+
+        let mut snap_b_event = test_event(RealtimeEventKind::SnapshotDiscovered);
+        snap_b_event.resource_kind = "snapshot".to_owned();
+        snap_b_event.resource_id = Uuid::new_v4().to_string();
+        snap_b_event.route_context = Some(RealtimeEventRouteContext {
+            connection_id: Some(conn_b.id),
+            ..RealtimeEventRouteContext::default()
+        });
+        assert_eq!(
+            resolve_event_scope(store.as_ref(), &snap_b_event).await,
+            ResolvedEventScope {
+                pipeline_ids: vec![pipe_2.id],
+                environments: vec![PolicyEnvironment::LowerEnv],
+            }
+        );
+
+        // 5. delete_pipeline removes pipe_2 from both secondary indexes.
+        store
+            .delete_pipeline(&auth_steward, pipe_2.id)
+            .await
+            .expect("delete pipe_2");
+
+        let mut pol_b_event = test_event(RealtimeEventKind::PolicyUpdated);
+        pol_b_event.resource_kind = "policy".to_owned();
+        pol_b_event.resource_id = policy_b.id.to_string();
+        assert_eq!(
+            resolve_event_scope(store.as_ref(), &pol_b_event).await,
+            ResolvedEventScope {
+                pipeline_ids: vec![],
+                environments: vec![PolicyEnvironment::LowerEnv],
+            }
+        );
+        assert_eq!(
+            resolve_event_scope(store.as_ref(), &snap_b_event).await,
+            ResolvedEventScope::default()
+        );
+
+        // 6. Archived policy environment resolution still succeeds for policy & policy_version.
+        store
+            .archive_policy(&auth_steward, policy_b.id)
+            .await
+            .expect("archive policy_b");
+        assert_eq!(
+            resolve_event_scope(store.as_ref(), &pol_b_event).await,
+            ResolvedEventScope {
+                pipeline_ids: vec![],
+                environments: vec![PolicyEnvironment::LowerEnv],
+            }
+        );
+
+        let mut pv_b_event = test_event(RealtimeEventKind::PolicyVersionApproved);
+        pv_b_event.resource_kind = "policy_version".to_owned();
+        pv_b_event.resource_id = Uuid::new_v4().to_string();
+        pv_b_event.parent_id = Some(policy_b.id.to_string());
+        assert_eq!(
+            resolve_event_scope(store.as_ref(), &pv_b_event).await,
+            ResolvedEventScope {
+                pipeline_ids: vec![],
+                environments: vec![PolicyEnvironment::LowerEnv],
+            }
+        );
+
+        // 7. Workspace-global event and route_context fast-path.
+        let mut user_event = test_event(RealtimeEventKind::UserCreated);
+        user_event.resource_kind = "user".to_owned();
+        user_event.resource_id = Uuid::new_v4().to_string();
+        assert_eq!(
+            resolve_event_scope(store.as_ref(), &user_event).await,
+            ResolvedEventScope::default()
+        );
+
+        let fast_pid = Uuid::new_v4();
+        let mut fast_run_event = test_event(RealtimeEventKind::RunUpdated);
+        fast_run_event.resource_kind = "run".to_owned();
+        fast_run_event.resource_id = Uuid::new_v4().to_string();
+        fast_run_event.route_context = Some(RealtimeEventRouteContext {
+            pipeline_id: Some(fast_pid),
+            environment: Some(PolicyEnvironment::ProdAnalytics),
+            ..RealtimeEventRouteContext::default()
+        });
+        assert_eq!(
+            resolve_event_scope(store.as_ref(), &fast_run_event).await,
+            ResolvedEventScope {
+                pipeline_ids: vec![fast_pid],
+                environments: vec![PolicyEnvironment::ProdAnalytics],
+            }
+        );
+    }
+
+    fn build_large_scope_store(
+        num_pipelines: usize,
+        versions_per_policy: usize,
+        run_partitions: u32,
+    ) -> (Arc<InMemoryStore>, Uuid, Uuid, Uuid, Uuid) {
+        let store = Arc::new(InMemoryStore::new());
+        let (target_conn_id, target_policy_id, target_pipeline_id, run_id) = store
+            .seed_large_notification_scope_fixture(
+                num_pipelines,
+                versions_per_policy,
+                run_partitions,
+            );
+        (
+            store,
+            target_conn_id,
+            target_policy_id,
+            target_pipeline_id,
+            run_id,
+        )
+    }
+
+    #[tokio::test]
+    async fn resolve_event_scope_large_store_indexed_vs_legacy_speedup() {
+        use crate::events::RealtimeEventRouteContext;
+        use std::time::Instant;
+
+        let (store, target_conn_id, target_policy_id, target_pipeline_id, run_id) =
+            build_large_scope_store(500, 10, 500);
+
+        let mut run_event = test_event(RealtimeEventKind::RunUpdated);
+        run_event.resource_kind = "run".to_owned();
+        run_event.resource_id = run_id.to_string();
+
+        let mut pipeline_event = test_event(RealtimeEventKind::RunFailed);
+        pipeline_event.resource_kind = "pipeline".to_owned();
+        pipeline_event.resource_id = target_pipeline_id.to_string();
+
+        let mut policy_event = test_event(RealtimeEventKind::PolicyUpdated);
+        policy_event.resource_kind = "policy".to_owned();
+        policy_event.resource_id = target_policy_id.to_string();
+
+        let mut snapshot_event = test_event(RealtimeEventKind::SnapshotDiscovered);
+        snapshot_event.resource_kind = "snapshot".to_owned();
+        snapshot_event.resource_id = Uuid::new_v4().to_string();
+        snapshot_event.route_context = Some(RealtimeEventRouteContext {
+            connection_id: Some(target_conn_id),
+            ..RealtimeEventRouteContext::default()
+        });
+
+        let events = [&run_event, &pipeline_event, &policy_event, &snapshot_event];
+
+        // Confirm exact functional equivalence between indexed and legacy paths.
+        for event in events {
+            let indexed = resolve_event_scope(store.as_ref(), event).await;
+            let legacy = legacy_resolve_event_scope(store.as_ref(), event).await;
+            assert_eq!(
+                indexed, legacy,
+                "indexed scope must match legacy scope for resource_kind={}",
+                event.resource_kind
+            );
+        }
+
+        const ITERATIONS_PER_KIND: usize = 250; // 1,000 total calls across all 4 event kinds
+        let indexed_start = Instant::now();
+        for _ in 0..ITERATIONS_PER_KIND {
+            for event in events {
+                let scope = resolve_event_scope(store.as_ref(), event).await;
+                assert_eq!(scope.pipeline_ids, vec![target_pipeline_id]);
+                assert_eq!(scope.environments, vec![PolicyEnvironment::LowerEnv]);
+            }
+        }
+        let indexed_elapsed = indexed_start.elapsed();
+
+        let legacy_start = Instant::now();
+        for _ in 0..ITERATIONS_PER_KIND {
+            for event in events {
+                let scope = legacy_resolve_event_scope(store.as_ref(), event).await;
+                assert_eq!(scope.pipeline_ids, vec![target_pipeline_id]);
+                assert_eq!(scope.environments, vec![PolicyEnvironment::LowerEnv]);
+            }
+        }
+        let legacy_elapsed = legacy_start.elapsed();
+
+        let speedup = legacy_elapsed.as_secs_f64() / indexed_elapsed.as_secs_f64().max(1e-9);
+        eprintln!(
+            "resolve_event_scope (1,000 calls, 500 pipelines, 500x10 policies, 500 partitions): \
+             indexed={indexed_elapsed:?}, legacy={legacy_elapsed:?}, speedup={speedup:.1}x"
+        );
+        assert!(
+            speedup >= 50.0,
+            "expected >= 50x speedup over legacy full-store clone path, got {speedup:.1}x \
+             (indexed={indexed_elapsed:?}, legacy={legacy_elapsed:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_event_scope_run_event_does_not_regress_to_full_scan() {
+        use std::time::Instant;
+
+        let (store, _target_conn_id, _target_policy_id, target_pipeline_id, run_id) =
+            build_large_scope_store(200, 5, 200);
+
+        let mut run_event = test_event(RealtimeEventKind::RunUpdated);
+        run_event.resource_kind = "run".to_owned();
+        run_event.resource_id = run_id.to_string();
+
+        let indexed_start = Instant::now();
+        for _ in 0..200 {
+            let scope = resolve_event_scope(store.as_ref(), &run_event).await;
+            assert_eq!(scope.pipeline_ids, vec![target_pipeline_id]);
+            assert_eq!(scope.environments, vec![PolicyEnvironment::LowerEnv]);
+        }
+        let indexed_elapsed = indexed_start.elapsed();
+
+        let legacy_start = Instant::now();
+        for _ in 0..200 {
+            let scope = legacy_resolve_event_scope(store.as_ref(), &run_event).await;
+            assert_eq!(scope.pipeline_ids, vec![target_pipeline_id]);
+            assert_eq!(scope.environments, vec![PolicyEnvironment::LowerEnv]);
+        }
+        let legacy_elapsed = legacy_start.elapsed();
+
+        let speedup = legacy_elapsed.as_secs_f64() / indexed_elapsed.as_secs_f64().max(1e-9);
+        assert!(
+            speedup >= 20.0,
+            "run event scope resolution regressed toward full-store cloning: \
+             indexed={indexed_elapsed:?}, legacy={legacy_elapsed:?}, speedup={speedup:.1}x"
         );
     }
 }

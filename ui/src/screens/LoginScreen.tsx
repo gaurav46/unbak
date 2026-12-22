@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type SubmitEvent } from 'react';
 import {
   AlertTriangle,
   ChevronRight,
@@ -10,7 +10,14 @@ import {
 } from 'lucide-react';
 import { ApiClientError, errorMessage } from '../api/client';
 import { usePqcKeys } from '../api/pqcKeys';
-import { ActionButton, OutlinedButton, TextInput } from '../components/FormControls';
+import {
+  ActionButton,
+  FormErrorSummary,
+  FormField,
+  OutlinedButton,
+  TextInput,
+  focusFieldById,
+} from '../components/FormControls';
 import { SecureContextBanner } from '../components/SecureContextBanner';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useSession } from '../context/SessionContext';
@@ -37,6 +44,7 @@ export function LoginScreen() {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [pending, setPending] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState<{ username?: string; password?: string }>({});
   const [error, setError] = useState<string | null>(null);
   const [retryingError, setRetryingError] = useState<unknown>(null);
   const [securityDetailsOpen, setSecurityDetailsOpen] = useState(false);
@@ -68,9 +76,23 @@ export function LoginScreen() {
     }
   };
 
-  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!canSubmit || !username.trim() || !password) return;
+    const nextFieldErrors: { username?: string; password?: string } = {};
+    if (!username.trim()) {
+      nextFieldErrors.username = 'Username is required.';
+    }
+    if (!password) {
+      nextFieldErrors.password = 'Password is required.';
+    }
+    if (nextFieldErrors.username || nextFieldErrors.password) {
+      setFieldErrors(nextFieldErrors);
+      setError(null);
+      focusFieldById(nextFieldErrors.username ? 'login-username' : 'login-password');
+      return;
+    }
+    if (!canSubmit) return;
+    setFieldErrors({});
     setPending(true);
     setError(null);
     try {
@@ -200,47 +222,49 @@ export function LoginScreen() {
         )}
 
         <form
+          noValidate
           onSubmit={(e) => void handleSubmit(e)}
           aria-label="Sign in"
           className="rounded-xl border border-slate-200 bg-white p-6 space-y-4"
         >
-          <div>
-            <label htmlFor="login-username" className="block text-xs font-medium text-slate-700">
-              Username
-            </label>
-            <TextInput
-              id="login-username"
-              type="text"
-              autoComplete="username"
-              required
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
-            />
-          </div>
-          <div>
-            <label htmlFor="login-password" className="block text-xs font-medium text-slate-700">
-              Password
-            </label>
-            <TextInput
-              id="login-password"
-              type="password"
-              autoComplete="current-password"
-              required
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
-            />
-          </div>
+          <FormField id="login-username" label="Username" error={fieldErrors.username}>
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                type="text"
+                autoComplete="username"
+                required
+                value={username}
+                onChange={(e) => {
+                  setUsername(e.target.value);
+                  if (fieldErrors.username) {
+                    setFieldErrors((prev) => ({ ...prev, username: undefined }));
+                  }
+                }}
+                className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
+              />
+            )}
+          </FormField>
+          <FormField id="login-password" label="Password" error={fieldErrors.password}>
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                type="password"
+                autoComplete="current-password"
+                required
+                value={password}
+                onChange={(e) => {
+                  setPassword(e.target.value);
+                  if (fieldErrors.password) {
+                    setFieldErrors((prev) => ({ ...prev, password: undefined }));
+                  }
+                }}
+                className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
+              />
+            )}
+          </FormField>
 
-          {error && (
-            <div
-              role="alert"
-              className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800"
-            >
-              {error}
-            </div>
-          )}
+          <FormErrorSummary error={error} />
 
           <ActionButton
             type="submit"

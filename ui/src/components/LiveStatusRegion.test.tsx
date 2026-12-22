@@ -1,8 +1,13 @@
-import { createRef } from 'react';
+import { createRef, useRef, useState } from 'react';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
+import {
+  LiveStatusRegion,
+  LoadingStatus,
+  restoreFocusOrFallback,
+  type LiveStatusTone,
+} from './LiveStatusRegion';
 
 describe('LiveStatusRegion', () => {
   it('keeps an empty polite role="status" container mounted before the first announcement', () => {
@@ -104,6 +109,64 @@ describe('LiveStatusRegion', () => {
     expect(status).toHaveAttribute('tabindex', '-1');
     statusRef.current?.focus();
     expect(status).toHaveFocus();
+  });
+
+  it('restores focus to returnFocusRef on dismiss and falls back to #main-content when omitted or disabled', async () => {
+    const user = userEvent.setup();
+
+    function DismissHarness({
+      tone = 'success',
+      useReturnRef = true,
+      disableReturnTarget = false,
+    }: {
+      tone?: LiveStatusTone;
+      useReturnRef?: boolean;
+      disableReturnTarget?: boolean;
+    }) {
+      const [message, setMessage] = useState<string | null>('Operation complete.');
+      const targetRef = useRef<HTMLButtonElement | null>(null);
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <button ref={targetRef} type="button" disabled={disableReturnTarget}>
+            Primary action
+          </button>
+          <LiveStatusRegion
+            message={message}
+            tone={tone}
+            returnFocusRef={useReturnRef ? targetRef : undefined}
+            onDismiss={() => setMessage(null)}
+            testId="dismiss-status"
+            alertTestId="dismiss-alert"
+          />
+        </main>
+      );
+    }
+
+    const first = render(<DismissHarness />);
+    await user.click(screen.getByRole('button', { name: /^dismiss$/i }));
+    expect(screen.getByRole('button', { name: /primary action/i })).toHaveFocus();
+    first.unmount();
+
+    const second = render(<DismissHarness tone="error" useReturnRef={false} />);
+    await user.click(screen.getByRole('button', { name: /^dismiss$/i }));
+    expect(document.getElementById('main-content')).toHaveFocus();
+    second.unmount();
+
+    const third = render(<DismissHarness disableReturnTarget />);
+    await user.click(screen.getByRole('button', { name: /^dismiss$/i }));
+    expect(document.getElementById('main-content')).toHaveFocus();
+    third.unmount();
+  });
+
+  it('restoreFocusOrFallback skips detached targets and falls back to #main-content', () => {
+    render(
+      <main id="main-content" tabIndex={-1}>
+        <span>Workspace</span>
+      </main>,
+    );
+    const detachedButton = document.createElement('button');
+    restoreFocusOrFallback({ current: detachedButton });
+    expect(document.getElementById('main-content')).toHaveFocus();
   });
 });
 

@@ -9,6 +9,7 @@ use arrow_schema::DataType;
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::{EntityType, FakeKind};
 
+use crate::downcast;
 use crate::entity::{
     DOMAIN_FAKE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityKeyColumn, FramedHmacPrefix,
     hmac_sha256_framed,
@@ -391,7 +392,7 @@ fn fake_utf8_array<O: OffsetSizeTrait>(
 ) -> Result<ArrayRef> {
     let n = array.len();
     let col_bytes = column.as_bytes();
-    let typed = downcast::<GenericStringArray<O>>(array, column)?;
+    let typed = downcast::<GenericStringArray<O>>(array, column, "fake")?;
     let mut builder = GenericStringBuilder::<O>::with_capacity(n, n.saturating_mul(24));
     let mut row_buf = String::with_capacity(48);
     for i in 0..n {
@@ -417,14 +418,4 @@ fn pick<'a>(table: &'a [&'a str], val: u64) -> &'a str {
     let len = u64::try_from(table.len()).unwrap_or(1);
     let idx = usize::try_from(val % len).unwrap_or(0);
     table[idx]
-}
-
-fn downcast<'a, T: 'static>(arr: &'a dyn Array, column: &str) -> Result<&'a T> {
-    arr.as_any()
-        .downcast_ref::<T>()
-        .ok_or_else(|| DeidError::UnsupportedType {
-            column: column.to_owned(),
-            operation: "fake",
-            data_type: format!("{:?}", arr.data_type()),
-        })
 }

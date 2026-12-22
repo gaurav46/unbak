@@ -1,4 +1,12 @@
-import { Fragment, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type SubmitEvent,
+} from 'react';
 import {
   AlertTriangle,
   Bell,
@@ -40,11 +48,22 @@ import type {
 import { AsyncSection } from './AsyncSection';
 import { CreateSecretDialog } from './CreateSecretDialog';
 import { EmptyState } from './EmptyState';
-import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
+import {
+  ActionButton,
+  Checkbox,
+  FieldError,
+  FormField,
+  OutlinedButton,
+  Select,
+  Switch,
+  TextInput,
+  focusFieldById,
+} from './FormControls';
 import { InlineConfirmAction } from './InlineConfirmAction';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { ScrollableRegion } from './ScrollableRegion';
 import { useSession } from '../context/SessionContext';
+import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '../lib/dirtyGuard';
 import { formatTimestamp } from '../lib/format';
 
 interface EventOption {
@@ -192,7 +211,31 @@ function deliveryStatusBadge(delivery: NotificationDelivery): {
   };
 }
 
-export function NotificationChannelsPanel() {
+const DEFAULT_CHANNEL_EVENTS: readonly RealtimeEventKind[] = [
+  'run_failed',
+  'schema_drift_detected',
+];
+
+interface ChannelFormSnapshot {
+  kind: NotificationChannelKind;
+  name: string;
+  url: string;
+  secretId: string;
+  enabled: boolean;
+  events: readonly RealtimeEventKind[];
+  environments: readonly PolicyEnvironment[];
+  pipelineIds: readonly string[];
+}
+
+export interface NotificationChannelsPanelProps {
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
+}
+
+export function NotificationChannelsPanel({
+  onRegisterDirtyGuard,
+  onRequestNavigation,
+}: NotificationChannelsPanelProps = {}) {
   const { hasPermission } = useSession();
   const canReadKeys = hasPermission('keys:read');
   const canManageKeys = hasPermission('keys:manage');
@@ -226,6 +269,7 @@ export function NotificationChannelsPanel() {
   const configuredChannelsHeadingRef = useRef<HTMLHeadingElement | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editBaseline, setEditBaseline] = useState<ChannelFormSnapshot | null>(null);
   const [kind, setKind] = useState<NotificationChannelKind>('slack_webhook');
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
@@ -233,13 +277,17 @@ export function NotificationChannelsPanel() {
   const [createSecretOpen, setCreateSecretOpen] = useState(false);
   const [enabled, setEnabled] = useState(true);
   const [selectedEvents, setSelectedEvents] = useState<RealtimeEventKind[]>([
-    'run_failed',
-    'schema_drift_detected',
+    ...DEFAULT_CHANNEL_EVENTS,
   ]);
   const [selectedEnvironments, setSelectedEnvironments] = useState<PolicyEnvironment[]>([]);
   const [selectedPipelineIds, setSelectedPipelineIds] = useState<string[]>([]);
   const [showMoreEvents, setShowMoreEvents] = useState(false);
 
+  const [fieldErrors, setFieldErrors] = useState<{
+    name?: string;
+    url?: string;
+    events?: string;
+  }>({});
   const [formFeedback, setFormFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
     null,
   );
@@ -270,38 +318,247 @@ export function NotificationChannelsPanel() {
     [channels, effectiveDeliveryChannelFilter],
   );
 
-  const resetFormToNew = () => {
+  const resetFormFields = useCallback(() => {
     setEditingId(null);
+    setEditBaseline(null);
     setKind('slack_webhook');
     setName('');
     setUrl('');
     setSecretId('');
     setEnabled(true);
-    setSelectedEvents(['run_failed', 'schema_drift_detected']);
+    setSelectedEvents([...DEFAULT_CHANNEL_EVENTS]);
     setSelectedEnvironments([]);
     setSelectedPipelineIds([]);
+    setFieldErrors({});
+  }, []);
+
+  const resetFormToNewRaw = useCallback(() => {
+    resetFormFields();
     setFormFeedback(null);
     nameInputRef.current?.focus();
-  };
+  }, [resetFormFields]);
 
-  const loadChannelForEdit = (channel: NotificationChannel) => {
+  const loadChannelForEditRaw = useCallback((channel: NotificationChannel) => {
+    const baseline: ChannelFormSnapshot = {
+      kind: channel.kind,
+      name: channel.name,
+      url: channel.url,
+      secretId: channel.secret_id ?? '',
+      enabled: channel.enabled,
+      events: [...channel.events],
+      environments: [...(channel.environments ?? [])],
+      pipelineIds: [...(channel.pipeline_ids ?? [])],
+    };
     setEditingId(channel.id);
-    setKind(channel.kind);
-    setName(channel.name);
-    setUrl(channel.url);
-    setSecretId(channel.secret_id ?? '');
-    setEnabled(channel.enabled);
-    setSelectedEvents([...channel.events]);
-    setSelectedEnvironments([...(channel.environments ?? [])]);
-    setSelectedPipelineIds([...(channel.pipeline_ids ?? [])]);
+    setEditBaseline(baseline);
+    setKind(baseline.kind);
+    setName(baseline.name);
+    setUrl(baseline.url);
+    setSecretId(baseline.secretId);
+    setEnabled(baseline.enabled);
+    setSelectedEvents([...baseline.events]);
+    setSelectedEnvironments([...baseline.environments]);
+    setSelectedPipelineIds([...baseline.pipelineIds]);
     if (channel.events.some((ev) => ADDITIONAL_EVENT_OPTIONS.some((opt) => opt.kind === ev))) {
       setShowMoreEvents(true);
     }
+    setFieldErrors({});
     setFormFeedback(null);
     nameInputRef.current?.focus();
+  }, []);
+
+  const guardAction = (action: () => void) => {
+    if (onRequestNavigation) {
+      onRequestNavigation(action);
+    } else {
+      action();
+    }
   };
 
+  const resetFormToNew = () => {
+    guardAction(resetFormToNewRaw);
+  };
+
+  const loadChannelForEdit = (channel: NotificationChannel) => {
+    if (editingId === channel.id) {
+      nameInputRef.current?.focus();
+      return;
+    }
+    guardAction(() => loadChannelForEditRaw(channel));
+  };
+
+  const isDirty = useMemo(() => {
+    const baseline: ChannelFormSnapshot = editBaseline ?? {
+      kind: 'slack_webhook',
+      name: '',
+      url: '',
+      secretId: '',
+      enabled: true,
+      events: DEFAULT_CHANNEL_EVENTS,
+      environments: [],
+      pipelineIds: [],
+    };
+    return (
+      kind !== baseline.kind ||
+      name !== baseline.name ||
+      url !== baseline.url ||
+      secretId !== baseline.secretId ||
+      enabled !== baseline.enabled ||
+      !sameStringSet(selectedEvents, baseline.events) ||
+      !sameStringSet(selectedEnvironments, baseline.environments) ||
+      !sameStringSet(selectedPipelineIds, baseline.pipelineIds)
+    );
+  }, [
+    editBaseline,
+    kind,
+    name,
+    url,
+    secretId,
+    enabled,
+    selectedEvents,
+    selectedEnvironments,
+    selectedPipelineIds,
+  ]);
+
+  const saveDisabledReason = useMemo(() => {
+    if (!name.trim()) return 'Channel name is required.';
+    if (!url.trim().startsWith('https://')) {
+      return 'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
+    }
+    if (selectedEvents.length === 0) return 'Select at least one subscribed event.';
+    return undefined;
+  }, [name, url, selectedEvents.length]);
+  const canSave = saveDisabledReason === undefined;
+
+  const validateChannelFields = useCallback((): string | null => {
+    const trimmedName = name.trim();
+    const trimmedUrl = url.trim();
+    const nextFieldErrors: { name?: string; url?: string; events?: string } = {};
+    if (!trimmedName) {
+      nextFieldErrors.name = 'Channel name is required.';
+    }
+    if (!trimmedUrl.startsWith('https://')) {
+      nextFieldErrors.url =
+        'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
+    }
+    if (selectedEvents.length === 0) {
+      nextFieldErrors.events = 'Select at least one subscribed event.';
+    }
+    if (nextFieldErrors.name || nextFieldErrors.url || nextFieldErrors.events) {
+      setFieldErrors(nextFieldErrors);
+      if (nextFieldErrors.name) {
+        focusFieldById('notif-channel-name');
+        return nextFieldErrors.name;
+      }
+      if (nextFieldErrors.url) {
+        focusFieldById('notif-channel-url');
+        return nextFieldErrors.url;
+      }
+      focusFieldById(`notif-event-${PRIMARY_EVENT_OPTIONS[0]!.kind}`);
+      return nextFieldErrors.events!;
+    }
+    setFieldErrors({});
+    return null;
+  }, [name, url, selectedEvents.length]);
+
+  const saveChannelAsync = useCallback(async () => {
+    setFormFeedback(null);
+
+    const validationError = validateChannelFields();
+    if (validationError) {
+      throw new Error(validationError);
+    }
+
+    const trimmedName = name.trim();
+    const trimmedUrl = url.trim();
+    const effectiveSecretId = kind === 'generic_webhook' && secretId ? secretId : null;
+
+    if (editingId) {
+      await updateChannel.mutateAsync({
+        id: editingId,
+        body: {
+          name: trimmedName,
+          kind,
+          url: trimmedUrl,
+          events: selectedEvents,
+          pipeline_ids: selectedPipelineIds,
+          environments: selectedEnvironments,
+          enabled,
+          secret_id: effectiveSecretId,
+        },
+      });
+      setFormFeedback({ kind: 'ok', text: `Updated alert channel "${trimmedName}".` });
+      resetFormFields();
+    } else {
+      await createChannel.mutateAsync({
+        name: trimmedName,
+        kind,
+        url: trimmedUrl,
+        events: selectedEvents,
+        pipeline_ids: selectedPipelineIds,
+        environments: selectedEnvironments,
+        enabled,
+        secret_id: effectiveSecretId,
+      });
+      setFormFeedback({ kind: 'ok', text: `Saved alert channel "${trimmedName}".` });
+      resetFormFields();
+    }
+  }, [
+    validateChannelFields,
+    name,
+    url,
+    selectedEvents,
+    kind,
+    secretId,
+    editingId,
+    updateChannel,
+    selectedPipelineIds,
+    selectedEnvironments,
+    enabled,
+    createChannel,
+    resetFormFields,
+  ]);
+
+  const saveChannelRef = useRef(saveChannelAsync);
+  const discardChannelRef = useRef(resetFormToNewRaw);
+
+  useEffect(() => {
+    saveChannelRef.current = saveChannelAsync;
+    discardChannelRef.current = resetFormToNewRaw;
+  }, [saveChannelAsync, resetFormToNewRaw]);
+
+  const channelLabel = editBaseline?.name ?? (name.trim() || 'this alert channel');
+
+  useEffect(() => {
+    if (!onRegisterDirtyGuard) return;
+    if (!isDirty) {
+      onRegisterDirtyGuard(null);
+      return;
+    }
+    onRegisterDirtyGuard({
+      title: editingId ? 'Unsaved alert channel changes' : 'Unsaved alert channel',
+      description: editingId ? (
+        <>
+          You have unsaved edits on <strong>{channelLabel}</strong>. Save them, discard them, or
+          stay on this channel?
+        </>
+      ) : (
+        <>
+          You have unsaved details for <strong>{channelLabel}</strong>. Save them, discard them, or
+          stay on this form?
+        </>
+      ),
+      saveLabel: 'Save & continue',
+      canSave,
+      saveDisabledReason,
+      discard: () => discardChannelRef.current(),
+      save: () => saveChannelRef.current(),
+    });
+    return () => onRegisterDirtyGuard(null);
+  }, [isDirty, onRegisterDirtyGuard, editingId, channelLabel, canSave, saveDisabledReason]);
+
   const toggleEvent = (eventKind: RealtimeEventKind) => {
+    setFieldErrors((prev) => (prev.events ? { ...prev, events: undefined } : prev));
     setSelectedEvents((prev) =>
       prev.includes(eventKind) ? prev.filter((item) => item !== eventKind) : [...prev, eventKind],
     );
@@ -321,61 +578,14 @@ export function NotificationChannelsPanel() {
     );
   };
 
-  const handleSubmit = async (ev: FormEvent) => {
+  const handleSubmit = async (ev: SubmitEvent<HTMLFormElement>) => {
     ev.preventDefault();
     setFormFeedback(null);
-
-    const trimmedName = name.trim();
-    const trimmedUrl = url.trim();
-    if (!trimmedName) {
-      setFormFeedback({ kind: 'err', text: 'Channel name is required.' });
+    if (validateChannelFields()) {
       return;
     }
-    if (!trimmedUrl.startsWith('https://')) {
-      setFormFeedback({
-        kind: 'err',
-        text: 'Endpoint URL must start with https:// (plain HTTP is blocked in production).',
-      });
-      return;
-    }
-    if (selectedEvents.length === 0) {
-      setFormFeedback({ kind: 'err', text: 'Select at least one subscribed event.' });
-      return;
-    }
-
-    const effectiveSecretId = kind === 'generic_webhook' && secretId ? secretId : null;
-
     try {
-      if (editingId) {
-        await updateChannel.mutateAsync({
-          id: editingId,
-          body: {
-            name: trimmedName,
-            kind,
-            url: trimmedUrl,
-            events: selectedEvents,
-            pipeline_ids: selectedPipelineIds,
-            environments: selectedEnvironments,
-            enabled,
-            secret_id: effectiveSecretId,
-          },
-        });
-        resetFormToNew();
-        setFormFeedback({ kind: 'ok', text: `Updated alert channel "${trimmedName}".` });
-      } else {
-        await createChannel.mutateAsync({
-          name: trimmedName,
-          kind,
-          url: trimmedUrl,
-          events: selectedEvents,
-          pipeline_ids: selectedPipelineIds,
-          environments: selectedEnvironments,
-          enabled,
-          secret_id: effectiveSecretId,
-        });
-        resetFormToNew();
-        setFormFeedback({ kind: 'ok', text: `Saved alert channel "${trimmedName}".` });
-      }
+      await saveChannelAsync();
     } catch (err) {
       setFormFeedback({ kind: 'err', text: errorMessage(err) });
     }
@@ -429,7 +639,7 @@ export function NotificationChannelsPanel() {
     try {
       await deleteChannel.mutateAsync(channel.id);
       if (editingId === channel.id) {
-        resetFormToNew();
+        resetFormToNewRaw();
       }
       if (deliveryChannelFilter === channel.id) {
         setDeliveryChannelFilter('');
@@ -622,24 +832,13 @@ export function NotificationChannelsPanel() {
                       </div>
 
                       <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={channel.enabled}
+                        <Switch
+                          size="md"
+                          checked={channel.enabled}
                           aria-label={`Enable ${channel.name}`}
                           disabled={isToggling || isRowLockedForDelete}
                           onClick={() => void handleToggleEnabled(channel)}
-                          className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50 ${
-                            channel.enabled ? 'bg-indigo-600' : 'bg-slate-300'
-                          }`}
-                        >
-                          <span
-                            aria-hidden="true"
-                            className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform ${
-                              channel.enabled ? 'translate-x-5' : 'translate-x-0'
-                            }`}
-                          />
-                        </button>
+                        />
                       </div>
                     </div>
 
@@ -751,53 +950,69 @@ export function NotificationChannelsPanel() {
               </div>
             </fieldset>
 
-            <div className="space-y-1.5">
-              <label
-                htmlFor="notif-channel-name"
-                className="block text-xs font-semibold text-slate-700"
-              >
-                Name
-              </label>
-              <TextInput
-                ref={nameInputRef}
-                id="notif-channel-name"
-                value={name}
-                onChange={(ev) => setName(ev.target.value)}
-                className="w-full rounded-lg px-3 py-2 text-xs"
-                placeholder={
-                  kind === 'slack_webhook'
-                    ? 'e.g. Slack #data-platform-ops'
-                    : 'e.g. PagerDuty Security Webhook'
-                }
-                required
-              />
-            </div>
+            <FormField
+              id="notif-channel-name"
+              label="Name"
+              labelClassName="block text-xs font-semibold text-slate-700"
+              error={fieldErrors.name}
+              className="space-y-1.5"
+            >
+              {(controlProps) => (
+                <TextInput
+                  ref={nameInputRef}
+                  {...controlProps}
+                  value={name}
+                  onChange={(ev) => {
+                    setName(ev.target.value);
+                    if (fieldErrors.name) {
+                      setFieldErrors((prev) => ({ ...prev, name: undefined }));
+                    }
+                  }}
+                  className="w-full rounded-lg px-3 py-2 text-xs"
+                  placeholder={
+                    kind === 'slack_webhook'
+                      ? 'e.g. Slack #data-platform-ops'
+                      : 'e.g. PagerDuty Security Webhook'
+                  }
+                  required
+                />
+              )}
+            </FormField>
 
-            <div className="space-y-1.5">
-              <label
-                htmlFor="notif-channel-url"
-                className="block text-xs font-semibold text-slate-700"
-              >
-                Endpoint URL
-              </label>
-              <TextInput
-                id="notif-channel-url"
-                type="url"
-                value={url}
-                onChange={(ev) => setUrl(ev.target.value)}
-                className="w-full rounded-lg px-3 py-2 text-xs"
-                placeholder={
-                  kind === 'slack_webhook'
-                    ? 'https://hooks.slack.com/services/T000/B000/XXX'
-                    : 'https://hooks.example.com/unbak-alerts'
-                }
-                required
-              />
-              <p className="text-[11px] text-slate-500">
-                Must use <code className="font-mono">https://</code>. Loopback, link-local,
-                metadata, and private IPs are blocked by server policy.
-              </p>
-            </div>
+            <FormField
+              id="notif-channel-url"
+              label="Endpoint URL"
+              labelClassName="block text-xs font-semibold text-slate-700"
+              hint={
+                <>
+                  Must use <code className="font-mono">https://</code>. Loopback, link-local,
+                  metadata, and private IPs are blocked by server policy.
+                </>
+              }
+              error={fieldErrors.url}
+              className="space-y-1.5"
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="url"
+                  value={url}
+                  onChange={(ev) => {
+                    setUrl(ev.target.value);
+                    if (fieldErrors.url) {
+                      setFieldErrors((prev) => ({ ...prev, url: undefined }));
+                    }
+                  }}
+                  className="w-full rounded-lg px-3 py-2 text-xs"
+                  placeholder={
+                    kind === 'slack_webhook'
+                      ? 'https://hooks.slack.com/services/T000/B000/XXX'
+                      : 'https://hooks.example.com/unbak-alerts'
+                  }
+                  required
+                />
+              )}
+            </FormField>
 
             {kind === 'generic_webhook' && (
               <div className="space-y-1.5">
@@ -867,9 +1082,19 @@ export function NotificationChannelsPanel() {
               </div>
             )}
 
-            <fieldset className="space-y-2">
+            <fieldset
+              className="space-y-2"
+              aria-invalid={fieldErrors.events ? true : undefined}
+              aria-describedby={fieldErrors.events ? 'notif-events-error' : undefined}
+            >
               <legend className="text-xs font-semibold text-slate-700">Events</legend>
-              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+              <div
+                className={`space-y-2 rounded-xl border bg-slate-50/60 p-3 ${
+                  fieldErrors.events
+                    ? 'border-rose-600 ring-2 ring-rose-600/20'
+                    : 'border-slate-200'
+                }`}
+              >
                 {PRIMARY_EVENT_OPTIONS.map((opt) => {
                   const inputId = `notif-event-${opt.kind}`;
                   return (
@@ -921,6 +1146,7 @@ export function NotificationChannelsPanel() {
                   {showMoreEvents ? 'Hide additional events' : 'Show more events…'}
                 </button>
               </div>
+              <FieldError id="notif-events-error" error={fieldErrors.events} />
             </fieldset>
 
             <fieldset className="space-y-2">
@@ -1123,7 +1349,7 @@ export function NotificationChannelsPanel() {
         >
           <ScrollableRegion
             axis="x"
-            ariaLabel="Delivery log table"
+            ariaLabel="Recent notification deliveries table"
             className="rounded-xl border border-slate-200"
           >
             <table className="min-w-full divide-y divide-slate-200 text-left text-xs">

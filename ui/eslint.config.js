@@ -48,6 +48,26 @@ export default defineConfig(
     },
   },
   {
+    files: ['**/*.{ts,tsx}'],
+    ignores: ['src/components/ScrollableRegion.tsx'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: 'JSXAttribute[name.name="className"] Literal[value=/\\boverflow-x-auto\\b/]',
+          message:
+            'Use <ScrollableRegion axis="x" ariaLabel="..."> from src/components/ScrollableRegion.tsx instead of raw overflow-x-auto so keyboard users can focus and scroll overflowing content (WCAG 2.2 SC 2.1.1).',
+        },
+        {
+          selector:
+            'JSXAttribute[name.name="className"] TemplateElement[value.raw=/\\boverflow-x-auto\\b/]',
+          message:
+            'Use <ScrollableRegion axis="x" ariaLabel="..."> from src/components/ScrollableRegion.tsx instead of raw overflow-x-auto so keyboard users can focus and scroll overflowing content (WCAG 2.2 SC 2.1.1).',
+        },
+      ],
+    },
+  },
+  {
     files: ['e2e/**/*.ts', '*.config.ts'],
     languageOptions: {
       globals: {

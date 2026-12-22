@@ -6,10 +6,14 @@ import { UnsavedChangesDialog } from './UnsavedChangesDialog';
 
 function DialogHarness({
   initialSaving = false,
+  canSave = true,
+  saveDisabledReason,
   onDiscard = vi.fn(),
   onSaveAndContinue = vi.fn(),
 }: {
   initialSaving?: boolean;
+  canSave?: boolean;
+  saveDisabledReason?: string;
   onDiscard?: () => void;
   onSaveAndContinue?: () => void;
 }) {
@@ -30,8 +34,16 @@ function DialogHarness({
       </button>
       <UnsavedChangesDialog
         open={open}
-        policyName="Lower-Env Clinical De-ID"
-        nextVersion={4}
+        title="Unsaved policy changes"
+        description={
+          <>
+            You have unsaved draft edits on <strong>Lower-Env Clinical De-ID</strong>. Save them as
+            draft v4, discard them, or stay on this policy?
+          </>
+        }
+        saveLabel="Save as v4 & continue"
+        canSave={canSave}
+        saveDisabledReason={saveDisabledReason}
         saving={saving}
         saveError={null}
         onStay={() => {
@@ -96,8 +108,9 @@ describe('UnsavedChangesDialog', () => {
     const { rerender } = render(
       <UnsavedChangesDialog
         open
-        policyName="Lower-Env Clinical De-ID"
-        nextVersion={4}
+        title="Unsaved policy changes"
+        description="You have unsaved draft edits on Lower-Env Clinical De-ID."
+        saveLabel="Save as v4 & continue"
         saving={false}
         saveError={null}
         onStay={() => {}}
@@ -114,8 +127,9 @@ describe('UnsavedChangesDialog', () => {
     rerender(
       <UnsavedChangesDialog
         open
-        policyName="Lower-Env Clinical De-ID"
-        nextVersion={5}
+        title="Unsaved policy changes"
+        description="You have unsaved draft edits on Lower-Env Clinical De-ID."
+        saveLabel="Save as v5 & continue"
         saving={false}
         saveError="Transient error"
         onStay={() => {}}
@@ -133,8 +147,9 @@ describe('UnsavedChangesDialog', () => {
     render(
       <UnsavedChangesDialog
         open
-        policyName="Lower-Env Clinical De-ID"
-        nextVersion={4}
+        title="Unsaved policy changes"
+        description="You have unsaved draft edits on Lower-Env Clinical De-ID."
+        saveLabel="Save as v4 & continue"
         saving
         saveError={null}
         onStay={onStay}
@@ -150,5 +165,51 @@ describe('UnsavedChangesDialog', () => {
 
     await user.keyboard('{Tab}');
     expect(dialog).toHaveFocus();
+  });
+
+  it('renders generic copy and disables Save & continue when canSave is false while keeping Stay and Discard available', async () => {
+    const user = userEvent.setup();
+    const onStay = vi.fn();
+    const onDiscard = vi.fn();
+    const onSaveAndContinue = vi.fn();
+
+    render(
+      <UnsavedChangesDialog
+        open
+        title="Unsaved role changes"
+        description={
+          <>
+            You have unsaved edits on <strong>Administrator</strong>. Save them, discard them, or
+            stay on this role?
+          </>
+        }
+        canSave={false}
+        saveDisabledReason="Confirm adding new high-risk permissions before saving."
+        saving={false}
+        saveError={null}
+        onStay={onStay}
+        onDiscard={onDiscard}
+        onSaveAndContinue={onSaveAndContinue}
+      />,
+    );
+
+    expect(screen.getByRole('dialog', { name: /unsaved role changes/i })).toBeInTheDocument();
+    expect(screen.getByText(/you have unsaved edits on/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/confirm adding new high-risk permissions before saving\./i),
+    ).toBeInTheDocument();
+
+    const saveBtn = screen.getByRole('button', { name: /save & continue/i });
+    expect(saveBtn).toBeDisabled();
+    await user.click(saveBtn);
+    expect(onSaveAndContinue).not.toHaveBeenCalled();
+
+    const stayBtn = screen.getByRole('button', { name: /^stay$/i });
+    const discardBtn = screen.getByRole('button', { name: /discard changes/i });
+    expect(stayBtn).toBeEnabled();
+    expect(discardBtn).toBeEnabled();
+
+    await user.click(discardBtn);
+    expect(onDiscard).toHaveBeenCalledTimes(1);
   });
 });

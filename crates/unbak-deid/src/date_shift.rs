@@ -3,16 +3,14 @@
 
 use std::sync::Arc;
 
-use arrow_array::builder::{
-    Date32Builder, TimestampMicrosecondBuilder, TimestampNanosecondBuilder,
-};
-use arrow_array::{
-    Array, ArrayRef, Date32Array, TimestampMicrosecondArray, TimestampNanosecondArray,
-};
+use arrow_array::builder::{Date32Builder, PrimitiveBuilder};
+use arrow_array::types::{ArrowTimestampType, TimestampMicrosecondType, TimestampNanosecondType};
+use arrow_array::{Array, ArrayRef, Date32Array, PrimitiveArray};
 use arrow_schema::{DataType, TimeUnit};
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::EntityType;
 
+use crate::downcast;
 use crate::entity::{
     DOMAIN_DATE_SHIFT, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityKeyColumn,
     EntityLinkMap, FramedHmacPrefix, hmac_sha256_framed,
@@ -266,6 +264,41 @@ fn shift_timestamp_value(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn shift_timestamp_array<T: ArrowTimestampType>(
+    column: &str,
+    array: &dyn Array,
+    units_per_day: i64,
+    row_indices: Option<&[usize]>,
+    lookup: &mut OffsetLookup<'_>,
+    generalize_over_89: bool,
+    date_ref: DateShiftRef,
+) -> Result<ArrayRef> {
+    let n = array.len();
+    let typed = downcast::<PrimitiveArray<T>>(array, column, "date_shift")?;
+    let mut builder = PrimitiveBuilder::<T>::with_capacity(n);
+    for i in 0..n {
+        if typed.is_null(i) {
+            builder.append_null();
+        } else {
+            let orig_row = row_indices
+                .and_then(|rows| rows.get(i).copied())
+                .unwrap_or(i);
+            let shifted = shift_timestamp_value(
+                column,
+                typed.value(i),
+                units_per_day,
+                orig_row,
+                lookup,
+                generalize_over_89,
+                date_ref,
+            )?;
+            builder.append_value(shifted);
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
 /// Apply per-entity date shift to a `Date32`, `TimestampMicrosecond`, or `TimestampNanosecond`
 /// array.
 ///
@@ -310,7 +343,7 @@ pub fn date_shift_array(
 
 /// Apply per-entity date shift using a borrowed [`EntityKeyColumn`], hoisted [`DateShiftRef`],
 /// optional sparse `row_indices`, and optional per-batch offset cache (`0_i32` sentinel).
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn date_shift_array_with_cache(
     column: &str,
     array: &dyn Array,
@@ -359,7 +392,7 @@ pub(crate) fn date_shift_array_with_cache(
 
     match array.data_type() {
         DataType::Date32 => {
-            let typed = downcast::<Date32Array>(array, column)?;
+            let typed = downcast::<Date32Array>(array, column, "date_shift")?;
             let mut builder = Date32Builder::with_capacity(n);
             for i in 0..n {
                 if typed.is_null(i) {
@@ -385,52 +418,26 @@ pub(crate) fn date_shift_array_with_cache(
             Ok(Arc::new(builder.finish()))
         }
         DataType::Timestamp(TimeUnit::Microsecond, None) => {
-            let typed = downcast::<TimestampMicrosecondArray>(array, column)?;
-            let mut builder = TimestampMicrosecondBuilder::with_capacity(n);
-            for i in 0..n {
-                if typed.is_null(i) {
-                    builder.append_null();
-                } else {
-                    let orig_row = row_indices
-                        .and_then(|rows| rows.get(i).copied())
-                        .unwrap_or(i);
-                    let shifted = shift_timestamp_value(
-                        column,
-                        typed.value(i),
-                        MICROS_PER_DAY,
-                        orig_row,
-                        &mut lookup,
-                        generalize_over_89,
-                        date_ref,
-                    )?;
-                    builder.append_value(shifted);
-                }
-            }
-            Ok(Arc::new(builder.finish()))
+            shift_timestamp_array::<TimestampMicrosecondType>(
+                column,
+                array,
+                MICROS_PER_DAY,
+                row_indices,
+                &mut lookup,
+                generalize_over_89,
+                date_ref,
+            )
         }
         DataType::Timestamp(TimeUnit::Nanosecond, None) => {
-            let typed = downcast::<TimestampNanosecondArray>(array, column)?;
-            let mut builder = TimestampNanosecondBuilder::with_capacity(n);
-            for i in 0..n {
-                if typed.is_null(i) {
-                    builder.append_null();
-                } else {
-                    let orig_row = row_indices
-                        .and_then(|rows| rows.get(i).copied())
-                        .unwrap_or(i);
-                    let shifted = shift_timestamp_value(
-                        column,
-                        typed.value(i),
-                        NANOS_PER_DAY,
-                        orig_row,
-                        &mut lookup,
-                        generalize_over_89,
-                        date_ref,
-                    )?;
-                    builder.append_value(shifted);
-                }
-            }
-            Ok(Arc::new(builder.finish()))
+            shift_timestamp_array::<TimestampNanosecondType>(
+                column,
+                array,
+                NANOS_PER_DAY,
+                row_indices,
+                &mut lookup,
+                generalize_over_89,
+                date_ref,
+            )
         }
         other => Err(DeidError::UnsupportedType {
             column: column.to_owned(),
@@ -505,16 +512,6 @@ pub fn civil_from_days(days: i32) -> (i32, u32, u32) {
     {
         (year as i32, m as u32, d as u32)
     }
-}
-
-fn downcast<'a, T: 'static>(arr: &'a dyn Array, column: &str) -> Result<&'a T> {
-    arr.as_any()
-        .downcast_ref::<T>()
-        .ok_or_else(|| DeidError::UnsupportedType {
-            column: column.to_owned(),
-            operation: "date_shift",
-            data_type: format!("{:?}", arr.data_type()),
-        })
 }
 
 #[cfg(test)]

@@ -187,4 +187,32 @@ describe('Material 3 @theme inline palette remap & WCAG contrast contract', () =
 
     expect(failures).toEqual([]);
   });
+
+  it('maps --color-placeholder to --md-placeholder and meets WCAG 2.2 AA (>= 4.5:1) against input surface in light, dark, and print themes', () => {
+    expect(themeMappings.get('placeholder')).toBe('--md-placeholder');
+
+    const printBlockMatch =
+      /@media\s+print\s*\{[\s\S]*?:root,\s*:root\[data-theme='dark'\]\s*\{([\s\S]*?)\}/.exec(css);
+    expect(printBlockMatch?.[1]).toBeTruthy();
+    const printTokens = parseHexTokens(printBlockMatch![1]!);
+
+    const themes = [
+      { name: 'light', tokens: lightTokens },
+      { name: 'dark', tokens: darkTokens },
+      { name: 'print', tokens: printTokens },
+    ] as const;
+
+    for (const { name, tokens } of themes) {
+      const placeholderHex = tokens.get('--md-placeholder');
+      const surfaceHex = tokens.get('--md-surface-container-lowest');
+      expect(placeholderHex, `${name}: missing --md-placeholder`).toBeTruthy();
+      expect(surfaceHex, `${name}: missing --md-surface-container-lowest`).toBeTruthy();
+
+      const ratio = contrastRatio(placeholderHex!, surfaceHex!);
+      expect(
+        ratio,
+        `${name}: --md-placeholder (${placeholderHex}) on --md-surface-container-lowest (${surfaceHex}) = ${ratio.toFixed(2)}:1`,
+      ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL_TEXT_RATIO);
+    }
+  });
 });
