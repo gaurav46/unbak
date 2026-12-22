@@ -1116,43 +1116,38 @@ function PolicyVersionEditor({
     }
   };
 
-  const update = (mutator: (tables: PolicyTableRule[]) => PolicyTableRule[]) => {
-    setPendingUndo(null);
+  const updateDraftState = (
+    nextDraft: PolicyDefinition | ((current: PolicyDefinition) => PolicyDefinition),
+  ) => {
     setEditState((prev) => {
       const hasActiveDraft = prev !== null && prev.policyId === policy.id;
-      const current = hasActiveDraft
-        ? prev.draft
-        : structuredClone(latest?.definition ?? { tables: [] });
+      const nextDefinition =
+        typeof nextDraft === 'function'
+          ? nextDraft(
+              hasActiveDraft ? prev.draft : structuredClone(latest?.definition ?? { tables: [] }),
+            )
+          : nextDraft;
       return {
         policyId: policy.id,
         baseVersionId: hasActiveDraft ? prev.baseVersionId : (latest?.id ?? null),
         baseVersionNumber: hasActiveDraft
           ? prev.baseVersionNumber
           : (latest?.version ?? policy.latest_version),
-        draft: { ...current, tables: mutator(current.tables) },
+        draft: nextDefinition,
         updatedAt: new Date().toISOString(),
       };
     });
+  };
+
+  const update = (mutator: (tables: PolicyTableRule[]) => PolicyTableRule[]) => {
+    setPendingUndo(null);
+    updateDraftState((current) => ({ ...current, tables: mutator(current.tables) }));
     setMessage(null);
   };
 
   const updateSubsetting = (nextSubsetting: PolicySubsettingConfig | null) => {
     setPendingUndo(null);
-    setEditState((prev) => {
-      const hasActiveDraft = prev !== null && prev.policyId === policy.id;
-      const current = hasActiveDraft
-        ? prev.draft
-        : structuredClone(latest?.definition ?? { tables: [] });
-      return {
-        policyId: policy.id,
-        baseVersionId: hasActiveDraft ? prev.baseVersionId : (latest?.id ?? null),
-        baseVersionNumber: hasActiveDraft
-          ? prev.baseVersionNumber
-          : (latest?.version ?? policy.latest_version),
-        draft: { ...current, subsetting: nextSubsetting },
-        updatedAt: new Date().toISOString(),
-      };
-    });
+    updateDraftState((current) => ({ ...current, subsetting: nextSubsetting }));
     setMessage(null);
   };
 
@@ -1161,21 +1156,7 @@ function PolicyVersionEditor({
     undoMessage: string | null,
   ) => {
     const snapshot = undoMessage ? (dirty && editState ? structuredClone(editState) : null) : null;
-    setEditState((prev) => {
-      const hasActiveDraft = prev !== null && prev.policyId === policy.id;
-      const current = hasActiveDraft
-        ? prev.draft
-        : structuredClone(latest?.definition ?? { tables: [] });
-      return {
-        policyId: policy.id,
-        baseVersionId: hasActiveDraft ? prev.baseVersionId : (latest?.id ?? null),
-        baseVersionNumber: hasActiveDraft
-          ? prev.baseVersionNumber
-          : (latest?.version ?? policy.latest_version),
-        draft: { ...current, tables: mutator(current.tables) },
-        updatedAt: new Date().toISOString(),
-      };
-    });
+    updateDraftState((current) => ({ ...current, tables: mutator(current.tables) }));
     setMessage(null);
     if (undoMessage) {
       setPendingUndo({
@@ -1194,24 +1175,10 @@ function PolicyVersionEditor({
     ruleLabel: string,
   ) => {
     const snapshot = dirty && editState ? structuredClone(editState) : null;
-    setEditState((prev) => {
-      const hasActiveDraft = prev !== null && prev.policyId === policy.id;
-      const current = hasActiveDraft
-        ? prev.draft
-        : structuredClone(latest?.definition ?? { tables: [] });
-      return {
-        policyId: policy.id,
-        baseVersionId: hasActiveDraft ? prev.baseVersionId : (latest?.id ?? null),
-        baseVersionNumber: hasActiveDraft
-          ? prev.baseVersionNumber
-          : (latest?.version ?? policy.latest_version),
-        draft: {
-          ...current,
-          tables: current.tables.map((t) => (tableKey(t) === tableKeyToUpdate ? nextRule : t)),
-        },
-        updatedAt: new Date().toISOString(),
-      };
-    });
+    updateDraftState((current) => ({
+      ...current,
+      tables: current.tables.map((t) => (tableKey(t) === tableKeyToUpdate ? nextRule : t)),
+    }));
     setMessage(null);
     setPendingUndo({
       kind: 'row-rule',
@@ -1450,18 +1417,7 @@ function PolicyVersionEditor({
     const snapshot = dirty && editState ? structuredClone(editState) : null;
     setSelectedVersionNumber(null);
     const restored = structuredClone(version.definition);
-    setEditState((prev) => {
-      const hasActiveDraft = prev !== null && prev.policyId === policy.id;
-      return {
-        policyId: policy.id,
-        baseVersionId: hasActiveDraft ? prev.baseVersionId : (latest?.id ?? null),
-        baseVersionNumber: hasActiveDraft
-          ? prev.baseVersionNumber
-          : (latest?.version ?? policy.latest_version),
-        draft: restored,
-        updatedAt: new Date().toISOString(),
-      };
-    });
+    updateDraftState(restored);
     const firstRestoredTable = restored.tables[0];
     if (firstRestoredTable) {
       handleSelectTable(tableKey(firstRestoredTable));
@@ -1531,18 +1487,7 @@ function PolicyVersionEditor({
     }
 
     const snapshot = dirty && editState ? structuredClone(editState) : null;
-    setEditState((prev) => {
-      const hasActiveDraft = prev !== null && prev.policyId === policy.id;
-      return {
-        policyId: policy.id,
-        baseVersionId: hasActiveDraft ? prev.baseVersionId : (latest?.id ?? null),
-        baseVersionNumber: hasActiveDraft
-          ? prev.baseVersionNumber
-          : (latest?.version ?? policy.latest_version),
-        draft: parsed.definition,
-        updatedAt: new Date().toISOString(),
-      };
-    });
+    updateDraftState(parsed.definition);
 
     const firstImportedTable = parsed.definition.tables[0];
     if (firstImportedTable) {
@@ -4432,8 +4377,7 @@ function AllColumnsRuleEditor({
     );
   };
 
-  const applyBulkAllow = () => {
-    if (!editable || visibleSelectedRows.length === 0) return;
+  const collectBulkTargets = () => {
     const eligible = visibleSelectedRows.filter(
       (r) => r.tableIncluded || autoIncludeExcludedTables,
     );
@@ -4442,7 +4386,7 @@ function AllColumnsRuleEditor({
       announce(
         `Skipped ${skippedExcluded} ${skippedExcluded === 1 ? 'column' : 'columns'} in excluded tables. Enable "Auto-include excluded tables" to include them.`,
       );
-      return;
+      return null;
     }
 
     const targetsByTable = new Map<string, CrossTableColumnRow[]>();
@@ -4451,6 +4395,44 @@ function AllColumnsRuleEditor({
       list.push(row);
       targetsByTable.set(row.tableKey, list);
     }
+
+    return { eligible, skippedExcluded, targetsByTable };
+  };
+
+  const buildAutoIncludedTables = (
+    targetsByTable: Map<string, CrossTableColumnRow[]>,
+    existingByKey: Map<string, PolicyTableRule>,
+    buildColumnRule: (row: CrossTableColumnRow) => PolicyColumnRule,
+  ): PolicyTableRule[] => {
+    if (!autoIncludeExcludedTables) return [];
+    const addedTables: PolicyTableRule[] = [];
+    for (const [tKey, targets] of targetsByTable.entries()) {
+      if (existingByKey.has(tKey)) continue;
+      const { schema_name, table_name } = splitTableKey(tKey, catalogByTable);
+      addedTables.push({
+        schema_name,
+        table_name,
+        columns: targets.map(buildColumnRule),
+        rows: [],
+      });
+    }
+    return addedTables;
+  };
+
+  const applyBulkAllow = () => {
+    if (!editable || visibleSelectedRows.length === 0) return;
+    const bulkTargets = collectBulkTargets();
+    if (!bulkTargets) return;
+    const { eligible, skippedExcluded, targetsByTable } = bulkTargets;
+
+    const buildColumnRule = (row: CrossTableColumnRow): PolicyColumnRule => {
+      const label = asLabel(row.catalogLabel);
+      return {
+        column: row.name,
+        action: defaultColumnAction(label, environment),
+        classification: label,
+      };
+    };
 
     const mutateTables = (currentTables: PolicyTableRule[]): PolicyTableRule[] => {
       const existingByKey = new Map(currentTables.map((t) => [tableKey(t), t]));
@@ -4462,32 +4444,13 @@ function AllColumnsRuleEditor({
         const additions: PolicyColumnRule[] = [];
         for (const row of targets) {
           if (!existingCols.has(row.name)) {
-            const label = asLabel(row.catalogLabel);
-            additions.push({
-              column: row.name,
-              action: defaultColumnAction(label, environment),
-              classification: label,
-            });
+            additions.push(buildColumnRule(row));
           }
         }
         return additions.length > 0 ? { ...t, columns: [...t.columns, ...additions] } : t;
       });
 
-      if (autoIncludeExcludedTables) {
-        for (const [tKey, targets] of targetsByTable.entries()) {
-          if (existingByKey.has(tKey)) continue;
-          const { schema_name, table_name } = splitTableKey(tKey, catalogByTable);
-          const columns: PolicyColumnRule[] = targets.map((row) => {
-            const label = asLabel(row.catalogLabel);
-            return {
-              column: row.name,
-              action: defaultColumnAction(label, environment),
-              classification: label,
-            };
-          });
-          nextTables.push({ schema_name, table_name, columns, rows: [] });
-        }
-      }
+      nextTables.push(...buildAutoIncludedTables(targetsByTable, existingByKey, buildColumnRule));
       return nextTables;
     };
 
@@ -4566,24 +4529,28 @@ function AllColumnsRuleEditor({
 
   const applyBulkAttributes = () => {
     if (!canApplyBulkAttributes) return;
-    const eligible = visibleSelectedRows.filter(
-      (r) => r.tableIncluded || autoIncludeExcludedTables,
-    );
-    const skippedExcluded = visibleSelectedRows.length - eligible.length;
-    if (eligible.length === 0) {
-      announce(
-        `Skipped ${skippedExcluded} ${skippedExcluded === 1 ? 'column' : 'columns'} in excluded tables. Enable "Auto-include excluded tables" to include them.`,
-      );
-      return;
-    }
+    const bulkTargets = collectBulkTargets();
+    if (!bulkTargets) return;
+    const { eligible, skippedExcluded, targetsByTable } = bulkTargets;
 
     const trimmedKey = bulkKeyName.trim();
-    const targetsByTable = new Map<string, CrossTableColumnRow[]>();
-    for (const row of eligible) {
-      const list = targetsByTable.get(row.tableKey) ?? [];
-      list.push(row);
-      targetsByTable.set(row.tableKey, list);
-    }
+    const buildAddedColumnRule = (row: CrossTableColumnRow): PolicyColumnRule => {
+      const nextClassification =
+        bulkClassification !== UNCHANGED ? asLabel(bulkClassification) : asLabel(row.catalogLabel);
+      const nextAction: ColumnAction =
+        bulkAction !== UNCHANGED
+          ? bulkAction
+          : defaultColumnAction(nextClassification, environment);
+      const added: PolicyColumnRule = {
+        column: row.name,
+        action: nextAction,
+        classification: nextClassification,
+      };
+      if (nextAction === 'tokenize') {
+        added.key_name = trimmedKey || null;
+      }
+      return added;
+    };
 
     const mutateTables = (currentTables: PolicyTableRule[]): PolicyTableRule[] => {
       const existingByKey = new Map(currentTables.map((t) => [tableKey(t), t]));
@@ -4615,54 +4582,15 @@ function AllColumnsRuleEditor({
         const additions: PolicyColumnRule[] = [];
         for (const row of targets) {
           if (existingCols.has(row.name)) continue;
-          const nextClassification =
-            bulkClassification !== UNCHANGED
-              ? asLabel(bulkClassification)
-              : asLabel(row.catalogLabel);
-          const nextAction: ColumnAction =
-            bulkAction !== UNCHANGED
-              ? bulkAction
-              : defaultColumnAction(nextClassification, environment);
-          const added: PolicyColumnRule = {
-            column: row.name,
-            action: nextAction,
-            classification: nextClassification,
-          };
-          if (nextAction === 'tokenize') {
-            added.key_name = trimmedKey || null;
-          }
-          additions.push(added);
+          additions.push(buildAddedColumnRule(row));
         }
 
         return { ...t, columns: [...updatedExisting, ...additions] };
       });
 
-      if (autoIncludeExcludedTables) {
-        for (const [tKey, targets] of targetsByTable.entries()) {
-          if (existingByKey.has(tKey)) continue;
-          const { schema_name, table_name } = splitTableKey(tKey, catalogByTable);
-          const columns: PolicyColumnRule[] = targets.map((row) => {
-            const nextClassification =
-              bulkClassification !== UNCHANGED
-                ? asLabel(bulkClassification)
-                : asLabel(row.catalogLabel);
-            const nextAction: ColumnAction =
-              bulkAction !== UNCHANGED
-                ? bulkAction
-                : defaultColumnAction(nextClassification, environment);
-            const added: PolicyColumnRule = {
-              column: row.name,
-              action: nextAction,
-              classification: nextClassification,
-            };
-            if (nextAction === 'tokenize') {
-              added.key_name = trimmedKey || null;
-            }
-            return added;
-          });
-          nextTables.push({ schema_name, table_name, columns, rows: [] });
-        }
-      }
+      nextTables.push(
+        ...buildAutoIncludedTables(targetsByTable, existingByKey, buildAddedColumnRule),
+      );
 
       return nextTables;
     };
