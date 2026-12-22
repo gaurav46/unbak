@@ -53,6 +53,7 @@ while IFS= read -r -d '' path; do
         .github/CODEOWNERS \
         | .github/scripts/check_doc_sync.py \
         | ui/src/screens/* \
+        | ui/vite.config.ts \
         | crates/unbak-core/src/classification.rs \
         | crates/unbak-server/src/main.rs \
         | crates/unbak-server/src/models.rs \
