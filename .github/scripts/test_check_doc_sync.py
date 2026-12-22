@@ -1689,6 +1689,8 @@ class PreCommitHookParityTest(unittest.TestCase):
             "ui/vite.config.ts",
             ".github/CODEOWNERS",
             ".github/scripts/check_doc_sync.py",
+            ".github/workflows/ci.yml",
+            "ui/package.json",
             "deploy/docker-compose.yml",
             "deploy/helm/unbak/values.yaml",
             "rust-toolchain.toml",
