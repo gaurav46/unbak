@@ -1,6 +1,7 @@
 //! [`DeidTransform`] implementing [`unbak_core::Transform`] over Arrow [`RecordBatch`]es.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fmt;
 use std::sync::Arc;
 
@@ -66,14 +67,6 @@ impl<'a> BatchDeidContext<'a> {
             #[cfg(test)]
             stats: BatchDeidStats::default(),
         }
-    }
-
-    fn ensure_entity_keys(&mut self, key_col: &'a str) -> Result<()> {
-        if !self.entity_keys.contains_key(key_col) {
-            let extracted = EntityKeyColumn::extract(self.batch, key_col)?;
-            self.entity_keys.insert(key_col, extracted);
-        }
-        Ok(())
     }
 }
 
@@ -396,18 +389,14 @@ impl DeidTransform {
                 )
             }
             ColumnRule::Fake { key_ref, kind } => {
-                let key = self.lookup_key(key_ref)?;
-                let ent = entity_type.unwrap_or(&EntityType::Patient);
-                let key_col = entity_key_column.ok_or_else(|| DeidError::MissingColumn {
-                    column: col_plan.name.clone(),
-                })?;
-                ctx.ensure_entity_keys(key_col)?;
-                let keys =
-                    ctx.entity_keys
-                        .get(key_col)
-                        .ok_or_else(|| DeidError::MissingColumn {
-                            column: key_col.to_owned(),
-                        })?;
+                let (key, ent, _key_col, keys) = self.resolve_entity_key_context(
+                    &col_plan.name,
+                    key_ref,
+                    entity_type,
+                    entity_key_column,
+                    ctx.batch,
+                    &mut ctx.entity_keys,
+                )?;
                 fake_array_with_keys(
                     &col_plan.name,
                     src_arr.as_ref(),
@@ -424,18 +413,14 @@ impl DeidTransform {
                 generalize_over_89,
                 ..
             } => {
-                let key = self.lookup_key(key_ref)?;
-                let ent = entity_type.unwrap_or(&EntityType::Patient);
-                let key_col = entity_key_column.ok_or_else(|| DeidError::MissingColumn {
-                    column: col_plan.name.clone(),
-                })?;
-                ctx.ensure_entity_keys(key_col)?;
-                let keys =
-                    ctx.entity_keys
-                        .get(key_col)
-                        .ok_or_else(|| DeidError::MissingColumn {
-                            column: key_col.to_owned(),
-                        })?;
+                let (key, ent, key_col, keys) = self.resolve_entity_key_context(
+                    &col_plan.name,
+                    key_ref,
+                    entity_type,
+                    entity_key_column,
+                    ctx.batch,
+                    &mut ctx.entity_keys,
+                )?;
                 let cache_key = DateOffsetCacheKey {
                     entity_key_column: key_col,
                     entity_type: ent,
@@ -468,6 +453,32 @@ impl DeidTransform {
             }
             ColumnRule::Cast(target_type) => cast_column(src_arr, target_type),
         }
+    }
+
+    fn resolve_entity_key_context<'a, 'b>(
+        &'a self,
+        column_name: &str,
+        key_ref: &str,
+        entity_type: Option<&'a EntityType>,
+        entity_key_column: Option<&'a str>,
+        batch: &'a RecordBatch,
+        entity_keys: &'b mut BTreeMap<&'a str, EntityKeyColumn<'a>>,
+    ) -> Result<(
+        &'a SecretBytes,
+        &'a EntityType,
+        &'a str,
+        &'b EntityKeyColumn<'a>,
+    )> {
+        let key = self.lookup_key(key_ref)?;
+        let ent = entity_type.unwrap_or(&EntityType::Patient);
+        let key_col = entity_key_column.ok_or_else(|| DeidError::MissingColumn {
+            column: column_name.to_owned(),
+        })?;
+        let keys: &'b EntityKeyColumn<'a> = match entity_keys.entry(key_col) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(EntityKeyColumn::extract(batch, key_col)?),
+        };
+        Ok((key, ent, key_col, keys))
     }
 
     fn lookup_key(&self, key_ref: &str) -> Result<&SecretBytes> {

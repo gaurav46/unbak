@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -10,7 +12,9 @@ import unittest
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parents[1]
 SCRIPT_PATH = SCRIPT_DIR / "check_doc_sync.py"
+PRE_COMMIT_HOOK = REPO_ROOT / ".githooks" / "pre-commit"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -87,20 +91,6 @@ def _create_valid_fixture(root: Path) -> None:
         "    },\n"
         "  },\n"
         "});\n",
-    )
-    _write(
-        root,
-        "deploy/docker-compose.yml",
-        "services:\n"
-        "  unbak-server:\n"
-        "    command:\n"
-        "      - /cargo-target/debug/unbak-server\n"
-        "      - --bind\n"
-        "      - 0.0.0.0:8080\n"
-        "  ui:\n"
-        "    environment:\n"
-        '      VITE_USE_MOCKS: "false"\n'
-        "      VITE_API_PROXY_TARGET: http://unbak-server:8080\n",
     )
     _write(
         root,
@@ -301,6 +291,38 @@ def _create_valid_fixture(root: Path) -> None:
         '      "post": { "summary": "Run a worker-dispatched test probe" }\n'
         "    }\n  }\n}\n",
     )
+    _write(
+        root,
+        "rust-toolchain.toml",
+        '[toolchain]\nchannel = "1.100.0"\n',
+    )
+    _write(
+        root,
+        "deploy/docker-compose.yml",
+        "services:\n"
+        "  unbak-build:\n"
+        "    image: rust:1.100.1-bookworm\n"
+        "    environment:\n"
+        '      RUSTUP_TOOLCHAIN: "1.100.0"\n'
+        "  unbak-server:\n"
+        "    command:\n"
+        "      - /cargo-target/debug/unbak-server\n"
+        "      - --bind\n"
+        "      - 0.0.0.0:8080\n"
+        "  ui:\n"
+        "    environment:\n"
+        '      VITE_USE_MOCKS: "false"\n'
+        "      VITE_API_PROXY_TARGET: http://unbak-server:8080\n",
+    )
+    _write(
+        root,
+        "deploy/helm/unbak/values.yaml",
+        "postgres:\n"
+        "  # Dedicated Postgres schema for unbak's LakeCatalog Iceberg v2 SQL catalog in crates/sink-iceberg (ADR 0004).\n"
+        '  icebergCatalogSchema: "iceberg"\n'
+        "  # Run embedded raw SQL migrations (crates/unbak-server/src/sql.rs) automatically on server startup.\n"
+        "  runMigrationsOnStartup: false\n",
+    )
 
 
 class CheckDocSyncTest(unittest.TestCase):
@@ -329,6 +351,7 @@ class CheckDocSyncTest(unittest.TestCase):
             self.assertIn("3 UI screen(s)", proc.stdout)
             self.assertIn("3 RBAC permission(s)", proc.stdout)
             self.assertIn("4 realtime event kind(s)", proc.stdout)
+            self.assertIn("1 deploy toolchain pin(s)", proc.stdout)
             self.assertIn("3 server flag(s)", proc.stdout)
             self.assertIn("3 worker flag(s)", proc.stdout)
             self.assertIn("3 UI proxy CORS doc(s)", proc.stdout)
@@ -817,6 +840,96 @@ struct SampleArgs {
         )
         self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
 
+    def test_helm_values_stale_crate_comments_fail_and_plan_risks_note_is_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "deploy/helm/unbak/values.yaml",
+                "postgres:\n"
+                "  # Dedicated Postgres schema used by iceberg-rust SQL catalog (ADR 0004).\n"
+                '  icebergCatalogSchema: "iceberg"\n'
+                "  # Run sqlx migrations automatically on server startup.\n"
+                "  runMigrationsOnStartup: false\n",
+            )
+            _write(
+                root,
+                "docs/plan/08-risks-open-questions.md",
+                "# Risks\n\n"
+                "| R8 | `crates/sink-iceberg` does not depend on `iceberg-rust`. |\n",
+            )
+            _, errors = check_doc_sync.check_banned_terms(root)
+            self.assertTrue(
+                any(
+                    "deploy/helm/unbak/values.yaml:2" in err and "iceberg-rust" in err
+                    for err in errors
+                ),
+                msg=f"expected iceberg-rust error in Helm values, got {errors}",
+            )
+            self.assertTrue(
+                any(
+                    "deploy/helm/unbak/values.yaml:4" in err and "sqlx" in err
+                    for err in errors
+                ),
+                msg=f"expected sqlx error in Helm values, got {errors}",
+            )
+            self.assertFalse(
+                any("docs/plan/08-risks-open-questions.md" in err for err in errors),
+                msg=f"expected risks doc iceberg-rust note to remain allowed, got {errors}",
+            )
+
+    def test_deploy_toolchain_sync_mismatch_and_missing_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "deploy/docker-compose.yml",
+                "services:\n"
+                "  unbak-build:\n"
+                "    image: rust:1.100.1-bookworm\n"
+                "    environment:\n"
+                '      RUSTUP_TOOLCHAIN: "1.99.0"\n',
+            )
+            checked, errors = check_doc_sync.check_deploy_toolchain_sync(root)
+            self.assertEqual(checked, 1)
+            self.assertEqual(len(errors), 1, msg=f"unexpected errors: {errors}")
+            self.assertIn("deploy/docker-compose.yml:5", errors[0])
+            self.assertIn("1.99.0", errors[0])
+            self.assertIn("1.100.0", errors[0])
+
+            _write(
+                root,
+                "deploy/docker-compose.yml",
+                "services:\n"
+                "  unbak-build:\n"
+                "    image: rust:1.100.1-bookworm\n",
+            )
+            checked_missing, missing_errors = check_doc_sync.check_deploy_toolchain_sync(root)
+            self.assertEqual(checked_missing, 0)
+            self.assertTrue(
+                any("missing RUSTUP_TOOLCHAIN" in err for err in missing_errors),
+                msg=f"expected missing RUSTUP_TOOLCHAIN error, got {missing_errors}",
+            )
+
+    def test_deploy_toolchain_sync_allows_different_rust_image_patch_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "deploy/docker-compose.yml",
+                "services:\n"
+                "  unbak-build:\n"
+                "    image: rust:1.100.2-bookworm\n"
+                "    environment:\n"
+                '      RUSTUP_TOOLCHAIN: "1.100.0"\n',
+            )
+            checked, errors = check_doc_sync.check_deploy_toolchain_sync(root)
+            self.assertEqual(checked, 1)
+            self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
+
     def test_ui_proxy_cors_docs_pass_on_valid_fixture(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -990,6 +1103,161 @@ struct SampleArgs {
             )
             _, errors = check_doc_sync.check_ui_proxy_cors_docs(root)
             self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
+
+
+class PreCommitHookParityTest(unittest.TestCase):
+    """Verify .githooks/pre-commit runs check_doc_sync.py for every input check_doc_sync.py inspects."""
+
+    @staticmethod
+    def _init_temp_repo(root: Path) -> tuple[Path, Path, dict[str, str]]:
+        git_base = [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ]
+        subprocess.run([*git_base, "init", "-q"], cwd=root, check=True)
+        _write(root, "docs/deck/unbak-plan.html", "<html>initial</html>\n")
+        subprocess.run([*git_base, "add", "docs/deck/unbak-plan.html"], cwd=root, check=True)
+        subprocess.run(
+            [*git_base, "commit", "-q", "-m", "initial"],
+            cwd=root,
+            check=True,
+        )
+        (root / "ui" / "node_modules").mkdir(parents=True, exist_ok=True)
+
+        stub_bin = root / ".stub-bin"
+        stub_bin.mkdir(parents=True, exist_ok=True)
+        log_path = root / ".stub-invocations.log"
+
+        for tool in ("cargo", "npm", "python3", "lychee"):
+            stub = stub_bin / tool
+            stub.write_text(
+                "#!/usr/bin/env sh\n"
+                f'printf "%s %s\\n" "{tool}" "$*" >> "{log_path}"\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            stub.chmod(stub.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        env = os.environ.copy()
+        env["PATH"] = f"{stub_bin}{os.pathsep}{env.get('PATH', '')}"
+        return root, log_path, env
+
+    def _run_hook_for_staged_path(
+        self, repo_root: Path, log_path: Path, env: dict[str, str], rel_path: str
+    ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        log_path.write_text("", encoding="utf-8")
+        _write(repo_root, rel_path, "test content\n")
+        subprocess.run(["git", "add", "--", rel_path], cwd=repo_root, check=True)
+        try:
+            proc = subprocess.run(
+                ["bash", str(PRE_COMMIT_HOOK)],
+                cwd=repo_root,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            invocations = [
+                line for line in log_path.read_text(encoding="utf-8").splitlines() if line
+            ]
+            return proc, invocations
+        finally:
+            subprocess.run(["git", "reset", "-q", "HEAD", "--", rel_path], cwd=repo_root, check=True)
+            target = repo_root / rel_path
+            if target.exists():
+                target.unlink()
+
+    def test_pre_commit_triggers_check_doc_sync_for_all_watched_inputs(self) -> None:
+        watched_paths = (
+            "crates/unbak-core/src/classification.rs",
+            "crates/unbak-server/src/main.rs",
+            "crates/unbak-server/src/models.rs",
+            "crates/unbak-server/src/events.rs",
+            "crates/unbak-worker/src/main.rs",
+            "docs/deck/source/slides/screens.html",
+            "docs/deck/source/slides/deid.html",
+            "ui/src/screens/SecurityAuditScreen.tsx",
+            "ui/vite.config.ts",
+            ".github/CODEOWNERS",
+            ".github/scripts/check_doc_sync.py",
+            "deploy/docker-compose.yml",
+            "deploy/helm/unbak/values.yaml",
+            "rust-toolchain.toml",
+            "docs/api/openapi.json",
+            "docs/DEVELOPMENT.md",
+            "ui/README.md",
+            "docs/plan/03-governance-deid.md",
+        )
+        unwatched_paths = (
+            "crates/unbak-core/src/lib.rs",
+            "docs/deck/source/style.css",
+            "ui/src/App.tsx",
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root, log_path, env = self._init_temp_repo(Path(tmpdir))
+
+            for rel_path in watched_paths:
+                with self.subTest(watched=rel_path):
+                    proc, invocations = self._run_hook_for_staged_path(
+                        repo_root, log_path, env, rel_path
+                    )
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        msg=f"hook failed for {rel_path}: stdout={proc.stdout!r} stderr={proc.stderr!r}",
+                    )
+                    self.assertIn(
+                        "python3 .github/scripts/check_doc_sync.py",
+                        invocations,
+                        msg=f"expected check_doc_sync.py for {rel_path}, got {invocations}",
+                    )
+                    if rel_path.startswith("docs/deck/source/slides/"):
+                        self.assertIn(
+                            "python3 docs/deck/build.py",
+                            invocations,
+                            msg=f"expected docs/deck/build.py for {rel_path}, got {invocations}",
+                        )
+                        self.assertLess(
+                            invocations.index("python3 docs/deck/build.py"),
+                            invocations.index("python3 .github/scripts/check_doc_sync.py"),
+                            msg=f"expected deck freshness check before doc-sync for {rel_path}: {invocations}",
+                        )
+
+            for rel_path in unwatched_paths:
+                with self.subTest(unwatched=rel_path):
+                    proc, invocations = self._run_hook_for_staged_path(
+                        repo_root, log_path, env, rel_path
+                    )
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        msg=f"hook failed for {rel_path}: stdout={proc.stdout!r} stderr={proc.stderr!r}",
+                    )
+                    self.assertNotIn(
+                        "python3 .github/scripts/check_doc_sync.py",
+                        invocations,
+                        msg=f"did not expect check_doc_sync.py for {rel_path}, got {invocations}",
+                    )
+
+    def test_pre_commit_stale_deck_output_fails_cleanly_before_doc_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root, log_path, env = self._init_temp_repo(Path(tmpdir))
+            _write(repo_root, "docs/deck/unbak-plan.html", "<html>stale</html>\n")
+            proc, invocations = self._run_hook_for_staged_path(
+                repo_root, log_path, env, "docs/deck/source/slides/screens.html"
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("docs/deck/unbak-plan.html is stale or unstaged", proc.stderr)
+            self.assertIn("python3 docs/deck/build.py", invocations)
+            self.assertNotIn("python3 .github/scripts/check_doc_sync.py", invocations)
 
 
 if __name__ == "__main__":

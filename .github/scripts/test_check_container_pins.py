@@ -159,6 +159,145 @@ class CheckContainerPinsTest(unittest.TestCase):
         _, _, errors = check_container_pins.check_paths([Path("/nonexistent/Dockerfile")])
         self.assertTrue(any("path does not exist" in e for e in errors))
 
+    def test_rust_toolchain_parity_matching_pins_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            toolchain = root / "rust-toolchain.toml"
+            toolchain.write_text(
+                '[toolchain]\nchannel = "1.100.1"\ncomponents = ["rustfmt", "clippy"]\n',
+                encoding="utf-8",
+            )
+            df = root / "Dockerfile"
+            df.write_text(
+                f"# syntax=docker/dockerfile:1.7@sha256:{VALID_DIGEST}\n"
+                f"ARG RUST_IMAGE=rust:1.100.1-bookworm@sha256:{VALID_DIGEST_B}\n"
+                "FROM ${RUST_IMAGE} AS builder\n"
+                f"FROM gcr.io/distroless/cc-debian12:nonroot@sha256:{VALID_DIGEST} AS runtime\n",
+                encoding="utf-8",
+            )
+            compose = root / "docker-compose.yml"
+            compose.write_text(
+                "services:\n"
+                "  unbak-build:\n"
+                f"    image: rust:1.100.1-bookworm@sha256:{VALID_DIGEST_B}\n"
+                "    environment:\n"
+                '      RUSTUP_TOOLCHAIN: "1.100.1"\n'
+                "  unbak-server:\n"
+                f"    image: rust:1.100.1-bookworm@sha256:{VALID_DIGEST_B}\n"
+                "  postgres:\n"
+                f"    image: postgres:16-alpine@sha256:{VALID_DIGEST}\n",
+                encoding="utf-8",
+            )
+            file_count, ref_count, errors = check_container_pins.check_paths(
+                [df, compose], toolchain_file=toolchain
+            )
+            self.assertEqual(errors, [])
+            self.assertEqual(file_count, 2)
+            self.assertEqual(ref_count, 6)
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--toolchain-file",
+                    str(toolchain),
+                    str(df),
+                    str(compose),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
+
+    def test_rust_toolchain_parity_mismatched_unbak_build_image_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            toolchain = root / "rust-toolchain.toml"
+            toolchain.write_text('[toolchain]\nchannel = "1.100.1"\n', encoding="utf-8")
+            compose = root / "docker-compose.yml"
+            compose.write_text(
+                "services:\n"
+                "  unbak-build:\n"
+                f"    image: rust:1.100.0-bookworm@sha256:{VALID_DIGEST_B}\n"
+                "    environment:\n"
+                '      RUSTUP_TOOLCHAIN: "1.100.1"\n',
+                encoding="utf-8",
+            )
+            _, _, errors = check_container_pins.check_paths([compose], toolchain_file=toolchain)
+            self.assertTrue(
+                any(
+                    "service 'unbak-build'" in e
+                    and "1.100.0-bookworm" in e
+                    and "1.100.1" in e
+                    for e in errors
+                ),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_rust_toolchain_parity_mismatched_rustup_toolchain_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            toolchain = root / "rust-toolchain.toml"
+            toolchain.write_text('[toolchain]\nchannel = "1.100.1"\n', encoding="utf-8")
+            compose = root / "docker-compose.yml"
+            compose.write_text(
+                "services:\n"
+                "  unbak-build:\n"
+                f"    image: rust:1.100.1-bookworm@sha256:{VALID_DIGEST_B}\n"
+                "    environment:\n"
+                '      RUSTUP_TOOLCHAIN: "1.100.0"\n',
+                encoding="utf-8",
+            )
+            _, _, errors = check_container_pins.check_paths([compose], toolchain_file=toolchain)
+            self.assertTrue(
+                any(
+                    "service 'unbak-build'" in e
+                    and "RUSTUP_TOOLCHAIN='1.100.0'" in e
+                    and "1.100.1" in e
+                    for e in errors
+                ),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_rust_toolchain_parity_mismatched_dockerfile_rust_image_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            toolchain = root / "rust-toolchain.toml"
+            toolchain.write_text('[toolchain]\nchannel = "1.100.1"\n', encoding="utf-8")
+            df = root / "Dockerfile"
+            df.write_text(
+                f"ARG RUST_IMAGE=rust:1.100.0-bookworm@sha256:{VALID_DIGEST_B}\n"
+                "FROM ${RUST_IMAGE} AS builder\n",
+                encoding="utf-8",
+            )
+            _, _, errors = check_container_pins.check_paths([df], toolchain_file=toolchain)
+            self.assertTrue(
+                any(
+                    "ARG RUST_IMAGE" in e
+                    and "1.100.0-bookworm" in e
+                    and "1.100.1" in e
+                    for e in errors
+                ),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_adhoc_single_file_cli_skips_toolchain_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            df = Path(tmpdir) / "Dockerfile"
+            df.write_text(
+                f"ARG RUST_IMAGE=rust:1.99.0-bookworm@sha256:{VALID_DIGEST_B}\n"
+                "FROM ${RUST_IMAGE} AS builder\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), str(df)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()
