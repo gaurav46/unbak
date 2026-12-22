@@ -313,7 +313,7 @@ jobs:
             if [ "${RUNNER_OS:-Linux}" = "Linux" ]; then
               sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml
             else
-              python3 -m pip install --user --break-system-packages PyYAML 2>/dev/null || python3 -m pip install --user PyYAML
+              python3 -m pip install --user --break-system-packages --require-hashes --no-deps -r .github/scripts/requirements-pyyaml.txt 2>/dev/null || python3 -m pip install --user --require-hashes --no-deps -r .github/scripts/requirements-pyyaml.txt
             fi
           fi
           python3 deploy/helm/verify_render.py
@@ -333,7 +333,7 @@ jobs:
             if [ "${RUNNER_OS:-Linux}" = "Linux" ]; then
               sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml
             else
-              python3 -m pip install --user --break-system-packages PyYAML 2>/dev/null || python3 -m pip install --user PyYAML
+              python3 -m pip install --user --break-system-packages --require-hashes --no-deps -r .github/scripts/requirements-pyyaml.txt 2>/dev/null || python3 -m pip install --user --require-hashes --no-deps -r .github/scripts/requirements-pyyaml.txt
             fi
           fi
           python3 .github/scripts/check_workflow_timeouts.py
