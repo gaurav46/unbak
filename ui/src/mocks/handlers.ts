@@ -2481,8 +2481,19 @@ export const handlers: HttpHandler[] = [
   // --- audit log ------------------------------------------------------------------------------
   route('get', '/audit', async ({ url, caller }) => {
     requirePermission(caller, 'audit:read');
+    const rawOrder = url.searchParams.get('order');
+    let order: 'asc' | 'desc' = 'asc';
+    if (rawOrder !== null) {
+      const normalized = rawOrder.trim().toLowerCase();
+      if (normalized === 'asc' || normalized === 'desc') {
+        order = normalized;
+      } else {
+        throw badRequest('unsupported audit sort order; expected `asc` or `desc`');
+      }
+    }
     const report = await verifyMockAuditEntries();
     const filtered = filterMockAuditEntries(url);
+    const ordered = order === 'desc' ? [...filtered].reverse() : filtered;
     const rawLimit = url.searchParams.get('limit');
     const rawOffset = url.searchParams.get('offset');
     const parsedLimit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : 100;
@@ -2491,10 +2502,10 @@ export const handlers: HttpHandler[] = [
       : 100;
     const parsedOffset = rawOffset !== null ? Number.parseInt(rawOffset, 10) : 0;
     const effectiveOffset = Number.isFinite(parsedOffset) ? Math.max(0, parsedOffset) : 0;
-    const total = filtered.length;
+    const total = ordered.length;
     const start = Math.min(effectiveOffset, total);
     const end = Math.min(start + effectiveLimit, total);
-    const entries = filtered.slice(start, end).map((e) => ({ ...e }));
+    const entries = ordered.slice(start, end).map((e) => ({ ...e }));
     return {
       chain_valid: report.chain_valid,
       pqc_verified: report.pqc_signatures_valid,

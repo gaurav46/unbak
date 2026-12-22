@@ -1196,6 +1196,13 @@ fn build_paths() -> Value {
             "description": "Zero-based starting offset into the ordered audit log (default 0)",
             "schema": { "type": "integer", "minimum": 0 }
         }),
+        json!({
+            "name": "order",
+            "in": "query",
+            "required": false,
+            "description": "Sort order for returned entries (`asc` oldest-first default, or `desc` newest-first)",
+            "schema": { "type": "string", "enum": ["asc", "desc"], "default": "asc" }
+        }),
     ];
     if let Some(filters) = audit_filter_params.as_array() {
         list_audit_params.extend(filters.iter().cloned());

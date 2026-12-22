@@ -2974,6 +2974,8 @@ export interface operations {
                 limit?: number;
                 /** @description Zero-based starting offset into the ordered audit log (default 0) */
                 offset?: number;
+                /** @description Sort order for returned entries (`asc` oldest-first default, or `desc` newest-first) */
+                order?: "asc" | "desc";
                 /** @description Filter by exact actor user UUID */
                 actor_id?: string;
                 /** @description Filter by actor role (case-insensitive, e.g. admin, approver) */

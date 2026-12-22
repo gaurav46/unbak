@@ -1179,9 +1179,12 @@ export interface AuditLogFilterParams {
   to?: string;
 }
 
+export type AuditSortOrder = 'asc' | 'desc';
+
 export interface AuditLogPageParams extends AuditLogFilterParams {
   limit?: number;
   offset?: number;
+  order?: AuditSortOrder;
 }
 
 function compactAuditQuery(params?: AuditLogPageParams): AuditLogPageParams | undefined {
@@ -1189,6 +1192,7 @@ function compactAuditQuery(params?: AuditLogPageParams): AuditLogPageParams | un
   const query: AuditLogPageParams = {};
   if (params.limit !== undefined) query.limit = params.limit;
   if (params.offset !== undefined) query.offset = params.offset;
+  if (params.order !== undefined) query.order = params.order;
   if (params.actor_id?.trim()) query.actor_id = params.actor_id.trim();
   if (params.actor_role?.trim()) query.actor_role = params.actor_role.trim();
   if (params.action?.trim()) query.action = params.action.trim();

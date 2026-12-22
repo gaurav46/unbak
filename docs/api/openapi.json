@@ -5447,6 +5447,20 @@
             }
           },
           {
+            "description": "Sort order for returned entries (`asc` oldest-first default, or `desc` newest-first)",
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "default": "asc",
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "type": "string"
+            }
+          },
+          {
             "description": "Filter by exact actor user UUID",
             "in": "query",
             "name": "actor_id",

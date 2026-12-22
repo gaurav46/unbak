@@ -77,8 +77,8 @@ use crate::models::{
     UserProfile,
 };
 use crate::store::{
-    ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
-    DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
+    ActivePolicyContext, AuditExportResult, AuditListParams, AuditSortOrder,
+    DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
     DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
     MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_NOTIFICATION_CHANNELS,
     MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
@@ -9038,11 +9038,19 @@ impl MetadataStore for InMemoryStore {
         let (entries, total, has_more, checkpoint, captured_epoch, suffix) = {
             let log = self.audit_read()?;
             let full_total = log.entries.len();
-            let matching: Vec<&AuditEntry> = log
-                .entries
-                .iter()
-                .filter(|entry| matches_audit_filters(entry, &params))
-                .collect();
+            let matching: Vec<&AuditEntry> = match params.order {
+                AuditSortOrder::Asc => log
+                    .entries
+                    .iter()
+                    .filter(|entry| matches_audit_filters(entry, &params))
+                    .collect(),
+                AuditSortOrder::Desc => log
+                    .entries
+                    .iter()
+                    .rev()
+                    .filter(|entry| matches_audit_filters(entry, &params))
+                    .collect(),
+            };
             let total = matching.len();
             let start = offset.min(total);
             let end = start.saturating_add(limit).min(total);
@@ -11981,6 +11989,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_audit_desc_order_slices_newest_first_while_export_stays_ascending() {
+        let store = InMemoryStore::new();
+        let admin = mk_user(&store, "order_admin", vec![Role::Admin]).await;
+
+        for idx in 1..=150 {
+            store
+                .append_audit(AuditEvent {
+                    actor_id: Some(admin.id()),
+                    actor_role: "admin".to_owned(),
+                    action: format!("audit.event.{idx}"),
+                    resource_kind: "policy".to_owned(),
+                    resource_id: format!("pol-{idx}"),
+                    metadata: json!({ "idx": idx }),
+                })
+                .await
+                .expect("append audit entry");
+        }
+
+        let desc_page1 = store
+            .list_audit(AuditListParams {
+                limit: Some(100),
+                offset: Some(0),
+                order: AuditSortOrder::Desc,
+                ..Default::default()
+            })
+            .await
+            .expect("desc page 1");
+        assert!(desc_page1.chain_valid);
+        assert!(desc_page1.pqc_verified);
+        assert_eq!(desc_page1.total, 150);
+        assert_eq!(desc_page1.limit, 100);
+        assert_eq!(desc_page1.offset, 0);
+        assert!(desc_page1.has_more);
+        assert_eq!(desc_page1.entries.len(), 100);
+        assert_eq!(desc_page1.entries.first().map(|e| e.seq), Some(150));
+        assert_eq!(desc_page1.entries.last().map(|e| e.seq), Some(51));
+
+        let desc_page2 = store
+            .list_audit(AuditListParams {
+                limit: Some(100),
+                offset: Some(100),
+                order: AuditSortOrder::Desc,
+                ..Default::default()
+            })
+            .await
+            .expect("desc page 2");
+        assert!(!desc_page2.has_more);
+        assert_eq!(desc_page2.entries.len(), 50);
+        assert_eq!(desc_page2.entries.first().map(|e| e.seq), Some(50));
+        assert_eq!(desc_page2.entries.last().map(|e| e.seq), Some(1));
+
+        // Default order remains ascending (oldest-first).
+        let asc_page1 = store
+            .list_audit(AuditListParams {
+                limit: Some(100),
+                offset: Some(0),
+                ..Default::default()
+            })
+            .await
+            .expect("asc page 1");
+        assert_eq!(asc_page1.entries.first().map(|e| e.seq), Some(1));
+        assert_eq!(asc_page1.entries.last().map(|e| e.seq), Some(100));
+
+        // Export remains in canonical ascending order regardless of params.order.
+        let exported = store
+            .list_audit_export(
+                AuditListParams {
+                    order: AuditSortOrder::Desc,
+                    ..Default::default()
+                },
+                150,
+            )
+            .await
+            .expect("export");
+        assert_eq!(exported.entries.len(), 150);
+        assert_eq!(exported.entries.first().map(|e| e.seq), Some(1));
+        assert_eq!(exported.entries.last().map(|e| e.seq), Some(150));
+    }
+
+    #[tokio::test]
     async fn list_audit_filters_and_export_preserve_global_chain_integrity() {
         let store = InMemoryStore::new();
         let admin = mk_user(&store, "filter_admin", vec![Role::Admin]).await;
@@ -12035,6 +12123,7 @@ mod tests {
             .list_audit(AuditListParams {
                 limit: Some(1),
                 offset: Some(0),
+                order: AuditSortOrder::Asc,
                 actor_id: Some(admin.id()),
                 actor_role: Some("ADMIN".to_owned()),
                 action: Some("policy.".to_owned()),
