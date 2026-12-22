@@ -66,6 +66,19 @@ import type {
 } from './types';
 
 // ---------------------------------------------------------------------------------------------
+// System status
+// ---------------------------------------------------------------------------------------------
+
+export function useSystemStatus(options?: { enabled?: boolean }) {
+  return useQuery({
+    queryKey: ['system', 'status'],
+    enabled: options?.enabled ?? true,
+    staleTime: Infinity,
+    queryFn: ({ signal }) => apiCall('get', '/system/status', { signal }),
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
 // Connections, sinks and snapshots
 // ---------------------------------------------------------------------------------------------
 

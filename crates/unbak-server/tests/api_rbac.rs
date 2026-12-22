@@ -161,10 +161,13 @@ async fn healthz_and_openapi_are_public_and_match_exported_spec() {
     let (status, body) = send_json(&h.app, Method::GET, "/healthz", None, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "ok");
+    assert_eq!(body["storage_mode"], "in_memory");
+    assert!(body.get("ignored_database_url").is_none());
 
     let (status, spec) = send_json(&h.app, Method::GET, "/api/openapi.json", None, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(spec["openapi"], "3.1.0");
+    assert!(spec["paths"]["/api/system/status"].is_object());
     assert!(spec["paths"]["/api/policies/{id}/versions/{v}/approve"].is_object());
     assert!(spec["paths"]["/api/samples/{id}/unmask"].is_object());
     assert!(spec["paths"]["/api/worker/lease"].is_object());
@@ -183,9 +186,26 @@ async fn healthz_and_openapi_are_public_and_match_exported_spec() {
         "docs/api/openapi.json is out of sync; regenerate via `unbak openapi --output docs/api/openapi.json`"
     );
 
-    // Unauthenticated call to protected route is rejected with 401.
+    // Unauthenticated calls to protected routes are rejected with 401.
     let (status, _) = send_json(&h.app, Method::GET, "/api/auth/me", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _) = send_json(&h.app, Method::GET, "/api/system/status", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Any authenticated user (including viewer) can inspect runtime storage status.
+    let (status, sys_status) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/system/status",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sys_status["storage_mode"], "in_memory");
+    assert_eq!(sys_status["ephemeral"], true);
+    assert_eq!(sys_status["ignored_database_url"], false);
 }
 
 #[tokio::test]

@@ -30,6 +30,7 @@ import {
   usePolicies,
   useSinks,
   useSnapshots,
+  useSystemStatus,
   useTestConnection,
   useTestConnectionById,
   useTestSink,
@@ -111,6 +112,9 @@ export function ConnectionsSnapshotsScreen({
   const sinksQuery = useSinks({ enabled: canReadCatalog });
   const policiesQuery = usePolicies(canReadCatalog);
   const pipelinesQuery = usePipelines(canReadCatalog);
+  const systemStatusQuery = useSystemStatus();
+  const isEphemeralStorage = systemStatusQuery.data?.ephemeral === true;
+  const ignoredDatabaseUrl = systemStatusQuery.data?.ignored_database_url === true;
   const keysQuery = useKeys(canReadCatalog && canReadKeys);
   const credentialKeysQuery = useCredentialKeys(canReadCatalog && canRegister && !canReadKeys);
   const connectorKeys = useMemo(
@@ -574,6 +578,21 @@ export function ConnectionsSnapshotsScreen({
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
+          {isEphemeralStorage && (
+            <div
+              data-testid="getting-started-ephemeral-note"
+              className="mt-3 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+            >
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
+              <p className="leading-snug">
+                <strong className="font-semibold text-amber-950">
+                  Setup resets on server restart.
+                </strong>{' '}
+                unbak-server is running with ephemeral in-memory storage.
+                {ignoredDatabaseUrl ? ' DATABASE_URL is configured and ignored in this build.' : ''}
+              </p>
+            </div>
+          )}
           <ol className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
             {onboarding.steps.map((step, index) => {
               const isActive = index === onboarding.activeIndex;

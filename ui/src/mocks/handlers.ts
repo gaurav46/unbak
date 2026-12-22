@@ -2091,6 +2091,11 @@ export const handlers: HttpHandler[] = [
     { public: true },
   ),
   route('get', '/auth/me', ({ caller }) => caller),
+  route('get', '/system/status', () => ({
+    storage_mode: 'in_memory',
+    ephemeral: true,
+    ignored_database_url: false,
+  })),
   route('get', '/auth/tokens', ({ caller }) => {
     const nowMs = Date.now();
     return state.personalTokens

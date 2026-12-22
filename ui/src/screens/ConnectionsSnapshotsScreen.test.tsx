@@ -2359,4 +2359,55 @@ describe('ConnectionsSnapshotsScreen', () => {
       }),
     ).toBeInTheDocument();
   });
+
+  it('displays an inline ephemeral-storage notice inside Getting Started when ephemeral is true and hides it when false', async () => {
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/system/status`, () =>
+        HttpResponse.json({
+          storage_mode: 'in_memory',
+          ephemeral: true,
+          ignored_database_url: true,
+        }),
+      ),
+    );
+
+    const { unmount } = renderAppAs('casey.admin', 'connections');
+    const gettingStarted = await screen.findByRole('heading', {
+      name: 'Getting Started',
+      level: 2,
+    });
+    const section = gettingStarted.closest('section');
+    expect(section).not.toBeNull();
+    const note = await within(section as HTMLElement).findByTestId(
+      'getting-started-ephemeral-note',
+    );
+    expect(note).toHaveTextContent(/setup resets on server restart/i);
+    expect(note).toHaveTextContent(/ephemeral in-memory storage/i);
+    expect(note).toHaveTextContent(/DATABASE_URL is configured and ignored/i);
+    unmount();
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/system/status`, () =>
+        HttpResponse.json({
+          storage_mode: 'postgres',
+          ephemeral: false,
+          ignored_database_url: false,
+        }),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: 'Getting Started', level: 2 });
+    expect(screen.queryByTestId('getting-started-ephemeral-note')).not.toBeInTheDocument();
+  });
 });

@@ -482,6 +482,9 @@ pub struct DeleteRoleResponse {
     pub deleted: bool,
 }
 
+/// Active storage mode label for the built-in in-memory metadata store.
+pub const STORAGE_MODE_IN_MEMORY: &str = "in_memory";
+
 /// Health-check response returned by `GET /healthz`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HealthResponse {
@@ -489,6 +492,31 @@ pub struct HealthResponse {
     pub status: String,
     /// Crate version string.
     pub version: String,
+    /// Active metadata storage mode (`"in_memory"`).
+    pub storage_mode: String,
+}
+
+/// Authenticated runtime system status returned by `GET /api/system/status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SystemStatusResponse {
+    /// Active metadata storage mode (`"in_memory"`).
+    pub storage_mode: String,
+    /// Whether control-plane metadata is ephemeral and resets on server restart.
+    pub ephemeral: bool,
+    /// Whether `DATABASE_URL` is configured in the server environment and ignored by the active store.
+    pub ignored_database_url: bool,
+}
+
+impl SystemStatusResponse {
+    /// Construct status metadata for the built-in ephemeral [`crate::InMemoryStore`].
+    #[must_use]
+    pub fn in_memory(ignored_database_url: bool) -> Self {
+        Self {
+            storage_mode: STORAGE_MODE_IN_MEMORY.to_owned(),
+            ephemeral: true,
+            ignored_database_url,
+        }
+    }
 }
 
 /// Public user profile (never contains password hash or bearer token).
