@@ -43,6 +43,7 @@ import {
   type KeysUnusedParam,
 } from '../lib/router';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 const KEYS_FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
 
@@ -215,7 +216,17 @@ export function KeysSecretsScreen({
     }
   }, [onUpdateFilterParams, purposeFilter, selectedSecretId, unusedOnly]);
 
+  const normalizedSearch = searchQuery.trim().toLowerCase();
+  const hasActiveFilters = normalizedSearch.length > 0 || purposeFilter !== 'all' || unusedOnly;
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const armFilterClearFocus = useDismissFocusRestore({
+    isVisible: hasActiveFilters,
+    returnFocusRef: searchInputRef,
+  });
+
   const handleClearFilters = useCallback(() => {
+    armFilterClearFocus();
     setSearchQuery('');
     if (onUpdateFilterParams) {
       onUpdateFilterParams({
@@ -225,7 +236,7 @@ export function KeysSecretsScreen({
       setLocalPurposeFilter('all');
       setLocalUnusedOnly(false);
     }
-  }, [onUpdateFilterParams, selectedSecretId]);
+  }, [armFilterClearFocus, onUpdateFilterParams, selectedSecretId]);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createDefaultPurpose, setCreateDefaultPurpose] =
@@ -261,6 +272,7 @@ export function KeysSecretsScreen({
   const keysHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const rotateKekInputRef = useRef<HTMLInputElement | null>(null);
   const deleteCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const deleteRestoreTriggerFocusRef = useRef(true);
   const { copiedValue: copiedSecretId, copy: copySecretValue } = useCopyFeedback();
 
   const handleCopySecretId = useCallback(
@@ -291,9 +303,11 @@ export function KeysSecretsScreen({
     setDeleteError(null);
     deleteKey.mutate(deletingSecret.id, {
       onSuccess: () => {
+        deleteRestoreTriggerFocusRef.current = false;
         setCreatedSecretBanner(null);
         setStatusMessage(`Deleted "${deletingSecret.name}".`);
         setDeletingSecret(null);
+        keysHeadingRef.current?.focus();
       },
       onError: (err) => setDeleteError(errorMessage(err)),
     });
@@ -374,9 +388,6 @@ export function KeysSecretsScreen({
     extras.sort((a, b) => a.localeCompare(b));
     return [...KNOWN_SECRET_PURPOSES, ...extras];
   }, [secrets, purposeFilter]);
-
-  const normalizedSearch = searchQuery.trim().toLowerCase();
-  const hasActiveFilters = normalizedSearch.length > 0 || purposeFilter !== 'all' || unusedOnly;
 
   const filteredSecrets = useMemo(
     () =>
@@ -574,6 +585,7 @@ export function KeysSecretsScreen({
                       aria-hidden="true"
                     />
                     <TextInput
+                      ref={searchInputRef}
                       type="search"
                       aria-label="Search keys and secrets"
                       placeholder="Search by name, secret ID, or KEK…"
@@ -1066,6 +1078,8 @@ export function KeysSecretsScreen({
             onClose={closeDeleteModal}
             labelledBy="delete-secret-dialog-title"
             initialFocusRef={deleteCancelBtnRef}
+            returnFocusRef={keysHeadingRef}
+            restoreFocusRef={deleteRestoreTriggerFocusRef}
             preventClose={deleteKey.isPending}
           >
             {deletingSecret && (

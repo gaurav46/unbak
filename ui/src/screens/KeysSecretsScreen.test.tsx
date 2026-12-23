@@ -903,4 +903,52 @@ describe('KeysSecretsScreen', () => {
 
     window.history.replaceState(null, '', '/');
   });
+
+  it('restores focus to search input on Clear filters, Show secret, and EmptyState reset, and to keysHeadingRef after deleting a secret', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', '/keys?secretId=00000000-0000-4000-8014-000000000001');
+    try {
+      renderAppAs('casey.admin', 'keys');
+      expect(await screen.findByText('patient-token-key')).toBeInTheDocument();
+
+      const searchInput = screen.getByRole('searchbox', { name: /search keys and secrets/i });
+
+      // 1. Toolbar Clear filters restores focus to search input.
+      await user.type(searchInput, 'patient');
+      const toolbarClearBtn = screen.getByRole('button', { name: /^clear filters$/i });
+      toolbarClearBtn.focus();
+      await user.keyboard('{Enter}');
+      expect(searchInput).toHaveFocus();
+
+      // 2. Deep-linked Show secret banner button restores focus to search input.
+      await user.type(searchInput, 'unmatched-query-xyz');
+      const showSecretBtn = screen.getByRole('button', { name: /^show secret$/i });
+      showSecretBtn.focus();
+      await user.keyboard('{Enter}');
+      expect(searchInput).toHaveFocus();
+
+      // 3. EmptyState Clear filters button restores focus to search input.
+      await user.type(searchInput, 'definitely-not-a-secret');
+      const emptyClearBtns = screen.getAllByRole('button', { name: /^clear filters$/i });
+      const emptyStateClearBtn = emptyClearBtns[emptyClearBtns.length - 1]!;
+      emptyStateClearBtn.focus();
+      await user.keyboard('{Enter}');
+      expect(searchInput).toHaveFocus();
+
+      // 4. Confirming Delete Secret on an unused secret restores focus to keysHeadingRef.
+      await user.click(screen.getByRole('button', { name: /unused only/i }));
+      const unusedDeleteBtn = screen.getAllByRole('button', { name: /delete secret/i })[0]!;
+      await user.click(unusedDeleteBtn);
+      const deleteDialog = await screen.findByRole('dialog');
+      await user.click(within(deleteDialog).getByRole('button', { name: /delete secret/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(
+        screen.getByRole('heading', { name: /envelope-encrypted keys & secrets/i }),
+      ).toHaveFocus();
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
+  });
 });

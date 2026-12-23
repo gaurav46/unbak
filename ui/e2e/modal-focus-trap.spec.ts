@@ -268,4 +268,97 @@ test.describe('ModalDialog keyboard focus trap and restoration', () => {
     await expect(unmaskTrigger).not.toHaveAttribute('aria-controls');
     await expect(unmaskTrigger).toBeFocused();
   });
+
+  test('SubsettingPanel restores focus on Virtual Foreign Key removal and editor close without dropping to BODY', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await signIn(page, 'alex.steward');
+
+    await page
+      .getByRole('navigation', { name: 'Primary navigation' })
+      .getByRole('link', { name: /policy editor/i })
+      .click();
+
+    const subsettingPanel = page.getByTestId('policy-subsetting-panel');
+    await expect(subsettingPanel).toBeVisible();
+
+    const enableCheckbox = subsettingPanel.getByRole('checkbox');
+    if (!(await enableCheckbox.isChecked())) {
+      await enableCheckbox.check();
+    }
+
+    const addVfkBtn = subsettingPanel.getByRole('button', { name: /add virtual fk/i });
+    await expect(addVfkBtn).toBeEnabled();
+
+    // Cancel from VFK editor restores focus to Add virtual FK.
+    await addVfkBtn.click();
+    const cancelEditor = subsettingPanel.getByTestId('virtual-fk-editor');
+    await expect(cancelEditor).toBeVisible();
+    const cancelBtn = cancelEditor.getByRole('button', { name: /^cancel$/i });
+    await cancelBtn.focus();
+    await page.keyboard.press('Enter');
+    await expect(cancelEditor).toBeHidden();
+    await expect(addVfkBtn).toBeFocused();
+
+    // Add a virtual FK and save via keyboard; focus restores to Add virtual FK.
+    await addVfkBtn.click();
+    const editor = subsettingPanel.getByTestId('virtual-fk-editor');
+    const edgeNameInput = editor.getByRole('textbox', { name: /edge name/i });
+    await edgeNameInput.fill('vfk_e2e_focus_check');
+    await editor.getByRole('combobox', { name: /^child column$/i }).fill('patient_id');
+    await editor.getByRole('combobox', { name: /^parent column$/i }).fill('patient_id');
+    const saveBtn = editor.getByRole('button', { name: /^save$/i });
+    await saveBtn.focus();
+    await page.keyboard.press('Enter');
+    await expect(editor).toBeHidden();
+    await expect(addVfkBtn).toBeFocused();
+
+    // Removing the virtual FK via keyboard moves focus to a connected control, never BODY.
+    const removeVfkBtn = subsettingPanel.getByRole('button', {
+      name: 'Remove virtual FK vfk_e2e_focus_check',
+    });
+    await removeVfkBtn.focus();
+    await page.keyboard.press('Enter');
+    await expect(removeVfkBtn).toBeHidden();
+
+    const activeTag = await page.evaluate(() => document.activeElement?.tagName);
+    expect(activeTag).not.toBe('BODY');
+    await expect(addVfkBtn).toBeFocused();
+  });
+
+  test('TransformPresetDrawer keeps focus inside the drawer when deleting a path rule', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await signIn(page, 'alex.steward');
+
+    await page
+      .getByRole('navigation', { name: 'Primary navigation' })
+      .getByRole('link', { name: /policy editor/i })
+      .click();
+
+    const configureBtn = page.getByRole('button', { name: /configure parameters for/i }).first();
+    await expect(configureBtn).toBeVisible();
+    await configureBtn.click();
+
+    const drawer = page.getByTestId('transform-preset-drawer');
+    await expect(drawer).toBeVisible();
+
+    // Switch action to json_mask to reveal the semi-structured Path Rules editor.
+    await drawer.getByLabel(/^action$/i).selectOption('json_mask');
+    const addPathRuleBtn = drawer.getByTestId('add-path-rule-button');
+    await expect(addPathRuleBtn).toBeVisible();
+
+    // Ensure at least 2 path rules exist, then delete rule 2 via keyboard.
+    await addPathRuleBtn.click();
+    const deleteRule2 = drawer.getByRole('button', { name: 'Delete path rule 2' });
+    await expect(deleteRule2).toBeEnabled();
+    await deleteRule2.focus();
+    await page.keyboard.press('Enter');
+
+    await expect(deleteRule2).toBeHidden();
+    await assertActiveElementInside(drawer);
+    await expect(addPathRuleBtn).toBeFocused();
+  });
 });

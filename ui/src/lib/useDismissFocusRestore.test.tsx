@@ -446,4 +446,46 @@ describe('useListRemovalFocus', () => {
     await user.click(removeUnarmed);
     expect(removeUnarmed).toHaveFocus();
   });
+
+  it('restores focus to fallback when the focused delete button stays mounted but becomes disabled', async () => {
+    const user = userEvent.setup();
+
+    function MinOneListHarness() {
+      const [items, setItems] = useState(['First', 'Second']);
+      const addRef = useRef<HTMLButtonElement | null>(null);
+      const { armRemovalFocus, getItemRef } = useListRemovalFocus({
+        itemCount: items.length,
+        fallbackRef: addRef,
+        fallbackToMainContent: false,
+      });
+
+      return (
+        <div role="dialog" aria-label="Rule editor">
+          <button ref={addRef} type="button">
+            Add rule
+          </button>
+          {items.map((label, idx) => (
+            <button
+              key={`slot-${idx}`}
+              ref={getItemRef(idx)}
+              type="button"
+              disabled={items.length <= 1}
+              onClick={() => {
+                armRemovalFocus(idx);
+                setItems((prev) => prev.filter((_, i) => i !== idx));
+              }}
+            >
+              Delete {label}
+            </button>
+          ))}
+        </div>
+      );
+    }
+
+    render(<MinOneListHarness />);
+    const deleteFirst = screen.getByRole('button', { name: 'Delete First' });
+    deleteFirst.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: 'Add rule' })).toHaveFocus();
+  });
 });

@@ -43,6 +43,7 @@ import type {
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { POLICY_COLUMN_ACTIONS } from '../lib/policyJson';
+import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
   actionSupportsKeyName,
   applyRuleActionChange,
@@ -552,6 +553,7 @@ export function TransformPresetDrawer({
   const presetSelectRef = useRef<HTMLSelectElement | null>(null);
   const savePresetButtonRef = useRef<HTMLButtonElement | null>(null);
   const editPresetButtonRef = useRef<HTMLButtonElement | null>(null);
+  const addPathRuleButtonRef = useRef<HTMLButtonElement | null>(null);
   const presetSelectId = useId();
   const actionSelectId = useId();
   const keyInputId = useId();
@@ -946,7 +948,14 @@ export function TransformPresetDrawer({
         });
         onUpdateColumn({ preset_id: created.id });
       }
+      const savedMode = presetFormMode;
       setPresetFormMode(null);
+      const target =
+        (savedMode === 'edit' ? editPresetButtonRef.current : null) ??
+        presetSelectRef.current ??
+        savePresetButtonRef.current ??
+        closeButtonRef.current;
+      target?.focus();
     } catch (err: unknown) {
       setPresetError(errorMessage(err));
     }
@@ -981,6 +990,14 @@ export function TransformPresetDrawer({
         ? defaultPathRulesForAction(columnRule.action as 'json_mask' | 'xml_mask')
         : [];
   const currentParseErrorFallback: ParseErrorFallback = params?.on_parse_error ?? 'null';
+
+  const { armRemovalFocus: armPathRuleRemovalFocus, getItemRef: getPathRuleDeleteBtnRef } =
+    useListRemovalFocus({
+      itemCount: currentPathRules.length,
+      fallbackRef: addPathRuleButtonRef,
+      fallbackRefs: [closeButtonRef],
+      fallbackToMainContent: false,
+    });
 
   const updateSemiStructuredParams = (
     nextRules: PathRuleParam[],
@@ -1037,6 +1054,7 @@ export function TransformPresetDrawer({
 
   const handleDeletePathRule = (index: number) => {
     if (currentPathRules.length <= 1) return;
+    armPathRuleRemovalFocus(index);
     const next = currentPathRules.filter((_, i) => i !== index);
     updateSemiStructuredParams(next);
   };
@@ -1872,6 +1890,7 @@ export function TransformPresetDrawer({
               </div>
               {editable && (
                 <OutlinedButton
+                  ref={addPathRuleButtonRef}
                   type="button"
                   data-testid="add-path-rule-button"
                   onClick={handleAddPathRule}
@@ -1936,6 +1955,7 @@ export function TransformPresetDrawer({
                           <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                         <button
+                          ref={getPathRuleDeleteBtnRef(idx)}
                           type="button"
                           aria-label={`Delete path rule ${idx + 1}`}
                           disabled={currentPathRules.length <= 1}

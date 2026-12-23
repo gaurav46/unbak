@@ -2057,4 +2057,73 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       }),
     ).toBeInTheDocument();
   });
+
+  it('restores focus to filter controls on quick-filter actions and to the audit heading when closing a drawer whose row trigger detached', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    const auditSection = await screen.findByRole('region', {
+      name: /post-quantum signed audit log/i,
+    });
+    const firstRow = await within(auditSection).findByRole('button', {
+      name: /policy\.version\.approve/i,
+    });
+
+    // 1. Filter by actor closes drawer and focuses the Actor filter control.
+    await user.click(firstRow);
+    const drawer1 = await within(auditSection).findByTestId('audit-event-detail-drawer');
+    const filterByActorBtn = within(drawer1).getByRole('button', { name: /filter by actor/i });
+    filterByActorBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(within(auditSection).queryByTestId('audit-event-detail-drawer')).not.toBeInTheDocument();
+    expect(within(auditSection).getByLabelText(/^actor$/i)).toHaveFocus();
+
+    // Reset filters and open the drawer again.
+    await user.click(within(auditSection).getByRole('button', { name: /reset filters/i }));
+    const rowAfterReset = await within(auditSection).findByRole('button', {
+      name: /policy\.version\.approve/i,
+    });
+
+    // 2. Filter by resource closes drawer and focuses the Resource filter control.
+    await user.click(rowAfterReset);
+    const drawer2 = await within(auditSection).findByTestId('audit-event-detail-drawer');
+    const filterByResourceBtn = within(drawer2).getByRole('button', {
+      name: /filter by resource/i,
+    });
+    filterByResourceBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(within(auditSection).queryByTestId('audit-event-detail-drawer')).not.toBeInTheDocument();
+    expect(within(auditSection).getByLabelText(/^resource$/i)).toHaveFocus();
+
+    // 3. Closing the detail drawer after its virtualized row trigger detaches restores focus to the audit heading.
+    await user.click(within(auditSection).getByRole('button', { name: /reset filters/i }));
+    const rowToDetach = await within(auditSection).findByRole('button', {
+      name: /policy\.version\.approve/i,
+    });
+    await user.click(rowToDetach);
+    const drawer3 = await within(auditSection).findByTestId('audit-event-detail-drawer');
+
+    // Simulate the virtualizer unmounting the original trigger row during scroll.
+    const origIsConnected = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected');
+    Object.defineProperty(rowToDetach, 'isConnected', { configurable: true, value: false });
+    try {
+      const closeBtn = within(drawer3).getByRole('button', { name: /close audit event details/i });
+      closeBtn.focus();
+      await user.keyboard('{Enter}');
+      expect(
+        within(auditSection).queryByTestId('audit-event-detail-drawer'),
+      ).not.toBeInTheDocument();
+      const auditHeading = within(auditSection).getByRole('heading', {
+        name: /tamper-evident audit log/i,
+      });
+      expect(auditHeading).toHaveFocus();
+      expect(document.activeElement).not.toBe(document.body);
+    } finally {
+      if (origIsConnected) {
+        Object.defineProperty(rowToDetach, 'isConnected', origIsConnected);
+      } else {
+        delete (rowToDetach as unknown as Record<string, unknown>).isConnected;
+      }
+    }
+  });
 });
