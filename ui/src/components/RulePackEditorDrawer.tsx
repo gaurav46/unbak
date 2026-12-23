@@ -335,7 +335,7 @@ function RulePackEditorDrawerContent({
       preventClose={saving}
       backdropClassName="fixed inset-0 z-50 flex justify-end bg-scrim/40 dark:bg-scrim/60"
       className="flex h-full w-full max-w-[460px] flex-col border-l border-outline bg-white shadow-2xl"
-    >
+      header={
       <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-6 py-4">
         <div className="min-w-0">
           <h2 id={titleId} className="text-base font-bold text-slate-900">
@@ -357,9 +357,35 @@ function RulePackEditorDrawerContent({
           <X className="h-4 w-4" aria-hidden="true" />
         </button>
       </div>
+      }
+      formProps={{ noValidate: true, onSubmit: handleSubmit }}
+      bodyClassName="space-y-5 px-6 py-5"
+      footer={
+        <div className="border-t border-slate-200 bg-slate-50/70 px-6 py-4 space-y-3">
+          <FormErrorSummary error={displayError} />
+          <div className="flex items-center justify-end gap-2">
+            <OutlinedButton
+              type="button"
+              onClick={onClose}
+              disabled={saving}
+              className="rounded-lg px-4 py-2 text-sm font-semibold"
+            >
+              Cancel
+            </OutlinedButton>
+            <ActionButton
+              type="submit"
+              tone="primary"
+              pending={saving}
+              pendingLabel="Saving…"
+              className="rounded-lg px-4 py-2 text-sm font-semibold shadow-xs"
+            >
+              {mode === 'create' ? 'Create Rule Pack' : 'Save Rule Pack'}
+            </ActionButton>
+          </div>
+        </div>
+      }
+    >
 
-      <form noValidate onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
-        <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5">
           <div className="space-y-3.5">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <FormField
@@ -708,31 +734,6 @@ function RulePackEditorDrawerContent({
               })}
             </div>
           </div>
-        </div>
-
-        <div className="border-t border-slate-200 bg-slate-50/70 px-6 py-4 space-y-3">
-          <FormErrorSummary error={displayError} />
-          <div className="flex items-center justify-end gap-2">
-            <OutlinedButton
-              type="button"
-              onClick={onClose}
-              disabled={saving}
-              className="rounded-lg px-4 py-2 text-sm font-semibold"
-            >
-              Cancel
-            </OutlinedButton>
-            <ActionButton
-              type="submit"
-              tone="primary"
-              pending={saving}
-              pendingLabel="Saving…"
-              className="rounded-lg px-4 py-2 text-sm font-semibold shadow-xs"
-            >
-              {mode === 'create' ? 'Create Rule Pack' : 'Save Rule Pack'}
-            </ActionButton>
-          </div>
-        </div>
-      </form>
     </ModalDialog>
   );
 }

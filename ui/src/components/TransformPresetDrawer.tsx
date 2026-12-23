@@ -457,11 +457,11 @@ export function TransformPresetDrawer({
       initialFocusRef={closeButtonRef}
       returnFocusRef={returnFocusRef}
       preventClose={Boolean(presetFormMode) || effectiveConfirmingDelete}
+      dialogTestId="transform-preset-drawer"
       backdropClassName="fixed inset-0 z-50 flex justify-end bg-slate-900/25"
       className="flex h-full w-full max-w-[360px] flex-col border-l border-slate-200 bg-white shadow-2xl"
-    >
-      <div data-testid="transform-preset-drawer" className="flex min-h-0 flex-1 flex-col">
-        {/* Header */}
+      header={
+
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
           <div className="min-w-0">
             <p
@@ -491,9 +491,103 @@ export function TransformPresetDrawer({
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
+      }
+      bodyClassName="space-y-4 px-5 py-4"
+      footer={
+        canPreview ? (
+          <div
+            data-testid="transform-preset-live-preview"
+            className="border-t border-slate-200 bg-slate-50 px-5 py-4"
+          >
+            <div className="rounded-lg border border-slate-200 bg-white p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                  Live preview
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <span
+                    role="status"
+                    aria-live="polite"
+                    aria-atomic="true"
+                    data-testid="transform-preset-preview-status"
+                    className="sr-only"
+                  >
+                    {previewStatusMessage}
+                  </span>
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      isPreviewLoading
+                        ? 'bg-amber-400 animate-pulse'
+                        : previewError
+                          ? 'bg-rose-500'
+                          : 'bg-emerald-500'
+                    }`}
+                    aria-hidden="true"
+                  />
+                </div>
+              </div>
 
-        {/* Scrollable Body */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+              {previewError ? (
+                <p role="alert" className="text-xs text-rose-700">
+                  {errorMessage(previewError)}
+                </p>
+              ) : previewColumnResult ? (
+                <div className="space-y-1.5">
+                  {previewColumnResult.samples.slice(0, 3).map((pair, idx) => (
+                    <div
+                      key={`${pair.input}-${idx}`}
+                      className="flex items-center justify-between gap-2 font-mono text-xs text-slate-700"
+                    >
+                      <span className="truncate" title={pair.input}>
+                        {pair.input}
+                      </span>
+                      <span className="shrink-0 text-slate-400" aria-hidden="true">
+                        →
+                      </span>
+                      <span
+                        className="truncate font-semibold text-indigo-800"
+                        title={pair.output ?? 'NULL'}
+                      >
+                        {previewColumnResult.dropped
+                          ? 'dropped'
+                          : pair.output === null
+                            ? 'NULL'
+                            : pair.output}
+                      </span>
+                    </div>
+                  ))}
+                  {previewColumnResult.warnings.length > 0 && (
+                    <section
+                      aria-label="Policy validation warnings"
+                      data-testid="transform-preset-preview-warnings"
+                      className="mt-2 space-y-1.5 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900"
+                    >
+                      <div className="flex items-center gap-1.5 font-semibold text-amber-900">
+                        <AlertTriangle
+                          className="h-3.5 w-3.5 shrink-0 text-amber-700"
+                          aria-hidden="true"
+                        />
+                        <span>Policy validation warnings</span>
+                      </div>
+                      <ul className="list-disc space-y-1 pl-4 leading-relaxed">
+                        {previewColumnResult.warnings.map((warning, idx) => (
+                          <li key={`${idx}-${warning}`}>{warning}</li>
+                        ))}
+                      </ul>
+                    </section>
+                  )}
+                </div>
+              ) : (
+                <LoadingStatus as="p" className="text-xs text-slate-500">
+                  Loading sample preview…
+                </LoadingStatus>
+              )}
+            </div>
+          </div>
+        ) : undefined
+      }
+    >
+
           {/* Workspace Preset */}
           <div className="space-y-1.5">
             <label htmlFor={presetSelectId} className="block text-xs font-medium text-slate-700">
@@ -1104,101 +1198,6 @@ export function TransformPresetDrawer({
               <code className="font-mono font-semibold text-slate-800">{columnRule.action}</code>.
             </p>
           )}
-        </div>
-
-        {/* Live Preview Card */}
-        {canPreview && (
-          <div
-            data-testid="transform-preset-live-preview"
-            className="border-t border-slate-200 bg-slate-50 px-5 py-4"
-          >
-            <div className="rounded-lg border border-slate-200 bg-white p-3">
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600">
-                  Live preview
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <span
-                    role="status"
-                    aria-live="polite"
-                    aria-atomic="true"
-                    data-testid="transform-preset-preview-status"
-                    className="sr-only"
-                  >
-                    {previewStatusMessage}
-                  </span>
-                  <span
-                    className={`h-2 w-2 rounded-full ${
-                      isPreviewLoading
-                        ? 'bg-amber-400 animate-pulse'
-                        : previewError
-                          ? 'bg-rose-500'
-                          : 'bg-emerald-500'
-                    }`}
-                    aria-hidden="true"
-                  />
-                </div>
-              </div>
-
-              {previewError ? (
-                <p role="alert" className="text-xs text-rose-700">
-                  {errorMessage(previewError)}
-                </p>
-              ) : previewColumnResult ? (
-                <div className="space-y-1.5">
-                  {previewColumnResult.samples.slice(0, 3).map((pair, idx) => (
-                    <div
-                      key={`${pair.input}-${idx}`}
-                      className="flex items-center justify-between gap-2 font-mono text-xs text-slate-700"
-                    >
-                      <span className="truncate" title={pair.input}>
-                        {pair.input}
-                      </span>
-                      <span className="shrink-0 text-slate-400" aria-hidden="true">
-                        →
-                      </span>
-                      <span
-                        className="truncate font-semibold text-indigo-800"
-                        title={pair.output ?? 'NULL'}
-                      >
-                        {previewColumnResult.dropped
-                          ? 'dropped'
-                          : pair.output === null
-                            ? 'NULL'
-                            : pair.output}
-                      </span>
-                    </div>
-                  ))}
-                  {previewColumnResult.warnings.length > 0 && (
-                    <section
-                      aria-label="Policy validation warnings"
-                      data-testid="transform-preset-preview-warnings"
-                      className="mt-2 space-y-1.5 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900"
-                    >
-                      <div className="flex items-center gap-1.5 font-semibold text-amber-900">
-                        <AlertTriangle
-                          className="h-3.5 w-3.5 shrink-0 text-amber-700"
-                          aria-hidden="true"
-                        />
-                        <span>Policy validation warnings</span>
-                      </div>
-                      <ul className="list-disc space-y-1 pl-4 leading-relaxed">
-                        {previewColumnResult.warnings.map((warning, idx) => (
-                          <li key={`${idx}-${warning}`}>{warning}</li>
-                        ))}
-                      </ul>
-                    </section>
-                  )}
-                </div>
-              ) : (
-                <LoadingStatus as="p" className="text-xs text-slate-500">
-                  Loading sample preview…
-                </LoadingStatus>
-              )}
-            </div>
-          </div>
-        )}
-      </div>
     </ModalDialog>
   );
 }
