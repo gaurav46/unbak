@@ -33,7 +33,9 @@ use source_mssql_bak::lob::{
     BLOB_FRAGMENT_HEADER_SIZE, COMPLEX_PTR_ROW_OVERFLOW, DEFAULT_MAX_LOB_BYTES,
     LOB_CHILD_LINK_SIZE, LobAddress, LobPageStore, ROW_OVERFLOW_POINTER_SIZE,
 };
-use source_mssql_bak::record_cd::{CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, parse_cd_record};
+use source_mssql_bak::record_cd::{
+    CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, CdRecordScratch, parse_cd_record_into,
+};
 use source_mssql_bak::{MssqlBakConfig, MssqlBakSource, PAGE_SIZE, PageLsn, PhysicalColumn};
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
@@ -274,7 +276,9 @@ fn cd_row_compression_decodes_all_types_and_enforces_zero_unselected_lob_fetches
     let bit_mask = [
         false, false, true, false, false, false, false, false, false, false,
     ];
-    let parsed_cd = parse_cd_record(&rec, &bit_mask, 1, 50, 0).expect("parse CD");
+    let mut cd_scratch = CdRecordScratch::new();
+    let parsed_cd =
+        parse_cd_record_into(&rec, &bit_mask, 1, 50, 0, None, &mut cd_scratch).expect("parse CD");
 
     let mk = |name: &str, ord: usize, xtype: u8, sql: &str, lt: LogicalType, max_len: i16| {
         PhysicalColumn {
@@ -325,7 +329,7 @@ fn cd_row_compression_decodes_all_types_and_enforces_zero_unselected_lob_fetches
     let mut sub_builder =
         ProjectedBatchBuilder::new(sub_schema, &[cols[0].clone(), cols[6].clone()]).expect("b");
     sub_builder
-        .append_cd_record_with_lob(&parsed_cd, Some(&lob_store), DEFAULT_MAX_LOB_BYTES, None)
+        .append_cd_record_ref_with_lob(parsed_cd, Some(&lob_store), DEFAULT_MAX_LOB_BYTES, None)
         .expect("append sub");
     assert_eq!(lob_store.fetch_count(), 0);
     let sub_batch = sub_builder.finish_batch().expect("finish sub");
@@ -340,7 +344,7 @@ fn cd_row_compression_decodes_all_types_and_enforces_zero_unselected_lob_fetches
     let full_schema = Arc::new(Schema::new(full_fields));
     let mut full_builder = ProjectedBatchBuilder::new(full_schema, &cols).expect("full b");
     full_builder
-        .append_cd_record_with_lob(&parsed_cd, Some(&lob_store), DEFAULT_MAX_LOB_BYTES, None)
+        .append_cd_record_ref_with_lob(parsed_cd, Some(&lob_store), DEFAULT_MAX_LOB_BYTES, None)
         .expect("append full");
     assert_eq!(lob_store.fetch_count(), 3); // root + 2 leaf chunks
     let batch = full_builder.finish_batch().expect("finish full");

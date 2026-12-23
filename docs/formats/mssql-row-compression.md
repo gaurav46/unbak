@@ -77,8 +77,8 @@ Status A byte (`+0`). In contrast, `ROW`-compressed (Column Descriptor / `CD`) r
 
 ## 4. Mandatory Projection Pushdown (ADR 0006)
 
-`parse_cd_record` (`crates/source-mssql-bak/src/record_cd.rs`) makes a single pass over the 4-bit CD
+`parse_cd_record_into` (`crates/source-mssql-bak/src/record_cd.rs`) makes a single pass over the 4-bit CD
 nibble array during header parsing to precompute `col_offsets` (each column's Short Data Region byte
-offset or Long Data Region index), so `ParsedCdRecord::column_value(col_idx)` performs **O(1)**
+offset or Long Data Region index), so `ParsedCdRecordRef::column_value(col_idx)` performs **O(1)**
 lookups for projected columns. Unselected columns are never decoded, and unselected `0xA` complex
 pointers never trigger `LobPageStore` lookups.

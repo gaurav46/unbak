@@ -438,4 +438,440 @@ describe('TransformPresetDrawer', () => {
     expect(moveCall?.transform_params?.path_rules?.[0]?.path).toBe('$.patient.dob');
     expect(moveCall?.transform_params?.path_rules?.[1]?.path).toBe('$.patient.ssn');
   });
+
+  function renderStatefulDrawer({
+    initialColumnRule,
+    initialPresets = SAMPLE_PRESETS,
+    canPreview = false,
+  }: {
+    initialColumnRule: PolicyColumnRule;
+    initialPresets?: TransformPresetRecord[];
+    canPreview?: boolean;
+  }) {
+    const onUpdateSpy = vi.fn();
+
+    function StatefulHarness() {
+      const [open, setOpen] = useState(true);
+      const [columnRule, setColumnRule] = useState<PolicyColumnRule>(initialColumnRule);
+      const [presets, setPresets] = useState<TransformPresetRecord[]>(initialPresets);
+
+      return (
+        <div>
+          <button type="button" onClick={() => setOpen(true)}>
+            Open drawer trigger
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              setColumnRule({
+                column: 'other_amount',
+                action: 'cast',
+                classification: 'phi.quasi',
+                transform_params: { target_type: { decimal: { precision: 12, scale: 3 } } },
+              })
+            }
+          >
+            Switch column
+          </button>
+          <button type="button" onClick={() => setPresets((prev) => prev.slice(0, 1))}>
+            Trim presets
+          </button>
+          {open && (
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="lower-env"
+              tableRule={{ ...SAMPLE_TABLE_RULE, columns: [columnRule] }}
+              columnRule={columnRule}
+              presets={presets}
+              editable
+              canAuthor
+              canPreview={canPreview}
+              onUpdateColumn={(patch) => {
+                onUpdateSpy(patch);
+                setColumnRule((prev) => ({ ...prev, ...patch }));
+              }}
+              onClose={() => setOpen(false)}
+            />
+          )}
+        </div>
+      );
+    }
+
+    const queryClient = createQueryClient();
+    const session = issueMockSession('casey.admin');
+    return {
+      onUpdateSpy,
+      ...render(
+        <QueryClientProvider client={queryClient}>
+          <SessionProvider initialSession={session}>
+            <StatefulHarness />
+          </SessionProvider>
+        </QueryClientProvider>,
+      ),
+    };
+  }
+
+  it('preserves empty and partial drafts for Bucket width, Precision, Scale, and Byte length and validates on blur', async () => {
+    const user = userEvent.setup();
+
+    // 1. Bucket width
+    const { unmount: unmountBucket } = renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'age',
+        action: 'generalize',
+        classification: 'phi.quasi',
+        transform_params: { mode: { bucket: 10 } },
+      },
+    });
+
+    const bucketInput = screen.getByRole('spinbutton', { name: 'Bucket width' });
+    expect(bucketInput).toHaveValue(10);
+
+    await user.clear(bucketInput);
+    expect(bucketInput).toHaveValue(null);
+
+    // Out-of-range (< 2) stays as draft while typing, then clamps to 2 on blur.
+    await user.type(bucketInput, '1');
+    expect(bucketInput).toHaveValue(1);
+    fireEvent.blur(bucketInput);
+    expect(bucketInput).toHaveValue(2);
+
+    // Clearing and blurring reverts to the last committed value (2).
+    await user.clear(bucketInput);
+    expect(bucketInput).toHaveValue(null);
+    fireEvent.blur(bucketInput);
+    expect(bucketInput).toHaveValue(2);
+
+    // Valid integer commits immediately.
+    await user.clear(bucketInput);
+    await user.type(bucketInput, '25');
+    expect(bucketInput).toHaveValue(25);
+    fireEvent.blur(bucketInput);
+    expect(bucketInput).toHaveValue(25);
+
+    unmountBucket();
+
+    // 2. Precision and Scale (including scale clamping when Precision is lowered)
+    const { unmount: unmountDecimal } = renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'balance',
+        action: 'cast',
+        classification: 'phi.quasi',
+        transform_params: { target_type: { decimal: { precision: 18, scale: 4 } } },
+      },
+    });
+
+    const precisionInput = screen.getByRole('spinbutton', { name: 'Precision' });
+    const scaleInput = screen.getByRole('spinbutton', { name: 'Scale' });
+    expect(precisionInput).toHaveValue(18);
+    expect(scaleInput).toHaveValue(4);
+
+    // Clearing Precision does not snap back to 18.
+    await user.clear(precisionInput);
+    expect(precisionInput).toHaveValue(null);
+
+    // Typing out-of-range precision (> 38) clamps to 38 on blur.
+    await user.type(precisionInput, '50');
+    expect(precisionInput).toHaveValue(50);
+    fireEvent.blur(precisionInput);
+    expect(precisionInput).toHaveValue(38);
+
+    // Lowering Precision below current Scale (4 -> 2) clamps Scale to 2.
+    await user.clear(precisionInput);
+    await user.type(precisionInput, '2');
+    expect(precisionInput).toHaveValue(2);
+    expect(scaleInput).toHaveValue(2);
+
+    // Clearing Scale does not snap back to 0, and blurring reverts to 2.
+    await user.clear(scaleInput);
+    expect(scaleInput).toHaveValue(null);
+    fireEvent.blur(scaleInput);
+    expect(scaleInput).toHaveValue(2);
+
+    // Typing Scale > Precision clamps to Precision on blur.
+    await user.clear(scaleInput);
+    await user.type(scaleInput, '9');
+    expect(scaleInput).toHaveValue(9);
+    fireEvent.blur(scaleInput);
+    expect(scaleInput).toHaveValue(2);
+
+    unmountDecimal();
+
+    // 3. Byte length
+    renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'digest',
+        action: 'cast',
+        classification: 'public',
+        transform_params: { target_type: { fixed_size_binary: 16 } },
+      },
+    });
+
+    const byteLenInput = screen.getByRole('spinbutton', { name: 'Byte length' });
+    expect(byteLenInput).toHaveValue(16);
+
+    await user.clear(byteLenInput);
+    expect(byteLenInput).toHaveValue(null);
+
+    await user.type(byteLenInput, '0');
+    expect(byteLenInput).toHaveValue(0);
+    fireEvent.blur(byteLenInput);
+    expect(byteLenInput).toHaveValue(1);
+
+    await user.clear(byteLenInput);
+    fireEvent.blur(byteLenInput);
+    expect(byteLenInput).toHaveValue(1);
+
+    await user.clear(byteLenInput);
+    await user.type(byteLenInput, '32');
+    expect(byteLenInput).toHaveValue(32);
+  });
+
+  it('resets numeric drafts when switching presets or columns and normalizes pending drafts before preset submit', async () => {
+    const user = userEvent.setup();
+    let capturedCreateBody: {
+      name: string;
+      description?: string;
+      action: string;
+      key_name?: string | null;
+      transform_params?: unknown;
+    } | null = null;
+    server.use(
+      http.post(`${API_BASE}/transform-presets`, async ({ request }) => {
+        capturedCreateBody = (await request.json()) as {
+          name: string;
+          description?: string;
+          action: string;
+          key_name?: string | null;
+          transform_params?: unknown;
+        };
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-0000-0000-000000000499',
+            name: capturedCreateBody.name,
+            description: capturedCreateBody.description ?? '',
+            action: capturedCreateBody.action,
+            key_name: capturedCreateBody.key_name ?? null,
+            transform_params: capturedCreateBody.transform_params ?? null,
+            built_in: false,
+            created_by: 'casey.admin',
+            created_at: '2026-04-01T00:00:00Z',
+            updated_at: '2026-04-01T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    const decimalPreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000401',
+      name: 'Clinical Decimal (10, 2)',
+      description: 'Standard decimal precision',
+      action: 'cast',
+      key_name: null,
+      transform_params: { target_type: { decimal: { precision: 10, scale: 2 } } },
+      built_in: false,
+      created_by: 'casey.admin',
+      created_at: '2026-04-01T00:00:00Z',
+      updated_at: '2026-04-01T00:00:00Z',
+    };
+
+    renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'balance',
+        action: 'cast',
+        classification: 'phi.quasi',
+        transform_params: { target_type: { decimal: { precision: 18, scale: 2 } } },
+      },
+      initialPresets: [...SAMPLE_PRESETS, decimalPreset],
+    });
+
+    const precisionInput = screen.getByRole('spinbutton', { name: 'Precision' });
+    await user.clear(precisionInput);
+    expect(precisionInput).toHaveValue(null);
+
+    // Switching preset resets the empty draft to the preset's precision (10).
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Workspace preset' }),
+      decimalPreset.id,
+    );
+    expect(precisionInput).toHaveValue(10);
+
+    // Open save form, type an out-of-range precision draft without blurring, and submit the form.
+    await user.click(screen.getByRole('button', { name: /save as preset/i }));
+    const saveForm = screen.getByTestId('preset-save-form');
+    await user.type(within(saveForm).getByRole('textbox', { name: 'Preset name' }), 'Clamped Dec');
+    fireEvent.change(precisionInput, { target: { value: '99' } });
+    expect(precisionInput).toHaveValue(99);
+    fireEvent.submit(saveForm);
+
+    await waitFor(() => {
+      expect(capturedCreateBody).not.toBeNull();
+    });
+    expect(capturedCreateBody).toMatchObject({
+      name: 'Clamped Dec',
+      action: 'cast',
+      transform_params: { target_type: { decimal: { precision: 38, scale: 2 } } },
+    });
+    expect(precisionInput).toHaveValue(38);
+
+    // Switching to another column resets an active numeric draft so stale text never carries over.
+    await user.clear(precisionInput);
+    expect(precisionInput).toHaveValue(null);
+    fireEvent.click(screen.getByRole('button', { name: /switch column/i }));
+    expect(screen.getByRole('spinbutton', { name: 'Precision' })).toHaveValue(12);
+    expect(screen.getByRole('spinbutton', { name: 'Scale' })).toHaveValue(3);
+  });
+
+  it('requires InlineConfirmAction confirmation for custom preset deletion, supports Escape and focus restoration, and preserves focus recovery on API errors', async () => {
+    const user = userEvent.setup();
+    const deleteSpy = vi.fn();
+    let shouldFailDelete = false;
+
+    const customPreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000402',
+      name: 'Clinical Decimal (18, 2)',
+      description: 'Workspace decimal cast',
+      action: 'cast',
+      key_name: null,
+      transform_params: { target_type: { decimal: { precision: 18, scale: 2 } } },
+      built_in: false,
+      created_by: 'casey.admin',
+      created_at: '2026-04-01T00:00:00Z',
+      updated_at: '2026-04-01T00:00:00Z',
+    };
+
+    server.use(
+      http.delete(`${API_BASE}/transform-presets/:id`, ({ params }) => {
+        deleteSpy(params.id);
+        if (shouldFailDelete) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'Preset deletion failed on server' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json({ deleted: true });
+      }),
+    );
+
+    renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'balance',
+        action: 'cast',
+        classification: 'phi.quasi',
+        preset_id: customPreset.id,
+        transform_params: { target_type: { decimal: { precision: 18, scale: 2 } } },
+      },
+      initialPresets: [...SAMPLE_PRESETS, customPreset],
+    });
+
+    const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
+    const presetSelect = within(dialog).getByRole('combobox', { name: 'Workspace preset' });
+    const deleteTrigger = within(dialog).getByRole('button', { name: /^delete$/i });
+    const editButton = within(dialog).getByRole('button', {
+      name: /edit preset clinical decimal \(18, 2\)/i,
+    });
+
+    // Clicking Delete opens inline confirmation without invoking DELETE.
+    await user.click(deleteTrigger);
+    expect(deleteSpy).not.toHaveBeenCalled();
+    expect(editButton).toBeDisabled();
+
+    const confirmGroup = within(dialog).getByRole('group', {
+      name: /confirm delete preset clinical decimal \(18, 2\)/i,
+    });
+    expect(confirmGroup).toHaveTextContent(/removes preset across workspace/i);
+    const cancelBtn = within(confirmGroup).getByRole('button', { name: /^cancel$/i });
+    expect(cancelBtn).toHaveFocus();
+
+    // Backdrop click must NOT close the drawer while confirmation is open.
+    fireEvent.mouseDown(dialog.parentElement!);
+    expect(screen.getByRole('dialog', { name: /transform & preset/i })).toBeInTheDocument();
+
+    // First Escape dismisses only the delete confirmation and restores focus to Delete.
+    await user.keyboard('{Escape}');
+    expect(
+      within(dialog).queryByRole('group', {
+        name: /confirm delete preset clinical decimal \(18, 2\)/i,
+      }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: /transform & preset/i })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: /^delete$/i })).toHaveFocus();
+
+    // API failure displays role="alert", keeps confirmation open, and Cancel restores focus to Delete.
+    shouldFailDelete = true;
+    await user.click(within(dialog).getByRole('button', { name: /^delete$/i }));
+    await user.click(within(dialog).getByRole('button', { name: /confirm delete/i }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      /preset deletion failed on server/i,
+    );
+    expect(deleteSpy).toHaveBeenCalledTimes(1);
+    const cancelAfterError = within(dialog).getByRole('button', { name: /^cancel$/i });
+    await user.click(cancelAfterError);
+    expect(within(dialog).getByRole('button', { name: /^delete$/i })).toHaveFocus();
+
+    // Confirming delete succeeds, clears preset_id, and restores focus to the preset select.
+    shouldFailDelete = false;
+    await user.click(within(dialog).getByRole('button', { name: /^delete$/i }));
+    await user.click(within(dialog).getByRole('button', { name: /confirm delete/i }));
+    await waitFor(() => {
+      expect(deleteSpy).toHaveBeenCalledTimes(2);
+      expect(presetSelect).toHaveValue('');
+    });
+    expect(presetSelect).toHaveFocus();
+  });
+
+  it('renders every live preview warning in a Policy validation warnings list', async () => {
+    const warnings = [
+      'Lower-env policy requires explicit rounding review for decimal casts on quasi-identifiers.',
+      'Column precision differs from catalog metadata (decimal 10,2); verify truncation risk.',
+    ] as const;
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, () =>
+        HttpResponse.json({
+          policy_id: POLICY_CLINICAL,
+          snapshot_id: SNAP_CLINICAL_FULL,
+          environment: 'lower-env',
+          audit_entry_id: null,
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          columns: [
+            {
+              column: 'balance',
+              logical_type: 'decimal(10, 2)',
+              classification: 'phi.quasi',
+              action: 'cast',
+              key_name: null,
+              dropped: false,
+              sample_source: 'synthetic',
+              samples: [
+                { input: '142.50', output: '142.50' },
+                { input: '89.95', output: '89.95' },
+              ],
+              warnings,
+            },
+          ],
+        }),
+      ),
+    );
+
+    renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'balance',
+        action: 'cast',
+        classification: 'phi.quasi',
+        transform_params: { target_type: { decimal: { precision: 18, scale: 2 } } },
+      },
+      canPreview: true,
+    });
+
+    const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
+    const warningsSection = await within(dialog).findByTestId('transform-preset-preview-warnings');
+    expect(warningsSection).toHaveAccessibleName('Policy validation warnings');
+    const items = within(warningsSection).getAllByRole('listitem');
+    expect(items).toHaveLength(2);
+    expect(items[0]).toHaveTextContent(warnings[0]);
+    expect(items[1]).toHaveTextContent(warnings[1]);
+  });
 });

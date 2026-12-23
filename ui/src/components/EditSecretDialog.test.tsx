@@ -1,0 +1,295 @@
+import { useState } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { API_BASE } from '../api/client';
+import type { SecretRef } from '../api/types';
+import * as secretEnvelope from '../lib/secretEnvelope';
+import { server } from '../mocks/server';
+import { EditSecretDialog } from './EditSecretDialog';
+
+const BACKUP_CERT_SECRET: SecretRef = {
+  id: 'sec-backup-cert-1',
+  name: 'tde-backup-cert',
+  purpose: 'backup_cert',
+  kek_id: 'kek-primary-2026',
+  algorithm: 'AES-256-GCM',
+  version: 1,
+  created_by: 'u-admin',
+  created_at: '2026-01-10T00:00:00Z',
+  rotated_at: null,
+  used_by: [
+    {
+      resource_kind: 'connection',
+      resource_id: 'conn-mssql-1',
+      resource_name: 'mssql-clinical-prod',
+    },
+  ],
+};
+
+const CONNECTION_CRED_SECRET: SecretRef = {
+  id: 'sec-conn-cred-1',
+  name: 's3-clinical-backups-cred',
+  purpose: 'connection_credential',
+  kek_id: 'kek-primary-2026',
+  algorithm: 'AES-256-GCM',
+  version: 1,
+  created_by: 'u-admin',
+  created_at: '2026-01-10T00:00:00Z',
+  rotated_at: null,
+  used_by: [],
+};
+
+function EditSecretHarness({
+  initialSecret,
+  onUpdated,
+}: {
+  initialSecret: SecretRef;
+  onUpdated?: (secret: SecretRef, valueUpdated: boolean) => void;
+}) {
+  const [activeSecret, setActiveSecret] = useState<SecretRef | null>(initialSecret);
+  const [queryClient] = useState(
+    () =>
+      new QueryClient({
+        defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      }),
+  );
+
+  return (
+    <QueryClientProvider client={queryClient}>
+      <button type="button" onClick={() => setActiveSecret(initialSecret)}>
+        Reopen Edit Modal
+      </button>
+      <EditSecretDialog
+        secret={activeSecret}
+        onClose={() => setActiveSecret(null)}
+        onUpdated={(updated, valueUpdated) => {
+          onUpdated?.(updated, valueUpdated);
+          setActiveSecret(null);
+        }}
+      />
+    </QueryClientProvider>
+  );
+}
+
+describe('EditSecretDialog', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('renders a multi-line monospace textarea for backup_cert and preserves PEM newlines through encryption', async () => {
+    const user = userEvent.setup();
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpdate');
+    const onUpdated = vi.fn();
+
+    server.use(
+      http.patch(`${API_BASE}/keys/:id`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedBodies.push(body);
+        return HttpResponse.json({
+          ...BACKUP_CERT_SECRET,
+          version: 2,
+          rotated_at: new Date().toISOString(),
+        });
+      }),
+    );
+
+    render(<EditSecretHarness initialSecret={BACKUP_CERT_SECRET} onUpdated={onUpdated} />);
+    const dialog = screen.getByRole('dialog');
+
+    const certArea = within(dialog).getByLabelText(/new secret value/i);
+    expect(certArea.tagName).toBe('TEXTAREA');
+    expect(certArea).toHaveAttribute('rows', '5');
+    expect(certArea).toHaveAttribute('spellcheck', 'false');
+    expect(
+      within(dialog).getByText(
+        /leave blank to keep the current certificate\. sealed in browser with ml-kem-768 before upload with line breaks preserved\./i,
+      ),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByLabelText(/update reason/i)).toHaveAttribute(
+      'placeholder',
+      'e.g. Annual TDE backup certificate rotation',
+    );
+
+    const multiLinePem =
+      '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----';
+    await user.click(certArea);
+    await user.paste(multiLinePem);
+    expect(certArea).toHaveValue(multiLinePem);
+    expect((certArea as HTMLTextAreaElement).value.split('\n')).toHaveLength(3);
+
+    await user.click(within(dialog).getByLabelText(/update reason/i));
+    await user.paste('Annual TDE backup certificate rotation');
+    await user.click(within(dialog).getByRole('button', { name: /save & encrypt/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    expect(sealSpy).toHaveBeenCalledTimes(1);
+    expect(sealSpy.mock.calls[0]?.[4]).toBe(multiLinePem);
+    expect(capturedBodies).toHaveLength(1);
+    expect(capturedBodies[0]?.pqc_encrypted_secret).toBeTruthy();
+    expect(capturedBodies[0]?.reason).toBe('Annual TDE backup certificate rotation');
+    expect(onUpdated).toHaveBeenCalledWith(expect.objectContaining({ version: 2 }), true);
+  });
+
+  it('accepts pasted PEM certificates with CRLF line breaks and leading/trailing blank lines', async () => {
+    const user = userEvent.setup();
+    const capturedBodies: Array<Record<string, unknown>> = [];
+
+    server.use(
+      http.patch(`${API_BASE}/keys/:id`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedBodies.push(body);
+        return HttpResponse.json({
+          ...BACKUP_CERT_SECRET,
+          version: 2,
+          rotated_at: new Date().toISOString(),
+        });
+      }),
+    );
+
+    render(<EditSecretHarness initialSecret={BACKUP_CERT_SECRET} />);
+    const dialog = screen.getByRole('dialog');
+
+    const crlfPem =
+      '\r\n\r\n-----BEGIN CERTIFICATE-----\r\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\r\n-----END CERTIFICATE-----\r\n';
+    const certArea = within(dialog).getByLabelText(/new secret value/i);
+    await user.click(certArea);
+    await user.paste(crlfPem);
+
+    await user.click(within(dialog).getByLabelText(/update reason/i));
+    await user.paste('Windows workstation certificate rotation');
+    await user.click(within(dialog).getByRole('button', { name: /save & encrypt/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(capturedBodies).toHaveLength(1);
+    expect(capturedBodies[0]?.pqc_encrypted_secret).toBeTruthy();
+  });
+
+  it('blocks single-line or malformed PEM input before sealing and shows an inline alert', async () => {
+    const user = userEvent.setup();
+    const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpdate');
+    const capturedBodies: Array<Record<string, unknown>> = [];
+
+    server.use(
+      http.patch(`${API_BASE}/keys/:id`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedBodies.push(body);
+        return HttpResponse.json(BACKUP_CERT_SECRET);
+      }),
+    );
+
+    render(<EditSecretHarness initialSecret={BACKUP_CERT_SECRET} />);
+    const dialog = screen.getByRole('dialog');
+    const certArea = within(dialog).getByLabelText(/new secret value/i);
+    const reasonInput = within(dialog).getByLabelText(/update reason/i);
+    const submitBtn = within(dialog).getByRole('button', { name: /save & encrypt/i });
+
+    await user.click(reasonInput);
+    await user.paste('Certificate rotation');
+
+    // 1. Single-line PEM (newlines stripped).
+    await user.click(certArea);
+    await user.paste(
+      '-----BEGIN CERTIFICATE-----MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A-----END CERTIFICATE-----',
+    );
+    await user.click(submitBtn);
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      /valid multi-line pem certificate/i,
+    );
+    expect(sealSpy).not.toHaveBeenCalled();
+    expect(capturedBodies).toHaveLength(0);
+
+    // 2. Truncated PEM missing -----END footer.
+    await user.clear(certArea);
+    await user.paste('-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A');
+    await user.click(submitBtn);
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      /valid multi-line pem certificate/i,
+    );
+    expect(sealSpy).not.toHaveBeenCalled();
+    expect(capturedBodies).toHaveLength(0);
+  });
+
+  it('allows metadata-only rename of a backup_cert when the textarea is left blank', async () => {
+    const user = userEvent.setup();
+    const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpdate');
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const onUpdated = vi.fn();
+
+    server.use(
+      http.patch(`${API_BASE}/keys/:id`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedBodies.push(body);
+        return HttpResponse.json({
+          ...BACKUP_CERT_SECRET,
+          name: typeof body.name === 'string' ? body.name : BACKUP_CERT_SECRET.name,
+        });
+      }),
+    );
+
+    render(<EditSecretHarness initialSecret={BACKUP_CERT_SECRET} onUpdated={onUpdated} />);
+    const dialog = screen.getByRole('dialog');
+
+    const nameInput = within(dialog).getByLabelText(/secret name/i);
+    await user.clear(nameInput);
+    await user.paste('tde-backup-cert-2026');
+    await user.click(within(dialog).getByLabelText(/update reason/i));
+    await user.paste('Standardize naming convention');
+    await user.click(within(dialog).getByRole('button', { name: /save & encrypt/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    expect(sealSpy).not.toHaveBeenCalled();
+    expect(capturedBodies).toHaveLength(1);
+    expect(capturedBodies[0]).toMatchObject({
+      name: 'tde-backup-cert-2026',
+      pqc_encrypted_secret: null,
+      reason: 'Standardize naming convention',
+    });
+    expect(onUpdated).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'tde-backup-cert-2026' }),
+      false,
+    );
+  });
+
+  it('clears secretValue when the modal is closed and reopened', async () => {
+    const user = userEvent.setup();
+    render(<EditSecretHarness initialSecret={BACKUP_CERT_SECRET} />);
+
+    const dialog = screen.getByRole('dialog');
+    const certArea = within(dialog).getByLabelText(/new secret value/i);
+    await user.click(certArea);
+    await user.paste('-----BEGIN CERTIFICATE-----\nDRAFT\n-----END CERTIFICATE-----');
+    expect(certArea).not.toHaveValue('');
+
+    await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /reopen edit modal/i }));
+    const reopenedDialog = screen.getByRole('dialog');
+    expect(within(reopenedDialog).getByLabelText(/new secret value/i)).toHaveValue('');
+  });
+
+  it('keeps a masked password input for connection_credential secrets', () => {
+    render(<EditSecretHarness initialSecret={CONNECTION_CRED_SECRET} />);
+    const dialog = screen.getByRole('dialog');
+
+    const secretInput = within(dialog).getByLabelText(/new secret value/i);
+    expect(secretInput.tagName).toBe('INPUT');
+    expect(secretInput).toHaveAttribute('type', 'password');
+    expect(within(dialog).getByLabelText(/update reason/i)).toHaveAttribute(
+      'placeholder',
+      'e.g. Quarterly database password rotation',
+    );
+  });
+});

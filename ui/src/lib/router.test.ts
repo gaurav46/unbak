@@ -140,6 +140,20 @@ describe('router', () => {
     const securityRoute = parseRoute('/security', '');
     expect(securityRoute).toEqual({ screen: 'security', params: {} });
     expect(serializeRoute(securityRoute)).toBe('/security');
+
+    const keysRoute = parseRoute(
+      '/keys',
+      '?secretId=sec-1&purpose=tokenization&unused=true&ignored=1',
+    );
+    expect(keysRoute).toEqual({
+      screen: 'keys',
+      params: { secretId: 'sec-1', purpose: 'tokenization', unused: 'true' },
+    });
+    expect(serializeRoute(keysRoute)).toBe('/keys?secretId=sec-1&purpose=tokenization&unused=true');
+    expect(parseRoute('/keys', '?unused=false&secretId=sec-2')).toEqual({
+      screen: 'keys',
+      params: { secretId: 'sec-2' },
+    });
   });
 
   it('respects initialScreen when browser URL is root without query params', () => {
@@ -374,6 +388,36 @@ describe('router', () => {
     expect(
       routeFromRealtimeEvent(
         makeEvent({
+          kind: 'key_rotated',
+          screen: 'keys',
+          resource_kind: 'secret',
+          resource_id: 'sec-token-1',
+          parent_id: null,
+        }),
+      ),
+    ).toEqual({
+      screen: 'keys',
+      params: { secretId: 'sec-token-1' },
+    });
+
+    expect(
+      routeFromRealtimeEvent(
+        makeEvent({
+          kind: 'key_rotated',
+          screen: 'keys',
+          resource_kind: 'secret',
+          resource_id: '',
+          parent_id: null,
+        }),
+      ),
+    ).toEqual({
+      screen: 'keys',
+      params: {},
+    });
+
+    expect(
+      routeFromRealtimeEvent(
+        makeEvent({
           screen: 'nonexistent',
         }),
       ),
@@ -393,6 +437,10 @@ describe('router', () => {
       params: {},
     });
     expect(serializeRoute({ screen: 'policies', params: { policyId: overMax } })).toBe('/policies');
+    expect(parseRoute('/keys', `?secretId=${overMax}&purpose=bad%00val`)).toEqual({
+      screen: 'keys',
+      params: {},
+    });
 
     for (const unsafePath of [
       '//evil.example/steal',
