@@ -50,6 +50,7 @@ services:
       - ../migrations/0015_run_logs.up.sql:/docker-entrypoint-initdb.d/0015_run_logs.up.sql:ro
       - ../migrations/0016_transform_presets.up.sql:/docker-entrypoint-initdb.d/0016_transform_presets.up.sql:ro
       - ../migrations/0017_discovery_jobs_cancelled_status.up.sql:/docker-entrypoint-initdb.d/0017_discovery_jobs_cancelled_status.up.sql:ro
+      - ../migrations/0018_run_partition_timing.up.sql:/docker-entrypoint-initdb.d/0018_run_partition_timing.up.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${UNBAK_PG_USER:-unbak_dev} -d ${UNBAK_PG_DB:-unbak}"]
       interval: 5s

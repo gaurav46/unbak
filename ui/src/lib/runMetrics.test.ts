@@ -1,0 +1,195 @@
+import { describe, expect, it } from 'vitest';
+import type { RunPartition } from '../api/types';
+import {
+  buildTableRollups,
+  computeElapsedSeconds,
+  formatElapsedDuration,
+  formatRunThroughput,
+} from './runMetrics';
+
+function makePartition(overrides: Partial<RunPartition>): RunPartition {
+  return {
+    id: '00000000-0000-4000-800d-000000000001',
+    run_id: '00000000-0000-4000-800c-000000000001',
+    partition_id: 'a19f4c2b8e01deadbeef0001',
+    table_schema: 'public',
+    table_name: 'orders',
+    spec: {},
+    status: 'completed',
+    attempts: 1,
+    max_attempts: 3,
+    lease_owner: null,
+    lease_expires_at: null,
+    checkpoint: null,
+    write_manifest: null,
+    error_kind: null,
+    error_detail: null,
+    started_at: null,
+    finished_at: null,
+    ...overrides,
+  };
+}
+
+describe('runMetrics', () => {
+  it('computes elapsed seconds for completed, active, and untimed intervals', () => {
+    expect(computeElapsedSeconds(null, null, 1_000)).toBeNull();
+    expect(computeElapsedSeconds(undefined, undefined, 1_000)).toBeNull();
+    expect(
+      computeElapsedSeconds('2026-12-23T10:00:00.000Z', '2026-12-23T10:00:24.200Z'),
+    ).toBeCloseTo(24.2, 3);
+    expect(
+      computeElapsedSeconds(
+        '2026-12-23T10:00:00.000Z',
+        null,
+        Date.parse('2026-12-23T10:01:30.000Z'),
+      ),
+    ).toBe(90);
+  });
+
+  it('formats elapsed durations cleanly for sub-minute, minute, and missing values', () => {
+    expect(formatElapsedDuration(null)).toBe('—');
+    expect(formatElapsedDuration(0)).toBe('0s');
+    expect(formatElapsedDuration(24.2)).toBe('24.2s');
+    expect(formatElapsedDuration(45)).toBe('45s');
+    expect(formatElapsedDuration(108)).toBe('1m 48s');
+    expect(formatElapsedDuration(134)).toBe('2m 14s');
+  });
+
+  it('formats run throughput or falls back to dash when elapsed time or volume is zero', () => {
+    const active = formatRunThroughput(
+      {
+        started_at: '2026-12-23T10:00:00Z',
+        finished_at: '2026-12-23T10:01:40Z',
+        rows_out: 1_000_000,
+        bytes_written: 100 * 1024 * 1024,
+      },
+      Date.parse('2026-12-23T10:02:00Z'),
+    );
+    expect(active.rowsPerSec).toBe('10,000 rows/s');
+    expect(active.mbPerSec).toBe('1.0 MB/s');
+    expect(active.combined).toBe('10,000 rows/s · 1.0 MB/s');
+
+    const zeroElapsed = formatRunThroughput({
+      started_at: '2026-12-23T10:00:00Z',
+      finished_at: '2026-12-23T10:00:00Z',
+      rows_out: 5_000,
+      bytes_written: 1024,
+    });
+    expect(zeroElapsed.combined).toBe('—');
+    expect(zeroElapsed.rowsPerSec).toBeNull();
+    expect(zeroElapsed.mbPerSec).toBeNull();
+  });
+
+  it('groups partitions by table_schema.table_name, sorts failed first, and computes wall-clock duration and throughput', () => {
+    const nowMs = Date.parse('2026-12-23T10:02:00Z');
+    const rollups = buildTableRollups(
+      [
+        makePartition({
+          id: 'p-1',
+          partition_id: 'orders-0',
+          table_schema: 'public',
+          table_name: 'orders',
+          status: 'completed',
+          started_at: '2026-12-23T10:00:00Z',
+          finished_at: '2026-12-23T10:01:00Z',
+          write_manifest: {
+            partition_id: 'orders-0',
+            rows_in: 600_000,
+            rows_out: 600_000,
+            bytes_written: 60 * 1024 * 1024,
+            artifact_ids: ['a1'],
+          },
+        }),
+        makePartition({
+          id: 'p-2',
+          partition_id: 'inv-0',
+          table_schema: 'billing',
+          table_name: 'invoices',
+          status: 'completed',
+          started_at: '2026-12-23T10:00:00Z',
+          finished_at: '2026-12-23T10:00:30Z',
+          write_manifest: {
+            partition_id: 'inv-0',
+            rows_in: 100_000,
+            rows_out: 100_000,
+            bytes_written: 20 * 1024 * 1024,
+            artifact_ids: ['b1'],
+          },
+        }),
+        makePartition({
+          id: 'p-3',
+          partition_id: 'inv-1',
+          table_schema: 'billing',
+          table_name: 'invoices',
+          status: 'failed',
+          attempts: 3,
+          started_at: '2026-12-23T10:00:10Z',
+          finished_at: '2026-12-23T10:01:40Z',
+          error_kind: 'transient',
+          error_detail: 'sink write timeout',
+        }),
+        makePartition({
+          id: 'p-4',
+          partition_id: 'cust-0',
+          table_schema: 'public',
+          table_name: 'customers',
+          status: 'leased',
+          lease_owner: 'worker-01',
+          started_at: '2026-12-23T10:01:30Z',
+          finished_at: null,
+        }),
+      ],
+      nowMs,
+    );
+
+    expect(rollups.map((r) => `${r.tableKey}:${r.status}`)).toEqual([
+      'billing.invoices:failed',
+      'public.customers:running',
+      'public.orders:completed',
+    ]);
+
+    const invoices = rollups[0]!;
+    expect(invoices.completedPartitions).toBe(1);
+    expect(invoices.failedPartitions).toBe(1);
+    expect(invoices.totalPartitions).toBe(2);
+    expect(invoices.rowsOut).toBe(100_000);
+    expect(invoices.elapsedSeconds).toBe(100);
+    expect(invoices.rowsPerSec).toBe('1,000 rows/s');
+    expect(invoices.mbPerSec).toBe('0.2 MB/s');
+
+    const customers = rollups[1]!;
+    expect(customers.elapsedSeconds).toBe(30);
+    expect(customers.rowsPerSec).toBeNull();
+
+    const orders = rollups[2]!;
+    expect(orders.elapsedSeconds).toBe(60);
+    expect(orders.rowsPerSec).toBe('10,000 rows/s');
+    expect(orders.mbPerSec).toBe('1.0 MB/s');
+  });
+
+  it('handles historical pre-migration partitions without timestamps gracefully', () => {
+    const rollups = buildTableRollups([
+      makePartition({
+        id: 'hist-1',
+        table_schema: 'dbo',
+        table_name: 'Patients',
+        status: 'completed',
+        started_at: undefined,
+        finished_at: undefined,
+        write_manifest: {
+          partition_id: 'hist-1',
+          rows_in: 50_000,
+          rows_out: 50_000,
+          bytes_written: 10 * 1024 * 1024,
+          artifact_ids: ['h1'],
+        },
+      }),
+    ]);
+
+    expect(rollups).toHaveLength(1);
+    expect(rollups[0]!.tableKey).toBe('dbo.Patients');
+    expect(rollups[0]!.elapsedSeconds).toBeNull();
+    expect(rollups[0]!.rowsPerSec).toBeNull();
+    expect(rollups[0]!.mbPerSec).toBeNull();
+  });
+});

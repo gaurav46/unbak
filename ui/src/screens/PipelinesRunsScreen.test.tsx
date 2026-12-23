@@ -3885,4 +3885,225 @@ describe('PipelinesRunsScreen', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     expect(capturedCloneBody).toHaveProperty('target_mode', 'raw');
   });
+
+  it('renders collapsible per-table rollups sorted failed-first with partition durations, tooltips, table retry, and throughput', async () => {
+    const runId = '9f4a21c8-0000-4000-800c-0000000007a1';
+    const fullHexId = 'a19f4c2b8e0199887766554433221100deadbeef1234';
+    const failedHexId = 'c72e9f043d5599887766554433221100deadbeef5678';
+    const orderHexId = 'b48d1e7a9c1299887766554433221100deadbeef9012';
+    const run: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'finance-daily-snapshot',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      partitions_total: 3,
+      partitions_completed: 2,
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000701',
+          run_id: runId,
+          partition_id: orderHexId,
+          table_schema: 'public',
+          table_name: 'orders',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-04',
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-23T10:00:00Z',
+          finished_at: '2026-12-23T10:01:00Z',
+          write_manifest: {
+            partition_id: orderHexId,
+            rows_in: 600_000,
+            rows_out: 600_000,
+            bytes_written: 60 * 1024 * 1024,
+            artifact_ids: ['ord-0'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000702',
+          run_id: runId,
+          partition_id: fullHexId,
+          table_schema: 'billing',
+          table_name: 'invoices',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-07',
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-23T10:00:00.000Z',
+          finished_at: '2026-12-23T10:00:24.200Z',
+          write_manifest: {
+            partition_id: fullHexId,
+            rows_in: 100_000,
+            rows_out: 100_000,
+            bytes_written: 20 * 1024 * 1024,
+            artifact_ids: ['inv-0'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000703',
+          run_id: runId,
+          partition_id: failedHexId,
+          table_schema: 'billing',
+          table_name: 'invoices',
+          spec: {},
+          status: 'failed',
+          attempts: 3,
+          max_attempts: 3,
+          lease_owner: 'worker-02',
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: 'transient',
+          error_detail: 'sink write timeout on block 19',
+          started_at: '2026-12-23T10:00:10.000Z',
+          finished_at: '2026-12-23T10:01:40.000Z',
+          write_manifest: null,
+        },
+      ],
+      rows_in: 700_000,
+      rows_out: 700_000,
+      bytes_written: 80 * 1024 * 1024,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-23T10:00:00Z',
+      finished_at: '2026-12-23T10:01:40Z',
+      commit_id: null,
+      stage_id: 'stage_rollups',
+    };
+
+    const retryPayloads: unknown[] = [];
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([run]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(run)),
+      http.post(`${API_BASE}/runs/${runId}/retry-failed`, async ({ request }) => {
+        retryPayloads.push(await request.json());
+        return HttpResponse.json(run);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    // Run history table shows verified throughput (700,000 rows / 100s = 7,000 rows/s, 80 MB / 100s = 0.8 MB/s).
+    const historyTable = await screen.findByRole('table', { name: /run history/i });
+    expect(within(historyTable).getByText('7,000 rows/s · 0.8 MB/s')).toBeInTheDocument();
+
+    const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+    // RunDetail header and progress bar show duration, table count, and throughput.
+    expect(within(detail).getByText(/Partitions 2 \/ 3 · 2 tables/i)).toBeInTheDocument();
+    expect(within(detail).getAllByText(/7,000 rows\/s/).length).toBeGreaterThan(0);
+    expect(within(detail).getAllByText(/0\.8 MB\/s/).length).toBeGreaterThan(0);
+
+    // Failed table billing.invoices is sorted first and expanded by default; public.orders is collapsed.
+    const billingToggle = within(detail).getByRole('button', { name: 'Collapse billing.invoices' });
+    const ordersToggle = within(detail).getByRole('button', { name: 'Expand public.orders' });
+    expect(billingToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(ordersToggle).toHaveAttribute('aria-expanded', 'false');
+
+    // Expanded billing.invoices shows shortened partition ID with full ID title tooltip and duration.
+    const billingPartitionsTable = within(detail).getByRole('table', {
+      name: 'Partitions for billing.invoices',
+    });
+    const shortIdNode = within(billingPartitionsTable).getByTitle(fullHexId);
+    expect(shortIdNode).toHaveTextContent('a19f4c2b8e01…1234');
+    expect(within(billingPartitionsTable).getByText('24.2s')).toBeInTheDocument();
+    expect(within(billingPartitionsTable).getByText('1m 30s')).toBeInTheDocument();
+
+    // Clicking Retry table sends the failed partition IDs for billing.invoices.
+    await user.click(within(detail).getByRole('button', { name: 'Retry table billing.invoices' }));
+    await waitFor(() => {
+      expect(retryPayloads).toEqual([{ partition_ids: [failedHexId] }]);
+    });
+
+    // Expanding public.orders reveals its underlying completed partition and duration.
+    await user.click(ordersToggle);
+    const ordersPartitionsTable = within(detail).getByRole('table', {
+      name: 'Partitions for public.orders',
+    });
+    expect(within(ordersPartitionsTable).getByTitle(orderHexId)).toBeInTheDocument();
+    expect(within(ordersPartitionsTable).getByText('1m')).toBeInTheDocument();
+  });
+
+  it('renders plain dashes for missing partition durations and zero-elapsed throughput on historical runs', async () => {
+    const runId = '9f4a21c8-0000-4000-800c-0000000007a2';
+    const historicalRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'legacy-clinical-run',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'committed',
+      read_mode: 'selective',
+      partitions_total: 1,
+      partitions_completed: 1,
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000711',
+          run_id: runId,
+          partition_id: 'legacy-part-0001',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: {
+            partition_id: 'legacy-part-0001',
+            rows_in: 12_000,
+            rows_out: 12_000,
+            bytes_written: 1_048_576,
+            artifact_ids: ['blk-legacy'],
+          },
+        },
+      ],
+      rows_in: 12_000,
+      rows_out: 12_000,
+      bytes_written: 1_048_576,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-01T00:00:00Z',
+      finished_at: '2026-12-01T00:00:00Z',
+      commit_id: 'commit-legacy',
+      stage_id: null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([historicalRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(historicalRun)),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('pat.viewer', 'pipelines');
+
+    const historyTable = await screen.findByRole('table', { name: /run history/i });
+    const historyRow = within(historyTable).getByText('run-9f4a21c8').closest('tr');
+    expect(historyRow).not.toBeNull();
+    expect(within(historyRow!).getByText('—')).toBeInTheDocument();
+
+    const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+    const expandBtn = within(detail).getByRole('button', { name: 'Expand dbo.Patients' });
+    await user.click(expandBtn);
+
+    const partsTable = within(detail).getByRole('table', { name: 'Partitions for dbo.Patients' });
+    expect(within(partsTable).getByText('legacy-part-0001')).toBeInTheDocument();
+    // Missing started_at/finished_at renders plain dash without errors.
+    expect(within(partsTable).getAllByText('—').length).toBeGreaterThanOrEqual(1);
+  });
 });

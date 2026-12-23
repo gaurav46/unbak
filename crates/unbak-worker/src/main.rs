@@ -263,6 +263,8 @@ mod tests {
             write_manifest: None,
             error_kind: None,
             error_detail: None,
+            started_at: None,
+            finished_at: None,
         };
         let mut done_part = part.clone();
         done_part.status = PartitionStatus::Completed;
@@ -424,6 +426,8 @@ mod tests {
             write_manifest: None,
             error_kind: None,
             error_detail: None,
+            started_at: None,
+            finished_at: None,
         };
         let mut done_part = part.clone();
         done_part.status = PartitionStatus::Completed;

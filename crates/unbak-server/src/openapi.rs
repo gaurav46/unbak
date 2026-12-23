@@ -3830,7 +3830,9 @@ fn build_schemas() -> Value {
                 "checkpoint": {},
                 "write_manifest": { "anyOf": [ref_schema("PartitionWriteManifest"), { "type": "null" }] },
                 "error_kind": { "type": ["string", "null"] },
-                "error_detail": { "type": ["string", "null"] }
+                "error_detail": { "type": ["string", "null"] },
+                "started_at": { "type": ["string", "null"], "format": "date-time" },
+                "finished_at": { "type": ["string", "null"], "format": "date-time" }
             }
         }),
     );

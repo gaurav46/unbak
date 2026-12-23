@@ -3078,6 +3078,8 @@ export interface components {
             checkpoint?: unknown;
             error_detail?: string | null;
             error_kind?: string | null;
+            /** Format: date-time */
+            finished_at?: string | null;
             /** Format: uuid */
             id: string;
             /** Format: date-time */
@@ -3088,6 +3090,8 @@ export interface components {
             /** Format: uuid */
             run_id: string;
             spec: unknown;
+            /** Format: date-time */
+            started_at?: string | null;
             status: components["schemas"]["PartitionStatus"];
             table_name: string;
             table_schema: string;

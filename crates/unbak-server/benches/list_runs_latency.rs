@@ -66,6 +66,8 @@ async fn run_benchmark() {
                 write_manifest: None,
                 error_kind: None,
                 error_detail: None,
+                started_at: None,
+                finished_at: None,
             });
         }
         let run_ts = base_ts + SignedDuration::from_secs(i64::from(run_idx));

@@ -2727,6 +2727,8 @@ impl StoreInner {
                 write_manifest: None,
                 error_kind: None,
                 error_detail: None,
+                started_at: None,
+                finished_at: None,
             };
             self.partitions.insert(part.id, part.clone());
             self.partitions_by_run
@@ -3156,6 +3158,8 @@ impl StoreInner {
             part.lease_owner = Some(worker_id.to_owned());
             part.lease_expires_at = Some(new_exp);
             part.attempts = part.attempts.saturating_add(1);
+            part.started_at.get_or_insert(now);
+            part.finished_at = None;
             let can_reclaim = part.attempts < part.max_attempts;
             (
                 old_status,
@@ -10973,6 +10977,7 @@ impl MetadataStore for InMemoryStore {
                         part.lease_expires_at = None;
                         part.error_kind = None;
                         part.error_detail = None;
+                        part.finished_at = None;
                         part.max_attempts = part.max_attempts.saturating_add(additional_attempts);
                         retried_partition_ids.push(part.partition_id.clone());
                         retried = true;
@@ -11198,110 +11203,8 @@ impl MetadataStore for InMemoryStore {
         partition_row_id: Uuid,
         req: CompletePartitionRequest,
     ) -> Result<RunPartition> {
-        self.ingest_inline_partition_logs_fail_open(
-            partition_row_id,
-            &req.worker_id,
-            req.log_entries,
-            Timestamp::now(),
-        );
-
-        let mut guard = self.write()?;
-        let (run_id, already_completed) = {
-            let part = guard
-                .partitions
-                .get(&partition_row_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "run_partition",
-                    id: partition_row_id.to_string(),
-                })?;
-            if part.status == PartitionStatus::Completed
-                && part.write_manifest.as_ref() == Some(&req.write_manifest)
-            {
-                return Ok(part.clone());
-            }
-            if part.status != PartitionStatus::Leased
-                || part.lease_owner.as_deref() != Some(req.worker_id.as_str())
-            {
-                return Err(ServerError::Conflict(
-                    "partition lease is not owned by this worker".to_owned(),
-                ));
-            }
-            (part.run_id, false)
-        };
-
-        let (old_exp, completed) = {
-            let part =
-                guard
-                    .partitions
-                    .get_mut(&partition_row_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "run_partition",
-                        id: partition_row_id.to_string(),
-                    })?;
-            let old_exp = part.lease_expires_at;
-            part.status = PartitionStatus::Completed;
-            part.write_manifest = Some(req.write_manifest.clone());
-            part.lease_owner = None;
-            part.lease_expires_at = None;
-            (old_exp, part.clone())
-        };
-        guard.record_partition_status_transition(
-            run_id,
-            Some(PartitionStatus::Leased),
-            PartitionStatus::Completed,
-        );
-        if let Some(exp) = old_exp {
-            guard.lease_expiries.remove(&(exp, partition_row_id));
-        }
-
-        if !already_completed {
-            let policy_version_id = if let Some(run) = guard.runs.get_mut(&run_id) {
-                run.rows_in = run.rows_in.saturating_add(req.write_manifest.rows_in);
-                run.rows_out = run.rows_out.saturating_add(req.write_manifest.rows_out);
-                run.bytes_written = run
-                    .bytes_written
-                    .saturating_add(req.write_manifest.bytes_written);
-                run.partitions_completed = run.partitions_completed.saturating_add(1);
-                Some(run.policy_version_id)
-            } else {
-                None
-            };
-
-            if let Some(pvid) = policy_version_id
-                && !req.lineage_edges.is_empty()
-            {
-                let entries = guard.lineage.entry(run_id).or_default();
-                for edge in req.lineage_edges {
-                    insert_lineage_edge_if_absent(entries, run_id, pvid, edge);
-                }
-            }
-
-            let (has_active_partition, has_failed_partition) = guard
-                .partition_counts_by_run
-                .get(&run_id)
-                .map_or((false, false), |counts| {
-                    (counts.pending > 0 || counts.leased > 0, counts.failed > 0)
-                });
-
-            if !has_active_partition && has_failed_partition {
-                let should_deactivate = if let Some(run) = guard.runs.get_mut(&run_id) {
-                    if matches!(run.status, RunStatus::Running | RunStatus::Planned) {
-                        run.status = RunStatus::Failed;
-                        run.finished_at = Some(Timestamp::now());
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if should_deactivate {
-                    guard.deactivate_run_indexes(run_id);
-                }
-            }
-        }
-
-        Ok(completed)
+        self.complete_partition_at(partition_row_id, req, Timestamp::now())
+            .await
     }
 
     async fn fail_partition_at(
@@ -11347,6 +11250,9 @@ impl MetadataStore for InMemoryStore {
             let safe_kind = crate::store::sanitize_error_detail(&req.error_kind);
             part.error_kind = Some(req.error_kind);
             part.error_detail = Some(crate::store::sanitize_error_detail(&req.error_detail));
+            if !can_retry {
+                part.finished_at.get_or_insert(now);
+            }
             (
                 part.run_id,
                 part.partition_id.clone(),
@@ -13824,6 +13730,123 @@ fn run_status_label(status: RunStatus) -> &'static str {
         RunStatus::Committed => "committed",
         RunStatus::Failed => "failed",
         RunStatus::Aborted => "aborted",
+    }
+}
+
+impl InMemoryStore {
+    /// Complete a leased partition at an explicit timestamp, preserving `finished_at` on
+    /// idempotent completion replays.
+    pub(crate) async fn complete_partition_at(
+        &self,
+        partition_row_id: Uuid,
+        req: CompletePartitionRequest,
+        now: Timestamp,
+    ) -> Result<RunPartition> {
+        self.ingest_inline_partition_logs_fail_open(
+            partition_row_id,
+            &req.worker_id,
+            req.log_entries,
+            now,
+        );
+
+        let mut guard = self.write()?;
+        let (run_id, already_completed) = {
+            let part = guard
+                .partitions
+                .get(&partition_row_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "run_partition",
+                    id: partition_row_id.to_string(),
+                })?;
+            if part.status == PartitionStatus::Completed
+                && part.write_manifest.as_ref() == Some(&req.write_manifest)
+            {
+                return Ok(part.clone());
+            }
+            if part.status != PartitionStatus::Leased
+                || part.lease_owner.as_deref() != Some(req.worker_id.as_str())
+            {
+                return Err(ServerError::Conflict(
+                    "partition lease is not owned by this worker".to_owned(),
+                ));
+            }
+            (part.run_id, false)
+        };
+
+        let (old_exp, completed) = {
+            let part =
+                guard
+                    .partitions
+                    .get_mut(&partition_row_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "run_partition",
+                        id: partition_row_id.to_string(),
+                    })?;
+            let old_exp = part.lease_expires_at;
+            part.status = PartitionStatus::Completed;
+            part.write_manifest = Some(req.write_manifest.clone());
+            part.lease_owner = None;
+            part.lease_expires_at = None;
+            part.finished_at.get_or_insert(now);
+            (old_exp, part.clone())
+        };
+        guard.record_partition_status_transition(
+            run_id,
+            Some(PartitionStatus::Leased),
+            PartitionStatus::Completed,
+        );
+        if let Some(exp) = old_exp {
+            guard.lease_expiries.remove(&(exp, partition_row_id));
+        }
+
+        if !already_completed {
+            let policy_version_id = if let Some(run) = guard.runs.get_mut(&run_id) {
+                run.rows_in = run.rows_in.saturating_add(req.write_manifest.rows_in);
+                run.rows_out = run.rows_out.saturating_add(req.write_manifest.rows_out);
+                run.bytes_written = run
+                    .bytes_written
+                    .saturating_add(req.write_manifest.bytes_written);
+                run.partitions_completed = run.partitions_completed.saturating_add(1);
+                Some(run.policy_version_id)
+            } else {
+                None
+            };
+
+            if let Some(pvid) = policy_version_id
+                && !req.lineage_edges.is_empty()
+            {
+                let entries = guard.lineage.entry(run_id).or_default();
+                for edge in req.lineage_edges {
+                    insert_lineage_edge_if_absent(entries, run_id, pvid, edge);
+                }
+            }
+
+            let (has_active_partition, has_failed_partition) = guard
+                .partition_counts_by_run
+                .get(&run_id)
+                .map_or((false, false), |counts| {
+                    (counts.pending > 0 || counts.leased > 0, counts.failed > 0)
+                });
+
+            if !has_active_partition && has_failed_partition {
+                let should_deactivate = if let Some(run) = guard.runs.get_mut(&run_id) {
+                    if matches!(run.status, RunStatus::Running | RunStatus::Planned) {
+                        run.status = RunStatus::Failed;
+                        run.finished_at = Some(now);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if should_deactivate {
+                    guard.deactivate_run_indexes(run_id);
+                }
+            }
+        }
+
+        Ok(completed)
     }
 }
 
@@ -18010,6 +18033,8 @@ mod tests {
                             write_manifest: None,
                             error_kind: None,
                             error_detail: None,
+                            started_at: None,
+                            finished_at: None,
                         },
                     );
                 }
@@ -19189,6 +19214,8 @@ mod tests {
                     write_manifest: None,
                     error_kind: None,
                     error_detail: None,
+                    started_at: None,
+                    finished_at: None,
                 };
                 guard.partitions.insert(part_id, part.clone());
                 guard
@@ -19374,6 +19401,8 @@ mod tests {
                         write_manifest: None,
                         error_kind: None,
                         error_detail: None,
+                        started_at: None,
+                        finished_at: None,
                     };
                     by_run.insert((partition_id, part_id));
                     guard.partitions.insert(part_id, part.clone());
@@ -26410,5 +26439,226 @@ mod tests {
             readiness_elapsed < std::time::Duration::from_millis(1),
             "expected sub-millisecond O(1) readiness read, got {readiness_elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn partition_timing_records_lease_complete_idempotent_replay_fail_and_retry() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-timing", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-timing", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "timing").await;
+
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect("start_run");
+        assert_eq!(run.partitions.len(), 2);
+        assert!(run.partitions.iter().all(|p| p.started_at.is_none()));
+        assert!(run.partitions.iter().all(|p| p.finished_at.is_none()));
+
+        let t_lease_0: Timestamp = "2026-12-23T10:00:00Z".parse().expect("ts");
+        let t_complete_0: Timestamp = "2026-12-23T10:00:24Z".parse().expect("ts");
+        let t_replay_0: Timestamp = "2026-12-23T10:01:00Z".parse().expect("ts");
+        let t_lease_1: Timestamp = "2026-12-23T10:00:05Z".parse().expect("ts");
+        let t_retryable_fail_1: Timestamp = "2026-12-23T10:00:15Z".parse().expect("ts");
+        let t_re_lease_1: Timestamp = "2026-12-23T10:00:20Z".parse().expect("ts");
+        let t_terminal_fail_1: Timestamp = "2026-12-23T10:00:40Z".parse().expect("ts");
+        let t_retry_lease_1: Timestamp = "2026-12-23T10:01:10Z".parse().expect("ts");
+        let t_retry_complete_1: Timestamp = "2026-12-23T10:01:35Z".parse().expect("ts");
+
+        // 1. Leasing p0 sets started_at and leaves finished_at as None.
+        let p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-1".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t_lease_0,
+            )
+            .await
+            .expect("lease p0")
+            .expect("some p0");
+        assert_eq!(p0.started_at, Some(t_lease_0));
+        assert_eq!(p0.finished_at, None);
+
+        // 2. Completing p0 sets finished_at; idempotent replay preserves the original finished_at.
+        let manifest_0 = crate::models::PartitionWriteManifest {
+            partition_id: p0.partition_id.clone(),
+            rows_in: 1_000,
+            rows_out: 1_000,
+            bytes_written: 64_000,
+            artifact_ids: vec!["blk-0".to_owned()],
+        };
+        let complete_req_0 = CompletePartitionRequest {
+            worker_id: "w-1".to_owned(),
+            write_manifest: manifest_0,
+            lineage_edges: vec![],
+            log_entries: vec![],
+        };
+        let p0_done = store
+            .complete_partition_at(p0.id, complete_req_0.clone(), t_complete_0)
+            .await
+            .expect("complete p0");
+        assert_eq!(p0_done.started_at, Some(t_lease_0));
+        assert_eq!(p0_done.finished_at, Some(t_complete_0));
+
+        let p0_replay = store
+            .complete_partition_at(p0.id, complete_req_0, t_replay_0)
+            .await
+            .expect("idempotent complete p0");
+        assert_eq!(p0_replay.finished_at, Some(t_complete_0));
+
+        // 3. Leasing p1 sets started_at; retryable failure leaves finished_at as None.
+        let p1 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-2".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t_lease_1,
+            )
+            .await
+            .expect("lease p1")
+            .expect("some p1");
+        assert_eq!(p1.started_at, Some(t_lease_1));
+        assert_eq!(p1.finished_at, None);
+
+        let p1_retryable = store
+            .fail_partition_at(
+                p1.id,
+                FailPartitionRequest {
+                    worker_id: "w-2".to_owned(),
+                    retryable: true,
+                    error_kind: "transient".to_owned(),
+                    error_detail: "temporary io timeout".to_owned(),
+                    log_entries: vec![],
+                },
+                t_retryable_fail_1,
+            )
+            .await
+            .expect("retryable fail p1")
+            .partition;
+        assert_eq!(p1_retryable.status, PartitionStatus::Pending);
+        assert_eq!(p1_retryable.started_at, Some(t_lease_1));
+        assert_eq!(p1_retryable.finished_at, None);
+
+        // 4. Re-leasing preserves original started_at; terminal failure sets finished_at.
+        let p1_second = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-2".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t_re_lease_1,
+            )
+            .await
+            .expect("re-lease p1")
+            .expect("some p1 second");
+        assert_eq!(p1_second.started_at, Some(t_lease_1));
+        assert_eq!(p1_second.finished_at, None);
+
+        let p1_failed = store
+            .fail_partition_at(
+                p1.id,
+                FailPartitionRequest {
+                    worker_id: "w-2".to_owned(),
+                    retryable: false,
+                    error_kind: "data".to_owned(),
+                    error_detail: "sink write timeout".to_owned(),
+                    log_entries: vec![],
+                },
+                t_terminal_fail_1,
+            )
+            .await
+            .expect("terminal fail p1")
+            .partition;
+        assert_eq!(p1_failed.status, PartitionStatus::Failed);
+        assert_eq!(p1_failed.started_at, Some(t_lease_1));
+        assert_eq!(p1_failed.finished_at, Some(t_terminal_fail_1));
+
+        // 5. Retrying failed partition clears finished_at while keeping started_at.
+        let retried_run = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![p1.partition_id.clone()]),
+                    additional_attempts: Some(2),
+                },
+            )
+            .await
+            .expect("retry failed p1");
+        let p1_after_retry = retried_run
+            .partitions
+            .iter()
+            .find(|p| p.id == p1.id)
+            .expect("p1 in retried run");
+        assert_eq!(p1_after_retry.status, PartitionStatus::Pending);
+        assert_eq!(p1_after_retry.started_at, Some(t_lease_1));
+        assert_eq!(p1_after_retry.finished_at, None);
+
+        // 6. Re-leasing and completing after retry records the new finished_at.
+        let p1_third = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-3".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t_retry_lease_1,
+            )
+            .await
+            .expect("lease retried p1")
+            .expect("some p1 third");
+        assert_eq!(p1_third.started_at, Some(t_lease_1));
+        assert_eq!(p1_third.finished_at, None);
+
+        let p1_done = store
+            .complete_partition_at(
+                p1.id,
+                CompletePartitionRequest {
+                    worker_id: "w-3".to_owned(),
+                    write_manifest: crate::models::PartitionWriteManifest {
+                        partition_id: p1.partition_id.clone(),
+                        rows_in: 500,
+                        rows_out: 500,
+                        bytes_written: 32_000,
+                        artifact_ids: vec!["blk-1".to_owned()],
+                    },
+                    lineage_edges: vec![],
+                    log_entries: vec![],
+                },
+                t_retry_complete_1,
+            )
+            .await
+            .expect("complete retried p1");
+        assert_eq!(p1_done.finished_at, Some(t_retry_complete_1));
+
+        // Verify GET /api/runs/{id} data via get_run exposes started_at and finished_at.
+        let fetched = store.get_run(run.id).await.expect("get_run");
+        let fetched_p0 = fetched
+            .partitions
+            .iter()
+            .find(|p| p.id == p0.id)
+            .expect("fetched p0");
+        let fetched_p1 = fetched
+            .partitions
+            .iter()
+            .find(|p| p.id == p1.id)
+            .expect("fetched p1");
+        assert_eq!(fetched_p0.started_at, Some(t_lease_0));
+        assert_eq!(fetched_p0.finished_at, Some(t_complete_0));
+        assert_eq!(fetched_p1.started_at, Some(t_lease_1));
+        assert_eq!(fetched_p1.finished_at, Some(t_retry_complete_1));
     }
 }
